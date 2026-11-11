@@ -101,7 +101,9 @@
 //! Added [`config_error`]: one shape for every configuration file's refusal,
 //! [`config_error::ConfigError`], its path, layer, line and column, key, kind and nearest known key,
 //! which quotes no value; and [`config_error::ConfigFault`], what a reader finds before its caller says
-//! which file, placed by the TOML parser's spans.
+//! which file, placed by the TOML parser's spans. Added an identifier's short form, [`ids::short_form`],
+//! the last eight hexadecimal digits of its UUID, and [`ids::WrittenId`], how a person named one, whole
+//! or by six or more trailing digits, which matches and never chooses.
 
 #![forbid(unsafe_code)]
 

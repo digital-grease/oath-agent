@@ -485,6 +485,199 @@ pub fn configuration_holds_credential(file: std::fs::File) -> bool {
     judge_git_config(&bytes) != GitConfig::Clean
 }
 
+/// What a cargo configuration at a toolchain folder's top holds, as the
+/// host judges it by its content: the sibling of [`GitConfig`] for a
+/// `config.toml` or a legacy `config`, which no secret glob names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CargoConfig {
+    /// No credential: bound as it is.
+    Clean,
+    /// A credential, removed from this copy of it, which a sandbox is shown
+    /// instead.
+    Redacted(String),
+    /// One that cannot be judged: larger than [`MAX_GIT_CONFIG_BYTES`], not
+    /// UTF-8, not TOML, a registry's table not a table, or a credential
+    /// that the copy could not be shown to be without. Masked whole,
+    /// failing closed.
+    Masked,
+}
+
+/// The keys of `[registry]` and of each `[registries.<name>]` that hold or
+/// name a credential: a registry's token, its secret key, and the provider a
+/// credential is fetched by.
+pub const CARGO_CREDENTIAL_KEYS: &[&str] = &["token", "secret-key", "credential-provider"];
+
+/// The key of `[registry]` alone naming the providers every registry's
+/// credential is fetched.
+pub const CARGO_GLOBAL_PROVIDERS: &str = "global-credential-providers";
+
+/// Judge a cargo configuration's bytes, read through a handle: it holds a credential
+/// exactly when a `token`, `secret-key` or `credential-provider` key stands in
+/// `[registry]` or in any `[registries.<name>]` table, `[registry]` holds
+/// `global-credential-providers`, or any string anywhere is a URL with a user part, by
+/// a `.git/config`'s rule ([`judge_git_config`]), in any form TOML writes them: a
+/// table, a dotted key or an inline table. Values under `[env]` are not judged.
+///
+/// The copy has each such key removed and each URL's user part dropped, its
+/// comments and order kept, and a comment at its top naming the keys the
+/// host removed (**Judgment**: "a comment in its place" is written once at
+/// the top, since a key removed from a dotted key or an inline table has no
+/// line of its own). The copy is read again and judged clean before it is
+/// used, a string written with escapes that hide a user part among what
+/// that finds; one that is not is masked whole.
+#[must_use]
+pub fn judge_cargo_config(bytes: &[u8]) -> CargoConfig {
+    if bytes.len() as u64 > MAX_GIT_CONFIG_BYTES {
+        return CargoConfig::Masked;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return CargoConfig::Masked;
+    };
+    let Ok(mut document) = text.parse::<toml_edit::DocumentMut>() else {
+        return CargoConfig::Masked;
+    };
+    let Some(removed) = remove_cargo_credentials(document.as_table_mut()) else {
+        return CargoConfig::Masked;
+    };
+    // Each URL's user part, wherever `://` stands: a value, a key or a
+    // comment, by the `.git/config` rule, line by line.
+    let written = document.to_string();
+    let mut copy = String::with_capacity(written.len());
+    let mut changed = !removed.is_empty();
+    for line in written.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        // The whole user part: the `.git/config` rule keeps a user beside
+        // a dropped password, and a web URL's user is dropped by its second
+        // pass.
+        let mut redacted = None;
+        while let Some(again) = without_userinfo(redacted.as_deref().unwrap_or(body)) {
+            redacted = Some(again);
+        }
+        match redacted {
+            Some(redacted) => {
+                changed = true;
+                copy.push_str(&redacted);
+                copy.push_str(&line[body.len()..]);
+            }
+            None => copy.push_str(line),
+        }
+    }
+    if !changed {
+        // Nothing the text shows: unless an escape hides a user part, which
+        // the copy's judgment below finds, it is clean as it is.
+        return if holds_cargo_credential(&document) {
+            CargoConfig::Masked
+        } else {
+            CargoConfig::Clean
+        };
+    }
+    if !removed.is_empty() {
+        copy.insert_str(
+            0,
+            &format!(
+                "# the host removed what named a credential here: {}\n",
+                removed.join(", ")
+            ),
+        );
+    }
+    match copy.parse::<toml_edit::DocumentMut>() {
+        Ok(read) if !holds_cargo_credential(&read) => CargoConfig::Redacted(copy),
+        _ => CargoConfig::Masked,
+    }
+}
+
+/// Remove each credential key of `[registry]` and each `[registries.<name>]`
+/// from `root`, returning the dotted paths removed, or `None` when either is
+/// there but not a table, which no copy can be judged without.
+fn remove_cargo_credentials(root: &mut toml_edit::Table) -> Option<Vec<String>> {
+    let mut removed = Vec::new();
+    if let Some(registry) = root.get_mut("registry") {
+        let registry = registry.as_table_like_mut()?;
+        for key in CARGO_CREDENTIAL_KEYS
+            .iter()
+            .chain(std::iter::once(&CARGO_GLOBAL_PROVIDERS))
+        {
+            if registry.remove(key).is_some() {
+                removed.push(format!("registry.{key}"));
+            }
+        }
+    }
+    if let Some(registries) = root.get_mut("registries") {
+        let registries = registries.as_table_like_mut()?;
+        for (name, registry) in registries.iter_mut() {
+            let registry = registry.as_table_like_mut()?;
+            for key in CARGO_CREDENTIAL_KEYS {
+                if registry.remove(key).is_some() {
+                    // A registry's name as TOML would quote it, never a
+                    // value.
+                    removed.push(format!(
+                        "registries.{}.{key}",
+                        toml_edit::Key::new(name.get())
+                    ));
+                }
+            }
+        }
+    }
+    Some(removed)
+}
+
+/// Whether `document` holds what [`judge_cargo_config`] calls a credential:
+/// any of its keys where a credential stands, or a URL with a user part in
+/// any string or key.
+fn holds_cargo_credential(document: &toml_edit::DocumentMut) -> bool {
+    let root = document.as_table();
+    let holds = |item: Option<&toml_edit::Item>, keys: &[&str]| {
+        item.is_some_and(|item| {
+            item.as_table_like()
+                .is_none_or(|table| keys.iter().any(|key| table.contains_key(key)))
+        })
+    };
+    let mut registry_keys = CARGO_CREDENTIAL_KEYS.to_vec();
+    registry_keys.push(CARGO_GLOBAL_PROVIDERS);
+    if holds(root.get("registry"), &registry_keys) {
+        return true;
+    }
+    if let Some(registries) = root.get("registries") {
+        let Some(registries) = registries.as_table_like() else {
+            return true;
+        };
+        if registries
+            .iter()
+            .any(|(_, registry)| holds(Some(registry), CARGO_CREDENTIAL_KEYS))
+        {
+            return true;
+        }
+    }
+    item_holds_userinfo(document.as_item())
+}
+
+/// Whether any key or string within `item` is a URL with a user part.
+fn item_holds_userinfo(item: &toml_edit::Item) -> bool {
+    match item {
+        toml_edit::Item::None => false,
+        toml_edit::Item::Value(value) => value_holds_userinfo(value),
+        toml_edit::Item::Table(table) => table
+            .iter()
+            .any(|(key, item)| without_userinfo(key).is_some() || item_holds_userinfo(item)),
+        toml_edit::Item::ArrayOfTables(tables) => tables.iter().any(|table| {
+            table
+                .iter()
+                .any(|(key, item)| without_userinfo(key).is_some() || item_holds_userinfo(item))
+        }),
+    }
+}
+
+fn value_holds_userinfo(value: &toml_edit::Value) -> bool {
+    match value {
+        toml_edit::Value::String(text) => without_userinfo(text.value()).is_some(),
+        toml_edit::Value::Array(array) => array.iter().any(value_holds_userinfo),
+        toml_edit::Value::InlineTable(table) => table
+            .iter()
+            .any(|(key, value)| without_userinfo(key).is_some() || value_holds_userinfo(value)),
+        _ => false,
+    }
+}
+
 /// `text` with every credential removed, or `None` when it holds none.
 fn redact_git_config(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
@@ -596,6 +789,111 @@ mod tests {
         assert!(configuration_holds_credential(
             std::fs::File::create(&path).unwrap()
         ));
+    }
+
+    // A cargo configuration holds a credential exactly when a registry's token,
+    // secret key or credential provider stands in `[registry]` or a
+    // `[registries.<name>]`, in any form TOML writes it, `[registry]` names its
+    // global providers, or a string anywhere is a URL with a user part; the
+    // copy has none of them and keeps the rest.
+    #[test]
+    fn a_cargo_configurations_credentials_are_removed_and_the_rest_kept() {
+        let redacted = |text: &str| match judge_cargo_config(text.as_bytes()) {
+            CargoConfig::Redacted(copy) => copy,
+            other => panic!("{text:?} judged {other:?}"),
+        };
+        for (text, canary) in [
+            (
+                "[registries.corp]\nindex = \"sparse+https://c/\"\ntoken = \"CANARY\"\n",
+                "CANARY",
+            ),
+            (
+                "[registry]\ntoken = \"CANARY\"\ndefault = \"corp\"\n",
+                "CANARY",
+            ),
+            (
+                "[registries.corp]\nsecret-key = \"k3.secret.CANARY\"\n",
+                "CANARY",
+            ),
+            (
+                "[registries.corp]\ncredential-provider = [\"CANARY\"]\n",
+                "CANARY",
+            ),
+            (
+                "[registry]\nglobal-credential-providers = [\"CANARY\"]\n",
+                "CANARY",
+            ),
+            ("registry.token = \"CANARY\"\n", "CANARY"),
+            ("registries = { corp = { token = \"CANARY\" } }\n", "CANARY"),
+            (
+                "[source.mirror]\nregistry = \"https://user:CANARY@mirror.example/\"\n",
+                "CANARY",
+            ),
+            (
+                "[net]\n# https://CANARY@git.example/\ngit-fetch-with-cli = true\n",
+                "CANARY",
+            ),
+        ] {
+            let copy = redacted(text);
+            assert!(!copy.contains(canary), "{text:?} -> {copy:?}");
+            assert_eq!(
+                judge_cargo_config(copy.as_bytes()),
+                CargoConfig::Clean,
+                "{copy:?}"
+            );
+        }
+        let copy = redacted(
+            "[registries.corp]\nindex = \"sparse+https://c/\"\ntoken = \"t\"\n\n[build]\njobs = 4 # kept\n",
+        );
+        assert!(copy.contains("index = \"sparse+https://c/\""), "{copy}");
+        assert!(copy.contains("jobs = 4 # kept"), "{copy}");
+        assert!(copy.starts_with("# the host removed"), "{copy}");
+        assert!(copy.contains("registries.corp.token"), "{copy}");
+        // A user part an escape hides from the text is found as read, in a
+        // value, a list, an inline table or a key, and beside a removed
+        // token.
+        for hidden in [
+            &b"[source.m]\nregistry = \"https://u:pw\\u0040host/\"\n"[..],
+            b"[source.m]\nmirrors = [\"https://u:pw\\u0040host/\"]\n",
+            b"[source]\nm = { registry = \"https://u:pw\\u0040host/\" }\n",
+            b"[source.\"https://u:pw\\u0040host/\"]\nx = 1\n",
+            b"[registry]\ntoken = \"t\"\n[source.m]\nregistry = \"https://u:pw\\u0040host/\"\n",
+        ] {
+            assert_eq!(
+                judge_cargo_config(hidden),
+                CargoConfig::Masked,
+                "{hidden:?}"
+            );
+        }
+    }
+
+    // One holding none is bound as it is; one too large, not TOML, not UTF-8,
+    // or whose registry is not a table, is masked whole; `[env]` is not judged.
+    #[test]
+    fn a_cargo_configuration_that_cannot_be_judged_is_masked_whole() {
+        for clean in [
+            &b"[build]\njobs = 4\n[env]\nTOKEN = \"not judged\"\n"[..],
+            b"[registries.corp]\nindex = \"sparse+https://c/\"\n",
+            b"",
+        ] {
+            assert_eq!(judge_cargo_config(clean), CargoConfig::Clean);
+        }
+        let mut large = b"# clean\n".to_vec();
+        large.resize(usize::try_from(MAX_GIT_CONFIG_BYTES).unwrap() + 1, b'\n');
+        for masked in [
+            &large[..],
+            b"[registry\ntoken = 1",
+            b"[build]\njobs = \xff\n",
+            b"registry = \"a string\"\n",
+            b"registries = [1]\n",
+            b"[registries]\ncorp = \"a string\"\n",
+        ] {
+            assert_eq!(
+                judge_cargo_config(masked),
+                CargoConfig::Masked,
+                "{masked:?}"
+            );
+        }
     }
 
     fn secret(relative: &str) -> bool {

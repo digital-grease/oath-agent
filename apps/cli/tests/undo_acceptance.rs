@@ -387,7 +387,10 @@ fn at_the_terminal_a_turns_patch_and_command_are_undone_with_the_conversation_an
         oath_core::session::SessionStatus::Archived
     );
     let listed = person.succeed(&["session", "list"]);
-    assert!(listed.contains(&fork.to_string()), "{listed}");
+    assert!(
+        listed.contains(&oath_core::ids::short_form(&fork)),
+        "{listed}"
+    );
     let refused = person.oath(&[
         "session",
         "prompt",

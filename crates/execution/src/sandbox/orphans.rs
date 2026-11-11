@@ -843,6 +843,7 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime

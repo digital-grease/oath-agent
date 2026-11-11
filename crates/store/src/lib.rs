@@ -65,44 +65,52 @@
 //! binding's protected key file, every row kept, and evaluation migration 0012,
 //! rebuilding `benchmark_results` for the three benchmarks of long sessions.
 //! Doctor's eleven new findings are written down and reported from the units
-//! that build what they read. Named the machine's ten among
+//! that build what they read. Since the fixes, each migration takes the store's
+//! write lock before it reads whether it is recorded
+//! ([`migration::apply_schema`]), so two hosts migrating one store at once, a
+//! command beside a daemon making its evaluation store, both succeed, the second
+//! waiting and finding each migration done. Named the machine's ten among
 //! [`doctor::FindingKind`], `sandbox_unavailable` to `configuration_changed`,
 //! each with its weight, which the runtime's machine checks report, and
 //! [`repository::workspace::root_paths`], every folder's root, which `oath
-//! doctor --redact` replaces by a digest. Added migration 0044, undo's eight
-//! tables, and their bare repositories in [`repository::restore`]: a folder's
-//! scans, its restore points, the restore store's blobs and what holds them, and
-//! a person's restore with the restore points it undoes and the paths it may
-//! write, each record validated as it is written and nothing writing them yet; a
-//! restore's plan, which the one reference walk reads; and a session's deletion
-//! that would leave a restore point or a journal naming it failing at its
-//! commit. Added the restore store ([`restore`]), undo's copy of each folder's
-//! content under the data directory's `restore/`, outside the artifact record
-//! model: a blob written and synced to a temporary before the writer is taken,
-//! then renamed into place, its shard and a new shard's parent synced and its
-//! row recorded under the writer in batches of at most 2,000; a caller's last
-//! commit re-checking every digest it reused, and a blob's row and then its file
-//! removed only when no row names it; a scan's state, whole or a difference,
-//! read back from the folder's sequence; `holders` and `released_seq?`, moved
-//! with each scan's commit, and the rule for what a folder may let go; a restore
-//! point's close with its counts, its change list and what that list needs; and
-//! a backup that takes the restore store with the store or leaves both out
-//! together. Beside `writers_since`, which now finds a restore as a writer of an
-//! instruction file, undo's form of the writer judgment
-//! ([`repository::restore_writers`]): many paths of one span at once, scoped to
-//! the restore point's session. And a session's deletion removes its restore
-//! records and the restore store's rows only they named, refused while a restore
-//! of it is open or another session's restore names its undo history. Amended
-//! migration 0044 in place for a restore that rolls back: `ROLLING_BACK`, a
-//! journal's staging directories, its rollback's reason and the restore point
-//! around it, the unsettled check and index; and a journal's changes before it
-//! settles ([`repository::restore::JournalChange`]), its staging and its
-//! rollback committed alone, its own point and the one around a rollback in that
-//! point's own commit, its folder's outcome once; every reader of a journal's
-//! state reading `OPEN` and `ROLLING_BACK` alike. Added where an archived
-//! session's conversation continues ([`repository::restore::continued_in`]),
-//! followed through the line's completed restores and not known past a deleted
-//! session, and the undo a fork's first turn is told of
+//! doctor --redact` replaces by a digest. Its eighth added
+//! [`repository::session::list_tolerating`], a person's listing of sessions that
+//! names one whose record cannot be read whole rather than failing, with each
+//! session's last activity, its turns' starts and ends among it. Added migration
+//! 0044, undo's eight tables, and their bare repositories in
+//! [`repository::restore`]: a folder's scans, its restore points, the restore
+//! store's blobs and what holds them, and a person's restore with the restore
+//! points it undoes and the paths it may write, each record validated as it is
+//! written and nothing writing them yet; a restore's plan, which the one
+//! reference walk reads; and a session's deletion that would leave a restore
+//! point or a journal naming it failing at its commit. Added the restore store
+//! ([`restore`]), undo's copy of each folder's content under the data
+//! directory's `restore/`, outside the artifact record model: a blob written and
+//! synced to a temporary before the writer is taken, then renamed into place,
+//! its shard and a new shard's parent synced and its row recorded under the
+//! writer in batches of at most 2,000; a caller's last commit re-checking every
+//! digest it reused, and a blob's row and then its file removed only when no row
+//! names it; a scan's state, whole or a difference, read back from the folder's
+//! sequence; `holders` and `released_seq?`, moved with each scan's commit, and
+//! the rule for what a folder may let go; a restore point's close with its
+//! counts, its change list and what that list needs; and a backup that takes the
+//! restore store with the store or leaves both out together. Beside
+//! `writers_since`, which now finds a restore as a writer of an instruction
+//! file, undo's form of the writer judgment ([`repository::restore_writers`]):
+//! many paths of one span at once, scoped to the restore point's session. And a
+//! session's deletion removes its restore records and the restore store's rows
+//! only they named, refused while a restore of it is open or another session's
+//! restore names its undo history. Amended migration 0044 in place for a restore
+//! that rolls back: `ROLLING_BACK`, a journal's staging directories, its
+//! rollback's reason and the restore point around it, the unsettled check and
+//! index; and a journal's changes before it settles
+//! ([`repository::restore::JournalChange`]), its staging and its rollback
+//! committed alone, its own point and the one around a rollback in that point's
+//! own commit, its folder's outcome once; every reader of a journal's state
+//! reading `OPEN` and `ROLLING_BACK` alike. Added where an archived session's
+//! conversation continues ([`repository::restore::continued_in`]), followed
+//! through the line's completed restores and not known past a deleted session,
+//! and the undo a fork's first turn is told of
 //! ([`repository::restore::forked_by`]). Added retention ([`restore::expiry`]):
 //! an expiry pass over one folder, its restore points past what `[undo]` keeps
 //! marked `EXPIRED`, a turn whole, their change lists and the content only they

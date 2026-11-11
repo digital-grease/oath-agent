@@ -353,6 +353,7 @@ impl Lab {
             spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![7; 32]).unwrap(),
             spec: SandboxSpec {
                 landlock: None,
+                path: Vec::new(),
                 secrets: Vec::new(),
                 mounts: Vec::new(),
                 network: NetworkPolicy::Off,

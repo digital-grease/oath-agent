@@ -41,6 +41,9 @@ serde_json = { workspace = true }
 # file and a redacted `.git/config`, removed when it ends.
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+# A toolchain folder's cargo configuration judged by its content, and its
+# copy without a credential written with its comments and order kept.
+toml_edit = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 # A revealed secret's forms, wiped when a scrubber is dropped.

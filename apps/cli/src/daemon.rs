@@ -100,7 +100,9 @@ pub(crate) const fn reach_of(command: &Command) -> Reach {
         }
         // Undo's history is a read.
         Command::Session(SessionCommand::RestorePoints { .. }) => Reach::Either,
-        Command::Session(_)
+        // The shell's opening is a client of the daemon.
+        Command::Open(_)
+        | Command::Session(_)
         | Command::Grant(_)
         | Command::Approval(crate::ApprovalCommand::Resolve { .. })
         | Command::Operation(OperationCommand::Resolve { .. })
@@ -208,7 +210,10 @@ pub(crate) fn route(cli: &Cli) -> Result<Option<Endpoint>, CliError> {
     if cli.in_process {
         if matches!(
             cli.command,
-            Command::Daemon(_) | Command::Acp | Command::Session(SessionCommand::Attach { .. })
+            Command::Daemon(_)
+                | Command::Acp
+                | Command::Open(_)
+                | Command::Session(SessionCommand::Attach { .. })
         ) {
             return Err(CliError::Usage(
                 "--in-process has no meaning here: this command is a daemon's, or a client of \
@@ -970,6 +975,8 @@ mod tests {
     fn parsed(arguments: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("oath").chain(arguments.iter().copied()))
             .expect("parses")
+            .finish()
+            .expect("finishes")
     }
 
     // A command that runs or changes a session's work needs the daemon; one
@@ -992,6 +999,10 @@ mod tests {
                 Reach::Daemon,
             ),
             (vec!["memory", "list"], Reach::Either),
+            // `oath` itself, a client of the daemon.
+            (vec![], Reach::Daemon),
+            (vec!["--new"], Reach::Daemon),
+            (vec!["last"], Reach::Daemon),
             (vec!["store", "info"], Reach::Here),
             (vec!["events"], Reach::Here),
             (vec!["daemon", "status"], Reach::Here),

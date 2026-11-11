@@ -132,12 +132,14 @@ fn a_session_is_paused_resumed_archived_and_unarchived_from_the_command_line() {
         archived.starts_with("archived; it was ACTIVE"),
         "{archived}"
     );
+    // A listing names a session by its short id.
+    let short = &session[session.len() - oath_core::ids::SHORT_ID_DIGITS..];
     let listed = succeed(oath(dir, &["session", "list"]), "list");
-    assert!(!listed.contains(&session), "{listed}");
+    assert!(!listed.contains(short), "{listed}");
     let all = succeed(oath(dir, &["session", "list", "--archived"]), "list all");
     let row = all
         .lines()
-        .find(|line| line.starts_with(&session))
+        .find(|line| line.starts_with(short))
         .unwrap_or_else(|| panic!("{all}"));
     assert!(row.contains("ARCHIVED"), "{row}");
     let shown = succeed(oath(dir, &["session", "show", &session]), "show");
@@ -149,7 +151,7 @@ fn a_session_is_paused_resumed_archived_and_unarchived_from_the_command_line() {
         "{unarchived}"
     );
     let listed = succeed(oath(dir, &["session", "list"]), "list again");
-    assert!(listed.contains(&session), "{listed}");
+    assert!(listed.contains(short), "{listed}");
 }
 
 // A turn that asks its person says what it asked and how to answer; `oath

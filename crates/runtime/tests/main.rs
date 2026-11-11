@@ -108,6 +108,7 @@ mod startup_recovery;
 mod stopped_output;
 mod structured_output;
 mod tool_definitions;
+mod toolchain_settings;
 mod user_constraints;
 mod working_memory;
 mod workspace_channels;

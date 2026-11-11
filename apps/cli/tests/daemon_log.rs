@@ -465,14 +465,16 @@ fn a_credential_in_a_failing_call_never_reaches_the_daemons_log() {
 // build it started from, its Landlock step bound from the descriptor it opened
 // at its start: moved aside and another file put at its path, a command runs
 // under the host's own step; replaced by a rename over the name it was opened
-// by, which bubblewrap cannot bind from the descriptor, the sandbox is refused
-// with the reason and nothing else is bound in its place.
+// by, which bubblewrap cannot bind from the descriptor, the next sandbox runs
+// the host's own build from a private copy of it under the state directory,
+// made from the descriptor, `oath status` still saying it was replaced, and
+// nothing else is bound in its place.
 //
 // **Needs a kernel offering Landlock's restriction**, as the step is bound
 // only where it is applied; elsewhere this says so and checks the status
 // alone.
 #[test]
-fn the_executable_replaced_under_a_serving_daemon_is_said_and_never_bound_in_its_place() {
+fn the_executable_replaced_under_a_serving_daemon_is_said_and_its_own_build_runs_from_a_copy() {
     let lab = Lab::new();
     let installed = PathBuf::from(env!("CARGO_BIN_EXE_oath"));
     // A second name for the installed binary on its own filesystem, so the
@@ -488,7 +490,7 @@ fn the_executable_replaced_under_a_serving_daemon_is_said_and_never_bound_in_its
         &[
             shell_call("echo RAN-UNDER-ITS-OWN-STEP"),
             answer("first"),
-            shell_call("echo SHOULD-NOT-RUN"),
+            shell_call("echo RAN-FROM-THE-COPY"),
             answer("second"),
         ],
     );
@@ -538,7 +540,8 @@ fn the_executable_replaced_under_a_serving_daemon_is_said_and_never_bound_in_its
         "the command ran under the host's own step"
     );
 
-    // Replaced by a rename over the name it was opened by: refused, with why.
+    // Replaced by a rename over the name it was opened by: the host's own
+    // build, from its private copy.
     let newer = beside.path().join("oath.newer");
     other(&newer);
     std::fs::rename(&newer, &aside).unwrap();
@@ -548,13 +551,25 @@ fn the_executable_replaced_under_a_serving_daemon_is_said_and_never_bound_in_its
         "{}",
         String::from_utf8_lossy(&second.stderr)
     );
-    assert!(!operation_said(&lab, "SHOULD-NOT-RUN"), "nothing ran");
+    assert!(
+        operation_said(&lab, "RAN-FROM-THE-COPY"),
+        "the command ran under the host's own step, from its copy"
+    );
     assert!(!operation_said(&lab, "OTHER-BUILD"), "no other build ran");
     assert!(
-        lab.events()
+        !lab.events()
             .iter()
             .any(|e| e.event_type.as_str() == "sandbox.denied"),
-        "the sandbox was refused"
+        "no sandbox was refused"
+    );
+    let copies: Vec<_> = std::fs::read_dir(lab.path("state/oath/executables"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(
+        lab.succeed(&["status"])
+            .contains("replaced  the oath on disk is not the one running; restart to use it")
     );
     stopped_output(&lab, daemon);
 }

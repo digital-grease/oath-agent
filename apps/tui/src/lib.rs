@@ -58,6 +58,15 @@
 //! restore point is partial, holds nothing or leaves a directory out, with
 //! the `[undo]` line that would change it; and `:publish <change set>` says
 //! when a person's publish waited for its folder.
+//!
+//! A shell opened by `oath` on a folder with no session reads the person's
+//! input until their first prompt, recording nothing before it
+//! ([`shell::first_prompt`]), and then sends that prompt as the session's
+//! first ([`Shell::with_first_prompt`]); one opened on a session recaps
+//! its last exchange from what it replays ([`Shell::recapping`],
+//! [`shell::RECAP_LINES`]), and keeps where a later recap replays from;
+//! `:sessions` lists the folder's sessions, one line each
+//! ([`render::session_line`]).
 
 #![forbid(unsafe_code)]
 

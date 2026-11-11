@@ -408,6 +408,9 @@ impl BubblewrapBackend {
         bindings: &HostBindings,
     ) -> Result<Vec<OsString>, SandboxRefusal> {
         refuse_unenforced(spec)?;
+        // Before the gateway's check, whose environment holds the cache's
+        // variables.
+        check_toolchain(spec, bindings)?;
         check_gateway(spec, bindings)?;
         check_landlock(spec)?;
         require_cgroup_limits(spec)?;
@@ -460,8 +463,15 @@ impl BubblewrapBackend {
         ] {
             push(&[flag.as_ref()]);
         }
+        // `PATH` is the person's declared entries, checked above, then the
+        // constant; the rest constants.
+        let path = toolchain_path(spec);
         for (name, value) in ENVIRONMENT {
-            push(&["--setenv".as_ref(), name.as_ref(), value.as_ref()]);
+            let value: &std::ffi::OsStr = match (&path, *name) {
+                (Some(path), "PATH") => path.as_ref(),
+                _ => value.as_ref(),
+            };
+            push(&["--setenv".as_ref(), name.as_ref(), value]);
         }
         // The proxy, for a sandbox with network: constants too.
         if spec.network != oath_core::sandbox::NetworkPolicy::Off {
@@ -476,6 +486,11 @@ impl BubblewrapBackend {
             for (name, value) in crate::egress::AUTHORITY_ENVIRONMENT {
                 push(&["--setenv".as_ref(), name.as_ref(), value.as_ref()]);
             }
+        }
+        // The build cache's variables, each a directory under its place,
+        // for a sandbox that binds it, checked above.
+        for (name, value) in cache_variables(spec, bindings) {
+            push(&["--setenv".as_ref(), name.as_ref(), value.as_ref()]);
         }
 
         let workspace = bindings.workspace_root.as_path();
@@ -616,10 +631,20 @@ impl BubblewrapBackend {
                     };
                     push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
                 }
-                // Refused rather than launched without what the spec asks
-                // for, until the unit that places them.
-                MountSource::Toolchain | MountSource::BuildCache => {
-                    return Err(unplaced_refusal(mount));
+                // A person's toolchain folder, read-only whatever the spec's
+                // access says, from what the host judged, judged again here:
+                // canonical still, a directory, and none of the reserved
+                // directories.
+                MountSource::Toolchain => {
+                    let host = toolchain_folder(mount, bindings)?;
+                    push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
+                }
+                // The person's build cache, writable, at its one place,
+                // checked above, from the directory the host made theirs
+                // alone.
+                MountSource::BuildCache => {
+                    let host = build_cache(bindings)?;
+                    push(&["--bind".as_ref(), host.as_os_str(), target]);
                 }
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
@@ -684,13 +709,16 @@ impl BubblewrapBackend {
                             "a secret path's mask, which this host wrote nothing for",
                         ));
                     };
-                    let Some(relative) = protected_relative(&mount.target) else {
+                    let Some(host) = masked_host(spec, bindings, &mount.target) else {
                         return Err(SandboxRefusal::new(
                             SandboxDenialReason::BackendFailed,
-                            format!("a secret path at {} is not in the workspace", mount.target),
+                            format!(
+                                "a secret path at {} is not in the workspace or a toolchain folder",
+                                mount.target
+                            ),
                         ));
                     };
-                    match std::fs::symlink_metadata(workspace.join(relative)) {
+                    match std::fs::symlink_metadata(host) {
                         Ok(metadata) if metadata.is_file() => {
                             push(&["--ro-bind".as_ref(), masks.empty().as_os_str(), target]);
                         }
@@ -722,10 +750,8 @@ impl BubblewrapBackend {
                             "a redacted .git/config, which this host wrote no copy of",
                         ));
                     };
-                    let judged = protected_relative(&mount.target)
-                        .and_then(|relative| {
-                            std::fs::symlink_metadata(workspace.join(relative)).ok()
-                        })
+                    let judged = masked_host(spec, bindings, &mount.target)
+                        .and_then(|host| std::fs::symlink_metadata(host).ok())
                         .is_some_and(|metadata| metadata.is_file());
                     if !judged {
                         return Err(SandboxRefusal::new(
@@ -751,17 +777,19 @@ impl BubblewrapBackend {
                             "a socket's or a FIFO's mask, which this host wrote nothing for",
                         ));
                     };
-                    let Some(relative) = protected_relative(&mount.target) else {
+                    let Some(host) = masked_host(spec, bindings, &mount.target) else {
                         return Err(SandboxRefusal::new(
                             SandboxDenialReason::BackendFailed,
-                            format!("a channel at {} is not in the workspace", mount.target),
+                            format!(
+                                "a channel at {} is not in the workspace or a toolchain folder",
+                                mount.target
+                            ),
                         ));
                     };
-                    let channel =
-                        std::fs::symlink_metadata(workspace.join(relative)).is_ok_and(|metadata| {
-                            use std::os::unix::fs::FileTypeExt as _;
-                            metadata.file_type().is_socket() || metadata.file_type().is_fifo()
-                        });
+                    let channel = std::fs::symlink_metadata(host).is_ok_and(|metadata| {
+                        use std::os::unix::fs::FileTypeExt as _;
+                        metadata.file_type().is_socket() || metadata.file_type().is_fifo()
+                    });
                     if !channel {
                         return Err(SandboxRefusal::new(
                             SandboxDenialReason::BackendFailed,
@@ -825,18 +853,250 @@ fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
     Ok(())
 }
 
-/// The refusal of a mount this backend does not place yet: a person's
-/// toolchain or their build cache, placed, which judges each folder, maps it
-/// under the sandbox's home and walks it for secrets.
-fn unplaced_refusal(mount: &oath_core::sandbox::SandboxMount) -> SandboxRefusal {
-    SandboxRefusal::new(
-        SandboxDenialReason::RestrictionUnavailable,
-        format!(
-            "the spec mounts a person's toolchain or build cache at {}, which this build does \
-             not place yet",
+/// A spec's toolchain holds together, or is refused: each `TOOLCHAIN` mount
+/// read-only, at a place that lies over nothing every sandbox shows, and bound
+/// by the host; at most one `BUILD_CACHE`, writable, at its one place, never at
+/// or under a workspace mount, and bound by the host with its variables, none
+/// of which a secret reference names; and each `PATH` entry inside a
+/// `TOOLCHAIN` mount. A spec naming none of them names no `PATH` entry.
+fn check_toolchain(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
+    let failed = |why: String| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
+    let folders: Vec<&oath_core::sandbox::SandboxMount> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.source == MountSource::Toolchain)
+        .collect();
+    for folder in &folders {
+        if folder.access != MountAccess::ReadOnly {
+            return Err(failed(format!(
+                "a toolchain folder at {} is not read-only",
+                folder.target
+            )));
+        }
+        let in_home = Path::new(&folder.target).starts_with(super::HOME_TARGET);
+        super::toolchain::check_target(&folder.target, in_home)
+            .map_err(|why| failed(format!("a toolchain folder at {}: {why}", folder.target)))?;
+    }
+    let caches: Vec<&oath_core::sandbox::SandboxMount> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.source == MountSource::BuildCache)
+        .collect();
+    match caches.as_slice() {
+        [] => {}
+        [cache] => {
+            if cache.access != MountAccess::ReadWrite
+                || cache.target != super::toolchain::CACHE_TARGET
+            {
+                return Err(failed(
+                    "the build cache is not writable at its place".to_owned(),
+                ));
+            }
+            // Never at or under a workspace mount, nor holding one: the
+            // cache is no workspace.
+            let cache_at = Path::new(&cache.target);
+            if spec.mounts.iter().any(|m| {
+                matches!(
+                    m.source,
+                    MountSource::Workspace
+                        | MountSource::GitMetadata
+                        | MountSource::PolicyConfiguration
+                        | MountSource::ProtectedPath
+                ) && (cache_at.starts_with(&m.target) || Path::new(&m.target).starts_with(cache_at))
+            }) || cache_at.starts_with(super::WORKSPACE_TARGET)
+            {
+                return Err(failed(
+                    "the build cache lies at or under a workspace mount".to_owned(),
+                ));
+            }
+            let Some(bound) = bindings.toolchain.as_ref().and_then(|t| t.cache.as_ref()) else {
+                return Err(unenforced(&format!(
+                    "a build cache at {}, which this host binds none for",
+                    cache.target
+                )));
+            };
+            for (name, value) in &bound.variables {
+                super::toolchain::check_cache_variable(name)
+                    .map_err(|why| failed(format!("the build cache's {name}: {why}")))?;
+                let inside = value
+                    .strip_prefix(super::toolchain::CACHE_TARGET)
+                    .and_then(|rest| rest.strip_prefix('/'));
+                if inside.is_none_or(|rest| super::toolchain::check_cache_value(rest).is_err()) {
+                    return Err(failed(format!(
+                        "the build cache's {name} is not a directory under its place"
+                    )));
+                }
+                if spec.secrets.iter().any(|r| r.variable == *name) {
+                    return Err(failed(format!(
+                        "a secret reference names {name}, which the build cache sets"
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(failed("the spec binds the build cache twice".to_owned()));
+        }
+    }
+    // Each mask within a folder lies over it: laid after it.
+    for (index, mount) in spec.mounts.iter().enumerate() {
+        if !matches!(
+            mount.source,
+            MountSource::SecretPath | MountSource::SecretRedacted | MountSource::ChannelMask
+        ) {
+            continue;
+        }
+        let beneath = spec.mounts[index..].iter().any(|later| {
+            later.source == MountSource::Toolchain
+                && Path::new(&mount.target).starts_with(&later.target)
+        });
+        if beneath {
+            return Err(failed(format!(
+                "the mask at {} lies beneath the toolchain folder it masks within",
+                mount.target
+            )));
+        }
+    }
+    for entry in &spec.path {
+        let at = Path::new(entry);
+        let plain = at.is_absolute()
+            && !entry.contains(':')
+            && at.components().all(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            });
+        if !plain || !folders.iter().any(|f| at.starts_with(&f.target)) {
+            return Err(failed(format!(
+                "a PATH entry, {entry}, lies inside no toolchain folder the spec binds"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `PATH`'s value for `spec`, when it names entries: each, then the
+/// constant. `None` when it names none, so `PATH` is exactly the constant.
+fn toolchain_path(spec: &SandboxSpec) -> Option<String> {
+    if spec.path.is_empty() {
+        return None;
+    }
+    let constant = ENVIRONMENT
+        .iter()
+        .find(|(name, _)| *name == "PATH")
+        .map_or("", |(_, value)| *value);
+    Some(format!("{}:{constant}", spec.path.join(":")))
+}
+
+/// The build cache's variables `spec` sets, each with its value: the
+/// cache's, for a spec binding it; none otherwise.
+fn cache_variables<'a>(spec: &SandboxSpec, bindings: &'a HostBindings) -> Vec<(&'a str, &'a str)> {
+    if !spec
+        .mounts
+        .iter()
+        .any(|m| m.source == MountSource::BuildCache)
+    {
+        return Vec::new();
+    }
+    bindings
+        .toolchain
+        .as_ref()
+        .and_then(|t| t.cache.as_ref())
+        .map(|cache| {
+            cache
+                .variables
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where `mount`, a `TOOLCHAIN` mount, is on the host, judged again as at
+/// the host's start: what the host bound for its target, canonical still,
+/// a directory, and none of the reserved directories; otherwise refused.
+fn toolchain_folder<'a>(
+    mount: &oath_core::sandbox::SandboxMount,
+    bindings: &'a HostBindings,
+) -> Result<&'a Path, SandboxRefusal> {
+    let Some(host) = bindings
+        .toolchain
+        .as_ref()
+        .and_then(|t| t.folders.get(&mount.target))
+    else {
+        return Err(unenforced(&format!(
+            "a toolchain folder at {}, which this host binds none for",
             mount.target
-        ),
-    )
+        )));
+    };
+    let holds = std::fs::canonicalize(host).is_ok_and(|now| now == *host)
+        && std::fs::symlink_metadata(host).is_ok_and(|m| m.is_dir());
+    if !holds {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            format!(
+                "the toolchain folder at {} changed before its sandbox was built",
+                mount.target
+            ),
+        ));
+    }
+    bindings.reserved.check_root(host).map_err(|refused| {
+        SandboxRefusal::new(
+            SandboxDenialReason::RestrictionUnavailable,
+            format!(
+                "the toolchain folder at {} cannot be bound: {refused}",
+                mount.target
+            ),
+        )
+    })?;
+    Ok(host)
+}
+
+/// Where the build cache is on the host: what the host bound, a directory
+/// that is no link and this user's own alone; otherwise refused.
+fn build_cache(bindings: &HostBindings) -> Result<&Path, SandboxRefusal> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(cache) = bindings.toolchain.as_ref().and_then(|t| t.cache.as_ref()) else {
+        return Err(unenforced("a build cache, which this host binds none for"));
+    };
+    let own = std::fs::symlink_metadata(&cache.host).is_ok_and(|m| {
+        m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o077 == 0
+    });
+    if !own {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            "the build cache is not a directory of this user's alone".to_owned(),
+        ));
+    }
+    Ok(&cache.host)
+}
+
+/// Where on the host the path a mask's `target` names is: in the workspace,
+/// or, in a toolchain folder `spec` mounts, the deepest that holds it. `None`
+/// for one in neither, or not a plain path below one.
+fn masked_host(spec: &SandboxSpec, bindings: &HostBindings, target: &str) -> Option<PathBuf> {
+    if let Some(relative) = protected_relative(target) {
+        return Some(bindings.workspace_root.join(relative));
+    }
+    let folder = spec
+        .mounts
+        .iter()
+        .filter(|m| m.source == MountSource::Toolchain)
+        .filter_map(|m| {
+            let rest = target.strip_prefix(&m.target)?.strip_prefix('/')?;
+            Some((m, rest))
+        })
+        .max_by_key(|(m, _)| m.target.len())?;
+    let (mount, relative) = folder;
+    let plain = !relative.is_empty()
+        && relative
+            .split('/')
+            .all(|c| !matches!(c, "" | "." | "..") && !c.contains('\0'));
+    let host = bindings
+        .toolchain
+        .as_ref()
+        .and_then(|t| t.folders.get(&mount.target))?;
+    plain.then(|| host.join(relative))
 }
 
 /// A spec's network is enforced as it says, or refused.
@@ -953,6 +1213,12 @@ fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
             }
         }
     }
+    // The build cache's variables after the rest.
+    environment.extend(
+        cache_variables(spec, bindings)
+            .into_iter()
+            .map(|(name, _)| name),
+    );
     if spec.environment.iter().map(String::as_str).ne(environment) {
         return Err(failed("the spec's environment is not the backend's"));
     }
@@ -1555,6 +1821,7 @@ impl SandboxBackend for BubblewrapBackend {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         };
         let prepared = self.prepared(&spec, &bindings)?;
         #[cfg(target_os = "linux")]
@@ -1892,6 +2159,7 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         };
         let backend = BubblewrapBackend::locate();
         let mut prepared = runtime
@@ -1953,14 +2221,15 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         }
     }
 
-    // A person's toolchain and build cache are placed from the milestone's;
-    // until then a spec naming either, read-only or writable, at any place, is
-    // refused rather than launched without it.
+    // A person's toolchain and build cache are bound only from what the host
+    // judged; a spec naming either where the host binds none, read-only or
+    // writable, is refused rather than launched without it.
     #[test]
-    fn a_toolchain_or_build_cache_mount_is_refused_until_it_is_placed() {
+    fn a_toolchain_or_build_cache_mount_the_host_binds_none_for_is_refused() {
         for (source, target, access) in [
             (
                 MountSource::Toolchain,
@@ -2068,6 +2337,7 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, true, &bindings.layout);
         let rw: Vec<String> = BubblewrapBackend::options(&spec, &bindings)
@@ -2096,6 +2366,7 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         };
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         Ok(BubblewrapBackend::options(&spec, &bindings)?
@@ -2179,6 +2450,7 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         };
         let context = crate::capability::CapabilityContext {
             principal_id: oath_core::ids::PrincipalId::generate(),
@@ -2258,6 +2530,7 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         spec.mounts.push(oath_core::sandbox::SandboxMount {
@@ -2349,6 +2622,7 @@ mod tests {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         };
         let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
         for n in 0..=crate::protected::MAX_BOUND_PATHS {
@@ -2572,6 +2846,7 @@ mod tests {
         );
         let bound = HostBindings {
             landlock: Some(landlock_step()),
+            toolchain: None,
             ..bindings()
         };
         let rendered: Vec<String> = BubblewrapBackend::options(&spec, &bound)
@@ -2594,6 +2869,7 @@ mod tests {
         let gateway = crate::sandbox::with_landlock(gateway_spec(), &applied);
         let bound = HostBindings {
             landlock: Some(landlock_step()),
+            toolchain: None,
             ..gateway_bindings(true)
         };
         BubblewrapBackend::options(&gateway, &bound).unwrap();
@@ -2689,6 +2965,7 @@ mod tests {
         );
         let bound = HostBindings {
             landlock: Some(step),
+            toolchain: None,
             ..bindings()
         };
         let refused = BubblewrapBackend::options(&restricted, &bound).unwrap_err();
@@ -2722,6 +2999,7 @@ mod tests {
         );
         let bound = HostBindings {
             landlock: Some(landlock_step()),
+            toolchain: None,
             ..bindings()
         };
         assert_eq!(
@@ -2814,6 +3092,7 @@ mod tests {
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             landlock: None,
+            toolchain: None,
             ..bindings()
         };
         (root, spec, bindings)
@@ -2930,6 +3209,7 @@ mod tests {
         let without = HostBindings {
             masks: None,
             landlock: None,
+            toolchain: None,
             ..bindings.clone()
         };
         // Each kind of mask alone, a file's and a copy's.

@@ -41,6 +41,8 @@ pub mod orphans;
 pub mod secret_environment;
 #[cfg(target_os = "linux")]
 pub mod syscall_filter;
+// The person's toolchain folders and build cache.
+pub mod toolchain;
 
 use std::path::{Path, PathBuf};
 
@@ -462,6 +464,61 @@ pub fn with_python_runtime(mut spec: SandboxSpec) -> SandboxSpec {
     spec
 }
 
+/// `spec` with what `placed` binds of a person's toolchain: each folder a
+/// `TOOLCHAIN` mount, read-only, then the masks within them, then the build
+/// cache, `BUILD_CACHE`, writable at [`toolchain::CACHE_TARGET`], all right
+/// after the sandbox's private home, so each lies over it and the masks over
+/// the folders, and every workspace mount after them; the `PATH` entries
+/// recorded; and the cache's variables named after every other variable. Each
+/// mount is symbolic, by its target alone. With nothing placed the spec is
+/// returned as it was, byte for byte.
+#[must_use]
+pub fn with_toolchain(mut spec: SandboxSpec, placed: &toolchain::Placed) -> SandboxSpec {
+    if placed.is_empty() {
+        return spec;
+    }
+    let at = spec
+        .mounts
+        .iter()
+        .position(|m| m.target == HOME_TARGET && m.source == MountSource::PrivateTmpfs)
+        .map_or(spec.mounts.len(), |at| at + 1);
+    let symbolic = |target: &str, source: MountSource, access: MountAccess| SandboxMount {
+        target: target.to_owned(),
+        source,
+        host_path: None,
+        access,
+    };
+    let mut laid: Vec<SandboxMount> = placed
+        .folders
+        .iter()
+        .map(|(target, _)| symbolic(target, MountSource::Toolchain, MountAccess::ReadOnly))
+        .collect();
+    laid.extend(placed.masks.iter().map(|(target, kind)| {
+        symbolic(
+            target,
+            match kind {
+                crate::protected::MaskKind::Redacted(_) => MountSource::SecretRedacted,
+                crate::protected::MaskKind::SecretFile
+                | crate::protected::MaskKind::SecretDirectory => MountSource::SecretPath,
+                crate::protected::MaskKind::Channel => MountSource::ChannelMask,
+            },
+            MountAccess::ReadOnly,
+        )
+    }));
+    if let Some(cache) = &placed.cache {
+        laid.push(symbolic(
+            toolchain::CACHE_TARGET,
+            MountSource::BuildCache,
+            MountAccess::ReadWrite,
+        ));
+        spec.environment
+            .extend(cache.variables.iter().map(|(name, _)| name.clone()));
+    }
+    spec.mounts.splice(at..at, laid);
+    spec.path.clone_from(&placed.path);
+    spec
+}
+
 /// An extension's directory a launch shows its process, read-only: a local MCP
 /// server's install directory, or an executable skill's package or environment.
 /// Its source is one of the two extension members, and nothing else, since only
@@ -661,6 +718,19 @@ impl MaskFiles {
         launch: &crate::protected::ProtectedLaunch,
         within: Option<&Path>,
     ) -> std::io::Result<Self> {
+        Self::write_targets(&toolchain::mask_targets(Some(launch), None), within)
+    }
+
+    /// As [`Self::write`], for `masks`, each by its target inside the
+    /// sandbox: a workspace's and a person's toolchain folders' alike.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error that stopped a file being written.
+    pub fn write_targets(
+        masks: &[(String, &crate::protected::MaskKind)],
+        within: Option<&Path>,
+    ) -> std::io::Result<Self> {
         use std::os::unix::fs::PermissionsExt as _;
         let mut builder = tempfile::Builder::new();
         builder
@@ -677,11 +747,11 @@ impl MaskFiles {
         let empty = dir.path().join("empty");
         read_only(&empty, b"")?;
         let mut redacted = std::collections::BTreeMap::new();
-        for (index, mask) in launch.masked().iter().enumerate() {
-            if let crate::protected::MaskKind::Redacted(copy) = &mask.kind {
+        for (index, (target, kind)) in masks.iter().enumerate() {
+            if let crate::protected::MaskKind::Redacted(copy) = kind {
                 let path = dir.path().join(format!("redacted-{index}"));
                 read_only(&path, copy.as_bytes())?;
-                redacted.insert(workspace_path(&mask.relative), path);
+                redacted.insert(target.clone(), path);
             }
         }
         Ok(Self {
@@ -892,6 +962,7 @@ pub fn derive_spec(
         // Named by the host that probed the kernel at its start
         // ([`with_landlock`]), never by the derivation.
         landlock: None,
+        path: Vec::new(),
     }
 }
 
@@ -932,6 +1003,11 @@ pub struct HostBindings {
     /// [`landlock::TARGET`]: `None` for a host that applies none, whose spec
     /// naming it `APPLIED` is then refused.
     pub landlock: Option<landlock::Step>,
+    /// Where a person's toolchain folders and build cache are, for
+    /// [`MountSource::Toolchain`] and [`MountSource::BuildCache`], and the
+    /// cache's variables: `None` for a process that binds none, whose spec
+    /// naming either is then refused.
+    pub toolchain: Option<toolchain::ToolchainBinding>,
 }
 
 /// Where a process's gateway and the forwarder it starts are on the host.

@@ -338,6 +338,10 @@ pub struct ProcessSupervisor {
     /// sockets, and the step it applies it: `None` for a supervisor told
     /// nothing, whose specs name no `landlock?`, as a spec named none.
     landlock: Option<crate::sandbox::landlock::Landlock>,
+    /// The person's toolchain, judged at the host's start, bound into each
+    /// sandbox that runs a command or a kernel: `None` for a supervisor told of
+    /// none, whose sandboxes are as before.
+    toolchain: Option<Arc<crate::sandbox::toolchain::Toolchain>>,
 }
 
 impl ProcessSupervisor {
@@ -362,7 +366,35 @@ impl ProcessSupervisor {
             egress: None,
             masks: None,
             landlock: None,
+            toolchain: None,
         }
+    }
+
+    /// The same supervisor, binding `toolchain`, the person's toolchain as
+    /// the host's start judged it, into each sandbox that runs a command or
+    /// a kernel.
+    #[must_use]
+    pub fn with_toolchain(mut self, toolchain: Arc<crate::sandbox::toolchain::Toolchain>) -> Self {
+        self.toolchain = Some(toolchain);
+        self
+    }
+
+    /// What one launch binds of the person's toolchain, its folders walked
+    /// by the secret paths `protection`'s root names, on a blocking thread:
+    /// `None` where the host binds none.
+    async fn place_toolchain(
+        &self,
+        protection: &crate::protected::Protection,
+    ) -> Option<crate::sandbox::toolchain::Placed> {
+        let toolchain = Arc::clone(self.toolchain.as_ref()?);
+        if toolchain.is_empty() {
+            return None;
+        }
+        let secrets = protection.classification().secrets().rules();
+        let reserved = self.reserved.clone();
+        tokio::task::spawn_blocking(move || toolchain.place(&secrets, &reserved))
+            .await
+            .ok()
     }
 
     /// The same supervisor, each sandbox's spec saying what `landlock`, the
@@ -529,6 +561,7 @@ impl ProcessSupervisor {
             &launch.extensions,
             &launch.protection,
             &launch.elevated,
+            true,
         ))
         .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
@@ -617,6 +650,7 @@ impl ProcessSupervisor {
             &launch.extensions,
             &launch.protection,
             &launch.elevated,
+            true,
         ))
         .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
@@ -676,7 +710,7 @@ impl ProcessSupervisor {
                 detail: "a channelled process holds no grant or secret of its own".to_owned(),
             });
         }
-        self.start_channel(launch).await
+        self.start_channel(launch, true).await
     }
 
     /// Launch an extension's process whose standard streams are a channel:
@@ -695,12 +729,15 @@ impl ProcessSupervisor {
         &self,
         launch: Launch<'_>,
     ) -> CapabilityResult<crate::background::Channelled> {
-        self.start_channel(launch).await
+        // An extension's own process runs no person's build: its sandbox
+        // binds no toolchain ("a command or a kernel").
+        self.start_channel(launch, false).await
     }
 
     async fn start_channel(
         &self,
         mut launch: Launch<'_>,
+        toolchain: bool,
     ) -> CapabilityResult<crate::background::Channelled> {
         let context = launch.context;
         // Boxed: a launch's future is held inside a turn's, polled deep in
@@ -715,6 +752,7 @@ impl ProcessSupervisor {
             &launch.extensions,
             &launch.protection,
             &launch.elevated,
+            toolchain,
         ))
         .await?;
         if let Err(error) = self.dispatch(&mut launch, process_id) {
@@ -800,6 +838,7 @@ impl ProcessSupervisor {
             egress: None,
             masks: None,
             landlock: self.landlock_step(),
+            toolchain: None,
         };
         let prepared = match self.backend.prepare(&spec, &bindings).await {
             Ok(prepared) => prepared,
@@ -1126,6 +1165,7 @@ impl ProcessSupervisor {
         extensions: &[ExtensionMount],
         protection: &crate::protected::Protection,
         elevated: &Elevated,
+        toolchain: bool,
     ) -> CapabilityResult<(
         crate::sandbox::PreparedSandbox,
         ProcessId,
@@ -1144,6 +1184,17 @@ impl ProcessSupervisor {
             .map(|(reference, _)| reference.clone())
             .collect();
         spec = crate::sandbox::with_gateway(spec, &elevated.destinations, &self.layout);
+        // The person's toolchain, for a command's or a kernel's sandbox:
+        // each folder judged again and walked for its secrets, and the
+        // build cache.
+        let placed = if toolchain {
+            self.place_toolchain(protection).await
+        } else {
+            None
+        };
+        if let Some(placed) = &placed {
+            spec = crate::sandbox::with_toolchain(spec, placed);
+        }
         // The identity its own grants were minted for, when it asked for
         // any; a process granted network always did.
         let gateway_process = (!elevated.destinations.is_empty()).then(|| {
@@ -1189,22 +1240,19 @@ impl ProcessSupervisor {
                 }
             }
         };
-        let mut masks = None;
-        if let Some(launch) = &launch {
-            let (protected, written) = self.protect(spec, launch);
-            spec = protected;
-            match written {
-                Ok(written) => masks = written,
-                Err(refusal) => {
-                    // Nothing to mask with: refused rather than run with a
-                    // secret path readable.
-                    self.denied(context, &refusal, base_digest);
-                    return Err(CapabilityError::SandboxDenied {
-                        reason: refusal.reason,
-                    });
-                }
+        let (protected, written) = self.protect(spec, launch.as_ref(), placed.as_ref());
+        spec = protected;
+        let masks = match written {
+            Ok(written) => written,
+            Err(refusal) => {
+                // Nothing to mask with: refused rather than run with a
+                // secret path readable.
+                self.denied(context, &refusal, base_digest);
+                return Err(CapabilityError::SandboxDenied {
+                    reason: refusal.reason,
+                });
             }
-        }
+        };
         if python_runtime.is_some() {
             spec = crate::sandbox::with_python_runtime(spec);
         }
@@ -1264,6 +1312,9 @@ impl ProcessSupervisor {
                 .map(|(gateway, host)| gateway.binding(host)),
             masks,
             landlock: self.landlock_step(),
+            toolchain: placed
+                .as_ref()
+                .map(crate::sandbox::toolchain::Placed::binding),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {
@@ -1373,17 +1424,25 @@ impl ProcessSupervisor {
     fn protect(
         &self,
         spec: oath_core::sandbox::SandboxSpec,
-        launch: &crate::protected::ProtectedLaunch,
+        launch: Option<&crate::protected::ProtectedLaunch>,
+        placed: Option<&crate::sandbox::toolchain::Placed>,
     ) -> (
         oath_core::sandbox::SandboxSpec,
         Result<Option<crate::sandbox::MaskFiles>, SandboxRefusal>,
     ) {
-        let spec =
-            crate::sandbox::with_masked(crate::sandbox::with_protected(spec, launch), launch);
-        if launch.masked().is_empty() {
+        let spec = match launch {
+            Some(launch) => {
+                crate::sandbox::with_masked(crate::sandbox::with_protected(spec, launch), launch)
+            }
+            None => spec,
+        };
+        // A workspace's masks and a toolchain folder's are written alike,
+        // each by its target.
+        let masks = crate::sandbox::toolchain::mask_targets(launch, placed);
+        if masks.is_empty() {
             return (spec, Ok(None));
         }
-        let written = crate::sandbox::MaskFiles::write(launch, self.masks.as_deref())
+        let written = crate::sandbox::MaskFiles::write_targets(&masks, self.masks.as_deref())
             .map(Some)
             .map_err(|error| SandboxRefusal {
                 reason: oath_core::sandbox::SandboxDenialReason::BackendFailed,

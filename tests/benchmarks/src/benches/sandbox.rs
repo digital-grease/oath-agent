@@ -176,6 +176,7 @@ async fn preparations(world: &World, runs: usize) -> BenchResult<Vec<Duration>> 
         egress: None,
         masks: None,
         landlock: None,
+        toolchain: None,
     };
     let mut samples = Vec::with_capacity(runs);
     for _ in 0..runs {

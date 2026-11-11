@@ -100,20 +100,61 @@ pub struct ShellOutcome {
     /// stops advancing, so the position handed back on the next attach is still
     /// *before* the gap replay can close it.
     pub incomplete: bool,
+    /// The position just before the latest prompt of [`Self::session_id`]
+    /// the shell saw: where a later recap replays from, so it reads the
+    /// last exchange rather than the whole history. Kept as [`Self::cursor`]
+    /// is, beside the client.
+    pub recap_from: Option<EventCursor>,
 }
+
+/// How many lines a recap of the last exchange shows.
+///
+/// **Provisional**: twenty lines show a prompt and the start of a long answer
+/// on one screen, leaving the rest of it for the person to scroll to with
+/// `--from-start`.
+pub const RECAP_LINES: usize = 20;
 
 /// The presentation client.
 #[derive(Debug)]
 pub struct Shell {
     client: Arc<Client>,
     session_id: SessionId,
+    /// A prompt to send as the shell attaches, as if typed: the first
+    /// prompt of a session made by it.
+    first_prompt: Option<String>,
+    /// Whether the shell recaps the session's last exchange from what it
+    /// replays rather than showing the replay.
+    recap: bool,
 }
 
 impl Shell {
     /// A shell over an established connection.
     #[must_use]
     pub const fn new(client: Arc<Client>, session_id: SessionId) -> Self {
-        Self { client, session_id }
+        Self {
+            client,
+            session_id,
+            first_prompt: None,
+            recap: false,
+        }
+    }
+
+    /// The same shell, sending `prompt` as it attaches, as if the person
+    /// typed it: a session's first prompt, which made it.
+    #[must_use]
+    pub fn with_first_prompt(mut self, prompt: String) -> Self {
+        self.first_prompt = Some(prompt);
+        self
+    }
+
+    /// The same shell, opening the session with a recap: what it replays
+    /// before it is caught up is not shown, but the last exchange in it,
+    /// the latest prompt and the answers its root agent gave, bounded to
+    /// [`RECAP_LINES`].
+    #[must_use]
+    pub const fn recapping(mut self) -> Self {
+        self.recap = true;
+        self
     }
 
     /// Attach, then render events and send what is typed until input ends.
@@ -150,7 +191,12 @@ impl Shell {
             events_seen: 0,
             prompts_sent: 0,
             incomplete: false,
+            recap_from: None,
         };
+        // A recap's frames, held until the replay is caught up, and the root
+        // agent whose answers it shows.
+        let mut recapping = self.recap.then(Vec::<EventFrame>::new);
+        let mut root_agent = None;
         // The integration whose sign-in the session last showed waiting,
         // which `:signin` and `:decline` name when the person names none.
         let mut waiting_sign_in: Option<ExtensionId> = None;
@@ -162,6 +208,12 @@ impl Shell {
             std::collections::HashMap::new();
         if let Response::SessionAttach(result) = attached {
             folder.clone_from(&result.snapshot.session.workspace);
+            root_agent = result
+                .snapshot
+                .agents
+                .iter()
+                .find(|agent| agent.parent_agent_id.is_none())
+                .map(|agent| agent.agent_id);
             waiting_sign_in = result
                 .snapshot
                 .pending_sign_ins
@@ -175,6 +227,9 @@ impl Shell {
                 renderer.line("(history could not be replayed from the saved position)");
             }
             if !result.replay_available {
+                // Nothing replayed, nothing to recap from: the line above
+                // said why.
+                recapping = None;
                 // The client's saved position is no longer usable, so the
                 // snapshot's is where this run continues from. When replay *was*
                 // satisfiable the saved position stands, and the replayed frames
@@ -205,6 +260,16 @@ impl Shell {
         // shell while one is outstanding: the person asked for something, and
         // the events it produces are what they asked to see.
         let mut awaiting = 0u64;
+        // The prompt that made the session, sent as if typed.
+        if let Some(prompt) = self.first_prompt.clone() {
+            match send_prompt(&self.client, session_id, prompt, &sent_tx) {
+                Ok(()) => {
+                    outcome.prompts_sent += 1;
+                    awaiting += 1;
+                }
+                Err(why) => renderer.line(&format!("(not sent: {why})")),
+            }
+        }
 
         loop {
             tokio::select! {
@@ -238,6 +303,33 @@ impl Shell {
                                  the position is held before the gap, so reattaching \
                                  replays what is missing)",
                             );
+                        }
+                        // Where a later recap replays from: just before
+                        // the latest prompt seen.
+                        if frame.cursor.is_some()
+                            && frame.session_id == Some(session_id)
+                            && frame.event.as_str() == "session.user_message.received"
+                        {
+                            outcome.recap_from = outcome.cursor.or(Some(EventCursor::BEGINNING));
+                        }
+                        // A recap's replay, held until it is caught up and
+                        // then shown as its last exchange.
+                        if mine && let Some(held) = recapping.as_mut() {
+                            if frame.event.as_str() == "session.caught_up" {
+                                for line in recap_lines(held, root_agent) {
+                                    renderer.line(&line);
+                                }
+                                recapping = None;
+                            } else if let Some(cursor) = frame.cursor
+                                && frame.session_id == Some(session_id)
+                            {
+                                if !outcome.incomplete {
+                                    outcome.cursor = Some(cursor);
+                                }
+                                outcome.events_seen += 1;
+                                held.push(frame);
+                                continue;
+                            }
                         }
                         // A span's restore point, shown as the shell says it
                         // rather than as its line.
@@ -325,6 +417,8 @@ impl Shell {
                                     renderer.line(&attached_elsewhere(session_id, continues, redo));
                                     session_id = continues;
                                     outcome.session_id = continues;
+                                    // A position in the history left.
+                                    outcome.recap_from = None;
                                     folder.clone_from(&result.snapshot.session.workspace);
                                     waiting_sign_in = result
                                         .snapshot
@@ -496,6 +590,19 @@ impl Shell {
                             });
                             continue;
                         }
+                        // The folder's sessions.
+                        if line == ":sessions" {
+                            let client = Arc::clone(&self.client);
+                            let said = said_tx.clone();
+                            let here = folder.clone();
+                            tokio::spawn(async move {
+                                let lines =
+                                    folder_sessions(&client, here.as_deref(), Some(session_id))
+                                        .await;
+                                let _ = said.send(lines).await;
+                            });
+                            continue;
+                        }
                         // The prompts the host's integrations offer.
                         if line == ":prompts" {
                             let client = Arc::clone(&self.client);
@@ -508,34 +615,13 @@ impl Shell {
                         // An MCP prompt the person invokes, with their words
                         // after `--`; a command that cannot be read is not
                         // sent at all.
-                        let (text, integration_prompt) =
-                            match oath_protocol::prompt_command::parse(&line) {
-                                Some(Ok((invoked, words))) => (words, Some(invoked)),
-                                Some(Err(why)) => {
-                                    renderer.line(&format!("(not sent: {why})"));
-                                    continue;
-                                }
-                                None => (line, None),
-                            };
-                        outcome.prompts_sent += 1;
-                        awaiting += 1;
-                        // Sent from its own task so the session keeps rendering
-                        // while the turn runs.
-                        let client = Arc::clone(&self.client);
-                        let sent = sent_tx.clone();
-                        tokio::spawn(async move {
-                            let call = client
-                                .call(Request::SessionPrompt(SessionPromptParams {
-                                    session_id,
-                                    text,
-                                    attachments: Vec::new(),
-                                    integration_prompt,
-                                }))
-                                .await;
-                            let _ = sent
-                                .send(call.map(|_| ()).map_err(|error| error.to_string()))
-                                .await;
-                        });
+                        match send_prompt(&self.client, session_id, line, &sent_tx) {
+                            Ok(()) => {
+                                outcome.prompts_sent += 1;
+                                awaiting += 1;
+                            }
+                            Err(why) => renderer.line(&format!("(not sent: {why})")),
+                        }
                     }
                     None => {
                         // End of input is a person leaving, not a session
@@ -558,6 +644,127 @@ impl Shell {
             .await;
         Ok(outcome)
     }
+}
+
+/// What the shell says when a person types a command before the session
+/// their first prompt makes exists.
+pub const NO_SESSION_YET: &str = "(there is no session here yet: your first prompt starts one; \
+                                  `:sessions` lists this folder's and `:quit` leaves)";
+
+/// Read `input` until the person's first prompt, before any session
+/// exists, so that a shell opened and closed records nothing: `None` when they
+/// leave first, by `:quit` or the input's end. `:sessions` lists the folder's
+/// sessions; any other command is answered that there is no session yet. What
+/// follows the prompt stays in `input` for the shell.
+///
+/// # Errors
+///
+/// [`ShellError::Input`] when the input cannot be read.
+pub async fn first_prompt<I, R>(
+    client: &Client,
+    folder: &str,
+    input: &mut tokio::io::BufReader<I>,
+    renderer: &mut R,
+) -> Result<Option<String>, ShellError>
+where
+    I: tokio::io::AsyncRead + Unpin + Send,
+    R: Renderer,
+{
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line).await? == 0 {
+            return Ok(None);
+        }
+        let line = line.trim();
+        match line {
+            "" => {}
+            ":quit" | ":q" => return Ok(None),
+            ":sessions" => {
+                for said in folder_sessions(client, Some(folder), None).await {
+                    renderer.line(&said);
+                }
+            }
+            command if command.starts_with(':') => renderer.line(NO_SESSION_YET),
+            prompt => return Ok(Some(prompt.to_owned())),
+        }
+    }
+}
+
+/// The sessions of `folder`, as a listing's lines, the one the shell is
+/// attached to marked.
+async fn folder_sessions(
+    client: &Client,
+    folder: Option<&str>,
+    current: Option<SessionId>,
+) -> Vec<String> {
+    let Some(folder) = folder else {
+        return vec!["(this session works in no folder of this host)".to_owned()];
+    };
+    let listed = client
+        .call(Request::SessionList(
+            oath_protocol::command::SessionListParams {
+                workspace: Some(folder.to_owned()),
+                ..oath_protocol::command::SessionListParams::default()
+            },
+        ))
+        .await;
+    let sessions = match listed {
+        Ok(Response::SessionList(result)) => result.sessions,
+        Ok(_) => return vec!["(the host answered something else)".to_owned()],
+        Err(error) => return vec![format!("(refused: {})", said_by_host(&error))],
+    };
+    if sessions.is_empty() {
+        return vec![format!(
+            "(no session in {} yet)",
+            oath_core::text::reveal(folder)
+        )];
+    }
+    let mut lines = vec![format!(
+        "Sessions in {}, newest first; `oath <id>` opens one:",
+        oath_core::text::reveal(folder)
+    )];
+    for session in &sessions {
+        let mark = if Some(session.session_id) == current {
+            "* "
+        } else {
+            "  "
+        };
+        lines.push(format!("{mark}{}", crate::render::session_line(session)));
+    }
+    lines
+}
+
+/// Send `line` to the session as a prompt, from its own task so the
+/// session keeps rendering while the turn runs, its answer told on `sent`:
+/// an MCP prompt the person invokes when it reads as one, with their words
+/// after `--`, and nothing sent, saying why, for one that cannot be read.
+fn send_prompt(
+    client: &Arc<Client>,
+    session_id: SessionId,
+    line: String,
+    sent: &tokio::sync::mpsc::Sender<Result<(), String>>,
+) -> Result<(), String> {
+    let (text, integration_prompt) = match oath_protocol::prompt_command::parse(&line) {
+        Some(Ok((invoked, words))) => (words, Some(invoked)),
+        Some(Err(why)) => return Err(why),
+        None => (line, None),
+    };
+    let client = Arc::clone(client);
+    let sent = sent.clone();
+    tokio::spawn(async move {
+        let call = client
+            .call(Request::SessionPrompt(SessionPromptParams {
+                session_id,
+                text,
+                attachments: Vec::new(),
+                integration_prompt,
+            }))
+            .await;
+        let _ = sent
+            .send(call.map(|_| ()).map_err(|error| error.to_string()))
+            .await;
+    });
+    Ok(())
 }
 
 /// The prompts the host's integrations that take part offer, as lines of
@@ -779,6 +986,51 @@ impl Spans {
 
 /// Show `frame`: as its span says, when it is a span's restore point, and
 /// as the renderer reads it otherwise.
+/// The recap of a session's last exchange from the frames replayed
+/// before it was caught up: its latest prompt, and the answers its root agent
+/// gave after it, as the shell shows each, bounded to [`RECAP_LINES`], the
+/// prompt's first line kept and the end of the answers before the rest. Nothing
+/// for a session with no prompt.
+fn recap_lines(frames: &[EventFrame], root_agent: Option<oath_core::ids::AgentId>) -> Vec<String> {
+    let Some(start) = frames
+        .iter()
+        .rposition(|frame| frame.event.as_str() == "session.user_message.received")
+    else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = frames[start..]
+        .iter()
+        .enumerate()
+        .filter(|(at, frame)| {
+            *at == 0
+                || (frame.event.as_str() == "session.assistant_message.completed"
+                    && frame.agent_id.is_none_or(|agent| Some(agent) == root_agent))
+        })
+        .flat_map(|(_, frame)| {
+            crate::render::describe(frame)
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if lines.len() > RECAP_LINES {
+        // The prompt's first line, a line saying what is left out, and the
+        // end: RECAP_LINES in all.
+        let tail = lines.split_off(lines.len() - (RECAP_LINES - 2));
+        let left_out = lines.len() - 1;
+        lines.truncate(1);
+        lines.push(format!(
+            "(… {left_out} more lines of this exchange; `oath session attach --from-start` \
+             replays the session whole)"
+        ));
+        lines.extend(tail);
+    }
+    if !lines.is_empty() {
+        lines.insert(0, "(the last exchange)".to_owned());
+    }
+    lines
+}
+
 fn present<R: Renderer>(renderer: &mut R, frame: &EventFrame, span: Option<&Span>) {
     match span {
         Some(span) => {
@@ -1384,6 +1636,54 @@ mod tests {
             recorded_at: None,
             data,
         }
+    }
+
+    // A recap shows the latest prompt and its root agent's answers alone, never
+    // an earlier exchange or a child's words, bounded to RECAP_LINES beneath
+    // its heading with the prompt's first line kept and the answer's end.
+    #[test]
+    fn a_recap_shows_the_last_exchange_alone_within_its_bound() {
+        let root = oath_core::ids::AgentId::generate();
+        let child = oath_core::ids::AgentId::generate();
+        let said = |event: &str, text: &str, agent: Option<oath_core::ids::AgentId>| {
+            let mut frame = span_frame(event, serde_json::json!({ "content": { "text": text } }));
+            frame.agent_id = agent;
+            frame
+        };
+        let answer: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+        let frames = [
+            said("session.user_message.received", "an earlier prompt", None),
+            said(
+                "session.assistant_message.completed",
+                "an earlier answer",
+                Some(root),
+            ),
+            said("session.user_message.received", "the latest prompt", None),
+            span_frame("turn.started", serde_json::json!({})),
+            said(
+                "session.assistant_message.completed",
+                "a child's words",
+                Some(child),
+            ),
+            said(
+                "session.assistant_message.completed",
+                &answer.join("\n"),
+                Some(root),
+            ),
+        ];
+        let recap = recap_lines(&frames, Some(root));
+        assert_eq!(recap.len(), RECAP_LINES + 1, "{recap:#?}");
+        assert_eq!(recap[0], "(the last exchange)");
+        assert_eq!(recap[1], "> the latest prompt");
+        assert!(recap[2].contains("12 more lines"), "{recap:#?}");
+        assert_eq!(recap[RECAP_LINES], "line 30");
+        let all = recap.join("\n");
+        assert!(!all.contains("earlier") && !all.contains("child"), "{all}");
+        assert!(!all.contains("turn.started"), "{all}");
+
+        let short = recap_lines(&frames[..4], Some(root));
+        assert_eq!(short, ["(the last exchange)", "> the latest prompt"]);
+        assert!(recap_lines(&frames[3..4], Some(root)).is_empty());
     }
 
     // A turn's span closing having changed paths says how many, and `:undo`;

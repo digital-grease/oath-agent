@@ -339,14 +339,26 @@
 //! disappeared since by its bytes; nothing is reloaded. [`HostExecutable`] is the host's own executable, opened at
 //! its start, which its sandboxes bind from that descriptor and never its path; [`scrub_handed_out`] keeps every
 //! credential its resolver handed out out of its log; and [`log_in_data_for_tests`] puts a test's daemon's log under
-//! its data directory, in a build with `test-in-process` alone.
+//! its data directory, in a build with `test-in-process` alone. Since the fixes after that unit, a provider's failure
+//! is scrubbed of the same values where the runtime takes it from an adapter, a turn's call and a probe's run, so a
+//! key a provider echoes reaches no turn's ending, attempt or outcome, no child's end, no probe's words and nothing a
+//! client is told; the patterns the secret gate knows were applied as the failure was built, in `oath-inference`.
 //!
 //! # The machine, for doctor
 //!
 //! [`doctor::environment`] is `oath doctor`'s half that runs beside a serving daemon as well, writing nothing:
 //! bubblewrap, user namespaces, the cgroup, `prlimit`, `uv`, the keyring and the socket's path, each a finding with
 //! its consequence and its fix, through a [`doctor::environment::Machine`] a test lays out under a temporary root;
-//! each declared deployment's listing with `--deployments`; and a program's `--version` in a sandbox with `--run`.
+//! each declared deployment's listing with `--deployments`; and a program's `--version` in a sandbox with `--run`,
+//! the person's toolchain laid over it, which also reports the build cache's size, `build_cache_size`.
+//!
+//! # The person's toolchain
+//!
+//! `[sandbox]` is read beside the daily settings, from the system's and the person's `config.toml` alone
+//! ([`settings::parse_sandbox`], [`settings::SandboxSettings`]); a host built for a person is told it
+//! ([`ToolchainConfig`], [`RuntimeConfig::with_toolchain`]), judges it once at its start and lays it over each
+//! sandbox that runs a command or a kernel, through its supervisor; the build cache is among the directories no
+//! session works in ([`roots::reserved_for`]).
 //!
 //! # Restore points
 //!
@@ -502,8 +514,13 @@ pub mod workspaces;
 pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret};
 pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};
 pub use config::{
-    DeclaredModels, EmbeddingConfig, ModelSource, PlanIssuer, RuntimeConfig, tool_capabilities,
+    DeclaredModels, EmbeddingConfig, ModelSource, PlanIssuer, RuntimeConfig, ToolchainConfig,
+    tool_capabilities,
 };
+/// The person's toolchain as a host judges it at its start, re-exported so the
+/// command line's doctor lays it over `--run`'s sandbox through this crate
+/// alone.
+pub use oath_execution::sandbox::toolchain::Toolchain;
 /// What a host needs to configure a live deployment, re-exported so a host
 /// application configures one without depending on the inference crate.
 pub mod live {

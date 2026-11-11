@@ -585,6 +585,10 @@ pub enum WalkRefusal {
     /// The workspace could not be read.
     #[error("the workspace could not be walked: {0}")]
     Io(String),
+    /// A toolchain folder's walk passed its bound before it was whole: what it
+    /// passed, in the person's terms.
+    #[error("{0}")]
+    Bounded(String),
 }
 
 /// The longest path, relative to a workspace's root, of a directory the
@@ -709,6 +713,11 @@ struct Frame {
 /// name it.
 type Channel = (String, bool);
 
+/// What a launch's walk found: its protected and secret paths, its
+/// channels, and, for a toolchain folder's, each directory it listed by its
+/// change time.
+type LaunchPaths = (Vec<FoundPath>, Vec<Channel>, Vec<DirectoryStamp>);
+
 /// What a walk afterwards does with each protected path it finds: moves it
 /// aside, at once, from the handle of the directory holding it.
 struct Mover<'a> {
@@ -762,6 +771,106 @@ struct Walk<'a> {
     /// At launch: each socket and FIFO found, to be masked, by path, with
     /// whether a spec can name it.
     channels: Vec<Channel>,
+    /// For a toolchain folder's walk alone: its bound, and each directory
+    /// it listed, by its change time. `None` for every workspace's walk, which
+    /// no bound stops.
+    budget: Option<Budget>,
+}
+
+/// What a toolchain folder's walk may still cost, and what it has listed.
+struct Budget {
+    /// The entries it may still list.
+    left: u64,
+    /// When it must be done.
+    deadline: std::time::Instant,
+    /// Its bounds, for the refusal's words.
+    bounds: crate::isolation::walk::Bounds,
+    /// Each directory listed, in the order listed.
+    stamps: Vec<DirectoryStamp>,
+}
+
+/// One directory a toolchain folder's walk listed, by its path relative to
+/// the folder and what its change time was: an entry made, removed or
+/// renamed in it changes it, so a kept walk whose every directory still
+/// has its stamp holds for the folder as it is now (**Provisional**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryStamp {
+    /// Its path relative to the folder, empty for the folder itself.
+    pub relative: PathBuf,
+    /// Its device and inode.
+    pub identity: (u64, u64),
+    /// Its change time, seconds and nanoseconds.
+    pub changed: (i64, i64),
+}
+
+impl DirectoryStamp {
+    #[allow(clippy::useless_conversion)]
+    pub(crate) fn of(relative: PathBuf, stat: &rustix::fs::Stat) -> Self {
+        Self {
+            relative,
+            identity: identity(stat),
+            changed: (
+                i64::from(stat.st_ctime),
+                i64::try_from(stat.st_ctime_nsec).unwrap_or(i64::MAX),
+            ),
+        }
+    }
+
+    /// Whether the directory at `relative` in `root` is still this one,
+    /// with this change time, judged without following a link at its end.
+    #[must_use]
+    pub fn holds_under(&self, root: &Path) -> bool {
+        let path = if self.relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&self.relative)
+        };
+        rustix::fs::lstat(&path).is_ok_and(|stat| {
+            FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                && Self::of(self.relative.clone(), &stat) == *self
+        })
+    }
+}
+
+impl Budget {
+    fn new(bounds: crate::isolation::walk::Bounds) -> Self {
+        Self {
+            left: bounds.entries,
+            deadline: std::time::Instant::now() + bounds.time,
+            bounds,
+            stamps: Vec::new(),
+        }
+    }
+
+    /// Charge one directory's listing of `entries`, stamping it, or refuse
+    /// once the walk passes its bound.
+    fn charge(
+        &mut self,
+        relative: PathBuf,
+        fd: &OwnedFd,
+        entries: usize,
+    ) -> Result<(), WalkRefusal> {
+        let stat = rustix::fs::fstat(fd)
+            .map_err(|e| WalkRefusal::Io(std::io::Error::from(e).to_string()))?;
+        self.stamps.push(DirectoryStamp::of(relative, &stat));
+        let entries = u64::try_from(entries).unwrap_or(u64::MAX);
+        if entries > self.left {
+            return Err(WalkRefusal::Bounded(format!(
+                "it holds more than {} entries, the most a toolchain folder's walk lists; \
+                 declare the folders within it a sandbox needs instead",
+                self.bounds.entries
+            )));
+        }
+        self.left -= entries;
+        if std::time::Instant::now() >= self.deadline {
+            return Err(WalkRefusal::Bounded(format!(
+                "its walk took longer than {} seconds, the most a toolchain folder's walk \
+                 takes; declare the folders within it a sandbox needs instead",
+                self.bounds.time.as_secs()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Walk<'a> {
@@ -873,6 +982,19 @@ impl<'a> Walk<'a> {
                 return self.fail(refusal);
             }
         };
+        // A toolchain folder's walk is bounded, each directory it lists
+        // stamped.
+        if let Some(budget) = &mut self.budget {
+            let relative: PathBuf = self
+                .frames
+                .iter()
+                .skip(1)
+                .map(|f| f.name.as_os_str())
+                .collect();
+            let top = self.frames.last().expect("a directory on top");
+            let fd = top.fd.as_ref().expect("the top directory is held");
+            budget.charge(relative, fd, entries.len())?;
+        }
         // Only a writable mount's, outside a directory bound read-only
         // already, is protected.
         let protects = self.writable && !self.frames.last().is_some_and(|f| f.bound);
@@ -2101,7 +2223,8 @@ fn launch_paths(
     root: &Path,
     rules: &Rules,
     writable: bool,
-) -> Result<(Vec<FoundPath>, Vec<Channel>), WalkRefusal> {
+    bounds: Option<crate::isolation::walk::Bounds>,
+) -> Result<LaunchPaths, WalkRefusal> {
     let walk = |aliases: Option<std::collections::HashSet<(u64, u64)>>| {
         let mut walk = Walk {
             rules,
@@ -2116,10 +2239,14 @@ fn launch_paths(
             aliases,
             judge: crate::secret_paths::SecretJudge::new(Arc::clone(&rules.secrets)),
             channels: Vec::new(),
+            budget: bounds.map(Budget::new),
         };
-        walk.run(root).map(|()| (walk.found, walk.channels))
+        walk.run(root).map(|()| {
+            let stamps = walk.budget.map(|b| b.stamps).unwrap_or_default();
+            (walk.found, walk.channels, stamps)
+        })
     };
-    let (mut found, channels) = walk(None)?;
+    let (mut found, channels, stamps) = walk(None)?;
     let linked: std::collections::HashSet<(u64, u64)> = found
         .iter()
         .filter(|f| f.kind == ProtectedPathKind::Secret && f.file_type == FoundType::File)
@@ -2147,7 +2274,7 @@ fn launch_paths(
         }
     }
     found.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok((found, channels))
+    Ok((found, channels, stamps))
 }
 
 /// Walk `launch`'s workspace afterwards and move aside each protected path
@@ -2197,6 +2324,7 @@ fn after_walk(
         aliases: None,
         judge: crate::secret_paths::SecretJudge::new(Arc::default()),
         channels: Vec::new(),
+        budget: None,
     };
     if let Err(refusal) = walk.run(&launch.root) {
         tracing::warn!(process = %process_id, %refusal,
@@ -2381,7 +2509,31 @@ pub fn launch_walk(
     writable: bool,
 ) -> Result<ProtectedLaunch, WalkRefusal> {
     let rules = protection.rules(context);
-    let (found, channels) = launch_paths(root, &rules, writable)?;
+    let (found, channels, _) = launch_paths(root, &rules, writable, None)?;
+    let (masked, bound) = masks_of(found, channels)?;
+    Ok(ProtectedLaunch {
+        root: root.to_path_buf(),
+        rules,
+        bound: bound
+            .into_iter()
+            .map(|found| Bound {
+                relative: found.relative,
+                kind: Some(found.kind),
+                identity: Some(found.identity),
+            })
+            .collect(),
+        masked,
+        writable,
+    })
+}
+
+/// What a launch's walk found, as the masks it lays and the paths it binds
+/// read-only, or why the sandbox is refused: a protected path that is a
+/// link, one whose name is not UTF-8, or more than [`MAX_BOUND_PATHS`].
+fn masks_of(
+    found: Vec<FoundPath>,
+    channels: Vec<Channel>,
+) -> Result<(Vec<Mask>, Vec<FoundPath>), WalkRefusal> {
     if let Some(link) = found.iter().find(|f| f.file_type == FoundType::Link) {
         return Err(WalkRefusal::Link(link.relative.clone()));
     }
@@ -2410,20 +2562,71 @@ pub fn launch_walk(
         }))
         .collect();
     masked.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(ProtectedLaunch {
-        root: root.to_path_buf(),
-        rules,
-        bound: bound
-            .into_iter()
-            .map(|found| Bound {
-                relative: found.relative,
-                kind: Some(found.kind),
-                identity: Some(found.identity),
-            })
-            .collect(),
-        masked,
-        writable,
-    })
+    Ok((masked, bound))
+}
+
+/// What a toolchain folder's walk found: the masks a sandbox binding it
+/// lays, each relative to the folder, and each directory it listed by its
+/// change time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainWalk {
+    masked: Vec<Mask>,
+    stamps: Vec<DirectoryStamp>,
+}
+
+impl ToolchainWalk {
+    /// The paths to mask, relative to the folder, in path order.
+    #[must_use]
+    pub fn masked(&self) -> &[Mask] {
+        &self.masked
+    }
+
+    /// Each directory listed, by its change time.
+    #[must_use]
+    pub fn stamps(&self) -> &[DirectoryStamp] {
+        &self.stamps
+    }
+
+    /// Whether the walk still holds for the folder at `root`: every
+    /// directory it listed is still there, the same directory, with the
+    /// same change time, so no entry was made, removed or renamed in any. A
+    /// file changed in place changes no directory's: a folder's cargo
+    /// configuration is judged at each launch for that reason
+    /// ([`crate::secret_paths::judge_cargo_config`]).
+    #[must_use]
+    pub fn holds_under(&self, root: &Path) -> bool {
+        !self.stamps.is_empty() && self.stamps.iter().all(|stamp| stamp.holds_under(root))
+    }
+}
+
+/// Walk a toolchain folder at `root` a person declared, as a read-only
+/// workspace's launch walk does: through directory handles, following no link,
+/// every secret path `secrets` names, by the built-in globs and the person's
+/// `secret_paths`, and every socket and FIFO found to be masked, a
+/// `.git/config` holding a credential among them as its redacted copy; nothing
+/// is granted, since no grant names a path in a toolchain folder. Bounded as
+/// the host's walks are, `bounds`, every directory listed stamped, so the walk
+/// is kept and made again only when one changes.
+///
+/// # Errors
+///
+/// As [`launch_walk`]'s, and [`WalkRefusal::Bounded`] past `bounds`.
+pub fn toolchain_walk(
+    root: &Path,
+    secrets: Arc<crate::secret_paths::SecretRules>,
+    bounds: crate::isolation::walk::Bounds,
+) -> Result<ToolchainWalk, WalkRefusal> {
+    let rules = Rules {
+        globs: Arc::new(Vec::new()),
+        broker: None,
+        context: None,
+        secrets,
+        reading: Vec::new(),
+        editors: false,
+    };
+    let (found, channels, stamps) = launch_paths(root, &rules, false, Some(bounds))?;
+    let (masked, _) = masks_of(found, channels)?;
+    Ok(ToolchainWalk { masked, stamps })
 }
 
 /// Where the host keeps what it quarantines: `<data>/quarantine`, or, for a

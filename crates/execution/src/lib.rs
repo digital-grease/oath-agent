@@ -151,17 +151,24 @@
 //! read. A local MCP server's or an executable skill's runner's launch holds what its declaration was granted the same way
 //! ([`capability::process::authorize_launch`], [`ProcessSupervisor::start_extension`]). Nothing is stubbed permissively: warns
 //! against "an unsandboxed shortcut", and a host that cannot build a sandbox, or the gateway or the authority a process needs,
-//! runs no process at all. So the backend refuses a spec naming a person's toolchain or build cache, `RESTRICTION_UNAVAILABLE`,
-//! places both, and the host's resolver refuses a binding's protected key file until its fourth reads one. 's
-//! [`sandbox::environment`] asks again, on its own, what the backend asks before every launch, so `oath doctor` can say which
-//! part is missing: bubblewrap, its shell and `prlimit` in the system directories under a given root, the host's delegated
-//! cgroup, the kernel's settings for user namespaces, and a trivial sandbox, the backend's own probe, its failure told apart as
-//! a refused user namespace; and runs a named program's `--version` in the narrowest sandbox for `oath doctor --run`. It
-//! launches only through the backend, so nothing it runs is less confined than any process. Its sixth binds the host's own
-//! executable, the Landlock step and the egress forwarder, from the descriptor the host opened at its start
-//! ([`sandbox::executable`]), never its path, so a sandbox runs the build the host is or none: a launch needing one whose name
-//! bubblewrap cannot resolve, replaced or removed on disk, is refused with the reason; and the resolver keeps each value it
-//! hands out for the host's log to scrub ([`credential::scrub_handed_out`]).
+//! runs no process at all. So the backend refuses a spec naming a person's toolchain or build cache it binds none for,
+//! `RESTRICTION_UNAVAILABLE`, and the host's resolver refused a binding's protected key file read one. Its twelfth places them
+//! ([`sandbox::toolchain`]): the folders a person declares in `[sandbox]` bound read-only into each sandbox that runs a command
+//! or a kernel, under the sandbox's home where they are under the person's, each judged at the host's start and at each launch,
+//! walked for its secret paths by [`protected::toolchain_walk`], the walk kept until a directory it listed changes and bounded
+//! as the host's walks are; a cargo configuration at a folder's top judged by its content,
+//! [`secret_paths::judge_cargo_config`]; `PATH` the person's entries and then the constant; and one writable build cache, never
+//! at or under a workspace mount. And a host keeping copies binds a private copy of its running build once an install renames
+//! another over it, checked against its descriptor's digest ([`sandbox::executable`]). 's [`sandbox::environment`] asks again,
+//! on its own, what the backend asks before every launch, so `oath doctor` can say which part is missing: bubblewrap, its shell
+//! and `prlimit` in the system directories under a given root, the host's delegated cgroup, the kernel's settings for user
+//! namespaces, and a trivial sandbox, the backend's own probe, its failure told apart as a refused user namespace; and runs a
+//! named program's `--version` for `oath doctor --run`, the person's toolchain laid over its sandbox. It launches only through
+//! the backend, so nothing it runs is less confined than any process. Its sixth binds the host's own executable, the Landlock
+//! step and the egress forwarder, from the descriptor the host opened at its start ([`sandbox::executable`]), never its path,
+//! so a sandbox runs the build the host is or none: a launch needing one whose name bubblewrap cannot resolve, replaced or
+//! removed on disk, is refused with the reason; and the resolver keeps each value it hands out for the host's log to scrub
+//! ([`credential::scrub_handed_out`]).
 
 #![forbid(unsafe_code)]
 

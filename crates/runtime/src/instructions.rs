@@ -273,7 +273,8 @@ pub fn load(files: &ConfigFiles) -> Loaded {
                 out.undo = out.undo.with(&values.undo);
                 out.settings = out
                     .settings
-                    .with(&values.memory, &values.grants, &values.shell);
+                    .with(&values.memory, &values.grants, &values.shell)
+                    .with_sandbox(&values.sandbox);
             }
             FileState::SetAside { error, .. } => {
                 out.notices.push(error.clone());
@@ -328,6 +329,8 @@ pub struct ConfigValues {
     pub grants: crate::settings::GrantKeys,
     /// `[shell]`'s keys.
     pub shell: crate::settings::ShellKeys,
+    /// `[sandbox]`'s keys.
+    pub sandbox: crate::settings::SandboxKeys,
 }
 
 impl ConfigValues {
@@ -363,6 +366,7 @@ impl ConfigValues {
             &self.grants,
             &self.shell,
         ));
+        out.extend(crate::settings::sandbox_entries(&self.sandbox));
         out
     }
 }
@@ -397,6 +401,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "memory",
     "grants",
     "shell",
+    "sandbox",
 ];
 
 /// The keys `[undo]` reads.
@@ -524,6 +529,9 @@ pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<ConfigFault>
     }
     if let Some(shell) = table.get("shell") {
         values.shell = crate::settings::parse_shell(shell, &mut notices)?;
+    }
+    if let Some(sandbox) = table.get("sandbox") {
+        values.sandbox = crate::settings::parse_sandbox(sandbox, &mut notices)?;
     }
     if let Some(instructions) = table.get("instructions") {
         values.names = parse_instructions(instructions, &mut notices)?;

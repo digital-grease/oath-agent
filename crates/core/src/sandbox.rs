@@ -111,12 +111,14 @@ pub enum MountSource {
     /// `config.toml`, such as `~/.rustup`, always read-only. Its target is the
     /// declared form's place inside, `~/` mapped to the sandbox's home, so the
     /// spec records the declared form and never the expanded host path. Placed
-    /// from the milestone's; until then a spec naming one is refused.
+    /// since the milestone's, in every sandbox that runs a command or a kernel;
+    /// a spec naming one the host binds none for is refused.
     Toolchain,
     /// The person's build cache, the one writable mount outside a workspace,
     /// at a place under the sandbox's home and never at or under a workspace
     /// mount. Symbolic: where the cache is on the host is not recorded. Placed
-    /// from the milestone's; until then a spec naming one is refused.
+    /// since the milestone's, at `/home/agent/.cache/oath-build`; a spec naming
+    /// one the host binds none for is refused.
     BuildCache,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
@@ -348,6 +350,17 @@ pub struct SandboxSpec {
     /// tests do, so a spec never says what was not done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landlock: Option<LandlockRestriction>,
+    /// The `PATH` entries a person declared for their toolchain, as they
+    /// appear inside the sandbox, in the order given: `PATH` is these and
+    /// then the backend's constant (as amended). Each lies inside one of the
+    /// spec's `TOOLCHAIN` mounts; a value of the person's configuration, never
+    /// of the host's environment.
+    ///
+    /// Empty for every spec recorded and for one whose person declared none,
+    /// whose `PATH` is exactly the constant; left out of the serialization when
+    /// empty, so such a spec reads back with its own digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
 }
 
 impl SandboxSpec {
@@ -536,6 +549,7 @@ mod tests {
             }),
             secrets: Vec::new(),
             landlock: None,
+            path: Vec::new(),
         }
     }
 
@@ -727,6 +741,26 @@ mod tests {
             let read: SandboxSpec = serde_json::from_str(&text).unwrap();
             assert_eq!(read, mounted);
         }
+    }
+
+    #[test]
+    fn a_toolchains_path_entries_are_recorded_and_a_spec_without_them_keeps_its_bytes() {
+        // `PATH` is the person's entries and then the constant, its spec
+        // recording the entries; a spec naming none serializes as before, so
+        // one recorded before reads back with its own digest.
+        let base = completed();
+        let text = String::from_utf8(base.canonical_bytes()).unwrap();
+        assert!(!text.contains(r#""path""#), "{text}");
+        let mut declared = completed();
+        declared.path = vec!["/home/agent/.cargo/bin".into()];
+        assert_ne!(base.canonical_bytes(), declared.canonical_bytes());
+        let text = String::from_utf8(declared.canonical_bytes()).unwrap();
+        assert!(
+            text.ends_with(r#""path":["/home/agent/.cargo/bin"]}"#),
+            "{text}"
+        );
+        let read: SandboxSpec = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, declared);
     }
 
     #[test]

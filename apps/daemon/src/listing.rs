@@ -1,0 +1,129 @@
+//! A person's listing of sessions, the one projection `session.list` and
+//! `oath session list` in process both give.
+//!
+//! Each session is named with its objective, the root task's, which is its
+//! title, and its last activity, the latest of its record's change and its
+//! turns' starts and ends, as `SessionSummary.updated_at`. A session whose
+//! records cannot be read whole is listed all the same, with what could
+//! not be read as `unreadable`, so that one damaged record hides no other;
+//! one whose identity, principal, status or times cannot be read cannot be
+//! named at all, and is left out and logged. Nothing here calls a model:
+//! a session's title is its objective.
+
+use oath_protocol::command::SessionListParams;
+use oath_protocol::dto::SessionSummary;
+use oath_store::repository::{
+    session as session_repo, task as task_repo, workspace as workspace_repo,
+};
+
+use crate::error::{DaemonError, DaemonResult};
+
+/// How many sessions a listing names when its client names no limit.
+///
+/// **Provisional.** Declares `session.list` and gives it no default page size,
+/// and `SessionListParams.limit` is optional. Fifty is a person asking what is
+/// running; a client that wants a different number says so.
+pub const DEFAULT_LIMIT: u32 = 50;
+
+/// The sessions `params` asks for, newest first, as a person's listing
+/// names them (the module's documentation).
+///
+/// A folder named is made absolute and canonical as roots are judged; a
+/// folder no session has worked in, or one that does not exist, lists
+/// none.
+///
+/// # Errors
+///
+/// [`DaemonError::InvalidParams`] for a folder that is not absolute, and
+/// [`DaemonError::Store`] when the listing itself cannot be read; a
+/// session's record that cannot be read is never an error here.
+pub fn sessions(
+    db: &oath_store::Database,
+    params: &SessionListParams,
+) -> DaemonResult<Vec<SessionSummary>> {
+    let reader = &db.reader()?;
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT);
+    let root = match &params.workspace {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err(DaemonError::InvalidParams(
+                    "a workspace path must be absolute".to_owned(),
+                ));
+            }
+            let found = std::fs::canonicalize(&path)
+                .ok()
+                .and_then(|dir| dir.to_str().map(str::to_owned))
+                .map(|dir| workspace_repo::find_root(reader, &dir))
+                .transpose()?
+                .flatten();
+            // A folder no session has worked in, or none at all, has no
+            // root, and so no sessions.
+            match found {
+                Some(root) => Some(root.id),
+                None => return Ok(Vec::new()),
+            }
+        }
+        None => None,
+    };
+    let (listed, left_out) = session_repo::list_tolerating(
+        reader,
+        root,
+        params.principal_id,
+        params.open,
+        params.archived,
+        limit,
+    )?;
+    if left_out > 0 {
+        tracing::warn!(
+            left_out,
+            "sessions whose identity, principal, status or times cannot be read are left out \
+             of a listing"
+        );
+    }
+    // One listed session's summary: its record's projection with its
+    // folder and its objective, its root task's, which is its title; or,
+    // where any of them cannot be read, what can be with why the rest
+    // cannot.
+    let summary = |listed: &session_repo::ListedSession| -> SessionSummary {
+        let read = listed.record.clone().and_then(|session| {
+            let folder = workspace_repo::of_session(reader, session.id)
+                .map_err(|error| error.to_string())?
+                .and_then(|workspace| workspace.host_path);
+            let objective = match session.current_task_id {
+                Some(task_id) => task_repo::get(reader, task_id)
+                    .map_err(|error| error.to_string())?
+                    .map(|task| task.objective),
+                None => None,
+            };
+            Ok((session, folder, objective))
+        });
+        match read {
+            Ok((session, folder, objective)) => {
+                let mut summary = SessionSummary::from_domain(&session).in_workspace(folder);
+                summary.objective = objective;
+                summary.updated_at = listed.last_activity;
+                summary
+            }
+            Err(why) => unreadable(listed, why),
+        }
+    };
+    Ok(listed.iter().map(summary).collect())
+}
+
+/// A session named by what could be read of it, and why the rest could
+/// not.
+fn unreadable(listed: &session_repo::ListedSession, why: String) -> SessionSummary {
+    SessionSummary {
+        session_id: listed.id,
+        principal_id: listed.principal_id,
+        status: listed.status.into(),
+        forked_from: None,
+        forked_at: None,
+        created_at: listed.created_at,
+        updated_at: listed.last_activity,
+        workspace: None,
+        objective: None,
+        unreadable: Some(why),
+    }
+}

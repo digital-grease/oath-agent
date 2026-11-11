@@ -44,5 +44,7 @@ mod secret_paths;
 mod stored_credentials;
 #[cfg(target_os = "linux")]
 mod syscall_filter;
+#[cfg(target_os = "linux")]
+mod toolchain_build;
 mod view_scoped_authority;
 mod workspace_isolation;

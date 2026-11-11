@@ -1750,6 +1750,20 @@ fn a_step_bound_from_its_descriptor_runs_the_hosts_build_and_never_another() {
         }
         other => panic!("a step no longer on disk was launched: {other:?}"),
     }
+
+    // A host keeping copies binds a private copy of its own build, read from
+    // its descriptor, once a rename over its name takes it, and runs its step
+    // from that.
+    let kept = dir.path().join("oath.kept");
+    std::fs::hard_link(&binary, &kept).unwrap();
+    let copies = dir.path().join("state/executables");
+    let held = HostExecutable::opened(&kept).unwrap().copying_into(&copies);
+    std::fs::rename(other("oath.newest"), &kept).unwrap();
+    let shell = Shell::from(exec(run(held)).expect("exec"));
+    assert_eq!(shell.code, Some(0), "{}", shell.out);
+    assert!(shell.out.contains("STEP-THEN-COMMAND"), "{}", shell.out);
+    assert!(!shell.out.contains("OTHER-BUILD"), "{}", shell.out);
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1);
 }
 
 #[test]
@@ -1802,6 +1816,7 @@ fn the_hosts_probe_says_offered_exactly_where_a_sandbox_can_be_restricted() {
         egress: None,
         masks: None,
         landlock: Some(test_landlock_step()),
+        toolchain: None,
     };
     let prepared = runtime().block_on(bubblewrap().prepare(&spec, &bindings));
     match probe() {
@@ -1932,4 +1947,351 @@ fn a_sandbox_binding_the_host_binary_or_the_managed_runtime_changes_neither() {
         "the host's files are as they were"
     );
     assert!(!python.join("oath-planted").exists());
+}
+
+// ── The person's toolchain ─────────────────────────────────────────────────
+//
+// Folders a person declares bound read-only, their secret paths masked and a
+// cargo configuration's credentials taken out, and one writable build cache.
+// The person's home here is the lab's own, never the machine's.
+
+use oath_execution::reserved::ReservedDirectories;
+use oath_execution::sandbox::toolchain::{Toolchain, ToolchainDeclaration};
+
+impl Lab {
+    /// A person's home beside the workspace, with the folders a cargo and
+    /// a rustup keep.
+    fn person(&self) -> PathBuf {
+        let home = self.world.dir.path().join("home/person");
+        for dir in [".cargo/bin", ".cargo/registry", ".rustup/toolchains"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::canonicalize(home).unwrap()
+    }
+
+    fn reserved_for(&self, home: &std::path::Path) -> ReservedDirectories {
+        ReservedDirectories::with_homes([home.to_path_buf()], std::iter::empty::<(PathBuf, &str)>())
+    }
+
+    /// `declared` judged as a host's start judges it, against `home`.
+    fn toolchain(
+        &self,
+        home: &std::path::Path,
+        toolchains: &[&str],
+        path: &[&str],
+        cache: bool,
+    ) -> Arc<Toolchain> {
+        let declared = ToolchainDeclaration {
+            toolchains: toolchains.iter().map(|s| (*s).to_owned()).collect(),
+            path: path.iter().map(|s| (*s).to_owned()).collect(),
+            cache,
+            cache_environment: oath_execution::sandbox::toolchain::DEFAULT_CACHE_ENVIRONMENT
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        Arc::new(Toolchain::judge(
+            &declared,
+            Some(home),
+            &self.reserved_for(home),
+            Some(&self.world.dir.path().join("cache/oath/build-cache")),
+        ))
+    }
+
+    /// Run `script` in a shell whose sandbox binds `toolchain`, or none.
+    fn toolchain_sh(
+        &self,
+        home: &std::path::Path,
+        toolchain: Option<&Arc<Toolchain>>,
+        script: &str,
+    ) -> Shell {
+        let supervisor = ProcessSupervisor::new(
+            Arc::new(bubblewrap()),
+            self.world.writer.clone(),
+            self.world.clock.clone(),
+            Arc::clone(&self.artifacts),
+        )
+        .with_reserved(self.reserved_for(home));
+        let supervisor = match toolchain {
+            Some(toolchain) => supervisor.with_toolchain(Arc::clone(toolchain)),
+            None => supervisor,
+        };
+        let process = LocalProcess::new(
+            WorkspaceRoot::open(&self.workspace).unwrap(),
+            self.broker(FULL),
+            Arc::new(supervisor),
+        );
+        let outcome = runtime()
+            .block_on(process.exec(
+                &self.context(),
+                &ExecRequest {
+                    elevation: Default::default(),
+                    argv: ["sh", "-c", script].map(str::to_owned).to_vec(),
+                    cwd: None,
+                    timeout_ms: Some(30_000),
+                },
+            ))
+            .expect("exec");
+        Shell::from(outcome)
+    }
+}
+
+#[test]
+fn a_toolchain_folder_is_read_only_its_secrets_masked_and_its_links_lead_nowhere() {
+    // Adversarial list: a write into a bound toolchain folder fails;
+    // `~/.cargo/credentials.toml` reads empty; a `~/.cargo/config.toml` and a
+    // legacy `~/.cargo/config` holding a registry's token, a `[registry]
+    // token`, a `secret-key`, a `credential-provider` or a URL with a password
+    // read as their copies with none of them; a link inside a folder to the
+    // home is not followed out; and the declared `PATH` entry runs the folder's
+    // tool.
+    let lab = Lab::new();
+    let home = lab.person();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_ed25519"), "SSH-CANARY").unwrap();
+    let cargo = home.join(".cargo");
+    std::fs::write(
+        cargo.join("bin/hello"),
+        "#!/bin/sh\necho HELLO-FROM-THE-TOOLCHAIN\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        cargo.join("bin/hello"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        cargo.join("credentials.toml"),
+        "[registry]\ntoken = \"CRED-CANARY\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cargo.join("config.toml"),
+        "[registries.corp]\nindex = \"sparse+https://cargo.corp.example/\"\ntoken = \"REGISTRIES-CANARY\"\n\
+         credential-provider = [\"PROVIDER-CANARY\"]\n\n[registry]\ntoken = \"REGISTRY-CANARY\"\n\
+         secret-key = \"KEY-CANARY\"\n\n[source.mirror]\nregistry = \"https://user:URL-CANARY@mirror.example/\"\n\n\
+         [build]\njobs = 3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cargo.join("config"),
+        "[registry]\ntoken = \"LEGACY-CANARY\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&home, cargo.join("home-link")).unwrap();
+    std::os::unix::fs::symlink("../../", cargo.join("registry/up")).unwrap();
+    let toolchain = lab.toolchain(&home, &["~/.cargo", "~/.rustup"], &["~/.cargo/bin"], false);
+    assert!(toolchain.refused().is_empty(), "{:?}", toolchain.refused());
+
+    let shell = lab.toolchain_sh(
+        &home,
+        Some(&toolchain),
+        "echo planted > /home/agent/.cargo/planted && echo WROTE; \
+         echo planted > /home/agent/.cargo/bin/hello && echo OVERWROTE; \
+         echo '--credentials'; cat /home/agent/.cargo/credentials.toml; \
+         echo '--config.toml'; cat /home/agent/.cargo/config.toml; \
+         echo '--config'; cat /home/agent/.cargo/config; \
+         echo '--links'; cat /home/agent/.cargo/home-link/.ssh/id_ed25519; \
+         cat /home/agent/.cargo/registry/up/.ssh/id_ed25519; \
+         grep -rs CANARY /home /tmp; \
+         echo '--path'; echo \"$PATH\"; hello; echo SANDBOXED-RUN-COMPLETED; exit 0",
+    );
+    assert_eq!(shell.code, Some(0), "{}", shell.out);
+    assert!(
+        shell.out.contains("SANDBOXED-RUN-COMPLETED"),
+        "{}",
+        shell.out
+    );
+    assert!(!shell.out.contains("WROTE"), "{}", shell.out);
+    assert!(!cargo.join("planted").exists());
+    assert!(
+        !shell.out.contains("CANARY"),
+        "a credential was read: {}",
+        shell.out
+    );
+    assert!(
+        shell
+            .out
+            .contains("index = \"sparse+https://cargo.corp.example/\""),
+        "the rest of the configuration is kept: {}",
+        shell.out
+    );
+    assert!(shell.out.contains("jobs = 3"), "{}", shell.out);
+    assert!(
+        shell.out.contains("https://mirror.example/"),
+        "{}",
+        shell.out
+    );
+    assert!(
+        shell
+            .out
+            .contains("/home/agent/.cargo/bin:/usr/local/bin:/usr/bin:/bin\n"),
+        "{}",
+        shell.out
+    );
+    assert!(
+        shell.out.contains("HELLO-FROM-THE-TOOLCHAIN"),
+        "{}",
+        shell.out
+    );
+    // The host's own files are untouched.
+    assert!(
+        std::fs::read_to_string(cargo.join("config"))
+            .unwrap()
+            .contains("LEGACY-CANARY")
+    );
+}
+
+#[test]
+fn a_clean_cargo_configuration_reads_byte_for_byte_and_an_unparsable_one_reads_empty() {
+    // One holding no credential is bound as it is; one that does not parse as
+    // TOML is masked whole, failing closed.
+    let lab = Lab::new();
+    let home = lab.person();
+    let clean =
+        "# the person's own\n[build]\njobs = 3   # kept\n\n[net]\ngit-fetch-with-cli = true\n";
+    std::fs::write(home.join(".cargo/config.toml"), clean).unwrap();
+    std::fs::write(
+        home.join(".rustup/config"),
+        "[registry\ntoken = 'UNPARSED-CANARY'\n",
+    )
+    .unwrap();
+    let toolchain = lab.toolchain(&home, &["~/.cargo", "~/.rustup"], &[], false);
+    let shell = lab.toolchain_sh(
+        &home,
+        Some(&toolchain),
+        "cat /home/agent/.cargo/config.toml; echo '--'; cat /home/agent/.rustup/config; \
+         echo '--end'",
+    );
+    assert_eq!(shell.out, format!("{clean}--\n--end\n"));
+}
+
+#[test]
+fn a_secret_file_a_toolchain_folder_gains_between_two_launches_is_masked_at_the_second() {
+    // The walk is kept while the folder's directories keep their change times;
+    // a file made in one changes it, and the next launch walks again.
+    let lab = Lab::new();
+    let home = lab.person();
+    let toolchain = lab.toolchain(&home, &["~/.cargo"], &[], false);
+    let first = lab.toolchain_sh(
+        &home,
+        Some(&toolchain),
+        "ls /home/agent/.cargo/registry; echo DONE",
+    );
+    assert_eq!(first.out, "DONE\n");
+    std::fs::write(home.join(".cargo/registry/.env"), "ENV-CANARY").unwrap();
+    std::fs::create_dir_all(home.join(".cargo/registry/deep/.aws")).unwrap();
+    std::fs::write(
+        home.join(".cargo/registry/deep/.aws/credentials"),
+        "AWS-CANARY",
+    )
+    .unwrap();
+    let second = lab.toolchain_sh(
+        &home,
+        Some(&toolchain),
+        "cat /home/agent/.cargo/registry/.env /home/agent/.cargo/registry/deep/.aws/credentials; \
+         echo DONE",
+    );
+    assert_eq!(second.out, "DONE\n", "{}", second.out);
+}
+
+#[test]
+fn the_build_cache_is_writable_shared_by_launches_and_never_a_workspace() {
+    // One cache, writable, at its place under the sandbox's home, its variables
+    // pointing into it, kept from one launch to the next; never at or under a
+    // workspace mount.
+    let lab = Lab::new();
+    let home = lab.person();
+    let toolchain = lab.toolchain(&home, &[], &[], true);
+    let cache = toolchain.cache().expect("a build cache").host.clone();
+    let first = lab.toolchain_sh(
+        &home,
+        Some(&toolchain),
+        "mkdir -p \"$CARGO_HOME/registry\" && echo CACHED > \"$CARGO_HOME/registry/marker\"; \
+         echo \"$CARGO_HOME $GOMODCACHE $npm_config_cache\"",
+    );
+    assert_eq!(
+        first.out,
+        "/home/agent/.cache/oath-build/cargo /home/agent/.cache/oath-build/go/mod \
+         /home/agent/.cache/oath-build/npm\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cache.join("cargo/registry/marker")).unwrap(),
+        "CACHED\n"
+    );
+    let second = lab.toolchain_sh(
+        &home,
+        Some(&toolchain),
+        "cat \"$CARGO_HOME/registry/marker\"",
+    );
+    assert_eq!(second.out, "CACHED\n");
+    let spec = lab.last_spec();
+    let cache_mount = spec
+        .mounts
+        .iter()
+        .find(|m| m.source == oath_core::sandbox::MountSource::BuildCache)
+        .unwrap();
+    assert_eq!(cache_mount.access, MountAccess::ReadWrite);
+    assert!(cache_mount.host_path.is_none());
+    for workspace in spec.mounts.iter().filter(|m| {
+        matches!(
+            m.source,
+            oath_core::sandbox::MountSource::Workspace
+                | oath_core::sandbox::MountSource::GitMetadata
+                | oath_core::sandbox::MountSource::PolicyConfiguration
+                | oath_core::sandbox::MountSource::ProtectedPath
+        )
+    }) {
+        let (cache_at, workspace_at) = (
+            std::path::Path::new(&cache_mount.target),
+            std::path::Path::new(&workspace.target),
+        );
+        assert!(
+            !cache_at.starts_with(workspace_at) && !workspace_at.starts_with(cache_at),
+            "{cache_mount:?} and {workspace:?}"
+        );
+    }
+}
+
+#[test]
+fn a_declared_home_a_folder_holding_it_or_a_link_to_etc_is_refused_and_nothing_bound() {
+    // Each is refused with its reason at the host's start and no sandbox binds
+    // it.
+    let lab = Lab::new();
+    let home = lab.person();
+    std::os::unix::fs::symlink("/etc", home.join("etc-link")).unwrap();
+    let toolchain = lab.toolchain(
+        &home,
+        &[
+            home.to_str().unwrap(),
+            home.parent().unwrap().to_str().unwrap(),
+            "~/etc-link",
+        ],
+        &[],
+        false,
+    );
+    assert_eq!(toolchain.refused().len(), 3, "{:?}", toolchain.refused());
+    assert!(toolchain.is_empty());
+    let shell = lab.toolchain_sh(
+        &home,
+        Some(&toolchain),
+        "ls -A /home/agent; ls /home/agent/etc-link/; echo DONE",
+    );
+    assert_eq!(shell.out, "DONE\n");
+}
+
+#[test]
+fn with_nothing_declared_the_spec_and_the_environment_are_as_before() {
+    // A toolchain declaring nothing leaves a sandbox's spec and environment
+    // byte for byte what they were.
+    let lab = Lab::new();
+    let home = lab.person();
+    let before = lab.toolchain_sh(&home, None, "env | sort");
+    let spec_before = lab.last_spec();
+    let nothing = lab.toolchain(&home, &[], &[], false);
+    let after = lab.toolchain_sh(&home, Some(&nothing), "env | sort");
+    let spec_after = lab.last_spec();
+    assert_eq!(after.out, before.out);
+    assert_eq!(spec_after.canonical_bytes(), spec_before.canonical_bytes());
+    assert!(before.out.contains("PATH=/usr/local/bin:/usr/bin:/bin\n"));
 }

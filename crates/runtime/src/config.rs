@@ -133,6 +133,36 @@ impl PlanIssuer {
     }
 }
 
+/// The person's toolchain as a host is told it: what `[sandbox]` declares, the
+/// home its `~/` names, and where the build cache is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolchainConfig {
+    /// What the configuration declares.
+    pub declaration: oath_execution::sandbox::toolchain::ToolchainDeclaration,
+    /// The person's home, as `$HOME` names it.
+    pub home: Option<PathBuf>,
+    /// The build cache's directory, `$XDG_CACHE_HOME/oath/build-cache`.
+    pub cache: Option<PathBuf>,
+}
+
+impl ToolchainConfig {
+    /// Judge it against `reserved`, the directories no session works in,
+    /// as a host's start does
+    /// ([`oath_execution::sandbox::toolchain::Toolchain::judge`]).
+    #[must_use]
+    pub fn judge(
+        &self,
+        reserved: &oath_execution::reserved::ReservedDirectories,
+    ) -> oath_execution::sandbox::toolchain::Toolchain {
+        oath_execution::sandbox::toolchain::Toolchain::judge(
+            &self.declaration,
+            self.home.as_deref(),
+            reserved,
+            self.cache.as_deref(),
+        )
+    }
+}
+
 /// Everything a session runtime needs to be built.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -214,6 +244,12 @@ pub struct RuntimeConfig {
     /// at its start: a test's, to show a kernel without Landlock's
     /// restriction. `None`, as every host has it: the kernel is asked.
     pub landlock_probe: Option<oath_execution::sandbox::landlock::Probe>,
+    /// The person's toolchain in the sandbox, `[sandbox]` as the system's
+    /// and the person's `config.toml` declare it, with the home its `~/`
+    /// names and where the build cache is: judged at the host's start and bound
+    /// into each sandbox that runs a command or a kernel. `None`: a sandbox is
+    /// as before.
+    pub toolchain: Option<ToolchainConfig>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -327,6 +363,7 @@ impl RuntimeConfig {
             egress_root: None,
             landlock_step: None,
             landlock_probe: None,
+            toolchain: None,
             embedding: None,
             curator: None,
             curator_deployment: None,
@@ -543,6 +580,14 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_landlock_step(mut self, step: oath_execution::sandbox::landlock::Step) -> Self {
         self.landlock_step = Some(step);
+        self
+    }
+
+    /// Bind the person's toolchain, `toolchain`, into each sandbox that
+    /// runs a command or a kernel. One declaring nothing changes nothing.
+    #[must_use]
+    pub fn with_toolchain(mut self, toolchain: ToolchainConfig) -> Self {
+        self.toolchain = (!toolchain.declaration.is_empty()).then_some(toolchain);
         self
     }
 

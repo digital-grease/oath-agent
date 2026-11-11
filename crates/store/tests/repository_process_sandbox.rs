@@ -50,6 +50,7 @@ fn spec() -> SandboxSpec {
             name: SyscallFilterName::Default,
             version: 1,
         }),
+        path: Vec::new(),
     }
 }
 

@@ -1048,3 +1048,93 @@ fn doctor_records_each_folders_root_for_redaction() {
     let repo = scenario.dir.path().join("repo").canonicalize().unwrap();
     assert_eq!(roots, [repo.display().to_string()]);
 }
+
+// `--run` runs a program with the person's toolchain laid over its sandbox, its
+// folders read-only and its `PATH` entries first, a secret path in a folder
+// masked; doctor makes no build cache, and reports one that exists as
+// information, `build_cache_size`, which `oath sandbox cache clear` empties;
+// the inspection lists the toolchain.
+#[test]
+fn doctor_runs_a_program_from_the_persons_toolchain_and_reports_the_build_cache() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let machine = Machine::new();
+    let bin = machine.path("home/.cargo/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("toolchain-hello"),
+        "#!/bin/sh\ncat /home/agent/.cargo/credentials.toml; echo \"toolchain-hello 1.2.3\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bin.join("toolchain-hello"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        machine.path("home/.cargo/credentials.toml"),
+        "CRED-CANARY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        machine.path("home/.config/oath/config.toml"),
+        "schema_version = 1\n[sandbox]\ntoolchains = [\"~/.cargo\"]\npath = [\"~/.cargo/bin\"]\n\
+         cache = true\n",
+    )
+    .unwrap();
+    let run = |arguments: &[&str]| machine.with_bus().args(arguments).output().unwrap();
+    let output = run(&["doctor", "--environment", "--run", "toolchain-hello"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ran          toolchain-hello --version: toolchain-hello 1.2.3"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stdout.contains("CANARY"), "{stdout}");
+    assert!(!stdout.contains("build_cache_size"), "{stdout}");
+    assert!(
+        !machine.path("home/.cache").exists(),
+        "doctor makes no cache"
+    );
+
+    let cache = machine.path("home/.cache/oath/build-cache");
+    std::fs::create_dir_all(cache.join("cargo/registry")).unwrap();
+    std::fs::write(cache.join("cargo/registry/index"), vec![1_u8; 4096]).unwrap();
+    let output = run(&["doctor", "--environment", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let found = report["machine"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "build_cache_size")
+        .unwrap_or_else(|| panic!("{report}"))
+        .clone();
+    assert_eq!(found["weight"], "information");
+    assert!(
+        found["detail"].as_str().unwrap().contains("in 3 entries"),
+        "{found}"
+    );
+
+    let cleared = run(&["sandbox", "cache", "clear"]);
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert!(
+        String::from_utf8_lossy(&cleared.stdout).contains("1 entry removed"),
+        "{cleared:?}"
+    );
+    assert!(cache.is_dir());
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+
+    let shown = run(&["config", "show", "--json"]);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let toolchains = shown["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["key"] == "sandbox.toolchains")
+        .unwrap_or_else(|| panic!("{shown}"))
+        .clone();
+    assert_eq!(
+        toolchains["effective"],
+        serde_json::json!(["~/.cargo"]),
+        "{toolchains}"
+    );
+}

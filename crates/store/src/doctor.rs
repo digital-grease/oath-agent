@@ -227,6 +227,9 @@ pub enum FindingKind {
     /// A configuration file a serving daemon read at its start changed,
     /// appeared or disappeared since: a restart applies it.
     ConfigurationChanged,
+    /// What the person's build cache holds: its size and entries, which
+    /// nothing bounds and `oath sandbox cache clear` empties.
+    BuildCacheSize,
 }
 
 impl FindingKind {
@@ -288,6 +291,7 @@ impl FindingKind {
             Self::DeploymentUnreachable => "deployment_unreachable",
             Self::ExecutableReplaced => "executable_replaced",
             Self::ConfigurationChanged => "configuration_changed",
+            Self::BuildCacheSize => "build_cache_size",
         }
     }
 
@@ -326,7 +330,8 @@ impl FindingKind {
     /// `uv` missing is information, since only Python needs it, as are a
     /// keyring out of reach, whose keys go to protected files, a deployment its
     /// listing could not be had from, and a serving daemon's replaced
-    /// executable or changed configuration, which a restart applies.
+    /// executable or changed configuration, which a restart applies; and what
+    /// the build cache holds, the person's to clear.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -354,7 +359,8 @@ impl FindingKind {
             | Self::KeyringUnreachable
             | Self::DeploymentUnreachable
             | Self::ExecutableReplaced
-            | Self::ConfigurationChanged => Weight::Information,
+            | Self::ConfigurationChanged
+            | Self::BuildCacheSize => Weight::Information,
             _ => Weight::Defect,
         }
     }

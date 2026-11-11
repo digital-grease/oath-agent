@@ -210,6 +210,12 @@ pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectorie
         }
     };
     add(config.python_data_dir.clone(), "the host's data directory");
+    // The person's build cache, which is no workspace: no session works in
+    // it or in a folder holding it.
+    add(
+        config.toolchain.as_ref().and_then(|t| t.cache.clone()),
+        "the person's build cache",
+    );
     add(
         config.state_dir.clone(),
         "the directory the host keeps its workspace views in",
@@ -256,6 +262,46 @@ pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectorie
         "the host's runtime directory",
     );
     host.extend(config.reserved_paths.iter().cloned());
+    ReservedDirectories::new(host)
+}
+
+/// The home and the host's own directories as a command that builds no
+/// host knows them, `oath doctor`'s, judging the person's toolchain as a
+/// host's start would: the data directory `data`, the state directory `state`
+/// and the build cache `cache` it names, the system's and the person's
+/// configuration directories, and the runtime directory.
+#[must_use]
+pub fn reserved_on_host(
+    data: Option<PathBuf>,
+    state: Option<PathBuf>,
+    cache: Option<PathBuf>,
+) -> ReservedDirectories {
+    let mut host: Vec<(PathBuf, &str)> = Vec::new();
+    for (path, what) in [
+        (data, "the host's data directory"),
+        (state, "the host's state directory"),
+        (cache, "the person's build cache"),
+        (
+            Some(PathBuf::from("/etc/oath")),
+            "the system's configuration directory",
+        ),
+        (
+            crate::instructions::ConfigFiles::host()
+                .user
+                .and_then(|file| file.parent().map(Path::to_path_buf)),
+            "the person's configuration directory",
+        ),
+        (
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(|dir| PathBuf::from(dir).join("oath")),
+            "the host's runtime directory",
+        ),
+    ] {
+        if let Some(path) = path {
+            host.push((path, what));
+        }
+    }
     ReservedDirectories::new(host)
 }
 

@@ -404,12 +404,23 @@ pub enum StreamBound {
 }
 
 impl ProviderError {
-    /// Build an error of `class`.
+    /// Build an error of `class`, its `message` passed through the secret
+    /// gate's [`oath_core::secret::redact`]: a provider's words may echo the
+    /// key it was sent, or another, and every adapter takes them from the
+    /// provider here, so no caller that records, logs or shows a failure
+    /// can forget. A value of no known shape is the host's to scrub:
+    /// `oath-runtime` passes what it takes from an adapter through the scrubber
+    /// of what its resolver handed out.
     #[must_use]
     pub fn new(class: ErrorClass, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let message = match oath_core::secret::redact(&message) {
+            std::borrow::Cow::Borrowed(_) => message,
+            std::borrow::Cow::Owned(redacted) => redacted,
+        };
         Self {
             class,
-            message: message.into(),
+            message,
             provider_code: None,
             retry_after_ms: None,
             usage: None,
@@ -656,5 +667,35 @@ mod tests {
     fn the_class_list_matches_the_specification() {
         let json = serde_json::to_string(&ErrorClass::InvalidToolSchema).unwrap();
         assert_eq!(json, "\"INVALID_TOOL_SCHEMA\"");
+    }
+
+    // A key a provider's words echo is redacted as the failure is built, so no
+    // record, log line or screen made from it holds the key; words with nothing
+    // to redact are kept as they were.
+    #[test]
+    fn a_providers_words_never_carry_a_key_it_echoed() {
+        let key = [
+            "sk-ant-api03-",
+            "errorEcho7f3a9b2c4d5e6f70819293a4b5c6d7e8f9",
+        ]
+        .concat();
+        let error = ProviderError::new(
+            ErrorClass::Authentication,
+            format!("invalid x-api-key: {key} (401)"),
+        );
+        assert!(!error.message.contains(&key), "{}", error.message);
+        assert!(!error.message.contains("errorEcho"), "{}", error.message);
+        assert!(
+            error
+                .message
+                .starts_with("invalid x-api-key: [secret redacted: "),
+            "{}",
+            error.message
+        );
+        assert!(error.message.ends_with("] (401)"), "{}", error.message);
+        assert_eq!(
+            ProviderError::new(ErrorClass::RateLimit, "slow down").message,
+            "slow down"
+        );
     }
 }

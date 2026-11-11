@@ -488,9 +488,148 @@ define_id!(
     RestoreId => "restore"
 );
 
+/// How many trailing hexadecimal digits of an identifier's UUID its short
+/// form shows.
+///
+/// The trailing digits, never the leading ones: a version-7 UUID's leading
+/// digits are its time, which two identifiers minted close together share,
+/// and its trailing ones are random.
+pub const SHORT_ID_DIGITS: usize = 8;
+
+/// The fewest trailing digits a person may write to name an identifier.
+///
+/// **Provisional**: six hexadecimal digits are some sixteen million values, so
+/// two of a person's sessions sharing them is rare, and when two do the
+/// reference is refused with both named rather than either guessed.
+pub const MIN_TRAILING_DIGITS: usize = 6;
+
+/// The 32 lowercase hexadecimal digits of a UUID, without its hyphens.
+fn hex_digits(uuid: Uuid) -> String {
+    uuid.simple().to_string()
+}
+
+/// An identifier's short form: the last [`SHORT_ID_DIGITS`] hexadecimal
+/// digits of its UUID, what a listing shows and a person types.
+#[must_use]
+pub fn short_form<T: TypedId>(id: &T) -> String {
+    let digits = hex_digits(id.as_uuid());
+    digits[digits.len() - SHORT_ID_DIGITS..].to_owned()
+}
+
+/// The identity no host mints, the nil UUID's: what a reference that was
+/// never resolved names, so that a host refuses it as unknown rather than
+/// taking it for another.
+#[must_use]
+pub fn unminted<T: TypedId>() -> T {
+    T::from_uuid(Uuid::nil())
+}
+
+/// How a person named an identifier of one kind: whole, or by the
+/// trailing digits of its UUID.
+///
+/// Whole is the canonical form, `session_<uuid>`, or its UUID alone;
+/// trailing digits are [`MIN_TRAILING_DIGITS`] or more of the UUID's last
+/// hexadecimal digits, with or without the kind's prefix, in either case,
+/// a hyphen among them ignored. Which identifier trailing digits name is
+/// the caller's to settle against what it can list, refusing a reference
+/// that names more than one: this type matches and never chooses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrittenId {
+    /// The whole UUID.
+    Whole(Uuid),
+    /// Trailing hexadecimal digits, lowercase, without hyphens.
+    Trailing(String),
+}
+
+impl WrittenId {
+    /// Read `written` as a reference to an identifier of kind `T`, or
+    /// `None` when it is not one: another kind's prefix, a character that
+    /// is no hexadecimal digit, or fewer than [`MIN_TRAILING_DIGITS`]
+    /// digits.
+    #[must_use]
+    pub fn parse<T: TypedId>(written: &str) -> Option<Self> {
+        let written = written.trim();
+        if let Ok(id) = written.parse::<T>() {
+            return Some(Self::Whole(id.as_uuid()));
+        }
+        let bare = written
+            .strip_prefix(T::PREFIX)
+            .and_then(|rest| rest.strip_prefix('_'))
+            .unwrap_or(written);
+        if let Ok(uuid) = Uuid::try_parse(bare) {
+            return Some(Self::Whole(uuid));
+        }
+        let digits: String = bare.chars().filter(|c| *c != '-').collect();
+        let hexadecimal = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit());
+        (hexadecimal && (MIN_TRAILING_DIGITS..32).contains(&digits.len()))
+            .then(|| Self::Trailing(digits.to_ascii_lowercase()))
+    }
+
+    /// Whether `id` is an identifier this reference names.
+    #[must_use]
+    pub fn matches<T: TypedId>(&self, id: &T) -> bool {
+        match self {
+            Self::Whole(uuid) => id.as_uuid() == *uuid,
+            Self::Trailing(digits) => hex_digits(id.as_uuid()).ends_with(digits.as_str()),
+        }
+    }
+
+    /// The identifier itself, when the reference is whole.
+    #[must_use]
+    pub fn whole<T: TypedId>(&self) -> Option<T> {
+        match self {
+            Self::Whole(uuid) => Some(T::from_uuid(*uuid)),
+            Self::Trailing(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A short id is the UUID's last eight digits, the random ones, and six or
+    // more trailing digits name an identifier, with or without its prefix;
+    // another kind's prefix names nothing.
+    #[test]
+    fn a_short_form_is_the_uuids_trailing_digits_and_a_reference_matches_by_them() {
+        let id = SessionId::from_uuid(Uuid::from_u128(0x0192_0000_0000_7000_8000_0000_4f2a_1c9b));
+        assert_eq!(short_form(&id), "4f2a1c9b");
+        for written in [
+            "4f2a1c9b",
+            "2a1c9b",
+            "4F2A1C9B",
+            "session_4f2a1c9b",
+            "0000-4f2a1c9b",
+            "01920000-0000-7000-8000-00004f2a1c9b",
+            "session_01920000-0000-7000-8000-00004f2a1c9b",
+        ] {
+            let reference = WrittenId::parse::<SessionId>(written)
+                .unwrap_or_else(|| panic!("{written} is a reference"));
+            assert!(reference.matches(&id), "{written}");
+        }
+        assert_eq!(
+            WrittenId::parse::<SessionId>(&id.to_string())
+                .and_then(|reference| reference.whole::<SessionId>()),
+            Some(id)
+        );
+        let other =
+            SessionId::from_uuid(Uuid::from_u128(0x0192_0000_0000_7000_8000_0000_4f2a_1c9c));
+        assert!(
+            !WrittenId::parse::<SessionId>("2a1c9b")
+                .unwrap()
+                .matches(&other)
+        );
+        // Trailing digits, never digits from its middle.
+        assert!(
+            !WrittenId::parse::<SessionId>("4f2a1c")
+                .unwrap()
+                .matches(&id)
+        );
+        for refused in ["1c9b", "task_4f2a1c9b", "4f2a1c9g", "", "last"] {
+            assert_eq!(WrittenId::parse::<SessionId>(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn canonical_form_round_trips() {

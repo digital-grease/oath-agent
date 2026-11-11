@@ -869,10 +869,95 @@ fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
     format!("private data from integration {integration} ({how})")
 }
 
+/// How many characters of a session's objective a listing shows.
+///
+/// **Provisional**: sixty characters keep a listing's line within a terminal's
+/// width beside its short id, status, time and folder.
+pub const LISTED_OBJECTIVE: usize = 60;
+
+/// `text` on one line, cut to `max` characters with an ellipsis when it is
+/// longer.
+#[must_use]
+pub fn cut(text: &str, max: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max {
+        return one_line;
+    }
+    let mut kept: String = one_line.chars().take(max.saturating_sub(1)).collect();
+    kept.push('…');
+    kept
+}
+
+/// One line of a session listing: its short id, status, last activity, folder
+/// and objective, cut to [`LISTED_OBJECTIVE`]; one whose records cannot be read
+/// says why instead of its folder and objective. Every character no person can
+/// see is written as its escape.
+#[must_use]
+pub fn session_line(session: &oath_protocol::dto::SessionSummary) -> String {
+    let status = serde_json::to_value(session.status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let head = format!(
+        "{}  {status:<9}  {}",
+        oath_core::ids::short_form(&session.session_id),
+        session.updated_at.to_rfc3339()
+    );
+    match &session.unreadable {
+        Some(why) => format!("{head}  unreadable: {}", reveal(&cut(why, 200))),
+        None => format!(
+            "{head}  {}  {}",
+            reveal(session.workspace.as_deref().unwrap_or("-")),
+            reveal(&session.objective.as_deref().map_or_else(
+                || "-".to_owned(),
+                |objective| cut(objective, LISTED_OBJECTIVE)
+            ))
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use oath_protocol::event_name::PublicEvent;
+
+    // A listing's line is a session's short id, status, last activity, folder
+    // and objective cut to sixty characters, every character no person can see
+    // written as its escape; one that cannot be read says why instead of its
+    // folder and objective.
+    #[test]
+    fn a_listing_line_names_a_session_by_its_short_id_and_cuts_its_objective() {
+        let at = oath_core::time::Timestamp::UNIX_EPOCH;
+        let mut session = oath_protocol::dto::SessionSummary {
+            session_id: "session_01920000-0000-7000-8000-00004f2a1c9b"
+                .parse()
+                .unwrap(),
+            principal_id: oath_core::principal::LOCAL_USER,
+            status: oath_protocol::dto::SessionState::Active,
+            forked_from: None,
+            forked_at: None,
+            created_at: at,
+            updated_at: at,
+            workspace: Some("/work/\u{202E}folder".to_owned()),
+            objective: Some(format!("{}  and  more", "x".repeat(70))),
+            unreadable: None,
+        };
+        let line = session_line(&session);
+        assert!(
+            line.starts_with("4f2a1c9b  ACTIVE     1970-01-01T"),
+            "{line}"
+        );
+        assert!(line.contains("/work/\\u{202E}folder  "), "{line}");
+        let objective = line.rsplit("  ").next().unwrap();
+        assert_eq!(objective.chars().count(), LISTED_OBJECTIVE, "{line}");
+        assert!(objective.ends_with('…'), "{line}");
+        assert_eq!(cut("fix  the\nbuild", LISTED_OBJECTIVE), "fix the build");
+
+        session.unreadable = Some("a damaged record".to_owned());
+        let line = session_line(&session);
+        assert!(line.ends_with("  unreadable: a damaged record"), "{line}");
+        assert!(!line.contains("folder"), "{line}");
+    }
 
     fn frame(event: PublicEvent, data: serde_json::Value) -> EventFrame {
         EventFrame {

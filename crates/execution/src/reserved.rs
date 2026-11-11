@@ -158,6 +158,22 @@ impl ReservedDirectories {
         self
     }
 
+    /// The same, without `path` among the host's: for judging that
+    /// directory itself, the person's build cache, against the rest.
+    #[must_use]
+    pub fn except(&self, path: &Path) -> Self {
+        let path = canonical(path).unwrap_or_else(|| path.to_path_buf());
+        Self {
+            homes: self.homes.clone(),
+            host: self
+                .host
+                .iter()
+                .filter(|reserved| reserved.path != path)
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// The home's names, canonicalized.
     #[must_use]
     pub fn homes(&self) -> &[PathBuf] {

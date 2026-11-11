@@ -1,5 +1,5 @@
-//! A person's daily settings in `config.toml`: `[memory]`, `[grants]` and
-//! `[shell]`.
+//! A person's daily settings in `config.toml`: `[memory]`, `[grants]`,
+//! `[shell]` and `[sandbox]`.
 //!
 //! ```toml
 //! schema_version = 1
@@ -21,6 +21,12 @@
 //! print_on_exit = true
 //! open = ["nvim", "+{line}", "{path}"]
 //! open_wait = true
+//!
+//! [sandbox]
+//! toolchains = ["~/.rustup", "~/.cargo"]
+//! path = ["~/.cargo/bin"]
+//! cache = true
+//! cache_environment = { CARGO_HOME = "cargo", UV_CACHE_DIR = "uv" }
 //! ```
 //!
 //! Each key is a flag's default: the command line's flag overrides it, and
@@ -36,6 +42,12 @@
 //! of everything. A file set aside whole would drop a narrowing it held and widen what a session is granted, so a file set aside that
 //! names `grants` refuses the host's start instead ([`crate::instructions::Loaded::refusal`]): **Judgment**, the reading that fails
 //! closed, such a file aside as `[undo]`'s is and did not foresee the widening.
+//!
+//! **`[sandbox]` narrows nothing and widens what a sandbox shows**: the person's toolchain folders, read-only, and their build cache. Read
+//! from the system's and the person's file alone, never a project's, each value's form checked as it is read
+//! ([`oath_execution::sandbox::toolchain`]): a folder `~/…` or absolute, a `PATH` entry inside a folder the same file declares, and each
+//! cache variable none the sandbox sets and no `LD_` one. A file set aside gives no toolchain, which shows less; what each folder is on
+//! the host is judged at the host's start.
 
 use oath_core::config_error::{ConfigFault, KeyPath, unknown_keys};
 use serde::Serialize;
@@ -75,6 +87,9 @@ pub const EMBEDDING_KEYS: &[&str] = &["endpoint", "model", "dimensions", "creden
 
 /// The keys `[grants]` reads.
 pub const GRANTS_KEYS: &[&str] = &["default"];
+
+/// The keys `[sandbox]` reads.
+pub const SANDBOX_KEYS: &[&str] = &["toolchains", "path", "cache", "cache_environment"];
 
 /// The keys `[shell]` reads.
 pub const SHELL_KEYS: &[&str] = &[
@@ -150,6 +165,74 @@ pub struct ShellKeys {
     pub open_wait: Option<bool>,
 }
 
+/// `[sandbox]`'s keys, each absent where a file gives none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxKeys {
+    /// `toolchains`.
+    pub toolchains: Option<Vec<String>>,
+    /// `path`.
+    pub path: Option<Vec<String>>,
+    /// `cache`.
+    pub cache: Option<bool>,
+    /// `cache_environment`, by name.
+    pub cache_environment: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// `[sandbox]` in effect.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxSettings {
+    /// The toolchain folders, as declared.
+    pub toolchains: Vec<String>,
+    /// The `PATH` entries, as declared.
+    pub path: Vec<String>,
+    /// Whether the build cache is bound.
+    pub cache: bool,
+    /// The cache's variables, as declared; `None` for the default,
+    /// [`oath_execution::sandbox::toolchain::DEFAULT_CACHE_ENVIRONMENT`].
+    pub cache_environment: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl SandboxSettings {
+    /// What the host judges and places (`oath_execution::sandbox::toolchain`).
+    #[must_use]
+    pub fn declaration(&self) -> oath_execution::sandbox::toolchain::ToolchainDeclaration {
+        let cache_environment = match &self.cache_environment {
+            Some(declared) => declared
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            None => oath_execution::sandbox::toolchain::DEFAULT_CACHE_ENVIRONMENT
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        };
+        oath_execution::sandbox::toolchain::ToolchainDeclaration {
+            toolchains: self.toolchains.clone(),
+            path: self.path.clone(),
+            cache: self.cache,
+            cache_environment,
+        }
+    }
+}
+
+/// Where the person's build cache is, `$XDG_CACHE_HOME/oath/build-cache`,
+/// or under `~/.cache` where that names none; `None` with neither.
+#[must_use]
+pub fn build_cache_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".cache"))
+        })
+        .map(|dir| {
+            dir.join("oath")
+                .join(oath_execution::sandbox::toolchain::CACHE_DIR)
+        })
+}
+
 /// The daily settings in effect: the compiled defaults, the system's keys
 /// over them and the person's over those.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +245,8 @@ pub struct DailySettings {
     /// The full-screen client's settings, handed to it by the command line
     /// (the client reads no configuration file).
     pub shell: ShellSettings,
+    /// The person's toolchain in the sandbox.
+    pub sandbox: SandboxSettings,
 }
 
 impl Default for DailySettings {
@@ -174,6 +259,7 @@ impl Default for DailySettings {
             },
             grants: None,
             shell: ShellSettings::default(),
+            sandbox: SandboxSettings::default(),
         }
     }
 }
@@ -261,6 +347,26 @@ impl DailySettings {
         }
         if let Some(wait) = shell.open_wait {
             s.open_wait = wait;
+        }
+        self
+    }
+
+    /// These settings with `sandbox`'s keys over them, key by key: a list a
+    /// file gives replaces the one beneath it whole.
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: &SandboxKeys) -> Self {
+        let s = &mut self.sandbox;
+        if let Some(toolchains) = &sandbox.toolchains {
+            s.toolchains.clone_from(toolchains);
+        }
+        if let Some(path) = &sandbox.path {
+            s.path.clone_from(path);
+        }
+        if let Some(cache) = sandbox.cache {
+            s.cache = cache;
+        }
+        if let Some(environment) = &sandbox.cache_environment {
+            s.cache_environment = Some(environment.clone());
         }
         self
     }
@@ -513,6 +619,143 @@ pub fn parse_shell(
     Ok(keys)
 }
 
+/// `[sandbox]`, its unknown keys added to `notices`.
+///
+/// # Errors
+///
+/// The fault that sets the file aside: a value of the wrong type, a folder
+/// or `PATH` entry not in a folder's form, a `PATH` entry outside every
+/// folder the file declares, more than
+/// [`oath_execution::sandbox::toolchain::MAX_DECLARED`] of either, or a
+/// cache variable the sandbox sets, an `LD_` one, or a directory not
+/// within the cache.
+pub fn parse_sandbox(
+    value: &toml::Value,
+    notices: &mut Vec<ConfigFault>,
+) -> Result<SandboxKeys, ConfigFault> {
+    use oath_execution::sandbox::toolchain;
+    let at = KeyPath::of(&["sandbox"]);
+    let section = table(value, &at)?;
+    notices.extend(unknown_keys(section, &at, SANDBOX_KEYS));
+    let mut keys = SandboxKeys::default();
+    let list = |key: &str| -> Result<Option<Vec<String>>, ConfigFault> {
+        let Some(value) = section.get(key) else {
+            return Ok(None);
+        };
+        let here = at.clone().key(key);
+        let items = value
+            .as_array()
+            .ok_or_else(|| ConfigFault::wrong_type(here.clone(), "is a list of folders"))?;
+        if items.len() > toolchain::MAX_DECLARED {
+            return Err(ConfigFault::invalid(
+                here,
+                format!("lists at most {} folders", toolchain::MAX_DECLARED),
+            ));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let Some(text) = item.as_str() else {
+                return Err(ConfigFault::wrong_type(
+                    here.index(index),
+                    "is a folder's path",
+                ));
+            };
+            out.push(text.to_owned());
+        }
+        Ok(Some(out))
+    };
+    keys.toolchains = list("toolchains")?;
+    if let Some(folders) = &keys.toolchains {
+        for (index, folder) in folders.iter().enumerate() {
+            toolchain::check_folder(folder).map_err(|why| {
+                ConfigFault::invalid(at.clone().key("toolchains").index(index), why)
+            })?;
+        }
+    }
+    keys.path = list("path")?;
+    if let Some(entries) = &keys.path {
+        for (index, entry) in entries.iter().enumerate() {
+            let here = at.clone().key("path").index(index);
+            // Inside a folder this file declares, where it declares any;
+            // one declaring none leaves the entry to the folders the other
+            // file declares, judged at the host's start.
+            let checked = match &keys.toolchains {
+                Some(folders) => toolchain::check_path_entry(entry, folders),
+                None => toolchain::check_folder(entry).and_then(|()| {
+                    if entry.contains(':') {
+                        Err("holds a `:`, which separates `PATH`'s entries".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }),
+            };
+            checked.map_err(|why| ConfigFault::invalid(here, why))?;
+        }
+    }
+    if let Some(cache) = section.get("cache") {
+        keys.cache = Some(flag(cache, at.clone().key("cache"))?);
+    }
+    if let Some(environment) = section.get("cache_environment") {
+        let here = at.clone().key("cache_environment");
+        let named = environment.as_table().ok_or_else(|| {
+            ConfigFault::wrong_type(
+                here.clone(),
+                "is a table of variables, each a directory within the cache",
+            )
+        })?;
+        if named.len() > toolchain::MAX_CACHE_VARIABLES {
+            return Err(ConfigFault::invalid(
+                here,
+                format!("names at most {} variables", toolchain::MAX_CACHE_VARIABLES),
+            ));
+        }
+        let mut out = std::collections::BTreeMap::new();
+        for (name, value) in named {
+            // A variable's name is never echoed where it is not one.
+            toolchain::check_cache_variable(name)
+                .map_err(|why| ConfigFault::invalid(here.clone(), why))?;
+            let at_name = here.clone().key(name);
+            let Some(directory) = value.as_str() else {
+                return Err(ConfigFault::wrong_type(
+                    at_name,
+                    "is a directory within the cache",
+                ));
+            };
+            toolchain::check_cache_value(directory)
+                .map_err(|why| ConfigFault::invalid(at_name, why))?;
+            out.insert(name.clone(), directory.to_owned());
+        }
+        keys.cache_environment = Some(out);
+    }
+    Ok(keys)
+}
+
+/// Each key `sandbox` gives, by its dotted path, as the inspection shows
+/// it.
+#[must_use]
+pub fn sandbox_entries(sandbox: &SandboxKeys) -> Vec<(&'static str, serde_json::Value)> {
+    let mut out = Vec::new();
+    let mut put = |key: &'static str, value: Option<serde_json::Value>| {
+        if let Some(value) = value {
+            out.push((key, value));
+        }
+    };
+    put(
+        "sandbox.toolchains",
+        sandbox.toolchains.clone().map(Into::into),
+    );
+    put("sandbox.path", sandbox.path.clone().map(Into::into));
+    put("sandbox.cache", sandbox.cache.map(Into::into));
+    put(
+        "sandbox.cache_environment",
+        sandbox
+            .cache_environment
+            .as_ref()
+            .map(|e| serde_json::to_value(e).expect("a map of text serializes")),
+    );
+    out
+}
+
 /// Each key `memory`, `grants` and `shell` give, by its dotted path, as the
 /// inspection shows it: what one file says, before any layer is laid over
 /// another.
@@ -575,5 +818,16 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
         ("shell.title", shell.title.into()),
         ("shell.print_on_exit", shell.print_on_exit.into()),
         ("shell.open_wait", shell.open_wait.into()),
+        ("sandbox.toolchains", serde_json::Value::Array(Vec::new())),
+        ("sandbox.path", serde_json::Value::Array(Vec::new())),
+        ("sandbox.cache", false.into()),
+        (
+            "sandbox.cache_environment",
+            oath_execution::sandbox::toolchain::DEFAULT_CACHE_ENVIRONMENT
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), serde_json::Value::from(*value)))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+        ),
     ]
 }

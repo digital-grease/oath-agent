@@ -769,6 +769,7 @@ fn a_spec_naming_no_filter_or_an_unknown_version_is_refused_before_anything_runs
         egress: None,
         masks: None,
         landlock: None,
+        toolchain: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

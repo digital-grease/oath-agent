@@ -245,10 +245,15 @@ pub enum Ran {
 /// own that ends whole. Its output is kept to [`VERSION_OUTPUT_MAX`] bytes
 /// a stream, and it is ended after [`VERSION_TIMEOUT`].
 ///
-/// The person's toolchain folders and its `PATH` entries are laid over this
-/// spec by the unit that builds them; until then the sandbox is exactly what
-/// every process gets.
-pub async fn version_of(program: &str) -> Ran {
+/// The person's toolchain, `toolchain`, is laid over this spec as over a
+/// command's: its folders read-only, their secret paths masked, its `PATH`
+/// entries before the constant and its build cache, so a program a person's
+/// toolchain gives is found as a command would find it. With none the sandbox
+/// is exactly what every process gets.
+pub async fn version_of(
+    program: &str,
+    toolchain: Option<std::sync::Arc<super::toolchain::Toolchain>>,
+) -> Ran {
     if !valid_program_name(program) {
         return Ran::Refused(format!(
             "{program:?} is not a program's name: a bare name, looked up on the sandbox's PATH"
@@ -256,16 +261,43 @@ pub async fn version_of(program: &str) -> Ran {
     }
     let backend = BubblewrapBackend::locate();
     let layout = SystemLayout::discover();
-    let spec = super::derive_spec(super::WorkspaceAccess::Hidden, false, &layout);
+    let mut spec = super::derive_spec(super::WorkspaceAccess::Hidden, false, &layout);
+    let reserved = crate::reserved::ReservedDirectories::default();
+    let placed = match toolchain {
+        Some(toolchain) => {
+            let held = reserved.clone();
+            tokio::task::spawn_blocking(move || {
+                toolchain.place(
+                    &std::sync::Arc::new(crate::secret_paths::SecretRules::built_in()),
+                    &held,
+                )
+            })
+            .await
+            .ok()
+        }
+        None => None,
+    };
+    let mut masks = None;
+    if let Some(placed) = &placed {
+        spec = super::with_toolchain(spec, placed);
+        let targets = super::toolchain::mask_targets(None, Some(placed));
+        if !targets.is_empty() {
+            match super::MaskFiles::write_targets(&targets, None) {
+                Ok(written) => masks = Some(written),
+                Err(error) => return Ran::Refused(format!("the masks' files: {error}")),
+            }
+        }
+    }
     let bindings = HostBindings {
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,
         extensions: Default::default(),
-        reserved: Default::default(),
+        reserved,
         egress: None,
-        masks: None,
+        masks: masks.clone(),
         landlock: None,
+        toolchain: placed.as_ref().map(super::toolchain::Placed::binding),
     };
     let prepared = match backend.prepare(&spec, &bindings).await {
         Ok(prepared) => prepared,
@@ -286,7 +318,8 @@ pub async fn version_of(program: &str) -> Ran {
         Err(error) => return Ran::Refused(error.to_string()),
     };
     let backend: std::sync::Arc<dyn super::SandboxBackend> = std::sync::Arc::new(backend);
-    let mut child = SandboxedChild::new(spawned, std::sync::Arc::clone(&backend));
+    let mut child =
+        SandboxedChild::new(spawned, std::sync::Arc::clone(&backend)).holding_masks(masks);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let finished = tokio::time::timeout(VERSION_TIMEOUT, async {
@@ -476,7 +509,7 @@ mod tests {
             .build()
             .unwrap();
         for name in ["/bin/sh", "../sh", "-c"] {
-            let ran = runtime.block_on(version_of(name));
+            let ran = runtime.block_on(version_of(name, None));
             assert!(
                 matches!(&ran, Ran::Refused(why) if why.contains("not a program's name")),
                 "{name}: {ran:?}"

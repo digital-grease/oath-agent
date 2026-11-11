@@ -88,16 +88,12 @@ pub async fn probe(
 ) -> RuntimeResult<Probed> {
     let target = crate::models::probe_target(db, writer, clock, config, resolver, name)?;
     let confined = admitted(db, by, &target.deployment)?;
-    let report = oath_inference::probe::run(target.adapter.as_ref(), confined).await?;
-    // The window a Chat Completions server serves, asked only now, when a
-    // person probes, since it spends a window's tokens; a run whose window call
-    // failed for availability concludes nothing, and records nothing, as any
-    // check's would.
-    let window = if target.deployment.provider == ProviderKind::OpenaiCompatible {
-        Some(oath_inference::probe::window(target.adapter.as_ref(), confined).await?)
-    } else {
-        None
-    };
+    let (mut report, window) = suite(&target, confined).await.map_err(probe_words)?;
+    // What each check saw quotes a refusal's words, which are the
+    // provider's.
+    for check in &mut report.checks {
+        check.detail = crate::turn::scrubbed_words(&check.detail);
+    }
     let (recorded, withdrawn) = record(db, writer, clock, by, &target.deployment, &report)?;
     Ok(Probed {
         deployment: target.deployment,
@@ -109,6 +105,41 @@ pub async fn probe(
         withdrawn,
         window,
     })
+}
+
+/// The suite's run of `target`, and for a Chat Completions deployment the
+/// window it serves.
+async fn suite(
+    target: &crate::models::ProbeTarget,
+    confined: bool,
+) -> Result<
+    (ProbeReport, Option<oath_inference::probe::WindowReport>),
+    oath_inference::probe::ProbeError,
+> {
+    let report = oath_inference::probe::run(target.adapter.as_ref(), confined).await?;
+    // The window a Chat Completions server serves, asked only now, when a
+    // person probes, since it spends a window's tokens; a run whose window call
+    // failed for availability concludes nothing, and records nothing, as any
+    // check's would.
+    let window = if target.deployment.provider == ProviderKind::OpenaiCompatible {
+        Some(oath_inference::probe::window(target.adapter.as_ref(), confined).await?)
+    } else {
+        None
+    };
+    Ok((report, window))
+}
+
+/// `error`, a probe's run that concluded nothing, its provider's words as
+/// the host keeps them (`crate::turn::provider_words`).
+fn probe_words(error: oath_inference::probe::ProbeError) -> oath_inference::probe::ProbeError {
+    use oath_inference::probe::ProbeError;
+    match error {
+        ProbeError::Basic(seen) => ProbeError::Basic(crate::turn::scrubbed_words(&seen)),
+        ProbeError::Inconclusive { check, error } => ProbeError::Inconclusive {
+            check,
+            error: crate::turn::provider_words(error),
+        },
+    }
 }
 
 /// Whether host policy lets `deployment` be probed, and if so whether its

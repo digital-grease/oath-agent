@@ -70,9 +70,26 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
         } else {
             None
         };
+        // Each program run with the person's toolchain laid over its
+        // sandbox, judged as a host's start judges it: its folders and `PATH`,
+        // and not its build cache, which a host's start makes and doctor, which
+        // writes nothing, does not.
+        let toolchain = (!args.run.is_empty()).then(|| {
+            let mut toolchain = crate::toolchain_in_effect();
+            toolchain.declaration.cache = false;
+            let reserved = oath_runtime::roots::reserved_on_host(
+                crate::paths::data_dir(cli.data_dir.clone()),
+                crate::accounts::state_root(),
+                toolchain.cache.clone(),
+            );
+            std::sync::Arc::new(toolchain.judge(&reserved))
+        });
         let mut ran = Vec::new();
         for program in &args.run {
-            ran.push((program.clone(), environment::run(program).await));
+            ran.push((
+                program.clone(),
+                environment::run(program, toolchain.clone()).await,
+            ));
         }
         Ok((found, deployments, ran))
     });

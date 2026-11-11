@@ -43,10 +43,14 @@ use oath_store::doctor::{FindingKind, Weight};
 pub use oath_execution::sandbox::environment::{PROGRAM_NAME_MAX, Ran, valid_program_name};
 
 /// `oath doctor --run`'s: `program --version` in a sandbox, told whether it
-/// ran. The person's toolchain is laid over that sandbox by the unit that
-/// builds it; until then it is what every process gets.
-pub async fn run(program: &str) -> Ran {
-    sandbox::version_of(program).await
+/// ran, with the person's `toolchain` laid over it as over a command's: its
+/// folders, their secret paths masked by the built-in globs, its `PATH` entries
+/// and its build cache.
+pub async fn run(
+    program: &str,
+    toolchain: Option<std::sync::Arc<oath_execution::sandbox::toolchain::Toolchain>>,
+) -> Ran {
+    sandbox::version_of(program, toolchain).await
 }
 
 /// One thing the machine's checks found: its kind, what it is about, what
@@ -115,6 +119,12 @@ pub trait Machine: Send + Sync {
     ///
     /// Which part is missing.
     fn keyring(&self) -> Result<(), String>;
+
+    /// Where the person's build cache is, whether or not it exists: none for a
+    /// machine that names none.
+    fn build_cache(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// This host, as a host's start finds it.
@@ -138,6 +148,10 @@ impl Machine for ThisMachine {
     fn keyring(&self) -> Result<(), String> {
         use oath_execution::credential::Keyring as _;
         oath_execution::credential::SecretServiceKeyring::new().reachable()
+    }
+
+    fn build_cache(&self) -> Option<std::path::PathBuf> {
+        crate::settings::build_cache_dir()
     }
 }
 
@@ -273,7 +287,64 @@ pub async fn check(machine: &dyn Machine, socket: Option<Socket<'_>>) -> Vec<Env
             ));
         }
     }
+    if let Some(cache) = machine.build_cache() {
+        found.extend(build_cache_size(&cache));
+    }
     found
+}
+
+/// What the build cache at `dir` holds, `build_cache_size`, information,
+/// when it exists: its bytes on disk and its entries, counted through no link,
+/// bounded as the host's walks are; past the bound, or with a directory that
+/// cannot be read, "at least". Nothing bounds the cache, and `oath sandbox
+/// cache clear` empties it.
+#[must_use]
+pub fn build_cache_size(dir: &Path) -> Option<EnvironmentFinding> {
+    use std::os::unix::fs::MetadataExt as _;
+    let top = std::fs::symlink_metadata(dir).ok()?;
+    if !top.is_dir() {
+        return None;
+    }
+    let bounds = oath_execution::isolation::walk::Bounds::HOST;
+    let deadline = std::time::Instant::now() + bounds.time;
+    let (mut bytes, mut entries, mut whole) = (top.blocks() * 512, 0_u64, true);
+    let mut pending = vec![dir.to_path_buf()];
+    'walk: while let Some(at) = pending.pop() {
+        let Ok(listed) = std::fs::read_dir(&at) else {
+            whole = false;
+            continue;
+        };
+        for entry in listed {
+            if entries >= bounds.entries || std::time::Instant::now() >= deadline {
+                whole = false;
+                break 'walk;
+            }
+            let Ok(entry) = entry else {
+                whole = false;
+                continue;
+            };
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                whole = false;
+                continue;
+            };
+            entries += 1;
+            bytes = bytes.saturating_add(metadata.blocks() * 512);
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    let mebibytes = bytes.div_ceil(1 << 20);
+    let at_least = if whole { "" } else { "at least " };
+    Some(EnvironmentFinding::new(
+        FindingKind::BuildCacheSize,
+        dir.display().to_string(),
+        format!(
+            "the build cache holds {at_least}{mebibytes} MiB in {at_least}{entries} entries, \
+             which nothing bounds"
+        ),
+        Some("`oath sandbox cache clear` empties it".to_owned()),
+    ))
 }
 
 /// What a trivial sandbox's failure, `detail`, is: its user namespace
@@ -543,6 +614,48 @@ mod tests {
         fn keyring(&self) -> Result<(), String> {
             self.keyring.clone()
         }
+        fn build_cache(&self) -> Option<PathBuf> {
+            Some(self.root.path().join("cache/oath/build-cache"))
+        }
+    }
+
+    // The build cache's size is information, reported when the cache exists and
+    // with its bytes and entries counted through no link; a host with none
+    // reports nothing.
+    #[test]
+    fn the_build_caches_size_is_information_counted_through_no_link() {
+        let laid = Laid::whole();
+        assert!(checked(&laid).is_empty(), "no cache, nothing said");
+        let cache = laid.root.path().join("cache/oath/build-cache");
+        std::fs::create_dir_all(cache.join("cargo/registry")).unwrap();
+        std::fs::write(cache.join("cargo/registry/crate"), vec![7_u8; 3 << 20]).unwrap();
+        let outside = laid.root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("big"), vec![7_u8; 9 << 20]).unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("link")).unwrap();
+        let found = checked(&laid);
+        assert_eq!(kinds(&found), ["build_cache_size"], "{found:?}");
+        assert_eq!(found[0].weight(), Weight::Information);
+        assert!(
+            found[0].detail.contains(" in 4 entries"),
+            "{}",
+            found[0].detail
+        );
+        let mebibytes: u64 = found[0]
+            .detail
+            .split(" MiB")
+            .next()
+            .and_then(|d| d.rsplit(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        assert!((3..9).contains(&mebibytes), "{}", found[0].detail);
+        assert!(
+            found[0]
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("oath sandbox cache clear")
+        );
     }
 
     fn kinds(found: &[EnvironmentFinding]) -> Vec<&'static str> {

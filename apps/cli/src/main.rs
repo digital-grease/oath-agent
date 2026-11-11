@@ -96,6 +96,14 @@
 //! `uninstall-service` join `run` and `status`, which now names the daemon's
 //! pid, start, executable and log.
 //!
+//! Makes `oath` with no command the shell on the folder's session ([`open`]):
+//! the folder's latest active one, or one made at the person's first prompt,
+//! `--new` and `oath <session>` beside it, with a recap of the last exchange;
+//! every session, approval and operation a command takes may be named by its
+//! short id, and a session by `last`, resolved before the command runs
+//! ([`mod@reference`]); and `oath session list` lists the current folder's
+//! sessions, saying so, with each objective, `--all` for every folder's.
+//!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
 //!
@@ -126,8 +134,11 @@ mod eval;
 mod instructions;
 mod keys;
 mod mcp_accounts;
+mod open;
 mod profile;
 mod python_packages;
+mod reference;
+mod sandbox;
 mod setup;
 mod undo;
 
@@ -153,6 +164,7 @@ use oath_store::artifact::LocalCasArtifactStore;
 use oath_store::{
     Database, DatabaseConfig, EventQuery, EventStore, EventWriter, SqliteEventStore, paths,
 };
+use reference::SessionRef;
 
 /// Exit code for a command that could not complete.
 const FAILURE: u8 = 1;
@@ -174,7 +186,10 @@ const PUBLISH_WAITED: &str = oath_tui::render::PUBLISH_WAITED;
                   A session is routed to the deployments models.toml declares in \
                   /etc/oath or ~/.config/oath, or to the one deployment the command line \
                   names: a live Anthropic model (--anthropic-model) or a model script \
-                  (--model-script)."
+                  (--model-script).\n\n\
+                  With no command, `oath` opens the shell on this folder's latest active \
+                  session, or on a new one its first prompt starts; `oath --new` starts a \
+                  new one whatever exists, and `oath <session>` opens that one."
 )]
 struct Cli {
     /// Override the data directory holding the database and artifact store.
@@ -206,8 +221,77 @@ struct Cli {
     #[arg(long, global = true, conflicts_with_all = ["socket", "daemon"])]
     in_process: bool,
 
+    /// With no command: the session to open, by its identity, six or more
+    /// of its last hexadecimal digits, or `last`.
+    #[arg(value_name = "SESSION")]
+    open: Option<SessionRef>,
+
+    /// With no command: start a new session in this folder, at your first
+    /// prompt, whatever sessions it has.
+    #[arg(long, conflicts_with = "open")]
+    new: bool,
+
+    /// With no command: show the session's history from its beginning,
+    /// rather than its last exchange.
+    #[arg(long)]
+    from_start: bool,
+
     #[command(subcommand)]
+    subcommand: Option<Command>,
+
+    /// The command run: the one named, or, with none, the shell's opening
+    /// ([`Command::Open`]), filled by [`Cli::finish`].
+    #[arg(skip)]
     command: Command,
+}
+
+impl Cli {
+    /// The command line as parsed, its command the one named, or the
+    /// shell's opening when none is.
+    ///
+    /// # Errors
+    ///
+    /// A usage error for a session, `--new` or `--from-start` given beside
+    /// a command, which none of them is for.
+    fn finish(mut self) -> Result<Self, clap::Error> {
+        let opening = self.open.is_some() || self.new || self.from_start;
+        self.command = match self.subcommand.take() {
+            Some(_) if opening => {
+                return Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "a session, --new and --from-start are for `oath` with no command; a \
+                     command takes its session after its own name\n",
+                ));
+            }
+            Some(command) => command,
+            None => Command::Open(OpenArgs {
+                session: self.open.take(),
+                new: self.new,
+                from_start: self.from_start,
+            }),
+        };
+        Ok(self)
+    }
+}
+
+/// What bare `oath` opens: this folder's latest active session, or one its
+/// first prompt starts; with `new`, always one its first prompt starts; or the
+/// session named.
+#[derive(Debug, Clone, Default)]
+struct OpenArgs {
+    /// The session named.
+    session: Option<SessionRef>,
+    /// A new session whatever exists.
+    new: bool,
+    /// The whole history rather than a recap of the last exchange.
+    from_start: bool,
+}
+
+/// No command named: the shell's opening.
+impl Default for Command {
+    fn default() -> Self {
+        Self::Open(OpenArgs::default())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -272,6 +356,12 @@ enum Command {
     /// confirm.
     #[command(subcommand)]
     Operation(OperationCommand),
+
+    /// The sandbox's build cache, which `[sandbox] cache = true` in your
+    /// config.toml binds writable into every sandbox that runs a command
+    /// or a kernel.
+    #[command(subcommand)]
+    Sandbox(sandbox::SandboxCommand),
 
     /// Provision and inspect the managed Python runtime.
     #[command(subcommand)]
@@ -355,6 +445,11 @@ enum Command {
         /// `start` or `serve`.
         step: String,
     },
+
+    /// The shell's opening, what `oath` with no command runs: never named
+    /// on the command line ([`Cli::finish`]).
+    #[command(skip)]
+    Open(OpenArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -364,7 +459,7 @@ enum ChangesetCommand {
     /// verifier gave it.
     Show {
         /// The session one of whose children made it.
-        session: SessionId,
+        session: SessionRef,
         /// The change set.
         changeset: oath_core::ids::ChangeSetId,
     },
@@ -374,7 +469,7 @@ enum ChangesetCommand {
     /// past a policy that denies publishing there.
     Publish {
         /// The session one of whose children made it.
-        session: SessionId,
+        session: SessionRef,
         /// The change set.
         changeset: oath_core::ids::ChangeSetId,
 
@@ -384,7 +479,7 @@ enum ChangesetCommand {
     /// Reject a change set that is not yet published.
     Reject {
         /// The session one of whose children made it.
-        session: SessionId,
+        session: SessionRef,
         /// The change set.
         changeset: oath_core::ids::ChangeSetId,
         /// Why, kept with the rejection.
@@ -402,7 +497,7 @@ enum AgentCommand {
     /// An agent's task, budget, what it has spent, and its result.
     Show {
         /// The session it works in.
-        session: SessionId,
+        session: SessionRef,
         /// The agent.
         agent: oath_core::ids::AgentId,
     },
@@ -413,7 +508,7 @@ enum AgentCommand {
     /// is asked to stop, and its parent resumes on its own.
     Cancel {
         /// The session it works in.
-        session: SessionId,
+        session: SessionRef,
         /// The child.
         agent: oath_core::ids::AgentId,
 
@@ -423,10 +518,10 @@ enum AgentCommand {
 }
 
 /// Which manifest to explain: the session's latest, a turn's last, or one.
-#[derive(Debug, Clone, Copy, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 struct ContextTarget {
     /// The session.
-    session: SessionId,
+    session: SessionRef,
     /// Its last manifest in this turn.
     #[arg(long, conflicts_with = "manifest")]
     turn: Option<oath_core::ids::TurnId>,
@@ -457,9 +552,9 @@ enum ContextCommand {
 }
 
 impl ContextTarget {
-    fn request(self) -> Request {
+    fn request(&self) -> Request {
         Request::ContextInspect(oath_protocol::command::ContextInspectParams {
-            session_id: self.session,
+            session_id: self.session.id(),
             turn_id: self.turn,
             manifest_id: self.manifest,
         })
@@ -575,7 +670,7 @@ enum MemoryCommand {
         scope: ScopeArgs,
         /// The session it is remembered in, if any.
         #[arg(long)]
-        session: Option<SessionId>,
+        session: Option<SessionRef>,
         /// Where its vectors come from, in this process; with a daemon, the
         /// daemon's source applies.
         #[command(flatten)]
@@ -622,7 +717,7 @@ enum MemoryCommand {
     /// Consolidate a session left open.
     Consolidate {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
         #[command(flatten)]
         run: RunArgs,
     },
@@ -751,7 +846,7 @@ enum ExtensionCommand {
         decline: bool,
         /// With `--decline`, only this session's waiting calls.
         #[arg(long, requires = "decline", value_name = "SESSION")]
-        session: Option<oath_core::ids::SessionId>,
+        session: Option<SessionRef>,
     },
     /// Sign out of a remote MCP server: the session is revoked where the
     /// server offers revocation, and forgotten here either way.
@@ -869,7 +964,7 @@ enum PythonCommand {
     /// has anything to do.
     Restart {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         /// Set the saved namespace aside, so the next kernel starts empty.
         #[arg(long)]
@@ -966,7 +1061,7 @@ enum ApprovalCommand {
     /// Answer a pending approval request as the local user.
     Resolve {
         /// The request.
-        approval: oath_core::ids::ApprovalRequestId,
+        approval: reference::Ref<oath_core::ids::ApprovalRequestId>,
         /// The answer.
         #[arg(value_enum)]
         answer: Answer,
@@ -976,7 +1071,7 @@ enum ApprovalCommand {
     /// written as its escape, each line behind the gutter.
     Show {
         /// The request.
-        approval: oath_core::ids::ApprovalRequestId,
+        approval: reference::Ref<oath_core::ids::ApprovalRequestId>,
     },
 }
 
@@ -986,7 +1081,7 @@ enum PolicyCommand {
     /// became of each.
     Explain {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
         /// The capability, as `namespace.action`.
         capability: String,
     },
@@ -1054,7 +1149,7 @@ enum OperationCommand {
     List {
         /// Only this session's.
         #[arg(long)]
-        session: Option<SessionId>,
+        session: Option<SessionRef>,
         /// Those whose outcome is unknown: the default, and so far the only
         /// listing.
         #[arg(long)]
@@ -1064,7 +1159,7 @@ enum OperationCommand {
     /// not. Only a person does: the agent never settles one.
     Resolve {
         /// The operation.
-        operation: oath_core::ids::OperationId,
+        operation: reference::Ref<oath_core::ids::OperationId>,
         /// Its effect happened.
         #[arg(
             long,
@@ -1301,7 +1396,7 @@ enum SessionCommand {
     /// say is then optional.
     Prompt {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         /// What to say to the agent.
         #[arg(required_unless_present = "mcp_prompt")]
@@ -1326,7 +1421,7 @@ enum SessionCommand {
     /// paused session only you resume: it then continues where it stopped.
     Resume {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1336,7 +1431,7 @@ enum SessionCommand {
     /// Through a daemon this also stops a turn that is running.
     Cancel {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1347,7 +1442,7 @@ enum SessionCommand {
     /// turns.
     Close {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1360,7 +1455,7 @@ enum SessionCommand {
     /// be answered. `oath session cancel` still stops everything.
     Pause {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1374,7 +1469,7 @@ enum SessionCommand {
     /// `oath session show`.
     Archive {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1384,7 +1479,7 @@ enum SessionCommand {
     /// Nothing the archive ended is restarted.
     Unarchive {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1398,7 +1493,7 @@ enum SessionCommand {
     /// turn of the session runs or waits. The session itself is untouched.
     Fork {
         /// The session to fork.
-        session: SessionId,
+        session: SessionRef,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1415,7 +1510,7 @@ enum SessionCommand {
     #[command(name = "restore-points")]
     RestorePoints {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         #[command(flatten)]
         run: RunArgs,
@@ -1464,7 +1559,7 @@ enum SessionCommand {
     /// within its bounds, so that it can be put back.
     Undo {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         /// The turn to undo, with every later one.
         #[arg(long, value_name = "TURN", conflicts_with = "before")]
@@ -1518,7 +1613,7 @@ enum SessionCommand {
     Redo {
         /// The session the undo's conversation continues in, or the session
         /// it undid.
-        session: SessionId,
+        session: SessionRef,
 
         /// The restore to redo.
         #[arg(long, value_name = "RESTORE")]
@@ -1547,7 +1642,7 @@ enum SessionCommand {
     /// it says what it would remove and removes nothing.
     Delete {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         /// Yes: delete it. It cannot be undone.
         #[arg(long)]
@@ -1565,7 +1660,7 @@ enum SessionCommand {
     /// for it.
     Answer {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         /// The question, as `oath session show` names it.
         question: oath_core::ids::PersonQuestionId,
@@ -1577,10 +1672,19 @@ enum SessionCommand {
         run: RunArgs,
     },
     /// List sessions, newest first, without the archived ones unless asked.
+    ///
+    /// Each by its short id, which any command taking a session takes, its
+    /// status, last activity, folder and objective. In a folder with
+    /// sessions, that folder's, and it says so; `--all` lists every
+    /// folder's. A session whose records cannot be read is listed as such.
     List {
         /// Include archived sessions.
         #[arg(long)]
         archived: bool,
+
+        /// Every folder's sessions, not only this folder's.
+        #[arg(long)]
+        all: bool,
 
         /// At most this many.
         #[arg(long, value_name = "N", default_value_t = 50)]
@@ -1594,7 +1698,7 @@ enum SessionCommand {
     /// route decision, a running turn's included.
     Pin {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         /// A model, by the name `models.toml` gives it.
         #[arg(long, value_name = "NAME", required_unless_present = "provider")]
@@ -1607,12 +1711,12 @@ enum SessionCommand {
     /// Remove a session's pin, so that it routes freely again.
     Unpin {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
     },
     /// Show a session, its task, and its execution state.
     Show {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
     },
     /// Watch a session and prompt it, through a daemon.
     ///
@@ -1621,7 +1725,7 @@ enum SessionCommand {
     /// than starting blank.
     Attach {
         /// The session.
-        session: SessionId,
+        session: SessionRef,
 
         /// Attach from the beginning of the session's history.
         #[arg(long)]
@@ -1725,7 +1829,7 @@ enum TaskCommand {
 struct EventArgs {
     /// Only events attached to this session.
     #[arg(long, value_name = "ID")]
-    session: Option<SessionId>,
+    session: Option<SessionRef>,
 
     /// Only events after this committed position.
     #[arg(long, value_name = "SEQ")]
@@ -1781,7 +1885,7 @@ fn main() -> ExitCode {
     // First, while there is one thread: nothing this process inherited open
     // may reach a process it starts, the sandbox's included.
     descriptors::close_inherited_on_exec();
-    let cli = Cli::parse();
+    let cli = Cli::parse().finish().unwrap_or_else(|error| error.exit());
     // Inside a sandbox: no log, no data directory, nothing but the relay.
     if let Command::EgressForwarder { .. } = &cli.command {
         let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -1835,8 +1939,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     // Resolved once: every session command needs to know whether it is a client
     // of a daemon or the host itself, and the two must not disagree within one
     // invocation. A command that needs a daemon and finds none starts one
-    // here.
+    // here. Bare `oath` with nothing to serve it records and starts nothing.
+    if let Command::Open(_) = &cli.command {
+        open::refuse_unconfigured(cli)?;
+    }
     let remote = daemon::route(cli)?;
+    // Each identifier the person wrote short, or as `last`, named in full
+    // before anything runs.
+    reference::resolve_all(cli, &cli.command, remote.as_ref())?;
     match &cli.command {
         Command::Status => {
             let data = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
@@ -1993,7 +2103,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         // A read, from the daemon serving or the store, as `oath session show`
         // reads each.
         Command::Approval(ApprovalCommand::Show { approval }) => {
-            let approval_id = *approval;
+            let approval_id = approval.id();
             let inspected = match &remote {
                 Some(endpoint) => {
                     let response = block_on_client(endpoint, |client| async move {
@@ -2095,7 +2205,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
         Command::Session(SessionCommand::Close { session, .. }) if remote.is_some() => {
             let endpoint = remote.clone().expect("guarded above");
-            let session_id = *session;
+            let session_id = session.id();
             let response = block_on_client(&endpoint, |client| async move {
                 client
                     .call(Request::SessionClose(
@@ -2116,7 +2226,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 &runtime,
                 runtime.close(
                     oath_core::principal::LOCAL_USER,
-                    *session,
+                    session.id(),
                     Cancellation::new(),
                 ),
             )?;
@@ -2132,7 +2242,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // The person's acts on their own session, through the daemon that
             // hosts it.
             let endpoint = remote.clone().expect("guarded above");
-            let session_id = *session;
+            let session_id = session.id();
             let request = match &cli.command {
                 Command::Session(SessionCommand::Pause { .. }) => {
                     Request::SessionPause(oath_protocol::command::SessionPauseParams { session_id })
@@ -2158,12 +2268,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Session(SessionCommand::Pause { session, run }) => {
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
-            runtime.pause(oath_core::principal::LOCAL_USER, *session)?;
+            runtime.pause(oath_core::principal::LOCAL_USER, session.id())?;
             print_lifecycle(
                 &Response::SessionPause(oath_protocol::command::SessionPauseResult {
                     status: oath_core::session::SessionStatus::Paused.into(),
                 }),
-                *session,
+                session.id(),
             );
             Ok(())
         }
@@ -2175,7 +2285,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 &runtime,
                 runtime.archive(
                     oath_core::principal::LOCAL_USER,
-                    *session,
+                    session.id(),
                     Cancellation::new(),
                 ),
             )?;
@@ -2184,7 +2294,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     archived_from: archived.archived_from.into(),
                     episode_id: archived.consolidation.and_then(|c| c.episode_id),
                 }),
-                *session,
+                session.id(),
             );
             Ok(())
         }
@@ -2192,12 +2302,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Session(SessionCommand::Unarchive { session, run }) => {
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
-            let restored = runtime.unarchive(oath_core::principal::LOCAL_USER, *session)?;
+            let restored = runtime.unarchive(oath_core::principal::LOCAL_USER, session.id())?;
             print_lifecycle(
                 &Response::SessionUnarchive(oath_protocol::command::SessionUnarchiveResult {
                     status: restored.into(),
                 }),
-                *session,
+                session.id(),
             );
             Ok(())
         }
@@ -2206,7 +2316,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // The person's act on their own session, through the daemon that
             // hosts it.
             let endpoint = remote.clone().expect("guarded above");
-            let session_id = *session;
+            let session_id = session.id();
             let response = block_on_client(&endpoint, |client| async move {
                 client
                     .call(Request::SessionFork(
@@ -2228,7 +2338,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Session(SessionCommand::Fork { session, run }) => {
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
-            let forked = runtime.fork(oath_core::principal::LOCAL_USER, *session)?;
+            let forked = runtime.fork(oath_core::principal::LOCAL_USER, session.id())?;
             print_forked(
                 forked.session_id,
                 forked.forked_from,
@@ -2239,7 +2349,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
 
         Command::Session(SessionCommand::RestorePoints { session, run }) => {
-            undo::restore_points(cli, remote.as_ref(), *session, run)
+            undo::restore_points(cli, remote.as_ref(), session.id(), run)
         }
 
         Command::Session(SessionCommand::Undo {
@@ -2257,7 +2367,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             cli,
             remote.as_ref(),
             &undo::Asked {
-                session: *session,
+                session: session.id(),
                 target: match (turn, before) {
                     (Some(turn), _) => Some(oath_protocol::dto::UndoTarget::Turn(*turn)),
                     (None, Some(turn)) => Some(oath_protocol::dto::UndoTarget::Before(*turn)),
@@ -2282,7 +2392,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }) => undo::redo(
             cli,
             remote.as_ref(),
-            *session,
+            session.id(),
             *restore,
             plan.clone(),
             *yes,
@@ -2294,7 +2404,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // hosts it: without `--yes` the daemon says what would go and
             // removes nothing.
             let endpoint = remote.clone().expect("guarded above");
-            let (session_id, confirm) = (*session, *yes);
+            let (session_id, confirm) = (session.id(), *yes);
             let response = block_on_client(&endpoint, |client| async move {
                 client
                     .call(Request::SessionDelete(
@@ -2323,7 +2433,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 &runtime,
                 runtime.delete(
                     oath_core::principal::LOCAL_USER,
-                    *session,
+                    session.id(),
                     *yes,
                     Cancellation::new(),
                 ),
@@ -2339,7 +2449,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             print_deleted(&result);
             if !result.deleted {
                 return Err(CliError::Runtime(oath_runtime::RuntimeError::Refused(
-                    confirm_deletion(*session),
+                    confirm_deletion(session.id()),
                 )));
             }
             Ok(())
@@ -2356,7 +2466,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // to be the session's first, from its snapshot, so an answer never
             // reaches another session.
             let endpoint = remote.clone().expect("guarded above");
-            let (session_id, question_id) = (*session, *question);
+            let (session_id, question_id) = (session.id(), *question);
             let answer = answer.clone();
             let answered = block_on_multi(async move {
                 let (client, _events) =
@@ -2424,7 +2534,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 *question,
             )
             .map_err(CliError::Store)?
-            .filter(|asked| asked.session_id == *session)
+            .filter(|asked| asked.session_id == session.id())
             .ok_or(CliError::NotFound {
                 entity: "question of this session",
                 id: question.to_string(),
@@ -2434,7 +2544,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 .map_err(CliError::Runtime)?;
             let paused = oath_store::repository::session::get(
                 &db.reader().map_err(CliError::Store)?,
-                *session,
+                session.id(),
             )
             .map_err(CliError::Store)?
             .is_some_and(|record| record.status == oath_core::session::SessionStatus::Paused);
@@ -2444,63 +2554,53 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 return Ok(());
             }
             let outcome = run_turn_telling(cli, &runtime, |cancellation| {
-                SessionRuntime::resume(&runtime, *session, cancellation)
+                SessionRuntime::resume(&runtime, session.id(), cancellation)
             })?;
-            report_turn(&outcome, *session, cli)
+            report_turn(&outcome, session.id(), cli)
         }
 
-        Command::Session(SessionCommand::List { archived, limit }) => {
-            let sessions = match &remote {
-                Some(endpoint) => {
-                    let params = oath_protocol::command::SessionListParams {
-                        limit: Some(*limit),
-                        archived: *archived,
-                        ..oath_protocol::command::SessionListParams::default()
-                    };
-                    match block_on_client(endpoint, |client| async move {
-                        client.call(Request::SessionList(params)).await
-                    })? {
-                        Response::SessionList(listed) => listed.sessions,
-                        other => {
-                            return Err(CliError::UnexpectedResponse {
-                                method: other.method().as_str(),
-                            });
-                        }
-                    }
-                }
-                None => {
-                    // Read from the store, as `session show` reads, hiding
-                    // archived sessions unless asked.
-                    let db = open_database(cli)?;
-                    let reader = db.reader().map_err(CliError::Store)?;
-                    let mut sessions = Vec::new();
-                    for session in oath_store::repository::session::list_where(
-                        &reader, None, None, false, *archived, *limit,
-                    )
-                    .map_err(CliError::Store)?
-                    {
-                        sessions.push(
-                            oath_protocol::dto::SessionSummary::from_domain(&session).in_workspace(
-                                oath_store::repository::workspace::of_session(&reader, session.id)
-                                    .map_err(CliError::Store)?
-                                    .and_then(|w| w.host_path),
-                            ),
-                        );
-                    }
-                    sessions
-                }
+        Command::Session(SessionCommand::List {
+            archived,
+            all,
+            limit,
+        }) => {
+            // Through the daemon serving or from the store, by the one
+            // listing both give: in a folder with sessions, that folder's, said
+            // so, unless every folder's is asked for.
+            let every = oath_protocol::command::SessionListParams {
+                limit: Some(*limit),
+                archived: *archived,
+                ..oath_protocol::command::SessionListParams::default()
             };
+            let mut sessions = Vec::new();
+            let mut filtered = None;
+            if !*all && let Some(folder) = reference::current_folder() {
+                sessions = reference::list_sessions(
+                    cli,
+                    remote.as_ref(),
+                    oath_protocol::command::SessionListParams {
+                        workspace: Some(folder.clone()),
+                        ..every.clone()
+                    },
+                )?;
+                if !sessions.is_empty() {
+                    filtered = Some(folder);
+                }
+            }
+            if filtered.is_none() {
+                sessions = reference::list_sessions(cli, remote.as_ref(), every)?;
+            }
+            if let Some(folder) = &filtered {
+                println!(
+                    "in {}; `--all` for every folder",
+                    oath_core::text::reveal(folder)
+                );
+            }
             if sessions.is_empty() {
                 println!("no sessions");
             }
             for session in &sessions {
-                println!(
-                    "{}  {:<9}  {}  {}",
-                    session.session_id,
-                    erased_serialize::Word::word(&session.status),
-                    session.created_at.to_rfc3339(),
-                    oath_core::text::reveal(session.workspace.as_deref().unwrap_or("-"))
-                );
+                println!("{}", oath_tui::render::session_line(session));
             }
             Ok(())
         }
@@ -2508,7 +2608,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Memory(MemoryCommand::Consolidate { session, run }) => {
             let response = match &remote {
                 Some(endpoint) => {
-                    let session_id = *session;
+                    let session_id = session.id();
                     block_on_client(endpoint, |client| async move {
                         client
                             .call(Request::MemoryConsolidate(
@@ -2522,7 +2622,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     let runtime = build_runtime(cli, run)?;
                     let done = run_then_shut_down(
                         &runtime,
-                        runtime.consolidate(*session, Cancellation::new()),
+                        runtime.consolidate(session.id(), Cancellation::new()),
                     )?;
                     Response::MemoryConsolidate(oath_protocol::command::MemoryConsolidateResult {
                         consolidated: done.is_some(),
@@ -2633,7 +2733,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Changeset(ChangesetCommand::Show { session, changeset }) => {
             let request =
                 Request::ChangesetInspect(oath_protocol::command::ChangesetInspectParams {
-                    session_id: *session,
+                    session_id: session.id(),
                     changeset_id: *changeset,
                 });
             print_inspection(&inspect(cli, &remote, request)?, None);
@@ -2645,7 +2745,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             changeset,
             run,
         }) => {
-            let (session_id, changeset_id) = (*session, *changeset);
+            let (session_id, changeset_id) = (session.id(), *changeset);
             let conflicts = match &remote {
                 Some(endpoint) => {
                     match block_on_client(endpoint, |client| async move {
@@ -2712,7 +2812,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             reason,
             run,
         }) => {
-            let (session_id, changeset_id) = (*session, *changeset);
+            let (session_id, changeset_id) = (session.id(), *changeset);
             match &remote {
                 Some(endpoint) => {
                     let reason = reason.clone();
@@ -2752,7 +2852,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
         Command::Agent(AgentCommand::Show { session, agent }) => {
             let request = Request::AgentInspect(oath_protocol::command::AgentInspectParams {
-                session_id: *session,
+                session_id: session.id(),
                 agent_id: *agent,
             });
             print_inspection(&inspect(cli, &remote, request)?, None);
@@ -2764,7 +2864,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             agent,
             run,
         }) => {
-            let (session_id, agent_id) = (*session, *agent);
+            let (session_id, agent_id) = (session.id(), *agent);
             let word = |value: &dyn erased_serialize::Word| value.word();
             let (outcome, status) = match &remote {
                 Some(endpoint) => {
@@ -2906,7 +3006,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             session,
         }) => {
             if *decline {
-                mcp_accounts::decline(cli, integration, *session)
+                mcp_accounts::decline(cli, integration, session.as_ref().map(SessionRef::id))
             } else {
                 mcp_accounts::login(cli, integration, *no_browser, *store)
             }
@@ -3115,7 +3215,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // The person's act on their own session's kernel, through the
             // daemon that runs it, answered at once.
             let endpoint = remote.clone().expect("guarded above");
-            let session_id = *session;
+            let session_id = session.id();
             let clean = *clean;
             let response = block_on_client(&endpoint, |client| async move {
                 client
@@ -3143,7 +3243,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let runtime = build_runtime(cli, run)?;
             let restarted = run_then_shut_down(
                 &runtime,
-                runtime.restart_kernel(oath_core::principal::LOCAL_USER, *session, *clean),
+                runtime.restart_kernel(oath_core::principal::LOCAL_USER, session.id(), *clean),
             )?;
             print_kernel_restart(&oath_daemon::restart_result(&restarted), *clean);
             Ok(())
@@ -3237,7 +3337,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let prompted = block_on_client(&endpoint, |client| async move {
                 client
                     .call(Request::SessionPrompt(SessionPromptParams {
-                        session_id: *session,
+                        session_id: session.id(),
                         text: instruction.clone().unwrap_or_default(),
                         attachments: Vec::new(),
                         integration_prompt: invoked,
@@ -3300,7 +3400,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
             // Printed before anything runs. Authorization auditable, and the
             // person who typed the command is the audience.
-            let grants = runtime.grants_for(*session).map_err(CliError::Runtime)?;
+            let grants = runtime
+                .grants_for(session.id())
+                .map_err(CliError::Runtime)?;
             if grants.is_empty() {
                 println!("granted: nothing");
             } else {
@@ -3320,7 +3422,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     Some(invoked) => {
                         runtime
                             .prompt_invoking(
-                                *session,
+                                session.id(),
                                 &instruction,
                                 oath_runtime::integration_prompts::PromptRequest {
                                     integration: invoked.integration,
@@ -3332,17 +3434,21 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                             )
                             .await
                     }
-                    None => runtime.prompt(*session, &instruction, cancellation).await,
+                    None => {
+                        runtime
+                            .prompt(session.id(), &instruction, cancellation)
+                            .await
+                    }
                 }
             });
-            report_turn(&outcome?, *session, cli)
+            report_turn(&outcome?, session.id(), cli)
         }
 
         Command::Session(SessionCommand::Resume { session, .. }) if remote.is_some() => {
             // `session.resume`: refused, naming the approvals, while any is
             // still pending.
             let endpoint = remote.clone().expect("guarded above");
-            let session_id = *session;
+            let session_id = session.id();
             block_on_client(&endpoint, |client| async move {
                 client
                     .call(Request::SessionResume(
@@ -3356,7 +3462,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
         Command::Session(SessionCommand::Cancel { session, .. }) if remote.is_some() => {
             let endpoint = remote.clone().expect("guarded above");
-            let session_id = *session;
+            let session_id = session.id();
             block_on_client(&endpoint, |client| async move {
                 client
                     .call(Request::SessionCancel(
@@ -3374,7 +3480,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Session(SessionCommand::Cancel { session, run }) => {
             refuse_if_a_daemon_is_serving(cli)?;
             let runtime = build_runtime(cli, run)?;
-            match block_on(runtime.cancel_waiting(*session))? {
+            match block_on(runtime.cancel_waiting(session.id()))? {
                 Some(outcome) => println!("turn {} cancelled", outcome.turn_id),
                 None => println!("no turn of this session is waiting"),
             }
@@ -3415,10 +3521,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let runtime = build_runtime(cli, run)?;
             // As the person: a paused session is resumed first.
             let outcome = run_turn_telling(cli, &runtime, |cancellation| {
-                runtime.resume_as(oath_core::principal::LOCAL_USER, *session, cancellation)
+                runtime.resume_as(oath_core::principal::LOCAL_USER, session.id(), cancellation)
             })?;
             match outcome {
-                Some(outcome) => report_turn(&outcome, *session, cli),
+                Some(outcome) => report_turn(&outcome, session.id(), cli),
                 None => {
                     println!("resumed; no turn was waiting");
                     Ok(())
@@ -3431,7 +3537,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // Makes a detach a subscription change and nothing else, so this
             // reads a session without touching what it is doing.
             let endpoint = remote.clone().expect("guarded above");
-            let session_id = *session;
+            let session_id = session.id();
             let snapshot = block_on_multi(async move {
                 let (client, _events) =
                     Client::connect(&endpoint, "oath session show", Vec::new()).await?;
@@ -3487,7 +3593,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Session(SessionCommand::Show { session }) => {
             let db = Arc::new(open_database(cli)?);
             let reader = db.reader().map_err(CliError::Store)?;
-            let record = oath_store::repository::session::get(&reader, *session)
+            let record = oath_store::repository::session::get(&reader, session.id())
                 .map_err(CliError::Store)?
                 .ok_or(CliError::NotFound {
                     entity: "session",
@@ -3508,7 +3614,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 None => println!("agent     none"),
             }
             print_route(
-                oath_runtime::inspect::current_route(&db, *session)
+                oath_runtime::inspect::current_route(&db, session.id())
                     .map_err(CliError::Runtime)?
                     .map(|(model, provider)| oath_protocol::dto::CurrentRoute {
                         model,
@@ -3525,7 +3631,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
             }
             let pending =
-                oath_store::repository::approval::list_pending_for_session(&reader, *session)
+                oath_store::repository::approval::list_pending_for_session(&reader, session.id())
                     .map_err(CliError::Store)?;
             match record.current_task_id {
                 Some(task) => {
@@ -3550,14 +3656,16 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let reader = db.reader().map_err(CliError::Store)?;
             // The questions its agent asked you, and its processes still
             // running.
-            for asked in
-                oath_store::repository::person_question::list_pending_for_session(&reader, *session)
-                    .map_err(CliError::Store)?
+            for asked in oath_store::repository::person_question::list_pending_for_session(
+                &reader,
+                session.id(),
+            )
+            .map_err(CliError::Store)?
             {
                 print_question(&oath_protocol::dto::PendingQuestion::from_domain(&asked));
             }
             for process in
-                oath_store::repository::process::list_unended_for_session(&reader, *session)
+                oath_store::repository::process::list_unended_for_session(&reader, session.id())
                     .map_err(CliError::Store)?
                     .iter()
                     .filter_map(oath_protocol::dto::RunningProcess::from_domain)
@@ -3578,21 +3686,21 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 &db,
                 &artifacts,
                 &SystemClock,
-                *session,
+                session.id(),
             )
             .map_err(CliError::Daemon)?
             {
                 print_unaccepted(&unaccepted);
             }
             // The tools its agents selected that are held back.
-            for held in
-                oath_daemon::snapshot::held_back_tools(&db, *session).map_err(CliError::Daemon)?
+            for held in oath_daemon::snapshot::held_back_tools(&db, session.id())
+                .map_err(CliError::Daemon)?
             {
                 print_held_back_tool(&held);
             }
             // Its children, and what they returned that no turn has read.
             let reader = db.reader().map_err(CliError::Store)?;
-            for agent in oath_store::repository::agent::list_for_session(&reader, *session)
+            for agent in oath_store::repository::agent::list_for_session(&reader, session.id())
                 .map_err(CliError::Store)?
                 .iter()
                 .filter(|agent| agent.lineage.depth > 0)
@@ -3608,7 +3716,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 Arc::clone(&db),
                 Arc::new(oath_core::event::UpcasterRegistry::builtin()),
             );
-            for unread in oath_runtime::inspect::unread_results(&db, &events, *session)
+            for unread in oath_runtime::inspect::unread_results(&db, &events, session.id())
                 .map_err(CliError::Runtime)?
             {
                 if let Some(summary) = oath_protocol::dto::AgentResultSummary::from_domain(&unread)
@@ -3620,7 +3728,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // Its last answer, marked where the provider cut it off at its
             // output limit.
             let last_answer = events
-                .read(&EventQuery::for_session(*session))
+                .read(&EventQuery::for_session(session.id()))
                 .map_err(CliError::Store)?
                 .into_iter()
                 .rev()
@@ -3635,6 +3743,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             }
             Ok(())
         }
+
+        // `oath` with no command.
+        Command::Open(open) => open::run(cli, remote.as_ref(), open),
 
         Command::Session(SessionCommand::Attach {
             session,
@@ -3653,7 +3764,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let resume = if *from_start {
                 Some(oath_protocol::cursor::EventCursor::BEGINNING)
             } else {
-                read_cursor(&data_dir, *session)
+                read_cursor(&data_dir, session.id())
             };
             let outcome = block_on_multi(async move {
                 let (client, events) = Client::connect(
@@ -3662,7 +3773,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     vec![oath_protocol::envelope::ClientCapability::SupportsMarkdown],
                 )
                 .await?;
-                let shell = oath_tui::Shell::new(Arc::new(client), *session);
+                let shell = oath_tui::Shell::new(Arc::new(client), session.id());
                 let mut renderer = oath_tui::LineRenderer::new(std::io::stdout());
                 shell
                     .run(events, tokio::io::stdin(), &mut renderer, resume)
@@ -3677,6 +3788,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // where it did.
             if let Some(cursor) = outcome.cursor {
                 write_cursor(&data_dir, outcome.session_id, cursor)?;
+            }
+            // And where a later recap replays.
+            if let Some(recap) = outcome.recap_from {
+                open::write_recap(&data_dir, outcome.session_id, recap)?;
             }
             Ok(())
         }
@@ -3783,24 +3898,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
 
         Command::Operation(OperationCommand::List { session, .. }) => {
-            // A read of the records, which a serving daemon does not stop.
-            let data_dir =
-                paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
-            let db = Arc::new(open_database(cli)?);
-            let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
-            let artifacts = LocalCasArtifactStore::open(
-                paths::artifact_root(&data_dir),
-                Arc::clone(&db),
-                clock,
-            )
-            .map_err(CliError::Store)?;
-            let events = SqliteEventStore::new(
-                Arc::clone(&db),
-                Arc::new(oath_core::event::UpcasterRegistry::builtin()),
-            );
-            let unknown =
-                oath_runtime::inspect::unknown_operations(&db, &events, &artifacts, *session)
-                    .map_err(CliError::Runtime)?;
+            let unknown = unknown_operations(cli, session.as_ref().map(SessionRef::id))?;
             if unknown.is_empty() {
                 println!("no operation's outcome is unknown");
             }
@@ -3840,7 +3938,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 // lineage, since this reads rows.
                 through_global_seq: None,
                 stream: None,
-                session_id: args.session,
+                session_id: args.session.as_ref().map(SessionRef::id),
                 task_id: None,
                 event_type: None,
                 caused_by: None,
@@ -3865,6 +3963,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         Command::Eval(command) => eval::run(cli, command),
         Command::Profile(command) => profile::run(cli, command),
         Command::Config(command) => configuration::run(cli, command),
+        Command::Sandbox(command) => sandbox::run(command),
 
         Command::Store(StoreCommand::Info) => {
             let db = open_database(cli)?;
@@ -4139,6 +4238,97 @@ pub(crate) fn call_daemon(endpoint: &Endpoint, request: Request) -> Result<Respo
 
 /// Refuse an embedded command while a daemon is serving the same state.
 ///
+/// The operations whose outcome is unknown, oldest first, that no person
+/// has settled, of one session or every one: a read of the records, which
+/// a serving daemon does not stop, and what `oath operation resolve`'s
+/// short ids resolve against.
+fn unknown_operations(
+    cli: &Cli,
+    session: Option<SessionId>,
+) -> Result<Vec<oath_runtime::inspect::UnknownOperation>, CliError> {
+    let data_dir = paths::data_dir(cli.data_dir.clone()).ok_or(CliError::NoDataDirectory)?;
+    let db = Arc::new(open_database(cli)?);
+    let clock: Arc<dyn oath_core::time::Clock> = Arc::new(SystemClock);
+    let artifacts =
+        LocalCasArtifactStore::open(paths::artifact_root(&data_dir), Arc::clone(&db), clock)
+            .map_err(CliError::Store)?;
+    let events = SqliteEventStore::new(
+        Arc::clone(&db),
+        Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    );
+    oath_runtime::inspect::unknown_operations(&db, &events, &artifacts, session)
+        .map_err(CliError::Runtime)
+}
+
+/// Every identifier reference `command` carries, which
+/// [`reference::resolve_all`] resolves before the command runs. Each command
+/// that takes a session, an approval or an operation is named here; one missed
+/// would name the identity no host mints, and be refused as unknown.
+fn references_of(command: &Command) -> reference::References<'_> {
+    let mut found = reference::References::default();
+    let session: Option<&SessionRef> = match command {
+        Command::Changeset(
+            ChangesetCommand::Show { session, .. }
+            | ChangesetCommand::Publish { session, .. }
+            | ChangesetCommand::Reject { session, .. },
+        )
+        | Command::Agent(
+            AgentCommand::Show { session, .. } | AgentCommand::Cancel { session, .. },
+        )
+        | Command::Context(
+            ContextCommand::Show {
+                target: ContextTarget { session, .. },
+            }
+            | ContextCommand::Why {
+                target: ContextTarget { session, .. },
+                ..
+            }
+            | ContextCommand::Budget {
+                target: ContextTarget { session, .. },
+            },
+        )
+        | Command::Memory(MemoryCommand::Consolidate { session, .. })
+        | Command::Python(PythonCommand::Restart { session, .. })
+        | Command::Policy(PolicyCommand::Explain { session, .. })
+        | Command::Session(
+            SessionCommand::Prompt { session, .. }
+            | SessionCommand::Resume { session, .. }
+            | SessionCommand::Cancel { session, .. }
+            | SessionCommand::Close { session, .. }
+            | SessionCommand::Pause { session, .. }
+            | SessionCommand::Archive { session, .. }
+            | SessionCommand::Unarchive { session, .. }
+            | SessionCommand::Fork { session, .. }
+            | SessionCommand::RestorePoints { session, .. }
+            | SessionCommand::Undo { session, .. }
+            | SessionCommand::Redo { session, .. }
+            | SessionCommand::Delete { session, .. }
+            | SessionCommand::Answer { session, .. }
+            | SessionCommand::Pin { session, .. }
+            | SessionCommand::Unpin { session }
+            | SessionCommand::Show { session }
+            | SessionCommand::Attach { session, .. },
+        ) => Some(session),
+        Command::Memory(MemoryCommand::Remember { session, .. })
+        | Command::Open(OpenArgs { session, .. })
+        | Command::Extension(ExtensionCommand::Login { session, .. })
+        | Command::Operation(OperationCommand::List { session, .. })
+        | Command::Events(EventArgs { session, .. }) => session.as_ref(),
+        _ => None,
+    };
+    found.sessions.extend(session);
+    match command {
+        Command::Approval(
+            ApprovalCommand::Resolve { approval, .. } | ApprovalCommand::Show { approval },
+        ) => found.approvals.push(approval),
+        Command::Operation(OperationCommand::Resolve { operation, .. }) => {
+            found.operations.push(operation);
+        }
+        _ => {}
+    }
+    found
+}
+
 /// Two hosts writing one database is not a race the store loses — `TaskState`
 /// carries an optimistic version, so the loser is refused rather than
 /// overwritten — but it is a session running under two supervisors, with the
@@ -4262,6 +4452,8 @@ fn runtime_config(
     if let Some(curator) = &files.settings.memory.curator {
         config = config.with_curator_deployment(curator.clone());
     }
+    // The person's toolchain in the sandbox, `[sandbox]`.
+    config = config.with_toolchain(toolchain_in_effect());
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept. The egress gateway's authority is kept there
     // too, for a process holding a stand-in.
@@ -4276,6 +4468,26 @@ fn runtime_config(
     // `/proc/self/exe`, and bound from that descriptor, so a sandbox always
     // runs the build this host is, whatever its path names now.
     if let Ok(executable) = oath_runtime::HostExecutable::own() {
+        // Once an install renames another build over the name it started
+        // from, a private copy of this build, under the state directory,
+        // is bound instead; a host's start removes the copies of any other
+        // build. A test that names no state directory of its own never writes
+        // the machine's, as its daemon's log does not.
+        let state_named = std::env::var_os("XDG_STATE_HOME")
+            .map(std::path::PathBuf::from)
+            .is_some_and(|p| p.is_absolute());
+        let copies = accounts::state_root()
+            .filter(|_| state_named || !oath_runtime::log_in_data_for_tests());
+        let executable = match copies {
+            Some(state) => {
+                let executable = executable.copying_into(state.join(EXECUTABLE_COPIES));
+                if let Err(error) = executable.remove_other_copies() {
+                    tracing::warn!(%error, "the copies of another build of oath could not be removed");
+                }
+                executable
+            }
+            None => executable,
+        };
         // And the Landlock step every sandbox runs before its command, where
         // the kernel offers the restriction.
         config = config
@@ -4283,6 +4495,23 @@ fn runtime_config(
             .with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable));
     }
     config.granting(allow).map_err(CliError::Runtime)
+}
+
+/// Where a host keeps the private copies of its own executable, under its
+/// state directory.
+pub(crate) const EXECUTABLE_COPIES: &str = "executables";
+
+/// The person's toolchain as the system's and the person's `config.toml`
+/// declare it, `[sandbox]`, with the home its `~/` names and the build
+/// cache's directory.
+pub(crate) fn toolchain_in_effect() -> oath_runtime::ToolchainConfig {
+    oath_runtime::ToolchainConfig {
+        declaration: config_in_effect().settings.sandbox.declaration(),
+        home: std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(std::path::PathBuf::from),
+        cache: oath_runtime::settings::build_cache_dir(),
+    }
 }
 
 /// The harness policy the person's and the system's `harness.toml` give,
@@ -5628,7 +5857,7 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
     Ok(match command {
         Command::Approval(ApprovalCommand::Resolve { approval, answer }) => (
             Request::ApprovalResolve(ApprovalResolveParams {
-                approval_id: *approval,
+                approval_id: approval.id(),
                 answer: (*answer).into(),
             }),
             None,
@@ -5638,7 +5867,7 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
             capability,
         }) => (
             Request::PolicyExplain(PolicyExplainParams {
-                session_id: *session,
+                session_id: session.id(),
                 capability: capability.clone(),
             }),
             None,
@@ -5698,7 +5927,7 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
             };
             (
                 Request::SessionPinRoute(oath_protocol::command::SessionPinRouteParams {
-                    session_id: *session,
+                    session_id: session.id(),
                     target,
                 }),
                 None,
@@ -5706,7 +5935,7 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
         }
         Command::Session(SessionCommand::Unpin { session }) => (
             Request::SessionUnpinRoute(oath_protocol::command::SessionUnpinRouteParams {
-                session_id: *session,
+                session_id: session.id(),
             }),
             None,
         ),
@@ -5716,7 +5945,7 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
             ..
         }) => (
             Request::OperationResolve(oath_protocol::command::OperationResolveParams {
-                operation_id: *operation,
+                operation_id: operation.id(),
                 resolution: if *happened {
                     oath_protocol::dto::OperationResolution::Happened
                 } else {
@@ -5830,7 +6059,7 @@ fn memory_request(command: &MemoryCommand) -> Result<Request, CliError> {
                 content: content.clone(),
                 kind: (*kind).into(),
                 scope,
-                session_id: *session,
+                session_id: session.as_ref().map(SessionRef::id),
                 path,
             })
         }
@@ -6747,6 +6976,11 @@ enum CliError {
     #[error("{0}")]
     Usage(String),
 
+    /// An identifier a person wrote that names none, or more than one, saying
+    /// which.
+    #[error("{0}")]
+    Unresolved(String),
+
     #[error(transparent)]
     Client(#[from] oath_protocol::ClientError),
 
@@ -6763,6 +6997,152 @@ enum CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed(arguments: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("oath").chain(arguments.iter().copied()))
+            .expect("parses")
+            .finish()
+            .expect("finishes")
+    }
+
+    fn refused(arguments: &[&str]) -> bool {
+        Cli::try_parse_from(std::iter::once("oath").chain(arguments.iter().copied()))
+            .map_err(drop)
+            .and_then(|cli| cli.finish().map_err(drop))
+            .is_err()
+    }
+
+    // Every command that takes a session, an approval or an operation takes a
+    // short id, and each is found to be resolved before the command runs; one
+    // missed would name the unminted identity.
+    #[test]
+    fn every_reference_a_command_takes_is_resolved_before_it_runs() {
+        let s = "4f2a1c9b";
+        let commands: [&[&str]; 40] = [
+            &[s],
+            &["session", "prompt", s, "hi"],
+            &["session", "resume", s],
+            &["session", "cancel", s],
+            &["session", "close", s],
+            &["session", "pause", s],
+            &["session", "archive", s],
+            &["session", "unarchive", s],
+            &["session", "fork", s],
+            &["session", "restore-points", s],
+            &["session", "undo", s],
+            &["session", "redo", s],
+            &["session", "delete", s],
+            &[
+                "session",
+                "answer",
+                s,
+                "question_01920000-0000-7000-8000-000000000001",
+                "yes",
+            ],
+            &["session", "pin", s, "--model", "m"],
+            &["session", "unpin", s],
+            &["session", "show", s],
+            &["session", "attach", s],
+            &[
+                "changeset",
+                "show",
+                s,
+                "changeset_01920000-0000-7000-8000-000000000001",
+            ],
+            &[
+                "changeset",
+                "publish",
+                s,
+                "changeset_01920000-0000-7000-8000-000000000001",
+            ],
+            &[
+                "changeset",
+                "reject",
+                s,
+                "changeset_01920000-0000-7000-8000-000000000001",
+            ],
+            &[
+                "agent",
+                "show",
+                s,
+                "agent_01920000-0000-7000-8000-000000000001",
+            ],
+            &[
+                "agent",
+                "cancel",
+                s,
+                "agent_01920000-0000-7000-8000-000000000001",
+            ],
+            &["context", "show", s],
+            &["context", "why", "memory:x", s],
+            &["context", "budget", s],
+            &["memory", "consolidate", s],
+            &["memory", "remember", "x", "--session", s],
+            &["python", "restart", s],
+            &["policy", "explain", s, "filesystem.read"],
+            &["operation", "list", "--session", s],
+            &["events", "--session", s],
+            &["extension", "login", "x", "--decline", "--session", s],
+            &["approval", "resolve", s, "once"],
+            &["approval", "show", s],
+            &["operation", "resolve", s, "--happened"],
+            &["--new"],
+            &["last"],
+            &["--from-start", s],
+            &["session", "list"],
+        ];
+        let mut found = 0;
+        for arguments in commands {
+            let cli = parsed(arguments);
+            let references = references_of(&cli.command);
+            let named = references.sessions.len()
+                + references.approvals.len()
+                + references.operations.len();
+            let expected = usize::from(arguments.contains(&s) || arguments == ["last"]);
+            assert_eq!(named, expected, "{arguments:?}");
+            found += named;
+        }
+        assert_eq!(found, 38);
+    }
+
+    // `oath` with no command opens the shell, `oath
+    // <session>` that session, and a command's name is never taken for a
+    // session; `--new` names none.
+    #[test]
+    fn bare_oath_opens_the_shell_and_a_command_is_never_a_session() {
+        assert!(matches!(
+            parsed(&[]).command,
+            Command::Open(OpenArgs {
+                session: None,
+                new: false,
+                from_start: false
+            })
+        ));
+        assert!(matches!(
+            parsed(&["--new"]).command,
+            Command::Open(OpenArgs { new: true, .. })
+        ));
+        assert!(matches!(
+            parsed(&["4f2a1c9b"]).command,
+            Command::Open(OpenArgs {
+                session: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parsed(&["session", "list"]).command,
+            Command::Session(SessionCommand::List { .. })
+        ));
+        assert!(matches!(
+            parsed(&["--data-dir", "/d", "session", "list", "--all"]).command,
+            Command::Session(SessionCommand::List { all: true, .. })
+        ));
+        assert!(refused(&["--new", "last"]));
+        assert!(refused(&["--new", "session", "list"]));
+        assert!(refused(&["4f2a1c9b", "session", "list"]));
+        assert!(refused(&["--from-start", "status"]));
+        assert!(refused(&["not-a-session"]));
+    }
 
     // A question code waits on says, at the terminal, what its call sends
     // behind the gutter and its reason revealed; one whose call cannot be read

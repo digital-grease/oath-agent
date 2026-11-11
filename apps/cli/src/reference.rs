@@ -1,0 +1,515 @@
+//! Identifiers a person types: whole, by their short form, or `last`.
+//!
+//! Every command that takes a session takes its full identity, its UUID
+//! alone, `last` (the newest session by last activity in the current
+//! folder), or six or more of its UUID's trailing hexadecimal digits with
+//! or without `session_`; an approval and an operation take the same, but
+//! `last`. A reference is resolved once, before the command runs, against
+//! what the command can list: a session against `session.list`, an
+//! approval against the pending approvals of the sessions it can list, an
+//! operation against `oath operation list`'s answer. One that names more
+//! than one is refused with each it names; one that names none is refused.
+//! A whole identity is sent as written, resolved against nothing, so an
+//! approval no longer pending, or a session no listing shows, is named in
+//! full and answered by the host. The command line sends the full
+//! identity: the protocol is unchanged.
+//!
+//! [`Ref`] is the shared resolver: grants and rules, whose listings arrive
+//! with `grant.list` and `policy.rules`, implement [`Referable`] and give
+//! their candidates the same way.
+
+use std::fmt;
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+use oath_core::Timestamp;
+use oath_core::ids::{
+    ApprovalRequestId, OperationId, SessionId, TypedId, WrittenId, short_form, unminted,
+};
+use oath_protocol::command::{Request, Response, SessionListParams};
+use oath_protocol::dto::SessionSummary;
+use oath_protocol::transport::Endpoint;
+
+use crate::{Cli, CliError, Command};
+
+/// A kind of identifier a person may name by its short form.
+pub(crate) trait Referable: TypedId + fmt::Debug + Send + Sync + 'static {
+    /// What a person calls one.
+    const NOUN: &'static str;
+    /// Whether `last` names one: the newest by last activity in the
+    /// current folder.
+    const LAST: bool = false;
+}
+
+impl Referable for SessionId {
+    const NOUN: &'static str = "session";
+    const LAST: bool = true;
+}
+
+impl Referable for ApprovalRequestId {
+    const NOUN: &'static str = "approval";
+}
+
+impl Referable for OperationId {
+    const NOUN: &'static str = "operation";
+}
+
+/// How a reference was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Written {
+    /// An identity, whole or by trailing digits.
+    Id(WrittenId),
+    /// `last`.
+    Last,
+}
+
+/// An identifier as a person wrote it on the command line, and the one it
+/// names once resolved.
+#[derive(Debug, Clone)]
+pub(crate) struct Ref<T> {
+    written: String,
+    how: Written,
+    resolved: OnceLock<T>,
+}
+
+/// A session reference.
+pub(crate) type SessionRef = Ref<SessionId>;
+
+impl<T: Referable> FromStr for Ref<T> {
+    type Err = String;
+
+    fn from_str(written: &str) -> Result<Self, Self::Err> {
+        let how = if T::LAST && written.trim() == "last" {
+            Written::Last
+        } else {
+            Written::Id(WrittenId::parse::<T>(written).ok_or_else(|| {
+                format!(
+                    "{written:?} names no {noun}: write its identity, or {min} or more of the \
+                     last hexadecimal digits of its UUID{last}",
+                    noun = T::NOUN,
+                    min = oath_core::ids::MIN_TRAILING_DIGITS,
+                    last = if T::LAST { ", or `last`" } else { "" },
+                )
+            })?)
+        };
+        let resolved = OnceLock::new();
+        if let Written::Id(id) = &how
+            && let Some(whole) = id.whole::<T>()
+        {
+            let _ = resolved.set(whole);
+        }
+        Ok(Self {
+            written: written.trim().to_owned(),
+            how,
+            resolved,
+        })
+    }
+}
+
+impl<T: Referable> Ref<T> {
+    /// The identifier it names.
+    ///
+    /// Read only after [`resolve_all`] has resolved every reference of the
+    /// command; one left unresolved names the nil UUID, which no host
+    /// holds, so a reference a resolution missed is refused by the host as
+    /// unknown rather than taken for another (fail closed).
+    pub(crate) fn id(&self) -> T {
+        self.resolved.get().copied().unwrap_or_else(unminted)
+    }
+
+    /// Whether naming it needs a listing: it is not a whole identity.
+    fn unresolved(&self) -> bool {
+        self.resolved.get().is_none()
+    }
+
+    /// Resolve it among `candidates`, the listing of what the command can
+    /// name; `here` are those of the current folder, for `last`.
+    fn resolve(&self, candidates: &[Candidate<T>]) -> Result<(), CliError> {
+        if !self.unresolved() {
+            return Ok(());
+        }
+        let id = match &self.how {
+            Written::Last => candidates
+                .iter()
+                .filter(|candidate| candidate.here)
+                .max_by_key(|candidate| candidate.last_activity)
+                .map(|candidate| candidate.id)
+                .ok_or_else(|| {
+                    CliError::Unresolved(format!(
+                        "`last` names no {}: none has worked in this folder (`oath session \
+                         list --all` lists every folder's)",
+                        T::NOUN
+                    ))
+                })?,
+            Written::Id(written) => {
+                let matching: Vec<&Candidate<T>> = candidates
+                    .iter()
+                    .filter(|candidate| written.matches(&candidate.id))
+                    .collect();
+                match matching.as_slice() {
+                    [one] => one.id,
+                    [] => {
+                        return Err(CliError::Unresolved(format!(
+                            "{:?} names no {} this command can list",
+                            self.written,
+                            T::NOUN
+                        )));
+                    }
+                    several => {
+                        let mut said = format!(
+                            "{:?} names {} {}s; write more of the digits of the one you \
+                             mean, or its whole identity:",
+                            self.written,
+                            several.len(),
+                            T::NOUN
+                        );
+                        for candidate in several {
+                            said.push_str(&format!(
+                                "\n  {}  {}",
+                                candidate.id,
+                                oath_core::text::reveal(&candidate.about)
+                            ));
+                        }
+                        return Err(CliError::Unresolved(said));
+                    }
+                }
+            }
+        };
+        let _ = self.resolved.set(id);
+        Ok(())
+    }
+}
+
+impl<T: Referable> fmt::Display for Ref<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.resolved.get() {
+            Some(id) => write!(f, "{id}"),
+            None => f.write_str(&self.written),
+        }
+    }
+}
+
+/// Something a reference may name, as a listing gives it.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate<T> {
+    /// Its identity.
+    pub(crate) id: T,
+    /// What a refusal listing it says of it: a session's folder and
+    /// objective, an approval's session and question.
+    pub(crate) about: String,
+    /// Its last activity, which `last` takes the newest of.
+    pub(crate) last_activity: Timestamp,
+    /// Whether it works in the current folder, where `last` looks.
+    pub(crate) here: bool,
+}
+
+/// A session's candidate from its summary.
+fn session_candidate(summary: &SessionSummary, here: bool) -> Candidate<SessionId> {
+    Candidate {
+        id: summary.session_id,
+        about: format!(
+            "{}  {}",
+            summary.workspace.as_deref().unwrap_or("-"),
+            summary.objective.as_deref().map_or_else(
+                || "(no objective)".to_owned(),
+                |o| oath_tui::render::cut(o, oath_tui::render::LISTED_OBJECTIVE)
+            )
+        ),
+        last_activity: summary.updated_at,
+        here,
+    }
+}
+
+/// The current folder, canonical as roots are judged, as text; `None`
+/// where it cannot be read.
+pub(crate) fn current_folder() -> Option<String> {
+    std::env::current_dir()
+        .ok()
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .and_then(|dir| dir.to_str().map(str::to_owned))
+}
+
+/// The sessions `params` lists, through the daemon serving or from the
+/// store, by the one listing both give (`oath_daemon::listing`).
+pub(crate) fn list_sessions(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+    params: SessionListParams,
+) -> Result<Vec<SessionSummary>, CliError> {
+    match remote {
+        Some(endpoint) => {
+            match crate::block_on_client(endpoint, |client| async move {
+                client.call(Request::SessionList(params)).await
+            })? {
+                Response::SessionList(listed) => Ok(listed.sessions),
+                other => Err(CliError::UnexpectedResponse {
+                    method: other.method().as_str(),
+                }),
+            }
+        }
+        None => {
+            let db = crate::open_database(cli)?;
+            Ok(oath_daemon::listing::sessions(&db, &params)?)
+        }
+    }
+}
+
+/// Every session a reference may name: every folder's, archived ones
+/// among them, and which are the current folder's.
+fn session_candidates(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+) -> Result<Vec<Candidate<SessionId>>, CliError> {
+    let every = SessionListParams {
+        limit: Some(u32::MAX),
+        archived: true,
+        ..SessionListParams::default()
+    };
+    let here: std::collections::HashSet<SessionId> = match current_folder() {
+        Some(folder) => list_sessions(
+            cli,
+            remote,
+            SessionListParams {
+                limit: Some(u32::MAX),
+                workspace: Some(folder),
+                ..SessionListParams::default()
+            },
+        )?
+        .iter()
+        .map(|summary| summary.session_id)
+        .collect(),
+        None => std::collections::HashSet::new(),
+    };
+    Ok(list_sessions(cli, remote, every)?
+        .iter()
+        .map(|summary| session_candidate(summary, here.contains(&summary.session_id)))
+        .collect())
+}
+
+/// The pending approvals of the sessions the command can list, each read
+/// from its session's snapshot through the daemon serving, or from the
+/// store.
+fn approval_candidates(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+) -> Result<Vec<Candidate<ApprovalRequestId>>, CliError> {
+    let open = SessionListParams {
+        limit: Some(u32::MAX),
+        open: true,
+        ..SessionListParams::default()
+    };
+    let sessions = list_sessions(cli, remote, open)?;
+    let mut candidates = Vec::new();
+    match remote {
+        Some(endpoint) => {
+            let ids: Vec<SessionId> = sessions.iter().map(|s| s.session_id).collect();
+            let endpoint = endpoint.clone();
+            let snapshots = crate::block_on_multi(async move {
+                let (client, _events) =
+                    oath_protocol::client::Client::connect(&endpoint, "oath", Vec::new()).await?;
+                let mut snapshots = Vec::new();
+                for session_id in ids {
+                    let attached = client
+                        .call(Request::SessionAttach(
+                            oath_protocol::command::SessionAttachParams {
+                                session_id,
+                                cursor: None,
+                            },
+                        ))
+                        .await;
+                    let _ = client
+                        .call(Request::SessionDetach(
+                            oath_protocol::command::SessionDetachParams { session_id },
+                        ))
+                        .await;
+                    if let Ok(Response::SessionAttach(result)) = attached {
+                        snapshots.push(result.snapshot);
+                    }
+                }
+                client.close().await;
+                Ok::<_, CliError>(snapshots)
+            })?;
+            for snapshot in snapshots {
+                for pending in &snapshot.pending_approvals {
+                    candidates.push(Candidate {
+                        id: pending.approval_id,
+                        about: format!(
+                            "session {}: {} on {}",
+                            short_form(&snapshot.session.session_id),
+                            pending.capability,
+                            pending.resource
+                        ),
+                        last_activity: pending.created_at,
+                        here: false,
+                    });
+                }
+            }
+        }
+        None => {
+            let db = crate::open_database(cli)?;
+            let reader = db.reader().map_err(CliError::Store)?;
+            for session in &sessions {
+                for pending in oath_store::repository::approval::list_pending_for_session(
+                    &reader,
+                    session.session_id,
+                )
+                .map_err(CliError::Store)?
+                {
+                    candidates.push(Candidate {
+                        id: pending.id,
+                        about: format!(
+                            "session {}: {}",
+                            short_form(&session.session_id),
+                            pending.reason
+                        ),
+                        last_activity: pending.created_at,
+                        here: false,
+                    });
+                }
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+/// The operations whose outcome is unknown, as `oath operation list` reads
+/// them: from the store, which a serving daemon does not stop.
+fn operation_candidates(cli: &Cli) -> Result<Vec<Candidate<OperationId>>, CliError> {
+    Ok(crate::unknown_operations(cli, None)?
+        .into_iter()
+        .map(|operation| Candidate {
+            id: operation.operation_id,
+            about: oath_runtime::interruption::described(
+                operation.tool.as_deref().unwrap_or(&operation.kind),
+                operation.target.as_deref(),
+            ),
+            last_activity: operation.started_at.unwrap_or(Timestamp::UNIX_EPOCH),
+            here: false,
+        })
+        .collect())
+}
+
+/// Resolve every reference `command` carries, listing only what a
+/// reference that is not whole needs (the module's documentation).
+///
+/// # Errors
+///
+/// [`CliError::Unresolved`] for a reference that names none or more than
+/// one, and whatever the listing it needs fails with.
+pub(crate) fn resolve_all(
+    cli: &Cli,
+    command: &Command,
+    remote: Option<&Endpoint>,
+) -> Result<(), CliError> {
+    let references = crate::references_of(command);
+    if references.sessions.iter().any(|r| r.unresolved()) {
+        let candidates = session_candidates(cli, remote)?;
+        for reference in &references.sessions {
+            reference.resolve(&candidates)?;
+        }
+    }
+    if references.approvals.iter().any(|r| r.unresolved()) {
+        let candidates = approval_candidates(cli, remote)?;
+        for reference in &references.approvals {
+            reference.resolve(&candidates)?;
+        }
+    }
+    if references.operations.iter().any(|r| r.unresolved()) {
+        let candidates = operation_candidates(cli)?;
+        for reference in &references.operations {
+            reference.resolve(&candidates)?;
+        }
+    }
+    Ok(())
+}
+
+/// The references one command carries, by kind.
+#[derive(Debug, Default)]
+pub(crate) struct References<'a> {
+    pub(crate) sessions: Vec<&'a SessionRef>,
+    pub(crate) approvals: Vec<&'a Ref<ApprovalRequestId>>,
+    pub(crate) operations: Vec<&'a Ref<OperationId>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(
+        low: u32,
+        folder: &str,
+        objective: &str,
+        at: i64,
+        here: bool,
+    ) -> Candidate<SessionId> {
+        Candidate {
+            id: format!("session_01920000-0000-7000-8000-0000{low:08x}")
+                .parse()
+                .unwrap(),
+            about: format!("{folder}  {objective}"),
+            last_activity: Timestamp::from_unix_nanos(i128::from(at) * 1_000_000_000).unwrap(),
+            here,
+        }
+    }
+
+    // Six or more trailing digits name the one session they match.
+    #[test]
+    fn an_unambiguous_suffix_resolves_to_its_session() {
+        let candidates = [
+            session(0x4f2a_1c9b, "/a", "one", 1, true),
+            session(0x77aa_1c9b, "/b", "two", 2, false),
+        ];
+        let reference: SessionRef = "4f2a1c9b".parse().unwrap();
+        reference.resolve(&candidates).unwrap();
+        assert_eq!(reference.id(), candidates[0].id);
+    }
+
+    // A reference naming two is refused, listing both with their folders and
+    // objectives, and neither is taken; one naming none is refused.
+    #[test]
+    fn an_ambiguous_suffix_is_refused_naming_each_it_matches() {
+        let candidates = [
+            session(0x4f2a_1c9b, "/a", "first objective", 1, true),
+            session(0x772a_1c9b, "/b", "second objective", 2, false),
+        ];
+        let reference: SessionRef = "2a1c9b".parse().unwrap();
+        let refused = reference.resolve(&candidates).unwrap_err().to_string();
+        assert!(refused.contains("names 2 sessions"), "{refused}");
+        assert!(
+            refused.contains("first objective") && refused.contains("/b"),
+            "{refused}"
+        );
+        assert_eq!(reference.id(), unminted::<SessionId>());
+        let none: SessionRef = "ffffff".parse().unwrap();
+        assert!(none.resolve(&candidates).is_err());
+        assert_eq!(none.id(), unminted::<SessionId>());
+    }
+
+    // `last` is the newest session by last activity in the current folder,
+    // never another folder's however recent.
+    #[test]
+    fn last_names_the_newest_session_by_activity_in_the_folder() {
+        let candidates = [
+            session(0x1111_1111, "/here", "older", 10, true),
+            session(0x2222_2222, "/here", "newer", 20, true),
+            session(0x3333_3333, "/there", "newest elsewhere", 30, false),
+        ];
+        let reference: SessionRef = "last".parse().unwrap();
+        reference.resolve(&candidates).unwrap();
+        assert_eq!(reference.id(), candidates[1].id);
+        let nowhere: SessionRef = "last".parse().unwrap();
+        assert!(nowhere.resolve(&candidates[2..]).is_err());
+        assert!("last".parse::<Ref<ApprovalRequestId>>().is_err());
+    }
+
+    // A whole identity is sent as written, resolved against nothing: an
+    // approval no longer pending is named in full.
+    #[test]
+    fn a_whole_identity_needs_no_listing() {
+        let id = ApprovalRequestId::generate();
+        let reference: Ref<ApprovalRequestId> = id.to_string().parse().unwrap();
+        assert!(!reference.unresolved());
+        reference.resolve(&[]).unwrap();
+        assert_eq!(reference.id(), id);
+    }
+}

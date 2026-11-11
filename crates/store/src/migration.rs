@@ -8,7 +8,7 @@
 //! gain columns, indexes, and tables without changing any historical event
 //! payload's schema version.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::error::{StoreError, StoreResult};
 
@@ -508,55 +508,95 @@ pub fn apply_schema(connection: &Connection, schema: Schema) -> StoreResult<()> 
             .iter()
             .find(|(version, _, _)| *version == migration.version)
         {
-            if name != migration.name {
-                return Err(StoreError::Migration {
-                    version: migration.version,
-                    name: name.clone(),
-                    message: format!(
-                        "the database holds another schema's migrations, not the {schema:?} \
-                         store's"
-                    ),
-                });
-            }
-            if recorded != &checksum {
-                return Err(StoreError::Migration {
-                    version: migration.version,
-                    name: name.clone(),
-                    message: "the applied migration does not match the one compiled into this \
-                              build; the database was migrated by a different build"
-                        .to_owned(),
-                });
-            }
+            matches_recorded(schema, migration, &checksum, name, recorded)?;
             continue;
         }
 
         if migration.rebuilds_tables {
             connection.pragma_update(None, "foreign_keys", "OFF")?;
         }
-        let applied = apply_one(connection, migration, &checksum);
+        let applied = apply_pending(connection, schema, migration, &checksum);
         if migration.rebuilds_tables {
             connection.pragma_update(None, "foreign_keys", "ON")?;
         }
-        applied?;
-        tracing::info!(
-            version = migration.version,
-            name = migration.name,
-            "applied schema migration"
-        );
+        if applied? {
+            tracing::info!(
+                version = migration.version,
+                name = migration.name,
+                "applied schema migration"
+            );
+        }
     }
 
     Ok(())
 }
 
-/// Apply one migration and its bookkeeping row in one transaction, checking
-/// every reference first when it rebuilt tables with enforcement off.
-fn apply_one(connection: &Connection, migration: &Migration, checksum: &str) -> StoreResult<()> {
+/// Refuse a recorded migration that is not `migration` as this build
+/// compiled it: another schema's, or the same version changed since.
+fn matches_recorded(
+    schema: Schema,
+    migration: &Migration,
+    checksum: &str,
+    name: &str,
+    recorded: &str,
+) -> StoreResult<()> {
+    if name != migration.name {
+        return Err(StoreError::Migration {
+            version: migration.version,
+            name: name.to_owned(),
+            message: format!(
+                "the database holds another schema's migrations, not the {schema:?} store's"
+            ),
+        });
+    }
+    if recorded != checksum {
+        return Err(StoreError::Migration {
+            version: migration.version,
+            name: name.to_owned(),
+            message: "the applied migration does not match the one compiled into this build; \
+                      the database was migrated by a different build"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Apply one migration of `schema` and its bookkeeping row in one
+/// transaction, checking every reference first when it rebuilt tables with
+/// enforcement off; `false` when another connection applied it first.
+///
+/// The transaction is `IMMEDIATE`: it takes the store's write lock before
+/// it reads whether the migration is recorded, so a second host migrating
+/// the same store at once, a command beside a daemon making its evaluation
+/// store, waits for the first under its busy timeout and then finds the
+/// migration recorded, rather than reading the store before the first
+/// commits and failing on the bookkeeping row's key
+/// (finding). A deferred transaction would not wait: SQLite refuses its upgrade
+/// to a writer at once rather than risk a deadlock.
+fn apply_pending(
+    connection: &Connection,
+    schema: Schema,
+    migration: &Migration,
+    checksum: &str,
+) -> StoreResult<bool> {
     let failed = |message: String| StoreError::Migration {
         version: migration.version,
         name: migration.name.to_owned(),
         message,
     };
-    let tx = connection.unchecked_transaction()?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+    let recorded: Option<(String, String)> = tx
+        .query_row(
+            "SELECT name, checksum FROM schema_migrations WHERE version = ?1",
+            [migration.version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((name, recorded)) = recorded {
+        matches_recorded(schema, migration, checksum, &name, &recorded)?;
+        return Ok(false);
+    }
     tx.execute_batch(migration.sql)
         .map_err(|e| failed(e.to_string()))?;
     if migration.rebuilds_tables {
@@ -576,7 +616,7 @@ fn apply_one(connection: &Connection, migration: &Migration, checksum: &str) -> 
         rusqlite::params![migration.version, migration.name, checksum],
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 /// The schema version the database is currently at, or `0` if none applied.
@@ -617,6 +657,15 @@ fn checksum(sql: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Apply one operational migration, as the loop does.
+    fn apply_one(
+        connection: &Connection,
+        migration: &Migration,
+        checksum: &str,
+    ) -> StoreResult<()> {
+        apply_pending(connection, Schema::Operational, migration, checksum).map(drop)
+    }
+
     fn connection() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection
@@ -645,6 +694,111 @@ mod tests {
         apply_all(&connection).unwrap();
         assert_eq!(current_version(&connection).unwrap(), version);
         assert_eq!(version, target_version());
+    }
+
+    // (finding): two hosts migrating one fresh store at once, a command beside
+    // a daemon making its evaluation store, both succeed, the second waiting
+    // for the first and finding each migration recorded, and each migration is
+    // recorded once. Many fresh stores of both schemas, so the two meet within
+    // one migration as often as between two.
+    #[test]
+    fn two_connections_migrating_one_fresh_store_at_once_both_succeed_applying_each_once() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..24 {
+            let schema = if round % 2 == 0 {
+                Schema::Evaluation
+            } else {
+                Schema::Operational
+            };
+            let path = dir.path().join(format!("store-{round}.db"));
+            let open = || {
+                let connection = Connection::open(&path).unwrap();
+                connection
+                    .busy_timeout(std::time::Duration::from_secs(30))
+                    .unwrap();
+                connection
+                    .pragma_update(None, "foreign_keys", "ON")
+                    .unwrap();
+                connection
+            };
+            // The file made, in write-ahead mode as every store is, before
+            // the two race.
+            let first = open();
+            let _: String = first
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .unwrap();
+            let second = open();
+            let barrier = std::sync::Barrier::new(2);
+            let results: Vec<StoreResult<()>> = std::thread::scope(|scope| {
+                let racing = [first, second].map(|connection| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        apply_schema(&connection, schema)
+                    })
+                });
+                racing.map(|t| t.join().unwrap()).into_iter().collect()
+            });
+            for result in &results {
+                assert!(result.is_ok(), "{schema:?}, round {round}: {result:?}");
+            }
+            let check = open();
+            let versions: Vec<i64> = check
+                .prepare("SELECT version FROM schema_migrations ORDER BY version")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let expected: Vec<i64> = schema.migrations().iter().map(|m| m.version).collect();
+            assert_eq!(versions, expected, "each recorded once, in order");
+        }
+    }
+
+    // A migration another host recorded while this one waited for the store is
+    // skipped only when it is this build's; one a different build recorded is
+    // refused, as at the start.
+    #[test]
+    fn a_migration_recorded_meanwhile_by_another_build_is_refused_not_skipped() {
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                     checksum TEXT NOT NULL, applied_at TEXT NOT NULL) STRICT;",
+            )
+            .unwrap();
+        let first = &MIGRATIONS[0];
+        connection
+            .execute(
+                "INSERT INTO schema_migrations (version, name, checksum, applied_at)
+                 VALUES (?1, ?2, 'another build', 't')",
+                rusqlite::params![first.version, first.name],
+            )
+            .unwrap();
+        let refused = apply_one(&connection, first, &checksum(first.sql)).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("migrated by a different build"),
+            "{refused}"
+        );
+        connection
+            .execute(
+                "UPDATE schema_migrations SET checksum = ?1",
+                [checksum(first.sql)],
+            )
+            .unwrap();
+        assert!(
+            !apply_pending(
+                &connection,
+                Schema::Operational,
+                first,
+                &checksum(first.sql)
+            )
+            .unwrap(),
+            "this build's, recorded meanwhile: skipped"
+        );
     }
 
     #[test]

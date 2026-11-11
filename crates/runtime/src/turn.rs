@@ -8754,20 +8754,44 @@ impl RoutingRole {
     };
 }
 
+/// `text`, a provider's words, as the host keeps them: every credential
+/// this process's resolvers handed out scrubbed from them, a key of no
+/// shape the secret gate's patterns know among them. The patterns themselves
+/// were applied as the failure was built
+/// (`oath_inference::ProviderError::new`), where the inference crate, which
+/// cannot reach the resolver, takes the words from the provider.
+pub(crate) fn scrubbed_words(text: &str) -> String {
+    oath_execution::credential::scrub_handed_out(text)
+}
+
+/// `error`, a provider's failure as an adapter gave it, with its words
+/// [`scrubbed_words`]: applied once, where the runtime takes a failure
+/// from an adapter, so that the turn's ending, its attempts, its outcome,
+/// a child's end and anything a client is told hold no key the provider
+/// echoed. The curator takes none of a failure's words, only its class
+/// (`curator.rs`), so it has no need of this.
+pub(crate) fn provider_words(
+    mut error: oath_inference::ProviderError,
+) -> oath_inference::ProviderError {
+    error.message = scrubbed_words(&error.message);
+    error
+}
+
 /// Run `request` as a stream, handing each piece of text to `on_text` as it
 /// arrives, and return the answer its completion carries: the same result an
 /// invoked call returns, since the adapters build both from one reading. Text
-/// from a call that then fails was never an answer.
+/// from a call that then fails was never an answer. A failure's words are the
+/// provider's, so each is [`provider_words`].
 async fn streamed(
     adapter: &dyn ProviderAdapter,
     request: InferenceRequest,
     mut on_text: impl FnMut(String),
 ) -> Result<InferenceResult, oath_inference::ProviderError> {
     use futures_util::StreamExt as _;
-    let mut stream = adapter.stream(request).await?;
+    let mut stream = adapter.stream(request).await.map_err(provider_words)?;
     let mut answer = None;
     while let Some(event) = stream.next().await {
-        match event? {
+        match event.map_err(provider_words)? {
             StreamEvent::TextDelta { text } if !text.is_empty() => on_text(text),
             StreamEvent::Completed(result) => answer = Some(*result),
             _ => {}

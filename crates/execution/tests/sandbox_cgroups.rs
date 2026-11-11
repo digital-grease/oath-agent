@@ -310,6 +310,7 @@ fn launched(
         egress: None,
         masks: None,
         landlock: None,
+        toolchain: None,
     };
     let prepared = runtime
         .block_on(backend.prepare(&spec, &bindings))
@@ -1336,6 +1337,7 @@ fn spawned_by(
         egress: None,
         masks: None,
         landlock: None,
+        toolchain: None,
     };
     let prepared = runtime.block_on(backend.prepare(&spec, &bindings)).unwrap();
     let command = CommandLine {

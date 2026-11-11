@@ -24,6 +24,40 @@ use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// A key of no shape the secret gate's patterns know, which the host's
+/// resolver hands out from the environment.
+const PLAIN: &str = "plainwords4wren9harbor";
+
+/// A key shaped as Anthropic's, which the patterns know, never sent.
+const SHAPED: &str = "sk-ant-api03-wordsQ7w9e2r4t6y8u0i1o3p5a7s9d2f4g6h8j0k2";
+
+/// The variable [`PLAIN`]'s binding names.
+const VARIABLE: &str = "OATH_PROVIDER_WORDS_KEY";
+
+/// A keyring holding nothing, so no test reaches the person's.
+#[derive(Debug)]
+struct NoKeyring;
+
+impl oath_execution::credential::Keyring for NoKeyring {
+    fn get(
+        &self,
+        _service: &str,
+        _account: &str,
+    ) -> Result<Option<oath_execution::credential::Secret>, String> {
+        Ok(None)
+    }
+}
+
+/// An environment holding [`PLAIN`] as [`VARIABLE`], and nothing else.
+#[derive(Debug)]
+struct HandsOut;
+
+impl oath_execution::credential::Environment for HandsOut {
+    fn get(&self, variable: &str) -> Option<oath_execution::credential::Secret> {
+        (variable == VARIABLE).then(|| oath_execution::credential::Secret::new(PLAIN.to_owned()))
+    }
+}
+
 struct Lab {
     dir: crate::scratch::Scratch,
     db: Arc<Database>,
@@ -74,8 +108,62 @@ impl Lab {
         std::fs::write(self.dir.path().join("config").join("models.toml"), text).unwrap();
     }
 
+    /// The person's files: one model, `box`, served by `box` at
+    /// `endpoint`, its key the binding `box-key` reads from
+    /// [`VARIABLE`].
+    fn keyed(&self, endpoint: &str) {
+        std::fs::write(
+            self.dir.path().join("config").join("models.toml"),
+            format!(
+                "schema_version = 1\n[models.box]\nfamily = \"box\"\nversion = \"1\"\n\
+                 context_limit = 128000\noutput_limit = 4096\ntools = true\n\
+                 [deployments.box]\nmodel = \"box\"\nprovider = \"openai_compatible\"\n\
+                 provider_model = \"box\"\nendpoint = \"{endpoint}\"\nlocal_network = true\n\
+                 credential = \"box-key\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            self.dir.path().join("config").join("credentials.toml"),
+            format!(
+                "schema_version = 1\n[credentials.box-key]\ndeployment = \"box\"\n\
+                 environment = \"{VARIABLE}\"\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A runtime whose credentials the host's own resolver hands out, from
+    /// an environment holding [`PLAIN`] alone and no keyring.
+    fn runtime_handing_out(&self) -> InProcessSessionRuntime {
+        let resolver = oath_execution::credential::HostCredentialResolver::new(
+            Arc::new(NoKeyring),
+            Arc::new(HandsOut),
+        );
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            self.config(),
+            Arc::new(resolver),
+        )
+        .unwrap()
+    }
+
     fn runtime(&self) -> InProcessSessionRuntime {
-        let config = RuntimeConfig::new(self.dir.path().join("work"), ModelSource::Configured)
+        InProcessSessionRuntime::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            self.config(),
+        )
+        .unwrap()
+    }
+
+    fn config(&self) -> RuntimeConfig {
+        RuntimeConfig::new(self.dir.path().join("work"), ModelSource::Configured)
             .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
@@ -88,15 +176,7 @@ impl Lab {
             .with_retry_timing(oath_runtime::live::RetryTiming {
                 backoff: [Duration::ZERO; 2],
                 longest_wait: Duration::from_secs(30),
-            });
-        InProcessSessionRuntime::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::clone(&self.artifacts),
-            self.clock.clone(),
-            config,
-        )
-        .unwrap()
+            })
     }
 
     fn events(&self) -> Vec<EventEnvelope> {
@@ -130,6 +210,23 @@ async fn turn(rt: &InProcessSessionRuntime) -> oath_runtime::TurnOutcome {
 /// A loopback server answering every request with `status` and `body`, and
 /// counting what it was sent.
 async fn stub(status: u16, body: Value) -> (String, Arc<Mutex<usize>>) {
+    answering(status, "application/json", body.to_string()).await
+}
+
+/// A loopback server answering every request with `status` and `body` of
+/// `kind`, and counting what it was sent.
+async fn answering(status: u16, kind: &'static str, body: String) -> (String, Arc<Mutex<usize>>) {
+    replying(vec![(None, status, kind, body)]).await
+}
+
+/// A reply: the words a request must hold for it, where it is not for
+/// every request, its status, its content type and its body.
+type Reply = (Option<&'static str>, u16, &'static str, String);
+
+/// A loopback server answering each request with the first of `replies`
+/// for it, and counting what it was sent.
+async fn replying(replies: Vec<Reply>) -> (String, Arc<Mutex<usize>>) {
+    let replies = Arc::new(replies);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/v1/chat/completions",
@@ -140,7 +237,7 @@ async fn stub(status: u16, body: Value) -> (String, Arc<Mutex<usize>>) {
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let count = Arc::clone(&count);
-            let body = body.to_string();
+            let replies = Arc::clone(&replies);
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -167,8 +264,15 @@ async fn stub(status: u16, body: Value) -> (String, Arc<Mutex<usize>>) {
                     }
                 }
                 *count.lock().unwrap() += 1;
+                let asked = String::from_utf8_lossy(&raw);
+                let Some((_, status, kind, body)) = replies
+                    .iter()
+                    .find(|(when, ..)| when.is_none_or(|words| asked.contains(words)))
+                else {
+                    return;
+                };
                 let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                    "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -425,4 +529,140 @@ async fn a_missing_model_falls_back_and_its_deployment_is_tried_again_after_its_
         2,
         "one trial once its hold had passed"
     );
+}
+
+// Finding: a provider's words echoing the key it was sent, one of no shape a
+// pattern knows that the host's resolver handed out, and naming another the
+// patterns know, reach neither the turn's ending, its attempts, its outcome nor
+// any event: refused as the stream opens, and failed in a frame of a stream
+// begun.
+#[tokio::test]
+async fn a_key_the_provider_echoes_reaches_no_ending_outcome_or_event() {
+    let words = format!("the key {PLAIN} is refused here; {SHAPED} was revoked");
+    let refused = json!({ "error": { "message": words } }).to_string();
+    let framed = format!(
+        "data: {}\n\n",
+        json!({ "error": { "message": words, "code": 401 } })
+    );
+    for (status, kind, body) in [
+        (401, "application/json", refused),
+        (200, "text/event-stream", framed),
+    ] {
+        let lab = Lab::new();
+        let (endpoint, asked) = answering(status, kind, body).await;
+        lab.keyed(&endpoint);
+        let outcome = turn(&lab.runtime_handing_out()).await;
+        assert_eq!(outcome.outcome, LoopOutcome::Failed, "{kind}");
+        assert!(
+            *asked.lock().unwrap() >= 1,
+            "{kind}: the provider was asked"
+        );
+        let ending = lab.ending();
+        let said = ending
+            .attempts
+            .last()
+            .and_then(|a| a.message.clone())
+            .unwrap_or_default();
+        assert!(said.contains("is refused here"), "{kind}: {said}");
+        let ledger: String = lab
+            .events()
+            .iter()
+            .map(|e| serde_json::to_string(&e.payload).unwrap())
+            .collect();
+        for (what, text) in [
+            ("the ending", ending.detail.as_str()),
+            ("the attempt", said.as_str()),
+            (
+                "the outcome",
+                outcome.failure.as_deref().unwrap_or_default(),
+            ),
+            ("the ledger", ledger.as_str()),
+        ] {
+            for key in [PLAIN, SHAPED, "4wren9harbor", "s9d2f4g6h8j0k2"] {
+                assert!(!text.contains(key), "{kind}: {key} reached {what}: {text}");
+            }
+        }
+        assert!(
+            outcome
+                .failure
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[secret redacted]"),
+            "{kind}: the handed-out key is said to be withheld: {:?}",
+            outcome.failure
+        );
+    }
+}
+
+// A probe's failure, refused at its basic call or ended there by a refused
+// credential, and what each check saw, reach neither what the person is told
+// nor any event with a key the provider echoed.
+#[tokio::test]
+async fn a_key_the_provider_echoes_reaches_no_probes_words_or_event() {
+    let words = format!("the key {PLAIN} is refused here; {SHAPED} was revoked");
+    let refusal = |status: u16| {
+        (
+            None,
+            status,
+            "application/json",
+            json!({ "error": { "message": words } }).to_string(),
+        )
+    };
+    let ready = (
+        Some("Reply with the single word READY."),
+        200,
+        "application/json",
+        answer("READY").to_string(),
+    );
+    let window = (
+        Some("Remember this word:"),
+        200,
+        "application/json",
+        answer("READY").to_string(),
+    );
+    for (replies, said) in [
+        // Refused as a request: the basic check failed.
+        (vec![refusal(400)], "the basic check failed"),
+        // A refused credential concludes nothing.
+        (vec![refusal(401)], "could not be concluded"),
+        // Answered, then every other check refused, the window answered:
+        // what each check saw.
+        (vec![ready, window, refusal(400)], ""),
+    ] {
+        let lab = Lab::new();
+        let (endpoint, _) = replying(replies).await;
+        lab.keyed(&endpoint);
+        let rt = lab.runtime_handing_out();
+        let told = match rt.probe(oath_core::principal::LOCAL_USER, "box").await {
+            Ok(probed) => {
+                assert!(said.is_empty(), "{said}: {:?}", probed.report);
+                let seen: Vec<String> = probed
+                    .report
+                    .checks
+                    .iter()
+                    .map(|c| c.detail.clone())
+                    .collect();
+                assert!(
+                    seen.iter().any(|d| d.contains("is refused here")),
+                    "{seen:?}"
+                );
+                seen.join("\n")
+            }
+            Err(error) => {
+                let told = error.to_string();
+                assert!(told.contains(said) && !said.is_empty(), "{told}");
+                told
+            }
+        };
+        let ledger: String = lab
+            .events()
+            .iter()
+            .map(|e| serde_json::to_string(&e.payload).unwrap())
+            .collect();
+        for (what, text) in [("what is told", &told), ("the ledger", &ledger)] {
+            for key in [PLAIN, "4wren9harbor", SHAPED] {
+                assert!(!text.contains(key), "{key} reached {what}: {text}");
+            }
+        }
+    }
 }

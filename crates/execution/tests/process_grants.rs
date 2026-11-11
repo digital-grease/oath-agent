@@ -1739,6 +1739,7 @@ fn a_launch_delivers_only_the_values_its_spec_names() {
         egress: None,
         masks: None,
         landlock: None,
+        toolchain: None,
     };
     let rt = runtime();
     let plain = rt

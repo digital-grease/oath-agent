@@ -48,7 +48,7 @@ use oath_protocol::command::{
     PolicyExplainResult, Request, Response, SessionArchiveParams, SessionArchiveResult,
     SessionAttachParams, SessionAttachResult, SessionCancelParams, SessionCloseParams,
     SessionCloseResult, SessionCreateParams, SessionCreateResult, SessionDetachParams,
-    SessionForkParams, SessionForkResult, SessionListParams, SessionListResult, SessionPauseParams,
+    SessionForkParams, SessionForkResult, SessionListResult, SessionPauseParams,
     SessionPauseResult, SessionPinRouteParams, SessionPinRouteResult, SessionPromptParams,
     SessionPromptResult, SessionResumeParams, SessionUnarchiveParams, SessionUnarchiveResult,
     SessionUnpinRouteParams, SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult,
@@ -1418,65 +1418,15 @@ impl Daemon {
                 ))
             }
 
-            Request::SessionList(SessionListParams {
-                principal_id,
-                limit,
-                workspace,
-                open,
-                archived,
-            }) => {
-                let reader = self.db.reader()?;
-                // **Provisional.** Declares `session.list` and gives it no
-                // default page size, and `SessionListParams.limit` is optional.
-                // Fifty is a person asking what is running; a client that wants
-                // a different number says so.
-                let limit = limit.unwrap_or(50);
-                let sessions = match workspace {
-                    // A folder no session has worked in, or none at all, has
-                    // no root, and so no sessions.
-                    Some(path) => {
-                        let root = std::fs::canonicalize(absolute(&path)?)
-                            .ok()
-                            .and_then(|dir| dir.to_str().map(str::to_owned))
-                            .map(|dir| workspace_repo::find_root(&reader, &dir))
-                            .transpose()?
-                            .flatten();
-                        match root {
-                            Some(root) => session_repo::list_where(
-                                &reader,
-                                Some(root.id),
-                                principal_id,
-                                open,
-                                archived,
-                                limit,
-                            )?,
-                            None => Vec::new(),
-                        }
-                    }
-                    // A person's listing hides archived sessions unless it
-                    // asks for them.
-                    None => session_repo::list_where(
-                        &reader,
-                        None,
-                        principal_id,
-                        open,
-                        archived,
-                        limit,
-                    )?,
-                };
-                let mut summaries = Vec::with_capacity(sessions.len());
-                for session in &sessions {
-                    summaries.push(SessionSummary::from_domain(session).in_workspace(
-                        workspace_repo::of_session(&reader, session.id)?.and_then(|w| w.host_path),
-                    ));
-                }
-                Ok((
-                    Response::SessionList(SessionListResult {
-                        sessions: summaries,
-                    }),
-                    None,
-                ))
-            }
+            // The one listing a person's listing in process gives too, each
+            // session with its objective and its last activity, one whose
+            // records cannot be read named as such.
+            Request::SessionList(params) => Ok((
+                Response::SessionList(SessionListResult {
+                    sessions: crate::listing::sessions(&self.db, &params)?,
+                }),
+                None,
+            )),
 
             Request::SessionAttach(SessionAttachParams { session_id, cursor }) => {
                 let mut snapshot = snapshot::build(

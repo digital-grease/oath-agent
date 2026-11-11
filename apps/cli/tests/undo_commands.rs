@@ -226,10 +226,12 @@ fn an_undo_prints_its_plan_and_the_command_that_makes_it_and_writes_nothing() {
         "the person's own file\n"
     );
 
+    // A listing names a session by its short id.
+    let short = |id: &str| id[id.len() - oath_core::ids::SHORT_ID_DIGITS..].to_owned();
     let sessions = succeed(oath(dir, &["session", "list"]), "list");
-    assert!(sessions.contains(&fork), "{sessions}");
+    assert!(sessions.contains(&short(&fork)), "{sessions}");
     assert!(
-        !sessions.contains(&session),
+        !sessions.contains(&short(&session)),
         "the original archived: {sessions}"
     );
     let script = dir.join("answers.json").display().to_string();
@@ -460,7 +462,10 @@ fn the_undo_commands_answer_through_a_daemon_as_in_process() {
     let fork = continues_in(&made);
     assert!(!dir.join("repo/made.txt").exists(), "put back");
     let sessions = succeed(through(&["session", "list"]), "list");
-    assert!(sessions.contains(&fork), "{sessions}");
+    assert!(
+        sessions.contains(&fork[fork.len() - oath_core::ids::SHORT_ID_DIGITS..]),
+        "{sessions}"
+    );
 }
 
 // `oath session list`, which shows the fork an undo continues in, prints each

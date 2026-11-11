@@ -363,6 +363,101 @@ pub fn list_where(
     Ok(out)
 }
 
+/// A session as a person's listing names it: what every listed session has, its
+/// identity, principal, status and times, and its whole record, or why that
+/// could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedSession {
+    /// Its identity.
+    pub id: SessionId,
+    /// Whose authority it exercises.
+    pub principal_id: PrincipalId,
+    /// Its lifecycle state.
+    pub status: SessionStatus,
+    /// When it was created.
+    pub created_at: Timestamp,
+    /// When its record last changed.
+    pub updated_at: Timestamp,
+    /// Its last activity: the latest of its record's last change and its
+    /// turns' starts and ends. A turn changes no session row, so a
+    /// session's record alone says nothing of when it last worked.
+    pub last_activity: Timestamp,
+    /// Its whole record, or what in it could not be read.
+    pub record: Result<Session, String>,
+}
+
+/// The newest `limit` sessions as [`list_where`] chooses them, each listed
+/// even when its record cannot be read whole, so that one damaged record
+/// does not hide the rest, with how many were left out because not even their
+/// identity, principal, status or times could be read: those a listing cannot
+/// name at all.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::Sqlite`] if the query itself fails; a row
+/// that cannot be decoded is never an error here.
+pub fn list_tolerating(
+    connection: &Connection,
+    workspace_id: Option<WorkspaceId>,
+    principal_id: Option<PrincipalId>,
+    open_only: bool,
+    archived: bool,
+    limit: u32,
+) -> StoreResult<(Vec<ListedSession>, u64)> {
+    // The latest of each turn's end, or its start while it runs: the
+    // fixed-width timestamps order as text.
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS},
+                (SELECT MAX(COALESCE(t.completed_at, t.started_at)) FROM turns t
+                  WHERE t.session_id = sessions.id)
+         FROM sessions
+         WHERE (?1 IS NULL OR root_agent_id IN (SELECT id FROM agents WHERE workspace_id = ?1))
+           AND (?2 IS NULL OR principal_id = ?2)
+           AND (?3 = 0 OR status IN ('CREATED', 'ACTIVE', 'PAUSED'))
+           AND (?4 = 1 OR status <> 'ARCHIVED')
+         ORDER BY created_at DESC, id DESC LIMIT ?5"
+    ))?;
+    let mut rows = statement.query(params![
+        workspace_id.map(|id| id.to_string()),
+        principal_id.map(|id| id.to_string()),
+        open_only,
+        archived,
+        limit
+    ])?;
+    let mut out = Vec::new();
+    let mut left_out = 0u64;
+    while let Some(row) = rows.next()? {
+        let head = (|| -> StoreResult<_> {
+            Ok((
+                id_from_sql::<SessionId>(TABLE, "id", &column::<String>(row, 0)?)?,
+                id_from_sql::<PrincipalId>(TABLE, "principal_id", &column::<String>(row, 1)?)?,
+                enum_from_sql::<SessionStatus>(TABLE, "status", &column::<String>(row, 3)?)?,
+                timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 10)?)?,
+                timestamp_from_sql(TABLE, "updated_at", &column::<String>(row, 11)?)?,
+            ))
+        })();
+        let Ok((id, principal_id, status, created_at, updated_at)) = head else {
+            left_out += 1;
+            continue;
+        };
+        // A turn's time that cannot be read leaves the record's own.
+        let turned = opt_text(row, 15)
+            .ok()
+            .flatten()
+            .and_then(|raw| Timestamp::parse_rfc3339(&raw).ok());
+        out.push(ListedSession {
+            id,
+            principal_id,
+            status,
+            created_at,
+            updated_at,
+            last_activity: turned.map_or(updated_at, |turned| turned.max(updated_at)),
+            record: from_row(row).map_err(|error| error.to_string()),
+        });
+    }
+    Ok((out, left_out))
+}
+
 /// The sessions descended from `session_id` by forking.
 ///
 /// A fork stores lineage rather than copying history, so descendants are found by

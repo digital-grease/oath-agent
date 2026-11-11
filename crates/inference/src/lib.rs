@@ -143,7 +143,10 @@
 //! block and the block the stable fragments end in, which the shared renderer's split
 //! puts first in every adapter's user input, and sends no image past 2,000 pixels a
 //! side in a request of more than 20 ([`anthropic::MANY_IMAGES`]), there being no
-//! codec here to scale one.
+//! codec here to scale one. Every failure's words pass the secret gate's patterns as
+//! it is built ([`error::ProviderError::new`]), so a key a provider echoes is in no
+//! failure an adapter returns; a key of no known shape is the host's to scrub,
+//! `oath-runtime`'s, which can reach its resolver.
 
 //! # Drafts for a first run
 //!

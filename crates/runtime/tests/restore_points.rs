@@ -383,6 +383,7 @@ impl Lab {
             spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![3; 32]).unwrap(),
             spec: SandboxSpec {
                 landlock: None,
+                path: Vec::new(),
                 secrets: Vec::new(),
                 mounts: vec![SandboxMount {
                     target: "/workspace".into(),

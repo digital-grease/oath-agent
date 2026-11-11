@@ -70,6 +70,10 @@
 //! [`RESTART_TO_APPLY`]. Its log, at [`config::log_path`], is `oath daemon
 //! run`'s, opened before anything else it does.
 //!
+//! Its eighth `session.list` its objectives and its sessions that cannot be
+//! read, through [`listing::sessions`], the one listing `oath session list`
+//! gives in process too, each session's `updated_at` its last activity.
+//!
 //! # Why this is a library with no binary
 //!
 //! The design prefers **one** installed executable with subcommands. The design
@@ -96,6 +100,7 @@ pub mod environment;
 pub mod error;
 pub mod host_lock;
 pub mod inspect;
+pub mod listing;
 pub mod registry;
 pub mod server;
 pub mod service;
