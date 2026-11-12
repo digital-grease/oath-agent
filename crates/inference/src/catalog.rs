@@ -80,6 +80,12 @@ pub fn constraints_of(
         supported_reasoning: reasoning,
         supports_tools: flag(capability::TOOLS).unwrap_or(false),
         supports_structured_output: flag(capability::STRUCTURED_OUTPUT).unwrap_or(false),
+        // A whole number within the sides an image shown to a model may have,
+        // or no claim, so a malformed one scales nothing.
+        image_long_edge: read(capability::IMAGE_LONG_EDGE)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|edge| (1..=u64::from(oath_core::image::MAX_VIEW_SIDE)).contains(edge))
+            .and_then(|edge| u32::try_from(edge).ok()),
     }
 }
 
@@ -554,6 +560,40 @@ mod tests {
             constraints_of(&entry.model, &entry.deployment, &verified).supported_modalities,
             [Modality::Text]
         );
+    }
+
+    // A model's declared native edge is its deployment's, a whole number within
+    // the sides an image may have; a claim of another shape scales nothing.
+    #[test]
+    fn a_declared_image_long_edge_reaches_the_constraints_and_a_malformed_one_does_not() {
+        use oath_core::inference::{CapabilityClaimSource as Source, ClaimSubject};
+        let mut entry = deployment(100);
+        let of_model = ClaimSubject::Model {
+            model_id: entry.model.id,
+        };
+        assert_eq!(
+            constraints_of(&entry.model, &entry.deployment, &[]).image_long_edge,
+            None
+        );
+        for (value, edge) in [
+            (serde_json::json!(2_576), Some(2_576)),
+            (serde_json::json!(8_000), Some(8_000)),
+            (serde_json::json!(0), None),
+            (serde_json::json!(8_001), None),
+            (serde_json::json!("2576"), None),
+        ] {
+            entry.model.capability_claims = vec![claim(
+                of_model,
+                capability::IMAGE_LONG_EDGE,
+                value.clone(),
+                Source::Declared,
+            )];
+            assert_eq!(
+                constraints_of(&entry.model, &entry.deployment, &[]).image_long_edge,
+                edge,
+                "{value}"
+            );
+        }
     }
 
     // A level the deployment's adapter cannot carry is not advertised, whatever

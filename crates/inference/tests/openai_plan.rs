@@ -80,6 +80,7 @@ fn adapter(url: &str, plan: Arc<Plan>) -> OpenaiAdapter {
                 supported_reasoning: vec![ReasoningIntensity::Off, ReasoningIntensity::Medium],
                 supports_tools: true,
                 supports_structured_output: true,
+                image_long_edge: None,
             },
             binding: CredentialBinding {
                 id: CredentialBindingId::generate(),

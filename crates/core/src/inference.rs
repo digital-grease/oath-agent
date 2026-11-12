@@ -271,6 +271,11 @@ pub mod capability {
     /// Found absent, it narrows `IMAGE` out of what the deployment is routed
     /// for.
     pub const IMAGE_TOOL_RESULTS: &str = "image_tool_results";
+    /// The longest side, in pixels, the model reads an image at: a whole
+    /// number from 1 to [`crate::image::MAX_VIEW_SIDE`], declared by a
+    /// model's `image_long_edge` in `models.toml`. A value of another shape is
+    /// no claim, so nothing is scaled by it.
+    pub const IMAGE_LONG_EDGE: &str = "image_long_edge";
 }
 
 /// Whether `name` may name a model or a deployment in configuration: 1 to
@@ -1206,6 +1211,14 @@ pub struct ModelConstraints {
     pub supports_tools: bool,
     /// Whether the model can be constrained to a schema.
     pub supports_structured_output: bool,
+    /// The longest side, in pixels, the model reads an image at, where its
+    /// model declares one ([`capability::IMAGE_LONG_EDGE`]): an image past
+    /// it is scaled to it before it is sent, never up. `None` scales nothing
+    /// for the model's sake. Configuration, not a record: not in
+    /// [`Self::fingerprint`], since the compiler selects nothing by it, and
+    /// absent from what serializes when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_long_edge: Option<u32>,
 }
 
 impl ModelConstraints {

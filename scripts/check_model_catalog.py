@@ -27,15 +27,20 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CATALOG = ROOT / "crates/inference/catalog/models.toml"
 READER = ROOT / "crates/inference/src/known_models.rs"
+IMAGE_RULES = ROOT / "crates/core/src/image.rs"
 
 REQUIRED = {
     "provider", "model", "family", "version", "context_limit", "output_limit",
     "documentation", "checked",
 }
-OPTIONAL = {"modalities", "tools", "structured_output"}
+OPTIONAL = {"modalities", "tools", "structured_output", "image_long_edge"}
 PROVIDERS = {"anthropic", "openai"}
 MODALITIES = {"TEXT", "IMAGE", "AUDIO", "DOCUMENT"}
 STALE_DAYS = 180
+# The largest side an image shown to a model may have, `MAX_VIEW_SIDE` in
+# `crates/core/src/image.rs`: an `image_long_edge` is a whole number from 1
+# to it.
+MAX_VIEW_SIDE = 8000
 # Shapes a credential takes; none belongs in a catalog.
 SECRET = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|ghp_|xox[abpr]-|AIza|-----BEGIN|Bearer )")
 
@@ -91,6 +96,12 @@ def problems_in(text: str, today: datetime.date) -> tuple[list[str], list[str]]:
         for key in ("tools", "structured_output"):
             if key in entry and not isinstance(entry[key], bool):
                 problems.append(f"{at}: {key} is not true or false")
+        if "image_long_edge" in entry:
+            edge = entry["image_long_edge"]
+            if isinstance(edge, bool) or not isinstance(edge, int) or not 1 <= edge <= MAX_VIEW_SIDE:
+                problems.append(f"{at}: image_long_edge is not a whole number from 1 to {MAX_VIEW_SIDE}")
+            elif "IMAGE" not in modalities:
+                problems.append(f"{at}: image_long_edge given for a model that takes no IMAGE")
         page = entry.get("documentation")
         if not isinstance(page, str) or not page.startswith("https://"):
             problems.append(f"{at}: documentation is not an https:// page")
@@ -117,6 +128,12 @@ def reader_keys() -> set[str]:
     return set(re.findall(r'"([a-z_]+)"', block.group(1)))
 
 
+def rust_max_view_side() -> int | None:
+    """`MAX_VIEW_SIDE` as `crates/core/src/image.rs` defines it."""
+    found = re.search(r"pub const MAX_VIEW_SIDE: u32 = ([0-9_]+);", IMAGE_RULES.read_text())
+    return int(found.group(1).replace("_", "")) if found else None
+
+
 def self_test() -> int:
     today = datetime.date(2026, 11, 10)
     good = (
@@ -134,8 +151,16 @@ def self_test() -> int:
         good.replace('family = "f"', 'family = "sk-abcdefghijklmnop"'),
         good + good[len("schema_version = 1\n"):],
         good.replace('family = "f"\n', ""),
+        good.replace("output_limit = 10\n", 'output_limit = 10\nmodalities = ["TEXT", "IMAGE"]\nimage_long_edge = 0\n'),
+        good.replace("output_limit = 10\n", 'output_limit = 10\nmodalities = ["TEXT", "IMAGE"]\nimage_long_edge = 9000\n'),
+        good.replace("output_limit = 10\n", 'output_limit = 10\nmodalities = ["TEXT", "IMAGE"]\nimage_long_edge = "big"\n'),
+        good.replace("output_limit = 10\n", "output_limit = 10\nimage_long_edge = 2576\n"),
     ):
         assert problems_in(broken, today)[0], broken
+    seeing = good.replace(
+        "output_limit = 10\n", 'output_limit = 10\nmodalities = ["TEXT", "IMAGE"]\nimage_long_edge = 2576\n'
+    )
+    assert problems_in(seeing, today) == ([], []), problems_in(seeing, today)
     old = good.replace("2026-11-01", "2026-01-01")
     assert problems_in(old, today) == ([], ["openai m (checked 2026-01-01)"])
     print("ok  check_model_catalog self-test")
@@ -151,6 +176,10 @@ def main() -> int:
         problems.append(
             f"the Rust reader's ENTRY_KEYS {sorted(keys)} differ from this script's "
             f"{sorted(REQUIRED | OPTIONAL)}"
+        )
+    if rust_max_view_side() != MAX_VIEW_SIDE:
+        problems.append(
+            f"MAX_VIEW_SIDE in {IMAGE_RULES.relative_to(ROOT)} is not this script's {MAX_VIEW_SIDE}"
         )
     for entry in stale:
         print(f"note: {entry} was checked more than {STALE_DAYS} days ago; refresh it")

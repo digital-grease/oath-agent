@@ -471,6 +471,7 @@ mod tests {
             supported_reasoning: vec![ReasoningIntensity::Off, ReasoningIntensity::Medium],
             supports_tools: true,
             supports_structured_output: false,
+            image_long_edge: None,
         };
         assert!(constraints.supports_reasoning(ReasoningIntensity::Medium));
         assert!(!constraints.supports_reasoning(ReasoningIntensity::Max));

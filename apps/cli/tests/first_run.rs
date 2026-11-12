@@ -223,6 +223,8 @@ fn setup_by_flags_ends_in_a_verified_answer_and_keeps_the_key_in_one_file() {
     assert_eq!(mode(&person.config().join("models.toml")), 0o600);
     assert!(models.contains("[models.claude-opus-5-5]"), "{models}");
     assert!(models.contains("context_limit = 1000000"), "{models}");
+    // The catalog's native edge is written as the model's own.
+    assert!(models.contains("image_long_edge = 2576"), "{models}");
     assert!(models.contains("credential = \"anthropic\""), "{models}");
     let credentials = person.file("credentials.toml");
     assert!(

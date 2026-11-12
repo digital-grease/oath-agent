@@ -92,6 +92,7 @@ fn constraints() -> ModelConstraints {
         ],
         supports_tools: true,
         supports_structured_output: true,
+        image_long_edge: None,
     }
 }
 

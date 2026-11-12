@@ -6,6 +6,7 @@ mod support;
 
 mod anthropic_adapter;
 mod compatible_adapter;
+mod image_scaling;
 mod openai_adapter;
 mod openai_plan;
 mod schema_validation;

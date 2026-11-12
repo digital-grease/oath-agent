@@ -183,6 +183,14 @@ tokenizers = { version = "0.22", default-features = false, features = ["fancy-re
 # The digests the local model's files are checked against are the ones its
 # publisher states, SHA-256.
 sha2 = "0.10"
+# Images scaled to what a model reads: `oath-inference` decodes and scales an
+# image in-process, its bounds set before decoding. Pure Rust, MIT OR
+# Apache-2.0. Its defaults stay off: only the four formats a model is shown
+# (`oath_core::image::VIEWABLE_MEDIA_TYPES`), PNG, JPEG, GIF and WebP, each its
+# decoder and its encoder; no `rayon`, no AVIF, TIFF, EXR or any other format,
+# so no decoder the host never needs is in the build. A later change of codec is
+# an ADR's.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Sign in with ChatGPT: ID tokens verified over OpenAI's published keys with the
 # RSA rustls already brings, PKCE and the host's random values from the
 # operating system, and base64url for both.
@@ -223,3 +231,36 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The image codec and what it decodes and encodes with, optimized in a
+# development build as in a release one: unoptimized, scaling one photograph
+# takes tens of seconds, and every test that scales one waits on it. Their code
+# is not this workspace's to debug.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
+[profile.dev.package.color_quant]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.moxcms]
+opt-level = 3

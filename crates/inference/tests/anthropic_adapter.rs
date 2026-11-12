@@ -89,6 +89,7 @@ fn constraints(structured: bool) -> ModelConstraints {
         supported_reasoning: vec![ReasoningIntensity::Off, ReasoningIntensity::Medium],
         supports_tools: true,
         supports_structured_output: structured,
+        image_long_edge: None,
     }
 }
 
@@ -792,11 +793,12 @@ async fn a_streamed_not_found_error_is_a_missing_model() {
     assert_eq!(failed.map(|e| e.class), Some(ErrorClass::NotFound));
 }
 
-// Past twenty images, none past 2,000 pixels a side is sent; this build has no
-// codec to scale one, so it is withheld, saying so, and the rest are sent
-// whole. Twenty is the bound, not past it.
+// Past twenty images none past 3,000 pixels a side is sent. One past it that
+// cannot be scaled, these header-only images not decoding, is withheld, saying
+// so, and the rest are sent; 3,000 is within the bound, and twenty images are
+// not past the threshold.
 #[tokio::test]
-async fn a_request_of_more_than_twenty_images_sends_none_past_two_thousand_pixels() {
+async fn a_request_of_more_than_twenty_images_sends_none_past_three_thousand_pixels() {
     let adapter = AnthropicAdapter::new(
         AnthropicDeployment {
             model: "claude-test-model".into(),
@@ -822,20 +824,20 @@ async fn a_request_of_more_than_twenty_images_sends_none_past_two_thousand_pixel
             .count()
     };
     let mut sides = vec![100; 20];
-    sides.push(2_001);
+    sides.push(3_001);
     let (body, _) = adapter.render(&with_images(&sides)).unwrap();
-    assert_eq!(images(&body), 20, "the one past 2,000 pixels is not sent");
+    assert_eq!(images(&body), 20, "the one past 3,000 pixels is not sent");
     let text = body["messages"][0]["content"].to_string();
     assert!(
-        text.contains("an image 2001 pixels on its longer side was not sent"),
+        text.contains("an image 3001 pixels on its longer side was not sent"),
         "{text}"
     );
     sides.pop();
-    sides.push(2_000);
+    sides.push(3_000);
     let (body, _) = adapter.render(&with_images(&sides)).unwrap();
-    assert_eq!(images(&body), 21, "2,000 pixels is within it");
+    assert_eq!(images(&body), 21, "3,000 pixels is within it");
     let mut twenty = vec![100; 19];
-    twenty.push(2_001);
+    twenty.push(3_001);
     let (body, _) = adapter.render(&with_images(&twenty)).unwrap();
     assert_eq!(images(&body), 20, "twenty images are not past the bound");
 }

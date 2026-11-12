@@ -13,6 +13,9 @@ context_limit = 1000000
 output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
+# The longest side, in pixels, the model reads an image at, as Anthropic
+# documents it: a larger image is scaled down to it before it is sent.
+image_long_edge = 2576
 
 [deployments.anthropic]
 model = "claude-sonnet-5-5"

@@ -13,6 +13,14 @@
 #
 # Limits are tokens. A page that says "1M" or "128K" is read as 1,000,000
 # and 128,000, the smaller of its two readings.
+#
+# `image_long_edge` is the longest side, in pixels, the provider's
+# documentation says the model reads an image at, and only where it says one; an
+# image past it is scaled to it before it is sent. Anthropic's are from
+# https://platform.claude.com/docs/en/build-with-claude/vision, read 2026-11-11:
+# 2,576 for Claude 4.7 and later models, 1,568 for all others. OpenAI's page
+# (https://developers.openai.com/api/docs/guides/images-vision, read 2026-11-11)
+# states no native long edge for these models, so theirs have none.
 
 schema_version = 1
 
@@ -25,6 +33,7 @@ context_limit = 1000000
 output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
+image_long_edge = 2576
 documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
 checked = 2026-11-10
 
@@ -37,6 +46,7 @@ context_limit = 1000000
 output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
+image_long_edge = 2576
 documentation = "https://platform.claude.com/docs/en/models/opus-5-5/overview"
 checked = 2026-11-10
 
@@ -49,6 +59,7 @@ context_limit = 1000000
 output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
+image_long_edge = 2576
 documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
 checked = 2026-11-10
 
@@ -61,6 +72,7 @@ context_limit = 1000000
 output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
+image_long_edge = 2576
 documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
 checked = 2026-11-10
 

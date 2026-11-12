@@ -790,6 +790,7 @@ async fn a_forks_model_is_sent_its_parents_conversation_to_the_cut_and_none_afte
             supported_reasoning: vec![oath_core::inference::ReasoningIntensity::Medium],
             supports_tools: true,
             supports_structured_output: true,
+            image_long_edge: None,
         },
         binding: oath_inference::credential::CredentialBinding::for_provider(
             CredentialBindingId::generate(),

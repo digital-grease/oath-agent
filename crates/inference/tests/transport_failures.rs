@@ -133,6 +133,7 @@ async fn a_transports_cause_reaches_the_adapters_error_as_a_network_failure() {
                 supported_reasoning: vec![ReasoningIntensity::Off],
                 supports_tools: false,
                 supports_structured_output: false,
+                image_long_edge: None,
             },
             binding: Some(CredentialBinding::for_provider(
                 CredentialBindingId::generate(),

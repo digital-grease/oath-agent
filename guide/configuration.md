@@ -78,9 +78,19 @@ every start.
 A `[models.<name>]` entry says what a model can do: `family`, `version`,
 `context_limit` and `output_limit` (tokens, required), and as the provider
 documents them `modalities` (`TEXT`, `IMAGE`), `tools`,
-`structured_output`, `reasoning`, `lifecycle`, `quality` and
-`provider_agnostic_name`. Nothing is assumed: a capability not declared is
-not used.
+`structured_output`, `reasoning`, `lifecycle`, `quality`,
+`provider_agnostic_name` and `image_long_edge`. Nothing is assumed: a
+capability not declared is not used.
+
+`image_long_edge` is the longest side, in pixels, the model reads an image
+at, a whole number from 1 to 8000. An image larger than that is scaled down
+to it before it is sent, its shape kept, so you do not pay to send pixels
+the model never reads; a smaller one is sent as it is. `oath setup` and
+`oath model add` fill it in for the models whose providers publish one.
+Without it, an image is scaled only where the provider would otherwise
+refuse it: Anthropic's, past 3000 pixels a side, in a request of more than
+20 images. An image oath cannot read is left out, and the model is told it
+was, and why.
 
 A `[deployments.<name>]` entry says where a model is served: `model` (the
 model entry's name), `provider` (`anthropic`, `openai` or

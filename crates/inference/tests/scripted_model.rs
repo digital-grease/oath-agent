@@ -240,6 +240,7 @@ async fn an_unsupported_reasoning_level_is_rejected_not_approximated() {
         supported_reasoning: vec![ReasoningIntensity::Off],
         supports_tools: false,
         supports_structured_output: false,
+        image_long_edge: None,
     });
 
     let mut req = request("think hard");
@@ -262,6 +263,7 @@ async fn context_overflow_is_reported_before_the_script_is_consulted() {
         supported_reasoning: vec![ReasoningIntensity::Medium],
         supports_tools: true,
         supports_structured_output: true,
+        image_long_edge: None,
     });
 
     let err = model.invoke(request(&"x".repeat(400))).await.unwrap_err();
@@ -294,6 +296,7 @@ async fn tools_and_schemas_are_rejected_when_unsupported() {
         supported_reasoning: vec![ReasoningIntensity::Medium],
         supports_tools: false,
         supports_structured_output: false,
+        image_long_edge: None,
     });
 
     let with_tools = request("go").with_tools(vec![ToolDescriptor {

@@ -115,6 +115,7 @@ pub fn probing_constraints(
     ModelConstraints {
         supports_tools: true,
         supports_structured_output: true,
+        image_long_edge: None,
         supported_reasoning: mappable_reasoning(provider).to_vec(),
         ..declared.clone()
     }
@@ -922,6 +923,7 @@ mod tests {
             supported_reasoning: vec![ReasoningIntensity::Off],
             supports_tools: false,
             supports_structured_output: false,
+            image_long_edge: None,
         };
         let opened = probing_constraints(&declared, ProviderKind::Anthropic);
         assert!(opened.supports_tools && opened.supports_structured_output);

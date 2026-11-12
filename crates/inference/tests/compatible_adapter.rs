@@ -62,6 +62,7 @@ fn constraints(
         supported_reasoning: reasoning.to_vec(),
         supports_tools: tools,
         supports_structured_output: structured,
+        image_long_edge: None,
     }
 }
 

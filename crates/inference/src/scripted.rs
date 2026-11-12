@@ -222,6 +222,7 @@ impl ScriptedModel {
                 ],
                 supports_tools: true,
                 supports_structured_output: true,
+                image_long_edge: None,
             },
             script: Mutex::new(script.into()),
             recorded: Mutex::new(Vec::new()),

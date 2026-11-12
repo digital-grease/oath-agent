@@ -89,6 +89,7 @@ fn compile(candidates: usize, iterations: u32) -> BenchResult<Dimension> {
         supported_reasoning: vec![ReasoningIntensity::Medium],
         supports_tools: true,
         supports_structured_output: true,
+        image_long_edge: None,
     };
     let mut samples = Vec::with_capacity(iterations as usize);
     for _ in 0..iterations {

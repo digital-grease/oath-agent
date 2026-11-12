@@ -824,6 +824,7 @@ mod tests {
             supported_reasoning: vec![ReasoningIntensity::Medium],
             supports_tools: true,
             supports_structured_output: true,
+            image_long_edge: None,
         }
     }
 

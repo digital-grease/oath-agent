@@ -116,6 +116,7 @@ fn deployment(endpoint: &str, model: &str, binding: CredentialBindingId) -> Anth
             supported_reasoning: vec![ReasoningIntensity::Medium],
             supports_tools: true,
             supports_structured_output: true,
+            image_long_edge: None,
         },
         binding: CredentialBinding::for_provider(
             binding,

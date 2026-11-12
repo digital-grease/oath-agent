@@ -922,6 +922,9 @@ fn models_change(plan: &Plan, path: &Path, before: Option<String>) -> Result<Cha
     if let Some(structured) = draft.structured_output {
         model["structured_output"] = toml_edit::value(structured);
     }
+    if let Some(edge) = draft.image_long_edge {
+        model["image_long_edge"] = toml_edit::value(i64::from(edge));
+    }
     set_entry(&mut doc, "models", &draft.name, model, &mut replaces);
 
     let mut deployment = toml_edit::Table::new();

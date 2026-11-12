@@ -42,6 +42,7 @@ pub const ENTRY_KEYS: &[&str] = &[
     "modalities",
     "tools",
     "structured_output",
+    "image_long_edge",
     "documentation",
     "checked",
 ];
@@ -67,6 +68,9 @@ pub struct KnownModel {
     pub tools: Option<bool>,
     /// Whether its documentation says it constrains output to a schema.
     pub structured_output: Option<bool>,
+    /// The longest side, in pixels, its documentation says it reads an
+    /// image at, where it says one.
+    pub image_long_edge: Option<u32>,
     /// The page it was checked against.
     pub documentation: String,
     /// When it was checked, `YYYY-MM-DD`.
@@ -186,6 +190,21 @@ pub fn parse(text: &str) -> Result<Vec<KnownModel>, CatalogError> {
         if !documentation.starts_with("https://") {
             return Err(at("`documentation` is an https:// page"));
         }
+        let image_long_edge = match entry.get("image_long_edge") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_integer()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| (1..=oath_core::image::MAX_VIEW_SIDE).contains(n))
+                    .ok_or_else(|| {
+                        at(&format!(
+                            "`image_long_edge` is a whole number from 1 to {}",
+                            oath_core::image::MAX_VIEW_SIDE
+                        ))
+                    })?,
+            ),
+        };
         let model = KnownModel {
             provider,
             model: text("model")?,
@@ -196,6 +215,7 @@ pub fn parse(text: &str) -> Result<Vec<KnownModel>, CatalogError> {
             modalities,
             tools: flag("tools")?,
             structured_output: flag("structured_output")?,
+            image_long_edge,
             documentation,
             checked,
         };
@@ -247,6 +267,19 @@ mod tests {
         let entries = parse(CATALOG).unwrap();
         assert!(!of(ProviderKind::Anthropic).is_empty());
         assert!(!of(ProviderKind::Openai).is_empty());
+        // Each Anthropic model the catalog holds is Claude 4.7 or later, read
+        // at 2,576 pixels by the provider's vision page of 2026-11-11; OpenAI's
+        // states no native edge for its models.
+        assert!(
+            of(ProviderKind::Anthropic)
+                .iter()
+                .all(|m| m.image_long_edge == Some(2_576))
+        );
+        assert!(
+            of(ProviderKind::Openai)
+                .iter()
+                .all(|m| m.image_long_edge.is_none())
+        );
         assert_eq!(entries.len(), catalog().len());
         assert!(oath_core::secret::screen(CATALOG).is_ok());
     }
@@ -267,9 +300,28 @@ mod tests {
             ("checked = 2026-11-10", "checked = 2026-11-10T00:00:00Z"),
             ("https://example.com/m", "http://example.com/m"),
             ("version = \"1\"", "version = \"1\"\nkey = \"x\""),
+            // A native edge is a whole number of pixels within the largest side
+            // an image shown to a model may have.
+            (
+                "output_limit = 10",
+                "output_limit = 10\nimage_long_edge = 0",
+            ),
+            (
+                "output_limit = 10",
+                "output_limit = 10\nimage_long_edge = 8001",
+            ),
+            (
+                "output_limit = 10",
+                "output_limit = 10\nimage_long_edge = \"2576\"",
+            ),
         ] {
             assert!(parse(&good.replace(from, to)).is_err(), "{to}");
         }
+        let edged = good.replace(
+            "output_limit = 10",
+            "output_limit = 10\nimage_long_edge = 8000",
+        );
+        assert_eq!(parse(&edged).unwrap()[0].image_long_edge, Some(8_000));
         let twice = format!("{good}{}", &good["schema_version = 1\n".len()..]);
         assert!(parse(&twice).is_err());
     }

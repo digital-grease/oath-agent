@@ -1003,6 +1003,7 @@ pub fn declared() -> ModelConstraints {
         supported_reasoning: vec![ReasoningIntensity::Off],
         supports_tools: false,
         supports_structured_output: false,
+        image_long_edge: None,
     }
 }
 

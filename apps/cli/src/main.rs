@@ -487,7 +487,8 @@ enum Command {
     /// which is incomplete, or one whose store is newer than this build.
     /// Onto a data directory that holds a store it asks first, then moves
     /// what it replaces to `<data>.replaced-<time>`. Then checks the restored
-    /// store as `oath doctor` does and says what it found.
+    /// store as `oath doctor` does and says what it found. A task the backup
+    /// holds unfinished waits for you, never continued by itself.
     Restore(backup::RestoreArgs),
 
     /// Remove everything oath made for you: its daemon and user service,
@@ -4839,6 +4840,7 @@ fn curator_source(run: &RunArgs) -> Result<Option<ModelSource>, CliError> {
             supported_reasoning: vec![ReasoningIntensity::Off],
             supports_tools: false,
             supports_structured_output: false,
+            image_long_edge: None,
         },
         binding: CredentialBinding::for_provider(
             CredentialBindingId::generate(),
@@ -4952,6 +4954,7 @@ fn model_source(run: &RunArgs) -> Result<Option<ModelSource>, CliError> {
                 supported_reasoning,
                 supports_tools: true,
                 supports_structured_output: run.structured_output,
+                image_long_edge: None,
             },
             binding: CredentialBinding::for_provider(
                 // A binding is host configuration, minted per invocation

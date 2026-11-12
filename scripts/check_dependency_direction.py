@@ -14,6 +14,7 @@ so it runs before anything is built.
 
 from __future__ import annotations
 
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -107,6 +108,7 @@ FORBIDDEN_IN_CORE: dict[str, str] = {
     "async-trait": "an async runtime concern",
     "zstd": "a storage encoding; artifacts are stored by oath-store",
     "blake3": "a storage digest; artifacts are stored by oath-store",
+    "image": "an image codec; images are decoded and scaled by oath-inference",
 }
 
 
@@ -122,30 +124,72 @@ FORBIDDEN_IN_CORE: dict[str, str] = {
 # defaults silently.
 NO_DEFAULT_FEATURES: dict[str, str] = {
     'jsonschema': 'default features add HTTP and filesystem $ref resolution',
+    'image': 'default features add rayon and a decoder for every format, not the four a model is shown',
 }
+
+# The features a dependency declared without its defaults may name, exactly:
+# the image codec decodes the four formats a model is shown and no other, so
+# no decoder the host never needs is in the build.
+EXACT_FEATURES: dict[str, set[str]] = {
+    'image': {'png', 'jpeg', 'gif', 'webp'},
+}
+
+
+def exact_feature_problems(manifest: object, text: str) -> list[str]:
+    """What `text`, a manifest's, declares of `EXACT_FEATURES`' crates
+    with other features than theirs: a workspace re-export adding none is
+    the root's declaration, checked when the root is."""
+    problems = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        for name, allowed in EXACT_FEATURES.items():
+            if not (stripped.startswith(f'{name} ') or stripped.startswith(f'{name}=')):
+                continue
+            if 'workspace = true' in stripped and 'features' not in stripped:
+                continue
+            found = re.search(r'features\s*=\s*\[([^\]]*)\]', stripped)
+            named = set(re.findall(r'"([^"]+)"', found.group(1))) if found else set()
+            if named != allowed:
+                problems.append(
+                    f'{manifest}: `{name}` must name exactly the features '
+                    f'{sorted(allowed)}, not {sorted(named)}'
+                )
+    return problems
+
+
+def check_exact_features(problems: list[str]) -> None:
+    for manifest in [REPO / 'Cargo.toml', *crate_manifests()]:
+        problems.extend(exact_feature_problems(manifest, manifest.read_text()))
+
+
+def default_feature_problems(manifest: object, text: str) -> list[str]:
+    """What `text`, a manifest's, declares of `NO_DEFAULT_FEATURES`' crates
+    with their defaults on."""
+    problems = []
+    for name, why in NO_DEFAULT_FEATURES.items():
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith(f'{name} ') and not stripped.startswith(f'{name}='):
+                continue
+            if '=' not in stripped:
+                continue
+            # A workspace re-export carries the setting at the workspace root,
+            # which this same loop checks when it reaches the root manifest.
+            if 'workspace = true' in stripped:
+                continue
+            if 'default-features = false' not in stripped:
+                problems.append(
+                    f'{manifest}: `{name}` must be declared with '
+                    f'default-features = false ({why})'
+                )
+    return problems
 
 
 def check_no_default_features(problems: list[str]) -> None:
     # The workspace root included: that is where a workspace dependency is
     # actually declared, and it is the manifest `crate_manifests()` leaves out.
     for manifest in [REPO / 'Cargo.toml', *crate_manifests()]:
-        text = manifest.read_text()
-        for name, why in NO_DEFAULT_FEATURES.items():
-            for line in text.splitlines():
-                stripped = line.strip()
-                if not stripped.startswith(f'{name} ') and not stripped.startswith(f'{name}='):
-                    continue
-                if '=' not in stripped:
-                    continue
-                # A workspace re-export carries the setting at the workspace root,
-                # which this same loop checks when it reaches the root manifest.
-                if 'workspace = true' in stripped:
-                    continue
-                if 'default-features = false' not in stripped:
-                    problems.append(
-                        f'{manifest}: `{name}` must be declared with '
-                        f'default-features = false ({why})'
-                    )
+        problems.extend(default_feature_problems(manifest, manifest.read_text()))
 
 
 def crate_manifests() -> list[Path]:
@@ -240,6 +284,7 @@ def main() -> int:
         problems.append(f"{missing}: named in the dependency policy but no crate was found")
 
     check_no_default_features(problems)
+    check_exact_features(problems)
 
     if problems:
         print("dependency direction violations:", file=sys.stderr)
@@ -289,6 +334,13 @@ def self_test() -> int:
                 "dev-dependencies": {"tokio": {"version": "1"}},
             },
         ),
+        (
+            "an image codec in core",
+            {
+                "package": {"name": "oath-core"},
+                "dependencies": {"image": {"version": "0.25"}},
+            },
+        ),
     ]
 
     failures = 0
@@ -302,6 +354,26 @@ def self_test() -> int:
         if not caught:
             failures += 1
         print(f"  {status}: {description}")
+
+    # The codec with its defaults, with a feature past its four, or a re-export
+    # adding one, is refused; the four alone are not.
+    four = '"png", "jpeg", "gif", "webp"'
+    for description, line, refused in (
+        ("the codec with its defaults", f'image = {{ version = "0.25", features = [{four}] }}', True),
+        ("a fifth format", f'image = {{ version = "0.25", default-features = false, '
+         f'features = [{four}, "avif"] }}', True),
+        ("a format short", 'image = { version = "0.25", default-features = false, '
+         'features = ["png", "jpeg", "gif"] }', True),
+        ("a re-export adding rayon", 'image = { workspace = true, features = ["rayon"] }', True),
+        ("the four alone", f'image = {{ version = "0.25", default-features = false, '
+         f'features = [{four}] }}', False),
+        ("a plain re-export", 'image = { workspace = true }', False),
+    ):
+        caught = bool(default_feature_problems("fixture", line) + exact_feature_problems("fixture", line))
+        if caught != refused:
+            failures += 1
+        print(f"  {'caught' if caught else 'passed'}: {description}"
+              f"{'' if caught == refused else ' (WRONG)'}")
 
     if failures:
         print(f"{failures} evasion(s) not caught", file=sys.stderr)

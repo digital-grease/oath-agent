@@ -613,6 +613,7 @@ async fn live_the_suite_concludes_on_a_chatgpt_plan() {
         supported_reasoning: vec![ReasoningIntensity::Off],
         supports_tools: true,
         supports_structured_output: true,
+        image_long_edge: None,
     };
     let adapter = OpenaiAdapter::on_plan(
         OpenaiDeployment {

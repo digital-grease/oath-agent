@@ -576,6 +576,7 @@ pub(crate) fn anthropic(url: String, modalities: &[Modality]) -> ModelSource {
             supported_reasoning: vec![oath_core::inference::ReasoningIntensity::Medium],
             supports_tools: true,
             supports_structured_output: true,
+            image_long_edge: None,
         },
         binding: oath_inference::credential::CredentialBinding::for_provider(
             oath_core::ids::CredentialBindingId::generate(),

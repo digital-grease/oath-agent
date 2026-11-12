@@ -13,6 +13,8 @@
 //! structured_output = true
 //! reasoning = ["OFF", "LOW", "MEDIUM", "HIGH"]
 //! quality = { AGENT_FOREGROUND = 90 }           # per workload class
+//! image_long_edge = 1568                        # pixels; an image past it
+//!                                               # is scaled to it
 //!
 //! [deployments.sonnet-direct]
 //! model = "sonnet"
@@ -88,6 +90,11 @@ pub struct Capabilities {
     pub structured_output: Option<bool>,
     /// The reasoning levels it takes.
     pub reasoning: Option<Vec<ReasoningIntensity>>,
+    /// The longest side, in pixels, it reads an image at: a model's
+    /// `image_long_edge`, a whole number from 1 to
+    /// [`oath_core::image::MAX_VIEW_SIDE`]. A model's key alone: a deployment
+    /// declaring it is refused as any unknown key is.
+    pub image_long_edge: Option<u32>,
 }
 
 impl Capabilities {
@@ -114,6 +121,9 @@ impl Capabilities {
                 capability::REASONING,
                 serde_json::to_value(levels).expect("reasoning levels serialize"),
             ));
+        }
+        if let Some(edge) = self.image_long_edge {
+            out.push(claim(capability::IMAGE_LONG_EDGE, edge.into()));
         }
         out
     }
@@ -456,6 +466,7 @@ const MODEL_KEYS: &[&str] = &[
     "structured_output",
     "reasoning",
     "quality",
+    "image_long_edge",
 ];
 
 const DEPLOYMENT_KEYS: &[&str] = &[
@@ -631,6 +642,14 @@ impl<'t> Entry<'t> {
             tools: self.flag("tools")?,
             structured_output: self.flag("structured_output")?,
             reasoning: self.names("reasoning")?,
+            // Refused at its line where it is 0 or past the largest side an
+            // image shown to a model may have.
+            image_long_edge: self
+                .positive(
+                    "image_long_edge",
+                    u64::from(oath_core::image::MAX_VIEW_SIDE),
+                )?
+                .and_then(|edge| u32::try_from(edge).ok()),
         })
     }
 }
@@ -1192,6 +1211,55 @@ timeout_seconds = 120
             claims
                 .iter()
                 .all(|c| c.source == CapabilityClaimSource::Declared && c.test_version.is_none())
+        );
+    }
+
+    // A model's `image_long_edge` is a whole number from 1 to `MAX_VIEW_SIDE`,
+    // its DECLARED claim; 0 and 9,000 are refused at its own line, and a
+    // deployment declaring it is refused as any unknown key is.
+    #[test]
+    fn a_models_image_long_edge_is_claimed_and_refused_at_its_line_past_its_bounds() {
+        let text = FILE.replace("tools = true\n", "tools = true\nimage_long_edge = 2576\n");
+        let model = read(&text).unwrap().models.remove(0);
+        assert_eq!(model.capabilities.image_long_edge, Some(2_576));
+        let claims = model.capabilities.claims(
+            ClaimSubject::Model {
+                model_id: oath_core::ids::ModelId::generate(),
+            },
+            Timestamp::UNIX_EPOCH,
+        );
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.capability == capability::IMAGE_LONG_EDGE
+                    && c.value == serde_json::json!(2_576))
+        );
+        let at_most = FILE.replace("tools = true\n", "tools = true\nimage_long_edge = 8000\n");
+        assert!(read(&at_most).is_ok());
+        for wrong in ["0", "9000", "-1", "\"2576\""] {
+            let text = FILE.replace(
+                "tools = true\n",
+                &format!("tools = true\nimage_long_edge = {wrong}\n"),
+            );
+            let error = read(&text).unwrap_err();
+            let fault = error.fault();
+            assert_eq!(
+                fault.key.to_string(),
+                "models.sonnet.image_long_edge",
+                "{wrong}"
+            );
+            let span = oath_core::config_error::locate(&text, &fault.key).unwrap();
+            assert!(
+                text[span].starts_with("image_long_edge"),
+                "{wrong}: refused at its own line"
+            );
+        }
+        let on_a_deployment = with("", "image_long_edge = 2576\n");
+        assert!(
+            read(&on_a_deployment)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown key \"image_long_edge\"")
         );
     }
 

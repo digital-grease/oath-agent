@@ -141,12 +141,12 @@
 //! line of what to do, with [`error::endpoint_host`] the host an attempt names. The
 //! Messages renderer marks two prompt cache breakpoints, the system prompt's last
 //! block and the block the stable fragments end in, which the shared renderer's split
-//! puts first in every adapter's user input, and sends no image past 2,000 pixels a
+//! puts first in every adapter's user input, and sent no image past 2,000 pixels a
 //! side in a request of more than 20 ([`anthropic::MANY_IMAGES`]), there being no
-//! codec here to scale one. Every failure's words pass the secret gate's patterns as
-//! it is built ([`error::ProviderError::new`]), so a key a provider echoes is in no
-//! failure an adapter returns; a key of no known shape is the host's to scrub,
-//! `oath-runtime`'s, which can reach its resolver.
+//! codec here then to scale one; scales it instead (below). Every failure's words pass
+//! the secret gate's patterns as it is built ([`error::ProviderError::new`]), so a key
+//! a provider echoes is in no failure an adapter returns; a key of no known shape is
+//! the host's to scrub, `oath-runtime`'s, which can reach its resolver.
 
 //! # Drafts for a first run
 //!
@@ -156,7 +156,20 @@
 //! it is; the two join in a [`discovery::Draft`], a `models.toml` entry for a
 //! person to accept, a limit neither gives left out so the host refuses it until it
 //! is filled. Routing reads neither.
-
+//!
+//! # Images scaled
+//!
+//! [`scale`] decodes and scales an image with the `image` crate, PNG, JPEG, GIF and
+//! WebP alone, in-process, bounded before it decodes ([`scale::MAX_DECODE_BYTES`]),
+//! one decode at a time, never on a worker of the async executor. Every adapter
+//! sends an image past its model's native long edge
+//! (`ModelConstraints::image_long_edge`, a model's `image_long_edge` in
+//! `models.toml`, drafted from [`known_models`]) at that edge, never up, and the
+//! Messages adapter, past [`anthropic::MANY_IMAGES`] images, none past
+//! [`anthropic::MANY_IMAGES_SIDE`]. A copy is kept in [`scale::ScaledImages`], so
+//! an image is scaled once and gives the same bytes at every call and after a
+//! restart. Only an image that cannot be decoded within the bounds is withheld, a
+//! line saying why in its place.
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
@@ -178,6 +191,7 @@ pub mod oauth;
 pub mod openai;
 pub mod probe;
 pub mod routing;
+pub mod scale;
 pub mod script;
 pub mod scripted;
 pub mod sse;

@@ -32,7 +32,9 @@
 //! An image `artifact.view` shows the model is an `image` content block of the
 //! user message, a base64 source with its media type, right after the text of
 //! the result that showed it, to a deployment that declares `IMAGE`; one that
-//! does not is refused it, and routing never sends it one.
+//! does not is refused it, and routing never sends it one. An image past its
+//! model's native long edge, where the model declares one, is scaled to it
+//! before it is sent ([`crate::scale`]).
 //!
 //! # The prompt cache
 //!
@@ -41,7 +43,8 @@
 //! tool's where no system prompt is sent, and the block the stable fragments
 //! end in, which the shared renderer's split puts at the front of the user
 //! message. A request of more than [`MANY_IMAGES`] images sends none past
-//! [`MANY_IMAGES_SIDE`] pixels a side.
+//! [`MANY_IMAGES_SIDE`] pixels a side: each past it is scaled to it, or
+//! withheld where it cannot be scaled.
 //!
 //! # What is not here yet
 //!
@@ -86,15 +89,23 @@ pub const API_VERSION: &str = "2023-06-01";
 /// The most images a request may carry before each is held to
 /// [`MANY_IMAGES_SIDE`].
 ///
-/// **Provisional**: the provider's own number, in this renderer alone; not
-/// checked against the provider's documentation when it was written, so that
-/// check and its date are still owed. The host's own bounds on an image are
-/// `oath_core::image`'s and are unchanged.
+/// **Provisional**: the provider's own number, from
+/// `https://platform.claude.com/docs/en/build-with-claude/vision`, read
+/// 2026-11-11: past twenty image blocks in one request, every image of it,
+/// those resent from earlier turns included, is held to a stricter bound.
+/// The host's own bounds on an image are `oath_core::image`'s and are
+/// unchanged.
 pub const MANY_IMAGES: usize = 20;
 
-/// The longest side an image of a request past [`MANY_IMAGES`] may have,
-/// in pixels. **Provisional**, as [`MANY_IMAGES`].
-pub const MANY_IMAGES_SIDE: u32 = 2_000;
+/// The longest side an image of a request past [`MANY_IMAGES`] is sent at,
+/// in pixels: one past it is scaled to it.
+///
+/// **Provisional**: the provider's advice as read 2026-11-11 from
+/// `https://platform.claude.com/docs/en/build-with-claude/vision`, that no
+/// side pass 3,000 pixels. The page gives no number for the limit itself,
+/// whose error "states the current limit in pixels", so the provider may
+/// change it; this is the side it advises.
+pub const MANY_IMAGES_SIDE: u32 = 3_000;
 
 /// How long one call may take, when the deployment names no limit.
 ///
@@ -185,15 +196,29 @@ impl AnthropicAdapter {
         &self,
         request: &InferenceRequest,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        self.render_with(request, Images::Sent)
+        // Prepared on the calling thread: a caller of this is not on the
+        // async executor, where the adapter's own calls prepare off it.
+        let prepared = crate::scale::prepare_here(request, self.image_target(request));
+        self.render_with(request, Images::Sent(&prepared))
     }
 
-    /// As [`Self::render`], its images written or, to be measured, left
-    /// empty.
+    /// What `request`'s images are scaled to: the model's native edge, and
+    /// past [`MANY_IMAGES`] images [`MANY_IMAGES_SIDE`], counting every
+    /// image block the request carries, resent ones included, as the
+    /// provider counts.
+    fn image_target(&self, request: &InferenceRequest) -> crate::scale::Target {
+        crate::scale::target_for(
+            &self.deployment.constraints,
+            (request.image_count() > MANY_IMAGES).then_some(MANY_IMAGES_SIDE),
+        )
+    }
+
+    /// As [`Self::render`], its images written as their call prepared them
+    /// or, to be measured, left empty.
     fn render_with(
         &self,
         request: &InferenceRequest,
-        images: Images,
+        images: Images<'_>,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
         let Rendered {
             system,
@@ -210,12 +235,9 @@ impl AnthropicAdapter {
         // An image is a content block of the user message after the text
         // of the result that showed it, as the Messages API documents an
         // image: a base64 source with its media type. The stable fragments'
-        // text is a block of its own, marked for the provider's cache.
-        let many = user
-            .iter()
-            .filter(|part| matches!(part, Part::Image { .. }))
-            .count()
-            > MANY_IMAGES;
+        // text is a block of its own, marked for the provider's cache. Past
+        // [`MANY_IMAGES`] images each was scaled to [`MANY_IMAGES_SIDE`] where
+        // it was past it, or withheld where it could not be.
         let mut content: Vec<Value> = Vec::new();
         for (index, part) in user.into_iter().enumerate() {
             let at = stable_end.filter(|end| end.part == index).map(|end| end.at);
@@ -229,24 +251,7 @@ impl AnthropicAdapter {
                     Some(_) => content.push(cached(json!({ "type": "text", "text": text }))),
                     None => content.push(json!({ "type": "text", "text": text })),
                 },
-                // Past twenty images the provider takes none past 2,000 pixels
-                // a side. This build carries no codec to scale one, so such an
-                // image is not sent: its result's line stands, saying why, and
-                // the request is never one the provider refuses for it.
-                Part::Image { side, .. } if many && side > MANY_IMAGES_SIDE => {
-                    let note = json!({
-                        "type": "text",
-                        "text": format!(
-                            "[an image {side} pixels on its longer side was not sent: a request \
-                             of more than {MANY_IMAGES} images takes none past \
-                             {MANY_IMAGES_SIDE} pixels a side]"
-                        ),
-                    });
-                    content.push(if at.is_some() { cached(note) } else { note });
-                }
-                Part::Image {
-                    media_type, data, ..
-                } => {
+                Part::Image { media_type, data } => {
                     let block = json!({
                         "type": "image",
                         "source": { "type": "base64", "media_type": media_type, "data": data },
@@ -349,7 +354,9 @@ impl AnthropicAdapter {
     }
 
     async fn send(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
-        let (body, names) = self.render(request)?;
+        let prepared =
+            crate::scale::prepare_off_executor(request, self.image_target(request)).await?;
+        let (body, names) = self.render_with(request, Images::Sent(&prepared))?;
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
         let headers = self.headers()?;
@@ -1059,7 +1066,9 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
-        let (mut body, names) = self.render(&request)?;
+        let prepared =
+            crate::scale::prepare_off_executor(&request, self.image_target(&request)).await?;
+        let (mut body, names) = self.render_with(&request, Images::Sent(&prepared))?;
         body["stream"] = Value::Bool(true);
         let headers = self.headers()?;
         let rendered = body;

@@ -67,14 +67,13 @@ pub(crate) enum Part {
     /// Text.
     Text(String),
     /// An image, its media type and its bytes as base64: empty when the
-    /// request is rendered only to be measured.
+    /// request is rendered only to be measured. Its own bytes, or the
+    /// scaled copy its call prepared (`crate::scale`).
     Image {
-        /// Its media type.
+        /// Its media type, as the bytes sent are.
         media_type: &'static str,
         /// Its bytes, as base64.
         data: String,
-        /// Its longer side, in pixels, as its bytes say.
-        side: u32,
     },
 }
 
@@ -82,9 +81,10 @@ pub(crate) enum Part {
 /// made only to be measured, each image then priced as the adapter prices
 /// one: its base64 is not text a tokenizer reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Images {
-    /// Written, to be sent.
-    Sent,
+pub(crate) enum Images<'p> {
+    /// Written, to be sent, each as its call prepared it: its own bytes, a
+    /// scaled copy, or withheld, a line saying why in its place.
+    Sent(&'p crate::scale::Prepared),
     /// Left empty, to be measured.
     Measured,
 }
@@ -116,7 +116,7 @@ pub(crate) enum Images {
 pub(crate) fn split<'r>(
     request: &'r InferenceRequest,
     constraints: &ModelConstraints,
-    images: Images,
+    images: Images<'_>,
 ) -> Result<Rendered<'r>, ProviderError> {
     let mut system: Vec<Cow<'r, str>> = Vec::new();
     let mut user: Vec<Part> = Vec::new();
@@ -167,9 +167,24 @@ pub(crate) fn split<'r>(
         }
         text.push_str(&format!("<{label}>\n{content}\n</{label}>"));
         for attachment in &message.attachments {
-            let image = image_part(request, constraints, attachment, images)?;
-            user.push(Part::Text(std::mem::take(&mut text)));
-            user.push(image);
+            match image_part(request, constraints, attachment, images)? {
+                Some(image) => {
+                    user.push(Part::Text(std::mem::take(&mut text)));
+                    user.push(image);
+                }
+                // An image that could not be scaled is not sent; the host's
+                // line stands in its place, after the result that showed it, in
+                // the text every adapter sends.
+                None => {
+                    if let Images::Sent(prepared) = images
+                        && let Some(crate::scale::Outcome::Withheld(note)) =
+                            prepared.of(attachment.artifact_id)
+                    {
+                        text.push('\n');
+                        text.push_str(note);
+                    }
+                }
+            }
         }
     }
     if any_stable && stable_end.is_none() {
@@ -244,13 +259,14 @@ fn stripped_schema(schema: &serde_json::Value) -> (serde_json::Value, usize) {
 }
 
 /// The part an attachment becomes, checked: an image this deployment takes,
-/// whose bytes the host gave and are the image its attachment names.
+/// whose bytes the host gave and are the image its attachment names, as its
+/// call prepared it; `None` where its call withheld it.
 fn image_part(
     request: &InferenceRequest,
     constraints: &ModelConstraints,
     attachment: &oath_core::context::Attachment,
-    images: Images,
-) -> Result<Part, ProviderError> {
+    images: Images<'_>,
+) -> Result<Option<Part>, ProviderError> {
     if attachment.modality != Modality::Image {
         return Err(ProviderError::new(
             ErrorClass::UnsupportedParameter,
@@ -289,14 +305,33 @@ fn image_part(
                 ),
             )
         })?;
-    Ok(Part::Image {
-        media_type: facts.media_type,
-        side: facts.width.max(facts.height),
-        data: match images {
-            Images::Sent => base64::engine::general_purpose::STANDARD.encode(&content.bytes),
-            Images::Measured => String::new(),
+    let base64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    match images {
+        Images::Measured => Ok(Some(Part::Image {
+            media_type: facts.media_type,
+            data: String::new(),
+        })),
+        Images::Sent(prepared) => match prepared.of(attachment.artifact_id) {
+            Some(crate::scale::Outcome::Original) => Ok(Some(Part::Image {
+                media_type: facts.media_type,
+                data: base64(&content.bytes),
+            })),
+            Some(crate::scale::Outcome::Scaled(scaled)) => Ok(Some(Part::Image {
+                media_type: scaled.media_type,
+                data: base64(&scaled.bytes),
+            })),
+            Some(crate::scale::Outcome::Withheld(_)) => Ok(None),
+            // Every image a call sends was prepared for it; one that was
+            // not is never sent unprepared.
+            None => Err(ProviderError::new(
+                ErrorClass::InvalidRequest,
+                format!(
+                    "image {} was not prepared for this call",
+                    attachment.artifact_id
+                ),
+            )),
         },
-    })
+    }
 }
 
 /// The tokens `request` is estimated to consume: `body`, rendered with its
@@ -708,5 +743,63 @@ mod tests {
             };
             assert!(text.starts_with("<project_instruction>\n"), "{text}");
         }
+    }
+
+    // An image is sent only as its call prepared it; one its call did not
+    // prepare refuses the call rather than going unprepared.
+    #[test]
+    fn an_image_its_call_did_not_prepare_is_never_sent_unprepared() {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 3))
+            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+            .unwrap();
+        let artifact_id = oath_core::ids::ArtifactId::generate();
+        let mut message = oath_core::context::SemanticMessage::text(
+            SemanticRole::ToolObservation,
+            oath_core::context::ContextAuthority::ActiveTaskState,
+            "OBSERVATION: a view",
+        );
+        message.attachments.push(oath_core::context::Attachment {
+            artifact_id,
+            modality: Modality::Image,
+            mime_type: "image/png".into(),
+            sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+        });
+        let request = InferenceRequest::new(
+            oath_core::ids::InvocationId::generate(),
+            oath_core::context::SemanticContext::new(
+                oath_core::ids::ContextManifestId::generate(),
+                vec![message],
+            ),
+            oath_core::inference::ReasoningIntensity::Off,
+        )
+        .with_attachment(crate::contract::AttachmentContent {
+            artifact_id,
+            media_type: "image/png".into(),
+            bytes: std::sync::Arc::from(png),
+        });
+        let constraints = ModelConstraints {
+            context_limit: 10_000,
+            output_limit: 100,
+            supported_modalities: vec![Modality::Text, Modality::Image],
+            supported_reasoning: Vec::new(),
+            supports_tools: false,
+            supports_structured_output: false,
+            image_long_edge: None,
+        };
+        let unprepared = crate::scale::Prepared::default();
+        let Err(error) = split(&request, &constraints, Images::Sent(&unprepared)) else {
+            panic!("an unprepared image is refused");
+        };
+        assert_eq!(error.class, ErrorClass::InvalidRequest);
+        assert!(error.message.contains("was not prepared"), "{error}");
+        let prepared = crate::scale::prepare_here(&request, crate::scale::Target::default());
+        let rendered = split(&request, &constraints, Images::Sent(&prepared)).unwrap();
+        assert!(
+            rendered
+                .user
+                .iter()
+                .any(|part| matches!(part, Part::Image { data, .. } if !data.is_empty()))
+        );
     }
 }

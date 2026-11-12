@@ -412,6 +412,8 @@ pub struct Draft {
     pub tools: Option<bool>,
     /// Whether it constrains output to a schema, where catalogued.
     pub structured_output: Option<bool>,
+    /// The longest side it reads an image at, where catalogued.
+    pub image_long_edge: Option<u32>,
     /// The catalog's entry it was drafted from, if any.
     pub catalog: Option<CatalogNote>,
     /// The values the endpoint reported, by key.
@@ -502,6 +504,7 @@ pub fn draft(
         modalities: known.map(|k| k.modalities.clone()),
         tools: known.and_then(|k| k.tools),
         structured_output: known.and_then(|k| k.structured_output),
+        image_long_edge: known.and_then(|k| k.image_long_edge),
         catalog: known.map(|k| CatalogNote {
             checked: k.checked.clone(),
             documentation: k.documentation.clone(),
@@ -587,6 +590,9 @@ impl Draft {
         }
         if let Some(structured) = self.structured_output {
             out.push_str(&format!("structured_output = {structured}\n"));
+        }
+        if let Some(edge) = self.image_long_edge {
+            out.push_str(&format!("image_long_edge = {edge}\n"));
         }
         out
     }
@@ -749,6 +755,13 @@ mod tests {
             let read = crate::configuration::read(&file).unwrap();
             assert_eq!(read.models[0].context_limit, known.context_limit);
             assert_eq!(read.models[0].name, configured_name(&known.model));
+            // A catalogued native edge reaches the person's file as the model's
+            // own declaration.
+            assert_eq!(
+                read.models[0].capabilities.image_long_edge, known.image_long_edge,
+                "{}",
+                known.model
+            );
         }
         let known = &known_models::of(ProviderKind::Anthropic)[0];
         let listed = Listed {

@@ -698,6 +698,7 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
                 tools: Some(constraints.supports_tools),
                 structured_output: Some(constraints.supports_structured_output),
                 reasoning: Some(constraints.supported_reasoning.clone()),
+                image_long_edge: constraints.image_long_edge,
             },
             timeout: None,
             first_event: None,

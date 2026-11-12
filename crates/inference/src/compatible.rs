@@ -21,7 +21,10 @@
 //! that message's content a list of parts, the image an `image_url` data URL
 //! right after the text of the result that showed it, to a deployment that
 //! declares `IMAGE`: the format's tool messages carry text alone, and the
-//! result is in the user message.
+//! result is in the user message. An image past the native long edge its
+//! deployment's model declares is scaled to it ([`crate::scale`]); with none
+//! declared nothing is scaled: a server's model is whatever its operator loads,
+//! and only they know its edge.
 //!
 //! # Streaming
 //!
@@ -146,15 +149,24 @@ impl CompatibleAdapter {
         &self,
         request: &InferenceRequest,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        self.render_with(request, Images::Sent)
+        // Prepared on the calling thread: a caller of this is not on the
+        // async executor, where the adapter's own calls prepare off it.
+        let prepared = crate::scale::prepare_here(request, self.image_target());
+        self.render_with(request, Images::Sent(&prepared))
     }
 
-    /// As [`Self::render`], its images written or, to be measured, left
-    /// empty.
+    /// What a call's images are scaled to: the native edge its model
+    /// declares alone, this API documenting no bound on many images.
+    fn image_target(&self) -> crate::scale::Target {
+        crate::scale::target_for(&self.deployment.constraints, None)
+    }
+
+    /// As [`Self::render`], its images written as their call prepared them
+    /// or, to be measured, left empty.
     fn render_with(
         &self,
         request: &InferenceRequest,
-        images: Images,
+        images: Images<'_>,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
         let rendered = split(request, &self.deployment.constraints, images)?;
         let constraints = &self.deployment.constraints;
@@ -183,9 +195,7 @@ impl CompatibleAdapter {
                     .iter()
                     .map(|part| match part {
                         Part::Text(text) => json!({ "type": "text", "text": text }),
-                        Part::Image {
-                            media_type, data, ..
-                        } => json!({
+                        Part::Image { media_type, data } => json!({
                             "type": "image_url",
                             "image_url": { "url": format!("data:{media_type};base64,{data}") },
                         }),
@@ -291,7 +301,8 @@ impl CompatibleAdapter {
     }
 
     async fn send(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
-        let (body, names) = self.render(request)?;
+        let prepared = crate::scale::prepare_off_executor(request, self.image_target()).await?;
+        let (body, names) = self.render_with(request, Images::Sent(&prepared))?;
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
         let headers = self.headers()?;
@@ -919,7 +930,8 @@ impl ProviderAdapter for CompatibleAdapter {
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
-        let (mut body, names) = self.render(&request)?;
+        let prepared = crate::scale::prepare_off_executor(&request, self.image_target()).await?;
+        let (mut body, names) = self.render_with(&request, Images::Sent(&prepared))?;
         body["stream"] = Value::Bool(true);
         body["stream_options"] = json!({ "include_usage": true });
         let headers = self.headers()?;
