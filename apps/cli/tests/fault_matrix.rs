@@ -8838,11 +8838,18 @@ fn a_restore_killed_before_it_clears_the_host_record_still_holds_the_restored_ta
     // Another host runs and stops, leaving its record.
     lab.succeed(&["session", "list"]);
     let before = oath_daemon_record(&lab);
-    lab.crash("restore.recorded", &["restore", &at, "--yes"]);
+    let killed = lab.crash("restore.recorded", &["restore", &at, "--yes"]);
     assert_eq!(
         oath_daemon_record(&lab),
         before,
         "the record of the host before"
+    );
+    // Said before the point, so a restore that ends there has told the
+    // person where what it replaced is.
+    let said = String::from_utf8_lossy(&killed.stdout);
+    assert!(
+        said.contains("replaced  ") && said.contains("moved to ") && said.contains(".replaced-"),
+        "{said}"
     );
     assert!(
         lab.events()
@@ -8891,5 +8898,330 @@ fn a_backup_killed_after_its_stores_are_copied_is_refused_as_incomplete() {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().contains(".replaced-")),
         "nothing was moved aside"
+    );
+}
+
+/// Every file below `lab`'s data directory and its bytes, but the staging
+/// a restore killed before its renames leaves, `.restore-<time>/`.
+fn data_files(lab: &Lab) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![lab.data()];
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(".restore-") {
+                continue;
+            }
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                out.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// `restore.renaming`: a restore killed once its stores are staged, migrated and
+// recorded, before anything of the data directory is moved, leaves the data
+// directory and the record of the host before as they were, nothing moved
+// aside, and its staged store already holding its `store.restored`: the record
+// is made before the renames, never after.
+#[test]
+fn a_restore_killed_before_its_first_rename_changes_nothing_and_its_staging_holds_its_record() {
+    let lab = Lab::new();
+    lab.session();
+    let backup = lab.dir.path().join("backup");
+    let at = backup.display().to_string();
+    lab.succeed(&["backup", &at]);
+    lab.succeed(&["session", "list"]);
+    let record = oath_daemon_record(&lab);
+    let before = data_files(&lab);
+    let killed = lab.crash("restore.renaming", &["restore", &at, "--yes"]);
+    assert!(
+        !String::from_utf8_lossy(&killed.stdout).contains("replaced  "),
+        "nothing was moved"
+    );
+    assert_eq!(data_files(&lab), before, "the data directory as it was");
+    assert_eq!(
+        oath_daemon_record(&lab),
+        record,
+        "the record of the host before"
+    );
+    assert!(
+        !std::fs::read_dir(lab.dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".replaced-")),
+        "nothing was moved aside"
+    );
+    let staged: Vec<PathBuf> = std::fs::read_dir(lab.data())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".restore-")
+        })
+        .collect();
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    let connection = rusqlite::Connection::open_with_flags(
+        staged[0].join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let recorded: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE type = 'store.restored'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 1, "the staged store holds its record");
+    assert!(
+        !lab.events()
+            .iter()
+            .any(|event| matches!(event.payload, DomainEvent::StoreRestored(_))),
+        "the store in place holds none"
+    );
+}
+
+/// Whether the store at `path` holds any work open on a folder.
+fn holds_open_work(path: &std::path::Path) -> bool {
+    !oath_store::doctor::open_folder_work(path, Duration::from_secs(10))
+        .unwrap()
+        .is_empty()
+}
+
+/// `oath backup` of `lab` into `backup` refused, with restore points and
+/// without, its refusal naming `what` and saying to start a host, and
+/// nothing left where it would have been written.
+fn backups_refused_saying_to_start_a_host(lab: &Lab, backup: &std::path::Path, what: &str) {
+    let at = backup.display().to_string();
+    for more in [&[][..], &["--with-restore-points"][..]] {
+        let arguments = [&["backup", at.as_str()][..], more].concat();
+        let refused = lab.oath(&arguments, None);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{more:?}: {stderr}");
+        assert!(
+            stderr.contains(what) && stderr.contains("no host is running here, so start one"),
+            "{more:?}: {stderr}"
+        );
+        assert!(!backup.exists(), "{more:?}: nothing left");
+    }
+}
+
+// A publish its host was killed in leaves its journal open, and `oath backup`
+// of that stopped host's store is refused, with restore points or without,
+// saying to start a host, and leaves nothing; once a host's start has settled
+// it, the backup is taken and holds nothing open.
+#[test]
+fn a_backup_of_a_store_a_publish_was_killed_in_is_refused_until_a_host_settles_it() {
+    let (lab, names) = a_verified_change_set();
+    publish_killed_at(&lab, &names, "publish.file_written#1");
+    let backup = lab.dir.path().join("backup");
+    backups_refused_saying_to_start_a_host(&lab, &backup, "publish journal journal_");
+    lab.start_a_host();
+    lab.succeed(&["backup", &backup.display().to_string()]);
+    assert!(!holds_open_work(&backup.join("state.db")));
+}
+
+// An undo whose host was killed once its journal opened leaves the restore
+// unsettled, and `oath backup` of that stopped host's store is refused, with
+// restore points or without, saying to start a host; once a host's start has
+// settled it, the backup is taken and holds nothing open.
+#[test]
+fn a_backup_of_a_store_an_undo_was_killed_in_is_refused_until_a_host_settles_it() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    undo(&lab, session, turn, &[], Some("restore.journal_opened"));
+    let backup = lab.dir.path().join("backup");
+    backups_refused_saying_to_start_a_host(&lab, &backup, "restore restore_");
+    lab.start_a_host();
+    lab.succeed(&[
+        "backup",
+        &backup.display().to_string(),
+        "--with-restore-points",
+    ]);
+    assert!(!holds_open_work(&backup.join("state.db")));
+}
+
+// Beside a host holding the data directory, a backup whose copy holds a publish
+// open says it waits, and once the host's recovery settles the publish takes
+// its snapshot again, keeping none open. The host is played first by this test
+// holding the lock, then by a host's start.
+#[test]
+fn a_backup_beside_a_host_waits_for_the_publish_it_holds_open_and_takes_its_snapshot_again() {
+    use std::io::BufRead as _;
+    let (lab, names) = a_verified_change_set();
+    publish_killed_at(&lab, &names, "publish.file_written#1");
+    let backup = lab.dir.path().join("backup");
+    let held = oath_daemon::hold_host_lock_as_found(&lab.data()).unwrap();
+    let mut taking = Started::new(
+        lab.command(&["backup", &backup.display().to_string()], None)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = taking.child().stdout.take().unwrap();
+    let (lines, read) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let _ = lines.send(line);
+        }
+    });
+    let waiting = loop {
+        let line = read
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the backup says it waits");
+        if line.starts_with("waiting") {
+            break line;
+        }
+    };
+    assert!(waiting.contains("publish journal journal_"), "{waiting}");
+    drop(held);
+    lab.start_a_host();
+    let output = taking.wait_with_output();
+    reader.join().unwrap();
+    let said: Vec<String> = read.try_iter().collect();
+    assert!(
+        output.status.success(),
+        "{said:?}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(backup.join("backup.toml").is_file());
+    assert!(!holds_open_work(&backup.join("state.db")));
+}
+
+/// A backup of `lab`'s store as a build before took one, which kept work open
+/// on a folder: the store copied, every content it names placed, its restore
+/// points among them, and its manifest written, without the check that now
+/// refuses it.
+fn an_earlier_builds_backup(lab: &Lab) -> PathBuf {
+    use oath_store::backup as copies;
+    use std::os::unix::fs::PermissionsExt as _;
+    let backup = lab.dir.path().join("earlier");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = backup.join("state.db");
+    let schema = copies::copy_database(
+        &lab.data().join("state.db"),
+        &state,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let mut artifacts = 0;
+    for content in copies::artifact_contents(&state).unwrap() {
+        copies::place_content(
+            &content,
+            &oath_store::paths::artifact_root(&lab.data()),
+            &backup.join(oath_store::paths::ARTIFACT_DIR),
+            false,
+        )
+        .unwrap();
+        artifacts += 1;
+    }
+    let mut restores = 0;
+    for content in copies::restore_contents(&state).unwrap() {
+        copies::place_content(
+            &content,
+            &oath_store::paths::restore_root(&lab.data()),
+            &backup.join(oath_store::paths::RESTORE_DIR),
+            false,
+        )
+        .unwrap();
+        restores += 1;
+    }
+    assert!(holds_open_work(&state), "the backup holds work open");
+    std::fs::write(
+        backup.join("backup.toml"),
+        format!(
+            "format = 1\noath_version = \"0.4.10\"\ntaken_at = \"2026-11-01T09:30:00Z\"\n\
+             left_out = []\n\n[[stores]]\nname = \"state\"\nfile = \"state.db\"\n\
+             schema = {schema}\n\n[holds]\nartifacts = {artifacts}\nartifact_bytes = 0\n\
+             restore_points = true\nrestore_contents = {restores}\nconfiguration = false\n\
+             credentials = false\nkeyring_entries = 0\n"
+        ),
+    )
+    .unwrap();
+    backup
+}
+
+/// `lab` restored from `backup`, which an earlier build took holding work
+/// open on a folder: put in place, holding its `store.restored`, and failed
+/// with each open work a defect said with what the next start does to the
+/// folder. Returns what it said.
+fn restored_holding_open_work(lab: &Lab, backup: &std::path::Path) -> String {
+    let restored = lab.oath(&["restore", &backup.display().to_string(), "--yes"], None);
+    let said = String::from_utf8_lossy(&restored.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&restored.stderr);
+    assert!(!restored.status.success(), "{said}");
+    assert!(
+        stderr.contains("the restored store is in place and has")
+            && stderr.contains("to see to before you start a host"),
+        "{stderr}"
+    );
+    assert!(
+        lab.events()
+            .iter()
+            .any(|event| matches!(event.payload, DomainEvent::StoreRestored(_))),
+        "the backup is in place"
+    );
+    assert!(
+        said.contains(
+            "writing only files unchanged since the backup and leaving every file \
+                       changed since as it is; look at it before you start a host"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("--repair runs a host's recovery"), "{said}");
+    said
+}
+
+// A backup an earlier build took while a publish was open still restores, so no
+// backup a person has is stranded; its restore says, before any host starts,
+// that the next start finishes or undoes the publish in the folder as it is
+// now, writing only files unchanged since the backup.
+#[test]
+fn an_earlier_builds_backup_holding_an_open_publish_restores_saying_what_the_start_does() {
+    let (lab, names) = a_verified_change_set();
+    publish_killed_at(&lab, &names, "publish.file_written#1");
+    let backup = an_earlier_builds_backup(&lab);
+    let said = restored_holding_open_work(&lab, &backup);
+    assert!(
+        said.contains("defect       journal_open  publish journal"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "the next host's start finishes or undoes this publish in {} as it is now",
+            lab.repo().display()
+        )),
+        "{said}"
+    );
+}
+
+// The same for a backup an earlier build took, with its restore points, while
+// an undo was open: its restore says the next start completes or rolls back
+// that restore in its folder as it is now.
+#[test]
+fn an_earlier_builds_backup_holding_an_open_undo_restores_saying_what_the_start_does() {
+    let lab = Lab::new();
+    let (session, turn) = a_turn_of_two_changes(&lab);
+    undo(&lab, session, turn, &[], Some("restore.journal_opened"));
+    let backup = an_earlier_builds_backup(&lab);
+    let said = restored_holding_open_work(&lab, &backup);
+    assert!(
+        said.contains("defect       restore_open  restore "),
+        "{said}"
+    );
+    assert!(
+        said.contains("the next host's start completes or rolls back this restore in its folder"),
+        "{said}"
     );
 }

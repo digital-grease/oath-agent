@@ -43,15 +43,16 @@ pub const MAX_VIEW_BYTES: u64 = 3 * 1024 * 1024;
 ///
 /// **Provisional**. [`MAX_VIEW_BYTES`] bounds each image, and nothing else
 /// bounded them together, so several views in one answer could make a request a
-/// provider refuses for its size, failing the call that carried them. The
-/// smallest bound the three live adapters' providers document on a whole
-/// request is Anthropic's, 32 MB for a Messages API request (OpenAI's is 50 MB
-/// of image input in one request); 16 MiB is about 22.4 MB once encoded as
-/// base64, which leaves more than 9 MB of Anthropic's 32 for the text, the
-/// tools and the JSON around them, holds five images at [`MAX_VIEW_BYTES`], and
-/// is what an execution's displays may hold together. An image past it is not
-/// sent with that call: its result is its line, saying why, as an image
-/// withheld for want of a route that takes one is.
+/// provider refuses for its size, failing the call that carried them. When it
+/// was set, the smallest bound the three live adapters' providers documented on
+/// a whole request was Anthropic's, 32 MB for a Messages API request (OpenAI's
+/// is 50 MB of image input in one request); Anthropic's vision page, read
+/// again, gives 128 MB. 16 MiB is about 22.4 MB once encoded as base64, which
+/// left more than 9 MB of the 32 for the text, the tools and the JSON around
+/// them, holds five images at [`MAX_VIEW_BYTES`], and is what an execution's
+/// displays may hold together. An image past it is not sent with that call: its
+/// result is its line, saying why, as an image withheld for want of a route
+/// that takes one is.
 pub const MAX_CALL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The most pixels either side of an image shown to a model may measure.

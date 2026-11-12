@@ -14,7 +14,6 @@ so it runs before anything is built.
 
 from __future__ import annotations
 
-import re
 import sys
 import tomllib
 from pathlib import Path
@@ -135,61 +134,99 @@ EXACT_FEATURES: dict[str, set[str]] = {
 }
 
 
-def exact_feature_problems(manifest: object, text: str) -> list[str]:
-    """What `text`, a manifest's, declares of `EXACT_FEATURES`' crates
-    with other features than theirs: a workspace re-export adding none is
-    the root's declaration, checked when the root is."""
+def dependency_entries(manifest: dict) -> list[tuple[str, object]]:
+    """Every dependency a manifest declares, as (package, spec) pairs.
+
+    Read from the parsed manifest, not its lines, because Cargo spells one
+    entry several ways: an inline table, a `[dependencies.image]` table,
+    dotted keys, or a rename under a key of its own. A line matcher sees the
+    first and misses the rest. Walks the workspace root's
+    `[workspace.dependencies]`, where a workspace dependency is actually
+    declared, and the target-conditional tables, for the reason
+    `declared_dependencies` does.
+    """
+    entries: list[tuple[str, object]] = []
+
+    def collect(table: dict, sections: tuple[str, ...]) -> None:
+        for section in sections:
+            for key, spec in table.get(section, {}).items():
+                entries.append((_resolve(key, spec), spec))
+
+    collect(manifest.get("workspace", {}), ("dependencies",))
+    collect(manifest, SECTIONS)
+    for target_table in manifest.get("target", {}).values():
+        if isinstance(target_table, dict):
+            collect(target_table, SECTIONS)
+    return entries
+
+
+def _is_reexport(spec: object) -> bool:
+    """Whether an entry is `{ workspace = true }`, the root's declaration."""
+    return isinstance(spec, dict) and spec.get("workspace") is True
+
+
+def exact_feature_problems(path: object, manifest: dict) -> list[str]:
+    """What `manifest`, parsed from `path`, declares of `EXACT_FEATURES`'
+    crates with other features than theirs: a workspace re-export adding
+    none is the root's declaration, checked when the root is."""
     problems = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        for name, allowed in EXACT_FEATURES.items():
-            if not (stripped.startswith(f'{name} ') or stripped.startswith(f'{name}=')):
-                continue
-            if 'workspace = true' in stripped and 'features' not in stripped:
-                continue
-            found = re.search(r'features\s*=\s*\[([^\]]*)\]', stripped)
-            named = set(re.findall(r'"([^"]+)"', found.group(1))) if found else set()
-            if named != allowed:
+    for name, spec in dependency_entries(manifest):
+        allowed = EXACT_FEATURES.get(name)
+        if allowed is None:
+            continue
+        # A bare version string names no features, so it is refused too.
+        named = set(spec.get("features", [])) if isinstance(spec, dict) else set()
+        if _is_reexport(spec):
+            # A re-export may add features to the root's, never take any
+            # away, so one naming any changes what the root declared.
+            if named:
                 problems.append(
-                    f'{manifest}: `{name}` must name exactly the features '
-                    f'{sorted(allowed)}, not {sorted(named)}'
+                    f'{path}: `{name}` re-exported from the workspace must add '
+                    f'no features, not {sorted(named)}'
                 )
+            continue
+        if named != allowed:
+            problems.append(
+                f'{path}: `{name}` must name exactly the features '
+                f'{sorted(allowed)}, not {sorted(named)}'
+            )
     return problems
 
 
-def check_exact_features(problems: list[str]) -> None:
-    for manifest in [REPO / 'Cargo.toml', *crate_manifests()]:
-        problems.extend(exact_feature_problems(manifest, manifest.read_text()))
+def check_exact_features(problems: list[str], manifests: list[tuple[object, dict]]) -> None:
+    for path, manifest in manifests:
+        problems.extend(exact_feature_problems(path, manifest))
 
 
-def default_feature_problems(manifest: object, text: str) -> list[str]:
-    """What `text`, a manifest's, declares of `NO_DEFAULT_FEATURES`' crates
-    with their defaults on."""
+def default_feature_problems(path: object, manifest: dict) -> list[str]:
+    """What `manifest`, parsed from `path`, declares of
+    `NO_DEFAULT_FEATURES`' crates with their defaults on."""
     problems = []
-    for name, why in NO_DEFAULT_FEATURES.items():
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith(f'{name} ') and not stripped.startswith(f'{name}='):
-                continue
-            if '=' not in stripped:
-                continue
-            # A workspace re-export carries the setting at the workspace root,
-            # which this same loop checks when it reaches the root manifest.
-            if 'workspace = true' in stripped:
-                continue
-            if 'default-features = false' not in stripped:
-                problems.append(
-                    f'{manifest}: `{name}` must be declared with '
-                    f'default-features = false ({why})'
-                )
+    for name, spec in dependency_entries(manifest):
+        why = NO_DEFAULT_FEATURES.get(name)
+        if why is None:
+            continue
+        # A workspace re-export carries the setting at the workspace root,
+        # which this same rule checks when it reaches the root manifest.
+        if _is_reexport(spec):
+            continue
+        # A bare version string is a table with its defaults on.
+        # `default_features` is the spelling Cargo accepted before 2024.
+        if isinstance(spec, dict):
+            defaults = spec.get("default-features", spec.get("default_features", True))
+        else:
+            defaults = True
+        if defaults is not False:
+            problems.append(
+                f'{path}: `{name}` must be declared with '
+                f'default-features = false ({why})'
+            )
     return problems
 
 
-def check_no_default_features(problems: list[str]) -> None:
-    # The workspace root included: that is where a workspace dependency is
-    # actually declared, and it is the manifest `crate_manifests()` leaves out.
-    for manifest in [REPO / 'Cargo.toml', *crate_manifests()]:
-        problems.extend(default_feature_problems(manifest, manifest.read_text()))
+def check_no_default_features(problems: list[str], manifests: list[tuple[object, dict]]) -> None:
+    for path, manifest in manifests:
+        problems.extend(default_feature_problems(path, manifest))
 
 
 def crate_manifests() -> list[Path]:
@@ -239,13 +276,19 @@ def declared_dependencies(manifest: dict) -> set[str]:
     return names
 
 
-def main() -> int:
+def workspace_problems(
+    root: tuple[object, dict], crates: list[tuple[object, dict]]
+) -> tuple[list[str], set[str]]:
+    """Every problem in a workspace, from its parsed manifests, and the crates seen.
+
+    Kept apart from `main`, which only reads the files, so the self-test can
+    drive the whole check, the wiring included, over a workspace that exists
+    only in memory.
+    """
     problems: list[str] = []
     seen: set[str] = set()
 
-    for path in crate_manifests():
-        with path.open("rb") as handle:
-            manifest = tomllib.load(handle)
+    for _path, manifest in crates:
         name = manifest["package"]["name"]
         seen.add(name)
 
@@ -283,8 +326,24 @@ def main() -> int:
     for missing in sorted(set(ALLOWED) - seen):
         problems.append(f"{missing}: named in the dependency policy but no crate was found")
 
-    check_no_default_features(problems)
-    check_exact_features(problems)
+    # The workspace root included: that is where a workspace dependency is
+    # actually declared, and it is the manifest `crate_manifests()` leaves out.
+    manifests = [root, *crates]
+    check_no_default_features(problems, manifests)
+    check_exact_features(problems, manifests)
+    return problems, seen
+
+
+def _load(path: Path) -> dict:
+    with path.open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def main() -> int:
+    root = REPO / "Cargo.toml"
+    problems, seen = workspace_problems(
+        (root, _load(root)), [(path, _load(path)) for path in crate_manifests()]
+    )
 
     if problems:
         print("dependency direction violations:", file=sys.stderr)
@@ -356,24 +415,85 @@ def self_test() -> int:
         print(f"  {status}: {description}")
 
     # The codec with its defaults, with a feature past its four, or a re-export
-    # adding one, is refused; the four alone are not.
+    # adding one, is refused; the four alone are not. Each fixture is manifest
+    # text, parsed as the check parses the real ones, and names which of the two
+    # rules must refuse it: the defaults rule, then the exact-features rule. The
+    # table, rename, dotted and target forms passed both rules while they read
+    # the manifest's lines.
     four = '"png", "jpeg", "gif", "webp"'
-    for description, line, refused in (
-        ("the codec with its defaults", f'image = {{ version = "0.25", features = [{four}] }}', True),
-        ("a fifth format", f'image = {{ version = "0.25", default-features = false, '
-         f'features = [{four}, "avif"] }}', True),
-        ("a format short", 'image = { version = "0.25", default-features = false, '
-         'features = ["png", "jpeg", "gif"] }', True),
-        ("a re-export adding rayon", 'image = { workspace = true, features = ["rayon"] }', True),
-        ("the four alone", f'image = {{ version = "0.25", default-features = false, '
-         f'features = [{four}] }}', False),
-        ("a plain re-export", 'image = { workspace = true }', False),
+    for description, text, defaults_refused, exact_refused in (
+        ("the codec with its defaults",
+         f'[dependencies]\nimage = {{ version = "0.25", features = [{four}] }}', True, False),
+        ("a fifth format",
+         f'[dependencies]\nimage = {{ version = "0.25", default-features = false, '
+         f'features = [{four}, "avif"] }}', False, True),
+        ("a format short",
+         '[dependencies]\nimage = { version = "0.25", default-features = false, '
+         'features = ["png", "jpeg", "gif"] }', False, True),
+        ("a re-export adding rayon",
+         '[dependencies]\nimage = { workspace = true, features = ["rayon"] }', False, True),
+        ("a re-export adding avif",
+         '[dependencies]\nimage = { workspace = true, features = ["avif"] }', False, True),
+        ("a re-export naming the four again",
+         f'[dependencies]\nimage = {{ workspace = true, features = [{four}] }}', False, True),
+        ("a bare version", '[dependencies]\nimage = "0.25.10"', True, True),
+        ("a table with its defaults and avif and rayon",
+         '[workspace.dependencies.image]\nversion = "0.25.10"\n'
+         'features = ["png", "jpeg", "gif", "webp", "avif", "rayon"]', True, True),
+        ("a rename adding avif",
+         '[dependencies]\ncodec = { package = "image", version = "0.25", '
+         'default-features = false, features = ["png", "jpeg", "gif", "webp", "avif"] }',
+         False, True),
+        ("dotted keys adding rayon",
+         '[workspace.dependencies]\nimage.version = "0.25.10"\n'
+         'image.features = ["png", "jpeg", "gif", "webp", "rayon"]\n'
+         'image.default-features = false', False, True),
+        ("a target table with its defaults",
+         "[target.'cfg(unix)'.dependencies.image]\nversion = \"0.25.10\"\n"
+         f'features = [{four}]', True, False),
+        ("a validator with its defaults",
+         '[workspace.dependencies]\njsonschema = "0.56"', True, False),
+        ("the four alone",
+         f'[dependencies]\nimage = {{ version = "0.25", default-features = false, '
+         f'features = [{four}] }}', False, False),
+        ("the four alone as a table",
+         '[workspace.dependencies.image]\nversion = "0.25.10"\ndefault-features = false\n'
+         f'features = [{four}]', False, False),
+        ("the four alone in the legacy spelling",
+         f'[workspace.dependencies]\nimage = {{ version = "0.25", default_features = false, '
+         f'features = [{four}] }}', False, False),
+        ("a plain re-export", '[dependencies]\nimage = { workspace = true }', False, False),
+        ("a validator without its defaults",
+         '[workspace.dependencies]\njsonschema = { version = "0.56", default-features = false }',
+         False, False),
     ):
-        caught = bool(default_feature_problems("fixture", line) + exact_feature_problems("fixture", line))
-        if caught != refused:
+        manifest = tomllib.loads(text)
+        defaults = bool(default_feature_problems("fixture", manifest))
+        exact = bool(exact_feature_problems("fixture", manifest))
+        right = (defaults, exact) == (defaults_refused, exact_refused)
+        if not right:
             failures += 1
+        caught = defaults or exact
         print(f"  {'caught' if caught else 'passed'}: {description}"
-              f"{'' if caught == refused else ' (WRONG)'}")
+              f"{'' if right else f' (WRONG: defaults {defaults}, exact {exact})'}")
+
+    # The rules are only as good as their call: a workspace whose root turns
+    # the codec's defaults on and whose crate re-exports it with a fifth
+    # format must be refused by `workspace_problems`, which `main` runs.
+    problems, _seen = workspace_problems(
+        ("root", tomllib.loads('[workspace.dependencies]\nimage = "0.25.10"')),
+        [("crate", tomllib.loads(
+            '[package]\nname = "oath-inference"\n'
+            '[dependencies]\nimage = { workspace = true, features = ["avif"] }'
+        ))],
+    )
+    wired = (
+        any(problem.startswith("root: `image` must be declared with default-features") for problem in problems)
+        and any(problem.startswith("crate: `image` re-exported") for problem in problems)
+    )
+    if not wired:
+        failures += 1
+    print(f"  {'caught' if wired else 'MISSED'}: a bad workspace, through the check main runs")
 
     if failures:
         print(f"{failures} evasion(s) not caught", file=sys.stderr)

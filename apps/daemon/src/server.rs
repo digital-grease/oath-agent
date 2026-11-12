@@ -2654,7 +2654,10 @@ impl Daemon {
     /// At start: resume every waiting turn none of whose questions is still
     /// pending. An answer given while no daemon ran, or an expiry, which the
     /// host's recovery recorded before it served, would otherwise strand the
-    /// turn until someone thought to resume it.
+    /// turn until someone thought to resume it. A turn a restored store held
+    /// waiting is not among them once its wait is over: the start's recovery
+    /// ended it `INTERRUPTED` for its person, whose task is then held
+    /// `RESTORED` below.
     ///
     /// In the background, each through its session's worker. A failure is
     /// logged and the turn left waiting: `session.resume` can try again.

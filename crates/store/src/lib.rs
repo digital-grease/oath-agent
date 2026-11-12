@@ -139,7 +139,15 @@
 //! under it ([`restore::SYNCED_AT_ONCE`]); a commit's reused contents checked in
 //! one statement ([`repository::restore::missing_blobs`]); two states compared
 //! by walking them together ([`restore::ScanState::merged`]); and an expiry pass
-//! asking only of the contents its kept points need.
+//! asking only of the contents its kept points need. Added
+//! [`doctor::Finding::folder`], the person's folder the next start writes to in
+//! settling a finding, set for a publish journal's target and for an unended
+//! process whose recorded sandbox mounted its folder writable, which recovery
+//! walks, with each kind's count of them ([`doctor::Findings::in_folders`]), by
+//! which `oath restore`'s check weighs and words them; and
+//! [`doctor::open_folder_work`], the publishes and undo restores a store or a
+//! backup's copy holds open, read through a read-only connection, which `oath
+//! backup` never keeps.
 //!
 //! # The shape of the thing
 //!

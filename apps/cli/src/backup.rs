@@ -10,10 +10,15 @@
 //! `backup.toml`, is written last, so a backup without one is incomplete and
 //! never restored. A content the copy names that a deletion removed before
 //! it was placed makes the whole snapshot again, up to [`ATTEMPTS`] times.
-//! Its directory is judged where it will be written ([`resolved`]) and is
-//! refused inside any directory oath keeps: the configuration directory,
-//! which it copies, would copy the backup into itself without end, and
-//! `oath uninstall` removes all five (s).
+//! A copy holding work open on a person's folder, a publish journal or an
+//! undo restore, is never kept: beside a serving host the snapshot is taken
+//! again once the work settles, within [`SETTLE_WITHIN`], and refused naming
+//! the work where it does not; from a stopped host's store it is refused,
+//! saying to start a host, whose recovery settles it. A refused or failed
+//! backup leaves nothing behind. Its directory is judged where it will be
+//! written ([`resolved`]) and is refused inside any directory oath keeps: the
+//! configuration directory, which it copies, would copy the backup into itself
+//! without end, and `oath uninstall` removes all five (s).
 //!
 //! Left out: the managed Python and its environments, made again; undo's
 //! restore store, unless `--with-restore-points`, its rows removed from the
@@ -79,6 +84,22 @@ pub(crate) const ATTEMPTS: u32 = 3;
 /// **Provisional**: a host's longest write, a deletion's rewrite, is far
 /// shorter; a read in write-ahead mode is otherwise never kept waiting.
 const BUSY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a backup beside a serving host waits for work it holds open on
+/// a folder, a publish or an undo restore, to settle before it takes its
+/// snapshot again, and is refused once it has waited this long.
+///
+/// **Provisional**: a publish writes one change set's files and an undo
+/// restore one turn's, each within seconds; a minute leaves room for a
+/// restore's own restore point over a large folder, and work open longer is
+/// a host that cannot settle it, which the refusal names.
+pub(crate) const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often a backup waiting for open work to settle reads the store.
+///
+/// **Provisional**: each look is one read-only query; a few a second ends
+/// the wait soon after the work settles.
+const SETTLE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The state directory's parts a backup with credentials takes: a plan's
 /// accounts, a remote server's sign-ins and the protected key files, each
@@ -322,7 +343,13 @@ pub(crate) fn backup(cli: &Cli, args: &BackupArgs) -> Result<(), CliError> {
     } else {
         println!("this backup holds no token, key or keyring value; --with-credentials adds them");
     }
-    let manifest = take(&places, args, keyring.as_ref())?;
+    let data = places.data.clone();
+    let settling = Settling {
+        serving: &|| oath_daemon::host_lock::held_elsewhere(&data),
+        within: SETTLE_WITHIN,
+        every: SETTLE_EVERY,
+    };
+    let manifest = take(&places, args, keyring.as_ref(), &settling)?;
     println!("backup    {}", args.directory.display());
     for store in &manifest.stores {
         println!("store     {} at schema {}", store.file, store.schema);
@@ -352,12 +379,27 @@ pub(crate) fn backup(cli: &Cli, args: &BackupArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// How a backup meets work its store's copy holds open on a folder
+/// ([`SETTLE_WITHIN`]).
+struct Settling<'a> {
+    /// Whether a host holds the data directory now, which settles it.
+    serving: &'a dyn Fn() -> bool,
+    /// How long to wait for it, at most.
+    within: std::time::Duration,
+    /// How often to look.
+    every: std::time::Duration,
+}
+
 /// Take a backup of `places` in `args.directory`, reading `keyring` for
-/// credentials when asked, and return its manifest, written last.
+/// credentials when asked, and return its manifest, written last. One
+/// refused or failed once its directory is made leaves nothing behind: the
+/// directory removed where it made it, the directories above it with it,
+/// and emptied where it found it empty.
 fn take(
     places: &Places,
     args: &BackupArgs,
     keyring: &dyn AccountKeyring,
+    settling: &Settling<'_>,
 ) -> Result<Manifest, CliError> {
     let database = paths::database_path(&places.data);
     if !database.is_file() {
@@ -367,8 +409,35 @@ fn take(
         )));
     }
     let out = &backup_directory(places, &args.directory)?;
+    // The highest directory this backup makes, if it makes any.
+    let made = out
+        .ancestors()
+        .take_while(|dir| std::fs::symlink_metadata(dir).is_err())
+        .last()
+        .map(Path::to_path_buf);
     prepare_directory(out)?;
+    let taken = take_into(places, args, keyring, settling, out);
+    if taken.is_err() {
+        let _ = match &made {
+            Some(made) => remove_any(made),
+            None => std::fs::read_dir(out).map_err(io(out)).and_then(|entries| {
+                entries
+                    .flatten()
+                    .try_for_each(|entry| remove_any(&entry.path()))
+            }),
+        };
+    }
+    taken
+}
 
+/// [`take`]'s work, into `out`, made and empty.
+fn take_into(
+    places: &Places,
+    args: &BackupArgs,
+    keyring: &dyn AccountKeyring,
+    settling: &Settling<'_>,
+    out: &Path,
+) -> Result<Manifest, CliError> {
     let mut left_out = vec![
         LeftOut {
             what: "the managed Python and its environments".to_owned(),
@@ -379,7 +448,7 @@ fn take(
             why: "this machine's own, never moved".to_owned(),
         },
     ];
-    let (stores, holds) = snapshot(places, args, out)?;
+    let (stores, holds) = snapshot(places, args, out, settling)?;
     let mut holds = holds;
     if !args.with_restore_points {
         left_out.push(LeftOut {
@@ -485,14 +554,19 @@ fn prepare_directory(out: &Path) -> Result<(), CliError> {
 }
 
 /// The stores' copies and the content their catalogs name, placed whole:
-/// taken again when content was removed before it was placed.
+/// taken again when content was removed before it was placed, and when the
+/// state store's copy holds work open on a folder that a serving host
+/// settles ([`settled`]).
 fn snapshot(
     places: &Places,
     args: &BackupArgs,
     out: &Path,
+    settling: &Settling<'_>,
 ) -> Result<(Vec<StoreEntry>, Holds), CliError> {
     let mut missing = Vec::new();
-    for _ in 0..ATTEMPTS {
+    let mut attempts = 0;
+    let mut waiting = None;
+    while attempts < ATTEMPTS {
         for leftover in ["state.db", "eval/eval.db", "artifacts", "restore"] {
             remove_any(&out.join(leftover))?;
         }
@@ -519,9 +593,16 @@ fn snapshot(
                 schema,
             });
         }
+        // Judged on the copy itself, so what is kept is what was judged.
+        let open = oath_store::doctor::open_folder_work(&state, BUSY)?;
+        if !open.is_empty() {
+            settled(places, settling, &open, &mut waiting)?;
+            continue;
+        }
         let has_restore = copies::has_restore_store(&state)?;
         if has_restore && !args.with_restore_points {
-            leave_restore_store_out(&state)?;
+            // The open restore it would refuse is refused above.
+            copies::leave_restore_store_out(&state)?;
         }
         // The stores are copied; no content placed and no manifest written.
         oath_core::failpoint!("backup.stores_copied");
@@ -559,6 +640,7 @@ fn snapshot(
         if missing.is_empty() {
             return Ok((stores, holds));
         }
+        attempts += 1;
     }
     Err(failed(format!(
         "{} content(s) the store's copy names could not be found, {ATTEMPTS} times: the store \
@@ -572,19 +654,61 @@ fn size_of(root: &Path, content: &Content) -> u64 {
     std::fs::metadata(root.join(&content.relative)).map_or(0, |m| m.len())
 }
 
-/// Leave undo's restore store out of the backup's copy: every restore row
-/// removed together, then the copy rewritten so no free page keeps them;
-/// refused, saying how, while a restore it holds is unsettled.
-fn leave_restore_store_out(copy: &Path) -> Result<(), CliError> {
-    match copies::leave_restore_store_out(copy) {
-        Ok(()) => Ok(()),
-        Err(oath_store::StoreError::InvalidTransition { id, .. }) => Err(failed(format!(
-            "a restore ({id}) is still open, and a backup that leaves undo's restore points out \
-             cannot be taken until it settles; start the host to settle it, or pass \
-             --with-restore-points"
-        ))),
-        Err(other) => Err(other.into()),
+/// Wait for `open`, the work a copy of the store holds open on a folder,
+/// to settle, so the snapshot can be taken again: a store no host holds is
+/// refused at once, saying to start one, whose recovery settles it; beside a
+/// host, said once, the store is read every [`Settling::every`] until it holds
+/// no such work, and refused, naming what is open, once `waiting`, the moment
+/// the wait began, is [`Settling::within`] ago. A store the work settled in
+/// returns, for the snapshot again.
+fn settled(
+    places: &Places,
+    settling: &Settling<'_>,
+    open: &[oath_store::doctor::OpenWork],
+    waiting: &mut Option<std::time::Instant>,
+) -> Result<(), CliError> {
+    let what = |open: &[oath_store::doctor::OpenWork]| {
+        open.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let began = match *waiting {
+        Some(began) => began,
+        None if (settling.serving)() => {
+            println!(
+                "waiting   the store holds {}, which the host serving here settles: waiting \
+                 at most {} s",
+                what(open),
+                settling.within.as_secs()
+            );
+            *waiting.insert(std::time::Instant::now())
+        }
+        None => {
+            return Err(failed(format!(
+                "the store holds work open on a folder, {}: a backup keeps none, since its \
+                 restore would have the next start settle it against the folder as it is then; \
+                 no host is running here, so start one (`oath daemon start`), whose recovery \
+                 settles it, and back up then",
+                what(open)
+            )));
+        }
+    };
+    let live = paths::database_path(&places.data);
+    let mut still = open.to_vec();
+    while !still.is_empty() {
+        if began.elapsed() >= settling.within {
+            return Err(failed(format!(
+                "the store still holds work open on a folder after {} s beside the host serving \
+                 here, {}: a backup keeps none; back up again once the host has settled it",
+                settling.within.as_secs(),
+                what(&still)
+            )));
+        }
+        std::thread::sleep(settling.every);
+        still = oath_store::doctor::open_folder_work(&live, BUSY)?;
     }
+    Ok(())
 }
 
 fn remove_any(path: &Path) -> Result<(), CliError> {
@@ -997,8 +1121,10 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
     let staging = places.data.join(format!(".restore-{stamp}"));
     remove_any(&staging)?;
     oath_store::paths::secure_root(&staging)?;
-    // Staged whole, then migrated and recorded where it is staged: every way a
-    // restore can fail fails before the data directory changes.
+    // Staged whole, then migrated and recorded where it is staged: every way
+    // staging, migrating or recording can fail fails before the data directory
+    // changes. What fails after the renames, doctor's check and the
+    // credentials, says where what was replaced is.
     let migrated = stage(backup, &manifest, &staging, args.with_credentials)
         .and_then(|()| record_restore(&staging, &manifest, taken_at, args.with_credentials));
     let migrated = match migrated {
@@ -1018,6 +1144,9 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
         .copied()
         .filter(|entry| std::fs::symlink_metadata(places.data.join(entry)).is_ok())
         .collect();
+    // Staged, migrated and recorded, nothing of the data directory moved
+    // yet.
+    oath_core::failpoint!("restore.renaming");
     if !replacing.is_empty() || replaced_config.is_some() {
         // What it keeps holds the store: its user's alone.
         copies::private_dirs(&replaced)?;
@@ -1031,6 +1160,20 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
         move_tree(config, &replaced.join("config"))?;
         moved.push("the configuration directory".to_owned());
     }
+    // Said as soon as it is so, so a restore that fails from here on has
+    // told the person where what it replaced is.
+    if !moved.is_empty() {
+        println!(
+            "replaced  {} moved to {}",
+            moved.join(", "),
+            replaced.display()
+        );
+    }
+    let aside = if moved.is_empty() {
+        String::new()
+    } else {
+        format!("; what it replaced is at {}", replaced.display())
+    };
     // The store's write-ahead files with it, should a connection have
     // left them: the store is the three together.
     for entry in [
@@ -1073,13 +1216,6 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
         Some(copy) => Some(keep_copy(&copy.path, &places.data)?),
         None => None,
     };
-    if !moved.is_empty() {
-        println!(
-            "replaced  {} moved to {}",
-            moved.join(", "),
-            replaced.display()
-        );
-    }
     println!(
         "restored  {} into {}",
         backup.display(),
@@ -1122,13 +1258,14 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
     let defects = crate::doctor::check_restored(&places.data)?;
     if defects > 0 {
         return Err(failed(format!(
-            "the restored store has {defects} defect(s), listed above; what it replaced is at {}",
-            replaced.display()
+            "the restored store is in place and has {defects} defect(s), listed above, to see to \
+             before you start a host{aside}"
         )));
     }
     if failures > 0 {
         return Err(failed(format!(
-            "{failures} credential(s) could not be restored, listed above"
+            "the restored store is in place, and {failures} credential(s) could not be restored, \
+             listed above{aside}"
         )));
     }
     Ok(())
@@ -1779,5 +1916,231 @@ mod tests {
         assert_eq!(resolved(&top.join("dangling/snap")), None);
         assert!(within(&top.join("dangling/snap"), &data));
         assert!(!top.join("nowhere").exists());
+    }
+
+    /// Work a host leaves open on a folder, as a store holds it.
+    #[derive(Debug, Clone, Copy)]
+    enum Open {
+        /// A publish journal still `OPEN`.
+        Publish,
+        /// An undo restore still `OPEN`.
+        Restore,
+    }
+
+    /// A store at this build's schema in `data`, holding `open` as a host
+    /// stopped mid-publish or mid-restore leaves it, its row written beneath
+    /// the repositories and its references unchecked: a backup judges the
+    /// journal's state alone. Returns the journal's id.
+    fn a_store_holding(data: &Path, open: Open) -> String {
+        use oath_core::ids as id;
+        std::fs::create_dir_all(data).unwrap();
+        let database = paths::database_path(data);
+        drop(oath_store::Database::open(oath_store::DatabaseConfig::new(&database)).unwrap());
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        let now = oath_core::time::SystemClock.now().to_rfc3339();
+        match open {
+            Open::Publish => {
+                let journal = id::PublishJournalId::generate().to_string();
+                connection
+                    .execute(
+                        "INSERT INTO publish_journals (id, changeset_id, target_workspace_id, \
+                         operation_id, status, started_at) VALUES (?1, ?2, ?3, ?4, 'OPEN', ?5)",
+                        rusqlite::params![
+                            journal,
+                            id::ChangeSetId::generate().to_string(),
+                            id::WorkspaceId::generate().to_string(),
+                            id::OperationId::generate().to_string(),
+                            now
+                        ],
+                    )
+                    .unwrap();
+                journal
+            }
+            Open::Restore => {
+                let restore = id::RestoreId::generate().to_string();
+                connection
+                    .execute(
+                        "INSERT INTO restore_journals (id, session_id, workspace_id, requested_by, \
+                         target, target_turn_id, plan_digest, plan_artifact_id, checkpoint_id, \
+                         fork_session_id, status, started_at) VALUES (?1, ?2, ?3, ?4, 'TURN', ?5, \
+                         'plan', ?6, ?7, ?8, 'OPEN', ?9)",
+                        rusqlite::params![
+                            restore,
+                            id::SessionId::generate().to_string(),
+                            id::WorkspaceId::generate().to_string(),
+                            id::PrincipalId::generate().to_string(),
+                            id::TurnId::generate().to_string(),
+                            id::ArtifactId::generate().to_string(),
+                            id::CheckpointId::generate().to_string(),
+                            id::SessionId::generate().to_string(),
+                            now
+                        ],
+                    )
+                    .unwrap();
+                restore
+            }
+        }
+    }
+
+    /// `open`'s journal in the store at `data` settled, as a host settles it.
+    fn settle(data: &Path, open: Open) {
+        let connection = rusqlite::Connection::open(paths::database_path(data)).unwrap();
+        connection
+            .busy_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let now = oath_core::time::SystemClock.now().to_rfc3339();
+        let table = match open {
+            Open::Publish => "publish_journals",
+            Open::Restore => "restore_journals",
+        };
+        connection
+            .execute(
+                &format!("UPDATE {table} SET status = 'COMPLETED', ended_at = ?1"),
+                [now],
+            )
+            .unwrap();
+    }
+
+    fn places_at(dir: &Path) -> Places {
+        Places {
+            data: dir.join("data"),
+            config: None,
+            state: None,
+            runtime: None,
+            cache: None,
+        }
+    }
+
+    fn backup_into(out: &Path, with_restore_points: bool) -> BackupArgs {
+        BackupArgs {
+            directory: out.to_path_buf(),
+            with_credentials: false,
+            with_restore_points,
+        }
+    }
+
+    // A store no host holds that has a publish or an undo restore open is not
+    // backed up, with restore points or without: the backup says to start a
+    // host, whose recovery settles it, and leaves nothing behind, neither a
+    // directory it made nor anything in one it found empty.
+    #[test]
+    fn a_stopped_hosts_store_with_work_open_on_a_folder_is_refused_and_leaves_nothing() {
+        for open in [Open::Publish, Open::Restore] {
+            for with_restore_points in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let places = places_at(dir.path());
+                let journal = a_store_holding(&places.data, open);
+                let stopped = Settling {
+                    serving: &|| false,
+                    within: SETTLE_WITHIN,
+                    every: SETTLE_EVERY,
+                };
+                let out = dir.path().join("made/backup");
+                let refused = take(
+                    &places,
+                    &backup_into(&out, with_restore_points),
+                    &Memory::default(),
+                    &stopped,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(refused.contains(&journal), "{open:?}: {refused}");
+                assert!(
+                    refused.contains("no host is running here, so start one"),
+                    "{refused}"
+                );
+                assert!(!dir.path().join("made").exists(), "{open:?}: nothing left");
+
+                let found = dir.path().join("empty");
+                std::fs::create_dir(&found).unwrap();
+                take(
+                    &places,
+                    &backup_into(&found, with_restore_points),
+                    &Memory::default(),
+                    &stopped,
+                )
+                .unwrap_err();
+                assert_eq!(std::fs::read_dir(&found).unwrap().count(), 0, "{open:?}");
+            }
+        }
+    }
+
+    // Beside a host serving the store, a backup whose copy holds a publish or
+    // an undo restore open waits for it to settle and takes its snapshot again,
+    // so what it keeps holds none.
+    #[test]
+    fn a_backup_beside_a_host_takes_its_snapshot_again_once_the_open_work_settles() {
+        for open in [Open::Publish, Open::Restore] {
+            let dir = tempfile::tempdir().unwrap();
+            let places = places_at(dir.path());
+            a_store_holding(&places.data, open);
+            let data = places.data.clone();
+            let host = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                settle(&data, open);
+            });
+            let serving = Settling {
+                serving: &|| true,
+                within: std::time::Duration::from_secs(30),
+                every: std::time::Duration::from_millis(20),
+            };
+            let out = dir.path().join("backup");
+            let manifest = take(
+                &places,
+                &backup_into(&out, true),
+                &Memory::default(),
+                &serving,
+            )
+            .unwrap();
+            host.join().unwrap();
+            assert_eq!(manifest.stores[0].file, "state.db");
+            assert!(
+                oath_store::doctor::open_folder_work(&out.join("state.db"), BUSY)
+                    .unwrap()
+                    .is_empty(),
+                "{open:?}: the backup holds nothing open"
+            );
+            assert!(out.join(MANIFEST_FILE).is_file());
+        }
+    }
+
+    // Work open beside a serving host that does not settle within the bound
+    // refuses the backup, naming what is open, and the refused backup leaves
+    // nothing behind.
+    #[test]
+    fn a_backup_beside_a_host_whose_open_work_does_not_settle_is_refused_naming_it() {
+        for open in [Open::Publish, Open::Restore] {
+            let dir = tempfile::tempdir().unwrap();
+            let places = places_at(dir.path());
+            let journal = a_store_holding(&places.data, open);
+            let serving = Settling {
+                serving: &|| true,
+                within: std::time::Duration::from_millis(300),
+                every: std::time::Duration::from_millis(20),
+            };
+            let out = dir.path().join("backup");
+            let began = std::time::Instant::now();
+            let refused = take(
+                &places,
+                &backup_into(&out, false),
+                &Memory::default(),
+                &serving,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(10),
+                "refused once the bound has passed, not long after"
+            );
+            assert!(refused.contains(&journal), "{open:?}: {refused}");
+            assert!(
+                refused.contains("beside the host serving here"),
+                "{refused}"
+            );
+            assert!(!out.exists(), "{open:?}: nothing left");
+        }
     }
 }

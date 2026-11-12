@@ -30,13 +30,16 @@
 //! 11. grants swept: past their time `EXPIRED`, past their bound `INVALID`
 //!     ([`crate::grant_sweep`]), after the turns, operations and tasks they
 //!     are bound to are settled;
-//! 12. approvals past their time expired; then an expiry pass over each
-//!     folder the restore store holds anything of, and the restore store's
-//!     orphans removed, its temporaries and, past the grace, the blobs no
-//!     row names; then, last of all, the artifacts nothing references, stored more than a
-//!     day before, collected, record and content, with the blobs no record names
-//!     ([`oath_store::artifact::collection`]), once everything above has named what it
-//!     settled;
+//! 12. approvals past their time expired; then each root turn a restored
+//!     store holds waiting whose wait is now over ended `INTERRUPTED` as
+//!     step 8 ends a running one, so its task waits for its person, held
+//!     `RESTORED`, with what its calls held settled as step 9 settles an
+//!     interrupted turn's; then an expiry pass over each folder the restore store holds
+//!     anything of, and the restore store's orphans removed, its temporaries and, past the
+//!     grace, the blobs no row names; then, last of all, the artifacts nothing references,
+//!     stored more than a day before, collected, record and content, with the blobs no
+//!     record names ([`oath_store::artifact::collection`]), once everything above has named
+//!     what it settled;
 //! 13. `recovery.completed`.
 //!
 //! Each step reads what the steps before it settled: an operation is settled
@@ -155,6 +158,9 @@ pub struct HostRecovery {
     /// secret is secret there as in the host's own scans; none where the host
     /// gives none, as a runtime's are.
     policy: crate::policy_files::PolicyDirectories,
+    /// The waiting turns of a restored store this recovery ended at step
+    /// 12, whose calls step 9's settling then words as ended with them.
+    restored_waits: Vec<oath_core::ids::TurnId>,
 }
 
 impl HostRecovery {
@@ -260,6 +266,7 @@ impl HostRecovery {
             artifact_root: None,
             undo: crate::restore_points::UndoSettings::host(),
             policy: crate::policy_files::PolicyDirectories::none(),
+            restored_waits: Vec::new(),
         })
     }
 
@@ -467,6 +474,29 @@ impl HostRecovery {
                 })?
                 .len(),
         );
+        // Then each root turn a restored store holds waiting whose wait is
+        // over now, its child recorded `LOST` at step 7, its process at
+        // step 4, its approval just expired, or a wait over before the
+        // backup was taken: ended `INTERRUPTED` as step 8 ends a running
+        // one, so its task waits for its person, held `RESTORED`, rather
+        // than going on by itself against a folder that has moved since
+        // the backup. After the expiry, so a wait it ended is known over; the
+        // calls it held, `REQUESTED`, are then settled as step 9 settles an
+        // interrupted turn's, an answer held for one released to the turn that
+        // continues the task. Its task does not end, so step 11's sweep would
+        // find nothing new.
+        let restored = runtime.restored_waits()?;
+        if !restored.is_empty() {
+            for turn in &restored {
+                self.interrupt(turn, RESTORED_WAIT_DETAIL)?;
+                self.restored_waits.push(turn.id);
+            }
+            self.counts.turns_interrupted = self
+                .counts
+                .turns_interrupted
+                .saturating_add(count(restored.len()));
+            self.settle_operations(runtime)?;
+        }
         // Then what undo no longer keeps, one expiry pass over each folder
         // the restore store holds anything of, and after it the restore
         // store's orphans: every scan of this start's own, step 4's
@@ -543,63 +573,72 @@ impl HostRecovery {
     /// says why, and names the dead host's last sign of life, which a daemon
     /// continuing the task measures.
     fn interrupt_turns(&self) -> RuntimeResult<()> {
-        let reader = self.db.reader()?;
-        let running = session_repo::list_turns_with_status(&reader, TurnStatus::Running)?;
+        let running =
+            session_repo::list_turns_with_status(&self.db.reader()?, TurnStatus::Running)?;
         for turn in running {
-            let session = session_repo::get(&reader, turn.session_id)?
-                .ok_or(RuntimeError::SessionNotFound(turn.session_id))?;
-            let mut event = NewEvent::builder(
-                StreamRef::turn(turn.id),
-                self.clock.now(),
-                DomainEvent::TurnCompleted(TurnCompleted {
-                    turn_id: turn.id,
-                    status: TurnStatus::Failed,
-                    outcome: LoopOutcome::Interrupted,
-                    ending: Some(oath_core::session::TurnEnding {
-                        host_last_alive_at: self.host_last_alive_at,
-                        ..oath_core::session::TurnEnding::new(INTERRUPTED_DETAIL)
-                    }),
-                    // What it used before its host stopped.
-                    usage: crate::usage::of_turn_in(&self.db, turn.id)
-                        .filter(|usage| usage.validate().is_ok()),
+            self.interrupt(&turn, INTERRUPTED_DETAIL)?;
+        }
+        Ok(())
+    }
+
+    /// End `turn` `INTERRUPTED`, beside `FAILED`, its ending saying why in
+    /// `detail` and naming the dead host's last sign of life where this
+    /// recovery read one: step 8's for a running turn, and step 12's for a
+    /// waiting turn of a restored store.
+    fn interrupt(&self, turn: &oath_core::session::Turn, detail: &str) -> RuntimeResult<()> {
+        let session = session_repo::get(&self.db.reader()?, turn.session_id)?
+            .ok_or(RuntimeError::SessionNotFound(turn.session_id))?;
+        let mut event = NewEvent::builder(
+            StreamRef::turn(turn.id),
+            self.clock.now(),
+            DomainEvent::TurnCompleted(TurnCompleted {
+                turn_id: turn.id,
+                status: TurnStatus::Failed,
+                outcome: LoopOutcome::Interrupted,
+                ending: Some(oath_core::session::TurnEnding {
+                    host_last_alive_at: self.host_last_alive_at,
+                    ..oath_core::session::TurnEnding::new(detail)
                 }),
-            )
-            .principal(session.principal_id)
-            .session(turn.session_id)
-            .agent(turn.agent_id.unwrap_or(turn.root_agent_id));
-            if let Some(task_id) = turn.task_id {
-                event = event.task(task_id);
-            }
-            if let Some(cause) = self.cause.id()? {
-                event = event.caused_by(cause);
-            }
-            let interrupted = self.writer.commit(
-                event.build(),
-                vec![StateMutation::CompleteTurn {
-                    turn_id: turn.id,
-                    status: TurnStatus::Failed,
-                }],
-            )?;
-            // A root's turn that asked its person and stopped before it
-            // waited leaves its question with no turn to answer: it is
-            // withdrawn, as a cancelled turn's is. The task continues in a new
-            // turn, which may ask again.
-            if turn
-                .agent_id
-                .is_none_or(|agent| agent == turn.root_agent_id)
-            {
-                for question in oath_store::repository::person_question::list_pending_for_session(
-                    &self.db.reader()?,
-                    turn.session_id,
-                )? {
-                    crate::questions::withdraw(
-                        &self.writer,
-                        self.clock.as_ref(),
-                        session.principal_id,
-                        question.id,
-                        Some(interrupted.id),
-                    )?;
-                }
+                // What it used before its host stopped.
+                usage: crate::usage::of_turn_in(&self.db, turn.id)
+                    .filter(|usage| usage.validate().is_ok()),
+            }),
+        )
+        .principal(session.principal_id)
+        .session(turn.session_id)
+        .agent(turn.agent_id.unwrap_or(turn.root_agent_id));
+        if let Some(task_id) = turn.task_id {
+            event = event.task(task_id);
+        }
+        if let Some(cause) = self.cause.id()? {
+            event = event.caused_by(cause);
+        }
+        let interrupted = self.writer.commit(
+            event.build(),
+            vec![StateMutation::CompleteTurn {
+                turn_id: turn.id,
+                status: TurnStatus::Failed,
+            }],
+        )?;
+        // A root's turn that asked its person and stopped before it waited
+        // leaves its question with no turn to answer: it is withdrawn, as a
+        // cancelled turn's is. The task continues in a new turn, which may ask
+        // again.
+        if turn
+            .agent_id
+            .is_none_or(|agent| agent == turn.root_agent_id)
+        {
+            for question in oath_store::repository::person_question::list_pending_for_session(
+                &self.db.reader()?,
+                turn.session_id,
+            )? {
+                crate::questions::withdraw(
+                    &self.writer,
+                    self.clock.as_ref(),
+                    session.principal_id,
+                    question.id,
+                    Some(interrupted.id),
+                )?;
             }
         }
         Ok(())
@@ -633,21 +672,23 @@ impl HostRecovery {
             if operation.status == OperationStatus::Requested {
                 self.withdraw_questions(runtime, operation.id)?;
             }
-            self.record(
-                &operation,
-                &found,
-                settlement,
-                why(
-                    &operation,
-                    found
-                        .arguments
-                        .as_ref()
-                        .and_then(crate::interruption::target_of)
-                        .as_deref(),
-                    settlement,
-                    evidence,
-                ),
-            )?;
+            let target = found
+                .arguments
+                .as_ref()
+                .and_then(crate::interruption::target_of);
+            // A call a restored store's waiting turn held waited with it,
+            // and was not stopped by its host.
+            let why = if settlement == Settlement::Cancelled
+                && operation.status == OperationStatus::Requested
+                && found
+                    .turn
+                    .is_some_and(|turn| self.restored_waits.contains(&turn))
+            {
+                ended_with_restored_wait(&operation, target.as_deref())
+            } else {
+                why(&operation, target.as_deref(), settlement, evidence)
+            };
+            self.record(&operation, &found, settlement, why)?;
             match settlement {
                 Settlement::Completed => self.counts.operations_completed += 1,
                 Settlement::Failed => self.counts.operations_failed += 1,
@@ -1376,6 +1417,21 @@ fn remove_dead_hosts_sockets() {
 
 /// Why a turn recovery interrupted ended, in the person's words.
 pub const INTERRUPTED_DETAIL: &str = "its host stopped while it was running";
+
+/// Why a waiting turn of a restored store a start's recovery ended so its
+/// task waits for its person ended, in the person's words.
+pub const RESTORED_WAIT_DETAIL: &str = "the store was restored from a backup while it waited";
+
+/// Why a call a restored store's waiting turn held, settled once its turn
+/// was ended for its person, ended: it waited with its turn, and nothing of it
+/// was run.
+fn ended_with_restored_wait(operation: &Operation, target: Option<&str>) -> String {
+    format!(
+        "{} was not answered: the store was restored from a backup while its turn waited, \
+         and the turn was ended for you to continue; nothing of it was run again",
+        crate::interruption::described(&operation.kind, target)
+    )
+}
 
 /// How many of the store's latest events [`last_sign_of_life`] looks back
 /// through for one a restore did not write.

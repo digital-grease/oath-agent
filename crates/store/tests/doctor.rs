@@ -524,6 +524,43 @@ fn many_findings_of_one_kind_are_listed_up_to_a_bound_and_counted() {
     assert_eq!(listed.last().unwrap().detail, "and 5 more of this kind");
 }
 
+// Past the listing bound, how many of a kind write to a person's folder is
+// still counted, and the line for the rest says how many and names the first
+// one's folder, so `oath restore`'s check weighs every one of them.
+#[test]
+fn findings_writing_to_a_folder_are_counted_past_the_listing_bound() {
+    let bound = oath_store::doctor::LISTED_PER_KIND;
+    let mut findings = Findings::default();
+    for n in 0..bound + 5 {
+        let finding = Finding::new(
+            FindingKind::ProcessUnended,
+            format!("process {n}"),
+            "never ended",
+            Some(Repair::Recover),
+        );
+        findings.push(if n % 2 == 0 {
+            finding.in_folder(format!("/folder/{n}"))
+        } else {
+            finding
+        });
+    }
+    assert_eq!(
+        findings.in_folders().get(&FindingKind::ProcessUnended),
+        Some(&(bound + 5).div_ceil(2))
+    );
+    let listed = findings.into_vec();
+    let more = listed.last().unwrap();
+    assert_eq!(
+        more.folder.as_deref(),
+        Some(format!("/folder/{bound}").as_str())
+    );
+    assert!(
+        more.detail.contains("3 settled by writing to a folder"),
+        "{}",
+        more.detail
+    );
+}
+
 /// A `Network` scope naming `*.<suffix>:443`, as one stored refused it:
 /// decoded, since its text form no longer parses.
 fn wildcard_on(suffix: &str) -> oath_core::capability::ResourceScope {

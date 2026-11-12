@@ -121,19 +121,12 @@ pub(crate) fn split<'r>(
     let mut system: Vec<Cow<'r, str>> = Vec::new();
     let mut user: Vec<Part> = Vec::new();
     let mut text = String::new();
-    let standing = |message: &oath_core::context::SemanticMessage| {
-        matches!(
-            message.role,
-            SemanticRole::SystemPolicy | SemanticRole::AgentContract
-        ) && message.attachments.is_empty()
-    };
     for message in request.context.messages.iter().filter(|m| standing(m)) {
         // Every fragment's text, whatever its source and however it reached
         // the context: compiled now, reloaded from the store or condensed
         // by a compaction.
         system.push(visible_to_a_person(&message.content));
     }
-    let user_input = request.context.messages.iter().filter(|m| !standing(m));
     let mut stable_end = None;
     // Where the stable text rendered so far ends.
     let ends_here = |text: &str, user: &[Part]| {
@@ -150,12 +143,11 @@ pub(crate) fn split<'r>(
         }
     };
     let mut any_stable = false;
-    for (stable, message) in user_input
-        .clone()
-        .filter(|m| m.stable)
-        .map(|m| (true, m))
-        .chain(user_input.filter(|m| !m.stable).map(|m| (false, m)))
-    {
+    // Each image's occurrence so far, by its artifact: its call prepared it
+    // at each place it is carried (`crate::scale::Prepared`).
+    let mut carried: std::collections::HashMap<oath_core::ids::ArtifactId, usize> =
+        std::collections::HashMap::new();
+    for (stable, message) in user_input(request) {
         if !stable && any_stable && stable_end.is_none() {
             stable_end = Some(ends_here(&text, &user));
         }
@@ -167,7 +159,10 @@ pub(crate) fn split<'r>(
         }
         text.push_str(&format!("<{label}>\n{content}\n</{label}>"));
         for attachment in &message.attachments {
-            match image_part(request, constraints, attachment, images)? {
+            let count = carried.entry(attachment.artifact_id).or_insert(0);
+            let nth = *count;
+            *count += 1;
+            match image_part(request, constraints, attachment, images, nth)? {
                 Some(image) => {
                     user.push(Part::Text(std::mem::take(&mut text)));
                     user.push(image);
@@ -178,7 +173,7 @@ pub(crate) fn split<'r>(
                 None => {
                     if let Images::Sent(prepared) = images
                         && let Some(crate::scale::Outcome::Withheld(note)) =
-                            prepared.of(attachment.artifact_id)
+                            prepared.of(attachment.artifact_id, nth)
                     {
                         text.push('\n');
                         text.push_str(note);
@@ -204,6 +199,32 @@ pub(crate) fn split<'r>(
         user,
         stable_end,
     })
+}
+
+/// Whether `message` stands in the system content: a policy or the
+/// agent's contract, carrying no attachment.
+fn standing(message: &oath_core::context::SemanticMessage) -> bool {
+    matches!(
+        message.role,
+        SemanticRole::SystemPolicy | SemanticRole::AgentContract
+    ) && message.attachments.is_empty()
+}
+
+/// The messages of `request`'s user input in the order [`split`] renders
+/// them, each with whether it is stable: the stable first, then the rest,
+/// each in the order the compiler gave it. Every image a call carries is in
+/// one of them, so its call prepares its images in this order too
+/// (`crate::scale`), and an image carried twice is the same occurrence in
+/// both.
+pub(crate) fn user_input(
+    request: &InferenceRequest,
+) -> impl Iterator<Item = (bool, &oath_core::context::SemanticMessage)> {
+    let user_input = request.context.messages.iter().filter(|m| !standing(m));
+    user_input
+        .clone()
+        .filter(|m| m.stable)
+        .map(|m| (true, m))
+        .chain(user_input.filter(|m| !m.stable).map(|m| (false, m)))
 }
 
 /// `text` as a model is sent it: every character a person cannot see or
@@ -260,12 +281,14 @@ fn stripped_schema(schema: &serde_json::Value) -> (serde_json::Value, usize) {
 
 /// The part an attachment becomes, checked: an image this deployment takes,
 /// whose bytes the host gave and are the image its attachment names, as its
-/// call prepared it; `None` where its call withheld it.
+/// call prepared it at its `nth` occurrence; `None` where its call withheld
+/// it there.
 fn image_part(
     request: &InferenceRequest,
     constraints: &ModelConstraints,
     attachment: &oath_core::context::Attachment,
     images: Images<'_>,
+    nth: usize,
 ) -> Result<Option<Part>, ProviderError> {
     if attachment.modality != Modality::Image {
         return Err(ProviderError::new(
@@ -311,7 +334,7 @@ fn image_part(
             media_type: facts.media_type,
             data: String::new(),
         })),
-        Images::Sent(prepared) => match prepared.of(attachment.artifact_id) {
+        Images::Sent(prepared) => match prepared.of(attachment.artifact_id, nth) {
             Some(crate::scale::Outcome::Original) => Ok(Some(Part::Image {
                 media_type: facts.media_type,
                 data: base64(&content.bytes),

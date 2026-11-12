@@ -177,14 +177,17 @@ pub fn latest_restore(
 const RESTORED_EVENT: &str = "store.restored";
 
 /// When the backup was taken that the store was restored from, if `turn`
-/// began before `restore`, the latest `store.restored`
-/// ([`latest_restore`]): its `turn.started` in `events`, its session's
-/// ledger, at an earlier position. The ledger's order, not a clock's: every
-/// event a restored store holds precedes the restore's, whatever the two
-/// machines' clocks said, and every turn begun after the restore follows it. A
-/// turn whose start the ledger does not show is judged as begun before, the
-/// reading that waits for the person. `None` where no restore was recorded, or
-/// the turn began after it.
+/// was last set going before `restore`, the latest `store.restored`
+/// ([`latest_restore`]): its latest `turn.started` or `turn.resumed` in
+/// `events`, its session's ledger, at an earlier position. The ledger's order,
+/// not a clock's: every event a restored store holds precedes the restore's,
+/// whatever the two machines' clocks said, and every turn begun after the
+/// restore follows it. A turn the restored store held waiting and its person
+/// let go on after the restore, by an answer or `oath session resume`, was set
+/// going again by its `turn.resumed` after it, and is work after the restore as
+/// a turn begun after it is. A turn whose start the ledger does not show is
+/// judged as begun before, the reading that waits for the person. `None` where
+/// no restore was recorded, or the turn was set going after it.
 #[must_use]
 pub fn restored_before(
     events: &[EventEnvelope],
@@ -192,12 +195,13 @@ pub fn restored_before(
     restore: Option<(GlobalSeq, Timestamp)>,
 ) -> Option<Timestamp> {
     let (restored_at, taken_at) = restore?;
-    let began = events.iter().find_map(|event| match &event.payload {
+    let went_on = events.iter().rev().find_map(|event| match &event.payload {
         DomainEvent::TurnStarted(started) if started.turn_id == turn => Some(event.global_seq),
+        DomainEvent::TurnResumed(resumed) if resumed.turn_id == turn => Some(event.global_seq),
         _ => None,
     });
-    began
-        .is_none_or(|began| began < restored_at)
+    went_on
+        .is_none_or(|went_on| went_on < restored_at)
         .then_some(taken_at)
 }
 
@@ -315,8 +319,13 @@ fn latest_hold(
 /// `task.continuation.held`'s durable identifier.
 const HELD_EVENT: &str = "task.continuation.held";
 
-/// Whether `session_id`'s stream already records a hold of `turn_id`: a
-/// task is held once, however many daemons start while it waits.
+/// Whether `session_id`'s latest hold already records `held`: the same
+/// turn, held for the same reason and, for a `RESTORED` hold, from the same
+/// backup. A task is held once, however many daemons start while it waits; its
+/// time down, which each start measures again, is not compared. A hold for a
+/// new reason is recorded, so a task held before the backup was taken and then
+/// restored is held `RESTORED` naming the backup, and one restored again from
+/// another backup names that one.
 ///
 /// # Errors
 ///
@@ -324,9 +333,16 @@ const HELD_EVENT: &str = "task.continuation.held";
 pub fn already_held(
     events: &dyn oath_store::EventStore,
     session_id: SessionId,
-    turn_id: TurnId,
+    held: &TaskContinuationHeld,
 ) -> RuntimeResult<bool> {
-    Ok(latest_hold(events, session_id)?.is_some_and(|held| held.turn_id == turn_id))
+    Ok(latest_hold(events, session_id)?.is_some_and(|latest| same_hold(&latest, held)))
+}
+
+/// Whether `latest` already records `held` ([`already_held`]).
+fn same_hold(latest: &TaskContinuationHeld, held: &TaskContinuationHeld) -> bool {
+    latest.turn_id == held.turn_id
+        && latest.reason == held.reason
+        && latest.backup_taken_at == held.backup_taken_at
 }
 
 /// The longest target named for a call, in characters.
@@ -714,5 +730,72 @@ mod tests {
         assert_eq!(restored_before(&events, unseen, restore), Some(at(0)));
         assert_eq!(restored_before(&events, before, None), None);
         assert_eq!(restored_before(&events, unseen, None), None);
+
+        // A turn begun before the restore that its person set going again after
+        // it, its `turn.resumed` later in the ledger, is work after the
+        // restore; one resumed before it was not.
+        let resumed = |seq: u64, turn: TurnId| EventEnvelope {
+            global_seq: GlobalSeq::new(seq),
+            event_type: oath_core::event::EventType::new("turn.resumed").unwrap(),
+            payload: DomainEvent::TurnResumed(oath_core::event::TurnResumed { turn_id: turn }),
+            ..started(seq, turn, at(2))
+        };
+        let (again, earlier) = (TurnId::generate(), TurnId::generate());
+        let events = vec![
+            started(10, again, at(0)),
+            started(11, earlier, at(0)),
+            resumed(15, earlier),
+            resumed(25, again),
+        ];
+        assert_eq!(restored_before(&events, again, restore), None);
+        assert_eq!(restored_before(&events, earlier, restore), Some(at(0)));
+    }
+
+    // A hold is recorded once for its turn, its reason and its backup, its time
+    // down, measured again at each start, not compared; a new reason, or a
+    // restore from another backup, is recorded again.
+    #[test]
+    fn a_hold_is_recorded_again_only_for_another_turn_reason_or_backup() {
+        let at = |seconds: i64| {
+            Timestamp::from_unix_nanos(
+                1_800_000_000_000_000_000 + i128::from(seconds) * 1_000_000_000,
+            )
+            .unwrap()
+        };
+        let held = TaskContinuationHeld {
+            task_id: TaskId::generate(),
+            turn_id: TurnId::generate(),
+            reason: ContinuationHeldReason::DownTooLong,
+            down_seconds: Some(7_200),
+            in_a_row: 1,
+            backup_taken_at: None,
+        };
+        let later = TaskContinuationHeld {
+            down_seconds: Some(9_000),
+            ..held.clone()
+        };
+        assert!(same_hold(&held, &later), "its time down is not compared");
+        let another = TaskContinuationHeld {
+            turn_id: TurnId::generate(),
+            ..held.clone()
+        };
+        assert!(!same_hold(&held, &another));
+        let repeatedly = TaskContinuationHeld {
+            reason: ContinuationHeldReason::InterruptedRepeatedly,
+            ..held.clone()
+        };
+        assert!(!same_hold(&held, &repeatedly));
+        let restored = TaskContinuationHeld {
+            reason: ContinuationHeldReason::Restored,
+            backup_taken_at: Some(at(0)),
+            ..held.clone()
+        };
+        assert!(!same_hold(&held, &restored));
+        assert!(same_hold(&restored, &restored.clone()));
+        let from_another = TaskContinuationHeld {
+            backup_taken_at: Some(at(60)),
+            ..restored.clone()
+        };
+        assert!(!same_hold(&restored, &from_another));
     }
 }

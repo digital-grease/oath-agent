@@ -85,12 +85,20 @@ capability not declared is not used.
 `image_long_edge` is the longest side, in pixels, the model reads an image
 at, a whole number from 1 to 8000. An image larger than that is scaled down
 to it before it is sent, its shape kept, so you do not pay to send pixels
-the model never reads; a smaller one is sent as it is. `oath setup` and
-`oath model add` fill it in for the models whose providers publish one.
-Without it, an image is scaled only where the provider would otherwise
-refuse it: Anthropic's, past 3000 pixels a side, in a request of more than
-20 images. An image oath cannot read is left out, and the model is told it
-was, and why.
+the model never reads, unless the smaller copy would take more bytes than
+the image itself (a lossy WebP is copied as a PNG), when the image is sent
+as it is and the provider scales it; a smaller one is sent as it is. `oath
+setup` and `oath model add` fill it in for the models whose providers
+publish one. Without it, an image is scaled only where the provider would
+otherwise refuse it: Anthropic's, past 3000 pixels a side, in a request of
+more than 20 images. An image oath cannot read within its limits is left
+out, and the model is told it was, and why: a very large image whose
+decoding would take more memory than oath allows one image is one. So is an
+image the provider would refuse unscaled when its scaled copy is still too
+large to send, past 3 MiB, or would take the images of one request past
+16 MiB. oath never decodes a lossless WebP: it is sent as it is, for the
+provider to scale, unless the provider would refuse it unscaled, when it is
+left out.
 
 A `[deployments.<name>]` entry says where a model is served: `model` (the
 model entry's name), `provider` (`anthropic`, `openai` or

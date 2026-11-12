@@ -133,7 +133,12 @@ struct Repaired {
 /// every task they leave mid-turn for its person
 /// (the unit's judgment). A publish journal or a folder's restore still open
 /// stays a defect there: what the start does about either writes to a folder
-/// that has moved since the backup.
+/// that has moved since the backup. So does a process whose recorded sandbox
+/// could write its folder ([`Finding::folder`]): ending it, the start walks
+/// that folder and sets aside, in the data directory's quarantine, every nested
+/// `.git`, `.oath` and repository its launch did not bind, what the person made
+/// there since the backup among them; a process with no writable folder is
+/// ended by its record alone and stays information.
 const SETTLED_AT_START: [FindingKind; 7] = [
     FindingKind::TurnRunning,
     FindingKind::InvocationStarted,
@@ -156,6 +161,9 @@ struct Report {
     /// How many of each kind were found, including those past the listing
     /// cap, which `findings` gives as one line.
     totals: BTreeMap<FindingKind, usize>,
+    /// How many of each kind's totals write to a folder
+    /// ([`Finding::folder`]), listed or not.
+    in_folders: BTreeMap<FindingKind, usize>,
     repaired: Option<Repaired>,
 }
 
@@ -164,26 +172,77 @@ impl Report {
         self.weighed(Weight::Defect)
     }
 
+    /// How many findings this report weighs `weight`, listed or not: of a
+    /// kind a restore's start settles, those writing to a folder are
+    /// defects and the rest information ([`SETTLED_AT_START`]).
     fn weighed(&self, weight: Weight) -> usize {
         self.totals
             .iter()
-            .filter(|(kind, _)| self.weight(**kind) == weight)
-            .map(|(_, count)| count)
+            .map(|(kind, count)| {
+                let (defects, information) = if self.restored && SETTLED_AT_START.contains(kind) {
+                    let in_folder = self.in_folders.get(kind).copied().unwrap_or(0);
+                    (in_folder, count.saturating_sub(in_folder))
+                } else {
+                    match kind.weight(self.strict) {
+                        Weight::Defect => (*count, 0),
+                        Weight::Information => (0, *count),
+                    }
+                };
+                match weight {
+                    Weight::Defect => defects,
+                    Weight::Information => information,
+                }
+            })
             .sum()
     }
 
-    /// How this report weighs a kind: as doctor does, but for what a start
-    /// settles in a restore's check.
-    fn weight(&self, kind: FindingKind) -> Weight {
-        if self.settled_at_start(kind) {
+    /// How this report weighs a finding: as doctor does, but for what a
+    /// start settles by its record alone in a restore's check.
+    fn weight(&self, finding: &Finding) -> Weight {
+        if self.settled_at_start(finding) {
             Weight::Information
         } else {
-            kind.weight(self.strict)
+            finding.kind.weight(self.strict)
         }
     }
 
-    fn settled_at_start(&self, kind: FindingKind) -> bool {
-        self.restored && SETTLED_AT_START.contains(&kind)
+    fn settled_at_start(&self, finding: &Finding) -> bool {
+        self.restored && SETTLED_AT_START.contains(&finding.kind) && finding.folder.is_none()
+    }
+
+    /// Whether, in a restore's check, settling `finding` writes to a folder
+    /// the person has gone on using since the backup: one naming its
+    /// folder, and a folder's restore, the runtime's, always.
+    fn restored_folder(&self, finding: &Finding) -> bool {
+        self.restored && (finding.folder.is_some() || finding.kind == FindingKind::RestoreOpen)
+    }
+}
+
+/// What the next host's start does to a restored store's folder in settling
+/// `finding`, said before any host starts: it settles against the folder as it
+/// is now, which has moved on since the backup.
+fn restored_folder_note(finding: &Finding) -> String {
+    let folder = finding.folder.as_deref();
+    let unchanged = "writing only files unchanged since the backup and leaving every file \
+                     changed since as it is";
+    match finding.kind {
+        FindingKind::ProcessUnended => "the store was restored, so what you made in that folder \
+             since the backup is among what is set aside; look at it before you start a host"
+            .to_owned(),
+        FindingKind::JournalOpen => format!(
+            "the store was restored: the next host's start finishes or undoes this publish in \
+             {} as it is now, {unchanged}; look at it before you start a host",
+            folder.unwrap_or("its target")
+        ),
+        FindingKind::RestoreOpen => format!(
+            "the store was restored: the next host's start completes or rolls back this restore \
+             in its folder as it is now, {unchanged}; look at it before you start a host"
+        ),
+        _ => format!(
+            "the store was restored: the next host's start writes to {} as it is now; look at it \
+             before you start a host",
+            folder.unwrap_or("its folder")
+        ),
     }
 }
 
@@ -344,12 +403,14 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
             oath_store::doctor::filesystem(&data_dir, paths::filesystem_type, &mut findings);
             oath_runtime::doctor::host_roots(&data_dir, &mut findings);
             let totals = findings.totals();
+            let in_folders = findings.in_folders();
             return Ok(Report {
                 database,
                 strict: args.strict,
                 restored: false,
                 findings: findings.into_vec(),
                 totals,
+                in_folders,
                 repaired,
             });
         }
@@ -358,13 +419,14 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
         }
         Err(other) => return Err(CliError::Store(other)),
     };
-    let (findings, totals) = examine(&db, &data_dir, depth)?;
+    let (findings, totals, in_folders) = examine(&db, &data_dir, depth)?;
     Ok(Report {
         database,
         strict: args.strict,
         restored: false,
         findings,
         totals,
+        in_folders,
         repaired,
     })
 }
@@ -376,25 +438,34 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
 pub(crate) fn check_restored(data_dir: &Path) -> Result<usize, CliError> {
     let database = paths::database_path(data_dir);
     let db = Arc::new(Database::open_existing(DatabaseConfig::new(&database))?);
-    let (findings, totals) = examine(&db, data_dir, ArtifactDepth::Rehash)?;
+    let (findings, totals, in_folders) = examine(&db, data_dir, ArtifactDepth::Rehash)?;
     let report = Report {
         database,
         strict: false,
         restored: true,
         findings,
         totals,
+        in_folders,
         repaired: None,
     };
     print_text(&report);
     Ok(report.defects())
 }
 
+/// What every check found: each finding, each kind's total, and how many
+/// of each kind write to a folder.
+type Examined = (
+    Vec<Finding>,
+    BTreeMap<FindingKind, usize>,
+    BTreeMap<FindingKind, usize>,
+);
+
 /// Every check, the store's and then recovery's.
 fn examine(
     db: &Arc<Database>,
     data_dir: &Path,
     depth: ArtifactDepth,
-) -> Result<(Vec<Finding>, BTreeMap<FindingKind, usize>), CliError> {
+) -> Result<Examined, CliError> {
     let clock = Arc::new(SystemClock);
     let root = paths::artifact_root(data_dir);
     // Opened as it is: a look creates no directory.
@@ -415,7 +486,8 @@ fn examine(
         &mut findings,
     )?;
     let totals = findings.totals();
-    Ok((findings.into_vec(), totals))
+    let in_folders = findings.in_folders();
+    Ok((findings.into_vec(), totals, in_folders))
 }
 
 /// `--repair`: the ordinary recovery at a host's start, then memory's
@@ -481,16 +553,18 @@ fn print_text(report: &Report) {
     for finding in &report.findings {
         println!(
             "{:<11}  {}  {}",
-            report.weight(finding.kind).label(),
+            report.weight(finding).label(),
             finding.kind.label(),
             finding.subject
         );
         println!("             {}", finding.detail);
-        if report.settled_at_start(finding.kind) {
+        if report.settled_at_start(finding) {
             println!(
                 "             (the next host's start settles it, and a task it leaves \
                  mid-turn waits for you: the store was restored)"
             );
+        } else if report.restored_folder(finding) {
+            println!("             ({})", restored_folder_note(finding));
         } else if let (Some(repair), None) = (finding.repair, &report.repaired) {
             println!("             ({})", repair_note(repair));
         }
@@ -552,7 +626,7 @@ fn report_json(report: &Report) -> serde_json::Value {
         .map(|finding| {
             serde_json::json!({
                 "kind": finding.kind.label(),
-                "weight": report.weight(finding.kind).label(),
+                "weight": report.weight(finding).label(),
                 "subject": finding.subject,
                 "detail": finding.detail,
                 "repair": finding.repair.map(Repair::label),

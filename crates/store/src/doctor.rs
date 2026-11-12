@@ -28,7 +28,8 @@ use crate::db::Database;
 use crate::error::{StoreError, StoreResult};
 use crate::repository::{
     changeset as changeset_repo, column, inference as inference_repo, kernel as kernel_repo,
-    process as process_repo, session as session_repo,
+    process as process_repo, sandbox as sandbox_repo, session as session_repo,
+    workspace as workspace_repo,
 };
 
 /// Whether a finding fails the check.
@@ -403,6 +404,12 @@ pub struct Finding {
     /// mismatched digest and a gap in the ledger are never repaired, since
     /// repairing them would invent a canonical fact.
     pub repair: Option<Repair>,
+    /// The person's folder the next host's start writes to in settling it,
+    /// where it writes to one: a publish journal's target, and the folder a
+    /// process's recorded sandbox could write, which recovery walks.
+    /// `oath restore`'s check weighs and words a finding by it, since that
+    /// folder has moved on since the backup.
+    pub folder: Option<String>,
 }
 
 impl Finding {
@@ -419,7 +426,15 @@ impl Finding {
             subject: subject.into(),
             detail: detail.into(),
             repair,
+            folder: None,
         }
+    }
+
+    /// This finding, its settling writing to `folder` ([`Self::folder`]).
+    #[must_use]
+    pub fn in_folder(mut self, folder: impl Into<String>) -> Self {
+        self.folder = Some(folder.into());
+        self
     }
 }
 
@@ -437,21 +452,42 @@ pub const LISTED_PER_KIND: usize = 200;
 #[derive(Debug, Default)]
 pub struct Findings {
     listed: Vec<Finding>,
-    counted: BTreeMap<FindingKind, (usize, Option<Repair>)>,
+    counted: BTreeMap<FindingKind, Counted>,
+}
+
+/// One kind's count, listed or not.
+#[derive(Debug, Default)]
+struct Counted {
+    count: usize,
+    repair: Option<Repair>,
+    /// How many have a [`Finding::folder`].
+    in_folder: usize,
+    /// How many of those were not listed, and the first one's folder.
+    unlisted_in_folder: usize,
+    unlisted_folder: Option<String>,
 }
 
 impl Findings {
     /// Add one.
     pub fn push(&mut self, finding: Finding) {
-        let (count, repair) = self
-            .counted
-            .entry(finding.kind)
-            .or_insert((0, finding.repair));
-        *count += 1;
-        if *count <= LISTED_PER_KIND {
+        let counted = self.counted.entry(finding.kind).or_insert_with(|| Counted {
+            repair: finding.repair,
+            ..Counted::default()
+        });
+        counted.count += 1;
+        if finding.folder.is_some() {
+            counted.in_folder += 1;
+        }
+        if counted.count <= LISTED_PER_KIND {
             self.listed.push(finding);
-        } else if repair.is_none() {
-            *repair = finding.repair;
+            return;
+        }
+        if counted.repair.is_none() {
+            counted.repair = finding.repair;
+        }
+        if let Some(folder) = finding.folder {
+            counted.unlisted_in_folder += 1;
+            counted.unlisted_folder.get_or_insert(folder);
         }
     }
 
@@ -462,23 +498,50 @@ impl Findings {
     pub fn totals(&self) -> BTreeMap<FindingKind, usize> {
         self.counted
             .iter()
-            .map(|(kind, (count, _))| (*kind, *count))
+            .map(|(kind, counted)| (*kind, counted.count))
+            .collect()
+    }
+
+    /// How many of each kind's [`Self::totals`] write to a folder
+    /// ([`Finding::folder`]), listed or not; a kind with none is absent.
+    #[must_use]
+    pub fn in_folders(&self) -> BTreeMap<FindingKind, usize> {
+        self.counted
+            .iter()
+            .filter(|(_, counted)| counted.in_folder > 0)
+            .map(|(kind, counted)| (*kind, counted.in_folder))
             .collect()
     }
 
     /// Everything found, in the order found, with one more of each kind that
-    /// had more than were listed, saying how many more.
+    /// had more than were listed, saying how many more, and how many of
+    /// those write to a folder, the line given the first one's.
     #[must_use]
     pub fn into_vec(self) -> Vec<Finding> {
         let mut out = self.listed;
-        for (kind, (count, repair)) in self.counted {
-            if count > LISTED_PER_KIND {
-                out.push(Finding::new(
-                    kind,
-                    "more",
-                    format!("and {} more of this kind", count - LISTED_PER_KIND),
-                    repair,
-                ));
+        for (kind, counted) in self.counted {
+            if counted.count > LISTED_PER_KIND {
+                let more = counted.count - LISTED_PER_KIND;
+                let line = match counted.unlisted_folder {
+                    None => Finding::new(
+                        kind,
+                        "more",
+                        format!("and {more} more of this kind"),
+                        counted.repair,
+                    ),
+                    Some(folder) => Finding::new(
+                        kind,
+                        "more",
+                        format!(
+                            "and {more} more of this kind, {} settled by writing to a folder, {folder} \
+                             among them",
+                            counted.unlisted_in_folder
+                        ),
+                        counted.repair,
+                    )
+                    .in_folder(folder),
+                };
+                out.push(line);
             }
         }
         out
@@ -532,6 +595,116 @@ pub fn examine(
     lineage(&reader, findings)?;
     public_suffix_scopes(&reader, findings)?;
     Ok(())
+}
+
+/// Work a store holds open that a host's start settles by writing to a
+/// person's folder: what [`FindingKind::JournalOpen`] and
+/// [`FindingKind::RestoreOpen`] report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenWork {
+    /// A publish journal still `OPEN`: a change set part written.
+    Publish {
+        /// The journal.
+        journal: oath_core::ids::PublishJournalId,
+        /// What it publishes.
+        changeset: oath_core::ids::ChangeSetId,
+        /// Where.
+        workspace: oath_core::ids::WorkspaceId,
+    },
+    /// An undo restore `OPEN` or `ROLLING_BACK`: a folder part restored.
+    Restore {
+        /// The restore.
+        restore: oath_core::ids::RestoreId,
+        /// The session whose folder it restores.
+        session: oath_core::ids::SessionId,
+    },
+}
+
+impl std::fmt::Display for OpenWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Publish {
+                journal,
+                changeset,
+                workspace,
+            } => write!(
+                f,
+                "publish journal {journal}, change set {changeset}'s publish to workspace \
+                 {workspace}"
+            ),
+            Self::Restore { restore, session } => {
+                write!(f, "restore {restore} of session {session}'s folder")
+            }
+        }
+    }
+}
+
+/// The [`OpenWork`] the store at `path` holds, oldest first, read through a
+/// read-only connection waiting at most `busy` for a writer, so a backup's
+/// copy and a serving host's store alike are left as they are. Read by the
+/// two tables' own columns, so a store at an older schema is read too; one
+/// with no undo's restore store holds no restore.
+///
+/// # Errors
+///
+/// Returns the store's error if it cannot be opened or read.
+pub fn open_folder_work(path: &Path, busy: std::time::Duration) -> StoreResult<Vec<OpenWork>> {
+    use crate::repository::id_from_sql;
+    if !path.is_file() {
+        return Err(StoreError::NotFound {
+            entity: "database",
+            id: path.display().to_string(),
+        });
+    }
+    let reader = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    reader.busy_timeout(busy)?;
+    let table = |name: &str| -> StoreResult<bool> {
+        Ok(reader.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?)
+    };
+    let mut open = Vec::new();
+    if table("publish_journals")? {
+        let mut statement = reader.prepare(
+            "SELECT id, changeset_id, target_workspace_id FROM publish_journals
+             WHERE status = 'OPEN' ORDER BY started_at, id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            open.push(OpenWork::Publish {
+                journal: id_from_sql("publish_journals", "id", &column::<String>(row, 0)?)?,
+                changeset: id_from_sql(
+                    "publish_journals",
+                    "changeset_id",
+                    &column::<String>(row, 1)?,
+                )?,
+                workspace: id_from_sql(
+                    "publish_journals",
+                    "target_workspace_id",
+                    &column::<String>(row, 2)?,
+                )?,
+            });
+        }
+    }
+    if table("restore_journals")? {
+        let mut statement = reader.prepare(
+            "SELECT id, session_id FROM restore_journals
+             WHERE status IN ('OPEN', 'ROLLING_BACK') ORDER BY started_at, id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            open.push(OpenWork::Restore {
+                restore: id_from_sql("restore_journals", "id", &column::<String>(row, 0)?)?,
+                session: id_from_sql("restore_journals", "session_id", &column::<String>(row, 1)?)?,
+            });
+        }
+    }
+    Ok(open)
 }
 
 /// A root of the host's own directories, named for the report, and where
@@ -1046,7 +1219,7 @@ fn content_of(path: &Path, compression: Compression) -> Option<Content> {
 
 fn journals(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
     for journal in changeset_repo::list_open_journals(reader)? {
-        findings.push(Finding::new(
+        let finding = Finding::new(
             FindingKind::JournalOpen,
             format!("publish journal {}", journal.id),
             format!(
@@ -1055,9 +1228,53 @@ fn journals(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
                 journal.changeset_id, journal.target_workspace_id
             ),
             Some(Repair::Recover),
-        ));
+        );
+        // The folder it writes to, where its target is one on the host.
+        let folder = workspace_repo::get(reader, journal.target_workspace_id)?
+            .and_then(|workspace| workspace.host_path);
+        findings.push(match folder {
+            Some(folder) => finding.in_folder(folder),
+            None => finding,
+        });
     }
     Ok(())
+}
+
+/// The folder a host's recovery walks for `process` once it ends it `LOST`,
+/// where it walks one: a task's process, with its agent, whose workspace is
+/// a folder on the host and whose recorded sandbox mounted it writable, as
+/// `oath_execution::background::recover_protected_paths` reads them; that
+/// walk sets aside, in the data directory's quarantine, every nested
+/// `.git`, `.oath` and repository there its launch did not bind, judged by
+/// place alone. The mount's target is not read: the store keeps no sandbox's
+/// constants, and a workspace is mounted at one place alone, as the store's
+/// restore writers judge a writable folder (`repository::restore_writers`);
+/// read so, a mount elsewhere would be judged walked, failing toward telling
+/// the person.
+fn walked_folder(
+    reader: &Connection,
+    process: &oath_core::process::Process,
+) -> StoreResult<Option<String>> {
+    use oath_core::sandbox::{MountAccess, MountSource};
+    let (Some(_), Some(_), Some(workspace_id)) = (
+        process.task_id,
+        process.owner_agent_id,
+        process.workspace_id,
+    ) else {
+        return Ok(None);
+    };
+    let Some(folder) =
+        workspace_repo::get(reader, workspace_id)?.and_then(|workspace| workspace.host_path)
+    else {
+        return Ok(None);
+    };
+    let Some(sandbox) = sandbox_repo::get(reader, process.sandbox_id)? else {
+        return Ok(None);
+    };
+    let writable = sandbox.spec.mounts.iter().any(|mount| {
+        mount.source == MountSource::Workspace && mount.access == MountAccess::ReadWrite
+    });
+    Ok(writable.then_some(folder))
 }
 
 /// What a stopped host left running: under the host lock no host runs it.
@@ -1068,9 +1285,13 @@ fn left_running(reader: &Connection, findings: &mut Findings) -> StoreResult<()>
         findings.push(Finding::new(
             FindingKind::TurnRunning,
             format!("turn {}", turn.id),
+            // Its task goes on by itself only where nothing holds it: a
+            // restore, three interruptions in a row, an hour down, or an
+            // embedded command each leave it for the person.
             format!(
                 "session {}'s turn was running when its host stopped; recovery ends it \
-                 interrupted, and its task continues",
+                 interrupted, and its task goes on in a new turn, or, where it is held, waits \
+                 for `oath session resume`",
                 turn.session_id
             ),
             Some(Repair::Recover),
@@ -1108,15 +1329,28 @@ fn left_running(reader: &Connection, findings: &mut Findings) -> StoreResult<()>
         ));
     }
     for process in process_repo::list_unended(reader)? {
-        findings.push(Finding::new(
-            FindingKind::ProcessUnended,
-            format!("process {}", process.id),
-            format!(
-                "{} was never ended; recovery ends it lost",
-                process.command.program
+        let subject = format!("process {}", process.id);
+        let program = &process.command.program;
+        findings.push(match walked_folder(reader, &process)? {
+            None => Finding::new(
+                FindingKind::ProcessUnended,
+                subject,
+                format!("{program} was never ended; recovery ends it lost"),
+                Some(Repair::Recover),
             ),
-            Some(Repair::Recover),
-        ));
+            Some(folder) => Finding::new(
+                FindingKind::ProcessUnended,
+                subject,
+                format!(
+                    "{program} was never ended, and could write to {folder}; recovery ends it \
+                     lost and sets aside, in the data directory's quarantine, every nested \
+                     .git, .oath and repository in that folder its launch did not bind, \
+                     recording each and telling the session's next turn"
+                ),
+                Some(Repair::Recover),
+            )
+            .in_folder(folder),
+        });
     }
     Ok(())
 }

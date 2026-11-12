@@ -1521,15 +1521,17 @@ impl InProcessSessionRuntime {
     /// Record that a daemon starting holds `session_id`'s interrupted task
     /// for its person, and why: `task.continuation.held` on the session's
     /// stream, caused by the interruption's own `turn.completed`, once for each
-    /// interrupted turn however many daemons start while the task waits. The
-    /// host's act, so no person is its principal, as no person is recovery's.
+    /// interrupted turn and reason however many daemons start while the task
+    /// waits, and again where a restore gives it a new one
+    /// ([`crate::interruption::already_held`]). The host's act, so no person is
+    /// its principal, as no person is recovery's.
     fn hold(
         &self,
         session_id: SessionId,
         held: oath_core::event::TaskContinuationHeld,
         ended_by: EventId,
     ) -> RuntimeResult<()> {
-        if crate::interruption::already_held(&self.events, session_id, held.turn_id)? {
+        if crate::interruption::already_held(&self.events, session_id, &held)? {
             return Ok(());
         }
         let (task_id, reason, down_seconds, in_a_row) =
@@ -1549,6 +1551,61 @@ impl InProcessSessionRuntime {
         tracing::info!(%session_id, ?reason, ?down_seconds, in_a_row,
             "an interrupted task waits for its person");
         Ok(())
+    }
+
+    /// The root turns a restored store holds waiting that a daemon would
+    /// otherwise go on with by itself, which a start's recovery ends
+    /// `INTERRUPTED` so their tasks wait for their person, held `RESTORED`:
+    /// each the latest root turn of an active session, waiting, last set going
+    /// before the latest `store.restored` by the ledger's order
+    /// ([`crate::interruption::restored_before`]), whose wait is over and whose
+    /// session holds no approval pending, what
+    /// [`SessionRuntime::resumable_sessions`] resumes. A wait still for its
+    /// person, a question pending, an approval pending within its lifetime or a
+    /// sign-in neither given nor declined, is left: its answer is the person's
+    /// act, and resumes it. A wait written after the restore follows the
+    /// ordinary rule. None where no restore was recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub(crate) fn restored_waits(&self) -> RuntimeResult<Vec<oath_core::session::Turn>> {
+        use oath_store::EventStore as _;
+        let Some(restore) = crate::interruption::latest_restore(&self.events)? else {
+            return Ok(Vec::new());
+        };
+        let reader = self.db.reader()?;
+        let mut out: Vec<oath_core::session::Turn> = Vec::new();
+        for turn in session_repo::list_turns_with_status(&reader, TurnStatus::Waiting)? {
+            if out.iter().any(|root| root.session_id == turn.session_id) {
+                continue;
+            }
+            // As `resumable_sessions` judges a root's waiting turn.
+            if session_repo::get(&reader, turn.session_id)?
+                .is_none_or(|session| session.status != SessionStatus::Active)
+            {
+                continue;
+            }
+            let Some(root) = self.waiting_turn(turn.session_id)? else {
+                continue;
+            };
+            if self.waits_for_what_has_not_come(&root)?
+                || !oath_store::repository::approval::list_pending_for_session(
+                    &reader,
+                    turn.session_id,
+                )?
+                .is_empty()
+            {
+                continue;
+            }
+            let events = self
+                .events
+                .read(&oath_store::EventQuery::for_session(turn.session_id))?;
+            if crate::interruption::restored_before(&events, root.id, Some(restore)).is_some() {
+                out.push(root);
+            }
+        }
+        Ok(out)
     }
 
     /// Continue a task its host's death interrupted, in a new turn of the

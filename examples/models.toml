@@ -14,7 +14,10 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 # The longest side, in pixels, the model reads an image at, as Anthropic
-# documents it: a larger image is scaled down to it before it is sent.
+# documents it: a larger image is scaled down to it before it is sent,
+# unless the smaller copy would take more bytes than the image itself (a
+# lossy WebP is copied as a PNG), when the image is sent as it is and the
+# provider scales it.
 image_long_edge = 2576
 
 [deployments.anthropic]

@@ -1837,12 +1837,12 @@ impl Lab {
         id
     }
 
-    /// `process`, registered running for `operation`, as the supervisor
-    /// registers one.
+    /// `process`, registered running for `operation`, or for none, as the
+    /// supervisor registers one.
     fn running_process(
         &self,
         session: &Session,
-        operation: OperationId,
+        operation: Option<OperationId>,
         process: oath_core::ids::ProcessId,
     ) {
         let spec = oath_execution::sandbox::derive_spec(
@@ -1869,7 +1869,7 @@ impl Lab {
             workspace_id: Some(session.workspace),
             plugin_instance_id: None,
             sandbox_id: sandbox.id,
-            operation_id: Some(operation),
+            operation_id: operation,
             command: oath_core::process::CommandLine {
                 program: "cargo".into(),
                 args: vec!["fetch".into()],
@@ -1889,7 +1889,7 @@ impl Lab {
         self.writer
             .commit(
                 NewEvent::builder(
-                    StreamRef::operation(operation),
+                    operation.map_or(StreamRef::task(session.task), StreamRef::operation),
                     self.clock.now(),
                     DomainEvent::ProcessStarted(oath_core::event::ProcessStarted {
                         applied_syscall_filter: None,
@@ -1899,7 +1899,7 @@ impl Lab {
                         spec_digest: sandbox.spec_digest.clone(),
                         command: process.command.clone(),
                         lifecycle_class: process.lifecycle_class,
-                        operation_id: Some(operation),
+                        operation_id: operation,
                     }),
                 )
                 .principal(session.principal)
@@ -1990,7 +1990,7 @@ fn a_process_grant_a_policy_rule_minted_is_found_and_ended_by_the_sweep_once_its
         Reached::Started,
     );
     let process: oath_core::ids::ProcessId = lab.writer.ids().next();
-    lab.running_process(&session, started, process);
+    lab.running_process(&session, Some(started), process);
     let running = lab.process_grant(&session, started, process);
     lab.complete(&session, started);
     assert!(
@@ -2561,4 +2561,506 @@ fn an_interrupted_task_is_held_after_a_restore_and_the_restore_is_no_sign_of_lif
     other.start_after(HostKind::Daemon, None);
     assert_eq!(other.previous_host_last_alive_at(), Some(latest));
     assert_eq!(other.ending(running).host_last_alive_at, Some(latest));
+}
+
+// ── A restored store's waiting turns held ──
+
+impl Lab {
+    /// A host over this lab's store driven by `turns`, whose model also
+    /// answers in a structured form, as a child delivering its result does.
+    fn structured(&self, turns: &[serde_json::Value]) -> InProcessSessionRuntime {
+        let config = RuntimeConfig::new(
+            self.dir.path().join("workspace"),
+            ModelSource::Scripted {
+                script: serde_json::json!({ "turns": turns, "structured_output": true })
+                    .to_string(),
+            },
+        )
+        .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+        .granting(tool_capabilities())
+        .unwrap()
+        .with_state_dir(self.dir.path().join("state"));
+        InProcessSessionRuntime::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+        )
+        .unwrap()
+    }
+
+    fn desk(&self) -> oath_execution::ApprovalDesk {
+        oath_execution::ApprovalDesk::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            self.clock.clone() as Arc<dyn Clock>,
+        )
+    }
+
+    /// The pending approvals of `session`.
+    fn pending(&self, session: SessionId) -> Vec<oath_core::capability::ApprovalRequest> {
+        oath_store::repository::approval::list_pending_for_session(
+            &self.db.reader().unwrap(),
+            session,
+        )
+        .unwrap()
+    }
+
+    /// How many model calls the store records.
+    fn model_calls(&self) -> usize {
+        self.events(&EventQuery::default())
+            .iter()
+            .filter(|e| matches!(e.payload, DomainEvent::InferenceInvocationStarted(_)))
+            .count()
+    }
+
+    /// Why each call of `tool` in `session` ended, by its cancellation.
+    fn cancelled(&self, session: SessionId, tool: &str) -> Vec<String> {
+        let events = self.events(&EventQuery::for_session(session));
+        let operations: Vec<OperationId> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::ToolCallRequested(r) if r.tool_name == tool => Some(r.operation_id),
+                _ => None,
+            })
+            .collect();
+        events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::OperationCancelled(c) if operations.contains(&c.operation_id) => {
+                    Some(c.reason.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A start's recovery over a restored store holding `turn` waiting has
+    /// ended it for its person: `INTERRUPTED`, saying the store was
+    /// restored, and `daemon`, which resumes and continues nothing of it,
+    /// holds its task `RESTORED` once, naming the backup taken at `taken`,
+    /// which the listing, the snapshot and `oath status` read back; no
+    /// model is called.
+    fn assert_held_restored(
+        &self,
+        daemon: &InProcessSessionRuntime,
+        session: SessionId,
+        turn: TurnId,
+        taken: Timestamp,
+    ) {
+        let calls = self.model_calls();
+        assert!(
+            !daemon.resumable_sessions().unwrap().contains(&session),
+            "a daemon does not resume it by itself"
+        );
+        assert!(
+            daemon.continuable_sessions().unwrap().is_empty(),
+            "nor continue it"
+        );
+        assert_eq!(self.turn(turn).status, TurnStatus::Failed);
+        assert_eq!(
+            self.ending(turn).detail,
+            oath_runtime::recovery::RESTORED_WAIT_DETAIL
+        );
+        assert_eq!(
+            self.events(&EventQuery::for_stream(StreamRef::turn(turn)))
+                .iter()
+                .filter(|e| matches!(e.payload, DomainEvent::TurnCompleted(_)))
+                .count(),
+            1,
+            "ended once"
+        );
+        let holds = self.holds(session);
+        assert_eq!(holds.len(), 1, "{holds:?}");
+        let held = hold_of(&holds[0]);
+        assert_eq!(
+            held.reason,
+            oath_core::session::ContinuationHeldReason::Restored
+        );
+        assert_eq!(held.backup_taken_at, Some(taken));
+        assert_eq!(held.turn_id, turn);
+        assert_eq!(self.held_now(session).as_ref(), Some(held));
+        assert_eq!(self.model_calls(), calls, "no model was called");
+    }
+}
+
+fn tool_call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": name,
+                    "arguments": arguments.to_string() }]
+    })
+}
+
+// A backup taken while a root turn waited joined on a child whose turn ran,
+// restored, and a start: the child is lost, and the root's turn, whose wait
+// that ends, is ended for its person rather than resumed by itself, its task
+// held `RESTORED` with no model called; its join ended saying the store was
+// restored; the person's resume continues the task.
+#[test]
+fn a_restored_turn_joined_on_a_running_child_waits_for_its_person() {
+    let lab = Lab::new();
+    lab.require_approval_to_read();
+    let explore = tool_call(
+        "agents.delegate",
+        serde_json::json!({ "profile": "explorer", "objective": "find where answer is defined",
+                            "budget": { "max_calls": 6 } }),
+    );
+    let join = tool_call("agents.join", serde_json::json!({}));
+    let read = tool_call("inspect.file", serde_json::json!({ "path": "src/lib.rs" }));
+    let host = lab.structured(&[explore, join, read]);
+    let session_id = block_on(host.create_session("understand the answer")).unwrap();
+    let waited = block_on(host.prompt(session_id, "find the answer", Cancellation::new())).unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{waited:?}");
+    assert_eq!(
+        waited.waiting_on_agents.len(),
+        1,
+        "the root waits on its child"
+    );
+    let child = waited.waiting_on_agents[0];
+    drop(host);
+    // The backup is taken while the child's turn runs: its question
+    // answered, and its turn resumed.
+    let question = lab.pending(session_id).remove(0);
+    lab.desk()
+        .resolve(
+            question.id,
+            oath_core::capability::ApprovalResolution::AllowedOnce,
+            oath_core::principal::LOCAL_USER,
+        )
+        .unwrap();
+    let childs = session::list_turns(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .into_iter()
+        .find(|turn| turn.agent_id == Some(child))
+        .unwrap();
+    lab.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::turn(childs.id),
+                lab.clock.now(),
+                DomainEvent::TurnResumed(oath_core::event::TurnResumed { turn_id: childs.id }),
+            )
+            .session(session_id)
+            .agent(child)
+            .build(),
+            vec![StateMutation::ResumeTurn { turn_id: childs.id }],
+        )
+        .unwrap();
+    let taken = lab.clock.now();
+    lab.clock
+        .advance(std::time::Duration::from_secs(3 * 24 * 60 * 60));
+    lab.restored(taken);
+
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert_eq!(
+        oath_store::repository::agent::get_agent(&lab.db.reader().unwrap(), child)
+            .unwrap()
+            .unwrap()
+            .status,
+        oath_core::agent::AgentStatus::Lost
+    );
+    lab.assert_held_restored(&daemon, session_id, waited.turn_id, taken);
+    let join = lab.cancelled(session_id, "agents.join");
+    assert_eq!(join.len(), 1, "{join:?}");
+    assert!(join[0].contains("the store was restored"), "{join:?}");
+    // The child's own call, in a turn its host left running, is told as a
+    // stopped host's.
+    let read = lab.cancelled(session_id, "inspect.file");
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert!(
+        read[0].contains("its host stopped before it started"),
+        "{read:?}"
+    );
+
+    let resumed = lab.scripted(&[text("continued at the person's asking")]);
+    let outcome = block_on(resumed.resume(session_id, Cancellation::new())).unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_ne!(outcome.turn_id, waited.turn_id, "in a turn of its own");
+    assert_eq!(lab.held_now(session_id), None);
+}
+
+// A backup taken while a root turn waited on a process that ran, restored, and
+// a start: the process is recorded lost, and the turn, whose wait that ends, is
+// ended for its person rather than resumed by itself, its task held `RESTORED`;
+// the person's resume continues it.
+#[test]
+fn a_restored_turn_waiting_on_a_running_process_waits_for_its_person() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let process: oath_core::ids::ProcessId = lab.writer.ids().next();
+    lab.running_process(&session, None, process);
+    let host = lab.scripted(&[
+        tool_call(
+            "process.wait",
+            serde_json::json!({ "process_ids": [process] }),
+        ),
+        text("unused"),
+    ]);
+    let waited =
+        block_on(host.prompt(session.id, "wait for the fetch", Cancellation::new())).unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{waited:?}");
+    assert_eq!(waited.waiting_on_processes, vec![process]);
+    drop(host);
+    let taken = lab.clock.now();
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    lab.restored(taken);
+
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert_eq!(
+        oath_store::repository::process::get(&lab.db.reader().unwrap(), process)
+            .unwrap()
+            .unwrap()
+            .status,
+        oath_core::process::ProcessStatus::Lost
+    );
+    lab.assert_held_restored(&daemon, session.id, waited.turn_id, taken);
+    let wait = lab.cancelled(session.id, "process.wait");
+    assert_eq!(wait.len(), 1, "{wait:?}");
+    assert!(wait[0].contains("the store was restored"), "{wait:?}");
+
+    let resumed = lab.scripted(&[text("continued at the person's asking")]);
+    let outcome = block_on(resumed.resume(session.id, Cancellation::new())).unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(lab.held_now(session.id), None);
+}
+
+// A restored turn waiting on its approval waits for its person already, and is
+// left: a start within the approval's day neither ends it nor holds it. A start
+// past the day expires the approval, which ends the wait, and the turn is then
+// ended for its person, held `RESTORED`, rather than resumed with the expiry as
+// its answer.
+#[test]
+fn a_restored_turn_waiting_on_an_approval_is_left_within_its_day_and_held_once_it_lapses() {
+    let lab = Lab::new();
+    lab.require_approval_to_read();
+    let session = lab.session();
+    let host = lab.scripted(&[tool_call(
+        "inspect.file",
+        serde_json::json!({ "path": "src/lib.rs" }),
+    )]);
+    let waited = block_on(host.prompt(session.id, "read the answer", Cancellation::new())).unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{waited:?}");
+    drop(host);
+    let taken = lab.clock.now();
+    lab.clock.advance(std::time::Duration::from_secs(60 * 60));
+    lab.restored(taken);
+
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert_eq!(lab.turn(waited.turn_id).status, TurnStatus::Waiting);
+    assert_eq!(lab.pending(session.id).len(), 1, "its question waits");
+    assert!(!daemon.resumable_sessions().unwrap().contains(&session.id));
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    assert!(lab.holds(session.id).is_empty());
+
+    lab.clock
+        .advance(oath_execution::approval::APPROVAL_LIFETIME);
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert!(lab.pending(session.id).is_empty(), "its question lapsed");
+    lab.assert_held_restored(&daemon, session.id, waited.turn_id, taken);
+    let read = lab.cancelled(session.id, "inspect.file");
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert!(read[0].contains("the store was restored"), "{read:?}");
+}
+
+// A wait written after the restore follows the ordinary rule. A restored turn
+// waiting on its approval, answered by its person after the restore, goes on
+// and waits on a process; its host stops, and the next start resumes it by
+// itself once the process is recorded lost, holding nothing, since its person
+// set it going again after the restore.
+#[test]
+fn a_wait_written_after_the_restore_is_resumed_by_itself() {
+    let lab = Lab::new();
+    lab.require_approval_to_read();
+    let session = lab.session();
+    let host = lab.scripted(&[tool_call(
+        "inspect.file",
+        serde_json::json!({ "path": "src/lib.rs" }),
+    )]);
+    let waited = block_on(host.prompt(session.id, "read the answer", Cancellation::new())).unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{waited:?}");
+    drop(host);
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    lab.restored(lab.clock.now());
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    lab.start_after(HostKind::Daemon, None);
+
+    // The person answers after the restore; the turn goes on and waits.
+    let process: oath_core::ids::ProcessId = lab.writer.ids().next();
+    lab.running_process(&session, None, process);
+    let question = lab.pending(session.id).remove(0);
+    lab.desk()
+        .resolve(
+            question.id,
+            oath_core::capability::ApprovalResolution::AllowedOnce,
+            session.principal,
+        )
+        .unwrap();
+    let host = lab.scripted(&[
+        tool_call(
+            "process.wait",
+            serde_json::json!({ "process_ids": [process] }),
+        ),
+        text("unused"),
+    ]);
+    let again = block_on(host.resume(session.id, Cancellation::new())).unwrap();
+    assert_eq!(again.turn_id, waited.turn_id, "the same turn goes on");
+    assert_eq!(again.outcome, LoopOutcome::Waiting, "{again:?}");
+    assert_eq!(again.waiting_on_processes, vec![process]);
+    drop(host);
+
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert_eq!(lab.turn(waited.turn_id).status, TurnStatus::Waiting);
+    assert!(daemon.resumable_sessions().unwrap().contains(&session.id));
+    assert!(lab.holds(session.id).is_empty());
+    let resumed = lab.scripted(&[text("the fetch was lost")]);
+    let outcome = block_on(resumed.resume(session.id, Cancellation::new())).unwrap();
+    assert_eq!(outcome.turn_id, waited.turn_id);
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+}
+
+// A task a daemon held before the backup was taken, its host down too long, is
+// held again once the store is restored, `RESTORED` and naming the backup,
+// which every client then reads back; a later start holds it no third time.
+#[test]
+fn a_task_held_before_its_backup_is_held_restored_once_the_store_is_restored() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    let turn = lab.left_running(&session);
+    let died = lab.latest_event_at();
+    lab.clock
+        .advance(std::time::Duration::from_secs(2 * 60 * 60));
+    let (daemon, _) = lab.start_after(HostKind::Daemon, Some(died));
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(
+        hold_of(&holds[0]).reason,
+        oath_core::session::ContinuationHeldReason::DownTooLong
+    );
+
+    let taken = lab.clock.now();
+    lab.clock
+        .advance(std::time::Duration::from_secs(7 * 24 * 60 * 60));
+    lab.restored(taken);
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 2, "{holds:?}");
+    let held = hold_of(&holds[1]);
+    assert_eq!(
+        held.reason,
+        oath_core::session::ContinuationHeldReason::Restored
+    );
+    assert_eq!(held.backup_taken_at, Some(taken));
+    assert_eq!(held.turn_id, turn);
+    assert_eq!(lab.held_now(session.id).as_ref(), Some(held));
+
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    assert_eq!(lab.holds(session.id).len(), 2, "held once for the restore");
+
+    // Restored again, from a backup taken since, it names that one.
+    let since = lab.clock.now();
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    lab.restored(since);
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 3, "{holds:?}");
+    assert_eq!(hold_of(&holds[2]).backup_taken_at, Some(since));
+    assert_eq!(
+        lab.held_now(session.id)
+            .and_then(|held| held.backup_taken_at),
+        Some(since)
+    );
+}
+
+// A restored turn waiting for its person is left as it is: one whose question
+// to its person is pending, which a start must not withdraw, and one whose
+// session its person paused, which its person's resume alone moves. Neither is
+// ended, held or resumed by itself.
+#[test]
+fn a_restored_turn_waiting_for_its_persons_answer_or_resume_is_left_as_it_is() {
+    let lab = Lab::new();
+    let asking = lab.session();
+    let host = lab.scripted(&[tool_call(
+        "person.ask",
+        serde_json::json!({ "question": "Which branch?", "choices": ["main", "dev"] }),
+    )]);
+    let asked =
+        block_on(host.prompt(asking.id, "open the pull request", Cancellation::new())).unwrap();
+    assert_eq!(asked.outcome, LoopOutcome::Waiting, "{asked:?}");
+    let question = asked.waiting_on_question.expect("it waits on its question");
+    drop(host);
+    let paused = lab.session();
+    let process: oath_core::ids::ProcessId = lab.writer.ids().next();
+    lab.running_process(&paused, None, process);
+    let host = lab.scripted(&[
+        tool_call(
+            "process.wait",
+            serde_json::json!({ "process_ids": [process] }),
+        ),
+        text("unused"),
+    ]);
+    let waited =
+        block_on(host.prompt(paused.id, "wait for the fetch", Cancellation::new())).unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{waited:?}");
+    host.pause(paused.principal, paused.id).unwrap();
+    drop(host);
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    lab.restored(lab.clock.now());
+
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert_eq!(lab.turn(asked.turn_id).status, TurnStatus::Waiting);
+    assert_eq!(
+        oath_store::repository::person_question::get(&lab.db.reader().unwrap(), question)
+            .unwrap()
+            .unwrap()
+            .status,
+        oath_core::session::PersonQuestionStatus::Pending,
+        "its question still waits for its person"
+    );
+    assert_eq!(lab.turn(waited.turn_id).status, TurnStatus::Waiting);
+    let resumable = daemon.resumable_sessions().unwrap();
+    assert!(!resumable.contains(&asking.id) && !resumable.contains(&paused.id));
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    assert!(lab.holds(asking.id).is_empty() && lab.holds(paused.id).is_empty());
+}
+
+// A backup taken while a root turn waited joined on a child that waited on its
+// approval, restored and started a day later: the approval lapses, which ends
+// both waits; the root's turn is ended once for its person, its task held
+// `RESTORED`, and the child's waiting turn resumes nothing by itself either.
+#[test]
+fn a_restored_turn_joined_on_a_child_whose_approval_lapsed_waits_for_its_person() {
+    let lab = Lab::new();
+    lab.require_approval_to_read();
+    let explore = tool_call(
+        "agents.delegate",
+        serde_json::json!({ "profile": "explorer", "objective": "find where answer is defined",
+                            "budget": { "max_calls": 6 } }),
+    );
+    let join = tool_call("agents.join", serde_json::json!({}));
+    let read = tool_call("inspect.file", serde_json::json!({ "path": "src/lib.rs" }));
+    let host = lab.structured(&[explore, join, read]);
+    let session_id = block_on(host.create_session("understand the answer")).unwrap();
+    let waited = block_on(host.prompt(session_id, "find the answer", Cancellation::new())).unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{waited:?}");
+    drop(host);
+    let taken = lab.clock.now();
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    lab.restored(taken);
+    lab.clock
+        .advance(oath_execution::approval::APPROVAL_LIFETIME);
+
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert!(
+        lab.pending(session_id).is_empty(),
+        "the child's question lapsed"
+    );
+    lab.assert_held_restored(&daemon, session_id, waited.turn_id, taken);
 }

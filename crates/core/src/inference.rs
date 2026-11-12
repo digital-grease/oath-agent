@@ -1213,10 +1213,11 @@ pub struct ModelConstraints {
     pub supports_structured_output: bool,
     /// The longest side, in pixels, the model reads an image at, where its
     /// model declares one ([`capability::IMAGE_LONG_EDGE`]): an image past
-    /// it is scaled to it before it is sent, never up. `None` scales nothing
-    /// for the model's sake. Configuration, not a record: not in
-    /// [`Self::fingerprint`], since the compiler selects nothing by it, and
-    /// absent from what serializes when `None`.
+    /// it is scaled to it before it is sent, never up, or, where the copy
+    /// would not be smaller in bytes, sent as it is for the provider to
+    /// scale. `None` scales nothing for the model's sake. Configuration, not a
+    /// record: not in [`Self::fingerprint`], since the compiler selects nothing
+    /// by it, and absent from what serializes when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_long_edge: Option<u32>,
 }

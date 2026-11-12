@@ -339,6 +339,11 @@ pub const POINTS: &[(&str, &str)] = &[
         "a backup's stores copied, no artifact's content placed and no manifest written",
     ),
     (
+        "restore.renaming",
+        "a restore's stores staged, migrated and holding its store.restored, nothing of the \
+         data directory moved",
+    ),
+    (
         "restore.recorded",
         "a restore's stores renamed into place holding its store.restored, the host lock's \
          record of the host before not yet cleared",

@@ -47,14 +47,22 @@ first what it holds and what it leaves out:
 
 - the managed Python, which oath provisions again;
 - undo's restore points and the content they keep, unless
-  `--with-restore-points` (a restore still in progress refuses a backup
-  without it);
+  `--with-restore-points`;
 - every token, key and keyring entry, unless `--with-credentials`, which
   adds your sign-ins, the protected key files and each keyring entry of
   service `oath`, read into files only you can read. Never `host-id` or the
   egress certificate, which are this machine's.
 
 Without credentials, a backup is what you move to another machine.
+
+A backup keeps no store with work open on a folder, a publish or an undo
+that was writing files when the backup's moment came: restored, the next
+start would finish it against the folder as it is by then. Beside a
+serving daemon the backup says it waits, and takes its snapshot again once
+the daemon has settled the work, waiting at most a minute; work still open
+then refuses it, named. With no host running, a backup of a store holding
+such work is refused at once: start one (`oath daemon start`), whose start
+settles it, then back up. A refused backup leaves nothing behind.
 
 `oath restore <directory>` puts a backup into the data directory. It needs
 no host working there: it refuses while a daemon serves. It refuses a
@@ -69,11 +77,28 @@ the backup in its place. `--with-credentials` restores the credentials too,
 what they replace moved to that directory's `credentials/`. Before it
 moves anything it opens the staged store, migrating it if it is behind this
 build (the copy before the migration is kept in `<data>/backups/`), and
-records the restore in it, so a restore that fails leaves your data
-directory as it was. Once the backup is in place it forgets the host that
-last ran here, so `oath status` names none, and checks the store as `oath
-doctor` does; a defect fails the command. A turn the backup caught running
-is not a defect: it is said, and the next daemon ends it.
+records the restore in it, so a restore that fails while it stages,
+migrates or records leaves your data directory as it was. Once the backup
+is in place, and as soon as it has moved what it replaces, it says where
+that went. It then forgets the host that last ran here, so `oath status`
+names none, and checks the store as `oath doctor` does. A defect, or with
+`--with-credentials` a credential it could not restore, fails the command
+with the backup in place and what it replaced at
+`<data>.replaced-<time>/`, which the failure names: see to the defect
+before you start a host.
+
+A turn the backup caught running is not a defect: it is said, and the next
+daemon ends it. Nor is a process it caught running that could only read
+the folder. A process it caught that could write the folder is a defect:
+ending it, the next start sets aside, into `<data>/quarantine/`, every
+nested `.git`, `.oath` and repository in that folder the process's launch
+did not bind, and what you made there since the backup is among them, so
+look at the folder first; nothing set aside is deleted, and you are told
+of it. A backup an earlier version took while a publish or an undo was
+open still restores, with that work a defect said with what the next start
+does: it finishes or undoes the work in the folder as it is now, writing
+only files unchanged since the backup and leaving every file changed since
+as it is.
 
 Work the backup holds unfinished, a turn that was running or a task that
 was interrupted, is not continued by itself, however recent the backup: the

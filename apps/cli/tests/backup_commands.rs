@@ -1047,6 +1047,13 @@ fn work_a_restore_brings_back_waits_for_its_person_and_no_host_before_is_named()
             && said.contains("no defects;"),
         "{said}"
     );
+    // Nor is the turn's task said to go on by itself, which the hold below
+    // keeps it.
+    assert!(!said.contains("its task continues"), "{said}");
+    assert!(
+        said.contains("where it is held, waits for `oath session resume`"),
+        "{said}"
+    );
     assert!(
         std::fs::read(machine.data().join("host.lock"))
             .unwrap()
@@ -1291,6 +1298,340 @@ fn a_backup_behind_this_build_is_migrated_and_recorded_before_it_is_put_in_place
     };
     assert_eq!(record.backup_schema, behind);
     assert_eq!(record.backup_oath_version, "0.4.10");
+    assert!(
+        !std::fs::read_dir(machine.data())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".restore-")),
+        "nothing staged is left"
+    );
+}
+
+/// Write into the store at `database`, which no host holds, a process
+/// `session`'s root agent started in the session's folder and no host
+/// ended, its recorded sandbox mounting that folder with `access`.
+fn a_process_left_in(
+    database: &Path,
+    session: &str,
+    access: oath_core::sandbox::MountAccess,
+) -> oath_core::ids::ProcessId {
+    use oath_core::event::{DomainEvent, NewEvent, ProcessStarted, StreamRef};
+    use oath_core::process::{CommandLine, Process, ProcessLifecycleClass, ProcessStatus};
+    use oath_core::sandbox::{
+        MountSource, NetworkPolicy, ResourceLimits, Sandbox, SandboxBackendKind, SandboxMount,
+        SandboxSpec, SandboxStatus,
+    };
+    use oath_core::time::Clock as _;
+    let session_id: oath_core::ids::SessionId = session.parse().unwrap();
+    let db = std::sync::Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(database)).unwrap(),
+    );
+    let clock = std::sync::Arc::new(oath_core::time::SystemClock);
+    let writer = oath_store::EventWriter::new(std::sync::Arc::clone(&db), clock.clone(), 16);
+    let reader = db.reader().unwrap();
+    let found = oath_store::repository::session::get(&reader, session_id)
+        .unwrap()
+        .unwrap();
+    let workspace = oath_store::repository::workspace::of_session(&reader, session_id)
+        .unwrap()
+        .expect("the session's folder");
+    assert!(workspace.host_path.is_some(), "a folder on the host");
+    drop(reader);
+    let now = clock.now();
+    let task_id = found.current_task_id.unwrap();
+    let spec = SandboxSpec {
+        landlock: None,
+        secrets: Vec::new(),
+        mounts: vec![SandboxMount {
+            target: "/workspace".into(),
+            source: MountSource::Workspace,
+            host_path: None,
+            access,
+        }],
+        network: NetworkPolicy::Off,
+        limits: ResourceLimits {
+            tasks_max: None,
+            cpu_weight: None,
+            memory_max_bytes: None,
+            memory_swap_max_bytes: None,
+            max_processes: 64,
+            max_open_files: 256,
+            max_file_size_bytes: 1 << 20,
+            core_dump_bytes: 0,
+        },
+        environment: vec!["PATH".into()],
+        syscall_filter: None,
+        path: Vec::new(),
+    };
+    let sandbox = Sandbox {
+        id: writer.ids().next(),
+        backend: SandboxBackendKind::Bubblewrap,
+        workspace_id: Some(workspace.id),
+        task_id: Some(task_id),
+        plugin_instance_id: None,
+        spec_digest: oath_core::artifact::ContentDigest::new(
+            oath_core::artifact::DigestAlgorithm::Blake3,
+            vec![3; 32],
+        )
+        .unwrap(),
+        spec,
+        status: SandboxStatus::Active,
+        created_at: now,
+        ended_at: None,
+    };
+    let process = Process {
+        id: writer.ids().next(),
+        owner_agent_id: found.root_agent_id,
+        task_id: Some(task_id),
+        workspace_id: Some(workspace.id),
+        plugin_instance_id: None,
+        sandbox_id: sandbox.id,
+        operation_id: None,
+        command: CommandLine {
+            program: "watch-tests".into(),
+            args: Vec::new(),
+        },
+        lifecycle_class: ProcessLifecycleClass::Attached,
+        supervisor_backend: None,
+        supervisor_identity: None,
+        status: ProcessStatus::Running,
+        started_at: now,
+        ended_at: None,
+        stdout_artifact_id: None,
+        stderr_artifact_id: None,
+        exit_code: None,
+        limit_reached: None,
+        applied_syscall_filter: None,
+    };
+    let started = DomainEvent::ProcessStarted(ProcessStarted {
+        process_id: process.id,
+        sandbox_id: sandbox.id,
+        backend: sandbox.backend,
+        spec_digest: sandbox.spec_digest.clone(),
+        command: process.command.clone(),
+        lifecycle_class: process.lifecycle_class,
+        operation_id: None,
+        applied_syscall_filter: None,
+    });
+    let id = process.id;
+    writer
+        .commit(
+            NewEvent::builder(StreamRef::task(task_id), now, started)
+                .principal(found.principal_id)
+                .session(session_id)
+                .task(task_id)
+                .agent(found.root_agent_id.unwrap())
+                .workspace(workspace.id)
+                .build(),
+            vec![
+                oath_store::StateMutation::InsertSandbox(Box::new(sandbox)),
+                oath_store::StateMutation::InsertProcess(Box::new(process)),
+            ],
+        )
+        .unwrap();
+    id
+}
+
+// A backup holding a process its host left running, whose recorded sandbox
+// could write the person's folder, is restored with that process a defect, said
+// before any host starts: ending it, the next start walks that folder and sets
+// aside every nested `.git`, `.oath` and repository its launch did not bind,
+// what the person made there since the backup among them. The store is in
+// place, and the command fails, naming where what it replaced is.
+#[test]
+fn a_restored_process_whose_ending_walks_its_folder_is_a_defect_said_before_any_host_starts() {
+    let machine = Machine::new();
+    let session = a_session(&machine, "a watcher in the folder");
+    let process = a_process_left_in(
+        &machine.data().join("state.db"),
+        &session,
+        oath_core::sandbox::MountAccess::ReadWrite,
+    );
+    let backup = machine.path("backup");
+    machine.succeed(&["backup", &backup.display().to_string()]);
+
+    let restored = machine.restore(&[&backup.display().to_string(), "--yes"], "");
+    let said = String::from_utf8_lossy(&restored.stdout);
+    let stderr = String::from_utf8_lossy(&restored.stderr);
+    assert!(!restored.status.success(), "{said}");
+    assert!(
+        said.contains(&format!("defect       process_unended  process {process}")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("could write to {}", machine.repo()))
+            && said.contains("every nested .git, .oath and repository in that folder")
+            && said.contains(
+                "what you made in that folder since the backup is among what is set aside"
+            ),
+        "{said}"
+    );
+    assert!(said.contains("1 defect(s)"), "{said}");
+    assert!(
+        stderr.contains("the restored store is in place and has 1 defect(s)")
+            && stderr.contains(".replaced-"),
+        "{stderr}"
+    );
+    assert!(
+        ledger(&machine.data().join("state.db"))
+            .iter()
+            .any(|e| matches!(e.payload, oath_core::event::DomainEvent::StoreRestored(_))),
+        "the backup is in place"
+    );
+}
+
+// Converse: a process whose recorded sandbox had the folder read-only writes
+// nothing there, so the next start ends it by its record alone, and the restore
+// says so as information.
+#[test]
+fn a_restored_process_with_no_writable_folder_is_information() {
+    let machine = Machine::new();
+    let session = a_session(&machine, "a reader in the folder");
+    let process = a_process_left_in(
+        &machine.data().join("state.db"),
+        &session,
+        oath_core::sandbox::MountAccess::ReadOnly,
+    );
+    let backup = machine.path("backup");
+    machine.succeed(&["backup", &backup.display().to_string()]);
+
+    let restored = machine.restore(&[&backup.display().to_string(), "--yes"], "");
+    let said = String::from_utf8_lossy(&restored.stdout);
+    assert!(
+        restored.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert!(
+        said.contains(&format!("information  process_unended  process {process}"))
+            && said.contains("was never ended; recovery ends it lost")
+            && said.contains("the next host's start settles it")
+            && said.contains("no defects;"),
+        "{said}"
+    );
+    assert!(!said.contains("set aside"), "{said}");
+}
+
+// A restore that fails after its renames, here on a keyring entry it cannot
+// keep again, has said where what it replaced is as soon as it was moved, and
+// its failure says so too.
+#[test]
+fn a_restore_that_fails_after_its_renames_says_where_what_it_replaced_is() {
+    let machine = Machine::new();
+    machine.credentials();
+    machine.a_waiting_session();
+    let backup = machine.path("backup");
+    machine.succeed(&[
+        "backup",
+        &backup.display().to_string(),
+        "--with-credentials",
+    ]);
+    // An entry the backup read from a keyring this machine cannot reach.
+    let keyring = backup.join("credentials/keyring");
+    std::fs::create_dir_all(&keyring).unwrap();
+    std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(keyring.join("anthropic"), "sk-ant-kept-elsewhere").unwrap();
+
+    let failed = machine.restore(
+        &[&backup.display().to_string(), "--with-credentials", "--yes"],
+        "",
+    );
+    let said = String::from_utf8_lossy(&failed.stdout);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{said}");
+    let replaced: Vec<PathBuf> = std::fs::read_dir(machine.dir.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains(".replaced-"))
+        .collect();
+    assert_eq!(replaced.len(), 1, "{replaced:?}");
+    let at = replaced[0].display().to_string();
+    assert!(said.contains(&format!("moved to {at}")), "{said}");
+    assert!(
+        stderr.contains("1 credential(s) could not be restored")
+            && stderr.contains(&format!("what it replaced is at {at}")),
+        "{stderr}"
+    );
+}
+
+// A backup behind this build whose staged migration fails, after its staging
+// has passed, is refused with nothing of the data directory moved, no
+// `store.restored` written anywhere it stays, the record of the host before as
+// it was, and nothing staged left.
+#[test]
+fn a_restore_whose_staged_migration_fails_moves_nothing_and_records_nothing() {
+    let machine = Machine::new();
+    machine.a_waiting_session();
+    let before = files(&machine.data());
+    let record = std::fs::read(machine.data().join("host.lock")).unwrap();
+    assert!(oath_daemon::HostRecord::read(&machine.data()).is_some());
+
+    let backup = machine.path("backup");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let behind = oath_store::migration::target_version() - 1;
+    {
+        let connection = rusqlite::Connection::open(backup.join("state.db")).unwrap();
+        let _: String = connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .unwrap();
+        oath_store::migration::apply_schema_through(
+            &connection,
+            oath_store::migration::Schema::Operational,
+            behind,
+        )
+        .unwrap();
+        // A table the next migration makes, already there: that migration
+        // fails where it is staged, once the staging is whole.
+        let next = oath_store::migration::Schema::Operational
+            .migrations()
+            .last()
+            .unwrap()
+            .sql;
+        let table = next
+            .split("CREATE TABLE ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("the next migration makes a table");
+        connection
+            .execute_batch(&format!("CREATE TABLE {table} (x INTEGER)"))
+            .unwrap();
+    }
+    std::fs::write(
+        backup.join("backup.toml"),
+        format!(
+            "format = 1\noath_version = \"0.4.10\"\ntaken_at = \"2026-10-01T00:00:00Z\"\n\
+             left_out = []\n\n[[stores]]\nname = \"state\"\nfile = \"state.db\"\n\
+             schema = {behind}\n\n[holds]\nartifacts = 0\nartifact_bytes = 0\n\
+             restore_points = false\nrestore_contents = 0\nconfiguration = false\n\
+             credentials = false\nkeyring_entries = 0\n"
+        ),
+    )
+    .unwrap();
+
+    let failed = machine.restore(&[&backup.display().to_string(), "--yes"], "");
+    assert!(
+        !failed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&failed.stdout)
+    );
+    assert_eq!(
+        files(&machine.data()),
+        before,
+        "the data directory as it was"
+    );
+    assert_eq!(
+        std::fs::read(machine.data().join("host.lock")).unwrap(),
+        record,
+        "the record of the host before is kept"
+    );
+    assert!(
+        !ledger(&machine.data().join("state.db"))
+            .iter()
+            .any(|e| matches!(e.payload, oath_core::event::DomainEvent::StoreRestored(_)))
+    );
+    assert!(!moved_aside(&machine));
     assert!(
         !std::fs::read_dir(machine.data())
             .unwrap()

@@ -148,8 +148,9 @@ fn gif(width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// A lossless WebP of noise: a regular picture compresses so well as
-/// WebP that no PNG copy of it is smaller, and the copy would give way.
+/// A lossless WebP of noise, as the `image` crate writes every WebP: its
+/// decoder's memory is not bounded by its header, so it is never decoded
+/// (a lossy one is scaled in `scale`'s tests).
 fn webp(width: u32, height: u32) -> Vec<u8> {
     let mut state = 0x2545_F491u32;
     let noise = image::RgbImage::from_fn(width, height, |_, _| {
@@ -346,14 +347,36 @@ fn an_image_at_or_under_the_native_edge_is_sent_as_its_own_bytes() {
     }
 }
 
-// A JPEG stays a JPEG, and a GIF or a WebP becomes a PNG, lossless; the part's
-// media type is the scaled image's.
+// A JPEG stays a JPEG, and a GIF becomes a PNG, lossless; the part's media type
+// is the scaled image's. A lossless WebP, which the host never decodes, is sent
+// as its own bytes where only the native edge asks for a copy, and withheld
+// with its line where the provider's bound requires one. A lossy WebP becoming
+// a PNG is held by `scale`'s own tests, there being no lossy encoder in the
+// build to write one here.
 #[test]
-fn a_jpeg_is_scaled_as_a_jpeg_and_a_gif_or_a_webp_as_a_png() {
+fn a_jpeg_is_scaled_as_a_jpeg_a_gif_as_a_png_and_a_lossless_webp_sent_as_itself_or_withheld() {
+    let source = webp(800, 400);
+    let request = showing(&[one("image/webp", source.clone())]);
+    let (body, _) = anthropic(Some(400)).render(&request).unwrap();
+    assert_eq!(
+        anthropic_images(&body),
+        vec![("image/webp".to_owned(), source)],
+        "its own bytes"
+    );
+    let mut images: Vec<_> = (0..MANY_IMAGES)
+        .map(|n| one("image/png", png(100 + n as u32, 80)))
+        .collect();
+    images.push(one("image/webp", webp(MANY_IMAGES_SIDE + 100, 60)));
+    let (body, _) = anthropic(None).render(&showing(&images)).unwrap();
+    assert_eq!(
+        anthropic_images(&body).len(),
+        MANY_IMAGES,
+        "withheld past the bound"
+    );
+    assert!(body.to_string().contains("it is a lossless WebP"), "{body}");
     for (media_type, source, sent_as) in [
         ("image/jpeg", jpeg(2_000, 1_000), "image/jpeg"),
         ("image/gif", gif(2_000, 1_000), "image/png"),
-        ("image/webp", webp(800, 400), "image/png"),
     ] {
         let request = showing(&[one(media_type, source)]);
         let (body, _) = anthropic(Some(400)).render(&request).unwrap();
