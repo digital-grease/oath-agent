@@ -134,6 +134,18 @@ jobs:
           python3 scripts/check_model_catalog.py --self-test
           python3 scripts/check_model_catalog.py
 
+      # The licence and notice texts of every crate compiled into `oath`,
+      # which a release's archive carries as THIRD-PARTY-NOTICES.txt: a crate
+      # whose texts cannot be found, or whose licence deny.toml does not
+      # allow, fails here, before a tag can need them. The script reads the
+      # crates' packages from cargo's registry offline, so they are fetched
+      # first.
+      - name: Third-party notices
+        run: |
+          cargo fetch --locked
+          python3 scripts/third_party_notices.py --self-test
+          python3 scripts/third_party_notices.py --check
+
       # The design suite in docs/ is kept out of the repository, so the check
       # runs wherever it is present and is skipped here when it is not.
       - name: Specification conformance

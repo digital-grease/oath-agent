@@ -7,7 +7,7 @@
 default: check
 
 # Everything CI runs, in the order CI runs it.
-check: fmt-check lint deps public-suffix-check model-catalog conformance test schema-check doc
+check: fmt-check lint deps public-suffix-check model-catalog notices conformance test schema-check doc
 
 # Build every crate.
 build:
@@ -74,6 +74,14 @@ public-suffix-check:
 model-catalog:
     python3 scripts/check_model_catalog.py --self-test
     python3 scripts/check_model_catalog.py
+
+# The licence and notice texts of every crate compiled into `oath`, which a
+# release's archive carries as THIRD-PARTY-NOTICES.txt, generated in memory
+# and checked, never written into the tree. Offline: it reads the packages
+# cargo has fetched (`cargo fetch --locked`).
+notices:
+    python3 scripts/third_party_notices.py --self-test
+    python3 scripts/third_party_notices.py --check
 
 # Fetch the public suffix list again and rewrite the vendored file and its
 # record, by hand: nothing fetches it at run time. Review the diff.

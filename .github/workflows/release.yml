@@ -4,7 +4,8 @@
 # of CI's gate first, the same workflow called, then `oath` built with
 # `--release --locked` for x86_64 Linux on the oldest supported Ubuntu
 # runner, so its glibc reaches the most machines; the binary run once; and a
-# GitHub release holding the archive, its SHA-256 and a build provenance
+# GitHub release holding the archive (the binary, the README, the licences
+# and the third-party notices), its SHA-256 and a build provenance
 # attestation. Linux only, since the sandbox is Linux's. Nothing updates an
 # installed oath: a person downloads a release, or builds from a clone.
 
@@ -87,13 +88,27 @@ jobs:
             exit 1
           fi
 
+      # The notices script reads TOML with tomllib, which the runner's own
+      # Python, 3.10, does not have.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The archive holds the binary, the README, the project's two licences
+      # and THIRD-PARTY-NOTICES.txt: the licence and notice texts of every
+      # crate compiled into the binary, generated from Cargo.lock, which
+      # fails the release where one cannot be found. The script reads the
+      # crates' packages from cargo's registry, so every package the
+      # lockfile names is fetched first: the build fetched only its own.
       - name: Package
         run: |
           set -eu
           name="oath-${VERSION}-x86_64-linux"
           mkdir -p "dist/${name}"
           cp "target/${TARGET}/release/oath" "dist/${name}/oath"
-          cp README.md "dist/${name}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${name}/"
+          cargo fetch --locked
+          python3 scripts/third_party_notices.py --out "dist/${name}/THIRD-PARTY-NOTICES.txt"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS)
           cat dist/SHA256SUMS

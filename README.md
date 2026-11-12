@@ -745,4 +745,24 @@ docs/      the architecture and design suite
 
 ## Licence
 
-MIT OR Apache-2.0.
+Licensed under either of
+
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)), or
+- the MIT license ([LICENSE-MIT](LICENSE-MIT)),
+
+at your option.
+
+One file has a licence of its own. The public suffix list,
+`crates/core/src/public_suffix/public_suffix_list.dat`, is vendored unchanged
+from <https://publicsuffix.org/list/> and compiled into every `oath` binary. It
+is under the Mozilla Public License, v. 2.0, as its header says. That file in
+this repository is its source form, and `public_suffix_list.toml` beside it
+records its version and where it came from.
+
+A release archive also carries `THIRD-PARTY-NOTICES.txt`, the licence and
+notice texts of every crate compiled into `oath`, generated from `Cargo.lock`
+by `scripts/third_party_notices.py` and checked in CI.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

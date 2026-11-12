@@ -1,0 +1,23 @@
+# Standard licence texts, for a crate compiled into `oath` whose package
+# ships no licence file of its own: `scripts/third_party_notices.py` gives
+# such a crate the text kept here for each licence its declared expression
+# allows, beside the authors its manifest names, since a standard text names
+# no holder. Each `[[text]]` names one file in this directory, the licence
+# it is the text of (an SPDX identifier, as deny.toml's `allow` spells it),
+# where it was taken from, and its SHA-256, which `--check` holds the file
+# to. A licence a crate needs and no file here keeps fails the check, naming
+# the crate; add its text here, with its source.
+
+[[text]]
+licence = "Apache-2.0"
+file = "Apache-2.0.txt"
+source = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+taken = "2026-11-11, offline, from the LICENSE-APACHE that ctutils 0.4.7's crates.io package ships, unchanged"
+sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[[text]]
+licence = "MIT"
+file = "MIT.txt"
+source = "https://spdx.org/licenses/MIT.html"
+taken = "2026-11-11, from this repository's LICENSE-MIT, its copyright line replaced by the SPDX template's placeholder, the terms unchanged"
+sha256 = "24f09d6d1dc1534b8efcaca939ddec1969cac255471aae25d299ab8e81ada29f"
