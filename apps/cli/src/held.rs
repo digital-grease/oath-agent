@@ -101,6 +101,7 @@ mod tests {
             reason: oath_protocol::dto::ContinuationHeldReason::DownTooLong,
             down_seconds: Some(3 * 3600 + 12 * 60),
             in_a_row: 1,
+            backup_taken_at: None,
         });
         let plain = SessionSummary {
             held: None,
@@ -116,6 +117,45 @@ mod tests {
             vec![
                 "held      4f2a1c9b waits for you: the host was down 3 h 12 min, longer than an \
                  hour; `oath session resume 4f2a1c9b` continues it"
+                    .to_owned()
+            ]
+        );
+    }
+
+    // A task held because the store was restored is listed saying so, naming
+    // the backup by when it was taken, and the command that continues it.
+    #[test]
+    fn a_task_held_by_a_restore_is_listed_naming_the_backup_and_how_to_continue_it() {
+        let at = oath_core::time::Timestamp::UNIX_EPOCH;
+        let session = SessionSummary {
+            session_id: "session_01920000-0000-7000-8000-00004f2a1c9b"
+                .parse()
+                .unwrap(),
+            principal_id: oath_core::principal::LOCAL_USER,
+            status: oath_protocol::dto::SessionState::Active,
+            forked_from: None,
+            forked_at: None,
+            created_at: at,
+            updated_at: at,
+            workspace: None,
+            objective: None,
+            unreadable: None,
+            held: Some(oath_protocol::dto::HeldTask {
+                task_id: oath_core::ids::TaskId::generate(),
+                turn_id: oath_core::ids::TurnId::generate(),
+                reason: oath_protocol::dto::ContinuationHeldReason::Restored,
+                down_seconds: None,
+                in_a_row: 1,
+                backup_taken_at: Some(
+                    oath_core::time::Timestamp::parse_rfc3339("2026-11-01T09:30:00Z").unwrap(),
+                ),
+            }),
+        };
+        assert_eq!(
+            lines(&held(vec![session])),
+            vec![
+                "held      4f2a1c9b waits for you: the store was restored from a backup taken \
+                 2026-11-01 09:30 UTC; `oath session resume 4f2a1c9b` continues it"
                     .to_owned()
             ]
         );

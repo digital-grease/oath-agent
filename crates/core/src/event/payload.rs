@@ -3216,6 +3216,12 @@ pub struct TaskContinuationHeld {
     /// How many of its latest turns were interrupted in a row, this one
     /// among them.
     pub in_a_row: u32,
+    /// When the backup the store was restored from was taken, as the
+    /// `store.restored` its interrupted turn began before says: present
+    /// exactly when `reason` is `RESTORED`, so a person is told which backup.
+    /// Additive, and absent on every hold recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_taken_at: Option<Timestamp>,
 }
 
 impl From<&crate::task::TaskTaint> for TaskTainted {
@@ -3700,6 +3706,58 @@ pub struct RestorePointsExpired {
     pub bytes: u64,
 }
 
+/// A person's `oath restore` put a backup's store in place. Display form
+/// `StoreRestored`.
+///
+/// On the `SYSTEM` stream with no principal, appended to the staged store
+/// before any rename puts it in place, so a store in place after a restore
+/// always holds it, and every event the backup held precedes it in the
+/// ledger's order, whatever the clocks of the two machines said. A daemon
+/// at its start holds `RESTORED` every task whose latest interrupted turn
+/// began before the latest one. Its payload is the backup's manifest's
+/// account of itself, never a path. Withheld from clients, as
+/// `recovery.started` is: it describes the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct StoreRestored {
+    /// When the backup was taken, as its manifest says.
+    pub backup_taken_at: Timestamp,
+    /// The version of oath that took it, as its manifest says, kept to
+    /// [`Self::VERSION_CHARS`] characters, none a control character.
+    pub backup_oath_version: String,
+    /// The schema the backup's state store was taken at.
+    pub backup_schema: i64,
+    /// Whether the restore was asked to put back the credentials the
+    /// backup holds (`--with-credentials`).
+    pub with_credentials: bool,
+}
+
+impl StoreRestored {
+    /// The most characters of the backup's version an event keeps.
+    ///
+    /// **Provisional**: a version is a few dozen characters at most; a
+    /// manifest is a person's file, and one that names more is cut rather
+    /// than trusted to be small.
+    pub const VERSION_CHARS: usize = 64;
+
+    /// The record of a restore of the backup `taken_at` by oath `version`,
+    /// its state store at `schema`: the version's control characters
+    /// dropped and the rest kept to [`Self::VERSION_CHARS`].
+    #[must_use]
+    pub fn new(taken_at: Timestamp, version: &str, schema: i64, with_credentials: bool) -> Self {
+        Self {
+            backup_taken_at: taken_at,
+            backup_oath_version: version
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(Self::VERSION_CHARS)
+                .collect(),
+            backup_schema: schema,
+            with_credentials,
+        }
+    }
+}
+
 /// A name as a kernel listing keeps it: at most
 /// [`KernelSnapshotCreated::NAME_CHARS`] characters.
 fn listed_name(name: &str) -> String {
@@ -3947,6 +4005,9 @@ pub enum DomainEvent {
     /// See [`TaskContinuationHeld`].
     #[serde(rename = "task.continuation.held")]
     TaskContinuationHeld(TaskContinuationHeld),
+    /// See [`StoreRestored`].
+    #[serde(rename = "store.restored")]
+    StoreRestored(StoreRestored),
     /// See [`WorkspaceInstructionAccepted`].
     #[serde(rename = "workspace.instruction.accepted")]
     WorkspaceInstructionAccepted(WorkspaceInstructionAccepted),
@@ -4313,6 +4374,7 @@ impl DomainEvent {
             Self::IntegrationSignedOut(_) => "integration.signed_out",
             Self::TaskTainted(_) => "task.tainted",
             Self::TaskContinuationHeld(_) => "task.continuation.held",
+            Self::StoreRestored(_) => "store.restored",
             Self::WorkspaceInstructionAccepted(_) => "workspace.instruction.accepted",
             Self::WorkspaceInstructionChanged(_) => "workspace.instruction.changed",
             Self::IntegrationSignInRequested(_) => "integration.sign_in.requested",
@@ -5447,7 +5509,14 @@ mod tests {
                 reason: crate::session::ContinuationHeldReason::DownTooLong,
                 down_seconds: Some(11_520),
                 in_a_row: 1,
+                backup_taken_at: None,
             }),
+            DomainEvent::StoreRestored(StoreRestored::new(
+                Timestamp::UNIX_EPOCH,
+                "0.4.11",
+                46,
+                false,
+            )),
             DomainEvent::WorkspaceInstructionAccepted(WorkspaceInstructionAccepted {
                 workspace_id: WorkspaceId::generate(),
                 path: "docs/AGENTS.md".into(),
@@ -5994,11 +6063,12 @@ mod tests {
                 DomainEvent::RestoreRolledBack(_) => 151,
                 DomainEvent::RestorePointsExpired(_) => 152,
                 DomainEvent::TaskContinuationHeld(_) => 153,
+                DomainEvent::StoreRestored(_) => 154,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 154);
+        assert_eq!(listed.len(), 155);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -6241,8 +6311,8 @@ mod tests {
         // changed; held sign-in, its decline and the collection; tools accepted
         // and an account changed; restore point taken, closed and expired, and
         // a restore started, completed and rolled back; task held for its
-        // person.
-        assert_eq!(all_variants().len(), 154);
+        // person; restore of the store from a backup.
+        assert_eq!(all_variants().len(), 155);
     }
 
     #[test]
@@ -6460,6 +6530,7 @@ mod tests {
                 "session.user_message.received",
                 "skill.activated",
                 "skill.reference.loaded",
+                "store.restored",
                 "task.continuation.held",
                 "task.created",
                 "task.deliverable.produced",
@@ -6547,6 +6618,9 @@ mod tests {
                         // The collection at start of the artifacts nothing
                         // references, an act on artifacts as such.
                         | "artifact"
+                        // A person's restore of the whole store from a backup,
+                        // an act on the store as such.
+                        | "store"
                 ),
                 "unexpected namespace {:?}",
                 ty.namespace()
@@ -7145,6 +7219,7 @@ mod tests {
             reason: crate::session::ContinuationHeldReason::InterruptedRepeatedly,
             down_seconds: None,
             in_a_row: 3,
+            backup_taken_at: None,
         };
         let wire = serde_json::to_value(&held).unwrap();
         assert_eq!(wire["reason"], "INTERRUPTED_REPEATEDLY");
@@ -7156,5 +7231,47 @@ mod tests {
         let event = DomainEvent::TaskContinuationHeld(held);
         assert_eq!(event.type_name(), "task.continuation.held");
         assert!(event.referenced_artifacts().is_empty());
+    }
+
+    // A restore's record names the backup by its manifest's account alone, its
+    // version a person's file's words kept short and free of control
+    // characters; a hold recorded before the milestone reads back with no
+    // backup's time.
+    #[test]
+    fn a_restores_record_keeps_the_backups_version_bounded_and_a_hold_names_its_backup() {
+        let taken = Timestamp::parse_rfc3339("2026-11-01T09:30:00Z").unwrap();
+        let restored =
+            StoreRestored::new(taken, &format!("0.4\u{1b}[2J{}", "9".repeat(500)), 45, true);
+        assert!(!restored.backup_oath_version.contains('\u{1b}'));
+        assert!(restored.backup_oath_version.starts_with("0.4[2J"));
+        assert_eq!(
+            restored.backup_oath_version.chars().count(),
+            StoreRestored::VERSION_CHARS
+        );
+        let event = DomainEvent::StoreRestored(restored.clone());
+        assert_eq!(event.type_name(), "store.restored");
+        assert!(event.referenced_artifacts().is_empty());
+        assert_eq!(
+            serde_json::from_value::<StoreRestored>(serde_json::to_value(&restored).unwrap())
+                .unwrap(),
+            restored
+        );
+        let older = serde_json::json!({
+            "task_id": crate::ids::TaskId::generate(),
+            "turn_id": TurnId::generate(),
+            "reason": "DOWN_TOO_LONG",
+            "in_a_row": 1,
+        });
+        let held: TaskContinuationHeld = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(held.backup_taken_at, None);
+        assert_eq!(serde_json::to_value(&held).unwrap(), older);
+        let named = TaskContinuationHeld {
+            reason: crate::session::ContinuationHeldReason::Restored,
+            backup_taken_at: Some(taken),
+            ..held
+        };
+        let wire = serde_json::to_value(&named).unwrap();
+        assert_eq!(wire["reason"], "RESTORED");
+        assert_eq!(wire["backup_taken_at"], serde_json::json!(taken));
     }
 }

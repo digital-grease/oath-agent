@@ -350,6 +350,17 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "backup_taken_at": {
+          "description": "When the backup the store was restored from was taken, for a task held\n`RESTORED`. Additive, and absent for every other hold.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -381,6 +392,11 @@
           "description": "Its latest turns were interrupted three times in a row.",
           "type": "string",
           "const": "INTERRUPTED_REPEATEDLY"
+        },
+        {
+          "description": "Its interrupted turn began before the store was restored from a backup.",
+          "type": "string",
+          "const": "RESTORED"
         }
       ]
     },

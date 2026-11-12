@@ -5686,6 +5686,79 @@ fn a_task_whose_child_waited_on_its_interrupted_root_is_held_after_two_hours() {
     );
 }
 
+// A backup taken while a root answered a child's question, its host killed in a
+// model call, restored at once and a daemon started within the minute: the
+// restore's check says the running turn and the started call are its next
+// start's to settle, not defects; the daemon moves neither the child nor the
+// root, and holds the task `RESTORED`, naming the backup's time, as a root's
+// own interruption is held.
+#[test]
+fn a_task_whose_child_waited_on_its_interrupted_root_is_held_once_restored() {
+    let probe = Lab::new();
+    let root = root_of(&probe, probe.session()).to_string();
+    let ask = call(
+        "agents.message",
+        json!({ "to": root, "type": "QUESTION", "body": "which file should I read?",
+                "await_answer": true }),
+    );
+    let scenario = |lab: &Lab, _: &Names| {
+        let session = lab.session();
+        lab.prompt(
+            session,
+            &[explore(), join(), ask.clone()],
+            Some("inference.calling#4"),
+        );
+    };
+    let learn = |lab: &Lab, names: &Names| {
+        let mut learned = names.clone();
+        if let Some((child, _)) = children(lab, the_session(lab)).first() {
+            learned.insert("child task", child.task_id.to_string());
+        }
+        learned
+    };
+    let (lab, names) = settle(
+        Names::from([("child task", placeholder("task", 1))]),
+        scenario,
+        learn,
+    );
+    let session = the_session(&lab);
+    let (child, _) = children(&lab, session).remove(0);
+    let before = lab.turns(session);
+    let backup = lab.dir.path().join("backup");
+    let at = backup.display().to_string();
+    lab.succeed(&["backup", &at]);
+    let restored = lab.succeed(&["restore", &at, "--yes"]);
+    assert!(
+        restored.contains("information  turn_running")
+            && restored.contains("information  invocation_started")
+            && restored.contains("no defects;"),
+        "{restored}"
+    );
+    {
+        let _daemon = lab.daemon(&[
+            complete(&names["child task"], 2, found_add()),
+            answer("found it"),
+            answer("should not be asked"),
+        ]);
+        until("the daemon holds the task", || !lab.holds().is_empty());
+    }
+    let holds = lab.holds();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(
+        holds[0].reason,
+        oath_core::session::ContinuationHeldReason::Restored
+    );
+    assert!(holds[0].backup_taken_at.is_some());
+    let after = lab.turns(session);
+    assert_eq!(after.len(), before.len(), "nothing moved: {after:?}");
+    assert!(
+        after
+            .iter()
+            .any(|turn| turn.agent_id == Some(child.id) && turn.status == TurnStatus::Waiting),
+        "the child still waits: {after:?}"
+    );
+}
+
 // An in-process command takes the host lock as a daemon does, reading the
 // record it holds before writing its own, and its recovery keeps that record's
 // heartbeat as the dead host's last sign of life where it is later than the
@@ -8742,6 +8815,57 @@ fn a_host_killed_between_two_migrations_leaves_the_store_at_a_boundary_and_its_c
         target
     );
     assert_eq!(copies_whole(&lab), vec![target - 2, target - 1]);
+}
+
+// `restore.recorded`: a backup taken within the minute of a turn its host left
+// running, restored by a restore killed after its stores are in place and
+// before it cuts the host lock's record, which still names the host that ran
+// here a moment ago; a daemon then started holds the task `RESTORED`,
+// continuing nothing, since the restore's record decides the hold and not the
+// record's heartbeat.
+#[test]
+fn a_restore_killed_before_it_clears_the_host_record_still_holds_the_restored_task() {
+    let lab = Lab::new();
+    let session = lab.session();
+    lab.prompt(
+        session,
+        &[touch_sent(), answer("done")],
+        Some("turn.operation_started"),
+    );
+    let backup = lab.dir.path().join("backup");
+    let at = backup.display().to_string();
+    lab.succeed(&["backup", &at]);
+    // Another host runs and stops, leaving its record.
+    lab.succeed(&["session", "list"]);
+    let before = oath_daemon_record(&lab);
+    lab.crash("restore.recorded", &["restore", &at, "--yes"]);
+    assert_eq!(
+        oath_daemon_record(&lab),
+        before,
+        "the record of the host before"
+    );
+    assert!(
+        lab.events()
+            .iter()
+            .any(|event| matches!(event.payload, DomainEvent::StoreRestored(_))),
+        "the restored store holds its record"
+    );
+    {
+        let _daemon = lab.daemon(&[answer("should not be asked")]);
+        until("the daemon holds the task", || !lab.holds().is_empty());
+    }
+    let holds = lab.holds();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(
+        holds[0].reason,
+        oath_core::session::ContinuationHeldReason::Restored
+    );
+    assert!(holds[0].backup_taken_at.is_some());
+    assert_eq!(lab.turns(session).len(), 1, "nothing continued it");
+    assert_eq!(
+        lab.outcome(first_turn(&lab, session).id),
+        LoopOutcome::Interrupted
+    );
 }
 
 // `backup.stores_copied`: a backup killed after its stores' copies and before

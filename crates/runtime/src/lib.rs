@@ -396,6 +396,11 @@
 //! status` while nothing has moved the task. [`host_clock`] is the clock a host binary keeps time by, which only a
 //! fault-injection build moves.
 //!
+//! A task whose latest interrupted turn began before the latest `store.restored` in the ledger, by the ledger's order
+//! and not a clock's ([`interruption::restored_before`]), is held `RESTORED` before the count and the hour are read,
+//! naming the backup's time; and the last sign of life recovery reads passes by a restore's own event, so the
+//! restored store's host is judged by the backup's latest event.
+//!
 //! # Restore points
 //!
 //! Every root turn of a host built for a person takes a restore point at each span of its work in its folder

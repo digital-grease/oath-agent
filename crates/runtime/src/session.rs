@@ -1496,6 +1496,13 @@ impl InProcessSessionRuntime {
                     .objective
             }
         };
+        // Whether its latest turn began before the store was restored from
+        // a backup, by the ledger's order.
+        let restored_from = crate::interruption::restored_before(
+            &events,
+            ended.turn_id,
+            crate::interruption::latest_restore(&self.events)?,
+        );
         Ok(Some(Interruption {
             task_id,
             turn_id: ended.turn_id,
@@ -1506,6 +1513,7 @@ impl InProcessSessionRuntime {
                 .ending
                 .as_ref()
                 .and_then(|ending| ending.host_last_alive_at),
+            restored_from,
             instruction,
         }))
     }
@@ -5671,7 +5679,15 @@ impl InProcessSessionRuntime {
         // By the rule a daemon continues the root's task: a task it holds for
         // its person is not moved here either, and is recorded held, as a
         // root's is, so its person is told.
-        match crate::interruption::continuation_of(&run, self.started_at) {
+        let restored_from = match run.last().map(|last| &last.payload) {
+            Some(DomainEvent::TurnCompleted(ended)) => crate::interruption::restored_before(
+                &events,
+                ended.turn_id,
+                crate::interruption::latest_restore(&self.events)?,
+            ),
+            _ => None,
+        };
+        match crate::interruption::continuation_of(&run, self.started_at, restored_from.is_some()) {
             crate::interruption::Continuation::ByItself => Ok(true),
             crate::interruption::Continuation::Held {
                 reason,
@@ -5691,6 +5707,9 @@ impl InProcessSessionRuntime {
                         reason,
                         down_seconds,
                         in_a_row: u32::try_from(run.len()).unwrap_or(u32::MAX),
+                        backup_taken_at: restored_from.filter(|_| {
+                            reason == oath_core::session::ContinuationHeldReason::Restored
+                        }),
                     },
                     last.id,
                 )?;

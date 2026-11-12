@@ -397,6 +397,11 @@ impl Adapter {
                 ),
             });
         }
+        // A task its daemon held for its person says why, and how it is
+        // continued.
+        if let Some(held) = &first.session.held {
+            notices.push(held_notice(session_id, held));
+        }
         let snapshot = if load {
             self.attach(&client, session_id, cwd, Some(EventCursor::BEGINNING), true)
                 .await?
@@ -2405,9 +2410,48 @@ fn folder_gone(cwd: &Path) -> RpcError {
     ))
 }
 
+/// Why a daemon held a session's task for its person, in the editor's
+/// words: the store restored from a backup, named by when it was taken; its
+/// host down an hour or more; or its turns interrupted too many times in a row.
+fn held_words(held: &oath_protocol::dto::HeldTask) -> String {
+    use oath_protocol::dto::ContinuationHeldReason as Reason;
+    match held.reason {
+        Reason::Restored => match held.backup_taken_at {
+            Some(taken) => {
+                let text = taken.to_rfc3339();
+                format!(
+                    "the store was restored from a backup taken {} UTC",
+                    text.get(..16).unwrap_or(&text).replacen('T', " ", 1)
+                )
+            }
+            None => "the store was restored from a backup".to_owned(),
+        },
+        Reason::DownTooLong => "its host was down for an hour or more".to_owned(),
+        Reason::InterruptedRepeatedly => format!(
+            "its last {} turns were each interrupted, so it is not continued by itself",
+            held.in_a_row
+        ),
+    }
+}
+
+/// What the editor is told of a session it reopens whose task a daemon
+/// held: why it waits, and how it is continued, the editor offering no
+/// resume of its own.
+fn held_notice(session_id: SessionId, held: &oath_protocol::dto::HeldTask) -> Notice {
+    Notice {
+        severity: "warning",
+        title: format!("This session's task waits for you: {}", held_words(held)),
+        description: Some(format!(
+            "Nothing continued it by itself. `oath session resume {}` in a terminal continues \
+             it; a prompt sent here goes on from it with your words.",
+            oath_core::ids::short_form(&session_id)
+        )),
+    }
+}
+
 /// A session's title in the editor's list: its objective, which is its
 /// title, marked when its folder no longer exists or its records cannot be
-/// read.
+/// read, or its task waits for its person.
 fn listed_title(summary: &oath_protocol::dto::SessionSummary) -> Option<String> {
     let mut title = summary
         .objective
@@ -2431,6 +2475,9 @@ fn listed_title(summary: &oath_protocol::dto::SessionSummary) -> Option<String> 
         .is_some_and(|folder| !Path::new(folder).is_dir())
     {
         mark("its folder no longer exists".to_owned());
+    }
+    if let Some(held) = &summary.held {
+        mark(format!("waiting for you: {}", held_words(held)));
     }
     title
 }
@@ -2671,9 +2718,45 @@ mod tests {
         );
         let bare = oath_protocol::dto::SessionSummary {
             objective: None,
-            ..summary
+            ..summary.clone()
         };
         assert_eq!(listed_title(&bare), None);
+        // One whose task is held because the store was restored says so, naming
+        // the backup's time.
+        let held = oath_protocol::dto::HeldTask {
+            task_id: oath_core::ids::TaskId::generate(),
+            turn_id: oath_core::ids::TurnId::generate(),
+            reason: oath_protocol::dto::ContinuationHeldReason::Restored,
+            down_seconds: None,
+            in_a_row: 1,
+            backup_taken_at: Some(Timestamp::parse_rfc3339("2026-11-01T09:30:41Z").unwrap()),
+        };
+        let restored = oath_protocol::dto::SessionSummary {
+            objective: Some("fix the parser".to_owned()),
+            held: Some(held.clone()),
+            ..summary.clone()
+        };
+        assert_eq!(
+            listed_title(&restored).as_deref(),
+            Some(
+                "fix the parser (waiting for you: the store was restored from a backup taken \
+                 2026-11-01 09:30 UTC)"
+            )
+        );
+        let notice = held_notice(summary.session_id, &held);
+        assert_eq!(
+            notice.title,
+            "This session's task waits for you: the store was restored from a backup taken \
+             2026-11-01 09:30 UTC"
+        );
+        let short = oath_core::ids::short_form(&summary.session_id).to_string();
+        assert!(
+            notice
+                .description
+                .as_deref()
+                .is_some_and(|said| said.contains(&format!("`oath session resume {short}`"))),
+            "{notice:?}"
+        );
     }
 
     // The refusal of a prompt where the folder is gone names the folder and

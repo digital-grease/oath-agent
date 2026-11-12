@@ -99,7 +99,11 @@ continue that task by itself when it starts again: the intent may be stale,
 so the task waits for you. `oath status`, `oath session list` and the shell
 say so, and why ("the host was down 3 h 12 min, longer than an hour").
 `:resume` in the shell, or `oath session resume <session>`, continues it.
-A daemon that was down for less than an hour continues the task by itself.
+A daemon that was down for less than an hour continues the task by itself,
+unless the store was restored from a backup since the turn began: then the
+task waits for you however long the daemon was down ("the store was restored
+from a backup taken 2026-11-10 14:02 UTC"), and continues the same way
+([Data](data.md#backup-and-restore)).
 
 ## Nothing is configured
 

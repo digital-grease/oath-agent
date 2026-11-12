@@ -706,13 +706,21 @@ pub enum ContinuationHeldReason {
     DownTooLong,
     /// Its latest turns were interrupted three times in a row (rule).
     InterruptedRepeatedly,
+    /// Its interrupted turn began before the store was restored from a
+    /// backup: the person went back on purpose, and what the turn acted on
+    /// has moved. Judged before the count and the hour.
+    Restored,
 }
 
 impl ContinuationHeldReason {
     /// Every member, for exhaustive vocabulary checks.
     #[must_use]
     pub const fn all() -> &'static [Self] {
-        &[Self::DownTooLong, Self::InterruptedRepeatedly]
+        &[
+            Self::DownTooLong,
+            Self::InterruptedRepeatedly,
+            Self::Restored,
+        ]
     }
 }
 
@@ -1200,6 +1208,7 @@ mod tests {
                 ContinuationHeldReason::InterruptedRepeatedly,
                 "INTERRUPTED_REPEATEDLY",
             ),
+            (ContinuationHeldReason::Restored, "RESTORED"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), spelled);
             assert_eq!(

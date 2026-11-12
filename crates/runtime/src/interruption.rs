@@ -20,11 +20,18 @@
 //! it records once as `task.continuation.held`, which the listing, the snapshot
 //! and `oath status` read back ([`held_now`]) while nothing has moved the task
 //! since.
+//!
+//! A task whose latest interrupted turn began before the latest
+//! `store.restored` is held `RESTORED`, before the count and the hour are read:
+//! a restore is its person going back on purpose, and what the turn acted on
+//! has moved since the backup. "Before" is the ledger's order
+//! ([`restored_before`]), never a clock's, so the clocks of the machine that
+//! took the backup and the one that restored it decide nothing.
 
 use oath_cognition::context::FragmentSource;
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
 use oath_core::event::TaskContinuationHeld;
-use oath_core::event::{DomainEvent, EventEnvelope};
+use oath_core::event::{DomainEvent, EventEnvelope, GlobalSeq};
 use oath_core::ids::{EventId, OperationId, SessionId, TaskId, TurnId};
 use oath_core::operation::OperationStatus;
 use oath_core::session::{ContinuationHeldReason, LoopOutcome, SessionStatus, TurnStatus};
@@ -74,6 +81,10 @@ pub struct Interruption {
     /// interruption recorded it; `None` for one recorded, or by a host that
     /// could read none.
     pub host_last_alive_at: Option<Timestamp>,
+    /// When the backup was taken that the store was restored from, where
+    /// the latest turn began before the latest `store.restored`
+    /// ([`restored_before`]); `None` otherwise.
+    pub restored_from: Option<Timestamp>,
     /// What the interrupted turns were answering, which the continuing turn
     /// answers too.
     pub instruction: String,
@@ -102,15 +113,23 @@ impl Interruption {
     /// the interruption's recorded time and not from the recovery's, since an
     /// in-process command may have recovered the store long before; and holds
     /// it otherwise. One whose time was never recorded is held as down too
-    /// long, its time unknown: the reading that waits.
+    /// long, its time unknown: the reading that waits. One whose latest turn
+    /// began before the store was restored is held `RESTORED`, whatever the
+    /// count and the hour.
     #[must_use]
     pub fn continuation(&self, started: Timestamp) -> Continuation {
-        rule(self.in_a_row, self.host_last_alive_at, started)
+        rule(
+            self.in_a_row,
+            self.host_last_alive_at,
+            started,
+            self.restored_from.is_some(),
+        )
     }
 
-    /// The record of its hold, as `task.continuation.held` carries it.
+    /// The record of its hold, as `task.continuation.held` carries it: the
+    /// backup's time beside a `RESTORED` hold alone.
     #[must_use]
-    pub const fn held(
+    pub fn held(
         &self,
         reason: ContinuationHeldReason,
         down_seconds: Option<u64>,
@@ -121,8 +140,65 @@ impl Interruption {
             reason,
             down_seconds,
             in_a_row: self.in_a_row,
+            backup_taken_at: self
+                .restored_from
+                .filter(|_| reason == ContinuationHeldReason::Restored),
         }
     }
+}
+
+/// The latest `store.restored` in the ledger: its position and when the
+/// backup it put in place was taken. `None` for a store no restore put in
+/// place.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn latest_restore(
+    events: &dyn oath_store::EventStore,
+) -> RuntimeResult<Option<(GlobalSeq, Timestamp)>> {
+    Ok(events
+        .read(&oath_store::EventQuery {
+            stream: Some(oath_core::event::StreamRef::system()),
+            event_type: oath_core::event::EventType::new(RESTORED_EVENT).ok(),
+            ..oath_store::EventQuery::default()
+        })?
+        .into_iter()
+        .rev()
+        .find_map(|event| match event.payload {
+            DomainEvent::StoreRestored(restored) => {
+                Some((event.global_seq, restored.backup_taken_at))
+            }
+            _ => None,
+        }))
+}
+
+/// `store.restored`'s durable identifier.
+const RESTORED_EVENT: &str = "store.restored";
+
+/// When the backup was taken that the store was restored from, if `turn`
+/// began before `restore`, the latest `store.restored`
+/// ([`latest_restore`]): its `turn.started` in `events`, its session's
+/// ledger, at an earlier position. The ledger's order, not a clock's: every
+/// event a restored store holds precedes the restore's, whatever the two
+/// machines' clocks said, and every turn begun after the restore follows it. A
+/// turn whose start the ledger does not show is judged as begun before, the
+/// reading that waits for the person. `None` where no restore was recorded, or
+/// the turn began after it.
+#[must_use]
+pub fn restored_before(
+    events: &[EventEnvelope],
+    turn: TurnId,
+    restore: Option<(GlobalSeq, Timestamp)>,
+) -> Option<Timestamp> {
+    let (restored_at, taken_at) = restore?;
+    let began = events.iter().find_map(|event| match &event.payload {
+        DomainEvent::TurnStarted(started) if started.turn_id == turn => Some(event.global_seq),
+        _ => None,
+    });
+    began
+        .is_none_or(|began| began < restored_at)
+        .then_some(taken_at)
 }
 
 /// What a daemon starting at `started` does with a task whose latest turns
@@ -130,8 +206,10 @@ impl Interruption {
 /// of [`Interruption::continuation`], read from the run's own records, for
 /// a session whose task cannot be judged an [`Interruption`] yet, its child
 /// still waiting on the interrupted root. A run of none is held.
+/// `restored` is whether the run's latest turn began before the store was
+/// restored ([`restored_before`]).
 #[must_use]
-pub fn continuation_of(run: &[&EventEnvelope], started: Timestamp) -> Continuation {
+pub fn continuation_of(run: &[&EventEnvelope], started: Timestamp, restored: bool) -> Continuation {
     let alive = run.last().and_then(|event| match &event.payload {
         DomainEvent::TurnCompleted(ended) => ended
             .ending
@@ -143,14 +221,27 @@ pub fn continuation_of(run: &[&EventEnvelope], started: Timestamp) -> Continuati
         u32::try_from(run.len()).unwrap_or(u32::MAX).max(1),
         alive,
         started,
+        restored,
     )
 }
 
-/// The rule itself: below [`AUTOMATIC_LIMIT`] in a row and down for under
-/// [`CONTINUE_WITHIN`], or held, and why.
-fn rule(in_a_row: u32, alive: Option<Timestamp>, started: Timestamp) -> Continuation {
+/// The rule itself: held `RESTORED` where its latest turn began before the
+/// store was restored, judged first; else below [`AUTOMATIC_LIMIT`] in a row
+/// and down for under [`CONTINUE_WITHIN`], or held, and why.
+fn rule(
+    in_a_row: u32,
+    alive: Option<Timestamp>,
+    started: Timestamp,
+    restored: bool,
+) -> Continuation {
     let down = alive.map(|alive| started.saturating_duration_since(alive));
     let down_seconds = down.map(|down| down.as_secs());
+    if restored {
+        return Continuation::Held {
+            reason: ContinuationHeldReason::Restored,
+            down_seconds,
+        };
+    }
     if in_a_row >= AUTOMATIC_LIMIT {
         return Continuation::Held {
             reason: ContinuationHeldReason::InterruptedRepeatedly,
@@ -525,7 +616,7 @@ mod tests {
             .unwrap()
         };
         let down = |in_a_row: u32, alive: Option<i64>, started: i64| {
-            rule(in_a_row, alive.map(at), at(started))
+            rule(in_a_row, alive.map(at), at(started), false)
         };
         let held = |reason, down_seconds| Continuation::Held {
             reason,
@@ -551,5 +642,77 @@ mod tests {
             held(ContinuationHeldReason::InterruptedRepeatedly, Some(5))
         );
         assert_eq!(down(1, Some(30), 0), Continuation::ByItself);
+    }
+
+    // A task whose latest turn began before the store was restored is held
+    // `RESTORED`, before the count and the hour: within a minute of its host's
+    // last sign of life, below the count, and at three in a row alike, its time
+    // down still recorded where known.
+    #[test]
+    fn a_task_restored_mid_turn_is_held_before_the_count_and_the_hour() {
+        let at = |seconds: i64| {
+            Timestamp::from_unix_nanos(
+                1_800_000_000_000_000_000 + i128::from(seconds) * 1_000_000_000,
+            )
+            .unwrap()
+        };
+        let held = |down_seconds| Continuation::Held {
+            reason: ContinuationHeldReason::Restored,
+            down_seconds,
+        };
+        assert_eq!(rule(1, Some(at(0)), at(30), true), held(Some(30)));
+        assert_eq!(rule(1, None, at(30), true), held(None));
+        assert_eq!(
+            rule(AUTOMATIC_LIMIT, Some(at(0)), at(5), true),
+            held(Some(5))
+        );
+        assert_eq!(rule(1, Some(at(0)), at(30), false), Continuation::ByItself);
+    }
+
+    // "before the restore" is the ledger's order. A turn that began at a
+    // position before the latest `store.restored` was restored though its clock
+    // read a day after the backup was taken; one that began after it was not
+    // though its clock read a day before; one whose start the ledger does not
+    // show is judged as before; and with no restore recorded, nothing is.
+    #[test]
+    fn a_turn_is_restored_by_the_ledgers_order_whatever_the_clocks_said() {
+        use oath_core::event::{StreamRef, TurnStarted};
+        let session = SessionId::generate();
+        let started = |seq: u64, turn: TurnId, at: Timestamp| EventEnvelope {
+            id: EventId::generate(),
+            global_seq: GlobalSeq::new(seq),
+            stream: StreamRef::turn(turn),
+            stream_seq: oath_core::event::StreamSeq::new(1),
+            event_type: oath_core::event::EventType::new("turn.started").unwrap(),
+            schema_version: oath_core::event::SchemaVersion::V1,
+            occurred_at: at,
+            recorded_at: at,
+            principal_id: None,
+            session_id: Some(session),
+            turn_id: Some(turn),
+            task_id: None,
+            agent_id: None,
+            workspace_id: None,
+            causation_id: None,
+            correlation_id: None,
+            payload: DomainEvent::TurnStarted(TurnStarted {
+                turn_id: turn,
+                trigger_event_id: EventId::generate(),
+            }),
+            artifact_refs: Vec::new(),
+            sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+        };
+        let at = |days: i128| {
+            Timestamp::from_unix_nanos(1_800_000_000_000_000_000 + days * 86_400_000_000_000)
+                .unwrap()
+        };
+        let (before, after, unseen) = (TurnId::generate(), TurnId::generate(), TurnId::generate());
+        let events = vec![started(10, before, at(1)), started(30, after, at(-1))];
+        let restore = Some((GlobalSeq::new(20), at(0)));
+        assert_eq!(restored_before(&events, before, restore), Some(at(0)));
+        assert_eq!(restored_before(&events, after, restore), None);
+        assert_eq!(restored_before(&events, unseen, restore), Some(at(0)));
+        assert_eq!(restored_before(&events, before, None), None);
+        assert_eq!(restored_before(&events, unseen, None), None);
     }
 }

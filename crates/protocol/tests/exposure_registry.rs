@@ -338,6 +338,7 @@ fn held() -> oath_core::event::TaskContinuationHeld {
         reason: oath_core::session::ContinuationHeldReason::DownTooLong,
         down_seconds: Some(11_520),
         in_a_row: 1,
+        backup_taken_at: None,
     }
 }
 
@@ -1224,4 +1225,32 @@ fn a_turns_ending_and_usage_and_a_held_task_cross_naming_no_deployment_identity(
         oath_protocol::event_body(&DomainEvent::TaskContinuationHeld(repeated)).expect("exposed");
     assert_eq!(body["reason"], "INTERRUPTED_REPEATEDLY");
     assert!(body.get("down_seconds").is_none(), "{body}");
+}
+
+// A restore's `store.restored` describes the host and is withheld; the hold it
+// decides is exposed as every hold is, its reason `RESTORED` and the backup
+// named by when it was taken, nothing more of it.
+#[test]
+fn a_restores_record_is_withheld_and_the_hold_it_decides_names_the_backups_time() {
+    let taken = oath_core::time::Timestamp::parse_rfc3339("2026-11-01T09:30:00Z").unwrap();
+    let restored = DomainEvent::StoreRestored(oath_core::event::StoreRestored::new(
+        taken, "0.4.10", 45, true,
+    ));
+    assert_eq!(public_name(&restored), None);
+    assert!(WITHHELD.contains(&"store.restored"));
+    assert!(oath_protocol::event_body(&restored).is_none());
+
+    let held = oath_core::event::TaskContinuationHeld {
+        reason: oath_core::session::ContinuationHeldReason::Restored,
+        down_seconds: None,
+        backup_taken_at: Some(taken),
+        ..held()
+    };
+    let body = oath_protocol::event_body(&DomainEvent::TaskContinuationHeld(held.clone()))
+        .expect("exposed");
+    assert_eq!(body["reason"], "RESTORED");
+    assert_eq!(body["backup_taken_at"], serde_json::json!(taken));
+    let shown: oath_protocol::dto::HeldTask = serde_json::from_value(body).unwrap();
+    assert_eq!(shown, oath_protocol::dto::HeldTask::from_domain(&held));
+    assert_eq!(shown.backup_taken_at, Some(taken));
 }

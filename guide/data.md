@@ -66,9 +66,21 @@ checked, then moves what it replaces, the store, its artifacts, restore
 points, evaluation store and configuration, aside to
 `<data>.replaced-<time>/` (yours alone, kept until you remove it) and puts
 the backup in its place. `--with-credentials` restores the credentials too,
-what they replace moved to that directory's `credentials/`. Last it opens
-the store, migrating it if it is behind this build, and checks it as `oath
-doctor` does; a defect fails the command.
+what they replace moved to that directory's `credentials/`. Before it
+moves anything it opens the staged store, migrating it if it is behind this
+build (the copy before the migration is kept in `<data>/backups/`), and
+records the restore in it, so a restore that fails leaves your data
+directory as it was. Once the backup is in place it forgets the host that
+last ran here, so `oath status` names none, and checks the store as `oath
+doctor` does; a defect fails the command. A turn the backup caught running
+is not a defect: it is said, and the next daemon ends it.
+
+Work the backup holds unfinished, a turn that was running or a task that
+was interrupted, is not continued by itself, however recent the backup: the
+folder it worked in has moved on since. The task waits for you, and `oath
+status`, `oath session list`, the shell and your editor say so ("the store
+was restored from a backup taken 2026-11-10 14:02 UTC"). `:resume` in the
+shell, or `oath session resume <session>`, continues it.
 
 ## The copy before a migration
 

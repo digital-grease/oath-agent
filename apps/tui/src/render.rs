@@ -1106,11 +1106,19 @@ pub fn session_line(session: &oath_protocol::dto::SessionSummary) -> String {
 
 /// Why a daemon held an interrupted task for its person, in words: its host
 /// down an hour or more, for how long where that is known, or its turns
-/// interrupted too many times in a row.
+/// interrupted too many times in a row; or, the store restored from a backup,
+/// named by when it was taken.
 #[must_use]
 pub fn held_reason(held: &oath_protocol::dto::HeldTask) -> String {
     use oath_protocol::dto::ContinuationHeldReason as Reason;
     match (held.reason, held.down_seconds) {
+        (Reason::Restored, _) => match held.backup_taken_at {
+            Some(taken) => format!(
+                "the store was restored from a backup taken {}",
+                minute_utc(taken)
+            ),
+            None => "the store was restored from a backup".to_owned(),
+        },
         (Reason::DownTooLong, Some(down)) => {
             format!("the host was down {}, longer than an hour", time_down(down))
         }
@@ -1129,6 +1137,17 @@ pub fn held_line(held: &oath_protocol::dto::HeldTask) -> String {
     format!(
         "waiting for you: {}; `:resume` continues",
         held_reason(held)
+    )
+}
+
+/// A moment as a person reads it, to the minute, in UTC: `2026-11-01
+/// 09:30 UTC`.
+#[must_use]
+pub fn minute_utc(at: oath_core::time::Timestamp) -> String {
+    let text = at.to_rfc3339();
+    format!(
+        "{} UTC",
+        text.get(..16).unwrap_or(&text).replacen('T', " ", 1)
     )
 }
 
@@ -2089,6 +2108,7 @@ mod tests {
             reason: ContinuationHeldReason::DownTooLong,
             down_seconds: Some(3 * 3600 + 12 * 60 + 9),
             in_a_row: 1,
+            backup_taken_at: None,
         };
         assert_eq!(
             held_line(&down),
@@ -2150,6 +2170,56 @@ mod tests {
         let mut lines = Lines(Vec::new());
         lines.snapshot(&snapshot, false);
         assert!(!lines.0.iter().any(|line| line.starts_with("held")));
+    }
+
+    // A task held because the store was restored says so, naming the backup by
+    // when it was taken, in the snapshot, as its hold arrives and in a listing,
+    // and that `:resume` continues it.
+    #[test]
+    fn a_task_held_by_a_restore_names_the_backups_time_and_how_to_continue_it() {
+        use oath_protocol::dto::{ContinuationHeldReason, HeldTask};
+        let taken = oath_core::time::Timestamp::parse_rfc3339("2026-11-01T09:30:41Z").unwrap();
+        let restored = HeldTask {
+            task_id: oath_core::ids::TaskId::generate(),
+            turn_id: oath_core::ids::TurnId::generate(),
+            reason: ContinuationHeldReason::Restored,
+            down_seconds: Some(20),
+            in_a_row: 1,
+            backup_taken_at: Some(taken),
+        };
+        assert_eq!(
+            held_line(&restored),
+            "waiting for you: the store was restored from a backup taken 2026-11-01 09:30 UTC; \
+             `:resume` continues"
+        );
+        assert_eq!(
+            held_reason(&HeldTask {
+                backup_taken_at: None,
+                ..restored.clone()
+            }),
+            "the store was restored from a backup"
+        );
+        let arrived = describe(&frame(
+            PublicEvent::TaskContinuationHeld,
+            serde_json::to_value(&restored).unwrap(),
+        ));
+        assert_eq!(arrived, format!("  {}", held_line(&restored)));
+        let mut snapshot = snapshot_with(Vec::new());
+        snapshot.session.held = Some(restored.clone());
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        assert!(
+            lines
+                .0
+                .contains(&format!("held      {}", held_line(&restored))),
+            "{:?}",
+            lines.0
+        );
+        assert!(
+            session_line(&snapshot.session).ends_with(
+                "[held: the store was restored from a backup taken 2026-11-01 09:30 UTC]"
+            )
+        );
     }
 
     fn snapshot_with(pending: Vec<oath_protocol::dto::PendingApproval>) -> SessionSnapshot {

@@ -429,6 +429,11 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             if let Some(down) = held.down_seconds {
                 body["down_seconds"] = json!(down);
             }
+            // The backup a restored store came from, by when it was taken: the
+            // person's own backup, no path.
+            if let Some(taken) = held.backup_taken_at {
+                body["backup_taken_at"] = json!(taken);
+            }
             Some(body)
         }
         // A call held for its person's sign-in: the integration, the held

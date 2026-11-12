@@ -614,6 +614,7 @@ fn the_transcript_draws_a_held_task_and_a_changed_configuration() {
         reason: oath_protocol::dto::ContinuationHeldReason::DownTooLong,
         down_seconds: Some(11_520),
         in_a_row: 1,
+        backup_taken_at: None,
     };
     let mut held_snapshot = snapshot();
     held_snapshot.session.held = Some(held.clone());

@@ -93,6 +93,11 @@
 //! held for its person in the listing and the snapshot, `SessionSummary::held`,
 //! as `oath_runtime::interruption::held_now` reads it.
 //!
+//! Lets the holder of a lock taken as found cut the record it found
+//! ([`HostLock::clear_found`]), as `oath restore` does once its stores are in
+//! place: the record was the heartbeat of whatever host last ran there, not of
+//! the host that ran the restored turns. A lock writing its own record refuses.
+//!
 //! # Why this is a library with no binary
 //!
 //! The design prefers **one** installed executable with subcommands. The design

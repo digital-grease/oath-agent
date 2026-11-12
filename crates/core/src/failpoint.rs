@@ -338,6 +338,11 @@ pub const POINTS: &[(&str, &str)] = &[
         "backup.stores_copied",
         "a backup's stores copied, no artifact's content placed and no manifest written",
     ),
+    (
+        "restore.recorded",
+        "a restore's stores renamed into place holding its store.restored, the host lock's \
+         record of the host before not yet cleared",
+    ),
 ];
 
 /// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,

@@ -34,6 +34,18 @@
 //! runs doctor's store check on what it restored and reports it.
 //! Credentials are restored only from a backup that holds them and only
 //! with `--with-credentials`.
+//!
+//! A restore records itself: the staged state store is migrated where it is
+//! behind this build, its copy taken first in the staging directory, and
+//! `store.restored` appended to it, all before anything of the data directory
+//! changes, so a store in place after a restore always holds its record, and a
+//! restore that fails before its renames leaves the data directory, and
+//! `host.lock`'s record, as it found them. Once the stores are in place, and
+//! before it lets the lock go, it cuts the record the lock held to nothing
+//! ([`oath_daemon::HostLock::clear_found`]): that was the heartbeat of whatever
+//! host last ran here, not of the host that ran the restored turns. A daemon
+//! starting then holds every task the restored store left mid-turn for its
+//! person, `RESTORED`.
 
 use std::io::{BufRead as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -941,6 +953,7 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
     let places = Places::host(cli)?;
     let backup = &args.directory;
     let manifest = read_manifest(backup)?;
+    let taken_at = taken_at(&manifest)?;
     if args.with_credentials && !manifest.holds.credentials {
         return Err(failed(
             "this backup holds no credentials: it was taken without --with-credentials",
@@ -955,10 +968,21 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
     }
     crate::refuse_if_a_daemon_is_serving(cli)?;
     oath_store::paths::secure_root(&places.data)?;
-    // No host works here while the restore does.
+    // No host works here while the restore does. Taken as found, writing no
+    // record of its own, so the record it finds can be cut once the restored
+    // store is in place.
     if crate::HOST_LOCK.get().is_none() {
         let lock = oath_daemon::hold_host_lock_as_found(&places.data).map_err(CliError::Daemon)?;
         let _ = crate::HOST_LOCK.set(lock);
+    }
+    if crate::HOST_LOCK
+        .get()
+        .is_none_or(|lock| lock.record().is_some())
+    {
+        return Err(failed(
+            "this command holds the data directory's lock as a host, and a restore is not run \
+             beside one",
+        ));
     }
     let (stamp, _) = now();
     let replaced = aside_path(&places.data, &stamp);
@@ -973,11 +997,17 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
     let staging = places.data.join(format!(".restore-{stamp}"));
     remove_any(&staging)?;
     oath_store::paths::secure_root(&staging)?;
-    let staged = stage(backup, &manifest, &staging, args.with_credentials);
-    if let Err(error) = staged {
-        let _ = remove_any(&staging);
-        return Err(error);
-    }
+    // Staged whole, then migrated and recorded where it is staged: every way a
+    // restore can fail fails before the data directory changes.
+    let migrated = stage(backup, &manifest, &staging, args.with_credentials)
+        .and_then(|()| record_restore(&staging, &manifest, taken_at, args.with_credentials));
+    let migrated = match migrated {
+        Ok(migrated) => migrated,
+        Err(error) => {
+            let _ = remove_any(&staging);
+            return Err(error);
+        }
+    };
 
     // What it replaces, moved aside whole; then what was staged, into place.
     let config = places.config.as_ref();
@@ -1001,7 +1031,16 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
         move_tree(config, &replaced.join("config"))?;
         moved.push("the configuration directory".to_owned());
     }
-    for entry in ["state.db", "artifacts", "restore", "eval"] {
+    // The store's write-ahead files with it, should a connection have
+    // left them: the store is the three together.
+    for entry in [
+        "state.db",
+        "state.db-wal",
+        "state.db-shm",
+        "artifacts",
+        "restore",
+        "eval",
+    ] {
         let from = staging.join(entry);
         if from.exists() {
             std::fs::rename(&from, places.data.join(entry)).map_err(io(&from))?;
@@ -1016,6 +1055,24 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
         }
         move_tree(&staging.join("config"), config)?;
     }
+    oath_core::failpoint!("restore.recorded");
+    // The record of the host before, cut while the lock is held: the next host
+    // reads none, and judges the host that ran the restored turns by the
+    // restored store's events alone.
+    if let Some(lock) = crate::HOST_LOCK.get() {
+        lock.clear_found().map_err(|e| {
+            failed(format!(
+                "the restored store is in place, and the host lock's record of the host \
+                 before could not be cleared: {e}"
+            ))
+        })?;
+    }
+    // The copy taken before the staged store's migration, kept where the
+    // store's copies are.
+    let copy = match migrated.as_ref().and_then(|m| m.copy.as_ref()) {
+        Some(copy) => Some(keep_copy(&copy.path, &places.data)?),
+        None => None,
+    };
     if !moved.is_empty() {
         println!(
             "replaced  {} moved to {}",
@@ -1045,11 +1102,7 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
 
     remove_any(&staging)?;
 
-    // Doctor's store check of what was restored, migrated first, and copied
-    // first, where it is behind this build.
-    let database = paths::database_path(&places.data);
-    let db = oath_store::Database::open(oath_store::DatabaseConfig::new(&database))?;
-    if let Some(migrated) = db.migrated() {
+    if let Some(migrated) = &migrated {
         println!(
             "migrated  the store moved from schema {} to {}{}",
             migrated.from,
@@ -1057,15 +1110,15 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
             migrated
                 .copy
                 .as_ref()
-                .map(|c| format!("; a copy at {} is at {}", c.from, c.path.display()))
+                .zip(copy.as_ref())
+                .map(|(c, kept)| format!("; a copy at {} is at {}", c.from, kept.display()))
                 .unwrap_or_default()
         );
     }
-    drop(db);
-    let eval = places.data.join(oath_runtime::eval::mining::EVAL_DIR);
-    if eval.join(oath_store::eval::EVAL_DATABASE_FILE).is_file() {
-        drop(oath_store::eval::EvalStore::open(&eval)?);
-    }
+    // Doctor's store check of what was restored, in place: it judges the
+    // data directory's own parts beside the store, the managed Python and
+    // the environments a backup leaves out, which the staging directory
+    // does not hold (the unit's judgment).
     let defects = crate::doctor::check_restored(&places.data)?;
     if defects > 0 {
         return Err(failed(format!(
@@ -1079,6 +1132,85 @@ pub(crate) fn restore(cli: &Cli, args: &RestoreArgs) -> Result<(), CliError> {
         )));
     }
     Ok(())
+}
+
+/// When the backup was taken, which a restored store's holds name: a manifest
+/// whose time is not one is refused, never recorded as a guess.
+fn taken_at(manifest: &Manifest) -> Result<oath_core::time::Timestamp, CliError> {
+    oath_core::time::Timestamp::parse_rfc3339(&manifest.taken_at).map_err(|e| {
+        failed(format!(
+            "the backup's manifest says it was taken at {:?}, which cannot be read: {e}",
+            manifest.taken_at
+        ))
+    })
+}
+
+/// Migrate the staged stores where they are behind this build and record
+/// the restore on the state store: `store.restored` on the system stream,
+/// naming the backup by its manifest. Each store's copy before its migration is
+/// taken in the staging directory, the state store's at `<staging>/backups/`
+/// and the evaluation store's in its own directory, which moves into place
+/// whole. Returns what the state store's opening migrated.
+fn record_restore(
+    staging: &Path,
+    manifest: &Manifest,
+    taken_at: oath_core::time::Timestamp,
+    with_credentials: bool,
+) -> Result<Option<oath_store::migration::Migrated>, CliError> {
+    use oath_core::event::{DomainEvent, NewEvent, StoreRestored, StreamRef};
+    let schema = manifest
+        .stores
+        .iter()
+        .find(|store| store.name == "state")
+        .map_or(0, |store| store.schema);
+    let db = std::sync::Arc::new(oath_store::Database::open(
+        oath_store::DatabaseConfig::new(paths::database_path(staging)),
+    )?);
+    let migrated = db.migrated().cloned();
+    let clock = oath_runtime::host_clock();
+    let writer = oath_store::EventWriter::new(std::sync::Arc::clone(&db), clock.clone(), 1);
+    writer.commit(
+        NewEvent::builder(
+            StreamRef::system(),
+            clock.now(),
+            DomainEvent::StoreRestored(StoreRestored::new(
+                taken_at,
+                &manifest.oath_version,
+                schema,
+                with_credentials,
+            )),
+        )
+        .build(),
+        Vec::new(),
+    )?;
+    drop(writer);
+    drop(db);
+    let eval = staging.join(oath_runtime::eval::mining::EVAL_DIR);
+    if eval.join(oath_store::eval::EVAL_DATABASE_FILE).is_file() {
+        drop(oath_store::eval::EvalStore::open(&eval)?);
+    }
+    Ok(migrated)
+}
+
+/// Move the copy a staged store's migration took into the data
+/// directory's own copies, `<data>/backups/`, never over one there.
+/// Returns where it is kept.
+fn keep_copy(copy: &Path, data: &Path) -> Result<PathBuf, CliError> {
+    let copies_dir = data.join(oath_store::backup::COPIES_DIR);
+    oath_store::paths::make_root(&copies_dir)?;
+    let name = copy
+        .file_name()
+        .ok_or_else(|| failed(format!("{} names no file", copy.display())))?;
+    let kept = copies_dir.join(name);
+    if std::fs::symlink_metadata(&kept).is_ok() {
+        return Err(failed(format!(
+            "the copy taken before the restored store's migration is not kept: {} is there",
+            kept.display()
+        )));
+    }
+    std::fs::rename(copy, &kept).map_err(io(copy))?;
+    copies::sync_directory(&copies_dir)?;
+    Ok(kept)
 }
 
 /// `<data>.replaced-<time>`, numbered where one of that second is there.
@@ -1577,6 +1709,49 @@ mod tests {
                 .to_string()
                 .contains("incomplete")
         );
+        // The time a restore's holds name is the manifest's, and one that is
+        // not a time is refused, never guessed.
+        assert_eq!(
+            taken_at(&good).unwrap(),
+            oath_core::time::Timestamp::parse_rfc3339("2026-11-10T00:00:00Z").unwrap()
+        );
+        let unreadable = Manifest {
+            taken_at: "last tuesday".to_owned(),
+            ..good
+        };
+        assert!(
+            taken_at(&unreadable)
+                .unwrap_err()
+                .to_string()
+                .contains("which cannot be read")
+        );
+    }
+
+    // The copy a staged store's migration took is moved into the data
+    // directory's copies, and never over a copy of the same name there, which
+    // stays as it was.
+    #[test]
+    fn a_staged_migrations_copy_is_kept_beside_the_stores_copies_and_never_over_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let staged = dir.path().join("staged");
+        std::fs::create_dir_all(&staged).unwrap();
+        let copy = staged.join("state-44-20261111T000000Z.db");
+        std::fs::write(&copy, b"the staged copy").unwrap();
+        let kept = keep_copy(&copy, &data).unwrap();
+        assert_eq!(
+            kept,
+            data.join(oath_store::backup::COPIES_DIR)
+                .join("state-44-20261111T000000Z.db")
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the staged copy");
+        assert!(!copy.exists());
+
+        std::fs::write(&copy, b"another copy").unwrap();
+        let refused = keep_copy(&copy, &data).unwrap_err().to_string();
+        assert!(refused.contains("is not kept"), "{refused}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the staged copy");
+        assert!(copy.exists());
     }
 
     // Sweep (security-2): a path not there yet is judged where it will be

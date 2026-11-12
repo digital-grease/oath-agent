@@ -106,6 +106,12 @@
 //! which file, placed by the TOML parser's spans. Added an identifier's short form, [`ids::short_form`],
 //! the last eight hexadecimal digits of its UUID, and [`ids::WrittenId`], how a person named one, whole
 //! or by six or more trailing digits, which matches and never chooses.
+//!
+//! Added a restore's record of itself: in [`event`] `store.restored`, [`event::StoreRestored`], the
+//! backup's time, version (bounded, no control character) and schema and whether credentials came with
+//! it, and `task.continuation.held`'s `backup_taken_at?`; `RESTORED` among
+//! [`session::ContinuationHeldReason`]'s members; and the failpoint `restore.recorded` in
+//! [`mod@failpoint`].
 
 #![forbid(unsafe_code)]
 

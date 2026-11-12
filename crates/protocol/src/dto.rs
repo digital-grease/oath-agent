@@ -705,6 +705,10 @@ pub struct HeldTask {
     pub down_seconds: Option<u64>,
     /// How many of its latest turns were interrupted in a row.
     pub in_a_row: u32,
+    /// When the backup the store was restored from was taken, for a task
+    /// held `RESTORED`. Additive, and absent for every other hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_taken_at: Option<Timestamp>,
 }
 
 impl HeldTask {
@@ -717,6 +721,7 @@ impl HeldTask {
             reason: held.reason.into(),
             down_seconds: held.down_seconds,
             in_a_row: held.in_a_row,
+            backup_taken_at: held.backup_taken_at,
         }
     }
 }
@@ -4366,6 +4371,9 @@ pub enum ContinuationHeldReason {
     DownTooLong,
     /// Its latest turns were interrupted three times in a row.
     InterruptedRepeatedly,
+    /// Its interrupted turn began before the store was restored from a
+    /// backup.
+    Restored,
 }
 
 impl From<oath_core::session::ContinuationHeldReason> for ContinuationHeldReason {
@@ -4374,6 +4382,7 @@ impl From<oath_core::session::ContinuationHeldReason> for ContinuationHeldReason
         match reason {
             R::DownTooLong => Self::DownTooLong,
             R::InterruptedRepeatedly => Self::InterruptedRepeatedly,
+            R::Restored => Self::Restored,
         }
     }
 }

@@ -371,6 +371,29 @@ impl HostLock {
         write_to(&self.file, &record)
     }
 
+    /// Cut the record this lock found to nothing, while the lock is held:
+    /// what `oath restore` does once the restored store is in place. The record
+    /// was the last sign of life of whatever host last ran here, not of the
+    /// host that ran the restored turns, so the next host reads none
+    /// ([`HostLock::previous`]), its recovery judges the host before by the
+    /// restored store's events alone, and `oath status` names no host.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be cut, and for a lock that writes a record of
+    /// its own ([`hold_host_lock`]), whose record is its holder's and would
+    /// be written again at its next heartbeat: only a lock taken as found
+    /// ([`hold_host_lock_as_found`]) clears what it found.
+    pub fn clear_found(&self) -> std::io::Result<()> {
+        if self.record.is_some() {
+            return Err(std::io::Error::other(
+                "a host writing its own record cannot clear the one it found",
+            ));
+        }
+        self.file.set_len(0)?;
+        self.file.sync_data()
+    }
+
     /// Rewrite this host's heartbeat now, as its thread does each
     /// [`HEARTBEAT`].
     ///
@@ -701,6 +724,28 @@ mod tests {
         );
         drop(doctor);
         assert_eq!(std::fs::read(data.join(LOCK_FILE)).unwrap(), before);
+    }
+
+    // A restore's lock, taken as found, cuts the record it found to nothing, so
+    // the next host reads no host before it; a lock that writes its own record
+    // refuses, and its record stands.
+    #[test]
+    fn a_lock_taken_as_found_clears_the_record_it_found_and_no_other_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        drop(hold_host_lock(&data, HostRole::Daemon, clock()).unwrap());
+        let restoring = hold_host_lock_as_found(&data).unwrap();
+        assert!(restoring.previous().is_some());
+        restoring.clear_found().unwrap();
+        drop(restoring);
+        assert!(std::fs::read(data.join(LOCK_FILE)).unwrap().is_empty());
+        assert_eq!(HostRecord::read(&data), None);
+        let next = hold_host_lock(&data, HostRole::Daemon, clock()).unwrap();
+        assert_eq!(next.previous(), None);
+        assert_eq!(next.previous_host(), None);
+        assert!(next.clear_found().is_err());
+        drop(next);
+        assert!(HostRecord::read(&data).is_some(), "its own record stands");
     }
 
     // A heartbeat rewrites only the record's time, and the last one is written

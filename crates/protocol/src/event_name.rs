@@ -678,6 +678,12 @@ pub const WITHHELD: &[&str] = &[
     // as `artifact.collected` does, and names no session's record. A person
     // sees how far back undo reaches through `session.restore_points`.
     "workspace.restore_point.expired",
+    // ── Restored work held, ──────────────────────────────────── A person's
+    // restore of the store from a backup, on the `SYSTEM` stream: it describes
+    // the host, as `recovery.started` does. A person sees what it decides
+    // through `task.continuation.held`, which names the backup's time, and the
+    // snapshot's hold.
+    "store.restored",
 ];
 
 /// The wire name for a durable event, or `None` if it has none.

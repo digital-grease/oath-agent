@@ -123,11 +123,35 @@ struct Repaired {
     holders: Option<u64>,
 }
 
+/// What the next host's start settles by ending a record alone, as a host
+/// serving mid-turn holds it: a turn running, a model call started, an
+/// operation unsettled, a process, a kernel or a runtime plugin's run not
+/// ended, and a grant its death leaves to the sweep. A backup taken beside a
+/// serving host holds each as that host had it, so in what `oath restore`
+/// put in place each is information, said with what the start does, not a
+/// defect of what was restored: the restore's `store.restored` already holds
+/// every task they leave mid-turn for its person
+/// (the unit's judgment). A publish journal or a folder's restore still open
+/// stays a defect there: what the start does about either writes to a folder
+/// that has moved since the backup.
+const SETTLED_AT_START: [FindingKind; 7] = [
+    FindingKind::TurnRunning,
+    FindingKind::InvocationStarted,
+    FindingKind::OperationUnsettled,
+    FindingKind::ProcessUnended,
+    FindingKind::KernelUnended,
+    FindingKind::PluginRunLive,
+    FindingKind::GrantToSweep,
+];
+
 /// What `doctor` found.
 #[derive(Debug)]
 struct Report {
     database: PathBuf,
     strict: bool,
+    /// Whether it is `oath restore`'s check of what it put in place, which
+    /// weighs what a start settles as information ([`SETTLED_AT_START`]).
+    restored: bool,
     findings: Vec<Finding>,
     /// How many of each kind were found, including those past the listing
     /// cap, which `findings` gives as one line.
@@ -143,9 +167,23 @@ impl Report {
     fn weighed(&self, weight: Weight) -> usize {
         self.totals
             .iter()
-            .filter(|(kind, _)| kind.weight(self.strict) == weight)
+            .filter(|(kind, _)| self.weight(**kind) == weight)
             .map(|(_, count)| count)
             .sum()
+    }
+
+    /// How this report weighs a kind: as doctor does, but for what a start
+    /// settles in a restore's check.
+    fn weight(&self, kind: FindingKind) -> Weight {
+        if self.settled_at_start(kind) {
+            Weight::Information
+        } else {
+            kind.weight(self.strict)
+        }
+    }
+
+    fn settled_at_start(&self, kind: FindingKind) -> bool {
+        self.restored && SETTLED_AT_START.contains(&kind)
     }
 }
 
@@ -309,6 +347,7 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
             return Ok(Report {
                 database,
                 strict: args.strict,
+                restored: false,
                 findings: findings.into_vec(),
                 totals,
                 repaired,
@@ -323,6 +362,7 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
     Ok(Report {
         database,
         strict: args.strict,
+        restored: false,
         findings,
         totals,
         repaired,
@@ -330,7 +370,8 @@ fn look(cli: &Cli, args: &DoctorArgs) -> Result<Report, CliError> {
 }
 
 /// The store's check alone, as `oath restore` runs it on what it put in
-/// place, printed as `oath doctor` prints it; how many defects it found. The
+/// place, printed as `oath doctor` prints it; how many defects it found, what
+/// the next start settles weighed as information ([`SETTLED_AT_START`]). The
 /// restore holds the data directory's lock.
 pub(crate) fn check_restored(data_dir: &Path) -> Result<usize, CliError> {
     let database = paths::database_path(data_dir);
@@ -339,6 +380,7 @@ pub(crate) fn check_restored(data_dir: &Path) -> Result<usize, CliError> {
     let report = Report {
         database,
         strict: false,
+        restored: true,
         findings,
         totals,
         repaired: None,
@@ -439,12 +481,17 @@ fn print_text(report: &Report) {
     for finding in &report.findings {
         println!(
             "{:<11}  {}  {}",
-            finding.kind.weight(report.strict).label(),
+            report.weight(finding.kind).label(),
             finding.kind.label(),
             finding.subject
         );
         println!("             {}", finding.detail);
-        if let (Some(repair), None) = (finding.repair, &report.repaired) {
+        if report.settled_at_start(finding.kind) {
+            println!(
+                "             (the next host's start settles it, and a task it leaves \
+                 mid-turn waits for you: the store was restored)"
+            );
+        } else if let (Some(repair), None) = (finding.repair, &report.repaired) {
             println!("             ({})", repair_note(repair));
         }
     }
@@ -505,7 +552,7 @@ fn report_json(report: &Report) -> serde_json::Value {
         .map(|finding| {
             serde_json::json!({
                 "kind": finding.kind.label(),
-                "weight": finding.kind.weight(report.strict).label(),
+                "weight": report.weight(finding.kind).label(),
                 "subject": finding.subject,
                 "detail": finding.detail,
                 "repair": finding.repair.map(Repair::label),

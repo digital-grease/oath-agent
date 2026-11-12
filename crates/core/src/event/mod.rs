@@ -22,7 +22,6 @@ pub use envelope::{
     EventEnvelope, EventType, EventTypeParseError, GlobalSeq, NewEvent, NewEventBuilder,
     SchemaVersion, StreamSeq,
 };
-pub use payload::TaskContinuationHeld;
 pub use payload::{AcceptedTool, IntegrationAccountChanged, IntegrationToolsAccepted};
 pub use payload::{
     AgentAdmitted, AgentEnded, AgentMessageRead, AgentMessageSent, AgentResultRecorded,
@@ -86,6 +85,7 @@ pub use payload::{
     RestorePointClosed, RestorePointTaken, RestorePointsExpired, RestoreRolledBack, RestoreStarted,
     WorkspaceRestored,
 };
+pub use payload::{StoreRestored, TaskContinuationHeld};
 pub use stream::{StreamId, StreamKind, StreamRef};
 pub use transient::{ModelTextDelta, TransientEvent};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

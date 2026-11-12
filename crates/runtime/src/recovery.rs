@@ -1377,10 +1377,22 @@ fn remove_dead_hosts_sockets() {
 /// Why a turn recovery interrupted ended, in the person's words.
 pub const INTERRUPTED_DETAIL: &str = "its host stopped while it was running";
 
+/// How many of the store's latest events [`last_sign_of_life`] looks back
+/// through for one a restore did not write.
+///
+/// **Provisional**: a restore writes one `store.restored`, and a store restored
+/// again and again with nothing run between holds one for each; past this many
+/// in a row the latest event's own time stands.
+const RESTORED_LOOKBACK: u64 = 64;
+
 /// The last sign of life of the host `previous` describes: the later of
 /// its `host.lock` record's heartbeat and the latest event's commit, or
 /// the time a host after it read so before failing, whose own events are
 /// later. `None` with neither.
+///
+/// The latest event is the latest no restore wrote: a `store.restored` is `oath
+/// restore`'s, not the act of the host that ran the restored turns, whose last
+/// sign of life is the backup's own latest event.
 fn last_sign_of_life(
     events: &dyn oath_store::EventStore,
     previous: Option<PreviousHost>,
@@ -1391,18 +1403,21 @@ fn last_sign_of_life(
         None => None,
     };
     let latest = match events.head()? {
-        Some(head) => events
-            .read(&EventQuery {
+        Some(head) => {
+            let window = events.read(&EventQuery {
                 after_global_seq: Some(oath_core::event::GlobalSeq::new(
-                    head.get().saturating_sub(1),
+                    head.get().saturating_sub(RESTORED_LOOKBACK),
                 )),
                 through_global_seq: Some(head),
-                limit: Some(1),
                 ..EventQuery::default()
-            })?
-            .into_iter()
-            .next()
-            .map(|event| event.recorded_at),
+            })?;
+            window
+                .iter()
+                .rev()
+                .find(|event| !matches!(event.payload, DomainEvent::StoreRestored(_)))
+                .or_else(|| window.last())
+                .map(|event| event.recorded_at)
+        }
         None => None,
     };
     Ok(match (heartbeat, latest) {

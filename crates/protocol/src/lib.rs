@@ -111,6 +111,11 @@
 //! and `reason?`, a restore point's frame its `not_kept_by`, and
 //! `changeset.publish`'s answer `waited`, whether the publish waited behind a scan,
 //! a restore or another publish of its folder.
+//!
+//! Withholds `store.restored` from clients as `recovery.started` is, adds `RESTORED`
+//! to [`dto::ContinuationHeldReason`], and gives a hold that reason names,
+//! [`dto::HeldTask`] and `task.continuation.held`'s body, the backup's time,
+//! `backup_taken_at?`.
 
 #![forbid(unsafe_code)]
 

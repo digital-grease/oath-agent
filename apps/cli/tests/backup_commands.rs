@@ -856,3 +856,446 @@ fn a_backup_or_a_restore_never_reads_through_a_link() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("link"));
 }
+
+// ── Restored work held ─────────────────────────────────
+
+/// Write into `machine`'s store `session`'s next root turn as a host that
+/// died in it leaves it: begun and still running; or, `interrupted`, ended
+/// `INTERRUPTED` by a recovery, its host last alive a moment ago.
+fn a_turn_left(machine: &Machine, session: &str, interrupted: bool) -> oath_core::ids::TurnId {
+    a_turn_left_in(&machine.data().join("state.db"), session, interrupted)
+}
+
+/// [`a_turn_left`] in the store at `database`, which no host holds.
+pub(crate) fn a_turn_left_in(
+    database: &Path,
+    session: &str,
+    interrupted: bool,
+) -> oath_core::ids::TurnId {
+    use oath_core::event::{DomainEvent, NewEvent, StreamRef, TurnStarted};
+    use oath_core::session::{LoopOutcome, Turn, TurnStatus};
+    use oath_core::time::Clock as _;
+    use oath_store::{EventStore as _, StateMutation};
+    let session_id: oath_core::ids::SessionId = session.parse().unwrap();
+    let db = std::sync::Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(database)).unwrap(),
+    );
+    let clock = std::sync::Arc::new(oath_core::time::SystemClock);
+    let writer = oath_store::EventWriter::new(std::sync::Arc::clone(&db), clock.clone(), 16);
+    let found = oath_store::repository::session::get(&db.reader().unwrap(), session_id)
+        .unwrap()
+        .unwrap();
+    let last = oath_store::SqliteEventStore::from_writer(&writer)
+        .read(&oath_store::EventQuery::for_session(session_id))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .id;
+    let turn_id: oath_core::ids::TurnId = writer.ids().next();
+    let now = clock.now();
+    let event = |payload| {
+        NewEvent::builder(StreamRef::turn(turn_id), now, payload)
+            .principal(found.principal_id)
+            .session(session_id)
+            .task(found.current_task_id.unwrap())
+            .agent(found.root_agent_id.unwrap())
+            .build()
+    };
+    writer
+        .commit(
+            event(DomainEvent::TurnStarted(TurnStarted {
+                turn_id,
+                trigger_event_id: last,
+            })),
+            vec![StateMutation::InsertTurn(Box::new(Turn {
+                id: turn_id,
+                session_id,
+                task_id: found.current_task_id,
+                root_agent_id: found.root_agent_id.unwrap(),
+                agent_id: found.root_agent_id,
+                status: TurnStatus::Running,
+                started_at: now,
+                completed_at: None,
+                trigger_event_id: last,
+            }))],
+        )
+        .unwrap();
+    if interrupted {
+        let mut ended = oath_core::event::TurnCompleted::plain(turn_id, LoopOutcome::Interrupted);
+        ended.ending = Some(oath_core::session::TurnEnding {
+            host_last_alive_at: Some(now),
+            ..oath_core::session::TurnEnding::new("its host stopped while it was running")
+        });
+        writer
+            .commit(
+                event(DomainEvent::TurnCompleted(ended)),
+                vec![StateMutation::CompleteTurn {
+                    turn_id,
+                    status: TurnStatus::Failed,
+                }],
+            )
+            .unwrap();
+    }
+    turn_id
+}
+
+/// Record in the store at `database`, which no host holds, a restore of
+/// the backup taken at `taken_at`, as `oath restore` records it on the
+/// store it puts in place.
+pub(crate) fn restored_in(database: &Path, taken_at: oath_core::time::Timestamp) {
+    use oath_core::event::{DomainEvent, NewEvent, StoreRestored, StreamRef};
+    use oath_core::time::Clock as _;
+    let db = std::sync::Arc::new(
+        oath_store::Database::open(oath_store::DatabaseConfig::new(database)).unwrap(),
+    );
+    let clock = std::sync::Arc::new(oath_core::time::SystemClock);
+    oath_store::EventWriter::new(db, clock.clone(), 16)
+        .commit(
+            NewEvent::builder(
+                StreamRef::system(),
+                clock.now(),
+                DomainEvent::StoreRestored(StoreRestored::new(
+                    taken_at,
+                    "0.4.10",
+                    oath_store::migration::target_version(),
+                    false,
+                )),
+            )
+            .build(),
+            Vec::new(),
+        )
+        .unwrap();
+}
+
+/// Every event of the store at `database`, oldest first.
+pub(crate) fn ledger(database: &Path) -> Vec<oath_core::event::EventEnvelope> {
+    use oath_store::EventStore as _;
+    let db = std::sync::Arc::new(
+        oath_store::Database::open_existing(oath_store::DatabaseConfig::new(database)).unwrap(),
+    );
+    oath_store::SqliteEventStore::new(
+        db,
+        std::sync::Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    )
+    .read(&oath_store::EventQuery::default())
+    .unwrap()
+}
+
+fn a_session(machine: &Machine, objective: &str) -> String {
+    machine
+        .succeed(&[
+            "session",
+            "new",
+            "--objective",
+            objective,
+            "--workspace",
+            &machine.repo(),
+        ])
+        .trim()
+        .to_owned()
+}
+
+/// Every `task.continuation.held` of `machine`'s store.
+fn holds_of(machine: &Machine) -> Vec<oath_core::event::TaskContinuationHeld> {
+    ledger(&machine.data().join("state.db"))
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            oath_core::event::DomainEvent::TaskContinuationHeld(held) => Some(held),
+            _ => None,
+        })
+        .collect()
+}
+
+// A backup taken while a root turn runs and beside a task interrupted within
+// the hour, restored a moment later after another host ran and stopped on the
+// machine, and a daemon then started: the restore records itself and cuts the
+// record of the host before, so `host.lock` names no host and the daemon's
+// recovery judges the host that ran the turn by the backup's latest event; the
+// running turn is interrupted, and both tasks are held `RESTORED`, nothing
+// continuing them by itself; `oath status` and the listing say the store was
+// restored, by the backup's time, and how to continue; the person's resume
+// continues it.
+#[test]
+fn work_a_restore_brings_back_waits_for_its_person_and_no_host_before_is_named() {
+    let machine = Machine::new();
+    let running = a_session(&machine, "running when the backup was taken");
+    let interrupted = a_session(&machine, "interrupted before the backup");
+    let running_turn = a_turn_left(&machine, &running, false);
+    a_turn_left(&machine, &interrupted, true);
+    let backup = machine.path("backup");
+    machine.succeed(&["backup", &backup.display().to_string()]);
+    let backed_up = ledger(&backup.join("state.db"));
+    let latest = backed_up.last().unwrap().recorded_at;
+
+    // Another host runs and stops on the machine, leaving its record.
+    machine.succeed(&["session", "list"]);
+    assert!(oath_daemon::HostRecord::read(&machine.data()).is_some());
+
+    let restored = machine.restore(&[&backup.display().to_string(), "--yes"], "");
+    let said = String::from_utf8_lossy(&restored.stdout);
+    assert!(
+        restored.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    // The turn the backup caught running is what its host had mid-turn, not
+    // a defect of what was restored: said, with what the next start does
+    // (the unit's judgment).
+    assert!(
+        said.contains(&format!("information  turn_running  turn {running_turn}"))
+            && said.contains("a task it leaves mid-turn waits for you: the store was restored")
+            && said.contains("no defects;"),
+        "{said}"
+    );
+    assert!(
+        std::fs::read(machine.data().join("host.lock"))
+            .unwrap()
+            .is_empty(),
+        "the record of the host before is cut"
+    );
+    let events = ledger(&machine.data().join("state.db"));
+    let Some(oath_core::event::DomainEvent::StoreRestored(record)) =
+        events.last().map(|event| &event.payload)
+    else {
+        panic!("the restore recorded itself last: {:?}", events.last());
+    };
+    let manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(backup.join("backup.toml")).unwrap()).unwrap();
+    assert_eq!(
+        Some(record.backup_taken_at),
+        manifest["taken_at"]
+            .as_str()
+            .and_then(|at| oath_core::time::Timestamp::parse_rfc3339(at).ok()),
+        "the backup's time, from its manifest"
+    );
+    assert_eq!(
+        record.backup_schema,
+        oath_store::migration::target_version()
+    );
+    assert!(!record.with_credentials);
+    let status = machine.succeed(&["status"]);
+    assert!(status.contains("daemon    not running"), "{status}");
+
+    std::fs::write(
+        machine.path("exec.json"),
+        serde_json::json!({ "turns": [{ "kind": "RESPOND", "finish_reason": "STOP",
+            "items": [{ "kind": "ASSISTANT_TEXT", "text": "should not be asked" }] }] })
+        .to_string(),
+    )
+    .unwrap();
+    let taken = oath_tui::render::minute_utc(record.backup_taken_at);
+    let says = |session: &str| {
+        let short =
+            oath_core::ids::short_form(&session.parse::<oath_core::ids::SessionId>().unwrap())
+                .to_string();
+        format!(
+            "held      {short} waits for you: the store was restored from a backup taken \
+             {taken}; `oath session resume {short}` continues it"
+        )
+    };
+    {
+        let _daemon = machine.daemon();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while holds_of(&machine).len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon never held the tasks"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let status = machine.succeed(&["status"]);
+        assert!(status.contains("daemon    running"), "{status}");
+        assert!(status.contains(&says(&running)), "{status}");
+        assert!(status.contains(&says(&interrupted)), "{status}");
+        let listed = machine.succeed(&["session", "list", "--all"]);
+        assert!(
+            listed.contains(&format!(
+                "[held: the store was restored from a backup taken {taken}]"
+            )),
+            "{listed}"
+        );
+    }
+    let holds = holds_of(&machine);
+    assert_eq!(holds.len(), 2, "{holds:?}");
+    for held in &holds {
+        assert_eq!(
+            held.reason,
+            oath_core::session::ContinuationHeldReason::Restored
+        );
+        assert_eq!(held.backup_taken_at, Some(record.backup_taken_at));
+    }
+    let events = ledger(&machine.data().join("state.db"));
+    let previous = events.iter().rev().find_map(|event| match &event.payload {
+        oath_core::event::DomainEvent::RecoveryStarted(started) => {
+            Some(started.previous_host_last_alive_at)
+        }
+        _ => None,
+    });
+    assert_eq!(previous, Some(Some(latest)), "the backup's latest event");
+    let continued = events
+        .iter()
+        .filter(|event| matches!(event.payload, oath_core::event::DomainEvent::TurnStarted(_)))
+        .count();
+    assert_eq!(
+        continued,
+        backed_up
+            .iter()
+            .filter(|event| matches!(event.payload, oath_core::event::DomainEvent::TurnStarted(_)))
+            .count(),
+        "nothing continued a task by itself"
+    );
+    assert!(events.iter().any(|event| matches!(
+        &event.payload,
+        oath_core::event::DomainEvent::TurnCompleted(done)
+            if done.turn_id == running_turn
+                && done.outcome == oath_core::session::LoopOutcome::Interrupted
+    )));
+
+    let answer = machine.path("answer.json");
+    std::fs::write(
+        &answer,
+        serde_json::json!({ "turns": [{ "kind": "RESPOND", "finish_reason": "STOP",
+            "items": [{ "kind": "ASSISTANT_TEXT", "text": "going on as asked" }] }] })
+        .to_string(),
+    )
+    .unwrap();
+    let resumed = machine.succeed(&[
+        "session",
+        "resume",
+        &running,
+        "--workspace",
+        &machine.repo(),
+        "--model-script",
+        &answer.display().to_string(),
+    ]);
+    assert!(resumed.contains("going on as asked"), "{resumed}");
+    let status = machine.succeed(&["status"]);
+    assert!(!status.contains(&says(&running)), "{status}");
+    assert!(status.contains(&says(&interrupted)), "{status}");
+}
+
+// A restore refused beside a serving daemon, and one whose staging fails on a
+// content the backup lacks, write no `store.restored` and leave the record of
+// the host before as it was.
+#[test]
+fn a_refused_or_failed_restore_records_nothing_and_keeps_the_host_record() {
+    let machine = Machine::new();
+    machine.a_waiting_session();
+    let backup = machine.path("backup");
+    machine.succeed(&["backup", &backup.display().to_string()]);
+    let restored = |events: &[oath_core::event::EventEnvelope]| {
+        events
+            .iter()
+            .any(|e| matches!(e.payload, oath_core::event::DomainEvent::StoreRestored(_)))
+    };
+    {
+        let _daemon = machine.daemon();
+        let refused = machine.restore(&[&backup.display().to_string(), "--yes"], "");
+        assert!(!refused.status.success());
+        assert!(!restored(&ledger(&machine.data().join("state.db"))));
+    }
+    let record = std::fs::read(machine.data().join("host.lock")).unwrap();
+    assert!(oath_daemon::HostRecord::read(&machine.data()).is_some());
+    std::fs::remove_file(a_backups_content(&backup)).unwrap();
+    let failed = machine.restore(&[&backup.display().to_string(), "--yes"], "");
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("lacks 1 content"));
+    assert_eq!(
+        std::fs::read(machine.data().join("host.lock")).unwrap(),
+        record,
+        "the record of the host before is kept"
+    );
+    assert!(!restored(&ledger(&machine.data().join("state.db"))));
+    assert!(!restored(&ledger(&backup.join("state.db"))));
+    assert!(!moved_aside(&machine));
+}
+
+// The unit's judgment: a backup behind this build is migrated where it is
+// staged, its copy taken first there, and its restore recorded on it, before
+// anything of the data directory changes; once in place, the copy is kept with
+// the store's other copies and named.
+#[test]
+fn a_backup_behind_this_build_is_migrated_and_recorded_before_it_is_put_in_place() {
+    let machine = Machine::new();
+    let backup = machine.path("backup");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let behind = oath_store::migration::target_version() - 1;
+    {
+        let connection = rusqlite::Connection::open(backup.join("state.db")).unwrap();
+        let _: String = connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        oath_store::migration::apply_schema_through(
+            &connection,
+            oath_store::migration::Schema::Operational,
+            behind,
+        )
+        .unwrap();
+        let at = oath_core::time::Timestamp::parse_rfc3339("2026-10-01T00:00:00Z")
+            .unwrap()
+            .to_rfc3339();
+        connection
+            .execute(
+                "INSERT INTO events (id, stream_kind, stream_id, stream_seq, type, \
+                 schema_version, occurred_at, recorded_at, payload, sensitivity) VALUES \
+                 (?1, 'SYSTEM', 'system', 1, 'recovery.started', 1, ?2, ?2, '{}', 'NORMAL')",
+                rusqlite::params![oath_core::ids::EventId::generate().to_string(), at],
+            )
+            .unwrap();
+    }
+    std::fs::write(
+        backup.join("backup.toml"),
+        format!(
+            "format = 1\noath_version = \"0.4.10\"\ntaken_at = \"2026-10-01T00:00:00Z\"\n\
+             left_out = []\n\n[[stores]]\nname = \"state\"\nfile = \"state.db\"\n\
+             schema = {behind}\n\n[holds]\nartifacts = 0\nartifact_bytes = 0\n\
+             restore_points = false\nrestore_contents = 0\nconfiguration = false\n\
+             credentials = false\nkeyring_entries = 0\n"
+        ),
+    )
+    .unwrap();
+
+    let restored = machine.restore(&[&backup.display().to_string(), "--yes"], "");
+    let stdout = String::from_utf8_lossy(&restored.stdout);
+    assert!(
+        restored.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let copies =
+        oath_store::backup::migration_copies(&machine.data().join("backups"), "state").unwrap();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(copies[0].from, behind);
+    assert_eq!(
+        oath_store::backup::version_of(&copies[0].path).unwrap(),
+        behind,
+        "the copy is the backup's store as it was"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "migrated  the store moved from schema {behind} to {}; a copy at {behind} is at {}",
+            behind + 1,
+            copies[0].path.display()
+        )),
+        "{stdout}"
+    );
+    let events = ledger(&machine.data().join("state.db"));
+    let Some(oath_core::event::DomainEvent::StoreRestored(record)) =
+        events.last().map(|event| &event.payload)
+    else {
+        panic!("the restore recorded itself: {:?}", events.last());
+    };
+    assert_eq!(record.backup_schema, behind);
+    assert_eq!(record.backup_oath_version, "0.4.10");
+    assert!(
+        !std::fs::read_dir(machine.data())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".restore-")),
+        "nothing staged is left"
+    );
+}

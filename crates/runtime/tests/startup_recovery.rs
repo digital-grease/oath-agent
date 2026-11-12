@@ -2430,3 +2430,135 @@ fn a_task_interrupted_three_times_in_a_row_records_why_it_waits() {
     assert!(held.down_seconds.is_some_and(|down| down < 60), "{held:?}");
     assert_eq!(lab.held_now(session.id).as_ref(), Some(held));
 }
+
+impl Lab {
+    /// Record, as `oath restore` does on the store it puts in place, a
+    /// restore of the backup taken at `taken_at`, recorded by this lab's
+    /// clock wherever it reads now.
+    fn restored(&self, taken_at: Timestamp) {
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::system(),
+                    self.clock.now(),
+                    DomainEvent::StoreRestored(oath_core::event::StoreRestored::new(
+                        taken_at, "0.4.10", 45, false,
+                    )),
+                )
+                .build(),
+                Vec::new(),
+            )
+            .unwrap();
+    }
+}
+
+// A turn a host left running, the store then restored, recorded by a clock that
+// reads before the turn began, and a daemon started within a minute of the
+// host's last sign of life: the turn is interrupted by its recovery and its
+// task held `RESTORED`, naming the backup's time, though the hour and the count
+// would continue it; the person's resume continues it, and it is held no
+// longer.
+#[test]
+fn a_task_restored_mid_turn_is_held_by_the_ledgers_order_though_the_clock_went_back() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    lab.clock
+        .advance(std::time::Duration::from_secs(3 * 24 * 60 * 60));
+    let turn = lab.left_running(&session);
+    let died = lab.latest_event_at();
+    // The restoring machine's clock is days behind the turn's.
+    lab.clock.reset();
+    let taken = Timestamp::from_unix_nanos(died.unix_nanos() - 30_000_000_000).unwrap();
+    lab.restored(taken);
+    assert!(
+        lab.latest_event_at() < died,
+        "recorded before the turn by its clock"
+    );
+    lab.clock
+        .advance(std::time::Duration::from_secs(3 * 24 * 60 * 60 + 20));
+
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert_eq!(
+        lab.ending(turn).detail,
+        oath_runtime::recovery::INTERRUPTED_DETAIL
+    );
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    let held = hold_of(&holds[0]);
+    assert_eq!(
+        held.reason,
+        oath_core::session::ContinuationHeldReason::Restored
+    );
+    assert_eq!(held.backup_taken_at, Some(taken));
+    assert_eq!(held.turn_id, turn);
+    assert_eq!(lab.held_now(session.id).as_ref(), Some(held));
+
+    let resumed = lab.scripted(&[text("continued at the person's asking")]);
+    let outcome = block_on(resumed.resume(session.id, Cancellation::new())).unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(lab.held_now(session.id), None);
+}
+
+// A turn begun after the restore follows the ordinary rule, whatever the clocks
+// said: the restore recorded by a clock days ahead of the turn's, the turn left
+// running by a host that died, and a daemon a few minutes later continues the
+// task by itself, holding nothing.
+#[test]
+fn a_turn_begun_after_a_restore_is_continued_by_itself_though_the_clock_was_ahead() {
+    let lab = Lab::new();
+    let (_, session) = lab.talked(1, &[]);
+    lab.clock
+        .advance(std::time::Duration::from_secs(10 * 24 * 60 * 60));
+    lab.restored(Timestamp::UNIX_EPOCH);
+    let restored_at = lab.latest_event_at();
+    lab.clock.reset();
+    lab.clock.advance(std::time::Duration::from_secs(60));
+    lab.left_running(&session);
+    assert!(
+        lab.latest_event_at() < restored_at,
+        "begun before it by its clock"
+    );
+    let died = lab.latest_event_at();
+    lab.clock.advance(std::time::Duration::from_secs(5 * 60));
+    let (daemon, _) = lab.start_after(HostKind::Daemon, Some(died));
+    assert_eq!(daemon.continuable_sessions().unwrap(), vec![session.id]);
+    assert!(lab.holds(session.id).is_empty());
+}
+
+// A task interrupted before the backup, its host down a moment, is held
+// `RESTORED` once the store is restored, the latest restore deciding though an
+// earlier one preceded the whole session; and a recovery after a restore, the
+// record of the host before cut, judges the host that ran a restored turn by
+// the backup's latest event, never by the restore's own record.
+#[test]
+fn an_interrupted_task_is_held_after_a_restore_and_the_restore_is_no_sign_of_life() {
+    let lab = Lab::new();
+    lab.restored(Timestamp::UNIX_EPOCH);
+    let (_, session) = lab.talked(1, &[]);
+    let turn = lab.interrupt(&session);
+    lab.clock.advance(std::time::Duration::from_secs(10));
+    lab.restored(lab.clock.now());
+    let (daemon, _) = lab.start_after(HostKind::Daemon, None);
+    assert!(daemon.continuable_sessions().unwrap().is_empty());
+    let holds = lab.holds(session.id);
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(hold_of(&holds[0]).turn_id, turn);
+    assert_eq!(
+        hold_of(&holds[0]).reason,
+        oath_core::session::ContinuationHeldReason::Restored
+    );
+
+    let other = Lab::new();
+    let (_, session) = other.talked(1, &[]);
+    let running = other.left_running(&session);
+    let latest = other.latest_event_at();
+    other
+        .clock
+        .advance(std::time::Duration::from_secs(2 * 60 * 60));
+    other.restored(latest);
+    other.clock.advance(std::time::Duration::from_secs(60));
+    other.start_after(HostKind::Daemon, None);
+    assert_eq!(other.previous_host_last_alive_at(), Some(latest));
+    assert_eq!(other.ending(running).host_last_alive_at, Some(latest));
+}

@@ -49,8 +49,15 @@ impl Host {
     /// Stop this host and start another over its data and socket, as a
     /// restart does.
     pub(crate) async fn restart(self, script: &str) -> Self {
+        self.restart_after(script, |_| {}).await
+    }
+
+    /// [`Self::restart`], with `between` given the data directory while no
+    /// host holds it.
+    pub(crate) async fn restart_after(self, script: &str, between: impl FnOnce(&Path)) -> Self {
         self.shutdown.trigger();
         let _ = tokio::time::timeout(WAIT, self.server).await;
+        between(&self.dir.path().join("data"));
         Self::start_full(self.dir, script, false, None, None, self.undo).await
     }
 
@@ -2034,6 +2041,89 @@ async fn a_session_whose_folder_is_gone_loads_read_only() {
             .as_str()
             .is_some_and(|m| m.contains("does not work in")),
         "{elsewhere}"
+    );
+    second.close().await;
+    host.stop().await;
+}
+
+// Editor: the store restored while a turn ran, the daemon started after it
+// holds the task `RESTORED`; an editor listing the folder marks the session,
+// and one reopening it is told why its task waits, by the backup's time, and
+// the command that continues it, since the editor offers no resume of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_reopening_a_task_held_by_a_restore_is_told_why_and_how_to_go_on() {
+    let host = Host::start(&answers(&["before the backup"])).await;
+    let folder = host.folder("restored", false).await;
+    let mut first = Editor::start(&host.endpoint);
+    first.initialize().await;
+    let session = first.open(&folder).await;
+    first
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "hello" }] }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    first.close().await;
+    let taken = oath_core::time::Timestamp::parse_rfc3339("2026-11-01T09:30:41Z").unwrap();
+    let database = host.dir.path().join("data").join("state.db");
+    let host = host
+        .restart_after(&answers(&["should not be asked"]), |data| {
+            let database = data.join("state.db");
+            crate::backup_commands::a_turn_left_in(&database, &session, false);
+            crate::backup_commands::restored_in(&database, taken);
+        })
+        .await;
+    let deadline = std::time::Instant::now() + WAIT;
+    while !crate::backup_commands::ledger(&database).iter().any(|e| {
+        matches!(
+            e.payload,
+            oath_core::event::DomainEvent::TaskContinuationHeld(_)
+        )
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon never held the task"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut second = Editor::start(&host.endpoint);
+    second
+        .call(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": { "session": { "notices": {} } } }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("initialized");
+    let why = "the store was restored from a backup taken 2026-11-01 09:30 UTC";
+    let listed = second
+        .call("session/list", json!({ "cwd": folder }), &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        listed["sessions"][0]["title"]
+            .as_str()
+            .is_some_and(|title| title.ends_with(&format!("(waiting for you: {why})"))),
+        "{listed}"
+    );
+    second
+        .call(
+            "session/load",
+            json!({ "sessionId": session, "cwd": folder, "mcpServers": [] }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("loaded");
+    let told = second
+        .until(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+        .await;
+    assert_eq!(
+        told["params"]["update"]["title"],
+        format!("This session's task waits for you: {why}"),
+        "{told}"
     );
     second.close().await;
     host.stop().await;

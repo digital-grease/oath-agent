@@ -74,8 +74,9 @@ which the service does not start again; what it said is in
 
 A turn interrupted because its daemon stopped ends with `130`. The next
 daemon continues it by itself when the daemon was down for less than an
-hour; after a longer outage it waits for you, and `oath session resume`
-continues it and ends by this table.
+hour; after a longer outage, or once the store was restored from a backup,
+it waits for you, and `oath session resume` continues it and ends by this
+table.
 
 Every other command keeps `0` for done and `1` for anything that stopped
 it, `oath backup` and `oath restore` among them, but `oath daemon run`,
