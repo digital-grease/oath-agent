@@ -105,6 +105,15 @@ fn ok(output: &Output) -> String {
     text
 }
 
+/// What a command that succeeded printed on its standard output alone: a
+/// value read back, such as a session's id, is never taken from its standard
+/// error, where a host logs what it says of the machine (a kernel without
+/// Landlock's socket restriction among them).
+fn printed(output: &Output) -> String {
+    assert!(output.status.success(), "{}", said(output));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::metadata(path).unwrap().mode() & 0o777
@@ -150,7 +159,7 @@ fn anthropic_stub() -> Stub {
 fn a_session_is_answered(person: &Person) {
     let work = person.path("work");
     let work = work.to_str().unwrap();
-    let session = ok(&person.run(
+    let session = printed(&person.run(
         &[
             "--in-process",
             "session",

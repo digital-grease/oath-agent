@@ -286,6 +286,14 @@ fn a_store_a_session_left_cleanly_has_no_defect() {
 // kernel offers no Landlock restriction on connecting to a named socket exactly
 // where the host's own probe says so, and says nothing of it where the kernel
 // offers it, as this one may.
+/// How many findings the running kernel adds to a store's check: one,
+/// `socket_restriction_unavailable`, exactly where the host's own probe says
+/// the kernel offers no Landlock restriction on connecting to a named socket
+/// (CI's runner among them), and none where it does.
+fn the_kernels_finding() -> usize {
+    usize::from(oath_runtime::landlock_probe() == oath_runtime::LandlockProbe::Unavailable)
+}
+
 #[test]
 fn doctor_says_the_kernel_lacks_the_socket_restriction_exactly_where_it_does() {
     let scenario = Scenario::new();
@@ -342,7 +350,15 @@ fn a_host_stopped_mid_turn_leaves_defects_that_repair_settles() {
     assert!(stdout.contains("operation_unknown"), "{stdout}");
     // And what the session's restore points hold, information too.
     assert!(stdout.contains("restore_points_held"), "{stdout}");
-    assert!(stdout.contains("no defects; 2 for information"), "{stdout}");
+    // Beside them, the running kernel's own finding where it lacks
+    // Landlock's socket restriction, as CI's runner does.
+    assert!(
+        stdout.contains(&format!(
+            "no defects; {} for information",
+            2 + the_kernels_finding()
+        )),
+        "{stdout}"
+    );
     assert!(
         scenario.events() > before,
         "recovery records what it settles"
@@ -456,16 +472,21 @@ fn the_totals_count_every_finding_past_the_listing_cap() {
     assert_eq!(code, 0, "{stdout}");
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     // Beside them, what the session's restore points hold, one finding for
-    // its folder.
+    // its folder, and the running kernel's own where it lacks Landlock's socket
+    // restriction.
+    let machine = the_kernels_finding();
     let findings: Vec<&serde_json::Value> = report["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|finding| finding["kind"] != "restore_points_held")
+        .filter(|finding| {
+            finding["kind"] != "restore_points_held"
+                && finding["kind"] != "socket_restriction_unavailable"
+        })
         .collect();
-    let held = report["findings"].as_array().unwrap().len() - findings.len();
+    let held = report["findings"].as_array().unwrap().len() - findings.len() - machine;
     assert_eq!(held, 1, "{report}");
-    assert_eq!(report["information"], planted + held, "{report}");
+    assert_eq!(report["information"], planted + held + machine, "{report}");
     assert_eq!(findings.len(), listed + 1, "the rest summed in one line");
     assert_eq!(
         findings[listed]["detail"],
@@ -473,7 +494,10 @@ fn the_totals_count_every_finding_past_the_listing_cap() {
     );
     let (_, stdout, _) = scenario.doctor(&["--quick"]);
     assert!(
-        stdout.contains(&format!("no defects; {} for information", planted + held)),
+        stdout.contains(&format!(
+            "no defects; {} for information",
+            planted + held + machine
+        )),
         "{stdout}"
     );
 }

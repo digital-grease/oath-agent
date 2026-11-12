@@ -276,12 +276,16 @@ impl Lab {
             )
         });
         // What the session's restore points hold is information about undo,
-        // never something wrong: every other finding is.
+        // never something wrong, and the running kernel's own finding where it
+        // lacks Landlock's socket restriction is the machine's, never a
+        // plugin's doing: every other finding is.
+        let lacks = oath_runtime::landlock_probe() == oath_runtime::LandlockProbe::Unavailable;
         let findings: Vec<&Value> = report["findings"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|finding| finding["kind"] != "restore_points_held")
+            .filter(|finding| !(lacks && finding["kind"] == "socket_restriction_unavailable"))
             .collect();
         assert!(findings.is_empty(), "{report:#}");
     }

@@ -99,6 +99,9 @@ jobs:
           systemctl show "user@${uid}.service" -p Delegate -p DelegateControllers
           cat "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers"
           cat "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.subtree_control"
+          # The inner sh expands $(...) in the scope's own cgroup, so the quotes
+          # are single on purpose.
+          # shellcheck disable=SC2016
           systemd-run --user --scope --quiet -p Delegate=yes --slice=app-oath.slice \
             sh -c 'cat /proc/self/cgroup; cat "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cgroup.controllers"'
 
