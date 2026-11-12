@@ -20,6 +20,19 @@
 //! is still open, or expired, or holds nothing; and a session that is
 //! archived, or another principal's.
 //!
+//! # Asked as a turn ends
+//!
+//! A root turn's span is closed by a scan right after its `turn.completed`
+//! (`crate::restore_points`), so a plan or a restore asked the moment a
+//! turn ends, as a client that saw the end asks it, would find the span
+//! open, or not yet taken, and be refused. Where the session's latest root
+//! turn has ended and this host has a span of it still to close, the plan
+//! and the restore first wait for that close, on the calling thread, at
+//! most [`oath_core::restore::SPAN_CLOSE_WAIT`], and then go on as asked
+//! (the remedy record carried). Nothing else is waited for: a turn that runs or
+//! waits, and a span a host that stopped left open, which no live host will
+//! close, are refused at once, as before.
+//!
 //! # Read only
 //!
 //! Computing a plan records nothing and writes nothing: the folder is read
@@ -36,7 +49,7 @@ use oath_core::restore::{
     RestoreDisposition, RestoreJournalStatus, RestorePlan, RestorePoint, RestorePointReason,
     RestorePointStatus, RestoreTarget, UndoneOperation, WritableProcess,
 };
-use oath_core::session::{Session, SessionStatus};
+use oath_core::session::{Session, SessionStatus, TurnStatus};
 use oath_execution::isolation::restore::FolderLocks;
 use oath_execution::isolation::restore::plan::{FolderPlanRequest, PlanSpan, plan_digest};
 use oath_store::repository::{
@@ -150,13 +163,52 @@ impl InProcessSessionRuntime {
     /// keeps no restore points, an archived session, a name that is no
     /// workspace path, and a target refused (module documentation), each
     /// saying why and how to go on; and the store's or the walk's error.
+    /// Asked just after a root turn ended, it first waits for this host to
+    /// close the turn's span, at most the host's bound (module
+    /// documentation, "Asked as a turn ends").
     pub fn plan_restore(
         &self,
         by: PrincipalId,
         session_id: SessionId,
         ask: &RestoreAsk,
     ) -> RuntimeResult<RestorePlan> {
+        if let Some(points) = &self.restore
+            && let Some(turn) = self.ended_root_turn(by, session_id)
+        {
+            // At once where this host holds no span of it live, as for one
+            // a host that stopped left open.
+            points.live().wait_for(turn, points.close_wait());
+        }
         self.plan_restore_holding(by, session_id, ask, None)
+    }
+
+    /// The latest root turn of `session_id`, a session of `by`'s, where it
+    /// has ended: a span of it this host has still to close is what a plan
+    /// or a restore asked just after the turn's end waits for (module
+    /// documentation, "Asked as a turn ends"). `None` for a turn that runs
+    /// or waits, refused at once, and for a session that is not `by`'s,
+    /// whose wait would say it exists; and where the store cannot be read,
+    /// the plan then reading it again and saying why.
+    pub(super) fn ended_root_turn(&self, by: PrincipalId, session_id: SessionId) -> Option<TurnId> {
+        let reader = self.db.reader().ok()?;
+        session_repo::get(&reader, session_id)
+            .ok()
+            .flatten()
+            .filter(|session| session.principal_id == by)?;
+        // A child's turn takes no span, and one begun during the root's is
+        // listed after it.
+        let latest = session_repo::list_turns(&reader, session_id)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find(|turn| {
+                turn.agent_id
+                    .is_none_or(|agent| agent == turn.root_agent_id)
+            })?;
+        if matches!(latest.status, TurnStatus::Running | TurnStatus::Waiting) {
+            return None;
+        }
+        Some(latest.id)
     }
 
     /// [`Self::plan_restore`], its walk of the folder under `held`, the

@@ -4,7 +4,10 @@
 //! 1. **Refused** while a turn of the session runs or waits, while a turn of
 //!    any session runs in the folder or a recorded folder overlapping it,
 //!    while another restore of any of them is unsettled or being made, and
-//!    for an archived session; each saying how to go on.
+//!    for an archived session; each saying how to go on. Asked just after
+//!    a root turn ended, it first waits, as a plan does, for this host to
+//!    close the turn's span (`super::restore_plan`, "Asked as a turn
+//!    ends").
 //! 2. **The locks**: the folder's scan lock and publish lock and every
 //!    overlapping folder's, held from here to the end and by reference, so
 //!    no scan of the restore asks for them again.
@@ -232,6 +235,16 @@ impl InProcessSessionRuntime {
         session_repo::get(&self.db.reader()?, session_id)?
             .filter(|session| session.principal_id == by)
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
+        // Asked just after a root turn ended, the turn's span closed by this
+        // host first, as a plan waits for it, and before any lock is taken,
+        // since the close's scan takes the folder's (`super::restore_plan`,
+        // "Asked as a turn ends"); on a blocking thread, so a caller on an
+        // executor's own thread never holds back the turn that closes it.
+        if let Some(turn) = self.ended_root_turn(by, session_id) {
+            let live = Arc::clone(points.live());
+            let wait = points.close_wait();
+            let _ = tokio::task::spawn_blocking(move || live.wait_for(turn, wait)).await;
+        }
         // An archived session is refused by its plan, under the locks.
         let folder =
             workspace_repo::of_session(&self.db.reader()?, session_id)?.ok_or_else(|| {

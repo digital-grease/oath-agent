@@ -867,7 +867,13 @@ impl Shell {
                                 // A plan asked for anew replaces the one
                                 // printed: nothing is made until it is shown.
                                 printed = None;
-                                let retry_until = turn_ended.map(|ended| ended + SPAN_CLOSE_WAIT);
+                                // A plan the host refuses is asked for
+                                // again for its own bound after a turn
+                                // ended: the host waits for the turn's span to
+                                // close before it answers, so this asks again
+                                // only where that may still be the refusal.
+                                let retry_until = turn_ended
+                                    .map(|ended| ended + oath_core::restore::SPAN_CLOSE_WAIT);
                                 tokio::spawn(async move {
                                     let planned =
                                         ask_plan(&client, session_id, command, retry_until).await;
@@ -1189,14 +1195,6 @@ async fn offered_prompts(client: &Client) -> Vec<String> {
 const UNPRINTED_RESTORE: &str = "(nothing was restored: `:undo`, `:undo <turn>`, `:undo before \
                                  <turn>` or `:redo` prints a plan first, and `:restore` makes \
                                  only the plan the shell printed last)";
-
-/// How long after a turn of the session ended a plan the host refuses is
-/// asked for again: the turn's span is closed right after its ending.
-///
-/// **Provisional**, the editor adapter's number: a steady-state close takes
-/// well under a second, and a refusal that is not the span's, asked so soon
-/// after a turn, is said this much later.
-const SPAN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A person's undo command.
 #[derive(Debug, Clone, PartialEq, Eq)]

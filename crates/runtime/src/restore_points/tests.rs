@@ -182,6 +182,9 @@ fn the_hosts_undo_settings_are_the_memos_and_each_key_replaces_its_own() {
     assert_eq!(host.keep_present_bytes, 4 << 30);
     assert_eq!(host.bounds, ScanBounds::HOST);
     assert_eq!(host.bounds.resumed_time, Duration::from_secs(15));
+    // A plan asked as a turn ends waits ten seconds at most for its span's
+    // close.
+    assert_eq!(host.close_wait, Duration::from_secs(10));
     let given = host.clone().with(&UndoKeys {
         keep_present_bytes: Some(1 << 20),
         include: Some(vec![".toolstate/".to_owned()]),
@@ -205,6 +208,12 @@ struct Lab {
 
 impl Lab {
     fn new(turns: &[serde_json::Value]) -> Self {
+        Self::waiting(turns, oath_core::restore::SPAN_CLOSE_WAIT)
+    }
+
+    /// A lab whose plans and restores wait at most `close_wait` for a span
+    /// this host has still to close.
+    fn waiting(turns: &[serde_json::Value], close_wait: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         std::fs::write(dir.path().join("workspace/notes.md"), "before\n").unwrap();
@@ -237,6 +246,7 @@ impl Lab {
                 disk_floor: 0,
                 ..ScanBounds::HOST
             },
+            close_wait,
             ..UndoSettings::host()
         });
         let runtime = crate::session::InProcessSessionRuntime::new(
@@ -1213,4 +1223,414 @@ async fn an_expiry_pass_waits_for_a_scan_of_its_folder() {
         .recv_timeout(Duration::from_secs(30))
         .expect("and runs once they are let go");
     pass.join().unwrap();
+}
+
+/// How long a test holds a span's close back, and how soon a refusal that
+/// waits for nothing must come, far inside the host's 10 seconds.
+const HELD: Duration = Duration::from_millis(300);
+const AT_ONCE: Duration = Duration::from_millis(2500);
+
+/// The person, and the folder, of `session`.
+fn person_and_folder(lab: &Lab, session: SessionId) -> (PrincipalId, WorkspaceId) {
+    let reader = lab.db.reader().unwrap();
+    let person = oath_store::repository::session::get(&reader, session)
+        .unwrap()
+        .unwrap()
+        .principal_id;
+    let folder = oath_store::repository::workspace::of_session(&reader, session)
+        .unwrap()
+        .unwrap()
+        .id;
+    (person, folder)
+}
+
+/// The latest turn of `session`.
+fn latest_turn(lab: &Lab, session: SessionId) -> oath_core::session::Turn {
+    oath_store::repository::session::list_turns(&lab.db.reader().unwrap(), session)
+        .unwrap()
+        .pop()
+        .expect("a turn")
+}
+
+/// The ask of undoing `turn_id`.
+fn undo(turn_id: TurnId) -> crate::RestoreAsk {
+    crate::RestoreAsk {
+        target: RestoreTarget::Turn { turn_id },
+        names: oath_core::restore::PlanNames::default(),
+        diff: false,
+    }
+}
+
+/// A span of `turn`, which has ended, opened as its runner opens one and
+/// its restore point taken: live in this host, its close still to come,
+/// as a turn's span is between its `turn.completed` and its close.
+async fn ended_with_its_close_to_come(
+    lab: &Lab,
+    session: SessionId,
+    turn: &oath_core::session::Turn,
+) -> Span {
+    let (person, folder) = person_and_folder(lab, session);
+    let points = lab.points();
+    let mut span = points.open(points.taking(
+        session,
+        person,
+        folder,
+        SpanOf::Turn {
+            turn_id: turn.id,
+            reason: RestorePointReason::TurnResumed,
+            checkpoint_id: None,
+            task_id: turn.task_id,
+            agent_id: turn.root_agent_id,
+        },
+        None,
+        true,
+    ));
+    assert!(span.taken().await.is_some(), "its restore point is taken");
+    span
+}
+
+/// Close `span` once `after` has passed, or once `early` is sent.
+fn close_later(
+    points: &Arc<RestorePoints>,
+    span: Span,
+    early: Option<tokio::sync::oneshot::Receiver<()>>,
+    after: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let points = Arc::clone(points);
+    tokio::spawn(async move {
+        match early {
+            Some(early) => {
+                tokio::select! {
+                    () = tokio::time::sleep(after) => {}
+                    _ = early => {}
+                }
+            }
+            None => tokio::time::sleep(after).await,
+        }
+        let closing = points.closing(RestorePointClosedBy::Ended, None);
+        points.close(span, closing).await;
+    })
+}
+
+// A plan asked the moment a root turn ends, its span's restore point neither
+// taken nor closed yet, waits on the host for the span's close and is then
+// made, rather than refused for the client to ask again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_asked_the_moment_a_root_turn_ends_waits_for_its_span_and_is_made() {
+    let lab = Lab::new(&[text("ended")]);
+    let session = lab.runtime.create_session("end").await.unwrap();
+    let (person, folder) = person_and_folder(&lab, session);
+    let Lab {
+        dir: _dir,
+        runtime,
+        db,
+        ..
+    } = lab;
+    let rt = Arc::new(runtime);
+    // The folder's locks held, so the turn's span is neither taken nor
+    // closed until they go, and the turn ends first: no operation of it
+    // waits on the gate.
+    let held = rt
+        .restore_points()
+        .unwrap()
+        .workspaces()
+        .lock_folder(folder)
+        .unwrap();
+    let prompting = {
+        let rt = Arc::clone(&rt);
+        tokio::spawn(async move { rt.prompt(session, "end", crate::Cancellation::new()).await })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let turn = loop {
+        let latest = oath_store::repository::session::list_turns(&db.reader().unwrap(), session)
+            .unwrap()
+            .pop();
+        if let Some(turn) = latest
+            && turn.status == oath_core::session::TurnStatus::Completed
+        {
+            break turn;
+        }
+        assert!(std::time::Instant::now() < deadline, "the turn never ended");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let planning = {
+        let rt = Arc::clone(&rt);
+        tokio::task::spawn_blocking(move || rt.plan_restore(person, session, &undo(turn.id)))
+    };
+    tokio::time::sleep(HELD).await;
+    assert!(
+        !planning.is_finished(),
+        "a plan asked before the turn's span is closed waits for it"
+    );
+    drop(held);
+    let plan = planning
+        .await
+        .unwrap()
+        .expect("the plan, once the span is closed");
+    assert_eq!(plan.returns_before, Some(turn.id));
+    prompting.await.unwrap().unwrap();
+}
+
+// A plan asked of a turn that has ended, its span's restore point taken and
+// still open, waits for the host to close it and is then made; the refusal this
+// replaces said the span "is still open".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_of_an_ended_turn_whose_span_this_host_closes_waits_for_the_close() {
+    let lab = Lab::new(&[make("made.txt"), text("made")]);
+    let rt = &lab.runtime;
+    let session = rt.create_session("make").await.unwrap();
+    rt.prompt(session, "make", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let (person, _) = person_and_folder(&lab, session);
+    let turn = latest_turn(&lab, session);
+    let span = ended_with_its_close_to_come(&lab, session, &turn).await;
+    let closer = close_later(lab.points(), span, None, HELD);
+    let started = std::time::Instant::now();
+    let plan = tokio::task::block_in_place(|| rt.plan_restore(person, session, &undo(turn.id)));
+    let waited = started.elapsed();
+    closer.await.unwrap();
+    let plan = plan.expect("the plan, once the span is closed");
+    assert!(waited >= HELD, "it waited for the close: {waited:?}");
+    assert!(waited < AT_ONCE, "and no longer: {waited:?}");
+    assert_eq!(plan.returns_before, Some(turn.id));
+    assert!(
+        plan.entries.iter().any(|entry| entry.path == "made.txt"
+            && entry.disposition == oath_core::restore::RestoreDisposition::Restore),
+        "{plan:?}"
+    );
+}
+
+// A restore asked of a turn whose span this host has still to close waits for
+// the close before it takes any lock, the close's scan needing the folder's,
+// and is then made at the plan's digest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_of_an_ended_turn_whose_span_this_host_closes_waits_for_the_close() {
+    let lab = Lab::new(&[make("made.txt"), text("made")]);
+    let rt = &lab.runtime;
+    let session = rt.create_session("make").await.unwrap();
+    rt.prompt(session, "make", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let (person, _) = person_and_folder(&lab, session);
+    let turn = latest_turn(&lab, session);
+    let digest = rt
+        .plan_restore(person, session, &undo(turn.id))
+        .unwrap()
+        .digest;
+    let span = ended_with_its_close_to_come(&lab, session, &turn).await;
+    let closer = close_later(lab.points(), span, None, HELD);
+    let started = std::time::Instant::now();
+    let made = rt.restore(person, session, &undo(turn.id), &digest).await;
+    let waited = started.elapsed();
+    closer.await.unwrap();
+    let made = made.expect("the restore, once the span is closed");
+    assert!(waited >= HELD, "it waited for the close: {waited:?}");
+    assert_eq!(made.status, RestoreJournalStatus::Completed);
+    assert!(
+        !lab.dir.path().join("workspace/made.txt").exists(),
+        "put back"
+    );
+}
+
+// The wait is for an ended turn's close alone. A turn that runs or waits is
+// refused at once, by a plan and by a restore, though this host holds a span of
+// it live; so is a session that is not the asker's, whose wait would say it
+// exists; and a child's turn begun after the root's is passed by, the root's
+// ended turn waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_runs_or_waits_is_refused_at_once_however_its_span_stands() {
+    let lab = Lab::new(&[make("made.txt"), text("made")]);
+    let rt = &lab.runtime;
+    let session = rt.create_session("make").await.unwrap();
+    rt.prompt(session, "make", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let (person, _) = person_and_folder(&lab, session);
+    let turn = latest_turn(&lab, session);
+    let digest = rt
+        .plan_restore(person, session, &undo(turn.id))
+        .unwrap()
+        .digest;
+    let span = ended_with_its_close_to_come(&lab, session, &turn).await;
+    let (early, now) = tokio::sync::oneshot::channel();
+    let closer = close_later(lab.points(), span, Some(now), Duration::from_secs(60));
+
+    // Another principal's ask is not found, and waits for nothing.
+    let started = std::time::Instant::now();
+    let other = PrincipalId::generate();
+    let refused = tokio::task::block_in_place(|| rt.plan_restore(other, session, &undo(turn.id)));
+    assert!(
+        matches!(refused, Err(RuntimeError::SessionNotFound(_))),
+        "{refused:?}"
+    );
+    let refused = rt.restore(other, session, &undo(turn.id), &digest).await;
+    assert!(
+        matches!(refused, Err(RuntimeError::SessionNotFound(_))),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() < AT_ONCE,
+        "another's session waits for nothing"
+    );
+
+    let sql = rusqlite::Connection::open(lab.dir.path().join("state.db")).unwrap();
+    for status in ["RUNNING", "WAITING"] {
+        sql.execute(
+            "UPDATE turns SET status = ?2 WHERE id = ?1",
+            rusqlite::params![turn.id.to_string(), status],
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let refused =
+            tokio::task::block_in_place(|| rt.plan_restore(person, session, &undo(turn.id)));
+        assert!(
+            matches!(&refused, Err(RuntimeError::Refused(why)) if why.contains("still open")),
+            "{status}: {refused:?}"
+        );
+        let refused = rt.restore(person, session, &undo(turn.id), &digest).await;
+        assert!(
+            matches!(&refused, Err(RuntimeError::Refused(why)) if why.contains("running or waiting")),
+            "{status}: {refused:?}"
+        );
+        assert!(started.elapsed() < AT_ONCE, "{status}: refused at once");
+    }
+
+    // The root's turn ended, a child's begun after it: the root's is the
+    // one waited for.
+    sql.execute(
+        "UPDATE turns SET status = 'COMPLETED' WHERE id = ?1",
+        rusqlite::params![turn.id.to_string()],
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO turns (id, session_id, task_id, root_agent_id, status, trigger_event_id, \
+         started_at, completed_at, agent_id) \
+         SELECT ?2, session_id, task_id, root_agent_id, 'COMPLETED', trigger_event_id, \
+         completed_at, completed_at, ?3 FROM turns WHERE id = ?1",
+        rusqlite::params![
+            turn.id.to_string(),
+            TurnId::generate().to_string(),
+            AgentId::generate().to_string()
+        ],
+    )
+    .unwrap();
+    drop(sql);
+    assert_ne!(
+        latest_turn(&lab, session).id,
+        turn.id,
+        "the child's is listed last"
+    );
+    let started = std::time::Instant::now();
+    let closing = tokio::spawn(async move {
+        tokio::time::sleep(HELD).await;
+        let _ = early.send(());
+    });
+    let plan = tokio::task::block_in_place(|| rt.plan_restore(person, session, &undo(turn.id)));
+    let waited = started.elapsed();
+    closing.await.unwrap();
+    closer.await.unwrap();
+    assert!(plan.is_ok(), "{plan:?}");
+    assert!(
+        waited >= HELD,
+        "the root's ended turn is waited for: {waited:?}"
+    );
+}
+
+// A span no live host will close, as one a host that stopped left open, is
+// refused at once by a plan and by a restore, never waited for: only the next
+// start that reaches its folder closes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_span_a_stopped_host_left_open_is_refused_at_once() {
+    let lab = Lab::new(&[make("made.txt"), text("made"), text("beside")]);
+    let rt = &lab.runtime;
+    let session = rt.create_session("make").await.unwrap();
+    rt.prompt(session, "make", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let (person, folder) = person_and_folder(&lab, session);
+    let turn = latest_turn(&lab, session);
+    let digest = rt
+        .plan_restore(person, session, &undo(turn.id))
+        .unwrap()
+        .digest;
+    // Another session's span, live here with its close to come, is none of
+    // this session's to wait for.
+    let beside = rt.create_session("beside").await.unwrap();
+    rt.prompt(beside, "beside", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let beside_turn = latest_turn(&lab, beside);
+    let beside_span = ended_with_its_close_to_come(&lab, beside, &beside_turn).await;
+    let (early, now) = tokio::sync::oneshot::channel();
+    let closer = close_later(
+        lab.points(),
+        beside_span,
+        Some(now),
+        Duration::from_secs(60),
+    );
+    // Taken as a runner takes one, by a host that then stopped: open in
+    // the store, live in no host.
+    let points = Arc::clone(lab.points());
+    let taking = points.taking(
+        session,
+        person,
+        folder,
+        SpanOf::Turn {
+            turn_id: turn.id,
+            reason: RestorePointReason::TurnResumed,
+            checkpoint_id: None,
+            task_id: turn.task_id,
+            agent_id: turn.root_agent_id,
+        },
+        None,
+        true,
+    );
+    tokio::task::spawn_blocking(move || points.take(&taking, None).0)
+        .await
+        .unwrap()
+        .expect("its restore point is taken");
+    let started = std::time::Instant::now();
+    let refused = tokio::task::block_in_place(|| rt.plan_restore(person, session, &undo(turn.id)));
+    assert!(
+        matches!(&refused, Err(RuntimeError::Refused(why)) if why.contains("still open")),
+        "{refused:?}"
+    );
+    let refused = rt.restore(person, session, &undo(turn.id), &digest).await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::Refused(why)) if why.contains("still open")),
+        "{refused:?}"
+    );
+    assert!(started.elapsed() < AT_ONCE, "refused at once");
+    let _ = early.send(());
+    closer.await.unwrap();
+}
+
+// The wait is bounded. A span this host holds live and does not close within
+// `close_wait` leaves the plan refused as before, once the bound has passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_waits_for_a_close_no_longer_than_its_bound() {
+    let lab = Lab::waiting(&[make("made.txt"), text("made")], HELD);
+    let rt = &lab.runtime;
+    let session = rt.create_session("make").await.unwrap();
+    rt.prompt(session, "make", crate::Cancellation::new())
+        .await
+        .unwrap();
+    let (person, _) = person_and_folder(&lab, session);
+    let turn = latest_turn(&lab, session);
+    let span = ended_with_its_close_to_come(&lab, session, &turn).await;
+    // Closed only well past the bound, or as the test is done.
+    let (early, now) = tokio::sync::oneshot::channel();
+    let closer = close_later(lab.points(), span, Some(now), AT_ONCE);
+    let started = std::time::Instant::now();
+    let refused = tokio::task::block_in_place(|| rt.plan_restore(person, session, &undo(turn.id)));
+    let waited = started.elapsed();
+    let _ = early.send(());
+    closer.await.unwrap();
+    assert!(
+        matches!(&refused, Err(RuntimeError::Refused(why)) if why.contains("still open")),
+        "{refused:?}"
+    );
+    assert!(waited >= HELD, "it waited the bound: {waited:?}");
+    assert!(waited < AT_ONCE, "and no longer: {waited:?}");
 }

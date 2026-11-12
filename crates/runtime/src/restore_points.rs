@@ -115,6 +115,11 @@ pub struct UndoSettings {
     /// [`oath_store::restore::PASS_BLOBS`], no `[undo]` key; a test gives a
     /// smaller one, so what runs pass after pass is shown at a few files.
     pub pass_blobs: usize,
+    /// How long a plan or a restore asked just after a root turn ended
+    /// waits for this host to close the turn's span: the host's
+    /// [`oath_core::restore::SPAN_CLOSE_WAIT`], no `[undo]` key; a test
+    /// gives a shorter one, so the bound is shown without waiting it out.
+    pub close_wait: std::time::Duration,
 }
 
 impl UndoSettings {
@@ -131,6 +136,7 @@ impl UndoSettings {
             exclude: Vec::new(),
             bounds: ScanBounds::HOST,
             pass_blobs: oath_store::restore::PASS_BLOBS,
+            close_wait: oath_core::restore::SPAN_CLOSE_WAIT,
         }
     }
 
@@ -453,6 +459,7 @@ pub(crate) struct RestorePoints {
     clock: Arc<dyn Clock>,
     settings: UndoSettings,
     paths: UndoPaths,
+    live: Arc<LiveSpans>,
 }
 
 impl RestorePoints {
@@ -480,6 +487,7 @@ impl RestorePoints {
             clock,
             settings,
             paths,
+            live: Arc::default(),
         })
     }
 
@@ -496,6 +504,18 @@ impl RestorePoints {
     /// The folders' service its scans walk, a plan's walk among them.
     pub(crate) fn workspaces(&self) -> &Arc<WorkspaceService> {
         &self.workspaces
+    }
+
+    /// The spans of root turns this host has opened and not yet closed or
+    /// let go: what a plan or a restore asked as a turn ends waits on.
+    pub(crate) fn live(&self) -> &Arc<LiveSpans> {
+        &self.live
+    }
+
+    /// How long a plan or a restore waits for this host to close a span
+    /// ([`UndoSettings::close_wait`]).
+    pub(crate) const fn close_wait(&self) -> std::time::Duration {
+        self.settings.close_wait
     }
 
     /// The identities and time of a taking, chosen now.
@@ -540,12 +560,20 @@ impl RestorePoints {
     /// Begin taking a restore point on a thread of its own, beside what its
     /// turn does next: a span whose [`Span::taken`] is the gate.
     pub(crate) fn open(self: &Arc<Self>, taking: Taking) -> Span {
+        // Live from before its point is taken until after it is closed: a
+        // plan that finds the turn ended while its close is still to come
+        // finds the span live here, whether or not its point is taken yet.
+        let live = match taking.of {
+            SpanOf::Turn { turn_id, .. } => Some(self.live.hold(taking.point_id, turn_id)),
+            SpanOf::Restore { .. } => None,
+        };
         let points = Arc::clone(self);
         Span {
             taking: Some(tokio::task::spawn_blocking(move || {
                 points.take(&taking, None).0
             })),
             taken: None,
+            live,
         }
     }
 
@@ -555,6 +583,9 @@ impl RestorePoints {
     /// operation waits for its scan before its close. Then, its locks let go,
     /// the folder's expiry pass, one and bounded.
     pub(crate) async fn close(self: &Arc<Self>, mut span: Span, closing: Closing) {
+        // Live until the close is committed or given up, on whichever
+        // thread that happens, the expiry pass after it apart.
+        let live = span.live.take();
         let Some(opened) = span.taken().await.cloned() else {
             return;
         };
@@ -571,6 +602,7 @@ impl RestorePoints {
                 None,
                 WhenUnscanned::CloseWithNothing,
             );
+            drop(live);
             // Then the folder's expiry pass, the close's locks let go,
             // bounded so a turn's end waits for no more than one, caused by the
             // close it follows.
@@ -1480,6 +1512,63 @@ pub(crate) struct TurnPoints<'a> {
 pub(crate) struct Span {
     taking: Option<tokio::task::JoinHandle<Option<Opened>>>,
     taken: Option<Option<Opened>>,
+    /// Its place among this host's live spans, given up as it is closed,
+    /// or as it is dropped unclosed.
+    live: Option<Live>,
+}
+
+/// The spans of root turns this host has opened and not yet closed or let
+/// go, each by its restore point and its turn: what a plan or a restore
+/// asked just after a turn's end waits on, for at most
+/// [`UndoSettings::close_wait`]. Only this host's spans are here, so a span a
+/// host that stopped left open is never waited for.
+#[derive(Debug, Default)]
+pub(crate) struct LiveSpans {
+    open: std::sync::Mutex<BTreeMap<RestorePointId, TurnId>>,
+    gone: std::sync::Condvar,
+}
+
+impl LiveSpans {
+    /// Hold `point_id`, a span of `turn_id`, live until the guard goes.
+    fn hold(self: &Arc<Self>, point_id: RestorePointId, turn_id: TurnId) -> Live {
+        self.lock().insert(point_id, turn_id);
+        Live {
+            spans: Arc::clone(self),
+            point_id,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<RestorePointId, TurnId>> {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait, at most `wait`, while a span of `turn_id` is live in this
+    /// host, on the calling thread; at once where none is.
+    pub(crate) fn wait_for(&self, turn_id: TurnId, wait: std::time::Duration) {
+        drop(
+            self.gone
+                .wait_timeout_while(self.lock(), wait, |open| {
+                    open.values().any(|turn| *turn == turn_id)
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+}
+
+/// A span's place among [`LiveSpans`], given up as it is dropped.
+#[derive(Debug)]
+struct Live {
+    spans: Arc<LiveSpans>,
+    point_id: RestorePointId,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.spans.lock().remove(&self.point_id);
+        self.spans.gone.notify_all();
+    }
 }
 
 impl Span {

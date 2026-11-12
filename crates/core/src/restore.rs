@@ -65,6 +65,19 @@ pub const MAX_ROLLBACK_REASON_CHARS: usize = 1000;
 /// restore never sets. Never the file type's bits.
 pub const PERMISSION_BITS: u32 = 0o7777;
 
+/// How long a host waits, for a plan or a restore asked just after a root
+/// turn ended, for the turn's span to be closed, since the close's scan
+/// runs right after `turn.completed` and a plan asked before it would be
+/// refused. Only a span the host itself has still to close is waited for: one a
+/// turn that runs or waits holds, or one a host that stopped left, is refused
+/// at once. The shell and the editor ask again for this long after a turn they
+/// saw end, as they did before the host waited.
+///
+/// **Provisional**, number for the clients' retry: a steady-state close takes
+/// well under a second and a large folder's first scan a few; a refusal that is
+/// not the span's, asked so soon after a turn, is said this much later.
+pub const SPAN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Why a restore point was taken. Restore point reasons, a closed list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]

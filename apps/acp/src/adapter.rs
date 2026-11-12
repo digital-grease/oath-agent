@@ -79,15 +79,6 @@ const MAX_DIFF_BYTES: usize = 256 * 1024;
 /// is shown cut, saying so.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
-/// How long after a turn of the session ended an undo whose plan the host
-/// refuses asks for it again, since the turn's span is closed right after
-/// its ending and a plan asked before is refused.
-///
-/// **Provisional.** A steady-state close takes well under a second, and a
-/// first scan of a large folder a few; a refusal that is not the span's,
-/// asked so soon after a turn, is said this much later.
-const SPAN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// The model option's id, and the value that leaves routing to the host.
 const MODEL_OPTION: &str = "model";
 const AUTOMATIC: &str = "auto";
@@ -1870,8 +1861,8 @@ impl Adapter {
             plan: None,
         };
         // A turn that just ended has its span's close still to come, right
-        // after its ending, and a plan asked before it is refused: asked
-        // again while the refusal may be that, within the bound.
+        // after its ending. The host waits for it before it answers; a refusal
+        // that may still be that is asked again, within the host's own bound.
         let plan = loop {
             match client.call(Request::SessionUndo(params.clone())).await {
                 Ok(Response::SessionUndo(SessionUndoResult::Plan(plan))) => break *plan,
@@ -1882,7 +1873,9 @@ impl Adapter {
                             .state()
                             .sessions
                             .get(&session_id)
-                            .is_some_and(|session| session.turn_ended_within(SPAN_CLOSE_WAIT)) =>
+                            .is_some_and(|session| {
+                                session.turn_ended_within(oath_core::restore::SPAN_CLOSE_WAIT)
+                            }) =>
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
