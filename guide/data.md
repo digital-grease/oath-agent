@@ -61,8 +61,9 @@ start would finish it against the folder as it is by then. Beside a
 serving daemon the backup says it waits, and takes its snapshot again once
 the daemon has settled the work, waiting at most a minute; work still open
 then refuses it, named. With no host running, a backup of a store holding
-such work is refused at once: start one (`oath daemon start`), whose start
-settles it, then back up. A refused backup leaves nothing behind.
+such work is refused at once: start one (`oath daemon restart` starts one
+where none is running), whose start settles it, then back up. A refused
+backup leaves nothing behind.
 
 `oath restore <directory>` puts a backup into the data directory. It needs
 no host working there: it refuses while a daemon serves. It refuses a
@@ -78,8 +79,8 @@ what they replace moved to that directory's `credentials/`. Before it
 moves anything it opens the staged store, migrating it if it is behind this
 build (the copy before the migration is kept in `<data>/backups/`), and
 records the restore in it, so a restore that fails while it stages,
-migrates or records leaves your data directory as it was. Once the backup
-is in place, and as soon as it has moved what it replaces, it says where
+migrates or records leaves your data directory as it was. As soon as it has
+moved what it replaces, before it puts the backup in place, it says where
 that went. It then forgets the host that last ran here, so `oath status`
 names none, and checks the store as `oath doctor` does. A defect, or with
 `--with-credentials` a credential it could not restore, fails the command
@@ -93,19 +94,22 @@ the folder. A process it caught that could write the folder is a defect:
 ending it, the next start sets aside, into `<data>/quarantine/`, every
 nested `.git`, `.oath` and repository in that folder the process's launch
 did not bind, and what you made there since the backup is among them, so
-look at the folder first; nothing set aside is deleted, and you are told
-of it. A backup an earlier version took while a publish or an undo was
-open still restores, with that work a defect said with what the next start
-does: it finishes or undoes the work in the folder as it is now, writing
-only files unchanged since the backup and leaving every file changed since
-as it is.
+look at the folder first; nothing set aside is deleted: each is recorded,
+and the session's next turn is told of it. A backup an earlier version
+took while a publish or an undo was open still restores, with that work a
+defect said with what the next start does: it finishes or undoes the
+work in the folder as it is now, writing only files unchanged since the
+backup and leaving every file changed since as it is.
 
-Work the backup holds unfinished, a turn that was running or a task that
-was interrupted, is not continued by itself, however recent the backup: the
-folder it worked in has moved on since. The task waits for you, and `oath
-status`, `oath session list`, the shell and your editor say so ("the store
-was restored from a backup taken 2026-11-10 14:02 UTC"). `:resume` in the
-shell, or `oath session resume <session>`, continues it.
+Work the backup holds unfinished, a turn that was running, a task that was
+interrupted, or a turn waiting on a child, a process or an approval whose
+wait is over when the next daemon starts, is not continued by itself,
+however recent the backup: the folder it worked in has moved on since.
+The task waits for you, and `oath status`, `oath session list`, the shell
+and your editor say so ("the store was restored from a backup taken
+2026-11-10 14:02 UTC"). `:resume` in the shell, or `oath session resume
+<session>`, continues it. A turn waiting for your answer, or on an
+approval still within its day, keeps waiting for it.
 
 ## The copy before a migration
 

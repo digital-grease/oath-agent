@@ -400,10 +400,10 @@
 //! and not a clock's ([`interruption::restored_before`]), is held `RESTORED` before the count and the hour are read,
 //! naming the backup's time; and the last sign of life recovery reads passes by a restore's own event, so the
 //! restored store's host is judged by the backup's latest event. Amended: a start's recovery also ends `INTERRUPTED`,
-//! at step 12, each root turn the restored store holds waiting whose wait that start ended, its child or process
-//! recorded lost or its approval expired, so it is held the same way rather than resumed by itself
-//! ([`recovery::RESTORED_WAIT_DETAIL`]); "before" is the turn's latest `turn.started` or `turn.resumed`; and a task
-//! held for another reason before the backup is held again `RESTORED` ([`interruption::already_held`]).
+//! at step 12, each root turn the restored store holds waiting whose wait is over, its child or process recorded lost
+//! or its approval expired by that start, or over before the backup, so it is held the same way rather than resumed
+//! by itself ([`recovery::RESTORED_WAIT_DETAIL`]); "before" is the turn's latest `turn.started` or `turn.resumed`;
+//! and a task held for another reason before the backup is held again `RESTORED` ([`interruption::already_held`]).
 //!
 //! # Restore points
 //!

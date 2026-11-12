@@ -111,7 +111,10 @@
 //! backup's time, version (bounded, no control character) and schema and whether credentials came with
 //! it, and `task.continuation.held`'s `backup_taken_at?`; `RESTORED` among
 //! [`session::ContinuationHeldReason`]'s members; and the failpoint `restore.recorded` in
-//! [`mod@failpoint`].
+//! [`mod@failpoint`]. Its sweep added the failpoint `restore.renaming`, a restore staged, migrated and
+//! recorded with nothing of the data directory moved, and [`restore::SPAN_CLOSE_WAIT`], how long a host
+//! waits, for a plan or a restore asked just after a root turn ended, for the turn's span to be closed,
+//! the one home of the number the shell and the editor read.
 
 #![forbid(unsafe_code)]
 

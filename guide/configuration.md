@@ -91,12 +91,13 @@ as it is and the provider scales it; a smaller one is sent as it is. `oath
 setup` and `oath model add` fill it in for the models whose providers
 publish one. Without it, an image is scaled only where the provider would
 otherwise refuse it: Anthropic's, past 3000 pixels a side, in a request of
-more than 20 images. An image oath cannot read within its limits is left
-out, and the model is told it was, and why: a very large image whose
-decoding would take more memory than oath allows one image is one. So is an
-image the provider would refuse unscaled when its scaled copy is still too
-large to send, past 3 MiB, or would take the images of one request past
-16 MiB. oath never decodes a lossless WebP: it is sent as it is, for the
+more than 20 images. An image oath cannot read is left out, and the model
+is told it was, and why. So is an image the provider would refuse unscaled
+when its scaled copy is still too large to send, past 3 MiB, or would take
+the images of one request past 16 MiB. oath never decodes an image whose
+decoding would take more memory than it allows one image, nor a lossless
+WebP, nor a lossy one whose transparency is stored losslessly, as libwebp
+stores it unless told otherwise: such an image is sent as it is, for the
 provider to scale, unless the provider would refuse it unscaled, when it is
 left out.
 

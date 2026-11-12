@@ -487,17 +487,13 @@ fn the_same_image_scaled_twice_or_after_a_restart_gives_the_same_bytes() {
     }
 }
 
-// An image whose header passes the core's checks but whose pixels would pass
-// the decoder's allocation bound, and one that does not decode, are withheld
-// with a line saying why; nothing panics.
+// Reads it: an image whose header passes the core's checks but that does not
+// decode is withheld with a line saying why, and so is one whose pixels would
+// pass the decode bound where the provider's bound requires a copy; nothing
+// panics.
 #[test]
 fn an_image_that_cannot_be_decoded_within_the_bounds_is_withheld_saying_why() {
     for (source, why) in [
-        // Six thousand pixels square at eight bytes a pixel.
-        (
-            header_png(6_000, 6_000, 16, 6, true),
-            "its pixels would take",
-        ),
         (header_png(3_000, 2_000, 8, 2, true), "it does not decode"),
         (png(3_000, 2_000)[..4_000].to_vec(), "it does not decode"),
     ] {
@@ -511,6 +507,37 @@ fn an_image_that_cannot_be_decoded_within_the_bounds_is_withheld_saying_why() {
             "{why}: {text}"
         );
     }
+    // Six thousand pixels square at eight bytes a pixel, in a request of
+    // more than twenty images, past whose bound a copy is required.
+    let mut images: Vec<_> = (0..MANY_IMAGES)
+        .map(|n| one("image/png", png(100 + n as u32, 80)))
+        .collect();
+    images.push(one("image/png", header_png(6_000, 6_000, 16, 6, true)));
+    let (body, _) = anthropic(None).render(&showing(&images)).unwrap();
+    assert_eq!(anthropic_images(&body).len(), MANY_IMAGES);
+    let text = body.to_string();
+    assert!(
+        text.contains(
+            "an image 6000 pixels on its longer side was not sent: its pixels would take"
+        ),
+        "{text}"
+    );
+}
+
+// An image the decode bound refuses, where only the native edge asks for a
+// copy, is sent as its own bytes for the provider to scale, sent it: an 8,000
+// pixel square RGBA PNG to a model reading at 2,576.
+#[test]
+fn an_image_the_decode_bound_refuses_is_sent_as_itself_where_only_the_native_edge_asks() {
+    let source = header_png(8_000, 8_000, 8, 6, true);
+    let request = showing(&[one("image/png", source.clone())]);
+    let (body, _) = anthropic(Some(2_576)).render(&request).unwrap();
+    assert_eq!(
+        anthropic_images(&body),
+        vec![("image/png".to_owned(), source)],
+        "its own bytes"
+    );
+    assert!(!body.to_string().contains("was not sent"));
 }
 
 // An image withheld in a many-image request is withheld alone; the rest are

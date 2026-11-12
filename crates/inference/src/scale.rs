@@ -1,10 +1,11 @@
 //! Images scaled to what a model reads.
 //!
 //! Each model reads an image at most at a native size and downscales a
-//! larger one itself; every call resends the history, so an image past that
-//! size costs its excess bytes on every call of a session. And past
-//! twenty images in one request Anthropic refuses any image past a stricter
-//! bound a side. So, before an image leaves the host:
+//! larger one itself, so an image past that size costs its excess bytes on
+//! the call that carries it and on each attempt that carries it again (a
+//! retry, a fallback, the call after a wait). And past twenty images in one
+//! request Anthropic refuses any image past a stricter bound a side. So,
+//! before an image leaves the host:
 //!
 //! - **Its target** ([`Target`]) is the smaller of its deployment's model's
 //!   native long edge, where the model declares one
@@ -22,8 +23,9 @@
 //!   for that header (a JPEG's coefficients, a GIF's index buffer, a WebP's
 //!   planes, a PNG's rows), the scaled copy and its encoding, must come
 //!   within [`MAX_DECODE_BYTES`], and what the decoder accounts itself is
-//!   held to what that leaves (`Need`). A lossless WebP, whose decoder's
-//!   working memory its header does not bound, is never decoded: it is sent as
+//!   held to what that leaves (`Need`). An image the host does not decode, a
+//!   lossless WebP, whose decoder's working memory its header does not bound,
+//!   or one whose decoding and scaling cannot fit within the bound, is sent as
 //!   its own bytes where only the native edge asks for a copy, and withheld
 //!   where the provider's bound requires one.
 //! - **Scaling** keeps the aspect, puts the longer side at the target and
@@ -31,7 +33,7 @@
 //!   GIF or WebP becomes a PNG, a JPEG a JPEG at [`JPEG_QUALITY`]; the
 //!   encoders' settings are fixed, so the copy is a function of the source
 //!   bytes and the target alone, and a provider's prompt cache still
-//!   matches it at the next call and after a restart.
+//!   matches it when its call is tried again and after a restart.
 //! - **Once, not every call**: copies are kept in [`ScaledImages`], keyed by
 //!   the source's SHA-256 and the target, at most [`CACHE_BYTES`].
 //! - **Never on the executor**: an adapter's call prepares its images in
@@ -39,9 +41,10 @@
 //!   decoded at a time in the process, so [`MAX_DECODE_BYTES`] bounds what
 //!   the process's decoding and scaling hold, not each call's; the copies
 //!   kept are bounded apart from it, by [`CACHE_BYTES`].
-//! - **Fails closed**: an image that does not decode within the bounds is
-//!   withheld, a line in the host's words in its place saying why, as the
-//!   many-image rule's withheld image was.
+//! - **Fails closed**: an image that does not decode is withheld, a line in
+//!   the host's words in its place saying why, as the many-image rule's
+//!   withheld image was, and so is one the host does not decode where the
+//!   provider's bound requires a copy.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -72,7 +75,9 @@ use crate::error::{ErrorClass, ProviderError};
 /// in its widest colour, whose pixels alone are nearly all of it, is scaled
 /// only where its decoder's memory and its copy fit beside them, and an image
 /// whose pixels need more, a sixteen-bit RGBA PNG past about 4,700 pixels
-/// square (eight bytes a pixel and four more for its copy), is withheld.
+/// square (eight bytes a pixel and four more for its copy), is not decoded: it
+/// is sent as its own bytes where only the native edge asks for a copy and
+/// withheld where the provider's bound requires one.
 pub const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What a decoder's and an encoder's small state is reserved at, beside
@@ -180,6 +185,14 @@ pub enum Unscalable {
     /// a copy and withheld where the provider's bound requires one.
     #[error("it is a lossless WebP, or its alpha is, which the host never decodes")]
     Lossless,
+    /// Decoding and scaling it cannot fit within [`MAX_DECODE_BYTES`], as
+    /// its header shows before its decoder is given a pixel, or as its
+    /// decoder finds before it allocates past what it was left, for the
+    /// reason given: never decoded, sent as its own bytes where only the
+    /// native edge asks for a copy and withheld where the provider's bound
+    /// requires one.
+    #[error("{0}")]
+    PastDecodeBound(String),
 }
 
 fn refusal(why: impl Into<String>) -> Unscalable {
@@ -367,8 +380,9 @@ impl Header {
             // `png` 0.18: the unfiltering buffer, which keeps a few rows and
             // the inflater's window, a previous and a scratch row, and an
             // output line, each at most a row of eight bytes a pixel and its
-            // filter byte: thirty-two such rows, generous. Its chunks are
-            // accounted against its own budget, given when it is made.
+            // filter byte: thirty-two such rows, **Provisional**, generous to
+            // what its source holds. Its chunks are accounted against its own
+            // budget, given when it is made.
             Self::Png { width, .. } => 32 * (u64::from(*width) * 8 + 1),
             // `gif` 0.14 decodes a frame's indices, a byte a pixel, into a
             // buffer of its own before it expands them: a frame the size of
@@ -417,7 +431,8 @@ impl Header {
 /// What `zune-jpeg` 0.5 holds decoding a frame of `width` by `height` whose
 /// components are sampled at `sampling`, where `whole` every block's
 /// coefficients at once, as its sources read: the input copied and the
-/// header data it copies again, at most four times the input; for each
+/// header data it copies again, at most four times the input
+/// (**Provisional**, generous to what its sources show); for each
 /// component a row of blocks with its upsampling rows, at most sixty-four
 /// bytes a column of its stride for each of its vertical factor, its
 /// upsampling ratio and one more; and, where `whole`, two bytes for each
@@ -739,14 +754,14 @@ fn decode_and_scale(
     side: u32,
 ) -> Result<Scaled, Unscalable> {
     let refused = |e: image::ImageError| match e {
-        image::ImageError::Limits(limit) => refusal(format!(
+        image::ImageError::Limits(limit) => Unscalable::PastDecodeBound(format!(
             "it passes the bounds the host decodes an image within ({MAX_VIEW_SIDE} pixels a \
              side, {MAX_DECODE_BYTES} bytes at once): {limit}"
         )),
         other => refusal(format!("it does not decode: {other}")),
     };
     let past = |held: u64| {
-        refusal(format!(
+        Unscalable::PastDecodeBound(format!(
             "its pixels would take {held} bytes to decode and scale, past the \
              {MAX_DECODE_BYTES} the host decodes an image within"
         ))
@@ -1207,8 +1222,10 @@ fn decide(content: &AttachmentContent, target: Target, store: &ScaledImages) -> 
     };
     match store.scaled(facts.media_type, &content.bytes, side) {
         Err(Unscalable::PastViewBytes(_)) => give_way(Unscalable::PastViewBytes(side)),
-        // A lossless WebP is never decoded.
+        // An image the host never decodes, a lossless WebP or one the decode
+        // bound refuses, gives way as a copy that cannot serve does.
         Err(Unscalable::Lossless) => give_way(Unscalable::Lossless),
+        Err(why @ Unscalable::PastDecodeBound(_)) => give_way(why),
         Err(why) => Outcome::Withheld(withheld(long, &why.to_string())),
         Ok(scaled) if scaled.bytes.len() as u64 > MAX_VIEW_BYTES => {
             give_way(Unscalable::PastViewBytes(side))
@@ -2063,6 +2080,73 @@ mod tests {
             );
         }
         assert_eq!(decodes(), before, "never decoded");
+    }
+
+    // An image whose decoding and scaling cannot fit within the decode bound is
+    // never decoded, and is sent as its own bytes where only the native edge
+    // asks for a copy, whether its header shows it or its decoder finds it
+    // before allocating past what it was left; one that does not decode is
+    // still withheld.
+    #[test]
+    fn an_image_the_decode_bound_refuses_is_sent_as_itself_where_only_the_native_edge_asks() {
+        let store = ScaledImages::new(CACHE_BYTES);
+        let rgba = content(header_png(8_000, 8_000, 8, 6, true));
+        let native = Target {
+            native: Some(2_576),
+            bound: None,
+        };
+        let prepared = prepare(std::slice::from_ref(&rgba), native, &store);
+        assert_eq!(prepared.of(rgba.artifact_id, 0), Some(&Outcome::Original));
+        assert!(matches!(
+            store.scaled("image/png", &rgba.bytes, 2_576),
+            Err(Unscalable::PastDecodeBound(why)) if why.contains("its pixels would take")
+        ));
+        let gif = AttachmentContent {
+            artifact_id: ArtifactId::generate(),
+            media_type: "image/gif".into(),
+            bytes: Arc::from(gif_with_frame((4_000, 4_000), 1, (6_500, 6_500))),
+        };
+        let small = Target {
+            native: Some(100),
+            bound: None,
+        };
+        let prepared = prepare(std::slice::from_ref(&gif), small, &store);
+        assert_eq!(
+            prepared.of(gif.artifact_id, 0),
+            Some(&Outcome::Original),
+            "refused by its decoder's own limits"
+        );
+        let broken = content(header_png(500, 500, 8, 2, true));
+        let prepared = prepare(std::slice::from_ref(&broken), small, &store);
+        assert!(
+            matches!(
+                prepared.of(broken.artifact_id, 0),
+                Some(Outcome::Withheld(note)) if note.contains("it does not decode")
+            ),
+            "an image that does not decode is not sent"
+        );
+    }
+
+    // Where the provider's bound requires a copy of an image the decode bound
+    // refuses, it is withheld with its line.
+    #[test]
+    fn an_image_the_decode_bound_refuses_is_withheld_where_the_providers_bound_requires_a_copy() {
+        let store = ScaledImages::new(CACHE_BYTES);
+        let rgba = content(header_png(8_000, 8_000, 8, 6, true));
+        let bound = Target {
+            native: Some(2_576),
+            bound: Some(3_000),
+        };
+        let prepared = prepare(std::slice::from_ref(&rgba), bound, &store);
+        let Some(Outcome::Withheld(note)) = prepared.of(rgba.artifact_id, 0) else {
+            panic!("withheld");
+        };
+        assert!(
+            note.contains(
+                "an image 8000 pixels on its longer side was not sent: its pixels would take"
+            ),
+            "{note}"
+        );
     }
 
     // A lossy WebP is decoded within the bound and becomes a PNG, its alpha

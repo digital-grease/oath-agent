@@ -143,6 +143,158 @@ fn a_turns_commands_help_names_its_exit_codes_and_resume_the_hold() {
     }
 }
 
+/// The commands a page of the guide names: each code span that begins
+/// `oath`, its words as one line, and each line of a fenced block that
+/// does, its comment cut off.
+fn commands_in(page: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut prose = String::new();
+    let mut fenced = false;
+    for line in page.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if fenced {
+            let line = line.split(" #").next().unwrap_or_default().trim();
+            if line == "oath" || line.starts_with("oath ") {
+                found.push(line.to_owned());
+            }
+        } else {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    found.extend(
+        prose
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|span| span.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|span| span == "oath" || span.starts_with("oath ")),
+    );
+    found
+}
+
+/// Why `command` is not one `root` has: a word where a command is named
+/// that names none, or a long flag the command reached does not take.
+/// Naming ends at a placeholder (`<session>`), or at a value where the
+/// command reached takes one (`oath last`, `oath doctor --run cargo`).
+fn not_one_of(root: &clap::Command, command: &str) -> Option<String> {
+    let mut at = root;
+    let mut path = String::from("oath");
+    let mut naming = true;
+    for word in command.split_whitespace().skip(1) {
+        if let Some(flag) = word.strip_prefix("--") {
+            let flag = flag.split('=').next().unwrap_or_default();
+            if !at.get_arguments().any(|a| a.get_long() == Some(flag)) {
+                return Some(format!("`{path}` takes no --{flag}"));
+            }
+        } else if !naming || word.starts_with(['<', '-', '"', '~', '/']) {
+            naming = false;
+        } else if let Some(sub) = at.find_subcommand(word) {
+            at = sub;
+            path = format!("{path} {word}");
+        } else if at.has_subcommands() && at.get_positionals().next().is_none() {
+            return Some(format!("`{path}` has no command `{word}`"));
+        } else {
+            naming = false;
+        }
+    }
+    None
+}
+
+// (`restore-doc-1`): the guide told a person to run `oath daemon start`, which
+// oath has never had. Every command the guide names is one oath has: each word
+// naming a command names one, and each long flag is the command's own or a
+// global one.
+#[test]
+fn every_command_the_guide_names_is_one_oath_has() {
+    let mut root = crate::Cli::command();
+    root.build();
+    let guide = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guide");
+    let mut named = 0;
+    let mut wrong = Vec::new();
+    for entry in std::fs::read_dir(&guide).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "md") {
+            continue;
+        }
+        let page = std::fs::read_to_string(&path).unwrap();
+        for command in commands_in(&page) {
+            named += 1;
+            if let Some(why) = not_one_of(&root, &command) {
+                wrong.push(format!("{}: `{command}`: {why}", path.display()));
+            }
+        }
+    }
+    assert!(named > 80, "the walk reads every page's commands: {named}");
+    assert!(
+        wrong.is_empty(),
+        "{} commands the guide names oath does not have:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+// What the guide's walk reads as a command, and what it refuses.
+#[test]
+fn a_command_oath_lacks_is_told_from_one_it_has() {
+    let mut root = crate::Cli::command();
+    root.build();
+    for has in [
+        "oath",
+        "oath <session>",
+        "oath last",
+        "oath daemon restart",
+        "oath daemon log --follow",
+        "oath doctor --run cargo",
+        "oath model discover <deployment or URL>",
+        "oath session prompt last \"run the tests\" --no-wait --json",
+    ] {
+        assert_eq!(not_one_of(&root, has), None, "{has}");
+    }
+    for lacks in [
+        "oath daemon start",
+        "oath daemon log --tail",
+        "oath model keys set <name>",
+        "oath daemon stop --now",
+        "oath model key wipe <name>",
+    ] {
+        assert!(not_one_of(&root, lacks).is_some(), "{lacks}");
+    }
+    assert_eq!(
+        commands_in("run `oath daemon\nrestart`, then:\n\n```\noath status  # the daemon\n```\n"),
+        ["oath status", "oath daemon restart"]
+    );
+}
+
+// (`restore-doc-9`): `oath backup`'s help says a store holding work open on a
+// folder is never kept, that beside a daemon the backup waits for it at most
+// the command's own bound, and that with no host it is refused. The number is
+// the command's: one changed fails here until the help says the new one.
+#[test]
+fn backups_help_says_work_open_on_a_folder_is_waited_for_or_refused() {
+    assert_eq!(
+        crate::backup::SETTLE_WITHIN,
+        std::time::Duration::from_secs(60)
+    );
+    let command = crate::Cli::command();
+    let backup = command.find_subcommand("backup").expect("oath backup");
+    let help = backup
+        .get_long_about()
+        .map(ToString::to_string)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for said in [
+        "a publish or an undo still writing a folder is not kept",
+        "waits, at most 60 seconds",
+        "with no host running it is refused",
+    ] {
+        assert!(help.contains(said), "oath backup lacks {said:?}: {help}");
+    }
+}
+
 // What the walk calls a citation, and what it does not.
 #[test]
 fn a_citation_is_told_from_plain_words() {

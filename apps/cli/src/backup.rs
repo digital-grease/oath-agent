@@ -688,8 +688,8 @@ fn settled(
             return Err(failed(format!(
                 "the store holds work open on a folder, {}: a backup keeps none, since its \
                  restore would have the next start settle it against the folder as it is then; \
-                 no host is running here, so start one (`oath daemon start`), whose recovery \
-                 settles it, and back up then",
+                 no host is running here, so start one (`oath daemon restart` starts one where \
+                 none runs), whose recovery settles it, and back up then",
                 what(open)
             )));
         }
@@ -2052,6 +2052,20 @@ mod tests {
                     refused.contains("no host is running here, so start one"),
                     "{refused}"
                 );
+                // (`restore-doc-2`): the refusal named `oath daemon start`,
+                // which oath has never had; the command it names is one a
+                // person can run.
+                let named: Vec<&str> = refused
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .filter(|span| span.starts_with("oath "))
+                    .collect();
+                assert!(!named.is_empty(), "it names a command: {refused}");
+                for command in named {
+                    <crate::Cli as clap::Parser>::try_parse_from(command.split_whitespace())
+                        .unwrap_or_else(|e| panic!("`{command}` is not a command: {e}"));
+                }
                 assert!(!dir.path().join("made").exists(), "{open:?}: nothing left");
 
                 let found = dir.path().join("empty");

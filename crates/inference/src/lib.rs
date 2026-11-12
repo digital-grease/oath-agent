@@ -160,22 +160,24 @@
 //! # Images scaled
 //!
 //! [`scale`] decodes and scales an image with the `image` crate, PNG, JPEG, GIF and
-//! lossy WebP alone (a lossless WebP is never decoded), in-process, bounded before
-//! it decodes ([`scale::MAX_DECODE_BYTES`], everything decoding and scaling the
-//! image holds, worked out from its header), one decode at a time, never on a
-//! worker of the async executor. Every adapter sends an image past its model's
-//! native long edge (`ModelConstraints::image_long_edge`, a model's
-//! `image_long_edge` in `models.toml`, drafted from [`known_models`]) at that edge,
-//! never up, where the copy is smaller than the image, and the Messages adapter,
-//! past [`anthropic::MANY_IMAGES`] images, none past
-//! [`anthropic::MANY_IMAGES_SIDE`]. A copy is kept in [`scale::ScaledImages`], so
-//! an image is scaled once and gives the same bytes at every call and after a
-//! restart. An image that cannot be decoded within the bounds is withheld, a line
-//! saying why in its place; so is a lossless WebP the many-image bound requires a
-//! copy of, which goes as its own bytes where only the native edge asks for one,
-//! and a copy the many-image bound requires that is past
-//! [`oath_core::image::MAX_VIEW_BYTES`], or that would take the call's images past
-//! [`oath_core::image::MAX_CALL_IMAGE_BYTES`].
+//! lossy WebP alone (a WebP holding a lossless stream, its image's or its alpha's,
+//! is never decoded), in-process, bounded before it decodes
+//! ([`scale::MAX_DECODE_BYTES`], everything decoding and scaling the image holds,
+//! worked out from its header), one decode at a time, never on a worker of the
+//! async executor. Every adapter sends an image past its model's native long edge
+//! (`ModelConstraints::image_long_edge`, a model's `image_long_edge` in
+//! `models.toml`, drafted from [`known_models`]) at that edge, never up, where the
+//! copy is smaller than the image, and the Messages adapter, past
+//! [`anthropic::MANY_IMAGES`] images, none past [`anthropic::MANY_IMAGES_SIDE`]. A
+//! copy is kept in [`scale::ScaledImages`], so an image is scaled once and gives
+//! the same bytes at every call and after a restart. An image that does not decode
+//! is withheld, a line saying why in its place; so is an image the host does not
+//! decode, a lossless WebP or one whose decoding and scaling cannot fit within the
+//! bound, where the many-image bound requires a copy of it, which goes as its own
+//! bytes where only the native edge asks for one; a copy the many-image bound
+//! requires that is past [`oath_core::image::MAX_VIEW_BYTES`]; and any copy that
+//! would take the call's images past [`oath_core::image::MAX_CALL_IMAGE_BYTES`],
+//! the images sent as their own bytes counted first.
 #![forbid(unsafe_code)]
 
 pub mod anthropic;

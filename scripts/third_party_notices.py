@@ -117,6 +117,9 @@ HOLDER = re.compile(
 # text's head, where a notice sits: deep in Apache-2.0, "(c) You must
 # retain" is the licence's own clause.
 HEAD_HOLDER = re.compile(r"^[\s#*/;!-]*\([cC]\)\s+\S")
+# **Provisional**: a text's head is its first five lines, where a crate's
+# own notice sits (zune's is its first); below it, (c) and a name is a
+# licence's clause, not a holder.
 HEAD_LINES = 5
 # A template's placeholder in place of a holder: `[yyyy]`, `<year>`.
 PLACEHOLDER = re.compile(

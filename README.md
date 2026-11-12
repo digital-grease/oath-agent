@@ -556,10 +556,10 @@ while keeping a newer one, undo inside a child's view, or be asked by the model
 of its own turn; and a session line is deleted one session at a time, newest
 first. Usage readiness stops at the local machine: no container or remote host,
 a release binary for x86_64 Linux alone, no self-update, and no installer but
-`cargo install`; an image past 2,000 pixels in a request of more than twenty is
-withheld rather than scaled, there being no image codec in the build; a fatigue
-case that reads an issue through an MCP server waits on an evaluation lab that
-can hold an integration; the editor adapter does not show a changed
+`cargo install`; a scaled image too large for its request is withheld rather
+than encoded again at a lower quality, and a lossless WebP is never decoded; a
+fatigue case that reads an issue through an MCP server waits on an evaluation
+lab that can hold an integration; the editor adapter does not show a changed
 configuration or a held task; and what Fresh's documentation does not say about
 a command of one's own, its environment and its signals, is reported in
 `guide/editor.md` rather than guessed..

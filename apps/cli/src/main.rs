@@ -477,8 +477,12 @@ enum Command {
     /// configuration directory, and backup.toml written last. Leaves out
     /// the managed Python, undo's restore points unless
     /// --with-restore-points, and every token, key and keyring value unless
-    /// --with-credentials, saying so first. Without credentials it is what
-    /// you move to another machine.
+    /// --with-credentials, saying so first. A store holding a publish or an
+    /// undo still writing a folder is not kept: beside a serving daemon the
+    /// backup waits, at most 60 seconds, for it to settle and takes its
+    /// snapshot again, and with no host running it is refused, saying to
+    /// start one. Without credentials it is what you move to another
+    /// machine.
     Backup(backup::BackupArgs),
 
     /// Restore a backup into the data directory.
