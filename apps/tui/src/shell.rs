@@ -745,39 +745,47 @@ impl Shell {
                                 });
                                 continue;
                             }
+                            Some(":pin") if rest.is_empty() => {
+                                // The models a pin can route to, as the
+                                // host lists them, the session's pin read
+                                // from a snapshot as `:status` reads it:
+                                // an attach that replays nothing.
+                                quiet_caught_up += 1;
+                                let client = Arc::clone(&self.client);
+                                let said = said_tx.clone();
+                                tokio::spawn(async move {
+                                    let lines = pinnable_models(&client, session_id).await;
+                                    let _ = said.send(lines).await;
+                                });
+                                continue;
+                            }
                             Some(name @ (":pause" | ":pin" | ":unpin")) => {
                                 let request = match name {
-                                    ":pause" => Ok(Request::SessionPause(
+                                    ":pause" => Request::SessionPause(
                                         oath_protocol::command::SessionPauseParams { session_id },
-                                    )),
-                                    ":unpin" => Ok(Request::SessionUnpinRoute(
+                                    ),
+                                    ":unpin" => Request::SessionUnpinRoute(
                                         oath_protocol::command::SessionUnpinRouteParams {
                                             session_id,
                                         },
-                                    )),
-                                    _ if rest.is_empty() => Err(
-                                        "(name the model: `:pin <model>`, as `models.toml` names it)",
                                     ),
-                                    _ => Ok(Request::SessionPinRoute(
+                                    // A name the host has not recorded is
+                                    // its to refuse, in its words.
+                                    _ => Request::SessionPinRoute(
                                         oath_protocol::command::SessionPinRouteParams {
                                             session_id,
                                             target: oath_protocol::dto::RouteTarget::Model {
                                                 name: rest.to_owned(),
                                             },
                                         },
-                                    )),
+                                    ),
                                 };
-                                match request {
-                                    Err(why) => renderer.line(why),
-                                    Ok(request) => {
-                                        let client = Arc::clone(&self.client);
-                                        let said = said_tx.clone();
-                                        tokio::spawn(async move {
-                                            let lines = session_act(&client, request).await;
-                                            let _ = said.send(lines).await;
-                                        });
-                                    }
-                                }
+                                let client = Arc::clone(&self.client);
+                                let said = said_tx.clone();
+                                tokio::spawn(async move {
+                                    let lines = session_act(&client, request).await;
+                                    let _ = said.send(lines).await;
+                                });
                                 continue;
                             }
                             _ => {}
@@ -1932,8 +1940,36 @@ async fn context_lines(client: &Client, session_id: SessionId) -> Vec<String> {
     }
 }
 
-/// `:pause`, `:pin` and `:unpin`: the person's act on their session, and
-/// what came of it; the session's frames say the rest.
+/// `:pin`'s lines with no model named: the models the host lists as ones
+/// a pin can route to, `model.list`, as the editor's model option has
+/// them, the one the session is pinned to now marked from a snapshot an
+/// attach gives with no cursor, as `:status`'s is. A snapshot that cannot
+/// be read marks none; a listing the host refuses says why.
+async fn pinnable_models(client: &Client, session_id: SessionId) -> Vec<String> {
+    let (attached, listed) = tokio::join!(
+        client.call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        })),
+        client.call(Request::ModelList(
+            oath_protocol::command::ModelListParams {}
+        )),
+    );
+    let pinned = match attached {
+        Ok(Response::SessionAttach(result)) => result.snapshot.route_pin.map(|pin| pin.target),
+        _ => None,
+    };
+    match listed {
+        Ok(Response::ModelList(result)) => {
+            crate::render::model_lines(&result.models, pinned.as_ref())
+        }
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not listed: {})", said_by_host(&error))],
+    }
+}
+
+/// `:pause`, `:pin <model>` and `:unpin`: the person's act on their
+/// session, and what came of it; the session's frames say the rest.
 async fn session_act(client: &Client, request: Request) -> Vec<String> {
     let what = request.method().as_str();
     match client.call(request).await {
@@ -2651,6 +2687,157 @@ mod tests {
         assert!(
             !raw.contains('\u{1b}') && !raw.contains('\u{202e}'),
             "{raw}"
+        );
+    }
+
+    /// A sink the line shell's renderer writes to, each write handed on as
+    /// it is made.
+    struct Written(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the line shell prints, as lines, for `typed` against a host
+    /// whose snapshot is pinned to `pin` and whose `model.list` answers
+    /// `listed`, read until a line holding `until` is printed; then its
+    /// input ends and it leaves.
+    async fn line_shell_prints(
+        typed: &str,
+        pin: Option<oath_protocol::dto::RouteTarget>,
+        listed: crate::test_host::Answer,
+        until: &str,
+    ) -> Vec<String> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut snapshot = crate::test_host::snapshot();
+        snapshot.route_pin = pin.map(|target| oath_protocol::dto::RoutePinSummary {
+            target,
+            set_by: oath_core::principal::LOCAL_USER,
+            set_at: oath_core::time::Timestamp::UNIX_EPOCH,
+        });
+        let (_host, client, events) = crate::test_host::serve(move |method| match method {
+            oath_protocol::Method::SessionAttach => {
+                Some(crate::test_host::attached(snapshot.clone()))
+            }
+            oath_protocol::Method::ModelList => Some(listed.clone()),
+            _ => None,
+        })
+        .await;
+        let (mut keyboard, input) = tokio::io::duplex(1024);
+        let (written, mut printed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shell = Shell::new(client, crate::test_host::SESSION.parse().unwrap());
+        let running = tokio::spawn(async move {
+            let mut renderer = crate::render::LineRenderer::new(Written(written));
+            shell.run(events, input, &mut renderer, None).await
+        });
+        keyboard
+            .write_all(format!("{typed}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut printed = String::new();
+        while !printed.contains(until) {
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(30), printed_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{until:?} was not printed:\n{printed}"))
+                .expect("the shell is still running");
+            printed.push_str(&String::from_utf8(bytes).unwrap());
+        }
+        drop(keyboard);
+        running.await.unwrap().unwrap();
+        printed.lines().map(str::to_owned).collect()
+    }
+
+    fn model(name: &str, family: &str, version: &str) -> oath_protocol::command::ModelEntry {
+        oath_protocol::command::ModelEntry {
+            name: name.to_owned(),
+            family: family.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
+    fn listed(models: Vec<oath_protocol::command::ModelEntry>) -> crate::test_host::Answer {
+        Ok(Response::ModelList(
+            oath_protocol::command::ModelListResult { models },
+        ))
+    }
+
+    // `:pin` with no model named lists the models the host's `model.list` gives
+    // a pin, each with its family and version, the one the session's snapshot
+    // is pinned to marked, and how to pin; the list is the host's, never a file
+    // the shell reads.
+    #[tokio::test]
+    async fn pin_alone_lists_the_models_the_host_gives_a_pin_marking_the_one_pinned_now() {
+        let printed = line_shell_prints(
+            ":pin",
+            Some(oath_protocol::dto::RouteTarget::Model {
+                name: "box".to_owned(),
+            }),
+            listed(vec![
+                model("box", "llama", "3.1"),
+                model("local-qwen", "qwen", "3"),
+            ]),
+            "lets routing choose again",
+        )
+        .await;
+        let heading = printed
+            .iter()
+            .position(|line| line == "Models a session can be pinned to:")
+            .unwrap_or_else(|| panic!("{printed:#?}"));
+        assert_eq!(
+            printed[heading..],
+            [
+                "Models a session can be pinned to:",
+                "* box         llama 3.1, pinned now",
+                "  local-qwen  qwen 3",
+                "`:pin <name>` holds this session to it; `:unpin` lets routing choose again",
+            ],
+            "{printed:#?}"
+        );
+        assert!(
+            !printed.iter().any(|line| line.contains("name the model")),
+            "{printed:#?}"
+        );
+    }
+
+    // `:pin` alone against a host that lists no model says so plainly, offering
+    // nothing to pin; and a listing the host refuses says why, in its words, as
+    // the shell's other refusals do.
+    #[tokio::test]
+    async fn pin_alone_says_so_when_the_host_lists_no_model_and_why_when_it_refuses() {
+        let printed = line_shell_prints(":pin", None, listed(Vec::new()), "lists no model").await;
+        assert!(
+            printed.iter().any(|line| line
+                == "(the host lists no model a session can be pinned to: `models.toml` declares \
+                    the models it routes to)"),
+            "{printed:#?}"
+        );
+        assert!(
+            !printed
+                .iter()
+                .any(|line| line.starts_with("Models") || line.contains("holds this session")),
+            "{printed:#?}"
+        );
+
+        // A host older than `model.list`.
+        let refused = oath_protocol::error::ProtocolError::new(
+            oath_protocol::ProtocolErrorCode::UnknownMethod,
+            "the host has no method model.list",
+        );
+        let printed = line_shell_prints(":pin", None, Err(refused), "(not listed: ").await;
+        let said = printed
+            .iter()
+            .find(|line| line.starts_with("(not listed: "))
+            .unwrap();
+        assert!(
+            said.ends_with("the host has no method model.list)"),
+            "{printed:#?}"
         );
     }
 }

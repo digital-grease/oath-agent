@@ -15,7 +15,7 @@ mod ending;
 mod undo;
 pub use answers::{
     answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
-    reach_lines, reach_words, status_lines, usage_lines,
+    model_lines, reach_lines, reach_words, status_lines, usage_lines,
 };
 pub use ending::{
     class_words, cost, outcome_line, percent, price_words, tokens, turn_end_frame_lines,

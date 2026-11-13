@@ -244,8 +244,9 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
     ClientCommand {
         name: ":pin",
         aliases: &[],
-        arguments: "<model>",
-        help: "hold the session's routing to a model `models.toml` declares",
+        arguments: "[<model>]",
+        help: "hold the session's routing to a model `models.toml` declares; with none named, \
+               list the models it can be pinned to",
         line_shell: SHELL,
         client: CLIENT,
         editor: Offered::No("the editor pins a model with its own model option"),

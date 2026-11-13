@@ -1,7 +1,7 @@
 //! What a person is shown to answer a question, and the session's state on
 //! request: each answer's reach before it is chosen, an approval whole, and
 //! `:status`, `:usage` and `:context`, in words both clients and `oath approval
-//! resolve` print.
+//! resolve` print; and the models `:pin` lists with none named.
 
 use oath_core::text::reveal;
 use oath_protocol::dto::{ApprovalAnswer, ApprovalReach, ReachLifetime, SessionSnapshot};
@@ -286,6 +286,75 @@ pub fn status_lines(snapshot: &SessionSnapshot) -> Vec<String> {
     lines
 }
 
+/// What `:pin` prints with no model named: each model the host lists as
+/// one a pin can route to (`model.list`), one a line, its name beside its
+/// family and version, the one the session is pinned to now marked;
+/// a pin to a model the host does not list, or to a provider, said
+/// beneath; and how to pin one. `pinned` is the snapshot's pin, `None`
+/// where the session has none or the client could not read it. Every
+/// character no person can see is written as its escape.
+#[must_use]
+pub fn model_lines(
+    models: &[oath_protocol::command::ModelEntry],
+    pinned: Option<&oath_protocol::dto::RouteTarget>,
+) -> Vec<String> {
+    use oath_protocol::dto::RouteTarget;
+    let pinned_model = match pinned {
+        Some(RouteTarget::Model { name }) => Some(name.as_str()),
+        Some(RouteTarget::Provider { .. }) | None => None,
+    };
+    let mut lines = Vec::new();
+    if models.is_empty() {
+        lines.push(
+            "(the host lists no model a session can be pinned to: `models.toml` declares the \
+             models it routes to)"
+                .to_owned(),
+        );
+    } else {
+        lines.push("Models a session can be pinned to:".to_owned());
+        let names: Vec<String> = models
+            .iter()
+            .map(|model| reveal(&model.name).into_owned())
+            .collect();
+        let width = names
+            .iter()
+            .map(|name| name.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (model, name) in models.iter().zip(&names) {
+            let now = pinned_model == Some(model.name.as_str());
+            lines.push(format!(
+                "{}{name:<width$}  {} {}{}",
+                if now { "* " } else { "  " },
+                reveal(&model.family),
+                reveal(&model.version),
+                if now { ", pinned now" } else { "" },
+            ));
+        }
+    }
+    match pinned {
+        Some(RouteTarget::Model { name }) if !models.iter().any(|model| &model.name == name) => {
+            lines.push(format!(
+                "(pinned now to {}, which the host does not route to normally)",
+                reveal(name)
+            ));
+        }
+        Some(RouteTarget::Provider { provider }) => lines.push(format!(
+            "(pinned now to the provider {})",
+            oath_core::inference::ProviderKind::from(*provider).config_name()
+        )),
+        Some(RouteTarget::Model { .. }) | None => {}
+    }
+    if !models.is_empty() {
+        lines.push(
+            "`:pin <name>` holds this session to it; `:unpin` lets routing choose again".to_owned(),
+        );
+    } else if pinned.is_some() {
+        lines.push("`:unpin` lets routing choose again".to_owned());
+    }
+    lines
+}
+
 /// A wire vocabulary's member as the wire spells it.
 mod erased {
     pub(super) trait Word {
@@ -370,5 +439,45 @@ mod tests {
         for written in ["", "x", "yes", "po", "Deny"] {
             assert_eq!(answer_named(written), None, "{written}");
         }
+    }
+
+    // A pin the listing cannot mark, to a model the host does not route to
+    // normally or to a provider, is said beneath it, with how to undo it where
+    // nothing is listed; and a host's words reach the terminal as their
+    // escapes.
+    #[test]
+    fn a_pin_the_model_listing_cannot_mark_is_said_beneath_it() {
+        use oath_protocol::dto::{RouteProvider, RouteTarget};
+        let box_model = oath_protocol::command::ModelEntry {
+            name: "box".to_owned(),
+            family: "llama\u{1b}[2J".to_owned(),
+            version: "3.1".to_owned(),
+        };
+        let kept = RouteTarget::Model {
+            name: "old-box".to_owned(),
+        };
+        let lines = model_lines(std::slice::from_ref(&box_model), Some(&kept));
+        assert_eq!(
+            lines,
+            [
+                "Models a session can be pinned to:",
+                "  box  llama\\u{1B}[2J 3.1",
+                "(pinned now to old-box, which the host does not route to normally)",
+                "`:pin <name>` holds this session to it; `:unpin` lets routing choose again",
+            ]
+        );
+        let provider = RouteTarget::Provider {
+            provider: RouteProvider::Anthropic,
+        };
+        let lines = model_lines(&[], Some(&provider));
+        assert_eq!(
+            lines[1..],
+            [
+                "(pinned now to the provider anthropic)",
+                "`:unpin` lets routing choose again"
+            ],
+            "{lines:?}"
+        );
+        assert_eq!(model_lines(&[], None).len(), 1);
     }
 }

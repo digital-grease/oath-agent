@@ -101,7 +101,9 @@
 //! <words>` through `question.answer`; `:show approval` an approval whole,
 //! and `:status`, `:usage` and `:context` the session's state, each in the
 //! full-screen client's overlay ([`Renderer::overlay`]); `:pause`, `:pin`,
-//! `:unpin`, `:new` and `:verbose`. Every command is
+//! which with no model named lists in the transcript the models the host
+//! gives a pin, through `model.list` ([`render::model_lines`]), `:unpin`,
+//! `:new` and `:verbose`. Every command is
 //! `oath_protocol::client_commands`'s, one not offered says why and `:` and
 //! a letter naming none is refused, never sent as a prompt. The full-screen
 //! client's questions panel lists them and answers each in place
@@ -113,6 +115,8 @@ pub mod client;
 pub mod questions;
 pub mod render;
 pub mod shell;
+#[cfg(test)]
+mod test_host;
 
 pub use client::keys::KEY_BINDINGS;
 pub use render::{LineRenderer, Renderer};

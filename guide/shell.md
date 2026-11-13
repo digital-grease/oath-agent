@@ -241,7 +241,7 @@ few it can as its `/` commands.
 | `:status` | both shells | the session's state, route, pending questions, processes, usage and context |
 | `:usage` | both shells | the session's tokens and calls so far |
 | `:context` | both shells | the latest context budget, as `oath context budget` shows it |
-| `:pin <model>` | both shells | hold the session's routing to a model `models.toml` declares |
+| `:pin [<model>]` | both shells | hold the session's routing to a model `models.toml` declares; with none named, list the models it can be pinned to |
 | `:unpin` | both shells | let the session's routing choose again |
 | `:sessions` | both shells | list this folder's sessions |
 | `:new` | both shells | leave this session, going on, for a new one in this folder that your next prompt starts |

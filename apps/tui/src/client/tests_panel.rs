@@ -747,3 +747,198 @@ fn the_panel_and_an_overlay_draw_no_control_and_the_focus_comes_back() {
     );
     assert_eq!(state.focus, Focus::Input, "nothing left to answer");
 }
+
+/// The client after the person types `typed`, the session loop driven as
+/// the client drives it, through its renderer and its input, against a
+/// host whose snapshot is pinned to `pin` and whose `model.list` answers
+/// `listed`: what the loop shows is drawn until a line holding `until`
+/// is, and then the person leaves. With what the client handed the loop.
+async fn client_shows(
+    typed: &str,
+    pin: Option<oath_protocol::dto::RouteTarget>,
+    listed: crate::test_host::Answer,
+    until: &str,
+) -> (ClientState, Vec<String>) {
+    let mut snapshot = crate::test_host::snapshot();
+    snapshot.route_pin = pin.map(|target| oath_protocol::dto::RoutePinSummary {
+        target,
+        set_by: oath_core::principal::LOCAL_USER,
+        set_at: oath_core::time::Timestamp::UNIX_EPOCH,
+    });
+    let (_host, client, events) = crate::test_host::serve(move |method| match method {
+        oath_protocol::Method::SessionAttach => Some(crate::test_host::attached(snapshot.clone())),
+        oath_protocol::Method::ModelList => Some(listed.clone()),
+        _ => None,
+    })
+    .await;
+    let (shown_tx, mut shown_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (sent_tx, sent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = crate::Shell::new(client, crate::test_host::SESSION.parse().unwrap());
+    let running = tokio::spawn(async move {
+        let mut renderer = super::output::ClientRenderer::new(shown_tx);
+        session
+            .run_from(
+                events,
+                super::output::ClientInput::new(sent_rx),
+                &mut renderer,
+                None,
+            )
+            .await
+    });
+    let mut state = ClientState::new(
+        (110, 30),
+        Look {
+            color: false,
+            mouse: true,
+        },
+    )
+    .with_history(Vec::new(), 10);
+    let mut next = async || {
+        tokio::time::timeout(std::time::Duration::from_secs(30), shown_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{until:?} was not shown"))
+            .expect("the session loop is still running")
+    };
+    // The session as the loop attached to it, and then the person's line.
+    loop {
+        let shown = next().await;
+        let attached = matches!(shown, Shown::Snapshot { .. });
+        state.update(Input::Shown(shown));
+        if attached {
+            break;
+        }
+    }
+    let handed = enter(&mut state, typed);
+    for line in &handed {
+        sent_tx.send(line.clone()).unwrap();
+    }
+    loop {
+        let shown = next().await;
+        let done = matches!(&shown, Shown::Line(text) if text.contains(until));
+        state.update(Input::Shown(shown));
+        if done {
+            break;
+        }
+    }
+    drop(sent_tx);
+    running.await.unwrap().unwrap();
+    (state, handed)
+}
+
+fn model(name: &str, family: &str, version: &str) -> oath_protocol::command::ModelEntry {
+    oath_protocol::command::ModelEntry {
+        name: name.to_owned(),
+        family: family.to_owned(),
+        version: version.to_owned(),
+    }
+}
+
+fn listed(models: Vec<oath_protocol::command::ModelEntry>) -> crate::test_host::Answer {
+    Ok(oath_protocol::Response::ModelList(
+        oath_protocol::command::ModelListResult { models },
+    ))
+}
+
+// The client hands `:pin` with no model named to the session loop, which asks
+// the host's `model.list`, and the models it lists are drawn in the transcript,
+// one a line with its family and version, the one the session's snapshot is
+// pinned to marked, and how to pin; never an overlay, which would take the keys
+// the next `:pin <name>` is typed with, and never past the screen.
+#[tokio::test]
+async fn pin_alone_draws_the_models_the_host_gives_a_pin_in_the_transcript() {
+    let (state, handed) = client_shows(
+        ":pin",
+        Some(oath_protocol::dto::RouteTarget::Model {
+            name: "local-qwen".to_owned(),
+        }),
+        listed(vec![
+            model("box", "llama", "3.1"),
+            model("local-qwen", "qwen", "3"),
+        ]),
+        "lets routing choose again",
+    )
+    .await;
+    assert_eq!(handed, [":pin"]);
+    assert!(state.overlay.is_none(), "{:?}", state.overlay);
+    let lines = screen(&state);
+    let heading = lines
+        .iter()
+        .position(|line| line == "Models a session can be pinned to:")
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert_eq!(
+        lines[heading..heading + 4],
+        [
+            "Models a session can be pinned to:",
+            "  box         llama 3.1",
+            "* local-qwen  qwen 3, pinned now",
+            "`:pin <name>` holds this session to it; `:unpin` lets routing choose again",
+        ],
+        "{lines:#?}"
+    );
+}
+
+// In the client, `:pin` alone against a host that lists no model says so
+// plainly in the transcript, offering nothing to pin.
+#[tokio::test]
+async fn pin_alone_draws_that_the_host_lists_no_model_to_pin_to() {
+    let (state, handed) = client_shows(":pin", None, listed(Vec::new()), "lists no model").await;
+    assert_eq!(handed, [":pin"]);
+    assert!(state.overlay.is_none(), "{:?}", state.overlay);
+    let lines = screen(&state);
+    assert!(
+        lines.iter().any(|line| line
+            == "(the host lists no model a session can be pinned to: `models.toml` declares the \
+                models it routes to)"),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("Models") || line.contains("holds this session")),
+        "{lines:#?}"
+    );
+}
+
+// `guide/shell.md`'s table of commands is the one table, row for row: each
+// command as typed, the clients that offer it, and its help, so a command's
+// words changed in one and not the other fail here.
+#[test]
+fn the_guides_table_of_commands_is_the_one_table() {
+    let guide =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../guide/shell.md"))
+            .unwrap();
+    let section = &guide[guide.find("## Commands").expect("the guide's commands")..];
+    let rows: Vec<&str> = section
+        .lines()
+        .skip_while(|line| !line.starts_with("|---"))
+        .skip(1)
+        .take_while(|line| line.starts_with('|'))
+        .collect();
+    let table: Vec<String> = oath_protocol::CLIENT_COMMANDS
+        .iter()
+        .map(|command| {
+            let typed = if command.arguments.is_empty() {
+                command.name.to_owned()
+            } else {
+                format!("{} {}", command.name, command.arguments)
+            };
+            let shells = match (command.line_shell.yes(), command.client.yes()) {
+                (true, true) => Some("both shells"),
+                (false, true) => Some("the full-screen client"),
+                (true, false) => Some("the line shell"),
+                (false, false) => None,
+            };
+            let place = match (shells, command.editor.yes()) {
+                (Some(shells), true) => format!("{shells}, the editor"),
+                (Some(shells), false) => shells.to_owned(),
+                (None, _) => "the editor".to_owned(),
+            };
+            format!(
+                "| `{}` | {place} | {} |",
+                typed.replace('|', "\\|"),
+                command.help
+            )
+        })
+        .collect();
+    assert_eq!(rows, table);
+}
