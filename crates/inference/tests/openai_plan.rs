@@ -236,6 +236,31 @@ async fn a_streamed_plan_answer_is_read_and_a_foreign_namespace_refused() {
     assert_eq!(refused.class, ErrorClass::Unknown);
 }
 
+// The first live sign-in, 2026-11-12: OpenAI's plan route answered `200`
+// with its stream and no content type, which the adapter read as one JSON
+// body and refused. A plan's answer is read however its stream is typed.
+#[tokio::test]
+async fn a_plan_answer_streamed_with_no_content_type_is_read() {
+    let answer = completed(json!([{
+        "type": "message", "id": "m", "role": "assistant", "status": "completed",
+        "content": [{ "type": "output_text", "text": "three", "annotations": [] }]
+    }]));
+    let server = server(support::Reply::events_untyped(&[
+        json!({ "type": "response.created", "sequence_number": 0 }),
+        json!({ "type": "response.output_text.delta", "output_index": 0, "delta": "three" }),
+        json!({ "type": "response.completed", "response": answer }),
+    ]))
+    .await;
+    let result = adapter(&server.url, Plan::giving("access-plan"))
+        .invoke(request())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&result.items[0], InferenceOutputItem::AssistantText { text } if text == "three")
+    );
+    assert_eq!(result.usage.cost_source, Some(CostSource::Plan));
+}
+
 async fn server_with_call(namespace: &str) -> support::Server {
     server(support::Reply::new(
         200,

@@ -337,12 +337,8 @@ fn normalize(
     if !(200..300).contains(&response.status) {
         return Err(error_from(response, request_id));
     }
-    let body: Value = serde_json::from_slice(&response.body).map_err(|e| {
-        ProviderError::new(
-            ErrorClass::Unknown,
-            format!("the response is not JSON: {e}"),
-        )
-    })?;
+    let body: Value = serde_json::from_slice(&response.body)
+        .map_err(|e| crate::error::not_json(response, request_id.as_deref(), &e))?;
     let usage = usage_of(&body["usage"]);
     normalize_answer(
         request,
@@ -937,7 +933,7 @@ impl ProviderAdapter for CompatibleAdapter {
         let headers = self.headers()?;
         let body = serde_json::to_vec(&body)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
-        let response = self
+        let mut response = self
             .transport
             .post_streaming(
                 &self.deployment.endpoint,
@@ -954,7 +950,7 @@ impl ProviderAdapter for CompatibleAdapter {
             let whole = response.collect().await.map_err(transport_error)?;
             return Err(error_from(&whole, request_id).with_reached(reached));
         }
-        if !crate::sse::is_event_stream(&response) {
+        if !crate::sse::is_event_stream(&mut response).await {
             let whole = response.collect().await.map_err(transport_error)?;
             let schema_requested = request.output_schema.is_some();
             return reached_through(

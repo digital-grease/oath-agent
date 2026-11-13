@@ -479,9 +479,119 @@ impl ProviderError {
     }
 }
 
+/// How many characters of a body [`not_json`] quotes.
+///
+/// **Provisional**: enough to tell an HTML page, an event stream and an
+/// error object apart, and short enough for one line.
+pub(crate) const BODY_EXCERPT_CHARS: usize = 160;
+
+/// A response its adapter could not read as JSON, said with what came back,
+/// as OpenAI asks of a plan's route and as every route deserves: its HTTP
+/// status, its content type, the request id it names, and its body's first
+/// [`BODY_EXCERPT_CHARS`] characters revealed on one line
+/// ([`oath_core::text::reveal`]), the whole redacted as every provider error
+/// is ([`ProviderError::new`]). Without them a failure the provider would
+/// explain reads only as "not JSON".
+pub(crate) fn not_json(
+    response: &crate::http::HttpResponse,
+    request_id: Option<&str>,
+    error: &serde_json::Error,
+) -> ProviderError {
+    let text = String::from_utf8_lossy(&response.body);
+    let mut began: String = text.trim_start().chars().take(BODY_EXCERPT_CHARS).collect();
+    if text.trim_start().chars().count() > BODY_EXCERPT_CHARS {
+        began.push_str("...");
+    }
+    let began = oath_core::text::reveal(&began).into_owned();
+    ProviderError::new(
+        ErrorClass::Unknown,
+        format!(
+            "the response is not JSON ({error}): HTTP {}, content type {}{}; {}",
+            response.status,
+            response.header("content-type").unwrap_or("none"),
+            request_id
+                .map(|id| format!(", request {id}"))
+                .unwrap_or_default(),
+            if began.is_empty() {
+                "its body is empty".to_owned()
+            } else {
+                format!("it began: {began}")
+            },
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn answered(content_type: Option<&str>, body: &[u8]) -> crate::http::HttpResponse {
+        let mut headers = vec![("x-request-id".to_owned(), "req_123".to_owned())];
+        if let Some(kind) = content_type {
+            headers.push(("content-type".to_owned(), kind.to_owned()));
+        }
+        crate::http::HttpResponse {
+            status: 200,
+            headers,
+            body: body.to_vec(),
+            peer: None,
+        }
+    }
+
+    fn not_json_of(response: &crate::http::HttpResponse) -> ProviderError {
+        let error = serde_json::from_slice::<serde_json::Value>(&response.body).unwrap_err();
+        not_json(response, response.header("x-request-id"), &error)
+    }
+
+    // OpenAI's errors guidance for a plan's route: keep the status, the
+    // body's shape and the request's id. A body that is not JSON says all
+    // three, and how it began, so the failure can be told apart.
+    #[test]
+    fn a_response_that_is_not_json_says_its_status_type_request_and_how_it_began() {
+        let error = not_json_of(&answered(
+            Some("text/html; charset=utf-8"),
+            b"<!DOCTYPE html><title>Just a moment</title>",
+        ));
+        assert_eq!(error.class, ErrorClass::Unknown);
+        let said = error.message.as_str();
+        assert!(said.starts_with("the response is not JSON ("), "{said}");
+        assert!(said.contains("HTTP 200"), "{said}");
+        assert!(
+            said.contains("content type text/html; charset=utf-8"),
+            "{said}"
+        );
+        assert!(said.contains("request req_123"), "{said}");
+        assert!(
+            said.contains("it began: <!DOCTYPE html><title>Just a moment</title>"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_is_quoted_on_one_line_bounded_and_redacted() {
+        // A key's run holds a digit, as the secret gate requires of one.
+        let key = format!("sk-proj-{}", "Ab3".repeat(14));
+        let body = format!(
+            "event: response.created\ndata: {{\"key\": \"{key}\"}}\n{}",
+            "x".repeat(400)
+        );
+        let said = not_json_of(&answered(None, body.as_bytes())).message;
+        assert!(said.contains("content type none"), "{said}");
+        assert!(
+            said.contains("it began: event: response.created\\ndata: "),
+            "{said}"
+        );
+        assert!(!said.contains(&key), "{said}");
+        assert!(!said.contains('\n'), "{said}");
+        assert!(said.ends_with("..."), "{said}");
+        assert!(said.len() < 400, "{said}");
+    }
+
+    #[test]
+    fn an_empty_body_is_said_to_be_empty() {
+        let said = not_json_of(&answered(Some("application/json"), b"")).message;
+        assert!(said.contains("its body is empty"), "{said}");
+    }
 
     #[test]
     fn a_safety_refusal_is_never_routed_around() {

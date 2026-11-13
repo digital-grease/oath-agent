@@ -558,12 +558,8 @@ fn normalize(
     if response.status != 200 {
         return Err(error_from(response, request_id));
     }
-    let body: Value = serde_json::from_slice(&response.body).map_err(|e| {
-        ProviderError::new(
-            ErrorClass::Unknown,
-            format!("the response is not JSON: {e}"),
-        )
-    })?;
+    let body: Value = serde_json::from_slice(&response.body)
+        .map_err(|e| crate::error::not_json(response, request_id.as_deref(), &e))?;
 
     // Read first: a 200 response this adapter refuses was still billed, and
     // the refusal carries what it cost.
@@ -1073,7 +1069,7 @@ impl ProviderAdapter for OpenaiAdapter {
         let plan = self.on_a_plan();
         let body = serde_json::to_vec(&body)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
-        let response = self
+        let mut response = self
             .transport
             .post_streaming(
                 &self.deployment.endpoint,
@@ -1096,7 +1092,7 @@ impl ProviderAdapter for OpenaiAdapter {
             return Err(error);
         }
         drop(secret);
-        if !crate::sse::is_event_stream(&response) {
+        if !crate::sse::is_event_stream(&mut response).await {
             let whole = response.collect().await.map_err(transport_error)?;
             let schema_requested = request.output_schema.is_some();
             return reached_through(

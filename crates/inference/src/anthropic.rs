@@ -531,12 +531,8 @@ fn normalize(
     if response.status != 200 {
         return Err(error_from(response, request_id, Some(sent)));
     }
-    let body: Value = serde_json::from_slice(&response.body).map_err(|e| {
-        ProviderError::new(
-            ErrorClass::Unknown,
-            format!("the response is not JSON: {e}"),
-        )
-    })?;
+    let body: Value = serde_json::from_slice(&response.body)
+        .map_err(|e| crate::error::not_json(response, request_id.as_deref(), &e))?;
     normalize_body(request, &body, names, schema_requested, request_id)
 }
 
@@ -1075,7 +1071,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let body = serde_json::to_vec(&rendered)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
         let sent = Sent::of(&rendered, body.len());
-        let response = self
+        let mut response = self
             .transport
             .post_streaming(
                 &self.deployment.endpoint,
@@ -1092,7 +1088,7 @@ impl ProviderAdapter for AnthropicAdapter {
             let whole = response.collect().await.map_err(transport_error)?;
             return Err(error_from(&whole, request_id, Some(sent)).with_reached(reached));
         }
-        if !crate::sse::is_event_stream(&response) {
+        if !crate::sse::is_event_stream(&mut response).await {
             let whole = response.collect().await.map_err(transport_error)?;
             let schema_requested = request.output_schema.is_some();
             return reached_through(

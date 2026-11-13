@@ -233,15 +233,57 @@ pub(crate) struct Assembled {
     pub done: Option<InferenceResult>,
 }
 
-/// Whether `response` is a stream of server-sent events, by its media type.
-/// A server that ignores a request to stream answers whole, as JSON, and is
-/// read as an unstreamed answer is.
-pub(crate) fn is_event_stream(response: &StreamingResponse) -> bool {
-    response.header("content-type").is_some_and(|kind| {
-        kind.trim_start()
+/// Whether `response` is a stream of server-sent events: by its media type
+/// where it names one, and where it names none, by how its body begins, read
+/// and put back in front of the rest unchanged. A ChatGPT plan's route
+/// answers its stream with no content type at all (found at the first live
+/// sign-in, 2026-11-12). A server that ignores a request to stream answers
+/// whole, as JSON, and is read as an unstreamed answer is.
+pub(crate) async fn is_event_stream(response: &mut StreamingResponse) -> bool {
+    match response.header("content-type") {
+        Some(kind) => kind
+            .trim_start()
             .to_ascii_lowercase()
-            .starts_with("text/event-stream")
-    })
+            .starts_with("text/event-stream"),
+        None => begins_as_events(response).await,
+    }
+}
+
+/// The most of an untyped body read to tell how it begins.
+///
+/// **Provisional**: a stream's first field is on its first line, well inside
+/// this; a body whose first line is longer is not taken for one.
+const SNIFF_BYTES: usize = 512;
+
+/// Whether an untyped body's first line is a server-sent event's field
+/// (`event:`, `data:`, `id:`, `retry:`) or a comment (`:`). What is read to
+/// tell, at most [`SNIFF_BYTES`] and a failure among it, goes back in front of
+/// the body, so a reader after this sees every byte the server sent.
+async fn begins_as_events(response: &mut StreamingResponse) -> bool {
+    use futures_util::StreamExt as _;
+    let mut read: Vec<Result<Vec<u8>, crate::http::TransportError>> = Vec::new();
+    let mut seen: Vec<u8> = Vec::new();
+    while seen.len() < SNIFF_BYTES && !seen.contains(&b'\n') {
+        match response.body.next().await {
+            Some(Ok(chunk)) => {
+                seen.extend_from_slice(&chunk);
+                read.push(Ok(chunk));
+            }
+            Some(Err(error)) => {
+                read.push(Err(error));
+                break;
+            }
+            None => break,
+        }
+    }
+    let rest = std::mem::replace(&mut response.body, Box::pin(futures_util::stream::empty()));
+    response.body = Box::pin(futures_util::stream::iter(read).chain(rest));
+    let text = String::from_utf8_lossy(&seen);
+    let first = text.trim_start_matches('\u{feff}').trim_start();
+    let line = first.lines().next().unwrap_or_default();
+    ["event:", "data:", "id:", "retry:", ":"]
+        .iter()
+        .any(|field| line.starts_with(field))
 }
 
 /// An answer read whole, delivered as the events a stream of it would have
@@ -415,6 +457,72 @@ pub(crate) fn drive<A: Assembler>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn untyped(chunks: &[&str], content_type: Option<&str>) -> StreamingResponse {
+        let chunks: Vec<Result<Vec<u8>, crate::http::TransportError>> =
+            chunks.iter().map(|c| Ok(c.as_bytes().to_vec())).collect();
+        StreamingResponse {
+            status: 200,
+            headers: content_type
+                .map(|kind| vec![("content-type".to_owned(), kind.to_owned())])
+                .unwrap_or_default(),
+            peer: None,
+            body: Box::pin(futures_util::stream::iter(chunks)),
+        }
+    }
+
+    async fn rest(response: StreamingResponse) -> String {
+        use futures_util::StreamExt as _;
+        let chunks: Vec<_> = response.body.collect().await;
+        chunks
+            .into_iter()
+            .map(|c| String::from_utf8(c.unwrap()).unwrap())
+            .collect()
+    }
+
+    // A ChatGPT plan's route streams with no content type (the first live
+    // sign-in, 2026-11-12): a body that begins as events is read as a
+    // stream, however its first line is split, and every byte is still read.
+    #[tokio::test]
+    async fn a_stream_with_no_content_type_is_read_as_events_and_loses_no_byte() {
+        let body = [
+            "ev",
+            "ent: response.created\ndata: {}\n\n",
+            "event: done\ndata: {}\n\n",
+        ];
+        let mut response = untyped(&body, None);
+        assert!(is_event_stream(&mut response).await);
+        assert_eq!(rest(response).await, body.concat());
+        for start in [
+            "data: {}\n",
+            ": keep-alive\n",
+            "id: 1\n",
+            "retry: 10\n",
+            "\u{feff}event: x\n",
+        ] {
+            let mut response = untyped(&[start], None);
+            assert!(is_event_stream(&mut response).await, "{start:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_with_no_content_type_that_is_not_events_is_read_whole() {
+        let body = ["{\"output\":", " []}"];
+        let mut response = untyped(&body, None);
+        assert!(!is_event_stream(&mut response).await);
+        assert_eq!(rest(response).await, body.concat());
+        let mut empty = untyped(&[], None);
+        assert!(!is_event_stream(&mut empty).await);
+    }
+
+    #[tokio::test]
+    async fn a_named_media_type_decides_without_reading_the_body() {
+        let mut streamed = untyped(&["{}"], Some("text/event-stream; charset=utf-8"));
+        assert!(is_event_stream(&mut streamed).await);
+        let mut whole = untyped(&["event: x\n"], Some("application/json"));
+        assert!(!is_event_stream(&mut whole).await);
+        assert_eq!(rest(whole).await, "event: x\n");
+    }
 
     fn events(chunks: &[&str]) -> Vec<SseEvent> {
         let mut reader = SseReader::default();

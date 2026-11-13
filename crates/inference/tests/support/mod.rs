@@ -55,6 +55,14 @@ impl Reply {
             raw: Some(("text/event-stream", stream)),
         }
     }
+
+    /// The same events, sent with no content type, as a ChatGPT plan's
+    /// route sends them.
+    pub(crate) fn events_untyped(events: &[Value]) -> Self {
+        let mut reply = Self::events(events);
+        reply.raw = reply.raw.map(|(_, stream)| ("", stream));
+        reply
+    }
 }
 
 /// A request the server received.
@@ -122,8 +130,14 @@ impl Server {
                         .raw
                         .clone()
                         .unwrap_or_else(|| ("application/json", reply.body.to_string()));
+                    // An empty content type is none at all.
+                    let typed = if content_type.is_empty() {
+                        String::new()
+                    } else {
+                        format!("content-type: {content_type}\r\n")
+                    };
                     let mut response = format!(
-                        "HTTP/1.1 {} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
+                        "HTTP/1.1 {} X\r\n{typed}content-length: {}\r\nconnection: close\r\n",
                         reply.status,
                         payload.len()
                     );
