@@ -582,6 +582,19 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// Whether the latest root turn of `session_id`, a session of `by`'s,
+    /// has ended rather than running or waiting: what a host's worker still
+    /// holds of the session after then is that turn's own ending (its
+    /// curator, its processes' protected paths, its checkpoint), which a
+    /// person's act on the session waits for rather than being refused as
+    /// busy. `false` for another principal's session, one with no root
+    /// turn, a store that cannot be read, and a runtime that keeps no
+    /// record of turns, whose host then refuses such an act at once.
+    fn root_turn_ended(&self, by: PrincipalId, session_id: SessionId) -> bool {
+        let _ = (by, session_id);
+        false
+    }
+
     /// Whether a person's publish of `changeset_id` would wait now for its
     /// folder: see [`InProcessSessionRuntime::publish_would_wait`].
     ///
@@ -4990,6 +5003,10 @@ impl SessionRuntime for InProcessSessionRuntime {
         ask: &RestoreAsk,
     ) -> RuntimeResult<oath_core::restore::RestorePlan> {
         Self::plan_restore(self, by, session_id, ask)
+    }
+
+    fn root_turn_ended(&self, by: PrincipalId, session_id: SessionId) -> bool {
+        self.ended_root_turn(by, session_id).is_some()
     }
 
     async fn restore(

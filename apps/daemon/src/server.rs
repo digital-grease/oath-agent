@@ -114,6 +114,25 @@ const CONCURRENT_REQUESTS: usize = 16;
 /// up from materialising a whole session at once.
 const CATCH_UP_BATCH: u32 = 512;
 
+/// How long a person's act on a session (an undo, an archive, a fork, a
+/// deletion, a close) waits, once the session's latest root turn has ended,
+/// for what its worker still does of that turn before refusing it as busy:
+/// the turn's model curator, its processes' protected paths and its
+/// checkpoint, all after the turn's end, which a client shows the person as
+/// it happens. Before this an editor's undo asked as the turn ended was
+/// refused, the session busy "with a turn or its memory", where the person
+/// saw none (CI on commits, after the host's wait for the turn's span). A turn
+/// that runs or waits is refused at once, as before.
+///
+/// **Provisional**: the curator's work is one model call, which a slow
+/// deployment takes some seconds over; this bounds the wait well past that,
+/// and an act still refused after it is one a person may ask again.
+pub(crate) const AFTER_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often [`AFTER_TURN_WAIT`]'s wait looks again. **Provisional**:
+/// short beside a person's wait, long beside one store read.
+const AFTER_TURN_LOOK: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// The longest name a client may give itself at `connection.hello`, in
 /// bytes. **Provisional**: the name is recorded with each answer a client
 /// gives, and the store holds it to the same bound; a client's name is a word
@@ -1866,16 +1885,10 @@ impl Daemon {
                 if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
                     return Err(DaemonError::SessionNotFound(session_id));
                 }
-                // Refused while the session is doing anything, as a close is;
-                // then through its worker, so nothing starts while what it
-                // holds ends.
-                if self.registry.running(session_id).is_some() {
-                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
-                        "the session is busy, with a turn or its memory; archive it once it is \
-                         idle"
-                            .to_owned(),
-                    )));
-                }
+                // Refused while the session is doing anything, as a close is,
+                // after what its ended turn still does; then through its
+                // worker, so nothing starts while what it holds ends.
+                self.refuse_while_busy(by, session_id, "archive it").await?;
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
                 let archived = worker
@@ -1926,12 +1939,7 @@ impl Daemon {
                 // is: its latest checkpoint would not be its present. Then
                 // through its worker, so no turn of it starts while the fork
                 // reads it.
-                if self.registry.running(session_id).is_some() {
-                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
-                        "the session is busy, with a turn or its memory; fork it once it is idle"
-                            .to_owned(),
-                    )));
-                }
+                self.refuse_while_busy(by, session_id, "fork it").await?;
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
                 let forked = worker
@@ -1996,15 +2004,10 @@ impl Daemon {
                     return Ok((Response::SessionUndo(plan), None));
                 }
                 // The act: refused while the session is doing anything, as
-                // a deletion is; then through its worker, so no turn of it
-                // starts while its folder is restored, and on a blocking
-                // thread there.
-                if self.registry.running(session_id).is_some() {
-                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
-                        "the session is busy, with a turn or its memory; undo once it is idle"
-                            .to_owned(),
-                    )));
-                }
+                // a deletion is, after what its ended turn still does; then
+                // through its worker, so no turn of it starts while its
+                // folder is restored, and on a blocking thread there.
+                self.refuse_while_busy(by, session_id, "undo").await?;
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
                 let made = worker
@@ -2027,13 +2030,7 @@ impl Daemon {
                 // Refused while the session is doing anything, as an archive
                 // is; then through its worker, so no turn of it starts while it
                 // is deleted.
-                if self.registry.running(session_id).is_some() {
-                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
-                        "the session is busy, with a turn or its memory; delete it once it is \
-                         idle"
-                            .to_owned(),
-                    )));
-                }
+                self.refuse_while_busy(by, session_id, "delete it").await?;
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
                 let deleted = worker
@@ -2356,12 +2353,7 @@ impl Daemon {
                 // Refused while the session is doing anything, a turn above
                 // all, rather than queued behind it; then through its worker,
                 // so nothing starts while it closes.
-                if self.registry.running(session_id).is_some() {
-                    return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
-                        "the session is busy, with a turn or its memory; close it once it is idle"
-                            .to_owned(),
-                    )));
-                }
+                self.refuse_while_busy(by, session_id, "close it").await?;
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
                 let closed = worker
@@ -2960,6 +2952,33 @@ impl Daemon {
             .events
             .read_history(session_id, previous.map(GlobalSeq::new), Some(1))?;
         Ok(found.first().is_some_and(|event| event.global_seq == seq))
+    }
+
+    /// Refuse `by`'s act on `session_id` while the session is doing
+    /// anything, a turn above all; but where its latest root turn has
+    /// ended, first wait, at most [`AFTER_TURN_WAIT`], for its worker to let
+    /// it go after the turn. `act` says what to do once it is idle, in the
+    /// refusal's words.
+    async fn refuse_while_busy(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        act: &str,
+    ) -> DaemonResult<()> {
+        let deadline = tokio::time::Instant::now() + AFTER_TURN_WAIT;
+        while self.registry.running(session_id).is_some() {
+            if tokio::time::Instant::now() >= deadline
+                || !self.runtime.root_turn_ended(by, session_id)
+            {
+                return Err(DaemonError::Runtime(oath_runtime::RuntimeError::Refused(
+                    format!(
+                        "the session is busy, with a turn or its memory; {act} once it is idle"
+                    ),
+                )));
+            }
+            tokio::time::sleep(AFTER_TURN_LOOK).await;
+        }
+        Ok(())
     }
 
     /// The position of the user message a prompt recorded.

@@ -577,32 +577,73 @@ async fn a_plan_and_a_restore_never_hold_the_daemons_executor() {
     harness.stop().await;
 }
 
-// A restore is refused while the session's worker holds work of it, as a
-// deletion is, nothing restored, and made once the session is idle; its
-// preview, a read, is answered meanwhile.
+// And the daemon's `AFTER_TURN_WAIT`: a restore asked while the session's
+// worker still holds work of a turn that has ended, as its curator's and its
+// checkpoint's after the turn's end, waits for the worker to let it go, nothing
+// restored meanwhile, and is then made; its preview, a read, is answered while
+// the worker holds it. Before the wait, an editor's undo asked as a turn ended
+// was refused as busy on CI (commits).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_of_a_busy_session_is_refused_and_made_once_it_is_idle() {
+async fn a_restore_asked_as_its_ended_turn_is_still_held_waits_and_is_made_once_let_go() {
     let harness = Harness::start_with_undo(&making()).await;
     let made = harness.workspace().join("made.txt");
     let (client, _events) = harness.client().await;
     let session_id = session(&client).await;
     prompt(&client, session_id, "make it").await.unwrap();
     let turn = listing(&client, session_id).await.turns[0].turn_id;
-    let _busy = harness.daemon.registry().worker_for(session_id);
+    // What the ended turn's worker still does, held here.
+    let _held = harness.daemon.registry().worker_for(session_id);
     let plan = preview(&client, undo(session_id, UndoTarget::Turn(turn))).await;
     let act = SessionUndoParams {
         plan: Some(plan.digest),
         ..undo(session_id, UndoTarget::Turn(turn))
     };
-    let (refused, why) = code(ask(&client, act.clone()).await.unwrap_err());
-    assert_eq!(refused, ProtocolErrorCode::Conflict, "{why}");
-    assert!(why.contains("busy"), "{why}");
-    assert!(made.exists(), "nothing restored");
+    let asked = tokio::spawn(async move {
+        let answer = ask(&client, act).await;
+        (client, answer)
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !asked.is_finished(),
+        "the act waits while the worker holds it"
+    );
+    assert!(made.exists(), "nothing restored while it waits");
     harness.daemon.registry().release(session_id);
-    let SessionUndoResult::Restored(outcome) = ask(&client, act).await.expect("restored") else {
+    let (_client, answer) = asked.await.unwrap();
+    let SessionUndoResult::Restored(outcome) = answer.expect("restored") else {
         panic!("not restored")
     };
     assert_eq!(outcome.status, RestoreState::Completed);
     assert!(!made.exists());
+    harness.stop().await;
+}
+
+// The daemon's `AFTER_TURN_WAIT` is for a turn that has ended: a session
+// whose worker holds it with no root turn ended, as when its first prompt
+// has not yet begun its turn, is refused its restore at once, as busy,
+// nothing waited for and nothing restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_of_a_session_held_with_no_ended_turn_is_refused_at_once() {
+    let harness = Harness::start_with_undo(&making()).await;
+    let (client, _events) = harness.client().await;
+    let session_id = session(&client).await;
+    let _held = harness.daemon.registry().worker_for(session_id);
+    let act = SessionUndoParams {
+        plan: Some("a digest no plan has".to_owned()),
+        ..undo(
+            session_id,
+            UndoTarget::Turn(oath_core::ids::TurnId::generate()),
+        )
+    };
+    let asked = Instant::now();
+    let (refused, why) = code(ask(&client, act).await.unwrap_err());
+    assert_eq!(refused, ProtocolErrorCode::Conflict, "{why}");
+    assert!(why.contains("busy"), "{why}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "refused at once, not after the wait: {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(journals(&harness), 0, "nothing restored");
     harness.stop().await;
 }

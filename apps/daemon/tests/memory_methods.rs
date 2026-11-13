@@ -189,31 +189,52 @@ async fn a_scope_question_reaches_the_snapshot_and_is_answered_over_the_socket()
 
 // Found: a close is refused while the session is doing anything, rather than
 // queued behind the work or run beside it. A held worker lease is what a turn
-// in flight holds.
+// in flight holds: one held before any turn of the session has ended is refused
+// at once. One held after its turn has ended is what the turn's own ending
+// holds (its curator, its checkpoint), which the close waits for, at most the
+// daemon's `AFTER_TURN_WAIT`, and then closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn closing_a_busy_session_is_refused_and_closes_once_it_is_idle() {
+async fn closing_a_busy_session_is_refused_and_waits_only_for_an_ended_turns_work() {
     let harness = Harness::start().await;
     let (client, _events) = harness.client().await;
     let session_id = create(&client).await;
-    prompt(&client, session_id, "look at the store").await;
 
-    let _busy = harness.daemon.registry().worker_for(session_id);
+    let busy = harness.daemon.registry().worker_for(session_id);
+    let asked = std::time::Instant::now();
     let code = refusal(
         client
             .call(Request::SessionClose(SessionCloseParams { session_id }))
             .await,
     );
     assert_eq!(code, ProtocolErrorCode::Conflict);
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(5),
+        "refused at once: {:?}",
+        asked.elapsed()
+    );
     assert_eq!(
         snapshot(&client, session_id).await.session.status,
         SessionState::Active
     );
-
+    drop(busy);
     harness.daemon.registry().release(session_id);
-    let closed = client
-        .call(Request::SessionClose(SessionCloseParams { session_id }))
-        .await
-        .unwrap();
+
+    prompt(&client, session_id, "look at the store").await;
+    let _ending = harness.daemon.registry().worker_for(session_id);
+    let closing = tokio::spawn(async move {
+        let closed = client
+            .call(Request::SessionClose(SessionCloseParams { session_id }))
+            .await;
+        (client, closed)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !closing.is_finished(),
+        "the close waits for the ended turn's work"
+    );
+    harness.daemon.registry().release(session_id);
+    let (client, closed) = closing.await.unwrap();
+    let closed = closed.unwrap();
     assert!(matches!(closed, Response::SessionClose(_)), "{closed:?}");
     assert_eq!(
         snapshot(&client, session_id).await.session.status,
