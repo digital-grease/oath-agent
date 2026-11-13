@@ -89,7 +89,9 @@ fn set(binding: &str, from_stdin: bool) -> Result<(), CliError> {
         read_secret(&format!("API key for {binding} (not shown): "))?
     };
     let material = oath_runtime::first_run::Secret::new(key);
-    keep(binding, &service, &account, &material)?;
+    if keep(binding, &service, &account, &material)? == KeyPlace::Keyring {
+        sharing(binding, &service, &account, "read this key now too");
+    }
     if !declared {
         println!(
             "No credentials.toml declares a binding `{binding}` yet; `oath setup` declares one, \
@@ -143,7 +145,10 @@ fn remove(binding: &str) -> Result<(), CliError> {
     let removed = first_run::remove_key(binding, &service, &account)
         .map_err(|e| CliError::Usage(format!("the key could not be removed: {e}")))?;
     match &removed.keyring {
-        Ok(()) => println!("Removed from your keyring (service {service}, account {account})."),
+        Ok(()) => {
+            println!("Removed from your keyring (service {service}, account {account}).");
+            sharing(binding, &service, &account, "read no key from it now");
+        }
         Err(why) => println!("Your keyring was not changed: {why}."),
     }
     if removed.file {
@@ -152,6 +157,24 @@ fn remove(binding: &str) -> Result<(), CliError> {
         println!("It had no protected file.");
     }
     Ok(())
+}
+
+/// Say which other bindings read the keyring entry `service`, `account`
+/// that `binding` just changed, as `oath model add` declares a deployment
+/// reusing a key kept already: what they `now`.
+fn sharing(binding: &str, service: &str, account: &str, now: &str) {
+    let directories = oath_runtime::extensions::ExtensionDirectories::host();
+    let others: Vec<String> = first_run::keyring_readers(&directories, service, account)
+        .into_iter()
+        .filter(|other| other != binding)
+        .map(|other| format!("`{other}`"))
+        .collect();
+    if !others.is_empty() {
+        println!(
+            "The same keyring entry is read by {}, which {now}.",
+            others.join(", ")
+        );
+    }
 }
 
 fn status() {

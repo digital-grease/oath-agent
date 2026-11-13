@@ -1936,6 +1936,21 @@ enum ModelCommand {
     Discover(setup::DiscoverArgs),
     /// Add one model and one deployment for it, drafted as `oath setup`
     /// drafts them: for a second deployment after setup.
+    ///
+    /// Leave out the provider or the model to be asked: the model is chosen
+    /// by number or name from what the endpoint serves and the catalog of
+    /// well-known models, each shown with the window and output limit its
+    /// entry would be written with. The deployment's name, asked after the
+    /// model, is the provider's own while no deployment has it, else the
+    /// provider's and the model's joined by a hyphen, as `openai-gpt-6-luna`.
+    /// A key you already gave for a deployment of the same provider at the
+    /// same address is offered rather than asked for again: the new
+    /// deployment's entry in credentials.toml reads the same keyring entry,
+    /// and where no keyring can be reached a copy is kept in its own
+    /// protected file. --credential names which, and --yes takes the one
+    /// kept, refusing to choose between several. A ChatGPT plan uses the
+    /// account already signed in. The changes are shown and asked about
+    /// before anything is written; nothing is probed.
     Add(setup::AddArgs),
 }
 

@@ -9,7 +9,10 @@
 //!   the binding's protected file, saying which; [`remove_key`] removes
 //!   both; [`key_status`] says where each declared binding's material is
 //!   found, reading it through the host's own resolver and dropping it
-//!   unread, never a value, a prefix or a length.
+//!   unread, never a value, a prefix or a length; [`kept_keys`] is each key
+//!   already kept for a deployment, which `oath model add` offers rather
+//!   than asking for a key again, and [`keyring_readers`] the bindings that
+//!   read one keyring entry.
 //! - **Models.** [`list_models`] asks an endpoint what it serves, and
 //!   [`discovery::draft`] joins that with the shipped catalog
 //!   ([`known_models`]) into a `models.toml` entry for the person to accept.
@@ -304,6 +307,121 @@ pub fn key_status(directories: &ExtensionDirectories) -> (Vec<KeyStatus>, Vec<(S
         .map(|(name, refusal)| (name.clone(), refusal.to_string()))
         .collect();
     (statuses, refused)
+}
+
+/// A key already kept for a deployment, which `oath model add` offers to
+/// another deployment of the same provider at the same address.
+///
+/// **Judgment** (a key given once is not asked for again): a binding is for
+/// the one deployment it names, and a deployment naming a binding declared
+/// for another refuses the host, so that a key never goes where it was not
+/// meant to go. The new deployment therefore takes a binding of its own,
+/// declared for it, that reads this one's keyring entry: in a keyring the
+/// key is kept once, both bindings reading it; where no keyring can be
+/// reached, a binding's protected file is its own
+/// (`keys/<binding>.key`), so the new one keeps a copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptKey {
+    /// The binding.
+    pub binding: String,
+    /// The deployment it is declared for, which names it.
+    pub deployment: String,
+    /// That deployment's provider.
+    pub provider: ProviderKind,
+    /// That deployment's endpoint.
+    pub endpoint: String,
+    /// The keyring entry the binding reads: its service.
+    pub service: String,
+    /// The keyring entry the binding reads: its account.
+    pub account: String,
+    /// The variable the binding reads last, where it names one.
+    pub environment: Option<String>,
+    /// The binding's sources, in order, to read its key with
+    /// [`resolve_key`].
+    pub sources: Vec<CredentialSource>,
+    /// Where its material was found: its keyring entry or its protected
+    /// file, never a variable alone.
+    pub found: FoundIn,
+}
+
+/// Every key kept for a deployment the system's and the person's
+/// `models.toml` declare: an `API_KEY` binding declared for the deployment
+/// that names it, reading a keyring entry, whose material the host's
+/// resolver finds in that entry or in the binding's protected file. The
+/// material is read and dropped unread, as [`key_status`] reads it. None
+/// where either file does not read: the write that would follow refuses
+/// it. Records nothing.
+#[must_use]
+pub fn kept_keys(directories: &ExtensionDirectories) -> Vec<KeptKey> {
+    let Ok(declared) = crate::models::read_declarations(directories) else {
+        return Vec::new();
+    };
+    let bindings = oath_extensions::discover_credentials(directories)
+        .credentials
+        .bindings;
+    let resolver = HostCredentialResolver::system();
+    declared
+        .deployments
+        .iter()
+        .filter_map(|deployment| {
+            let name = deployment.credential.as_ref()?;
+            let binding = bindings.iter().find(|b| {
+                &b.name == name
+                    && b.credential_type == CredentialType::ApiKey
+                    && b.target == BindingTarget::Deployment(deployment.name.clone())
+            })?;
+            let (service, account) = binding.storage_ref.iter().find_map(|s| match s {
+                CredentialSource::Keyring { service, account } => {
+                    Some((service.clone(), account.clone()))
+                }
+                _ => None,
+            })?;
+            let environment = binding.storage_ref.iter().find_map(|s| match s {
+                CredentialSource::Environment { variable } => Some(variable.clone()),
+                _ => None,
+            });
+            let found = match resolver.find(&binding.name, &binding.storage_ref) {
+                Ok((found @ (FoundIn::Keyring | FoundIn::File), material)) => {
+                    drop(material);
+                    found
+                }
+                _ => return None,
+            };
+            Some(KeptKey {
+                binding: binding.name.clone(),
+                deployment: deployment.name.clone(),
+                provider: deployment.provider,
+                endpoint: deployment.endpoint.clone(),
+                service,
+                account,
+                environment,
+                sources: binding.storage_ref.clone(),
+                found,
+            })
+        })
+        .collect()
+}
+
+/// The bindings the system's and the person's `credentials.toml` declare
+/// that read the keyring entry `service`, `account`.
+#[must_use]
+pub fn keyring_readers(
+    directories: &ExtensionDirectories,
+    service: &str,
+    account: &str,
+) -> Vec<String> {
+    oath_extensions::discover_credentials(directories)
+        .credentials
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.storage_ref.iter().any(|source| {
+                matches!(source, CredentialSource::Keyring { service: s, account: a }
+                    if s == service && a == account)
+            })
+        })
+        .map(|binding| binding.name.clone())
+        .collect()
 }
 
 /// Where `oath model key set` keeps the key of the binding named `name`.

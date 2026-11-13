@@ -944,3 +944,465 @@ fn setup_beside_a_serving_daemon_writes_the_files_and_says_how_to_verify_them() 
         "no probe was sent"
     );
 }
+
+/// `oath setup` for an Anthropic key by flags at `endpoint`, the key kept
+/// in its protected file with no session bus: the deployment, `anthropic`,
+/// and its binding of the same name, that `oath model add` adds beside.
+fn set_up_anthropic(person: &Person, endpoint: &str) {
+    ok(&person.run(
+        &[
+            "setup",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-opus-5-5",
+            "--endpoint",
+            endpoint,
+            "--key-stdin",
+            "--yes",
+        ],
+        Some(&format!("{KEY}\n")),
+    ));
+}
+
+/// What the binding `name` in the person's `credentials.toml` is for and
+/// the keyring entry it reads: its deployment, service and account.
+fn binding_of(person: &Person, name: &str) -> (String, String, String) {
+    let doc: toml::Table = person.file("credentials.toml").parse().unwrap();
+    let binding = &doc["credentials"][name];
+    let text = |v: &toml::Value| v.as_str().unwrap().to_owned();
+    (
+        text(&binding["deployment"]),
+        text(&binding["keyring"]["service"]),
+        text(&binding["keyring"]["account"]),
+    )
+}
+
+/// The binding `oath model add` declares for `deployment`, reading the
+/// keyring entry named for `account`.
+fn reads(deployment: &str, account: &str) -> (String, String, String) {
+    (deployment.to_owned(), "oath".to_owned(), account.to_owned())
+}
+
+/// Each of `steps` in `text`, in order.
+fn in_order(text: &str, steps: &[&str]) {
+    let mut at = 0;
+    for step in steps {
+        let found = text[at..]
+            .find(step)
+            .unwrap_or_else(|| panic!("{step:?} in order: {text}"));
+        at += found + step.len();
+    }
+}
+
+// `oath model add` with no model offers the list `oath setup` offers, the
+// endpoint's listing and the catalog, each with the limits its entry
+// would be written with, and a number picks one; the person need not know
+// the provider's exact name for it. The deployment it writes is one the
+// host reads and probes.
+#[test]
+fn model_add_with_no_model_offers_setups_list_and_a_number_picks_one() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    set_up_anthropic(&person, &endpoint);
+    // The list: what is served and known, the catalog's others, then the
+    // rest served, so the unlisted model is last.
+    let known =
+        oath_runtime::first_run::known_models::of(oath_runtime::first_run::ProviderKind::Anthropic);
+    assert!(known.iter().any(|k| k.model == "claude-opus-5-5"));
+    let last = known.len() + 1;
+    let added = person.run(
+        &["model", "add", "anthropic", "--endpoint", &endpoint],
+        Some(&format!("\n{last}\n\ny\n")),
+    );
+    let text = ok(&added);
+    in_order(
+        &text,
+        &[
+            "Use the key kept for `anthropic`? [Y/n]: ",
+            "Which model?",
+            "  1) claude-opus-5-5  (served; window 1,000,000 tokens",
+            &format!(
+                "  {last}) claude-unlisted-1  (served; window 200,000 tokens, output 32,000; as \
+                 reported)"
+            ),
+            "Model (a number, or its name): ",
+            "Deployment name [anthropic-claude-unlisted-1]: ",
+            "Write these changes? [y/N]: ",
+        ],
+    );
+    assert!(!text.contains("(not shown)"), "no key is asked: {text}");
+    let models = person.file("models.toml");
+    assert!(
+        models.contains("[deployments.anthropic-claude-unlisted-1]"),
+        "{models}"
+    );
+    assert!(
+        models.contains("provider_model = \"claude-unlisted-1\""),
+        "{models}"
+    );
+    let probed = ok(&person.run(
+        &[
+            "--in-process",
+            "model",
+            "probe",
+            "anthropic-claude-unlisted-1",
+        ],
+        None,
+    ));
+    assert!(probed.contains("check      pass basic"), "{probed}");
+}
+
+// A second deployment's name does not clash with the first by default:
+// with the kind's own taken by setup's deployment, the name offered, after
+// the model is chosen, is the kind's and the model's; with that taken too,
+// it is numbered; setup's deployment is left as it was.
+#[test]
+fn model_add_names_a_second_deployment_after_its_model_where_the_kinds_name_is_taken() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    set_up_anthropic(&person, &endpoint);
+    let first = person.file("models.toml");
+    let deployment = |models: &str, name: &str| {
+        let doc: toml::Table = models.parse().unwrap();
+        doc["deployments"][name].clone()
+    };
+    let setups = deployment(&first, "anthropic");
+
+    let args = [
+        "model",
+        "add",
+        "anthropic",
+        "claude-unlisted-1",
+        "--endpoint",
+        endpoint.as_str(),
+    ];
+    let text = ok(&person.run(&args, Some("\n\ny\n")));
+    in_order(
+        &text,
+        &[
+            "Use the key kept for `anthropic`? [Y/n]: ",
+            "Deployment name [anthropic-claude-unlisted-1]: ",
+            "Write these changes? [y/N]: ",
+        ],
+    );
+    assert!(!text.contains("already exists"), "{text}");
+    let models = person.file("models.toml");
+    assert!(
+        models.contains("[deployments.anthropic-claude-unlisted-1]"),
+        "{models}"
+    );
+    assert_eq!(deployment(&models, "anthropic"), setups);
+
+    // The same again, asking nothing: the derived name is taken now too.
+    let mut again = args.to_vec();
+    again.push("--yes");
+    ok(&person.run(&again, None));
+    let models = person.file("models.toml");
+    assert!(
+        models.contains("[deployments.anthropic-claude-unlisted-1-2]"),
+        "{models}"
+    );
+    assert_eq!(models.matches("[models.claude-unlisted-1]").count(), 1);
+    assert_eq!(deployment(&models, "anthropic"), setups);
+    ok(&person.run(&["config", "validate"], None));
+}
+
+// An API key given once is not asked for again: `oath model add` for the
+// same provider at the same address, with the key setup kept, reads it.
+// The new deployment's binding is its own, as every binding is for the one
+// deployment it names, and reads the same keyring entry, so a keyring
+// holds the key once; with no keyring, as here, a binding's protected file
+// is its own, so a copy is kept in the new one's and nowhere else. The key
+// is never printed, and the host probes the new deployment with it.
+#[test]
+fn model_add_reuses_a_kept_key_without_asking_and_reads_the_same_keyring_entry() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    set_up_anthropic(&person, &endpoint);
+    let listed_before = stub
+        .seen()
+        .iter()
+        .filter(|s| s.line.starts_with("GET /v1/models"))
+        .count();
+    let text = ok(&person.run(
+        &[
+            "model",
+            "add",
+            "anthropic",
+            "claude-unlisted-1",
+            "--endpoint",
+            &endpoint,
+            "--yes",
+        ],
+        None,
+    ));
+    assert!(!text.contains("(not shown)"), "{text}");
+    assert!(!text.contains("could not be read"), "{text}");
+    assert!(
+        text.contains("anthropic-claude-unlisted-1 reads the key kept for anthropic"),
+        "{text}"
+    );
+    // The listing was asked with the kept key, which the stub requires.
+    assert!(
+        stub.seen()
+            .iter()
+            .filter(|s| s.line.starts_with("GET /v1/models"))
+            .count()
+            > listed_before
+    );
+    assert_eq!(
+        binding_of(&person, "anthropic-claude-unlisted-1"),
+        reads("anthropic-claude-unlisted-1", "anthropic")
+    );
+    assert_eq!(
+        binding_of(&person, "anthropic"),
+        reads("anthropic", "anthropic"),
+        "setup's binding is as it was"
+    );
+    let models = person.file("models.toml");
+    let doc: toml::Table = models.parse().unwrap();
+    assert_eq!(
+        doc["deployments"]["anthropic-claude-unlisted-1"]["credential"].as_str(),
+        Some("anthropic-claude-unlisted-1"),
+        "{models}"
+    );
+    let mut kept = holding(person.dir.path(), KEY.as_bytes());
+    kept.sort();
+    let mut expected = vec![
+        person.key_file("anthropic"),
+        person.key_file("anthropic-claude-unlisted-1"),
+    ];
+    expected.sort();
+    assert_eq!(
+        kept, expected,
+        "the key setup kept, and the copy no keyring could hold"
+    );
+    assert!(
+        text.contains("no keyring holds, so a copy of it is kept"),
+        "{text}"
+    );
+    assert!(!text.contains(KEY));
+    let probed = ok(&person.run(
+        &[
+            "--in-process",
+            "model",
+            "probe",
+            "anthropic-claude-unlisted-1",
+        ],
+        None,
+    ));
+    assert!(probed.contains("check      pass basic"), "{probed}");
+}
+
+/// Two keys kept for Anthropic deployments at `endpoint`: setup's,
+/// `anthropic`, and `work`'s, given on standard input, which `oath model
+/// add` keeps for its own binding rather than reading one kept already.
+fn two_kept_keys(person: &Person, endpoint: &str) {
+    set_up_anthropic(person, endpoint);
+    ok(&person.run(
+        &[
+            "model",
+            "add",
+            "anthropic",
+            "claude-opus-5-5",
+            "--deployment",
+            "work",
+            "--endpoint",
+            endpoint,
+            "--key-stdin",
+            "--yes",
+        ],
+        Some(&format!("{KEY}\n")),
+    ));
+    assert_eq!(
+        binding_of(person, "work"),
+        reads("work", "work"),
+        "a key given is kept for its own binding"
+    );
+    assert!(person.key_file("work").exists());
+}
+
+// `--credential` names which kept key a new deployment reads: its binding
+// reads that binding's keyring entry. One that keeps no key, or keeps the
+// key of a deployment at another address, is refused, so a key is never
+// sent to a server it was not given for.
+#[test]
+fn model_add_with_credential_reads_the_key_that_binding_keeps() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    two_kept_keys(&person, &endpoint);
+    let add = |extra: &[&str], at: &str| {
+        let mut args = vec![
+            "model",
+            "add",
+            "anthropic",
+            "claude-unlisted-1",
+            "--endpoint",
+            at,
+            "--yes",
+        ];
+        args.extend_from_slice(extra);
+        person.run(&args, None)
+    };
+    let before = (person.file("models.toml"), person.file("credentials.toml"));
+    let elsewhere = anthropic_stub();
+    let other = elsewhere.endpoint(Wire::Messages);
+    for (extra, at, why) in [
+        (
+            &["--credential", "nobody"][..],
+            endpoint.as_str(),
+            "no key is kept",
+        ),
+        (
+            &["--credential", "work"][..],
+            other.as_str(),
+            "only by a deployment of the same provider at the same address",
+        ),
+    ] {
+        let refused = add(extra, at);
+        assert!(!refused.status.success(), "{}", said(&refused));
+        assert!(said(&refused).contains(why), "{}", said(&refused));
+        assert_eq!(
+            (person.file("models.toml"), person.file("credentials.toml")),
+            before
+        );
+    }
+
+    let text = ok(&add(&["--credential", "work"], &endpoint));
+    assert!(
+        text.contains("anthropic-claude-unlisted-1 reads the key kept for work"),
+        "{text}"
+    );
+    assert_eq!(
+        binding_of(&person, "anthropic-claude-unlisted-1"),
+        reads("anthropic-claude-unlisted-1", "work")
+    );
+    ok(&person.run(
+        &[
+            "--in-process",
+            "model",
+            "probe",
+            "anthropic-claude-unlisted-1",
+        ],
+        None,
+    ));
+}
+
+// `--yes` never chooses between two kept keys: it refuses, naming both and
+// `--credential`, writing nothing; asked instead, the person is shown the
+// keys kept at the address and picks one by number.
+#[test]
+fn model_add_with_yes_and_two_kept_keys_refuses_naming_them() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    two_kept_keys(&person, &endpoint);
+    let before = (person.file("models.toml"), person.file("credentials.toml"));
+    let args = [
+        "model",
+        "add",
+        "anthropic",
+        "claude-unlisted-1",
+        "--endpoint",
+        endpoint.as_str(),
+    ];
+    let mut yes = args.to_vec();
+    yes.push("--yes");
+    let refused = person.run(&yes, None);
+    assert!(!refused.status.success(), "{}", said(&refused));
+    let text = said(&refused);
+    for named in ["`anthropic`", "`work`", "--credential"] {
+        assert!(text.contains(named), "{named} not named: {text}");
+    }
+    assert_eq!(
+        (person.file("models.toml"), person.file("credentials.toml")),
+        before
+    );
+
+    let text = ok(&person.run(&args, Some("2\n\ny\n")));
+    in_order(
+        &text,
+        &[
+            &format!("Keys already kept for deployments at {}:", stub.base),
+            "  1) anthropic, in its protected file",
+            "  2) work, in its protected file",
+            "Use which (a number, or n for none of them) [1]: ",
+            "Deployment name [anthropic-claude-unlisted-1]: ",
+        ],
+    );
+    assert_eq!(
+        binding_of(&person, "anthropic-claude-unlisted-1"),
+        reads("anthropic-claude-unlisted-1", "work")
+    );
+}
+
+// On a compatible server `oath model add` offers the server set up before
+// as the address, and the key kept for it in place of asking whether it
+// needs one; the new deployment reads that key and is probed with it.
+#[test]
+fn model_add_on_a_compatible_server_offers_its_address_and_the_key_kept_for_it() {
+    let person = Person::new();
+    let stub = Stub::start(
+        Wire::ChatCompletions,
+        json!([{ "id": "Qwen/Qwen3-8B", "owned_by": "vllm", "max_model_len": 32768 },
+               { "id": "Qwen/Qwen3-32B", "owned_by": "vllm", "max_model_len": 65536 }]),
+        Some(KEY),
+        None,
+    );
+    ok(&person.run(
+        &[
+            "setup",
+            "--provider",
+            "compatible",
+            "--endpoint",
+            &stub.base,
+            "--key-stdin",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--output-limit",
+            "4096",
+            "--yes",
+        ],
+        Some(&format!("{KEY}\n")),
+    ));
+    let address = format!("{}/v1/chat/completions", stub.base);
+    let text = ok(&person.run(
+        &["model", "add", "compatible"],
+        Some("\n\nQwen/Qwen3-32B\n4096\n\ny\n"),
+    ));
+    in_order(
+        &text,
+        &[
+            &format!("Endpoint [{address}]: "),
+            "Use the key kept for `compatible`? [Y/n]: ",
+            "Which model?",
+            "Qwen/Qwen3-32B  (served; window 65,536 tokens, output asked next; as reported)",
+            "Model (a number, or its name): ",
+            "The model's output_limit, in tokens: ",
+            "Deployment name [compatible-qwen3-32b]: ",
+            "Write these changes? [y/N]: ",
+        ],
+    );
+    for other in ["Does it need a key?", "(not shown)", "could not be read"] {
+        assert!(!text.contains(other), "{other:?}: {text}");
+    }
+    assert_eq!(
+        binding_of(&person, "compatible-qwen3-32b"),
+        reads("compatible-qwen3-32b", "compatible")
+    );
+    let doc: toml::Table = person.file("models.toml").parse().unwrap();
+    assert_eq!(
+        doc["deployments"]["compatible-qwen3-32b"]["endpoint"].as_str(),
+        Some(address.as_str())
+    );
+    let probed = ok(&person.run(
+        &["--in-process", "model", "probe", "compatible-qwen3-32b"],
+        None,
+    ));
+    assert!(probed.contains("check      pass basic"), "{probed}");
+}

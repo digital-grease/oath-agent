@@ -404,3 +404,99 @@ fn setup_on_a_chatgpt_plan_by_answers_asks_what_every_kind_asks_in_order() {
     }
     assert!(env.accounts_dir().join("chatgpt.tokens.json").exists());
 }
+
+// `oath model add` on a ChatGPT plan after setup uses the account signed
+// in, with no second sign-in, and offers the plan's own list with no model
+// named; the deployment it adds is named after the model, since setup's
+// has the kind's name, and its binding names the same account, a plan's
+// binding being for the one deployment it names. The host probes it on
+// the plan.
+#[test]
+fn model_add_on_a_chatgpt_plan_uses_the_account_signed_in_and_names_itself_after_the_model() {
+    let env = Env::new();
+    env.signing_in(
+        env.command()
+            .args([
+                "setup",
+                "--provider",
+                "chatgpt",
+                "--model",
+                "gpt-6.1-terra",
+                "--no-browser",
+                "--yes",
+            ])
+            .env_remove("DBUS_SESSION_BUS_ADDRESS"),
+    );
+    let answers = env.dir.path().join("answers");
+    // The plan's one model, its window and output limit, which neither the
+    // plan nor the catalog gives, the name offered, and a yes.
+    std::fs::write(&answers, "1\n128000\n4096\n\ny\n").unwrap();
+    let added = env
+        .command()
+        .args(["model", "add", "chatgpt", "--no-browser"])
+        .stdin(std::fs::File::open(&answers).unwrap())
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .unwrap();
+    let said = ok(&added);
+    let mut at = 0;
+    for step in [
+        "ChatGPT account chatgpt is signed in here; its plan is used.",
+        "Which model?",
+        "  1) model-plan  (served; window asked next, output asked next)",
+        "Model (a number, or its name): ",
+        "Deployment name [chatgpt-model-plan]: ",
+        "Write these changes? [y/N]: ",
+    ] {
+        let found = said[at..]
+            .find(step)
+            .unwrap_or_else(|| panic!("{step:?} in order: {said}"));
+        at += found + step.len();
+    }
+    assert!(!said.contains("Signed in to ChatGPT"), "{said}");
+    assert!(
+        !said.lines().any(|line| line.starts_with("http")),
+        "no sign-in's address, which is a line of its own: {said}"
+    );
+    let config = env.dir.path().join("config/oath");
+    let credentials: toml::Table = std::fs::read_to_string(config.join("credentials.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    for (binding, deployment) in [
+        ("chatgpt", "chatgpt"),
+        ("chatgpt-model-plan", "chatgpt-model-plan"),
+    ] {
+        let entry = &credentials["credentials"][binding];
+        assert_eq!(
+            entry["deployment"].as_str(),
+            Some(deployment),
+            "{credentials}"
+        );
+        assert_eq!(
+            entry["type"].as_str(),
+            Some("SUBSCRIPTION"),
+            "{credentials}"
+        );
+        assert_eq!(entry["account"].as_str(), Some("chatgpt"), "{credentials}");
+    }
+    let models: toml::Table = std::fs::read_to_string(config.join("models.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        models["deployments"]["chatgpt-model-plan"]["credential"].as_str(),
+        Some("chatgpt-model-plan"),
+        "{models}"
+    );
+    assert!(
+        !env.dir.path().join("state/oath/keys").exists(),
+        "a plan keeps no key"
+    );
+    ok(&env
+        .command()
+        .args(["--in-process", "model", "probe", "chatgpt-model-plan"])
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .unwrap());
+}

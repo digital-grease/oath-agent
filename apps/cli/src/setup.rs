@@ -11,6 +11,15 @@
 //! difference and asked about. With every answer given as a flag it asks
 //! nothing.
 //!
+//! `oath model add` runs the same flow for a second deployment ([`Flow`]):
+//! its kind and model may be left out to be asked, as setup asks them; its
+//! name is asked after the model, the kind's own while no file has it and
+//! else derived from the model ([`offered_name`]), so a second deployment
+//! never clashes with the first by default; and a key already kept for a
+//! deployment of the same provider at the same address is offered rather
+//! than asked for again ([`kept`]). Setup's questions and their order are
+//! unchanged.
+//!
 //! It writes the person's `models.toml` and `credentials.toml` in
 //! `$XDG_CONFIG_HOME/oath`, never `/etc/oath` and never a project's,
 //! refusing when that directory lies inside the current folder or a
@@ -29,7 +38,8 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use oath_runtime::first_run::{
-    self, CREDENTIALS_FILE, Draft, Listed, MODELS_FILE, ProviderKind, Secret, discovery,
+    self, CREDENTIALS_FILE, Draft, FoundIn, KeptKey, Listed, MODELS_FILE, ProviderKind, Secret,
+    discovery,
 };
 
 use crate::CliError;
@@ -90,7 +100,9 @@ impl Kind {
 /// The answers setup asks for, each a flag.
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct Answers {
-    /// The deployment's name; the kind's own by default.
+    /// The deployment's name; the kind's own by default, and for `oath
+    /// model add` where a deployment already has that one, the kind's and
+    /// the model's joined by a hyphen.
     #[arg(long, value_name = "NAME")]
     pub(crate) deployment: Option<String>,
 
@@ -155,12 +167,20 @@ pub(crate) struct SetupArgs {
 /// `oath model add`'s arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct AddArgs {
-    /// The kind of provider.
+    /// The kind of provider; asked for when left out.
     #[arg(value_enum)]
-    pub(crate) provider: Kind,
+    pub(crate) provider: Option<Kind>,
 
-    /// The model, by the name its provider serves it by.
-    pub(crate) model: String,
+    /// The model, by the name its provider serves it by; when left out,
+    /// chosen by number or name from what the endpoint serves and the
+    /// catalog, each shown with its window and output limit.
+    pub(crate) model: Option<String>,
+
+    /// Use the key this binding keeps, as `oath model key status` names
+    /// it, rather than asking for one: a key kept for a deployment of the
+    /// same provider at the same address.
+    #[arg(long, value_name = "BINDING", conflicts_with_all = ["key_stdin", "no_key"])]
+    pub(crate) credential: Option<String>,
 
     #[command(flatten)]
     pub(crate) answers: Answers,
@@ -190,6 +210,20 @@ struct Asker {
 }
 
 impl Asker {
+    /// The asker `answers` leave: closed when standard input holds the key
+    /// or the person said `--yes`.
+    const fn for_answers(answers: &Answers) -> Self {
+        Self {
+            closed: if answers.key_stdin {
+                Some("standard input holds the key")
+            } else if answers.yes {
+                Some("--yes asks nothing")
+            } else {
+                None
+            },
+        }
+    }
+
     fn line(&self, prompt: &str, flag: &str) -> Result<String, CliError> {
         if let Some(why) = self.closed {
             return Err(CliError::Usage(format!(
@@ -217,6 +251,15 @@ impl Asker {
         }
         let answer = self.line(&format!("{prompt} [y/N]"), flag)?;
         Ok(matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
+    }
+
+    /// A question whose answer is yes unless the person says no.
+    fn agree(&self, prompt: &str, flag: &str) -> Result<bool, CliError> {
+        let answer = self.line(&format!("{prompt} [Y/n]"), flag)?;
+        Ok(matches!(
+            answer.to_ascii_lowercase().as_str(),
+            "" | "y" | "yes"
+        ))
     }
 }
 
@@ -306,17 +349,70 @@ struct Plan {
     kind: Kind,
     deployment: String,
     endpoint: Option<String>,
+    /// A key the person gave, kept for this deployment's own binding.
     key: Option<Secret>,
+    /// A key already kept for another deployment, which this one's binding
+    /// reads (`oath model add`).
+    shared: Option<Shared>,
     account: Option<String>,
     local_network: bool,
     draft: Draft,
+}
+
+/// A key another binding keeps, which the new deployment's own binding
+/// reads (`oath model add`): its keyring entry, and its material, read for
+/// the endpoint's listing and, where it was found in the other binding's
+/// protected file, copied into the new binding's own
+/// ([`first_run::KeptKey`]'s judgment).
+struct Shared {
+    kept: KeptKey,
+    material: Secret,
+}
+
+/// Which command a run of the flow is for.
+#[derive(Debug, Clone, Copy)]
+enum Flow<'a> {
+    /// `oath setup`: the deployment's name asked second, after the kind,
+    /// as the guide lists setup's steps.
+    Setup,
+    /// `oath model add`: the name asked after the model, where the model
+    /// can name it ([`offered_name`]), and a key already kept offered
+    /// ([`kept`]); `credential` the binding `--credential` names.
+    Add { credential: Option<&'a str> },
+}
+
+impl Flow<'_> {
+    const fn adding(self) -> bool {
+        matches!(self, Self::Add { .. })
+    }
+
+    /// How the person gives the kind, where it cannot be asked.
+    const fn provider_flag(self) -> &'static str {
+        match self {
+            Self::Setup => "--provider",
+            Self::Add { .. } => "its argument, `oath model add <provider>`",
+        }
+    }
+
+    /// How the person gives the model, where it cannot be asked.
+    const fn model_flag(self) -> &'static str {
+        match self {
+            Self::Setup => "--model",
+            Self::Add { .. } => "its argument, `oath model add <provider> <model>`",
+        }
+    }
 }
 
 /// `oath setup`.
 pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> {
     // Where it would write is judged before anything is asked.
     person_directory()?;
-    let plan = decide(args.provider, args.model.as_deref(), &args.answers)?;
+    let plan = decide(
+        args.provider,
+        args.model.as_deref(),
+        &args.answers,
+        Flow::Setup,
+    )?;
     let written = write(&plan, &args.answers)?;
     if !written {
         return Ok(());
@@ -327,7 +423,14 @@ pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> 
 /// `oath model add`.
 pub(crate) fn add(args: &AddArgs) -> Result<(), CliError> {
     person_directory()?;
-    let plan = decide(Some(args.provider), Some(&args.model), &args.answers)?;
+    let plan = decide(
+        args.provider,
+        args.model.as_deref(),
+        &args.answers,
+        Flow::Add {
+            credential: args.credential.as_deref(),
+        },
+    )?;
     if write(&plan, &args.answers)? {
         println!(
             "Probe it with `oath model probe {}`; a running daemon reads it when it next starts.",
@@ -337,16 +440,25 @@ pub(crate) fn add(args: &AddArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<Plan, CliError> {
-    let asker = Asker {
-        closed: if answers.key_stdin {
-            Some("standard input holds the key")
-        } else if answers.yes {
-            Some("--yes asks nothing")
-        } else {
-            None
-        },
-    };
+/// Refuse a name a deployment cannot take: its binding is named after it,
+/// so it takes a binding's name.
+fn checked_name(deployment: &str) -> Result<(), CliError> {
+    if oath_runtime::first_run::valid_binding_name(deployment) {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!(
+        "{deployment:?} is not a deployment's name here: lowercase letters, digits and single \
+         hyphens"
+    )))
+}
+
+fn decide(
+    kind: Option<Kind>,
+    model: Option<&str>,
+    answers: &Answers,
+    flow: Flow<'_>,
+) -> Result<Plan, CliError> {
+    let asker = Asker::for_answers(answers);
     let kind = match kind {
         Some(kind) => kind,
         None => {
@@ -356,7 +468,7 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
                     println!("  {}) {}", n + 1, kind.shown());
                 }
             }
-            let answer = asker.line("Provider (1 to 4)", "--provider")?;
+            let answer = asker.line("Provider (1 to 4)", flow.provider_flag())?;
             answer
                 .parse::<usize>()
                 .ok()
@@ -365,10 +477,12 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
                 .ok_or_else(|| CliError::Usage(format!("{answer:?} is not one of 1 to 4")))?
         }
     };
-    let deployment = match &answers.deployment {
-        Some(name) => name.clone(),
-        None if asker.closed.is_some() => kind.default_name().to_owned(),
-        None => {
+    // Setup asks the name second; add asks it once the model is chosen.
+    let mut deployment = answers.deployment.clone();
+    if !flow.adding() && deployment.is_none() {
+        deployment = Some(if asker.closed.is_some() {
+            kind.default_name().to_owned()
+        } else {
             let answer = asker.line(
                 &format!("Deployment name [{}]", kind.default_name()),
                 "--deployment",
@@ -378,40 +492,61 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
             } else {
                 answer
             }
-        }
-    };
-    // Its binding is named after it, so it takes a binding's name.
-    if !oath_runtime::first_run::valid_binding_name(&deployment) {
-        return Err(CliError::Usage(format!(
-            "{deployment:?} is not a deployment's name here: lowercase letters, digits and \
-             single hyphens"
-        )));
+        });
+    }
+    if let Some(name) = &deployment {
+        checked_name(name)?;
     }
 
+    let named = match flow {
+        Flow::Add { credential } => credential,
+        Flow::Setup => None,
+    };
     let mut endpoint = answers.endpoint.clone();
     let mut key = None;
+    let mut shared = None;
     let mut account = None;
     let mut local_network = answers.local_network;
     match kind {
         Kind::Anthropic | Kind::Openai => {
-            key = Some(Secret::new(if answers.key_stdin {
-                crate::keys::key_from_stdin()?
-            } else if answers.yes {
-                return Err(CliError::Usage(
-                    "the API key is not known: give it on standard input with --key-stdin"
-                        .to_owned(),
-                ));
-            } else {
-                crate::keys::read_secret(&format!("{} (not shown): ", kind.shown()))?
-            }));
+            if flow.adding() {
+                let at = endpoint
+                    .clone()
+                    .unwrap_or_else(|| default_endpoint(kind).to_owned());
+                shared = kept(kind, &at, named, answers, &asker)?;
+            }
+            if shared.is_none() {
+                key = Some(Secret::new(if answers.key_stdin {
+                    crate::keys::key_from_stdin()?
+                } else if answers.yes {
+                    return Err(CliError::Usage(
+                        "the API key is not known: give it on standard input with --key-stdin"
+                            .to_owned(),
+                    ));
+                } else {
+                    crate::keys::read_secret(&format!("{} (not shown): ", kind.shown()))?
+                }));
+            }
         }
         Kind::Compatible => {
             let given = match endpoint.take() {
                 Some(given) => given,
-                None => asker.line(
-                    "Endpoint (for example http://127.0.0.1:11434)",
-                    "--endpoint",
-                )?,
+                None => match flow.adding().then(compatible_endpoint).flatten() {
+                    // A second deployment is most often on the same server.
+                    Some((offered, on_network)) if asker.closed.is_none() => {
+                        let answer = asker.line(&format!("Endpoint [{offered}]"), "--endpoint")?;
+                        if answer.is_empty() {
+                            local_network |= on_network;
+                            offered
+                        } else {
+                            answer
+                        }
+                    }
+                    _ => asker.line(
+                        "Endpoint (for example http://127.0.0.1:11434)",
+                        "--endpoint",
+                    )?,
+                },
             };
             let url = chat_completions(&given)?;
             if plain_http_off_loopback(&url) && !local_network {
@@ -421,8 +556,13 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
                     "--local-network",
                 )?;
             }
+            if flow.adding() && !answers.no_key {
+                shared = kept(kind, &url, named, answers, &asker)?;
+            }
             endpoint = Some(url);
-            let needs_key = if answers.key_stdin {
+            let needs_key = if shared.is_some() {
+                false
+            } else if answers.key_stdin {
                 true
             } else if answers.no_key || answers.yes {
                 false
@@ -438,6 +578,13 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
             }
         }
         Kind::Chatgpt => {
+            if named.is_some() {
+                return Err(CliError::Usage(
+                    "a ChatGPT plan is used through the account signed in, not a key: --account \
+                     names the account"
+                        .to_owned(),
+                ));
+            }
             let name = answers
                 .account
                 .clone()
@@ -457,7 +604,7 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
     let listed = listing(
         kind,
         endpoint.as_deref(),
-        key.as_ref(),
+        key.as_ref().or(shared.as_ref().map(|s| &s.material)),
         account.as_deref(),
         local_network,
     );
@@ -472,7 +619,7 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
                     println!("  {}) {id}{note}", n + 1);
                 }
             }
-            let answer = asker.line("Model (a number, or its name)", "--model")?;
+            let answer = asker.line("Model (a number, or its name)", flow.model_flag())?;
             match answer.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
                 Some(n) => candidates
                     .get(n)
@@ -521,15 +668,271 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
             );
         }
     }
+    // Add's name, after the model, which names it where the kind's own is
+    // taken.
+    let deployment = match deployment {
+        Some(name) => name,
+        None => {
+            let offered = offered_name(kind, &draft.name, &taken_names());
+            let name = if asker.closed.is_some() {
+                offered
+            } else {
+                let answer = asker.line(&format!("Deployment name [{offered}]"), "--deployment")?;
+                if answer.is_empty() { offered } else { answer }
+            };
+            checked_name(&name)?;
+            name
+        }
+    };
     Ok(Plan {
         kind,
         deployment,
         endpoint,
         key,
+        shared,
         account,
         local_network,
         draft,
     })
+}
+
+/// The longest name a deployment takes: a binding's.
+const MAX_NAME: usize = 64;
+
+/// The name `oath model add` offers a deployment of `kind` serving the
+/// model configured as `model`, `taken` the names the files already
+/// declare ([`taken_names`]): the kind's own while it is free; else the
+/// kind's and the model's joined by a hyphen, `chatgpt-gpt-6-luna`, in a
+/// binding name's form ([`binding_form`]); and where that is taken too, it
+/// with `-2`, `-3` and on, each within the bound.
+fn offered_name(kind: Kind, model: &str, taken: &[String]) -> String {
+    let free = |name: &str| !taken.iter().any(|t| t == name);
+    let own = kind.default_name();
+    if free(own) {
+        return own.to_owned();
+    }
+    let derived = binding_form(&format!("{own}-{model}"), MAX_NAME);
+    if free(&derived) {
+        return derived;
+    }
+    let mut n: u32 = 1;
+    loop {
+        n += 1;
+        let suffix = format!("-{n}");
+        let name = format!(
+            "{}{suffix}",
+            binding_form(&derived, MAX_NAME - suffix.len())
+        );
+        if free(&name) {
+            return name;
+        }
+    }
+}
+
+/// `text` in a binding name's form, at most `room` bytes: its ASCII
+/// letters lowercase and its digits, every run of anything else one
+/// hyphen, and none at either end.
+fn binding_form(text: &str, room: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.truncate(room);
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Every deployment and binding the system's and the person's files
+/// declare, by name: what a deployment `oath model add` names, and its
+/// binding named after it, does not take unasked. A file that does not
+/// parse names none here; the write that follows refuses it.
+fn taken_names() -> Vec<String> {
+    let directories = oath_runtime::extensions::ExtensionDirectories::host();
+    let mut out = Vec::new();
+    for dir in [&directories.system, &directories.user]
+        .into_iter()
+        .flatten()
+    {
+        for (file, section) in [
+            (MODELS_FILE, "deployments"),
+            (CREDENTIALS_FILE, "credentials"),
+        ] {
+            let Ok(text) = std::fs::read_to_string(dir.join(file)) else {
+                continue;
+            };
+            let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+                continue;
+            };
+            if let Some(table) = doc.get(section).and_then(toml_edit::Item::as_table_like) {
+                out.extend(table.iter().map(|(name, _)| name.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// The endpoint of the first compatible server the files declare, and
+/// whether it is on this host's network: `oath model add`'s default when it
+/// asks for a server.
+fn compatible_endpoint() -> Option<(String, bool)> {
+    let directories = oath_runtime::extensions::ExtensionDirectories::host();
+    oath_runtime::models::read_declarations(&directories)
+        .ok()?
+        .deployments
+        .into_iter()
+        .find(|d| d.provider == ProviderKind::OpenaiCompatible)
+        .map(|d| (d.endpoint, d.local_network))
+}
+
+/// The key already kept that a new deployment of `kind` at `endpoint`
+/// reads (`oath model add`), from the keys kept for deployments of the same
+/// provider at the same address ([`first_run::kept_keys`]): the binding
+/// `named` (`--credential`); else, unless the person gives a key on
+/// standard input, the one kept, taken when the person agrees or says
+/// `--yes`, or one of several, chosen by the person; `--yes` with several
+/// refuses, naming them and the flag. None where none is kept or the person
+/// declines, and the flow asks for a key as setup does.
+///
+/// **Judgment**: a key is offered only to a deployment of its own
+/// deployment's provider at the same address (scheme, host and port), so
+/// accepting the default never sends a key to a server it was not given
+/// for; `--credential` naming one elsewhere is refused for the same reason.
+/// Bindings reading one keyring entry keep one key, so they are offered as
+/// one, by the binding the entry is named after where there is one: a
+/// deployment added by reusing a key does not make the next `--yes` see
+/// two.
+fn kept(
+    kind: Kind,
+    endpoint: &str,
+    named: Option<&str>,
+    answers: &Answers,
+    asker: &Asker,
+) -> Result<Option<Shared>, CliError> {
+    let directories = oath_runtime::extensions::ExtensionDirectories::host();
+    let all = first_run::kept_keys(&directories);
+    let origin = discovery::origin(endpoint);
+    let here = |k: &KeptKey| {
+        k.provider == kind.provider()
+            && origin.is_some()
+            && discovery::origin(&k.endpoint) == origin
+    };
+    let address = |url: &str| discovery::origin(url).unwrap_or_else(|| url.to_owned());
+    if let Some(name) = named {
+        let Some(found) = all.iter().find(|k| k.binding == name) else {
+            return Err(CliError::Usage(format!(
+                "no key is kept for a deployment's binding `{name}`: `oath model key status` \
+                 says where each binding's key is"
+            )));
+        };
+        if !here(found) {
+            return Err(CliError::Usage(format!(
+                "binding `{name}` keeps the key of deployment `{}`, {} at {}, and this one is {} \
+                 at {}: a kept key is used only by a deployment of the same provider at the \
+                 same address",
+                found.deployment,
+                found.provider.config_name(),
+                address(&found.endpoint),
+                kind.provider().config_name(),
+                address(endpoint)
+            )));
+        }
+        return read_kept(found.clone()).map(Some);
+    }
+    if answers.key_stdin {
+        return Ok(None);
+    }
+    let offered = one_per_entry(all.into_iter().filter(|k| here(k)).collect());
+    let flags = if kind == Kind::Compatible {
+        "--credential, --key-stdin or --no-key"
+    } else {
+        "--credential or --key-stdin"
+    };
+    match offered.as_slice() {
+        [] => Ok(None),
+        [only] if answers.yes => read_kept(only.clone()).map(Some),
+        [only] => {
+            if asker.agree(&format!("Use the key kept for `{}`?", only.binding), flags)? {
+                read_kept(only.clone()).map(Some)
+            } else {
+                Ok(None)
+            }
+        }
+        several if answers.yes => Err(CliError::Usage(format!(
+            "keys are kept for {}, and --yes does not choose between them: name one with \
+             --credential <binding>, or give another with --key-stdin",
+            several
+                .iter()
+                .map(|k| format!("`{}`", k.binding))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+        several => {
+            println!(
+                "Keys already kept for deployments at {}:",
+                address(endpoint)
+            );
+            for (n, k) in several.iter().enumerate() {
+                let place = match k.found {
+                    FoundIn::Keyring => "in your keyring",
+                    _ => "in its protected file",
+                };
+                println!("  {}) {}, {place}", n + 1, k.binding);
+            }
+            let answer = asker.line("Use which (a number, or n for none of them) [1]", flags)?;
+            let chosen = match answer.to_ascii_lowercase().as_str() {
+                "" => Some(0),
+                "n" | "no" => None,
+                other => Some(
+                    other
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|n| *n < several.len())
+                        .ok_or_else(|| CliError::Usage(format!("{answer:?} is not on the list")))?,
+                ),
+            };
+            chosen.map(|n| read_kept(several[n].clone())).transpose()
+        }
+    }
+}
+
+/// One kept key per keyring entry, by the binding the entry is named after
+/// where one reads it, else the first.
+fn one_per_entry(kept: Vec<KeptKey>) -> Vec<KeptKey> {
+    let mut out: Vec<KeptKey> = Vec::new();
+    for key in kept {
+        match out
+            .iter_mut()
+            .find(|k| k.service == key.service && k.account == key.account)
+        {
+            Some(seen) => {
+                if key.binding == key.account && seen.binding != seen.account {
+                    *seen = key;
+                }
+            }
+            None => out.push(key),
+        }
+    }
+    out
+}
+
+/// `kept`'s key, read by the host's resolver for the endpoint's listing
+/// and for a copy where one is kept.
+fn read_kept(kept: KeptKey) -> Result<Shared, CliError> {
+    let material = first_run::resolve_key(&kept.binding, &kept.sources).map_err(|e| {
+        CliError::Usage(format!(
+            "the key kept for `{}` could not be read: {e}",
+            kept.binding
+        ))
+    })?;
+    Ok(Shared { kept, material })
 }
 
 /// A compatible server's Chat Completions URL from what the person gave: a
@@ -781,7 +1184,7 @@ fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
             ))
         })?;
     }
-    let binding = plan.key.is_some() || plan.account.is_some();
+    let binding = plan.key.is_some() || plan.shared.is_some() || plan.account.is_some();
     let mut changes = Vec::new();
     if binding {
         changes.push(credentials_change(
@@ -792,15 +1195,7 @@ fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
     }
     changes.push(models_change(plan, &models_path, models_before)?);
     changes.retain(|c| c.before.as_deref() != Some(c.after.as_str()));
-    let asker = Asker {
-        closed: if answers.key_stdin {
-            Some("standard input holds the key")
-        } else if answers.yes {
-            Some("--yes asks nothing")
-        } else {
-            None
-        },
-    };
+    let asker = Asker::for_answers(answers);
     if changes.is_empty() {
         // The files name where the key is kept, never the key, so their
         // saying the same is no reason to drop the key just read: a key
@@ -877,11 +1272,36 @@ fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
             key,
         )?;
     }
+    if let Some(shared) = &plan.shared {
+        keep_shared(&plan.deployment, shared)?;
+    }
     for change in &changes {
         write_whole(&change.path, &change.after)?;
         println!("Wrote {}.", change.path.display());
     }
     Ok(true)
+}
+
+/// Say which kept key `deployment`'s binding reads, and where no keyring
+/// held it, keep the copy its own protected file needs, since a binding's
+/// protected file is its own ([`first_run::KeptKey`]'s judgment).
+fn keep_shared(deployment: &str, shared: &Shared) -> Result<(), CliError> {
+    let kept = &shared.kept;
+    if kept.found == FoundIn::File && kept.binding != deployment {
+        println!(
+            "{deployment} reads the key kept for {}, which no keyring holds, so a copy of it is \
+             kept for {deployment} too; none was asked for.",
+            kept.binding
+        );
+        crate::keys::keep(deployment, &kept.service, &kept.account, &shared.material)?;
+    } else {
+        println!(
+            "{deployment} reads the key kept for {} in your keyring (service {}, account {}); \
+             none was asked for, and it is kept once.",
+            kept.binding, kept.service, kept.account
+        );
+    }
+    Ok(())
 }
 
 /// A person's file, opened for editing, a new one starting at schema 1.
@@ -981,7 +1401,7 @@ fn models_change(plan: &Plan, path: &Path, before: Option<String>) -> Result<Cha
     if let Some(endpoint) = &plan.endpoint {
         deployment["endpoint"] = toml_edit::value(endpoint.as_str());
     }
-    if plan.key.is_some() || plan.account.is_some() {
+    if plan.key.is_some() || plan.shared.is_some() || plan.account.is_some() {
         deployment["credential"] = toml_edit::value(plan.deployment.as_str());
     }
     if plan.local_network {
@@ -1016,10 +1436,23 @@ fn credentials_change(
         binding["type"] = toml_edit::value("SUBSCRIPTION");
         binding["account"] = toml_edit::value(account.as_str());
     } else {
+        // A kept key's binding reads the keyring entry, and the variable,
+        // the binding it was kept for reads.
+        let (service, account) = plan.shared.as_ref().map_or(
+            (first_run::KEYRING_SERVICE, plan.deployment.as_str()),
+            |s| (s.kept.service.as_str(), s.kept.account.as_str()),
+        );
         let mut keyring = toml_edit::InlineTable::new();
-        keyring.insert("service", first_run::KEYRING_SERVICE.into());
-        keyring.insert("account", plan.deployment.as_str().into());
+        keyring.insert("service", service.into());
+        keyring.insert("account", account.into());
         binding["keyring"] = toml_edit::value(keyring);
+        if let Some(variable) = plan
+            .shared
+            .as_ref()
+            .and_then(|s| s.kept.environment.as_deref())
+        {
+            binding["environment"] = toml_edit::value(variable);
+        }
     }
     set_entry(
         &mut doc,
@@ -1036,8 +1469,19 @@ fn credentials_change(
     })
 }
 
+/// The most cells [`difference`]'s line-by-line comparison fills; past it,
+/// the lines between what the two texts share at their start and end are
+/// shown removed and added whole. **Provisional**: a person's two files are
+/// a few hundred lines, and four million cells are a few megabytes, held
+/// for a moment.
+const MAX_COMPARED: usize = 4_000_000;
+
 /// The lines that differ between `before` and `after`, `-` and `+` each,
-/// around what they share at their start and end.
+/// in order: a line both keep is never shown, so an entry added between
+/// two the file has is shown added, and the entry after it unchanged.
+/// `oath model add` writes every second deployment into a file setup
+/// wrote, and with only the shared start and end left out, setup's own
+/// deployment was shown removed and added again.
 fn difference(before: &str, after: &str) -> Vec<String> {
     let old: Vec<&str> = before.lines().collect();
     let new: Vec<&str> = after.lines().collect();
@@ -1048,12 +1492,40 @@ fn difference(before: &str, after: &str) -> Vec<String> {
         .zip(new[start..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
+    let (old, new) = (&old[start..old.len() - end], &new[start..new.len() - end]);
     let mut out = Vec::new();
-    for line in &old[start..old.len() - end] {
-        out.push(format!("- {line}"));
+    if old.len().saturating_mul(new.len()) > MAX_COMPARED {
+        out.extend(old.iter().map(|line| format!("- {line}")));
+        out.extend(new.iter().map(|line| format!("+ {line}")));
+        return out;
     }
-    for line in &new[start..new.len() - end] {
-        out.push(format!("+ {line}"));
+    // `longest[i * width + j]`: how many lines `old[i..]` and `new[j..]`
+    // keep in common, in order.
+    let width = new.len() + 1;
+    let mut longest = vec![0_usize; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            longest[i * width + j] = if old[i] == new[j] {
+                longest[(i + 1) * width + j + 1] + 1
+            } else {
+                longest[(i + 1) * width + j].max(longest[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            i += 1;
+            j += 1;
+        } else if i < old.len()
+            && (j == new.len() || longest[(i + 1) * width + j] >= longest[i * width + j + 1])
+        {
+            out.push(format!("- {}", old[i]));
+            i += 1;
+        } else {
+            out.push(format!("+ {}", new[j]));
+            j += 1;
+        }
     }
     out
 }
@@ -1304,6 +1776,92 @@ mod tests {
         );
     }
 
+    // `oath model add`'s second deployment never clashes by default with
+    // the one setup made: the kind's own name while no file declares it,
+    // else the kind's and the model's in a binding name's form, then
+    // numbered, every one a name a deployment and its binding can take.
+    #[test]
+    fn a_second_deployments_name_is_the_kinds_while_free_and_else_the_models() {
+        let taken = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let cases = [
+            (Kind::Openai, "gpt-6-luna", taken(&[]), "openai"),
+            (Kind::Openai, "gpt-6-luna", taken(&["anthropic"]), "openai"),
+            (
+                Kind::Chatgpt,
+                "gpt-6-luna",
+                taken(&["chatgpt"]),
+                "chatgpt-gpt-6-luna",
+            ),
+            (
+                Kind::Openai,
+                "gpt-6.1-sol",
+                taken(&["openai"]),
+                "openai-gpt-6-1-sol",
+            ),
+            (
+                Kind::Compatible,
+                "qwen3_coder..30b-",
+                taken(&["compatible"]),
+                "compatible-qwen3-coder-30b",
+            ),
+            (
+                Kind::Openai,
+                "gpt-6-luna",
+                taken(&["openai", "openai-gpt-6-luna"]),
+                "openai-gpt-6-luna-2",
+            ),
+            (
+                Kind::Openai,
+                "gpt-6-luna",
+                taken(&["openai", "openai-gpt-6-luna", "openai-gpt-6-luna-2"]),
+                "openai-gpt-6-luna-3",
+            ),
+        ];
+        for (kind, model, taken, expected) in cases {
+            let name = offered_name(kind, model, &taken);
+            assert_eq!(name, expected, "{kind:?} {model} {taken:?}");
+            assert!(first_run::valid_binding_name(&name), "{name}");
+        }
+        // A long model's name is cut to the bound, its number kept.
+        let long = format!("{}-x", "m".repeat(80));
+        let first = offered_name(Kind::Anthropic, &long, &taken(&["anthropic"]));
+        let second = offered_name(Kind::Anthropic, &long, &taken(&["anthropic", &first]));
+        for name in [&first, &second] {
+            assert!(name.len() <= MAX_NAME, "{name}");
+            assert!(first_run::valid_binding_name(name), "{name}");
+        }
+        assert!(second.ends_with("-2") && second != first, "{second}");
+    }
+
+    fn kept_key(binding: &str, account: &str) -> KeptKey {
+        KeptKey {
+            binding: binding.to_owned(),
+            deployment: binding.to_owned(),
+            provider: ProviderKind::Anthropic,
+            endpoint: "https://api.example/v1/messages".to_owned(),
+            service: first_run::KEYRING_SERVICE.to_owned(),
+            account: account.to_owned(),
+            environment: None,
+            sources: Vec::new(),
+            found: FoundIn::File,
+        }
+    }
+
+    // Bindings reading one keyring entry keep one key, so a deployment
+    // added by reusing it does not make `--yes` see two: they are offered
+    // as one, by the binding the entry is named after.
+    #[test]
+    fn bindings_reading_one_keyring_entry_are_offered_as_one_key() {
+        let offered = one_per_entry(vec![
+            kept_key("anthropic-claude-x", "anthropic"),
+            kept_key("work", "work"),
+            kept_key("anthropic", "anthropic"),
+            kept_key("anthropic-claude-y", "anthropic"),
+        ]);
+        let names: Vec<&str> = offered.iter().map(|k| k.binding.as_str()).collect();
+        assert_eq!(names, ["anthropic", "work"]);
+    }
+
     #[test]
     fn thousands_are_grouped_by_commas() {
         assert_eq!(grouped(0), "0");
@@ -1352,5 +1910,24 @@ mod tests {
     fn a_difference_shows_what_changed_around_what_stayed() {
         assert_eq!(difference("a\nb\nc\n", "a\nx\nc\n"), ["- b", "+ x"]);
         assert_eq!(difference("", "a\n"), ["+ a"]);
+        assert_eq!(difference("a\n", ""), ["- a"]);
+        assert!(difference("a\nb\n", "a\nb\n").is_empty());
+        // A second deployment's model added among the models, and the
+        // deployment after the first: the first is shown as kept, not
+        // removed and added again.
+        assert_eq!(
+            difference(
+                "[models.a]\n\n[deployments.a]\nmodel = \"a\"\n",
+                "[models.a]\n\n[models.b]\n\n[deployments.a]\nmodel = \"a\"\n\n\
+                 [deployments.b]\nmodel = \"b\"\n",
+            ),
+            [
+                "+ [models.b]",
+                "+ ",
+                "+ ",
+                "+ [deployments.b]",
+                "+ model = \"b\""
+            ]
+        );
     }
 }

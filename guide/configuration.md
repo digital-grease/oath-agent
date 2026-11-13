@@ -131,6 +131,11 @@ the credential itself.
 
 A key is read from its keyring entry, then from
 `~/.local/state/oath/keys/<name>.key`, then from its environment variable.
+Each binding is for the one deployment it names. When `oath model add`
+uses a key you already gave, the new deployment's binding names the same
+keyring entry as the first, so a keyring holds the key once and `oath model
+key set` on either binding changes it for both; with no keyring, each
+binding's protected file holds its own copy.
 
 ## `harness.toml` and `eval.toml`
 
