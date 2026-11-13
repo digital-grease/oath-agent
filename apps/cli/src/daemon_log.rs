@@ -32,13 +32,11 @@ const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Where the daemon working in `data_dir` writes its log: the state
 /// directory's `log/daemon.log`, or `None` where there is no state
-/// directory. In a test build whose test sets no `XDG_STATE_HOME`, under
-/// the data directory instead ([`oath_runtime::log_in_data_for_tests`]).
+/// directory. In a test build whose test asks for it, under the data
+/// directory instead, whatever state directory the test's command is given
+/// ([`oath_runtime::log_in_data_for_tests`]).
 pub(crate) fn path(data_dir: &Path) -> Option<PathBuf> {
-    let state_named = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .is_some_and(|p| p.is_absolute());
-    if !state_named && oath_runtime::log_in_data_for_tests() {
+    if oath_runtime::log_in_data_for_tests() {
         return Some(oath_daemon::config::log_path(data_dir));
     }
     crate::accounts::state_root().map(|state| oath_daemon::config::log_path(&state))

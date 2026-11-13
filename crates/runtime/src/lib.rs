@@ -667,10 +667,13 @@ impl oath_core::time::Clock for OffsetClock {
 }
 
 /// The variable that, in a build with the `test-in-process` feature alone,
-/// puts a daemon's log under its data directory where `XDG_STATE_HOME` is
-/// not set: the command line's tests always name a data directory of their own,
-/// and many start a daemon with the machine's `HOME`, whose state directory a
-/// test never writes. A build that serves a person never reads it.
+/// puts a daemon's log under its data directory: the command line's tests
+/// always name a data directory of their own, and a test never writes the
+/// machine's state directory. Whatever `XDG_STATE_HOME` says: since 2026-11-12
+/// every test's command is given a state directory that does not exist, so that
+/// none reads the person's, and a log there could not be opened; a test of
+/// where a log goes clears the variable. A build that serves a person never
+/// reads it.
 pub const LOG_IN_DATA_FOR_TESTS_VARIABLE: &str = "OATH_TEST_LOG_IN_DATA";
 
 /// Whether [`LOG_IN_DATA_FOR_TESTS_VARIABLE`] puts this process's daemon

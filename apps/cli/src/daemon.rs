@@ -731,10 +731,10 @@ fn log_of(
     home: Option<std::ffi::OsString>,
     in_data: bool,
 ) -> Option<PathBuf> {
-    let state = state_home.map(PathBuf::from).filter(|p| p.is_absolute());
-    if state.is_none() && in_data && oath_runtime::log_in_data_for_tests() {
+    if in_data && oath_runtime::log_in_data_for_tests() {
         return Some(oath_daemon::config::log_path(data_dir));
     }
+    let state = state_home.map(PathBuf::from).filter(|p| p.is_absolute());
     let base = state.or_else(|| home.map(|h| PathBuf::from(h).join(".local").join("state")))?;
     Some(oath_daemon::config::log_path(&base.join("oath")))
 }

@@ -34,6 +34,7 @@ mod home_folder;
 mod host_process;
 mod inherited_descriptors;
 mod instruction_commands;
+mod isolation;
 mod kernel_restart_commands;
 mod landlock_step;
 mod mcp_prompts;

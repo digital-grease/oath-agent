@@ -569,8 +569,8 @@ fn doctor_exits_two_when_it_cannot_look() {
 }
 
 /// A host whose home is a directory of the test's, for the machine's checks:
-/// its data, configuration, state and runtime directories under that home, and
-/// a folder of its own.
+/// its data, configuration, state, cache and runtime directories under that
+/// home, each named, and a folder of its own.
 struct Machine {
     dir: crate::scratch::Scratch,
 }
@@ -618,7 +618,9 @@ impl Machine {
             .current_dir(self.path("home/work"))
             .env("HOME", self.home())
             .env("XDG_CONFIG_HOME", self.path("home/.config"))
+            .env("XDG_DATA_HOME", self.path("home/.local/share"))
             .env("XDG_STATE_HOME", self.path("home/.local/state"))
+            .env("XDG_CACHE_HOME", self.path("home/.cache"))
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env_remove("ANTHROPIC_API_KEY")
             .stdin(std::process::Stdio::null());

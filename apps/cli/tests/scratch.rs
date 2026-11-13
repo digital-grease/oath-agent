@@ -40,8 +40,31 @@ use std::time::{Duration, Instant};
 /// `test-in-process` feature alone): a test that is not about which host a
 /// command uses starts no daemon. A test of that removes the variable
 /// ([`oath_routed`]).
+///
+/// A person's directories are never its: each variable of
+/// [`PERSONS_DIRECTORIES`] names a directory under [`ABSENT`], which does
+/// not exist and which no process of the tests' can make. A command reads
+/// what a machine never configured holds there, and one that writes fails
+/// naming the variable its test must set, rather than reading or writing
+/// the person's configuration, data, state, build cache or daemon socket.
+/// A test that names its own directory sets the variable after this, and
+/// its value is the one the command gets. Before this, a command that named
+/// none read the person's own configuration, and a host's answer to a test
+/// changed once the person had set one up (found 2026-11-12 by
+/// `daemon_client`, after a first `oath setup`).
+///
+/// The session bus is kept: a host's sandboxes get their cgroup from the
+/// user's systemd manager over it, and with it removed every sandbox would
+/// be refused. The keyring on that bus answers only for a credential the
+/// person's configuration binds, which a command here never reads, and for
+/// a command that stores a key or a sign-in's tokens, whose tests remove the
+/// bus or hold their keyring in memory.
 pub(crate) fn oath_command() -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_oath"));
+    let absent = absent();
+    for variable in PERSONS_DIRECTORIES {
+        command.env(variable, absent.join(variable));
+    }
     command.env(oath_runtime::disk::AMPLE_FOR_TESTS_VARIABLE, "1");
     command.env(oath_runtime::IN_PROCESS_FOR_TESTS_VARIABLE, "1");
     // A session is recorded with no deployment declared; a test of the refusal
@@ -54,6 +77,50 @@ pub(crate) fn oath_command() -> std::process::Command {
     // `XDG_STATE_HOME`, never the machine's state directory.
     command.env(oath_runtime::LOG_IN_DATA_FOR_TESTS_VARIABLE, "1");
     command
+}
+
+/// The variables naming a person's directories, each set by
+/// [`oath_command`] to a directory under [`ABSENT`]: the configuration,
+/// data, state, build cache and runtime directories, the last holding the
+/// daemon's socket and every host's network gateways.
+pub(crate) const PERSONS_DIRECTORIES: [&str; 5] = [
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
+/// Where [`oath_command`]'s person's directories are: under `/nonexistent`,
+/// which by convention no system has, and which only the superuser could
+/// make, since `/` is the superuser's to write. Each directory is named for
+/// its variable, so a write that fails there says which variable its test
+/// must set.
+pub(crate) const ABSENT: &str = "/nonexistent/oath-tests";
+
+/// [`ABSENT`], once checked to be what it promises: nothing under it, and
+/// nothing able to make it.
+///
+/// # Panics
+///
+/// Where `/nonexistent` exists, or the tests run as the superuser: a
+/// command could then find or leave something there, shared by every test.
+fn absent() -> &'static Path {
+    static CHECKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    CHECKED.get_or_init(|| {
+        let parent = Path::new(ABSENT).parent().expect("a parent");
+        assert!(
+            !parent.exists(),
+            "{} exists, so the directories every test's command is given are not absent; \
+             remove it",
+            parent.display()
+        );
+        assert!(
+            !rustix::process::geteuid().is_root(),
+            "the tests run as the superuser, who could make {ABSENT}; run them as a user"
+        );
+    });
+    Path::new(ABSENT)
 }
 
 /// [`oath_command`], its commands routed as a person's are: through a
