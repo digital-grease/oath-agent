@@ -24,8 +24,10 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Everything that is not a test binary's run: formatting, the scripts'
+  # checks, the lints, the doctests, the schemas and the documentation.
   check:
-    name: build, lint, test
+    name: lint and check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,84 +38,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # The test runner (`.config/nextest.toml`), at the version the tests
-      # were last run with locally.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.150
-
-      # The Linux sandbox. Its adversarial tests fail rather than skip without
-      # it, so a runner that cannot build a sandbox cannot report that the
-      # sandbox works. Ubuntu restricts unprivileged user namespaces through
-      # AppArmor by default; the runner is disposable, so the restriction is
-      # lifted for it rather than weakening the sandbox.
-      - name: Install the sandbox backend
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          bwrap --version
-
-      # Every sandbox runs in a cgroup of its own, in a subtree the host is
-      # delegated: on a desktop, a transient scope the systemd user manager
-      # makes for each test process when it asks over the user's session bus. A
-      # job runs under the system manager with no user manager of its own, so
-      # one is started for the runner's user by lingering, with the session bus
-      # it is asked on (dbus-user-session) and the memory, pids and cpu
-      # controllers delegated to it, which a drop-in names explicitly whatever
-      # the image's default. The user manager moves a job's process, which is in
-      # the system's tree, into a scope in its own by asking the system manager.
-      # Its sandbox tests fail rather than skip without it.
-      - name: Start a systemd user manager with cgroup delegation
-        run: |
-          set -eux
-          sudo apt-get install -y dbus-user-session
-          sudo mkdir -p /etc/systemd/system/user@.service.d
-          printf '[Service]\nDelegate=pids memory cpu\n' \
-            | sudo tee /etc/systemd/system/user@.service.d/oath-delegate.conf
-          sudo systemctl daemon-reload
-          uid="$(id -u)"
-          sudo loginctl enable-linger "$USER"
-          # Restarted, so the drop-in and the session bus apply even if the
-          # manager was already running.
-          sudo systemctl restart "user@${uid}.service"
-          for _ in $(seq 1 60); do
-            if systemctl is-active --quiet "user@${uid}.service" \
-              && [ -S "/run/user/${uid}/bus" ]; then
-              break
-            fi
-            sleep 1
-          done
-          systemctl is-active "user@${uid}.service"
-          test -S "/run/user/${uid}/bus"
-          echo "XDG_RUNTIME_DIR=/run/user/${uid}" >> "$GITHUB_ENV"
-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus" >> "$GITHUB_ENV"
-
-      # What the user manager was given, and a delegated scope made the way a
-      # host makes one, so a failure of the sandbox tests is easy to read.
-      - name: Show the user manager's delegation
-        run: |
-          set -x
-          uid="$(id -u)"
-          systemctl --version | head -n 1
-          systemctl show "user@${uid}.service" -p Delegate -p DelegateControllers
-          cat "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers"
-          cat "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.subtree_control"
-          # The inner sh expands $(...) in the scope's own cgroup, so the quotes
-          # are single on purpose.
-          # shellcheck disable=SC2016
-          systemd-run --user --scope --quiet -p Delegate=yes --slice=app-oath.slice \
-            sh -c 'cat /proc/self/cgroup; cat "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/cgroup.controllers"'
-
-      # The managed Python runtime. The host looks for uv only in system
-      # directories, so it is installed into one, at a pinned version. The
-      # kernel's tests provision a runtime, which downloads once per cache; like
-      # the sandbox's, they fail rather than skip without uv.
-      - name: Install uv
-        run: |
-          curl -LsSf https://astral.sh/uv/0.12.18/install.sh | sudo env UV_UNMANAGED_INSTALL=/usr/local/bin sh
-          /usr/local/bin/uv --version
-
       - name: Formatting
         run: cargo fmt --all -- --check
 
@@ -121,6 +45,11 @@ jobs:
         run: |
           python3 scripts/check_dependency_direction.py --self-test
           python3 scripts/check_dependency_direction.py
+
+      # The script `just test-affected` runs: its mapping of changed files
+      # to the packages whose tests they reach.
+      - name: Affected packages
+        run: python3 scripts/affected_packages.py --self-test
 
       # The vendored public suffix list against its record: its SHA-256, and
       # the version and commit its own header names. Offline; it is
@@ -171,30 +100,9 @@ jobs:
           cargo clippy -p oath-runtime --all-targets --features fault-injection -- -D warnings
           cargo clippy -p oath-store --all-targets --features fault-injection -- -D warnings
 
-      - name: Build
-        run: cargo build --workspace --all-targets
-
-      # Every test binary at once, each test in a process of its own; a hung
-      # test is ended and fails the run rather than stalling it.
-      - name: Test
-        run: cargo nextest run --workspace --profile ci
-
       # nextest runs no doctests.
       - name: Doctests
         run: cargo test --workspace --doc
-
-      # The failpoints and their matrix exist only under the fault-injection
-      # feature; the binary is pointed at a fake ChatGPT issuer only under
-      # test-issuer, which fault-injection implies. The file tools' and the
-      # walkers' swaps are made at their failpoints too, and an artifact's write
-      # is read in order at the store's. `oath uninstall` is run after a whole
-      # first run, a ChatGPT sign-in among it.
-      - name: Fault injection matrix and ChatGPT accounts
-        run: |
-          cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --test uninstall --profile ci
-          cargo nextest run -p oath-execution --features fault-injection --test handle_races --profile ci
-          cargo nextest run -p oath-runtime --features fault-injection --test handle_races --profile ci
-          cargo nextest run -p oath-store --features fault-injection --test artifact_durability --profile ci
 
       # Repository layout: generated artifacts are deterministic and CI checks
       # that the checked-in copies match.
@@ -205,6 +113,101 @@ jobs:
         run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+
+  # Every test binary built once, and archived for the shards that run
+  # them (nextest's archive): the test executables, the binaries they run,
+  # `oath` among them, and the standard library they link, under `target/`.
+  build-tests:
+    name: build the tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Build and archive the tests
+        run: cargo nextest archive --workspace --profile ci --archive-file nextest-archive.tar.zst
+
+      # Already compressed, and needed only by this run's shards.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextest-archive
+          path: nextest-archive.tar.zst
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # The archive's tests in four parts, each on a runner of its own, every
+  # test in a process of its own and a hung test ended rather than stalling
+  # its part. A part is a slice: every fourth test of the whole run, so the
+  # long tests of one binary are spread across the parts rather than
+  # landing together.
+  #
+  # The archive is extracted into the checkout, so every path a test was
+  # built with is where it was when it was built: `env!("CARGO_BIN_EXE_oath")`
+  # and `env!("CARGO_TARGET_TMPDIR")` name the build job's checkout, at the
+  # same path on every runner.
+  test:
+    name: test (${{ matrix.part }}/4)
+    needs: build-tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+
+      - uses: ./.github/actions/test-host
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive
+
+      - name: Test
+        run: |
+          mkdir -p target/tmp
+          cargo nextest run --archive-file nextest-archive.tar.zst \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --extract-to "$GITHUB_WORKSPACE" --extract-overwrite \
+            --profile ci --partition "slice:${{ matrix.part }}/4"
+
+  # The failpoints and their matrix exist only under the fault-injection
+  # feature; the binary is pointed at a fake ChatGPT issuer only under
+  # test-issuer, which fault-injection implies. The file tools' and the walkers'
+  # swaps are made at their failpoints too, and an artifact's write is read in
+  # order at the store's. `oath uninstall` is run after a whole first run, a
+  # ChatGPT sign-in among it. Built with features no other job's build has, so
+  # built here.
+  fault-injection:
+    name: fault injection matrix and ChatGPT accounts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: ./.github/actions/test-host
+
+      - name: Fault injection matrix and ChatGPT accounts
+        run: |
+          cargo nextest run -p oath-cli --features fault-injection --test fault_matrix --test plan_accounts --test uninstall --profile ci
+          cargo nextest run -p oath-execution --features fault-injection --test handle_races --profile ci
+          cargo nextest run -p oath-runtime --features fault-injection --test handle_races --profile ci
+          cargo nextest run -p oath-store --features fault-injection --test artifact_durability --profile ci
 
   # The workflows themselves, the release's among them, which runs only on
   # a tag: checked here by actionlint at a pinned version.

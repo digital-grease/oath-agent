@@ -47,6 +47,14 @@ test:
     cargo nextest run -p oath-runtime --features fault-injection --test handle_races --profile ci
     cargo nextest run -p oath-store --features fault-injection --test artifact_durability --profile ci
 
+# The tests of the packages changed since `base`, and of every package
+# depending on one (scripts/affected_packages.py): the fastest tier, for
+# work in progress, never a gate. Anything after `--` goes to nextest: `just
+# test-affected HEAD -- eval_live::`.
+test-affected base="HEAD" *nextest:
+    python3 scripts/affected_packages.py --self-test
+    python3 scripts/affected_packages.py --base {{base}} --run -- {{nextest}}
+
 # The deterministic subset: no network, no live model, no wall clock.
 #
 # Every test in this workspace is deterministic today; the recipe exists so the
