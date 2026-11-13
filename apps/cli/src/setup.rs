@@ -461,7 +461,8 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
         account.as_deref(),
         local_network,
     );
-    let candidates = candidates(kind, &listed);
+    let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
+    let candidates = candidates(kind, &listed, now);
     let model = match model {
         Some(model) => model.to_owned(),
         None => {
@@ -488,12 +489,7 @@ fn decide(kind: Option<Kind>, model: Option<&str>, answers: &Answers) -> Result<
         .as_ref()
         .ok()
         .and_then(|l| l.iter().find(|m| m.id == model));
-    let mut draft = discovery::draft(
-        kind.provider(),
-        &model,
-        found,
-        oath_core::time::Clock::now(&oath_core::time::SystemClock),
-    );
+    let mut draft = discovery::draft(kind.provider(), &model, found, now);
     for note in draft.notes() {
         println!("  {note}");
     }
@@ -662,9 +658,13 @@ const fn default_endpoint(kind: Kind) -> &'static str {
 }
 
 /// The models offered: those listed that the catalog knows, then the
-/// catalog's others, then the rest listed, each with where its limits come
-/// from.
-fn candidates(kind: Kind, listed: &Result<Vec<Listed>, String>) -> Vec<(String, String)> {
+/// catalog's others, then the rest listed, each with the limits its entry
+/// would be written with ([`limits_note`]).
+fn candidates(
+    kind: Kind,
+    listed: &Result<Vec<Listed>, String>,
+    now: oath_core::time::Timestamp,
+) -> Vec<(String, String)> {
     let listed: &[Listed] = listed.as_deref().unwrap_or(&[]);
     let known = first_run::known_models::of(kind.provider());
     let knows = |id: &str| known.iter().any(|k| k.model == id);
@@ -674,26 +674,72 @@ fn candidates(kind: Kind, listed: &Result<Vec<Listed>, String>) -> Vec<(String, 
             out.push((id.to_owned(), note));
         }
     };
+    let note = |id: &str| limits_note(kind, id, listed.iter().find(|m| m.id == id), now);
     for model in listed.iter().filter(|m| knows(&m.id)) {
-        push(&model.id, "  (served; limits from the catalog)".to_owned());
+        push(&model.id, note(&model.id));
     }
     // A plan serves what it lists; the catalog's others are offered only
     // where the endpoint could not be asked.
     if kind != Kind::Chatgpt || listed.is_empty() {
         for model in &known {
-            push(
-                &model.model,
-                format!("  (limits from the catalog, checked {})", model.checked),
-            );
+            push(&model.model, note(&model.model));
         }
     }
     for model in listed {
-        let note = if model.context_limit.is_some() {
-            "  (served; its window as reported)"
-        } else {
-            "  (served; its limits are yours to give)"
-        };
-        push(&model.id, note.to_owned());
+        push(&model.id, note(&model.id));
+    }
+    out
+}
+
+/// What `id`'s entry would be written with, drafted as the model chosen is
+/// ([`discovery::draft`]): its window and its output limit in tokens, each as
+/// the endpoint reported it or else as the catalog gives it, and where
+/// neither does, that setup asks for it next. Whether the endpoint serves it, and
+/// where the numbers came from, close the note.
+fn limits_note(
+    kind: Kind,
+    id: &str,
+    found: Option<&Listed>,
+    now: oath_core::time::Timestamp,
+) -> String {
+    let draft = discovery::draft(kind.provider(), id, found, now);
+    let from_catalog = |key: &str, n: Option<u64>| n.is_some() && !draft.reported.contains(&key);
+    let catalog = from_catalog("context_limit", draft.context_limit)
+        || from_catalog("output_limit", draft.output_limit);
+    let source = match (draft.reported.is_empty(), catalog, &draft.catalog) {
+        (true, true, Some(note)) => format!("; from the catalog, checked {}", note.checked),
+        (false, true, Some(note)) => {
+            format!(
+                "; as reported, the rest from the catalog, checked {}",
+                note.checked
+            )
+        }
+        (false, _, _) => "; as reported".to_owned(),
+        _ => String::new(),
+    };
+    let window = draft.context_limit.map_or_else(
+        || "window asked next".to_owned(),
+        |n| format!("window {} tokens", grouped(n)),
+    );
+    let output = draft.output_limit.map_or_else(
+        || "output asked next".to_owned(),
+        |n| format!("output {}", grouped(n)),
+    );
+    format!(
+        "  ({}{window}, {output}{source})",
+        if found.is_some() { "served; " } else { "" },
+    )
+}
+
+/// `n` with its thousands grouped by commas: `400,000`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
     }
     out
 }
@@ -1203,6 +1249,69 @@ pub(crate) fn discover(args: &DiscoverArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Every model setup offers says the limits its entry would be written
+    // with, never only where they come from: the catalog's numbers for a
+    // model it knows, the endpoint's for one it served, and "asked next"
+    // for a limit neither gives.
+    #[test]
+    fn every_model_offered_says_the_limits_it_would_be_written_with() {
+        let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
+        let known = first_run::known_models::of(Kind::Openai.provider());
+        let offered = candidates(Kind::Openai, &Err("not asked".to_owned()), now);
+        assert_eq!(offered.len(), known.len(), "{offered:?}");
+        for (model, (id, note)) in known.iter().zip(&offered) {
+            assert_eq!(&model.model, id);
+            assert!(
+                note.contains(&format!("window {} tokens", grouped(model.context_limit))),
+                "{note}"
+            );
+            assert!(
+                note.contains(&format!("output {}", grouped(model.output_limit))),
+                "{note}"
+            );
+            assert!(
+                note.contains(&format!("from the catalog, checked {}", model.checked)),
+                "{note}"
+            );
+            assert!(!note.contains("served"), "{note}");
+        }
+        let served = |id: &str, context_limit, output_limit| Listed {
+            id: id.to_owned(),
+            display_name: None,
+            context_limit,
+            output_limit,
+        };
+        let listed = Ok(vec![
+            served("unlisted-reported", Some(131_072), None),
+            served("unlisted-silent", None, None),
+        ]);
+        let offered = candidates(Kind::Compatible, &listed, now);
+        let note = |id: &str| {
+            offered
+                .iter()
+                .find(|(m, _)| m == id)
+                .map(|(_, n)| n.clone())
+                .unwrap()
+        };
+        assert_eq!(
+            note("unlisted-reported"),
+            "  (served; window 131,072 tokens, output asked next; as reported)"
+        );
+        assert_eq!(
+            note("unlisted-silent"),
+            "  (served; window asked next, output asked next)"
+        );
+    }
+
+    #[test]
+    fn thousands_are_grouped_by_commas() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(131_072), "131,072");
+        assert_eq!(grouped(1_000_000), "1,000,000");
+    }
 
     // The four kinds are listed in alphabetical order of the name shown, so no
     // provider is ranked.
