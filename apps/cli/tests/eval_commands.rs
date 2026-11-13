@@ -236,8 +236,9 @@ fn experiment_id(stdout: &str) -> String {
 #[test]
 fn an_ablation_runs_in_pairs_and_waits_for_its_held_out_set() {
     let data = crate::scratch::tempdir().unwrap();
-    let corpus = corpus();
-    let corpus = corpus.to_str().unwrap();
+    // What an experiment does, on a small corpus (`crate::corpus`).
+    let corpus = crate::corpus::small();
+    let corpus = corpus.path().to_str().unwrap();
     let out = ok(&oath(
         data.path(),
         &[

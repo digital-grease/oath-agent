@@ -231,6 +231,16 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+# Dependencies optimized in a development build, the workspace's own code
+# not: a test spends most of its time in theirs (SQLite's C, the local
+# embedder's arithmetic, serde, regex, tokio). Measured on an 8-thread
+# laptop, the whole nextest run took 2,065 s with them unoptimized and 759 s at
+# this level, the tests' summed time falling from 15,886 s to 5,886 s. They are
+# rebuilt only when Cargo.lock changes, so compiling them once optimized cost a
+# first build 10 minutes and costs every later one nothing. Their code is not
+# this workspace's to debug. Two rather than three: optimized, but compiled in
+# less time; the image codec's crates below keep their own three.
+opt-level = 2
 
 # The image codec and what it decodes and encodes with, optimized in a
 # development build as in a release one: unoptimized, scaling one photograph

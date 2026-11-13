@@ -3,7 +3,7 @@
 //! one out of bounds refused and kept with why, the history searched by what
 //! was proposed and said, and a person's rejection kept for the next proposer.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Output;
 
 fn oath(data: &Path, config: &Path, arguments: &[&str]) -> Output {
@@ -24,10 +24,6 @@ fn ok(output: &Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn corpus() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/evals")
 }
 
 fn proposal(evidence: &str, share: f64) -> String {
@@ -65,8 +61,9 @@ fn field<'a>(stdout: &'a str, prefix: &str) -> &'a str {
 fn a_persons_proposal_is_tried_searched_and_rejected_with_why() {
     let data = crate::scratch::tempdir().unwrap();
     let config = crate::scratch::tempdir().unwrap();
-    let corpus = corpus();
-    let corpus = corpus.to_str().unwrap();
+    // What an experiment does, on a small corpus (`crate::corpus`).
+    let corpus = crate::corpus::small();
+    let corpus = corpus.path().to_str().unwrap();
     let ran = ok(&oath(
         data.path(),
         config.path(),
@@ -218,8 +215,9 @@ fn a_persons_proposal_is_tried_searched_and_rejected_with_why() {
 fn a_profile_proposal_is_measured_against_the_profile_the_person_runs() {
     let data = crate::scratch::tempdir().unwrap();
     let config = crate::scratch::tempdir().unwrap();
-    let corpus = corpus();
-    let corpus = corpus.to_str().unwrap();
+    // What an experiment does, on a small corpus (`crate::corpus`).
+    let corpus = crate::corpus::small();
+    let corpus = corpus.path().to_str().unwrap();
     let theirs = data.path().join("root.toml");
     std::fs::write(
         &theirs,

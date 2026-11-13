@@ -3,7 +3,7 @@
 //! table of a harness file, and `oath eval promote` writing it into the
 //! person's own `harness.toml` once every release gate passed.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Output;
 
 fn oath(data: &Path, config: &Path, arguments: &[&str]) -> Output {
@@ -24,10 +24,6 @@ fn ok(output: &Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn corpus() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/evals")
 }
 
 fn experiment_id(stdout: &str) -> String {
@@ -93,8 +89,9 @@ fn the_policy_in_effect_is_shown_with_its_bounds_and_a_bad_file_is_set_aside() {
 fn a_tried_table_is_promoted_into_the_persons_harness_file() {
     let data = crate::scratch::tempdir().unwrap();
     let config = crate::scratch::tempdir().unwrap();
-    let corpus = corpus();
-    let corpus = corpus.to_str().unwrap();
+    // What an experiment does, on a small corpus (`crate::corpus`).
+    let corpus = crate::corpus::small();
+    let corpus = corpus.path().to_str().unwrap();
     let tried = data.path().join("smaller-budget.toml");
     std::fs::write(&tried, SMALLER_BUDGET).unwrap();
 
