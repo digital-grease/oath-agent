@@ -45,13 +45,14 @@ fn lab() -> Lab {
 }
 
 /// The client opened in the lab's folder at `columns` by `rows`, its first
-/// prompt sent and its approval waiting in the panel.
+/// prompt sent and its approval waiting, the questions panel folded to its
+/// line until Ctrl-Q opens it.
 fn waiting(lab: &Lab, columns: u16, rows: u16) -> Terminal {
     let mut terminal = Terminal::open(lab.command(&[], true), columns, rows);
     terminal.wait_for(ALTERNATE, 1);
     terminal.wait_for(b"first", 1);
     terminal.type_in(b"build it\r");
-    terminal.wait_for(b"waiting;", 1);
+    terminal.wait_for(b"question waiting", 1);
     terminal
 }
 

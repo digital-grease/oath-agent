@@ -202,10 +202,12 @@ fn panel_lines(state: &ClientState) -> Vec<String> {
         .collect()
 }
 
-// At 120 by 40 the panel stands beside the transcript, every pending question
-// in it oldest first, the selected one opened with each answer and its reach, a
-// standing rule's its own scope; a question arriving never takes the focus, the
-// status bar counting it.
+// The panel is folded until the person opens it, a line at the transcript's
+// foot saying how many wait, and a question arriving neither opens it nor takes
+// the focus, the status bar counting it; opened, at 120 by 40 it stands beside
+// the transcript, every pending question in it oldest first, the selected one
+// opened with each answer and its reach, a standing rule's its own scope; Esc,
+// or Ctrl-Q again, folds it.
 #[test]
 fn the_panel_stands_beside_the_transcript_at_one_hundred_and_twenty_by_forty() {
     let mut state = client((120, 40));
@@ -216,11 +218,29 @@ fn the_panel_stands_beside_the_transcript_at_one_hundred_and_twenty_by_forty() {
         Focus::Input,
         "a question never takes the focus"
     );
+    assert!(state.panel_area().is_none(), "nor opens the panel");
+    let lines = screen(&state);
+    assert_eq!(
+        lines[35], " ▸ 2 questions waiting: Ctrl-Q or a click opens the questions",
+        "{lines:?}"
+    );
+    assert!(
+        !lines[0].contains('│'),
+        "the transcript has every column: {lines:?}"
+    );
+    assert_eq!(
+        state.areas().transcript.height,
+        35,
+        "the line has a row of its own, hiding none of the transcript's"
+    );
+    assert!(lines[39].ends_with("2 waiting: Ctrl-Q"), "{lines:?}");
+    ctrl(&mut state, 'q');
+    assert_eq!(state.focus, Focus::Panel);
     let panel = panel_lines(&state);
     assert_eq!(
         panel[..12],
         [
-            "│ questions: 2 waiting; Tab or Ctrl-Q",
+            "│ ▾ questions: 2 waiting; Esc folds",
             "│? process.exec: build the crate",
             "│(…a1b2c3d4)",
             "│  d  deny",
@@ -246,35 +266,52 @@ fn the_panel_stands_beside_the_transcript_at_one_hundred_and_twenty_by_forty() {
             .any(|line| line == "│? which branch? (…e5f6a7b8)"),
         "{panel:?}"
     );
-    assert!(screen(&state)[39].ends_with("2 waiting: Ctrl-Q"));
-    // Tab reaches it, as Ctrl-Q does; Esc gives the focus back.
+    // Opened, Tab goes on from it and comes back to it; Esc folds it and
+    // gives the focus back.
+    key(&mut state, KeyCode::Tab);
+    assert_eq!(state.focus, Focus::Input);
     key(&mut state, KeyCode::Tab);
     key(&mut state, KeyCode::Tab);
     assert_eq!(state.focus, Focus::Panel);
     key(&mut state, KeyCode::Esc);
     assert_eq!(state.focus, Focus::Input);
+    assert!(state.panel_area().is_none());
     ctrl(&mut state, 'q');
     assert_eq!(state.focus, Focus::Panel);
+    // Ctrl-Q again folds it.
+    ctrl(&mut state, 'q');
+    assert!(state.panel_area().is_none());
+    assert_eq!(state.focus, Focus::Input);
 }
 
-// At 80 by 24 the panel is an overlay over the transcript's foot that opens
-// when a question arrives, the focus where it was, closes once none waits and
-// is opened again by Ctrl-Q.
+// At 80 by 24 the panel is folded to a line at the transcript's foot while a
+// question waits, the focus where it was; Ctrl-Q opens it as an overlay over
+// the transcript's foot and moves to it, Esc folds it, and it folds once none
+// waits.
 #[test]
 fn the_panel_is_an_overlay_at_eighty_by_twenty_four_that_opens_and_closes() {
     let mut state = client((80, 24));
     assert!(state.panel_area().is_none());
     asked(&mut state, Some(&EVERY));
     assert_eq!(state.focus, Focus::Input);
+    assert!(state.panel_area().is_none(), "folded");
+    assert!(
+        screen(&state)
+            .iter()
+            .any(|line| line == " ▸ 1 question waiting: Ctrl-Q or a click opens the questions"),
+        "{:?}",
+        screen(&state)
+    );
+    ctrl(&mut state, 'q');
     let lines = screen(&state);
     let top = lines
         .iter()
-        .position(|line| line.starts_with("┌ questions: 1 waiting"))
+        .position(|line| line.starts_with("┌ ▾ questions: 1 waiting"))
         .expect("the overlay's border");
     assert_eq!(
         lines[top..top + 8],
         [
-            "┌ questions: 1 waiting; Tab or Ctrl-Q ─────────────────────────────────────────┐",
+            "┌ ▾ questions: 1 waiting; Esc folds ───────────────────────────────────────────┐",
             "│? process.exec: build the crate (…a1b2c3d4)                                   │",
             "│  d  deny                                                                     │",
             "│  o  once     this call only: process.exec on workspace view                  │",
@@ -284,8 +321,7 @@ fn the_panel_is_an_overlay_at_eighty_by_twenty_four_that_opens_and_closes() {
             "│every session, until you withdraw it                                          │",
         ]
     );
-    // Esc in it closes it; Ctrl-Q opens it again and moves to it.
-    ctrl(&mut state, 'q');
+    // Esc in it folds it; Ctrl-Q opens it again and moves to it.
     assert_eq!(state.focus, Focus::Panel);
     key(&mut state, KeyCode::Esc);
     assert!(state.panel_area().is_none());
@@ -427,9 +463,18 @@ fn a_click_on_an_answer_gives_it() {
             modifiers: KeyModifiers::NONE,
         })))
     };
+    // Folded, a click on its line opens it; on its title, folds it.
+    let bar = state.panel_bar().expect("folded").0;
+    assert!(sends(&click(&mut state, bar.y)).is_empty());
+    assert!(state.panel_area().is_some(), "opened by a click");
+    assert!(sends(&click(&mut state, 0)).is_empty());
+    assert!(
+        state.panel_area().is_none(),
+        "folded by a click on its title"
+    );
+    ctrl(&mut state, 'q');
     // The panel's rows below its title: the question, then `deny` and
     // `once` after the question's second row.
-    assert!(sends(&click(&mut state, 0)).is_empty());
     assert!(sends(&click(&mut state, 1)).is_empty());
     assert_eq!(state.focus, Focus::Panel);
     assert_eq!(
@@ -438,6 +483,7 @@ fn a_click_on_an_answer_gives_it() {
     );
     let mut state = client((120, 40));
     asked(&mut state, Some(&EVERY));
+    ctrl(&mut state, 'q');
     assert!(sends(&click(&mut state, 10)).is_empty());
     assert_eq!(state.panel.confirm, Some(APPROVAL.parse().unwrap()));
 }

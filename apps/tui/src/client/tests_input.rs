@@ -71,7 +71,7 @@ fn frame(event: PublicEvent, data: serde_json::Value) -> EventFrame {
 }
 
 /// A client attached to the session, its history keeping `limit`.
-fn client(size: (u16, u16), limit: usize) -> ClientState {
+pub(super) fn client(size: (u16, u16), limit: usize) -> ClientState {
     let mut state = ClientState::new(
         size,
         Look {
@@ -87,19 +87,23 @@ fn client(size: (u16, u16), limit: usize) -> ClientState {
     state
 }
 
-fn said(state: &mut ClientState, event: PublicEvent, data: serde_json::Value) {
+pub(super) fn said(state: &mut ClientState, event: PublicEvent, data: serde_json::Value) {
     state.update(Input::Shown(Shown::Frame(Box::new(frame(event, data)))));
 }
 
-fn press(state: &mut ClientState, code: KeyCode, modifiers: KeyModifiers) -> Vec<Effect> {
+pub(super) fn press(
+    state: &mut ClientState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> Vec<Effect> {
     state.update(Input::Terminal(Event::Key(KeyEvent::new(code, modifiers))))
 }
 
-fn key(state: &mut ClientState, code: KeyCode) -> Vec<Effect> {
+pub(super) fn key(state: &mut ClientState, code: KeyCode) -> Vec<Effect> {
     press(state, code, KeyModifiers::NONE)
 }
 
-fn ctrl(state: &mut ClientState, c: char) -> Vec<Effect> {
+pub(super) fn ctrl(state: &mut ClientState, c: char) -> Vec<Effect> {
     press(state, KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
@@ -107,7 +111,7 @@ fn alt(state: &mut ClientState, code: KeyCode) -> Vec<Effect> {
     press(state, code, KeyModifiers::ALT)
 }
 
-fn typed(state: &mut ClientState, text: &str) {
+pub(super) fn typed(state: &mut ClientState, text: &str) {
     for c in text.chars() {
         assert!(key(state, KeyCode::Char(c)).is_empty());
     }
@@ -124,7 +128,7 @@ fn sends(effects: &[Effect]) -> Vec<String> {
         .collect()
 }
 
-fn screen(state: &ClientState) -> Vec<String> {
+pub(super) fn screen(state: &ClientState) -> Vec<String> {
     let (columns, rows) = state.size;
     let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
     terminal
@@ -623,15 +627,16 @@ fn f1_question_mark_and_help_show_every_key_and_question_mark_types_in_the_box()
     assert_eq!(
         lines[3],
         format!(
-            "│{:<78}││",
+            "│{:<118}│",
             "F1                 show the keys; Esc closes (everywhere)"
         )
     );
     assert_eq!(
         lines[4],
         format!(
-            "│{:<78}││",
-            "?                  show the keys; in the input box it is a character of the"
+            "│{:<118}│",
+            "?                  show the keys; in the input box it is a character of the prompt (the \
+             transcript, the panel)"
         )
     );
     // Scrolled a page, its end shows.
@@ -652,12 +657,11 @@ fn f1_question_mark_and_help_show_every_key_and_question_mark_types_in_the_box()
     key(&mut state, KeyCode::Char('?'));
     assert!(state.help.is_some());
     key(&mut state, KeyCode::Char('?'));
+    assert!(state.help.is_none());
+    // The panel folded, Tab goes on from the transcript to the input box,
+    // where `?` is the prompt's.
     key(&mut state, KeyCode::Tab);
-    key(&mut state, KeyCode::Char('?'));
-    assert_eq!(state.focus, Focus::Panel);
-    assert!(state.help.is_some());
-    key(&mut state, KeyCode::Esc);
-    key(&mut state, KeyCode::Esc);
+    assert_eq!(state.focus, Focus::Input);
     ctrl(&mut state, 'u');
     typed(&mut state, ":help");
     assert!(sends(&key(&mut state, KeyCode::Enter)).is_empty());
@@ -935,10 +939,10 @@ fn patched(state: &mut ClientState, operation: &str, path: &str, line: u64) {
     );
 }
 
-// A tool call that changed a file names it with its first changed line; `o` on
-// it opens it at that line; `:changes` lists the turn's changed files numbered
-// for `:open <n>`, and `:open <path>:<line>` names one; the next turn's are its
-// own.
+// A tool call that changed a file names it with its first changed line, its end
+// said on its own line; `o` on it opens it at that line; `:changes` lists the
+// turn's changed files numbered for `:open <n>`, and `:open <path>:<line>`
+// names one; the next turn's are its own.
 #[test]
 fn a_changed_file_is_named_at_its_first_line_and_opened_by_o_changes_and_open() {
     let mut state = client((80, 24), 0);
@@ -949,7 +953,7 @@ fn a_changed_file_is_named_at_its_first_line_and_opened_by_o_changes_and_open() 
     assert!(
         lines
             .iter()
-            .any(|line| line == "  tool patch src/lib.rs:12"),
+            .any(|line| line == "  ▸ edited src/lib.rs:12: patched src/lib.rs"),
         "{lines:?}"
     );
     assert_eq!(
@@ -970,9 +974,9 @@ fn a_changed_file_is_named_at_its_first_line_and_opened_by_o_changes_and_open() 
         path: path.to_owned(),
         line,
     };
-    // `o` on the call's message, three above the end.
+    // `o` on the call's message, one above the end.
     key(&mut state, KeyCode::Tab);
-    for _ in 0..4 {
+    for _ in 0..2 {
         key(&mut state, KeyCode::Up);
     }
     assert_eq!(

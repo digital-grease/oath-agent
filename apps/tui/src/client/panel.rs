@@ -5,11 +5,13 @@
 //! agent's questions and sign-ins ([`crate::questions`]), is listed in the
 //! panel oldest first, the selected one opened: an approval with each
 //! answer it offers and that answer's reach, read from what the host would
-//! mint (`PendingApproval.reach[]`). Beside the transcript from
-//! [`super::layout::PANEL_BESIDE_FROM`] columns; narrower, an overlay over
-//! the transcript's foot that opens when a question arrives and closes when
-//! none waits, Ctrl-Q opening it again. A question arriving never takes the
-//! focus.
+//! mint (`PendingApproval.reach[]`). Folded until the person opens it: while
+//! questions wait it is one line at the transcript's foot, how many and how to
+//! open it, and the transcript has every column; Ctrl-Q or a click on that line
+//! opens it, beside the transcript from [`super::layout::PANEL_BESIDE_FROM`]
+//! columns and over the transcript's foot when narrower, and Esc, Ctrl-Q again
+//! or a click on its title folds it. It folds once none waits. A question
+//! arriving never takes the focus, nor opens it.
 //!
 //! An answer goes to the session loop as the `:a` command the line shell
 //! takes, naming the approval whole, so both clients answer through the
@@ -95,8 +97,9 @@ pub enum PanelRow {
 /// What the client holds of the panel and its answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Panel {
-    /// Whether the overlay is open, on a terminal too narrow for the panel
-    /// beside the transcript.
+    /// Whether the person opened it: shown beside the transcript, or over
+    /// its foot on a terminal too narrow for that, while a question waits;
+    /// folded to one line otherwise.
     pub open: bool,
     /// The question selected, an index into the questions.
     pub selected: usize,
@@ -107,9 +110,14 @@ pub struct Panel {
 }
 
 impl ClientState {
-    /// Where the panel stands: beside the transcript where the terminal is
-    /// wide enough, else over the transcript's foot while it is open and a
-    /// question waits.
+    /// Whether the panel is shown: opened, with a question waiting.
+    #[must_use]
+    pub fn panel_shown(&self) -> bool {
+        self.panel.open && !self.questions.items.is_empty()
+    }
+
+    /// Where the panel stands while it is shown: beside the transcript
+    /// where the terminal is wide enough, else over the transcript's foot.
     #[must_use]
     pub fn panel_area(&self) -> Option<Rect> {
         let areas = self.areas();
@@ -119,7 +127,7 @@ impl ClientState {
         if areas.panel.is_some() {
             return areas.panel;
         }
-        if !self.panel.open || self.questions.items.is_empty() {
+        if !self.panel_shown() {
             return None;
         }
         // Above the held prompt's row, which stands above the input box.
@@ -136,6 +144,33 @@ impl ClientState {
             transcript.width,
             height,
         ))
+    }
+
+    /// The row the folded panel's line stands on, and what it says: the
+    /// row beneath the transcript, which gives it up while a question waits
+    /// and the panel is folded ([`ClientState::areas`]).
+    #[must_use]
+    pub fn panel_bar(&self) -> Option<(Rect, String)> {
+        let areas = self.areas();
+        let count = self.questions.items.len();
+        if areas.too_small || count == 0 || self.panel_shown() {
+            return None;
+        }
+        let transcript = areas.transcript;
+        let row = transcript.y + transcript.height;
+        if row >= areas.input.y {
+            return None;
+        }
+        let text = format!(
+            " {} {} waiting: Ctrl-Q or a click opens the questions ",
+            super::state::FOLDED,
+            if count == 1 {
+                "1 question".to_owned()
+            } else {
+                format!("{count} questions")
+            }
+        );
+        Some((Rect::new(transcript.x, row, transcript.width, 1), text))
     }
 
     /// The panel's rows at `width`, each with what it is: every question
@@ -282,13 +317,10 @@ impl ClientState {
         rows
     }
 
-    /// A question arrived or left: the panel opens for one arriving, the
-    /// focus where it was, and closes once none waits, giving the focus
-    /// back where it had it.
-    pub(crate) fn questions_changed(&mut self, arrived: bool) {
-        if arrived {
-            self.panel.open = true;
-        }
+    /// A question arrived or left: one arriving leaves the panel as it was,
+    /// folded until the person opens it, and the focus where it was; the
+    /// panel folds once none waits, giving the focus back to the input box.
+    pub(crate) fn questions_changed(&mut self, _arrived: bool) {
         if self.questions.items.is_empty() {
             self.panel.open = false;
             self.panel.confirm = None;
@@ -325,9 +357,23 @@ impl ClientState {
             self.say("no question waits".to_owned());
             return;
         }
+        // Again, with the panel shown and moved to, it folds.
+        if self.panel_shown() && self.focus == Focus::Panel {
+            self.panel_fold();
+            return;
+        }
         self.panel.open = true;
         if self.panel_area().is_some() {
             self.focus = Focus::Panel;
+        }
+    }
+
+    /// The panel folded to its line, the input box given the focus.
+    pub(crate) fn panel_fold(&mut self) {
+        self.panel.open = false;
+        self.panel.confirm = None;
+        if self.focus == Focus::Panel {
+            self.focus = Focus::Input;
         }
     }
 
@@ -505,9 +551,7 @@ impl ClientState {
         if self.panel.confirm.take().is_some() {
             return;
         }
-        if self.areas().panel.is_none() {
-            self.panel.open = false;
-        }
+        self.panel_fold();
         self.focus = Focus::Input;
     }
 

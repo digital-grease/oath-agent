@@ -59,6 +59,8 @@ pub mod status;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_calls;
+#[cfg(test)]
 mod tests_input;
 #[cfg(test)]
 mod tests_panel;

@@ -11,12 +11,14 @@ use oath_protocol::dto::{ApprovalArguments, SessionSnapshot};
 use oath_protocol::envelope::EventFrame;
 
 mod answers;
+mod calls;
 mod ending;
 mod undo;
 pub use answers::{
     answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
     model_lines, reach_lines, reach_words, status_lines, usage_lines,
 };
+pub use calls::{CallOutcome, OUTCOME_HEAD, SUMMARY_VALUE, call_outcome, call_summary};
 pub use ending::{
     class_words, cost, outcome_line, percent, price_words, tokens, turn_end_frame_lines,
     turn_end_lines, usage_line,
@@ -396,16 +398,9 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                 format!("< {text}")
             }
         }),
-        // A file a patch changes is named with its first changed line, so
-        // the full-screen client opens it there.
-        "tool.call.requested" => frame
-            .data
-            .get("tool_name")
-            .and_then(|value| value.as_str())
-            .map(|tool| match changed_file(frame) {
-                Some((path, line)) => format!("  tool {tool} {}:{line}", reveal(&path)),
-                None => format!("  tool {tool}"),
-            }),
+        // What the call does, in a few words: a file a patch changes named with
+        // its first changed line, so the full-screen client opens it there.
+        "tool.call.requested" => calls::call_summary(frame).map(|said| format!("  {said}")),
         "operation.completed" => Some(format!(
             "  ok{}",
             text_of(frame, "observation").map_or_else(String::new, |seen| format!(": {seen}"))
@@ -1244,7 +1239,7 @@ mod tests {
         assert!(!line.contains("folder"), "{line}");
     }
 
-    fn frame(event: PublicEvent, data: serde_json::Value) -> EventFrame {
+    pub(super) fn frame(event: PublicEvent, data: serde_json::Value) -> EventFrame {
         EventFrame {
             protocol: 1,
             cursor: None,
@@ -1802,7 +1797,15 @@ mod tests {
             PublicEvent::ToolCallRequested,
             serde_json::json!({ "tool_name": "inspect.file" }),
         ));
-        assert_eq!(rendered, "  tool inspect.file");
+        assert_eq!(rendered, "  read a file");
+        let rendered = describe(&frame(
+            PublicEvent::ToolCallRequested,
+            serde_json::json!({
+                "tool_name": "inspect.file",
+                "arguments": { "text": "{\"path\":\"src/lib.rs\"}" },
+            }),
+        ));
+        assert_eq!(rendered, "  read src/lib.rs");
     }
 
     // A line-based shell shows an answer when it completes, not each part as it

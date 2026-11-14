@@ -120,6 +120,10 @@ pub enum Action {
     CopyAnswer,
     /// Open the selected message's changed file.
     OpenChange,
+    /// Open the selected tool call's block, or fold it.
+    ToggleCall,
+    /// Open every tool call's block, or fold every one.
+    ToggleCalls,
     /// Open the questions panel and focus it.
     Questions,
     /// Select the row above in the panel.
@@ -533,10 +537,28 @@ pub const KEY_BINDINGS: &[KeyBinding] = &[
         chords: &[&[Chord::plain(KeyCode::Char('o'))]],
     },
     KeyBinding {
+        keys: "Enter, Space",
+        places: TRANSCRIPT,
+        help: "open the selected tool call to show all it returned, or fold it to its line; a \
+               click on its line does the same",
+        action: Action::ToggleCall,
+        chords: &[
+            &[Chord::plain(KeyCode::Enter)],
+            &[Chord::plain(KeyCode::Char(' '))],
+        ],
+    },
+    KeyBinding {
+        keys: "Ctrl-O",
+        places: EVERYWHERE,
+        help: "open every tool call, or fold every one; the calls after it arrive the same way",
+        action: Action::ToggleCalls,
+        chords: &[&[Chord::ctrl('o')]],
+    },
+    KeyBinding {
         keys: "Ctrl-Q",
         places: EVERYWHERE,
-        help: "open the questions panel and move to it; a question arriving never takes the \
-               focus",
+        help: "open the questions panel and move to it; again, fold it; a question arriving \
+               never opens it or takes the focus",
         action: Action::Questions,
         chords: &[&[Chord::ctrl('q')]],
     },
@@ -605,6 +627,7 @@ pub const KEY_BINDINGS: &[KeyBinding] = &[
 #[must_use]
 pub fn chord_name(chord: &Chord) -> String {
     let key = match chord.code {
+        KeyCode::Char(' ') => "Space".to_owned(),
         KeyCode::Char(c) if chord.modifiers.is_empty() => format!("`{c}`"),
         KeyCode::Char(c) => c.to_ascii_uppercase().to_string(),
         KeyCode::F(n) => format!("F{n}"),

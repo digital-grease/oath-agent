@@ -317,7 +317,7 @@ fn fresh_runs_the_client_as_its_agent_and_the_same_command_resumes_it() {
     // A prompt, by bytes, and its command's approval answered from the
     // panel: Ctrl-Q moves there, `o` allows it once.
     terminal.type_in(format!("{PROMPT}\r").as_bytes());
-    terminal.wait_for(b"waiting;", 1);
+    terminal.wait_for(b"question waiting", 1);
     terminal.type_in(b"\x11o");
     terminal.wait_for(LAST.as_bytes(), 1);
     // Drawn whole, and the prompt's line scrolled out of view.

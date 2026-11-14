@@ -11,6 +11,13 @@
 //! input box's editing (its buffer, [`super::input::InputBox`]), the
 //! history walked and searched, the help, Ctrl-C, Ctrl-D and Ctrl-Z, and
 //! the transcript's selection, search, copy and opening a changed file.
+//!
+//! Each tool call is one block, folded to a line saying what it does and
+//! what it came to until it is opened ([`Fold`], after a first real task's
+//! output scrolled past too fast to read): Enter or Space on it selected, or a
+//! click on its line, opens or closes it, and Ctrl-O opens or closes every
+//! call. A search finds what a folded call holds, and opens it to show the
+//! match.
 
 use std::cell::RefCell;
 
@@ -87,15 +94,88 @@ pub struct Message {
     /// What it is.
     pub kind: Kind,
     /// Its text as drawn: every character no person can see written as its
-    /// escape, line breaks kept and tabs made spaces.
+    /// escape, line breaks kept and tabs made spaces. A tool call's is its
+    /// head and all it came to, folded or not, so a search and a copy reach
+    /// the whole.
     pub text: String,
     /// The model call a streaming answer belongs to.
     invocation: Option<String>,
     /// The file a tool call changed, and its first changed line, which
     /// `o` opens.
     pub change: Option<Change>,
+    /// A tool call's operation, and its block: `None` for any other
+    /// message.
+    pub fold: Option<Fold>,
     /// Its rows at the width they were last wrapped to.
     rows: RefCell<Option<(usize, Vec<Row>)>>,
+}
+
+/// A tool call's block: its head, what the call does and what it came to,
+/// and beneath it, while open, the whole of what it returned.
+///
+/// ```text
+///   ▸ ran cargo test: cargo exited 101; 0 bytes stdout, 2104 bytes stderr (14 lines)
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fold {
+    /// The operation the call is, which its end names.
+    pub operation: String,
+    /// What it does ([`crate::render::call_summary`]).
+    pub summary: String,
+    /// What it came to, once it ended ([`crate::render::call_outcome`]).
+    pub outcome: Option<crate::render::CallOutcome>,
+    /// Whether its block is open.
+    pub open: bool,
+}
+
+/// The arrow a folded call's head begins with.
+pub const FOLDED: char = '▸';
+
+/// The arrow an open call's head begins with.
+pub const OPENED: char = '▾';
+
+impl Fold {
+    /// Its text: the head, its arrow saying whether it is open, and
+    /// beneath it every line of what the call came to, indented.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let arrow = if self.open { OPENED } else { FOLDED };
+        let mut text = format!("  {arrow} {}: ", self.summary);
+        match &self.outcome {
+            None => text.push_str("running"),
+            Some(outcome) => {
+                text.push_str(&outcome.head);
+                let lines = outcome.body.lines().count();
+                if lines > 1 {
+                    text.push_str(&format!(" ({lines} lines)"));
+                }
+                for line in outcome.body.lines() {
+                    text.push_str("\n      ");
+                    text.push_str(line);
+                }
+            }
+        }
+        text
+    }
+
+    /// What a copy of it takes: what it does and what it came to, then the
+    /// whole of it, without its arrow or indent.
+    #[must_use]
+    pub fn copied(&self) -> String {
+        match &self.outcome {
+            None => format!("{}: running", self.summary),
+            Some(outcome) if outcome.body.is_empty() => {
+                format!("{}: {}", self.summary, outcome.head)
+            }
+            Some(outcome) => format!("{}:\n{}", self.summary, outcome.body),
+        }
+    }
+
+    /// Whether it ended failed, cancelled or with its outcome unknown.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.outcome.as_ref().is_some_and(|outcome| outcome.failed)
+    }
 }
 
 /// One row of the transcript as drawn: a wrapped piece of one line of a
@@ -119,11 +199,39 @@ impl Message {
             text: drawable(text),
             invocation: None,
             change: None,
+            fold: None,
             rows: RefCell::new(None),
         }
     }
 
-    /// The message's rows at `width`, as wrapped once and kept.
+    /// A tool call's block, `open` or folded.
+    fn call(fold: Fold, change: Option<Change>) -> Self {
+        let mut message = Self::new(Kind::Tool, &fold.text());
+        message.fold = Some(fold);
+        message.change = change;
+        message
+    }
+
+    /// Its text again from its block, and its rows wrapped again, after
+    /// the block changed.
+    fn refold(&mut self) {
+        if let Some(fold) = &self.fold {
+            self.text = drawable(&fold.text());
+        }
+        *self.rows.borrow_mut() = None;
+    }
+
+    /// What a copy of it takes: a tool call's whole, without its arrow;
+    /// any other message's text.
+    #[must_use]
+    pub fn copied(&self) -> String {
+        self.fold
+            .as_ref()
+            .map_or_else(|| self.text.clone(), |fold| drawable(&fold.copied()))
+    }
+
+    /// The message's rows at `width`, as wrapped once and kept: a folded
+    /// call's head alone.
     fn rows(&self, index: usize, width: usize) -> Vec<Row> {
         let mut kept = self.rows.borrow_mut();
         if let Some((at, rows)) = kept.as_ref()
@@ -131,8 +239,12 @@ impl Message {
         {
             return rows.clone();
         }
+        let folded = self.fold.as_ref().is_some_and(|fold| !fold.open);
         let mut rows = Vec::new();
         for (line, text) in self.text.split('\n').enumerate() {
+            if folded && line > 0 {
+                break;
+            }
             for (start, piece) in wrap(text, width) {
                 rows.push(Row {
                     message: index,
@@ -393,6 +505,9 @@ pub struct ClientState {
     pub overlay: Option<super::panel::Overlay>,
     /// What the status bar and the title say beyond the rest.
     pub status: super::status::Status,
+    /// Whether a tool call's block arrives open: Ctrl-O's choice, folded
+    /// until the person makes it.
+    pub calls_open: bool,
 }
 
 impl ClientState {
@@ -436,6 +551,7 @@ impl ClientState {
             turn_ended_since_held: false,
             overlay: None,
             status: super::status::Status::new(),
+            calls_open: false,
         }
     }
 
@@ -459,7 +575,9 @@ impl ClientState {
     }
 
     /// Where each part of the screen is at the current size, the input box
-    /// as high as its buffer's rows.
+    /// as high as its buffer's rows: the questions panel beside the
+    /// transcript only while it is shown, its columns the transcript's
+    /// while it is folded.
     #[must_use]
     pub fn areas(&self) -> Areas {
         let rows = self
@@ -467,7 +585,23 @@ impl ClientState {
             .drawn(usize::from(self.size.0.saturating_sub(2)))
             .rows
             .len();
-        areas_with(self.size, u16::try_from(rows).unwrap_or(u16::MAX))
+        let mut areas = areas_with(self.size, u16::try_from(rows).unwrap_or(u16::MAX));
+        if let Some(panel) = areas.panel
+            && !self.panel_shown()
+        {
+            areas.transcript.width += panel.width;
+            areas.panel = None;
+        }
+        // Folded while a question waits, its line takes the transcript's
+        // last row, so no row of the transcript is hidden beneath it.
+        if !areas.too_small
+            && !self.questions.items.is_empty()
+            && !self.panel_shown()
+            && areas.transcript.height > 1
+        {
+            areas.transcript.height -= 1;
+        }
+        areas
     }
 
     /// The width the transcript wraps to.
@@ -736,6 +870,28 @@ impl ClientState {
             }
             _ => None,
         };
+        // A tool call is one block, folded to what it does until opened,
+        // and what it came to is said in it, never beneath it. An end whose
+        // call this client never showed, one requested before it attached, is
+        // shown as it reads.
+        if let Some(summary) = crate::render::call_summary(frame)
+            && let Some(operation) = field("operation_id")
+        {
+            let fold = Fold {
+                operation,
+                summary,
+                outcome: None,
+                open: self.calls_open,
+            };
+            self.push(Message::call(fold, change));
+            return;
+        }
+        if let Some(outcome) = crate::render::call_outcome(frame)
+            && let Some(operation) = field("operation_id")
+            && self.ended(&operation, outcome)
+        {
+            return;
+        }
         let kind = match frame.event.as_str() {
             "session.user_message.received" => Kind::Prompt,
             "session.assistant_message.completed" => Kind::Answer,
@@ -765,6 +921,111 @@ impl ClientState {
         let mut message = Message::new(kind, &text);
         message.change = change;
         self.push(message);
+    }
+
+    /// The call `operation` ended, as `outcome` says, in its block; `false`
+    /// where no block is the call's. A view standing above the end stays on
+    /// what it showed, as it does while an answer streams.
+    fn ended(&mut self, operation: &str, outcome: crate::render::CallOutcome) -> bool {
+        let Some(index) = self.messages.iter().rposition(|message| {
+            message
+                .fold
+                .as_ref()
+                .is_some_and(|fold| fold.operation == operation)
+        }) else {
+            return false;
+        };
+        let width = self.width();
+        let below_top = self.offset > 0 && self.row_start(index) >= self.top();
+        let before = self.messages[index].rows(index, width).len();
+        let message = &mut self.messages[index];
+        if let Some(fold) = &mut message.fold {
+            fold.outcome = Some(outcome);
+        }
+        message.refold();
+        let after = self.messages[index].rows(index, width).len();
+        if below_top {
+            self.offset = (self.offset + after).saturating_sub(before);
+        }
+        self.offset = self.offset.min(self.max_offset());
+        self.research();
+        true
+    }
+
+    /// `change` made, the view kept on what it showed: the row at its top
+    /// stays there, or where that row is folded away, its message's first.
+    fn keep_view(&mut self, change: impl FnOnce(&mut Self)) {
+        let width = self.width();
+        let anchor = self
+            .rows(width)
+            .get(self.top())
+            .map(|row| (row.message, row.line, row.start));
+        change(self);
+        if let Some((message, line, start)) = anchor {
+            let rows = self.rows(width);
+            let at = rows
+                .iter()
+                .position(|row| row.message == message && row.line == line && row.start == start)
+                .or_else(|| rows.iter().position(|row| row.message == message));
+            if let Some(at) = at {
+                self.offset = rows.len().saturating_sub(self.height() + at);
+            }
+        }
+        self.offset = self.offset.min(self.max_offset());
+        if self.offset == 0 {
+            self.new_below = 0;
+        }
+        self.research();
+    }
+
+    /// The tool call at `index` opened, or folded, as `open` says; `false`
+    /// for a message that is no call.
+    fn set_open(&mut self, index: usize, open: bool) -> bool {
+        let Some(message) = self.messages.get_mut(index) else {
+            return false;
+        };
+        let Some(fold) = &mut message.fold else {
+            return false;
+        };
+        if fold.open != open {
+            fold.open = open;
+            message.refold();
+        }
+        true
+    }
+
+    /// The tool call at `index` opened where it is folded, folded where it
+    /// is open, its head kept where it stood.
+    pub(crate) fn toggle_call(&mut self, index: usize) -> bool {
+        let Some(open) = self
+            .messages
+            .get(index)
+            .and_then(|message| message.fold.as_ref())
+            .map(|fold| !fold.open)
+        else {
+            return false;
+        };
+        self.keep_view(|state| {
+            state.set_open(index, open);
+        });
+        true
+    }
+
+    /// Ctrl-O: every tool call opened, or every one folded, and each call
+    /// after it arriving the same way.
+    fn toggle_calls(&mut self) {
+        let open = !self.calls_open;
+        self.calls_open = open;
+        self.keep_view(|state| {
+            for index in 0..state.messages.len() {
+                state.set_open(index, open);
+            }
+        });
+        self.say(if open {
+            "every tool call opened; Ctrl-O folds them".to_owned()
+        } else {
+            "every tool call folded; Ctrl-O opens them".to_owned()
+        });
     }
 
     /// Remove the streaming blocks `which` names, keeping the selection
@@ -970,6 +1231,7 @@ impl ClientState {
                 }
             }
             Action::Questions => self.open_questions(),
+            Action::ToggleCalls => self.toggle_calls(),
             Action::PanelUp => self.panel_move(false),
             Action::PanelDown => self.panel_move(true),
             Action::PanelEnter => return self.panel_enter(),
@@ -1026,7 +1288,8 @@ impl ClientState {
             | Action::PreviousMatch
             | Action::CopySelected
             | Action::CopyAnswer
-            | Action::OpenChange => return self.reading(action),
+            | Action::OpenChange
+            | Action::ToggleCall => return self.reading(action),
         }
         Vec::new()
     }
@@ -1416,7 +1679,7 @@ impl ClientState {
             .selected
             .and_then(|selected| self.messages.get(selected))
             .or_else(|| self.latest_answer())
-            .map(|message| message.text.clone());
+            .map(Message::copied);
         if text.is_none() {
             self.say("nothing to copy: select a message, or wait for an answer".to_owned());
         }
@@ -1464,10 +1727,18 @@ impl ClientState {
             Action::PreviousMatch => self.walk_matches(false),
             Action::CopySelected => {
                 if let Some(message) = self.selected.and_then(|s| self.messages.get(s)) {
-                    let text = message.text.clone();
+                    let text = message.copied();
                     return vec![self.copy(text)];
                 }
                 self.say("select a message to copy it: Up and Down".to_owned());
+            }
+            Action::ToggleCall => {
+                let selected = self.selected;
+                if !selected.is_some_and(|index| self.toggle_call(index)) {
+                    self.say(
+                        "select a tool call to open it: Up and Down, or click its line".to_owned(),
+                    );
+                }
             }
             Action::CopyAnswer => match self.latest_answer().map(|m| m.text.clone()) {
                 Some(text) => return vec![self.copy(text)],
@@ -1573,12 +1844,23 @@ impl ClientState {
         }
     }
 
+    /// The current match shown, a folded call holding it beneath its head
+    /// opened.
     fn reveal_match(&mut self) {
         let found = self
             .search
             .as_ref()
             .and_then(|search| search.current.and_then(|i| search.matches.get(i).copied()));
         if let Some(found) = found {
+            let folded = self.messages[found.message]
+                .fold
+                .as_ref()
+                .is_some_and(|fold| !fold.open);
+            if folded && found.line > 0 {
+                self.keep_view(|state| {
+                    state.set_open(found.message, true);
+                });
+            }
             self.reveal(found.message, Some((found.line, found.start)));
         }
     }
@@ -1592,14 +1874,23 @@ impl ClientState {
             && let Some(panel) = self.panel_area()
             && panel.contains(at)
         {
-            // Its first row is its title's, beside the transcript or over it.
+            // Its first row is its title's, beside the transcript or over
+            // it, which folds it.
             return match usize::from(mouse.row - panel.y).checked_sub(1) {
                 Some(row) => self.panel_click(row),
                 None => {
-                    self.focus = Focus::Panel;
+                    self.panel_fold();
                     Vec::new()
                 }
             };
+        }
+        // Folded, its line opens it.
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+            && let Some((bar, _)) = self.panel_bar()
+            && bar.contains(at)
+        {
+            self.open_questions();
+            return Vec::new();
         }
         match mouse.kind {
             MouseEventKind::ScrollUp if areas.transcript.contains(at) => self.scroll_up(WHEEL_ROWS),
@@ -1615,6 +1906,11 @@ impl ClientState {
                     let index = top + usize::from(mouse.row - areas.transcript.y);
                     if let Some(row) = rows.get(index) {
                         self.selected = Some(row.message);
+                        // A call's head, its arrow among it, opens or
+                        // folds it.
+                        if row.line == 0 {
+                            self.toggle_call(row.message);
+                        }
                     }
                 } else if areas.input.contains(at) {
                     self.focus = Focus::Input;

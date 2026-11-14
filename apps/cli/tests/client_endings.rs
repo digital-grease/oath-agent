@@ -71,7 +71,7 @@ fn the_title_says_waiting_then_finished_and_the_bell_rings_for_each() {
     terminal.wait_for(TITLE_PUSHED, 1);
     terminal.wait_for(b"first", 1);
     terminal.type_in(b"build it\r");
-    terminal.wait_for(b"waiting;", 1);
+    terminal.wait_for(b"question waiting", 1);
     terminal.wait_for(b" waiting\x07", 1);
     let before = terminal.seen();
     assert!(count(&before, TITLE) > 0, "{}", terminal.text());

@@ -16,9 +16,12 @@ From the top:
 - **The transcript**: everything the client has shown since it opened, a
   recap of the session's last exchange first. Your prompts start with
   `>`, the agent's answers with `<`, and an answer is drawn as it streams.
-- **The questions panel**, on the transcript's right when the terminal is
-  at least 120 columns wide; narrower, a box over the transcript's foot
-  while a question waits (see Questions and answers below).
+  Each tool call is one line saying what it did and what it came to,
+  folded until you open it (see Reading the transcript below).
+- **The questions panel**, folded to a line at the transcript's foot while
+  a question waits, until you open it: then on the transcript's right when
+  the terminal is at least 120 columns wide, and narrower, a box over the
+  transcript's foot (see Questions and answers below).
 - **The input box**, where you type a prompt or a `:` command.
 - **The status bar**: the session's short id and its folder; the turn's
   state, one of idle, running (for how long, and on what model), retrying
@@ -78,12 +81,15 @@ Every command is in the table under Commands below.
 
 Every question the session waits on you for, an approval, a question its
 agent asked you or a sign-in to an MCP server, is listed in the questions
-panel, oldest first, the selected one opened. A question arriving never
-takes the focus from the input box: the panel shows it, the status bar
-counts it, and you move to it with Tab, Ctrl-Q or a click. On a terminal
-narrower than 120 columns the panel opens over the transcript's foot when a
-question arrives and closes when none waits; Esc closes it and Ctrl-Q
-opens it again.
+panel, oldest first, the selected one opened. The panel is folded until you
+open it, so the transcript has the whole width: while a question waits, a
+line at the transcript's foot says how many, the status bar counts them,
+and the transcript shows each as it arrives. A question arriving never
+opens the panel or takes the focus from the input box. Ctrl-Q or a click
+on that line opens it and moves you to it, beside the transcript on a
+terminal at least 120 columns wide and over its foot on a narrower one.
+Esc, Ctrl-Q again or a click on its title folds it, and it folds once
+none waits.
 
 An approval is shown with each answer it offers and what that answer would
 allow, before you choose it:
@@ -210,7 +216,9 @@ back to the input box.
 | `y` | the transcript | copy the selected message |
 | `Y` | the transcript | copy the latest answer |
 | `o` | the transcript | open the file the selected tool call changed in your editor, at its line |
-| Ctrl-Q | everywhere | open the questions panel and move to it; a question arriving never takes the focus |
+| Enter, Space | the transcript | open the selected tool call to show all it returned, or fold it to its line; a click on its line does the same |
+| Ctrl-O | everywhere | open every tool call, or fold every one; the calls after it arrive the same way |
+| Ctrl-Q | everywhere | open the questions panel and move to it; again, fold it; a question arriving never opens it or takes the focus |
 | Up | the panel | the question or answer above |
 | Down | the panel | the question or answer below |
 | Enter | the panel | on an answer, give it; on an approval, show all its call sends; on a question, answer it in the input box; on a sign-in, sign in |
@@ -285,13 +293,33 @@ call failed: rate limit`), so a retry is never mistaken for an answer. The
 transcript shows only what it can say in words; `:verbose` shows every
 event raw as well. The line shell prints the same lines.
 
+Each tool call is one line, folded: what it did, then what it came to,
+`running` until it ends, and how many lines it returned. One that failed
+is drawn as an error.
+
+```text
+  ▸ ran cargo test: cargo exited 101; 0 bytes stdout, 2104 bytes stderr (14 lines)
+  ▸ edited src/inventory.py:31: patched src/inventory.py (1 changed range(s)); new hash 3f9a0c…
+  ▸ searched for "def restock" in src: 2 hit(s) across 14 file(s) (3 lines)
+```
+
+Enter or Space on a selected call, or a click on its line, opens it to
+show all it returned beneath, its line kept where it was; again, it folds.
+Ctrl-O opens every call, and the calls after it arrive open; again, it
+folds them all. `y` copies a call whole, folded or not. The line shell
+prints the same line for each call where it printed the tool's name, and
+all it returned beneath, as before.
+
 A search ignores case unless it holds a capital. Its matches are
-highlighted, and the status bar counts them.
+highlighted, and the status bar counts them. It finds what a folded call
+returned too, and opens the call to show the match.
 
 ## The mouse
 
 While the client takes the mouse, the wheel scrolls the transcript under
-it, and a click focuses the pane under it or selects the message there.
+it, and a click focuses the pane under it or selects the message there. A
+click on a tool call's line opens or folds it, and one on the questions
+panel's line or its title opens or folds the panel.
 
 ## Copying
 

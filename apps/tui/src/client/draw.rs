@@ -26,6 +26,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &ClientState) {
     }
     transcript(frame, state, areas.transcript);
     held(frame, state, areas.transcript);
+    folded_panel(frame, state);
     if let Some(area) = state.panel_area() {
         panel(frame, state, area, areas.panel.is_some());
     }
@@ -66,6 +67,19 @@ fn kind_style(state: &ClientState, kind: Kind) -> Style {
     }
 }
 
+/// How a row of a tool call's block is drawn: its head as a call's, red
+/// where the call failed, and what it returned beneath as plain text;
+/// `None` for a message that is no call.
+fn call_style(state: &ClientState, message: &super::state::Message, line: usize) -> Option<Style> {
+    let fold = message.fold.as_ref()?;
+    Some(match (line, fold.failed()) {
+        (0, true) if state.look.color => Style::new().fg(Color::Red),
+        (0, true) => Style::new().add_modifier(Modifier::BOLD),
+        (0, false) => kind_style(state, Kind::Tool),
+        _ => Style::new(),
+    })
+}
+
 /// The style of a search's match, the current one bolder.
 fn match_style(state: &ClientState, current: bool) -> Style {
     let style = if state.look.color {
@@ -96,8 +110,9 @@ fn transcript(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
     let lines: Vec<Line<'_>> = rows
         .iter()
         .map(|row| {
-            let kind = state.messages[row.message].kind;
-            let mut base = kind_style(state, kind);
+            let message = &state.messages[row.message];
+            let mut base = call_style(state, message, row.line)
+                .unwrap_or_else(|| kind_style(state, message.kind));
             if state.selected == Some(row.message) && state.focus == Focus::Transcript {
                 base = base.add_modifier(Modifier::REVERSED);
             }
@@ -157,11 +172,10 @@ fn transcript(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
 /// panel has the focus.
 fn panel(frame: &mut Frame<'_>, state: &ClientState, area: Rect, beside: bool) {
     let count = state.questions.items.len();
-    let title = if count == 0 {
-        " questions ".to_owned()
-    } else {
-        format!(" questions: {count} waiting; Tab or Ctrl-Q ")
-    };
+    let title = format!(
+        " {} questions: {count} waiting; Esc folds ",
+        super::state::OPENED
+    );
     let block = if beside {
         Block::new().borders(Borders::LEFT)
     } else {
@@ -198,6 +212,21 @@ fn panel(frame: &mut Frame<'_>, state: &ClientState, area: Rect, beside: bool) {
         frame.render_widget(Clear, area);
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The questions panel folded to its line, at the transcript's foot, while
+/// a question waits.
+fn folded_panel(frame: &mut Frame<'_>, state: &ClientState) {
+    let Some((at, text)) = state.panel_bar() else {
+        return;
+    };
+    frame.render_widget(Clear, at);
+    let style = if state.look.color {
+        Style::new().fg(Color::Black).bg(Color::Yellow)
+    } else {
+        Style::new().add_modifier(Modifier::REVERSED)
+    };
+    frame.render_widget(Paragraph::new(text).style(style), at);
 }
 
 /// The prompt held while a question waits, on the transcript's last row,
