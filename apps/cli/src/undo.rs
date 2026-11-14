@@ -457,7 +457,9 @@ mod tests {
         assert_eq!(shell_word("it's"), "'it'\\''s'");
         assert_eq!(shell_word(""), "''");
         assert_eq!(shell_word("$(rm -rf ~)"), "'$(rm -rf ~)'");
+        // Its escapes' backslashes outside the quotes, where every shell,
+        // `fish` among them, reads `\\` as one (`oath_core::text`'s tests).
         let revealed = oath_core::text::reveal("a\u{202E}b\nc");
-        assert_eq!(shell_word(&revealed), "'a\\u{202E}b\\nc'");
+        assert_eq!(shell_word(&revealed), "'a'\\\\'u{202E}b'\\\\'nc'");
     }
 }

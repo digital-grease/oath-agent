@@ -22,6 +22,18 @@ runs:
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
         bwrap --version
 
+    # The shells a command printed for a person to run is quoted for
+    # (`oath_core::text::shell_word`): its test runs the words it quotes
+    # through sh, bash, zsh and fish, and fails rather than skips without
+    # one, since fish reads a backslash in single quotes as the others do
+    # not.
+    - name: Install the shells a printed command is quoted for
+      shell: bash
+      run: |
+        sudo apt-get install -y zsh fish
+        zsh --version
+        fish --version
+
     # Every sandbox runs in a cgroup of its own, in a subtree the host is
     # delegated: on a desktop, a transient scope the systemd user manager makes
     # for each test process when it asks over the user's session bus. A job runs

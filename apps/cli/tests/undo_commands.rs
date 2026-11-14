@@ -313,7 +313,9 @@ fn a_stale_plan_is_refused_and_yes_makes_the_plan_printed() {
         "undo --leave",
     );
     assert!(!named.contains('\u{202E}'), "{named}");
-    assert!(named.contains("'evil\\u{202E}dm.txt'"), "{named}");
+    // The escape's backslash outside the quotes, as every shell, `fish`
+    // among them, reads it (`oath_core::text::shell_word`).
+    assert!(named.contains("'evil'\\\\'u{202E}dm.txt'"), "{named}");
     std::fs::write(dir.join("repo/made.txt"), "the person's edit\n").unwrap();
     let stale = as_printed(dir, &command);
     assert!(!stale.status.success(), "{}", said(&stale));

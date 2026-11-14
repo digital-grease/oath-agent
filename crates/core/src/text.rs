@@ -102,13 +102,19 @@ pub fn reveal(text: &str) -> Cow<'_, str> {
 }
 
 /// `word` as a shell reads it, for a command printed for a person to run:
-/// as it is when it holds only what no shell treats specially, single-quoted
-/// otherwise, a quote in it closed, escaped and reopened, which `sh`, `bash`,
-/// `zsh` and `fish` all read as the word. Reveal `word` first ([`reveal`]),
-/// so what is printed hides nothing.
+/// as it is when it holds only what no shell treats specially and does not
+/// begin with `=`, which `zsh` expands to a command's path; otherwise
+/// single-quoted, each quote and each backslash in it written outside the
+/// quotes, as `\'` and `\\`. `sh`, `bash`, `zsh` and `fish` all read that as
+/// the word. A backslash is never put inside the quotes: `fish` alone reads
+/// `\'` and `\\` there as escapes, so a word holding `\'` quoted the usual
+/// POSIX way would close `fish`'s quote early, and what followed would run,
+/// a name a folder or a file was given becoming a command. Reveal `word`
+/// first ([`reveal`]), so what is printed hides nothing.
 #[must_use]
 pub fn shell_word(word: &str) -> String {
     if !word.is_empty()
+        && !word.starts_with('=')
         && word.chars().all(|c| {
             c.is_ascii_alphanumeric()
                 || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | ',' | '+')
@@ -116,7 +122,29 @@ pub fn shell_word(word: &str) -> String {
     {
         return word.to_owned();
     }
-    format!("'{}'", word.replace('\'', "'\\''"))
+    let mut quoted = String::with_capacity(word.len() + 2);
+    let mut run = String::new();
+    let close = |quoted: &mut String, run: &mut String| {
+        quoted.push('\'');
+        quoted.push_str(run);
+        quoted.push('\'');
+        run.clear();
+    };
+    for c in word.chars() {
+        if matches!(c, '\'' | '\\') {
+            if !run.is_empty() {
+                close(&mut quoted, &mut run);
+            }
+            quoted.push('\\');
+            quoted.push(c);
+        } else {
+            run.push(c);
+        }
+    }
+    if !run.is_empty() || quoted.is_empty() {
+        close(&mut quoted, &mut run);
+    }
+    quoted
 }
 
 /// `text` as [`reveal`] shows it, but its line feeds and tabs kept, for text
@@ -374,6 +402,96 @@ pub fn difference_lines(before: &str, after: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Words a shell could read as other than they are: quotes, a
+    /// backslash before a quote, which `fish` reads as an escape inside
+    /// single quotes where the others do not, substitutions, globs,
+    /// braces, `zsh`'s `=` expansion, and a separator.
+    const HOSTILE_WORDS: &[&str] = &[
+        "\\'; echo INJECTED; #",
+        "it's",
+        "a\\b",
+        "a\\\\b",
+        "a\\",
+        "\\",
+        "'",
+        "''",
+        "x'\\''y",
+        "\\'\\'",
+        "a b\\'c",
+        "$(echo INJECTED)",
+        "`echo INJECTED`",
+        ";echo INJECTED",
+        "my notes.txt",
+        "=ls",
+        "{a,b}",
+        "~/x",
+        "*",
+        "$HOME",
+        "%self",
+        "#c",
+        " ",
+        "",
+        "src/lib.rs",
+    ];
+
+    // The automated review of 2026-11-14: a word holding `\'` quoted the
+    // POSIX way, `'…'\''…'`, closes `fish`'s quote early, and what follows
+    // runs. Each word is printed by `sh`, `bash`, `zsh` and `fish` exactly as
+    // it is, and nothing it holds runs. Each shell must be installed, as CI's
+    // test host installs them: the test fails rather than skips without
+    // one, since the shell left out could be the one that differs.
+    #[test]
+    fn every_shell_reads_a_quoted_word_as_the_word_and_runs_nothing_of_it() {
+        for shell in ["sh", "bash", "zsh", "fish"] {
+            for word in HOSTILE_WORDS {
+                let line = format!("printf '[%s]' {}", shell_word(word));
+                let ran = std::process::Command::new(shell)
+                    .arg("-c")
+                    .arg(&line)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", "/nonexistent")
+                    .output()
+                    .unwrap_or_else(|e| panic!("{shell} is installed: {e}"));
+                let printed = String::from_utf8_lossy(&ran.stdout);
+                assert_eq!(printed, format!("[{word}]"), "{shell} reading {line}");
+                assert!(!printed.contains("INJECTED") || word.contains("INJECTED"));
+            }
+        }
+    }
+
+    // What makes it so: no backslash and no quote is ever inside the
+    // quotes, and a word needing none is printed as it is.
+    #[test]
+    fn a_quoted_word_holds_no_backslash_or_quote_inside_its_quotes() {
+        assert_eq!(shell_word("src/lib.rs"), "src/lib.rs");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word("a\\'b"), "'a'\\\\\\''b'");
+        assert_eq!(shell_word("=ls"), "'=ls'");
+        assert_eq!(shell_word(""), "''");
+        for word in HOSTILE_WORDS {
+            let quoted = shell_word(word);
+            let mut inside = false;
+            let mut escaped = false;
+            for c in quoted.chars() {
+                if inside {
+                    assert!(c != '\\', "a backslash inside the quotes of {quoted}");
+                    if c == '\'' {
+                        inside = false;
+                    }
+                } else if escaped {
+                    assert!(matches!(c, '\'' | '\\'), "{quoted}");
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '\'' {
+                    inside = true;
+                }
+            }
+            assert!(!inside && !escaped, "{quoted} ends inside a quote");
+        }
+    }
 
     /// Set, written out apart from the table, so a range left out of the table
     /// is a range this test still asks about.

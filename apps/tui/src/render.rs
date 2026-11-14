@@ -2304,7 +2304,9 @@ mod tests {
             "{both}"
         );
         let hidden = untrusted_line(&["AGENTS.md".to_owned()], Some("/tmp/a\u{202E}b"));
-        assert!(hidden.contains("'/tmp/a\\u{202E}b'"), "{hidden}");
+        // The escape's backslash outside the quotes, as every shell, `fish`
+        // among them, reads it.
+        assert!(hidden.contains("'/tmp/a'\\\\'u{202E}b'"), "{hidden}");
         assert!(
             untrusted_line(&["AGENTS.md".to_owned()], None).contains("`oath workspace trust .`")
         );
