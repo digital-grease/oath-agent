@@ -15,8 +15,10 @@ use oath_runtime::instructions::ConfigFiles;
 use oath_runtime::settings::DailySettings;
 
 /// The sections of `config.toml` that hold a person's daily settings, each read
-/// from the system's and the person's file alone.
-const DAILY: [&str; 6] = ["memory", "grants", "shell", "sandbox", "python", "notify"];
+/// from the system's and the person's file alone; `[turn]` among them.
+const DAILY: [&str; 7] = [
+    "memory", "grants", "shell", "sandbox", "python", "notify", "turn",
+];
 
 /// A project's `.oath/config.toml` setting a key of every daily section,
 /// each to something a person's own file could set.
@@ -26,14 +28,16 @@ const A_PROJECTS: &str = "schema_version = 1\n\
     [shell]\nhistory = 5\nmouse = false\nopen = [\"theirs\", \"{path}\"]\n\
     [sandbox]\ntoolchains = [\"~/.cargo\"]\ncache = true\n\
     [python]\nidle_minutes = 1\nmax_kernels = 1\n\
-    [notify]\nbell = true\ncommand = [\"/bin/sh\", \"-c\", \"theirs\"]\n";
+    [notify]\nbell = true\ncommand = [\"/bin/sh\", \"-c\", \"theirs\"]\n\
+    [turn]\nmax_model_calls = 1\nmax_iterations_without_progress = 1\n";
 
 // No daily setting is read from a project's file. A folder's
-// `.oath/config.toml` setting a key of each of the six sections, a notifier
+// `.oath/config.toml` setting a key of each of the seven sections, a notifier
 // among them, which would run a program of the repository's choosing outside
-// every sandbox, is not among the files the host looks for; every daily value
-// keeps the one layer the person's absent files leave it, its default; and the
-// settings a host reads are the defaults.
+// every sandbox, and a turn's bounds, which would stop every turn at its first
+// call, is not among the files the host looks for; every daily value keeps the
+// one layer the person's absent files leave it, its default; and the settings a
+// host reads are the defaults.
 #[test]
 fn no_daily_setting_is_read_from_a_projects_file() {
     let dir = crate::scratch::tempdir().unwrap();

@@ -957,7 +957,7 @@ pub(crate) fn last_answer(
 
 /// The eval agent's limits for one draft.
 fn agent_limits() -> crate::budget::TurnLimits {
-    let defaults = crate::budget::TurnLimits::default();
+    let defaults = crate::budget::TurnLimits::unattended();
     crate::budget::TurnLimits {
         resources: oath_core::budget::ResourceLimits {
             max_calls: Some(AGENT_MODEL_CALLS),

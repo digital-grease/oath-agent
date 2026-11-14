@@ -416,7 +416,7 @@ pub(crate) async fn run_proposer(
 }
 
 fn limits() -> crate::budget::TurnLimits {
-    let defaults = crate::budget::TurnLimits::default();
+    let defaults = crate::budget::TurnLimits::unattended();
     crate::budget::TurnLimits {
         resources: oath_core::budget::ResourceLimits {
             max_calls: Some(PROPOSER_MODEL_CALLS),

@@ -265,6 +265,62 @@ async fn a_delegation_without_a_budget_is_given_a_share_of_what_is_left() {
     assert_eq!(given.limits.max_calls, Some(3));
 }
 
+// A root's children are carved from the limits its own turn runs within, the
+// host's now, never those stored with its session. A session begun on a host
+// that bounded a turn to two model calls delegates, on a host that bounds none,
+// after spending three, where carving from what it stored would leave nothing
+// to give; its child, naming no budget, is given a share of no limit, none; and
+// the session's record, and its bounds on children, stay as they were stored.
+#[tokio::test]
+async fn a_roots_children_are_carved_from_the_hosts_limits_now_not_those_its_session_stored() {
+    let lab = Lab::new();
+    let before = lab.host(&[answer("unreached")], |limits| {
+        limits.resources.max_calls = Some(2);
+    });
+    let session_id = before.create_session("carve").await.unwrap();
+    drop(before);
+    let root_budget = || {
+        let reader = lab.db.reader().unwrap();
+        let root = session::get(&reader, session_id)
+            .unwrap()
+            .unwrap()
+            .root_agent_id
+            .unwrap();
+        let id = agent::get_agent(&reader, root)
+            .unwrap()
+            .unwrap()
+            .budget_id
+            .unwrap();
+        budget::get(&reader, id).unwrap().unwrap().limits
+    };
+    let stored = root_budget();
+    assert_eq!(stored.max_calls, Some(2), "stored with the session");
+
+    let read = || call("inspect.file", serde_json::json!({ "path": "src/lib.rs" }));
+    let mut turns = vec![read(), read(), delegate(None), join()];
+    turns.extend(wait_a_moment());
+    turns.push(answer("done"));
+    let after = lab.host(&turns, |limits| {
+        *limits = oath_runtime::budget::TurnLimits::default();
+    });
+    after
+        .prompt(session_id, "delegate", Cancellation::new())
+        .await
+        .unwrap();
+    let children = lab.children(session_id);
+    assert_eq!(children.len(), 1, "admitted past the two calls it stored");
+    let given = budget::get(&lab.db.reader().unwrap(), children[0].budget_id.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(given.limits.max_calls, None, "a share of no limit");
+    assert_eq!(given.limits.max_tool_calls, None);
+    assert_eq!(
+        root_budget(),
+        stored,
+        "the session's record is not rewritten"
+    );
+}
+
 // Siblings that start together reserve against each other, so a sibling whose
 // share is already held by those started before it is capped at nothing, does
 // not start, and ends saying why; the turn is never overrun.

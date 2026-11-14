@@ -401,7 +401,9 @@ pub struct AgentHost {
     clock: Arc<dyn Clock>,
     workspaces: Arc<WorkspaceService>,
     adapters: Vec<Arc<dyn ProviderAdapter>>,
-    default_limits: ResourceLimits,
+    /// A root's limits as the host has them now: its per-turn limits, and
+    /// its bounds on children ([`crate::budget::TurnLimits::root_budget`]).
+    root_limits: ResourceLimits,
     /// The profiles in effect for a root, the built-ins' alone when none.
     profiles: Option<ProfileSource>,
     /// The session's extensions, which a delegation hands a child items; none
@@ -424,8 +426,9 @@ impl std::fmt::Debug for AgentHost {
 
 impl AgentHost {
     /// A host over these stores, storing results in `artifacts`, making views
-    /// with `workspaces`, checking routes against `adapters`, and using
-    /// `default_limits` for a root whose session predates stored budgets.
+    /// with `workspaces`, checking routes against `adapters`, and carving a
+    /// root's children from `root_limits`, the host's limits for a root now,
+    /// whatever its session stored.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -436,7 +439,7 @@ impl AgentHost {
         clock: Arc<dyn Clock>,
         workspaces: Arc<WorkspaceService>,
         adapters: Vec<Arc<dyn ProviderAdapter>>,
-        default_limits: ResourceLimits,
+        root_limits: ResourceLimits,
     ) -> Self {
         Self {
             db,
@@ -446,9 +449,31 @@ impl AgentHost {
             clock,
             workspaces,
             adapters,
-            default_limits,
+            root_limits,
             profiles: None,
             extensions: None,
+        }
+    }
+
+    /// The limits `agent` delegates within, and its children start within:
+    /// `stored`, its budget's, except that a root's per-turn limits are always
+    /// the host's now, since its turn runs within them. So a root's children
+    /// are carved from the limits its own calls are charged against, whether
+    /// `[turn]` changed since its session began or the session was stored
+    /// sixteen model calls, which was lifted: a turn past sixteen calls would
+    /// otherwise have none left to give a child. Its bounds on children stay
+    /// its record's, so a root stored s four; one whose session predates stored
+    /// budgets takes the host's whole. A child's budget is its own allocation,
+    /// and stays it.
+    fn in_force(&self, agent: &AgentInstance, stored: Option<ResourceLimits>) -> ResourceLimits {
+        match (agent.lineage.parent_agent_id, stored) {
+            (Some(_), Some(stored)) => stored,
+            (None, Some(stored)) => ResourceLimits {
+                max_children: stored.max_children,
+                max_concurrency: stored.max_concurrency,
+                ..self.root_limits
+            },
+            (_, None) => self.root_limits,
         }
     }
 
@@ -806,11 +831,13 @@ impl AgentHost {
                 "a child cannot delegate: the deepest a tree grows is {MAX_DEPTH}"
             )));
         }
-        let caller_budget = match caller.budget_id {
-            Some(id) => budget_repo::get(&reader, id)?.map(|b| b.limits),
-            None => None,
-        }
-        .unwrap_or(self.default_limits);
+        let caller_budget = self.in_force(
+            &caller,
+            match caller.budget_id {
+                Some(id) => budget_repo::get(&reader, id)?.map(|b| b.limits),
+                None => None,
+            },
+        );
         let children = task_repo::list_children(&reader, caller_task.id)?;
         let most = caller_budget.max_children.unwrap_or(ROOT_MAX_CHILDREN);
         if children.len() >= most as usize {
@@ -1606,11 +1633,13 @@ impl AgentHost {
         let Some(parent) = agent_repo::get_agent(&reader, parent_id)? else {
             return Ok(limits);
         };
-        let parent_limits = match parent.budget_id {
-            Some(id) => budget_repo::get(&reader, id)?.map(|b| b.limits),
-            None => None,
-        }
-        .unwrap_or(self.default_limits);
+        let parent_limits = self.in_force(
+            &parent,
+            match parent.budget_id {
+                Some(id) => budget_repo::get(&reader, id)?.map(|b| b.limits),
+                None => None,
+            },
+        );
         drop(reader);
         let all = self
             .events

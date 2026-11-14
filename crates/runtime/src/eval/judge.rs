@@ -123,7 +123,7 @@ impl LiveJudge {
             Arc::clone(&db),
             Arc::clone(&clock),
         )?);
-        let mut limits = crate::budget::TurnLimits::default();
+        let mut limits = crate::budget::TurnLimits::unattended();
         limits.resources.max_input_tokens = Some(super::cost::JUDGE_MAX_INPUT_TOKENS);
         limits.resources.max_output_tokens = Some(super::cost::JUDGE_MAX_OUTPUT_TOKENS);
         limits.max_tool_calls = Some(0);

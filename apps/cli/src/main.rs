@@ -4729,6 +4729,9 @@ fn runtime_config(
     config = config.with_toolchain(toolchain_in_effect());
     // The host's kernels' bounds, `[python]`.
     config = config.with_kernel_bounds(files.settings.python.bounds());
+    // The bounds each turn runs within, `[turn]`: no call limit unless it
+    // names one.
+    config = config.with_turn_settings(files.settings.turn.limits());
     // The person's notifier, `[notify]`, which a daemon runs.
     config = config.with_notify(files.settings.notify.clone());
     // The accounts a plan is used through are the host's, and no session

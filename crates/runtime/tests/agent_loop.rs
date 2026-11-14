@@ -64,6 +64,17 @@ impl Harness {
     }
 
     fn configured(script: &str, capabilities: Vec<&str>, limits: TurnLimits) -> Self {
+        Self::limited(script, capabilities, limits, false)
+    }
+
+    /// A harness whose limits are a person's `[turn]` where `from_settings`
+    /// says so, else an embedding's.
+    fn limited(
+        script: &str,
+        capabilities: Vec<&str>,
+        limits: TurnLimits,
+        from_settings: bool,
+    ) -> Self {
         let dir = crate::scratch::tempdir().expect("temp dir");
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
@@ -97,8 +108,12 @@ impl Harness {
         )
         .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(capabilities)
-        .expect("valid capabilities")
-        .with_limits(limits)
+        .expect("valid capabilities");
+        let config = if from_settings {
+            config.with_turn_settings(limits)
+        } else {
+            config.with_limits(limits)
+        }
         // A retry waits nothing here; the chain's timing is its own test's.
         .with_retry_timing(oath_runtime::live::RetryTiming {
             backoff: [std::time::Duration::ZERO; 2],
@@ -1646,6 +1661,49 @@ fn a_runaway_loop_stops_on_its_budget() {
     assert_ne!(outcome.outcome, LoopOutcome::Failed);
     assert_eq!(outcome.model_calls, 3);
     assert!(outcome.failure.unwrap().contains("model calls"));
+}
+
+// A person's turn stopped at a limit their `[turn]` sets says how to go on and
+// which key raises it; one an embedding or an evaluation set says only what
+// stopped it, since no key of the person's changes that.
+#[test]
+fn a_turn_stopped_at_a_persons_limit_says_how_to_go_on_and_which_key_raises_it() {
+    let never_finishes: Vec<serde_json::Value> = (0..6)
+        .map(|i| {
+            tool(
+                &i.to_string(),
+                "inspect.file",
+                serde_json::json!({ "path": "src/lib.rs" }),
+            )
+        })
+        .collect();
+    for from_settings in [true, false] {
+        let h = Harness::limited(
+            &script(&never_finishes),
+            tool_capabilities(),
+            TurnLimits {
+                resources: oath_core::budget::ResourceLimits {
+                    max_calls: Some(2),
+                    ..oath_core::budget::ResourceLimits::default()
+                },
+                ..TurnLimits::default()
+            },
+            from_settings,
+        );
+        let session = open(&h, "loop");
+        let outcome = run(&h, session, "keep going");
+        assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted);
+        let failure = outcome.failure.unwrap();
+        assert!(
+            failure.starts_with("model calls reached its limit of 2 at 2"),
+            "{failure}"
+        );
+        assert_eq!(
+            failure.contains("send another prompt to go on, or raise `[turn] max_model_calls`"),
+            from_settings,
+            "{failure}"
+        );
+    }
 }
 
 #[test]

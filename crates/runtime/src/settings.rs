@@ -1,5 +1,5 @@
 //! A person's daily settings in `config.toml`: `[memory]`, `[grants]`,
-//! `[shell]`, `[sandbox]` and `[python]`.
+//! `[shell]`, `[sandbox]`, `[python]`, `[notify]` and `[turn]` (for `[turn]`).
 //!
 //! ```toml
 //! schema_version = 1
@@ -35,6 +35,11 @@
 //! [notify]
 //! bell = true
 //! command = ["notify-send", "--app-name=oath"]
+//!
+//! [turn]
+//! max_model_calls = 200
+//! max_tool_calls = 800
+//! max_iterations_without_progress = 8
 //! ```
 //!
 //! Each key is a flag's default: the command line's flag overrides it, and
@@ -64,6 +69,13 @@
 //! **`[notify]` is the person's own**: whether the clients ring the terminal's bell, and a program the daemon runs once per question and
 //! once per root turn's end ([`crate::notify`]). Read from the system's and the person's file alone, never a project's: a repository
 //! naming a program the daemon runs would be a repository running code outside every sandbox. A file set aside gives none.
+//!
+//! **`[turn]` bounds what one of the person's turns spends** ([`crate::budget::TurnLimits`]): its model calls and its tool calls, which
+//! nothing bounds where no key does, and how many iterations in a row may change nothing before it is stopped. A child's budget is carved
+//! from it. Read from the system's and the person's file alone, never a project's: a repository could otherwise let a turn spend without
+//! end, or stop every turn at its first call. Like `[grants]`, it fails closed: a file naming `[turn]` that is set aside would drop a
+//! bound the person set, so it refuses the host's start instead ([`crate::instructions::Loaded::refusal`]). Evaluation's turns, which no
+//! person watches, are bounded by their own ([`crate::budget::TurnLimits::unattended`]), never by this.
 
 use oath_core::config_error::{ConfigFault, KeyPath, unknown_keys};
 use serde::Serialize;
@@ -126,6 +138,80 @@ pub const MAX_KERNELS_BOUND: u32 = 64;
 
 /// The keys `[notify]` reads.
 pub const NOTIFY_KEYS: &[&str] = &["bell", "command"];
+
+/// The keys `[turn]` reads.
+pub const TURN_KEYS: &[&str] = &[
+    "max_model_calls",
+    "max_tool_calls",
+    "max_iterations_without_progress",
+];
+
+/// The most model calls, or tool calls, `[turn]` may let one turn make.
+///
+/// **Provisional**: far past any turn a person sits through, so it refuses
+/// only a number no turn could reach, never one a person means.
+pub const MAX_TURN_CALLS: u64 = 1_000_000;
+
+/// The most iterations without progress `[turn]` may let one turn make.
+///
+/// **Provisional**: a thousand repetitions of a step that changes nothing is
+/// as good as none bounding it, which is what a person setting it that high
+/// means; the bound refuses only a number past that.
+pub const MAX_TURN_NO_PROGRESS: u32 = 1_000;
+
+/// `[turn]`'s keys, each absent where a file gives none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnKeys {
+    /// `max_model_calls`.
+    pub max_model_calls: Option<u64>,
+    /// `max_tool_calls`.
+    pub max_tool_calls: Option<u64>,
+    /// `max_iterations_without_progress`.
+    pub max_iterations_without_progress: Option<u32>,
+}
+
+/// `[turn]` in effect: the bounds a turn of the person's runs within.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnSettings {
+    /// The most model calls one turn makes; `None`, by default, for no
+    /// limit.
+    pub max_model_calls: Option<u64>,
+    /// The most tool calls one turn makes; `None`, by default, for no
+    /// limit.
+    pub max_tool_calls: Option<u64>,
+    /// How many iterations in a row may change nothing before the turn is
+    /// stopped.
+    pub max_iterations_without_progress: u32,
+}
+
+impl Default for TurnSettings {
+    fn default() -> Self {
+        let limits = crate::budget::TurnLimits::default();
+        Self {
+            max_model_calls: limits.resources.max_calls,
+            max_tool_calls: limits.max_tool_calls,
+            max_iterations_without_progress: limits
+                .max_no_progress_iterations
+                .unwrap_or(crate::budget::NO_PROGRESS_ITERATIONS),
+        }
+    }
+}
+
+impl TurnSettings {
+    /// The limits a host holds each turn to ([`crate::budget::TurnLimits`]).
+    #[must_use]
+    pub fn limits(&self) -> crate::budget::TurnLimits {
+        let defaults = crate::budget::TurnLimits::default();
+        crate::budget::TurnLimits {
+            resources: oath_core::budget::ResourceLimits {
+                max_calls: self.max_model_calls,
+                ..defaults.resources
+            },
+            max_tool_calls: self.max_tool_calls,
+            max_no_progress_iterations: Some(self.max_iterations_without_progress),
+        }
+    }
+}
 
 /// The most arguments `[notify] command` may list.
 ///
@@ -350,6 +436,8 @@ pub struct DailySettings {
     pub python: PythonSettings,
     /// The bell and the notifier.
     pub notify: NotifySettings,
+    /// The bounds a turn of the person's runs within.
+    pub turn: TurnSettings,
 }
 
 impl Default for DailySettings {
@@ -365,6 +453,7 @@ impl Default for DailySettings {
             sandbox: SandboxSettings::default(),
             python: PythonSettings::default(),
             notify: NotifySettings::default(),
+            turn: TurnSettings::default(),
         }
     }
 }
@@ -499,6 +588,21 @@ impl DailySettings {
         }
         if let Some(kernels) = python.max_kernels {
             self.python.max_kernels = kernels;
+        }
+        self
+    }
+
+    /// These settings with `turn`'s keys over them, key by key.
+    #[must_use]
+    pub fn with_turn(mut self, turn: &TurnKeys) -> Self {
+        if let Some(calls) = turn.max_model_calls {
+            self.turn.max_model_calls = Some(calls);
+        }
+        if let Some(calls) = turn.max_tool_calls {
+            self.turn.max_tool_calls = Some(calls);
+        }
+        if let Some(iterations) = turn.max_iterations_without_progress {
+            self.turn.max_iterations_without_progress = iterations;
         }
         self
     }
@@ -899,6 +1003,47 @@ pub fn parse_python(
     Ok(keys)
 }
 
+/// `[turn]`, its unknown keys added to `notices`.
+///
+/// # Errors
+///
+/// The fault that sets the file aside: a value that is not a whole number,
+/// `max_model_calls` or `max_tool_calls` outside 1 to [`MAX_TURN_CALLS`], or
+/// `max_iterations_without_progress` outside 1 to [`MAX_TURN_NO_PROGRESS`].
+pub fn parse_turn(
+    value: &toml::Value,
+    notices: &mut Vec<ConfigFault>,
+) -> Result<TurnKeys, ConfigFault> {
+    let at = KeyPath::of(&["turn"]);
+    let section = table(value, &at)?;
+    notices.extend(unknown_keys(section, &at, TURN_KEYS));
+    // From one, never zero: a turn allowed no call could do nothing, and a
+    // person who means no limit leaves the key out.
+    let from_one = |key: &str, max: u64| -> Result<Option<u64>, ConfigFault> {
+        let Some(value) = section.get(key) else {
+            return Ok(None);
+        };
+        let here = at.clone().key(key);
+        let n = whole(value, here.clone(), max)?;
+        if n == 0 {
+            return Err(ConfigFault::invalid(
+                here,
+                format!("is a whole number from 1 to {max}; leave it out for no limit"),
+            ));
+        }
+        Ok(Some(n))
+    };
+    Ok(TurnKeys {
+        max_model_calls: from_one("max_model_calls", MAX_TURN_CALLS)?,
+        max_tool_calls: from_one("max_tool_calls", MAX_TURN_CALLS)?,
+        max_iterations_without_progress: from_one(
+            "max_iterations_without_progress",
+            u64::from(MAX_TURN_NO_PROGRESS),
+        )?
+        .map(|n| u32::try_from(n).expect("bounded by MAX_TURN_NO_PROGRESS")),
+    })
+}
+
 /// `[notify]`, its unknown keys added to `notices`.
 ///
 /// # Errors
@@ -946,6 +1091,22 @@ pub fn notify_entries(notify: &NotifyKeys) -> Vec<(&'static str, serde_json::Val
     }
     if let Some(command) = &notify.command {
         out.push(("notify.command", command.clone().into()));
+    }
+    out
+}
+
+/// Each key `turn` gives, by its dotted path, as the inspection shows it.
+#[must_use]
+pub fn turn_entries(turn: &TurnKeys) -> Vec<(&'static str, serde_json::Value)> {
+    let mut out = Vec::new();
+    if let Some(calls) = turn.max_model_calls {
+        out.push(("turn.max_model_calls", calls.into()));
+    }
+    if let Some(calls) = turn.max_tool_calls {
+        out.push(("turn.max_tool_calls", calls.into()));
+    }
+    if let Some(iterations) = turn.max_iterations_without_progress {
+        out.push(("turn.max_iterations_without_progress", iterations.into()));
     }
     out
 }
@@ -1071,5 +1232,9 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
             crate::kernels::MAX_LIVE_KERNELS.into(),
         ),
         ("notify.bell", false.into()),
+        (
+            "turn.max_iterations_without_progress",
+            crate::budget::NO_PROGRESS_ITERATIONS.into(),
+        ),
     ]
 }

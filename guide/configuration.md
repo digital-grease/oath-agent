@@ -45,8 +45,9 @@ warning, and the rest of the file is read; a value of the wrong type sets
 the whole file aside with a warning. Where ignoring something could widen
 what an agent may do, the file is refused instead: a `models.toml` or a
 `credentials.toml` with a key oath does not read, a policy file that cannot
-be read, and a `config.toml` naming `[grants]` that would be set aside. The
-same words reach the shell and your editor when a daemon cannot start.
+be read, and a `config.toml` naming `[grants]` or `[turn]` that would be
+set aside. The same words reach the shell and your editor when a daemon
+cannot start.
 
 ```sh
 oath config validate   # every file, changing nothing; non-zero on what a start would refuse
@@ -79,13 +80,23 @@ Yours and the system's, never a project's. Every key is optional.
 | `[python] max_kernels` | `4` | the most kernels a host runs at once, 1 to 64 |
 | `[notify] bell` | `false` | ring the terminal's bell when a question arrives and when the session's main turn ends, never a child agent's ([The shell](shell.md)) |
 | `[notify] command` | none | a program the daemon runs for each question and each end of a turn of the session's main agent, given `waiting` or `finished`, the session's short id and one line |
+| `[turn] max_model_calls`, `max_tool_calls` | none | the most model calls, and tool calls, one turn makes before it stops, 1 to 1,000,000; without them a turn has no limit on either. A child agent's share is carved from what is left |
+| `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000 |
 | `[undo] enabled` | `true` | a restore point before each turn's work |
 | `[undo] keep_turns`, `keep_days` | `50`, `30` | how many turns, and how many days, of restore points each session keeps |
 | `[undo] keep_bytes`, `keep_present_bytes` | `"2GiB"`, `"4GiB"` | how much of a folder's past versions, and of its present content, restore points keep |
 | `[undo] include`, `exclude` | none | globs of what Git ignores to keep anyway, and of what to leave out |
 
-A daemon applies a change to `[sandbox]`, `[python]`, `[memory]` and
-`[notify]` at `oath daemon restart`.
+A daemon applies a change to `[sandbox]`, `[python]`, `[memory]`,
+`[notify]` and `[turn]` at `oath daemon restart`.
+
+A turn stopped at a `[turn]` limit says which one, and its next prompt
+starts a turn of its own. Since a turn has no limit on its calls unless you
+set one, it stops on its own only once its steps keep changing nothing;
+otherwise Ctrl-C on an empty prompt, `:cancel`, or `oath session cancel`
+stops it. Like `[grants]`, a file
+naming `[turn]` that cannot be read stops every start rather than dropping
+the limits it sets.
 
 ## `models.toml`
 

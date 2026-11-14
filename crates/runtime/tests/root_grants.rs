@@ -267,6 +267,9 @@ async fn the_roots_budget_is_one_record_its_instance_and_task_both_name() {
         record.limits.max_concurrency,
         Some(oath_runtime::budget::ROOT_MAX_RUNNING_CHILDREN)
     );
-    assert!(record.limits.max_calls.is_some());
-    assert!(record.limits.max_tool_calls.is_some());
+    // The host's per-turn limits, as it configured them: a watched turn
+    // has no call limit by default.
+    let configured = oath_runtime::budget::TurnLimits::default().root_budget();
+    assert_eq!(record.limits.max_calls, configured.max_calls);
+    assert_eq!(record.limits.max_tool_calls, configured.max_tool_calls);
 }

@@ -472,6 +472,17 @@
 //! ([`restore_points::MeasuredSpan`], hidden, for `oath-bench` alone), each scan saying how many files it read; and a
 //! scan's record placing its state and its change list in one batch at its commit.
 //!
+//! # A turn's limits
+//!
+//! After a person's first real task stopped at provisional sixteen model calls: a turn a person watches has no limit
+//! on its model calls or its tool calls, and is still stopped once [`budget::NO_PROGRESS_ITERATIONS`] iterations in a
+//! row change nothing ([`budget::TurnLimits::default`]). `[turn]` sets each, from the system's and the person's
+//! `config.toml` alone ([`settings::parse_turn`], [`settings::TurnSettings`]), and a host is told it
+//! ([`RuntimeConfig::with_turn_settings`]), so a root turn stopped at one says how to go on and which key raises it
+//! ([`budget::BudgetExhausted::for_person`]); a file naming `[turn]` that is set aside refuses a start, as one naming
+//! `[grants]` does. A root's children are carved from the host's limits now, not those its session stored. A turn no
+//! person watches, evaluation's, keeps the old bounds ([`budget::TurnLimits::unattended`]).
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

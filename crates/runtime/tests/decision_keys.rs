@@ -22,7 +22,7 @@ use oath_runtime::policy_files::{
     CONSTRAINT_KEYS, FILE_KEYS, PolicyDirectories, PolicyLoadReport, RULE_KEYS, load,
 };
 use oath_runtime::settings::{
-    GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SHELL_KEYS,
+    GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SHELL_KEYS, TURN_KEYS,
 };
 use oath_store::repository::policy;
 use oath_store::{Database, DatabaseConfig, EventWriter};
@@ -44,6 +44,9 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("python", false),
             // A program the daemon runs outside every sandbox.
             ("notify", true),
+            // What a turn may spend before it is stopped; a file naming it that
+            // is set aside refuses a start, as one naming `[grants]` does.
+            ("turn", true),
         ],
     ),
     (
@@ -83,6 +86,14 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
     (
         "config.toml [notify]",
         &[("bell", false), ("command", true)],
+    ),
+    (
+        "config.toml [turn]",
+        &[
+            ("max_model_calls", true),
+            ("max_tool_calls", true),
+            ("max_iterations_without_progress", true),
+        ],
     ),
     (
         "config.toml [shell]",
@@ -165,6 +176,7 @@ fn read_keys() -> Vec<(&'static str, &'static [&'static str])> {
         ("config.toml [python]", PYTHON_KEYS),
         ("config.toml [shell]", SHELL_KEYS),
         ("config.toml [notify]", NOTIFY_KEYS),
+        ("config.toml [turn]", TURN_KEYS),
         ("a policy file", FILE_KEYS),
         ("a policy file's [[rule]]", RULE_KEYS),
         ("a rule's constraints", CONSTRAINT_KEYS),
@@ -251,6 +263,38 @@ fn no_configuration_key_allows_more_empty_or_absent_than_today() {
         let memory = config(text).memory;
         assert!(memory.embedding.is_none(), "{text:?}");
         assert!(memory.curator.is_none(), "{text:?}");
+    }
+
+    // A turn's bounds: absent or empty, no call limit and the stop once a turn
+    // repeats itself, never less than that; a zero, which would allow no call,
+    // is refused rather than read as no limit.
+    for text in ["", "[turn]\n"] {
+        let turn = config(text).turn;
+        assert_eq!(
+            turn,
+            oath_runtime::settings::TurnKeys::default(),
+            "{text:?}"
+        );
+        let limits = oath_runtime::settings::DailySettings::default()
+            .with_turn(&turn)
+            .turn
+            .limits();
+        assert_eq!(
+            limits,
+            oath_runtime::budget::TurnLimits::default(),
+            "{text:?}"
+        );
+        assert_eq!(
+            limits.max_no_progress_iterations,
+            Some(oath_runtime::budget::NO_PROGRESS_ITERATIONS),
+            "{text:?}"
+        );
+    }
+    for key in TURN_KEYS {
+        assert!(
+            parse_config_values(&format!("schema_version = 1\n[turn]\n{key} = 0\n")).is_err(),
+            "{key} = 0 is refused"
+        );
     }
 
     // Instruction files: absent, the host's own name alone; empty, the

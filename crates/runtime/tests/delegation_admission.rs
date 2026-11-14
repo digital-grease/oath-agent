@@ -102,7 +102,11 @@ impl Lab {
         )
         .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
         .granting(capabilities)
-        .unwrap();
+        .unwrap()
+        // A turn bounded on its calls, as a person's `[turn]` or an
+        // evaluation bounds one, so a child can ask for more than remains;
+        // a watched turn has no call limit by default.
+        .with_limits(oath_runtime::budget::TurnLimits::unattended());
         if views {
             config = config.with_state_dir(self.dir.path().join("state"));
         }

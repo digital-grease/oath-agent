@@ -483,6 +483,82 @@ fn a_grants_narrowing_is_never_dropped_and_an_empty_list_grants_nothing() {
     assert!(oath_runtime::instructions::load(&files).refusal.is_none());
 }
 
+// A turn has no call limit unless `[turn]` sets one, so a file setting one that
+// is set aside would let the person's turns spend without the bound they wrote.
+// It refuses a start, as a file naming `[grants]` does, and says which table
+// and why; read, its keys are the turn's limits, the person's over the system's
+// key by key.
+#[test]
+fn a_turns_bounds_are_never_dropped_and_are_the_persons_over_the_systems() {
+    let lab = Lab::new();
+    let files = sources(&lab).config;
+    let loaded = oath_runtime::instructions::load(&files);
+    assert_eq!(
+        loaded.settings.turn.limits(),
+        oath_runtime::budget::TurnLimits::default()
+    );
+    lab.write(
+        "system/config.toml",
+        "schema_version = 1\n[turn]\nmax_model_calls = 40\nmax_tool_calls = 100\n",
+    );
+    lab.write(
+        "person/config.toml",
+        "schema_version = 1\n[turn]\nmax_model_calls = 200\nmax_iterations_without_progress = 12\n",
+    );
+    let loaded = oath_runtime::instructions::load(&files);
+    assert!(loaded.refusal.is_none(), "{:?}", loaded.refusal);
+    let limits = loaded.settings.turn.limits();
+    assert_eq!(limits.resources.max_calls, Some(200), "the person's");
+    assert_eq!(
+        limits.max_tool_calls,
+        Some(100),
+        "the system's, which the person's leaves"
+    );
+    assert_eq!(limits.max_no_progress_iterations, Some(12));
+    std::fs::remove_file(lab.dir.path().join("system/config.toml")).unwrap();
+    for refused in [
+        "schema_version = 1\n[turn]\nmax_model_calls = 0\n",
+        "schema_version = 1\n[turn]\nmax_model_calls = \"many\"\n",
+        "schema_version = 1\n[turn]\nmax_tool_calls = 1000001\n",
+        "schema_version = 1\n[turn]\nmax_iterations_without_progress = 1001\n",
+        "schema_version = 1\n[turn]\nmax_model_calls = 50\n[shell]\nmouse = 3\n",
+        "schema_version = 1\n[turn\nmax_model_calls = 50\n",
+    ] {
+        lab.write("person/config.toml", refused);
+        let loaded = oath_runtime::instructions::load(&files);
+        let refusal = loaded
+            .refusal
+            .as_ref()
+            .unwrap_or_else(|| panic!("{refused:?}"));
+        assert!(
+            refusal.message.contains("it names [turn]")
+                && refusal.message.contains("would drop the bounds it holds"),
+            "{refused:?}: {}",
+            refusal.message
+        );
+        let inspection = inspect(
+            &sources(&lab),
+            &Overrides::default(),
+            HostDirectories::default(),
+        );
+        assert!(inspection.refuses_start(), "{refused:?}");
+    }
+    // A file naming both says `[grants]`, the one it would widen authority by.
+    lab.write(
+        "person/config.toml",
+        "schema_version = 1\n[grants]\ndefault = []\n[turn]\nmax_model_calls = 50\n[shell]\nmouse = 3\n",
+    );
+    let loaded = oath_runtime::instructions::load(&files);
+    assert!(
+        loaded
+            .refusal
+            .as_ref()
+            .is_some_and(|r| r.message.contains("it names [grants]")),
+        "{:?}",
+        loaded.refusal
+    );
+}
+
 // The daily settings come from the system's and the person's `config.toml`,
 // never a project's: a folder's `.oath/config.toml` naming a curator, an
 // embedding source and grants is not read.

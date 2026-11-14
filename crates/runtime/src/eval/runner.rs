@@ -1243,9 +1243,11 @@ fn effects_authorized(variant: &HarnessVariant, records: &SourceRecords) -> Hard
 }
 
 /// The limits every turn of a case's run is held. A limit the case leaves unset
-/// is the runtime's default.
+/// is the runtime's for a turn no person watches ([`TurnLimits::unattended`]),
+/// never a watched turn's, which bounds no calls: nobody is there to stop a
+/// case's run.
 fn limits(budgets: &oath_telemetry::eval::CaseBudgets) -> TurnLimits {
-    let defaults = TurnLimits::default();
+    let defaults = TurnLimits::unattended();
     let or = |set: Option<u64>, default: Option<u64>| set.or(default);
     TurnLimits {
         resources: ResourceLimits {

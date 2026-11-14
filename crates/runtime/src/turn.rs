@@ -267,6 +267,10 @@ pub(crate) struct TurnRunner<'a> {
     pub(crate) estimator: &'a dyn TokenEstimator,
     pub(crate) system_policy: &'a str,
     pub(crate) limits: TurnLimits,
+    /// Whether `limits` are a person's `[turn]`, so a root turn stopped at
+    /// one says how to go on and which key raises it
+    /// ([`BudgetExhausted::for_person`]); a child's are its allocation.
+    pub(crate) limits_from_settings: bool,
     pub(crate) cancellation: Cancellation,
     /// Where a call that needs a principal's answer raises its question.
     pub(crate) approvals: &'a oath_execution::ApprovalDesk,
@@ -790,9 +794,16 @@ impl TurnRunner<'_> {
         let mut provider_attempts = Vec::new();
         let (outcome, failure) = match stop {
             Ok(outcome) => (outcome, None),
-            Err(StopReason::Budget(exhausted)) => {
-                (exhausted.outcome(), Some(exhausted.to_string()))
-            }
+            Err(StopReason::Budget(exhausted)) => (
+                exhausted.outcome(),
+                Some(
+                    if self.limits_from_settings && handle.agent_id == handle.root_agent_id {
+                        exhausted.for_person()
+                    } else {
+                        exhausted.to_string()
+                    },
+                ),
+            ),
             Err(StopReason::PolicyBlocked(detail)) => (LoopOutcome::PolicyBlocked, Some(detail)),
             Err(StopReason::Failed(detail)) => (LoopOutcome::Failed, Some(detail)),
             Err(StopReason::Provider { detail, attempts }) => {

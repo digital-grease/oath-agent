@@ -84,7 +84,7 @@ pub struct InspectedFile {
     pub reasons: Vec<ConfigError>,
     /// Whether what it holds refuses a host's start: a `models.toml` or a
     /// policy file that does not read, or a `config.toml` set aside that
-    /// names `[grants]`.
+    /// names `[grants]` or `[turn]`.
     pub refuses_start: bool,
     /// Its digest, of its bytes, where they could be read.
     pub digest: Option<String>,
@@ -235,7 +235,7 @@ pub fn inspect(
 }
 
 /// Each `config.toml`, its notices its warnings and a refusal of a file
-/// that names `[grants]` its refusal of a start.
+/// that names `[grants]` or `[turn]` its refusal of a start.
 fn config_files(loaded: &crate::instructions::Loaded) -> Vec<InspectedFile> {
     loaded
         .files

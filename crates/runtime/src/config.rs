@@ -179,6 +179,11 @@ pub struct RuntimeConfig {
     pub system_policy: String,
     /// The bounds one turn runs under.
     pub limits: TurnLimits,
+    /// Whether [`RuntimeConfig::limits`] are a person's `[turn]`, so a root
+    /// turn stopped at one names the key that raises it
+    /// ([`crate::budget::BudgetExhausted::for_person`]); `false` for limits
+    /// an embedding or an evaluation sets, which no key of theirs changes.
+    pub limits_from_settings: bool,
     /// The floor of free space on the disk holding the store, below which
     /// a new turn is refused and a running one ends at its next iteration: the
     /// host's by default, read by `statvfs`.
@@ -356,6 +361,7 @@ impl RuntimeConfig {
             granted_capabilities: Vec::new(),
             system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
             limits: TurnLimits::default(),
+            limits_from_settings: false,
             disk_floor: crate::disk::DiskFloor::host(),
             policy_directories: crate::policy_files::PolicyDirectories::none(),
             extension_directories: oath_extensions::ExtensionDirectories::none(),
@@ -738,6 +744,18 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn with_limits(mut self, limits: TurnLimits) -> Self {
         self.limits = limits;
+        self.limits_from_settings = false;
+        self
+    }
+
+    /// Replace the per-turn limits with a person's `[turn]`
+    /// ([`crate::settings::TurnSettings::limits`]): as
+    /// [`RuntimeConfig::with_limits`], and a root turn stopped at one of them
+    /// says which key raises it.
+    #[must_use]
+    pub const fn with_turn_settings(mut self, limits: TurnLimits) -> Self {
+        self.limits = limits;
+        self.limits_from_settings = true;
         self
     }
 }

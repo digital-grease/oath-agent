@@ -246,20 +246,22 @@ pub struct Loaded {
     /// report (unknown keys warn).
     pub notices: Vec<ConfigError>,
     /// Why no host may start on these files: a file set aside whole that
-    /// names `[grants]`, whose narrowing setting it aside would drop
-    /// ([`crate::settings`]). `None` when a host may start.
+    /// names `[grants]` or `[turn]`, whose narrowing or bounds setting it
+    /// aside would drop ([`crate::settings`]). `None` when a host may start.
     pub refusal: Option<ConfigError>,
 }
 
 /// The names `files` give: the person's list when their file gives one,
 /// else the system's, else `AGENTS.md` alone (an ordinary value the more
 /// specific layer gives); and `[undo]`, `[memory]`, `[grants]`, `[shell]`,
-/// `[sandbox]` and `[python]`, each of their keys the person's where their file
-/// gives it, else the system's, else its default. A project's `config.toml` is
-/// never read for any of them: a repository neither names the files that
-/// instruct an agent, narrows what a person's undo keeps, names a source memory
-/// is sent to or the grants a session starts with, nor bounds the host's
-/// kernels. A file set aside whole gives nothing.
+/// `[sandbox]`, `[python]`, `[notify]` and `[turn]`, each of their keys the
+/// person's where their file gives it, else the system's, else its default. A
+/// project's `config.toml` is never read for any of them: a repository neither
+/// names the files that instruct an agent, narrows what a person's undo keeps,
+/// names a source memory is sent to or the grants a session starts with, bounds
+/// the host's kernels, nor bounds what a turn spends. A file set aside whole
+/// gives nothing, and one naming `[grants]` or `[turn]` refuses every start,
+/// since setting it aside would drop what it narrows.
 #[must_use]
 pub fn load(files: &ConfigFiles) -> Loaded {
     let mut out = Loaded::default();
@@ -277,15 +279,18 @@ pub fn load(files: &ConfigFiles) -> Loaded {
                     .with(&values.memory, &values.grants, &values.shell)
                     .with_sandbox(&values.sandbox)
                     .with_python(&values.python)
-                    .with_notify(&values.notify);
+                    .with_notify(&values.notify)
+                    .with_turn(&values.turn);
             }
             FileState::SetAside { error, .. } => {
                 out.notices.push(error.clone());
-                if out.refusal.is_none() && names_grants(path) {
+                if out.refusal.is_none()
+                    && let Some((table, held)) = names_narrowing(path)
+                {
                     out.refusal = Some(ConfigError {
                         message: format!(
-                            "{}; it names [grants], so no host starts until it is fixed, \
-                             since setting it aside would drop the narrowing it holds",
+                            "{}; it names [{table}], so no host starts until it is fixed, \
+                             since setting it aside would drop the {held} it holds",
                             error.message
                         ),
                         ..error.clone()
@@ -303,19 +308,26 @@ pub fn load(files: &ConfigFiles) -> Loaded {
     out
 }
 
-/// Whether the file at `path`, set aside, names `[grants]`: its table's
-/// key, or for a text that is not TOML, a line that begins with one.
-fn names_grants(path: &Path) -> bool {
-    let Ok(text) = read_bounded(path) else {
-        return false;
-    };
-    match toml::from_str::<toml::Table>(&text) {
-        Ok(table) => table.contains_key("grants"),
-        Err(_) => text.lines().any(|line| {
+/// The tables a file set aside cannot be ignored for, since what each holds
+/// only narrows, and what it narrows: `[grants]`'s narrowing of what a
+/// session is granted, and `[turn]`'s bounds on what a turn spends, which
+/// no limit replaces where it is set aside.
+const NARROWING_TABLES: [(&str, &str); 2] = [("grants", "narrowing"), ("turn", "bounds")];
+
+/// Which narrowing table the file at `path`, set aside, names, and what it
+/// holds: its table's key, or for a text that is not TOML, a line that
+/// begins with one; the first, in [`NARROWING_TABLES`]'s order, of those it
+/// names.
+fn names_narrowing(path: &Path) -> Option<(&'static str, &'static str)> {
+    let text = read_bounded(path).ok()?;
+    let table = toml::from_str::<toml::Table>(&text).ok();
+    NARROWING_TABLES.into_iter().find(|(name, _)| match &table {
+        Some(table) => table.contains_key(*name),
+        None => text.lines().any(|line| {
             let line = line.trim_start();
-            line.starts_with("[grants") || line.starts_with("grants")
+            line.starts_with(&format!("[{name}")) || line.starts_with(name)
         }),
-    }
+    })
 }
 
 /// What one `config.toml` gives: its `[instructions] compatible`, its
@@ -338,6 +350,8 @@ pub struct ConfigValues {
     pub python: crate::settings::PythonKeys,
     /// `[notify]`'s keys.
     pub notify: crate::settings::NotifyKeys,
+    /// `[turn]`'s keys.
+    pub turn: crate::settings::TurnKeys,
 }
 
 impl ConfigValues {
@@ -376,6 +390,7 @@ impl ConfigValues {
         out.extend(crate::settings::sandbox_entries(&self.sandbox));
         out.extend(crate::settings::python_entries(&self.python));
         out.extend(crate::settings::notify_entries(&self.notify));
+        out.extend(crate::settings::turn_entries(&self.turn));
         out
     }
 }
@@ -413,6 +428,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "sandbox",
     "python",
     "notify",
+    "turn",
 ];
 
 /// The keys `[undo]` reads.
@@ -497,8 +513,9 @@ pub fn parse_config(
 }
 
 /// Read a `config.toml`'s text: `[instructions]`, `[undo]`, `[memory]`,
-/// `[grants]`, `[shell]`, `[sandbox]` and `[python]`, a notice for each key this build does not
-/// read, each naming its nearest known key.
+/// `[grants]`, `[shell]`, `[sandbox]`, `[python]`, `[notify]` and `[turn]`,
+/// a notice for each key this build does not read, each naming its nearest
+/// known key.
 ///
 /// # Errors
 ///
@@ -549,6 +566,9 @@ pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<ConfigFault>
     }
     if let Some(notify) = table.get("notify") {
         values.notify = crate::settings::parse_notify(notify, &mut notices)?;
+    }
+    if let Some(turn) = table.get("turn") {
+        values.turn = crate::settings::parse_turn(turn, &mut notices)?;
     }
     if let Some(instructions) = table.get("instructions") {
         values.names = parse_instructions(instructions, &mut notices)?;

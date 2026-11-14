@@ -63,6 +63,16 @@ bell = false
 # `finished`, the session's short id and one line. Without it, nothing runs.
 # command = ["notify-send", "--app-name=oath"]
 
+[turn]
+# How much one turn may do before it stops. A turn has no limit on its model
+# calls or its tool calls unless you set one here. When one is reached the
+# turn stops, and your next prompt starts a turn that sees what it did.
+# max_model_calls = 200
+# max_tool_calls = 800
+# A turn whose steps change nothing this many times in a row has stopped
+# getting anywhere, and is stopped.
+max_iterations_without_progress = 8
+
 [undo]
 # A restore point before each turn's work, so `oath session undo` can put a
 # folder back.

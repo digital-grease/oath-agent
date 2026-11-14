@@ -12,8 +12,13 @@
 //!
 //! [`oath_core::budget::ResourceLimits`] is the durable vocabulary. Every
 //! agent's budget is stored: the root's holds the per-turn limits the host
-//! configures, with [`ROOT_MAX_CHILDREN`] and [`ROOT_MAX_RUNNING_CHILDREN`];
-//! what an agent spent is read from the ledger, never stored as a counter.
+//! configured when its session began, with [`ROOT_MAX_CHILDREN`] and
+//! [`ROOT_MAX_RUNNING_CHILDREN`]; what an agent spent is read from the ledger,
+//! never stored as a counter. A root's turn runs within the host's limits now,
+//! and its children are carved from those, its record's bounds on children kept
+//! (`crate::agents::AgentHost`'s `in_force`): a person's `[turn]`, changed,
+//! holds every session from the host's next start, and a session stored sixteen
+//! model calls is not held to them on a host that lifted them.
 //!
 //! No-progress iterations have no `ResourceLimits` field and live here: the
 //! bound does not model it.
@@ -69,23 +74,59 @@ impl TurnLimits {
     }
 }
 
+/// The iterations without progress a turn may make before it is stopped,
+/// unless `[turn] max_iterations_without_progress` says otherwise.
+///
+/// **Provisional**: eight is several tries at a step that keeps failing the
+/// same way, and a model that repeats itself more than that is not going to
+/// stop on its own.
+pub const NO_PROGRESS_ITERATIONS: u32 = 8;
+
 impl Default for TurnLimits {
-    /// Bounds that let ordinary work finish and stop a loop that will not.
+    /// The bounds a turn a person watches runs within, unless their `[turn]`
+    /// says otherwise: no limit on model or tool calls, and a stop once
+    /// [`NO_PROGRESS_ITERATIONS`] iterations in a row have changed nothing.
     ///
-    /// **Provisional**, all of them. Sixteen model calls is several rounds of
-    /// look-edit-test with room to recover from a mistake; sixty-four tool calls
-    /// is more than any of those rounds needs. Wall time and cost are unset
-    /// because has neither a scheduler to enforce the first nor a price list to
-    /// evaluate the second, and an unset limit is honest where a guessed one
-    /// would look like policy.
+    /// Made when the first real task, a look-edit-test fix of a small
+    /// repository, stopped at provisional sixteen model calls with its work
+    /// half done. A person watches this turn and can stop it, and its spend is
+    /// on their screen as it goes, so "do not silently burn unlimited budget"
+    /// holds; what bounds a loop that will not end is the no-progress stop, own
+    /// signal, which a loop repeating itself reaches. A turn that keeps making
+    /// progress of a kind is the person's to stop, or to bound with `[turn]`.
+    /// Wall time and cost stay unset, as before: an unset limit is honest where
+    /// a guessed one would look like policy.
+    ///
+    /// A turn no person watches runs within [`TurnLimits::unattended`].
     fn default() -> Self {
+        Self {
+            resources: ResourceLimits::default(),
+            max_tool_calls: None,
+            max_no_progress_iterations: Some(NO_PROGRESS_ITERATIONS),
+        }
+    }
+}
+
+impl TurnLimits {
+    /// The bounds a turn no person watches runs within, where its own
+    /// configuration names none: evaluation's runs of a case, and the agents
+    /// that propose, mine and judge for it. Nobody is there to stop such a
+    /// turn, so it is bounded on every axis it can be evaluated on.
+    ///
+    /// **Provisional**, all of them, and unchanged defaults, so evaluation's
+    /// records stay comparable across the change that lifted a watched turn's
+    /// limits. Sixteen model calls is several rounds of look-edit-test with
+    /// room to recover from a mistake; sixty-four tool calls is more than any
+    /// of those rounds needs.
+    #[must_use]
+    pub fn unattended() -> Self {
         Self {
             resources: ResourceLimits {
                 max_calls: Some(16),
                 ..ResourceLimits::default()
             },
             max_tool_calls: Some(64),
-            max_no_progress_iterations: Some(8),
+            max_no_progress_iterations: Some(NO_PROGRESS_ITERATIONS),
         }
     }
 }
@@ -123,7 +164,42 @@ pub struct BudgetExhausted {
     pub spent: u64,
 }
 
+/// The bound on a turn's model calls, as a stop names it.
+pub const MODEL_CALLS: &str = "model calls";
+
+/// The bound on a turn's tool calls, as a stop names it.
+pub const TOOL_CALLS: &str = "tool calls";
+
+/// The bound on a turn's iterations without progress, as a stop names it.
+pub const NO_PROGRESS: &str = "iterations without progress";
+
 impl BudgetExhausted {
+    /// The `[turn]` key that sets this bound, for one a person's
+    /// `config.toml` sets ([`crate::settings::TURN_KEYS`]); `None` for one
+    /// only a delegation or an evaluation's case sets.
+    #[must_use]
+    pub fn setting(&self) -> Option<&'static str> {
+        match self.bound {
+            MODEL_CALLS => Some("max_model_calls"),
+            TOOL_CALLS => Some("max_tool_calls"),
+            NO_PROGRESS => Some("max_iterations_without_progress"),
+            _ => None,
+        }
+    }
+
+    /// Why a person's turn stopped, and how they go on: another prompt,
+    /// which starts a turn of its own within the same limits, and for a
+    /// bound their `[turn]` sets, the key that raises it.
+    #[must_use]
+    pub fn for_person(&self) -> String {
+        match self.setting() {
+            Some(key) => format!(
+                "{self}: send another prompt to go on, or raise `[turn] {key}` in your config.toml"
+            ),
+            None => format!("{self}: send another prompt to go on"),
+        }
+    }
+
     /// The loop outcome this produces.
     ///
     /// Always [`LoopOutcome::BudgetExhausted`], never
@@ -215,7 +291,7 @@ impl TurnBudget {
             && spent >= limit
         {
             return Err(BudgetExhausted {
-                bound: "model calls",
+                bound: MODEL_CALLS,
                 limit,
                 spent,
             });
@@ -238,7 +314,7 @@ impl TurnBudget {
             && spent >= limit
         {
             return Err(BudgetExhausted {
-                bound: "tool calls",
+                bound: TOOL_CALLS,
                 limit,
                 spent,
             });
@@ -424,7 +500,7 @@ impl TurnBudget {
             && u64::from(self.spend.no_progress_iterations) >= u64::from(limit)
         {
             return Err(BudgetExhausted {
-                bound: "iterations without progress",
+                bound: NO_PROGRESS,
                 limit: u64::from(limit),
                 spent: u64::from(self.spend.no_progress_iterations),
             });
@@ -666,17 +742,88 @@ mod tests {
         );
     }
 
+    // A turn a person watches is not bounded by its calls, and is still stopped
+    // when it repeats itself.
     #[test]
-    fn the_default_limits_bound_every_axis_they_can_evaluate() {
-        // An unbounded loop is the failure a budget exists to prevent, so the default
-        // has to actually bound something.
+    fn a_watched_turn_has_no_call_limit_and_still_stops_when_it_makes_no_progress() {
         let limits = TurnLimits::default();
-        assert!(limits.resources.max_calls.is_some());
-        assert!(limits.max_tool_calls.is_some());
-        assert!(limits.max_no_progress_iterations.is_some());
+        assert_eq!(limits.resources.max_calls, None);
+        assert_eq!(limits.max_tool_calls, None);
+        assert_eq!(
+            limits.max_no_progress_iterations,
+            Some(NO_PROGRESS_ITERATIONS),
+            "an unbounded loop is the failure a budget exists to prevent"
+        );
+        let mut budget = TurnBudget::new(limits);
+        for _ in 0..1_000 {
+            budget.charge_model_call().unwrap();
+            budget.charge_tool_call().unwrap();
+            budget.record_progress(true).unwrap();
+        }
+        for _ in 1..NO_PROGRESS_ITERATIONS {
+            budget.record_progress(false).unwrap();
+        }
+        let stopped = budget.record_progress(false).unwrap_err();
+        assert_eq!(stopped.bound, "iterations without progress");
         assert_eq!(
             limits.resources.max_cost_micros, None,
             "there is no price list to evaluate a cost ceiling against"
         );
+    }
+
+    #[test]
+    fn a_stop_at_a_bound_a_person_sets_names_the_key_that_raises_it() {
+        let mut budget = TurnBudget::new(TurnLimits {
+            resources: ResourceLimits {
+                max_calls: Some(1),
+                ..ResourceLimits::default()
+            },
+            max_tool_calls: Some(1),
+            max_no_progress_iterations: Some(1),
+        });
+        budget.charge_model_call().unwrap();
+        budget.charge_tool_call().unwrap();
+        for (stopped, key) in [
+            (budget.charge_model_call().unwrap_err(), "max_model_calls"),
+            (budget.charge_tool_call().unwrap_err(), "max_tool_calls"),
+            (
+                budget.record_progress(false).unwrap_err(),
+                "max_iterations_without_progress",
+            ),
+        ] {
+            assert_eq!(stopped.setting(), Some(key));
+            let said = stopped.for_person();
+            assert!(said.starts_with(&stopped.to_string()), "{said}");
+            assert!(said.contains("send another prompt to go on"), "{said}");
+            assert!(said.contains(&format!("`[turn] {key}`")), "{said}");
+            assert!(
+                crate::settings::TURN_KEYS.contains(&key),
+                "{key} is a key [turn] reads"
+            );
+        }
+        // A bound no `[turn]` key sets names none.
+        let tokens = BudgetExhausted {
+            bound: "input tokens",
+            limit: 1,
+            spent: 1,
+        };
+        assert_eq!(tokens.setting(), None);
+        assert_eq!(
+            tokens.for_person(),
+            "input tokens reached its limit of 1 at 1: send another prompt to go on"
+        );
+    }
+
+    #[test]
+    fn an_unattended_turn_is_bounded_on_every_axis_it_can_evaluate() {
+        // Nobody can stop it, so the bounds have to actually bound something.
+        let limits = TurnLimits::unattended();
+        assert_eq!(limits.resources.max_calls, Some(16));
+        assert_eq!(limits.max_tool_calls, Some(64));
+        assert_eq!(
+            limits.max_no_progress_iterations,
+            Some(NO_PROGRESS_ITERATIONS)
+        );
+        assert_eq!(limits.resources.max_cost_micros, None);
     }
 }
