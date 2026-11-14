@@ -123,6 +123,25 @@ pub const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
 /// would otherwise hold the first launch forever.
 const SCOPE_WAIT: Duration = Duration::from_secs(10);
 
+/// How long the host waits for the user's systemd manager to join a session
+/// bus that answers without it, where this user has a manager
+/// ([`user_manager_runs`]).
+///
+/// **Provisional.** The user's session bus is started when a program first
+/// connects to it, and the manager joins it only once it has started, so the
+/// first program to ask a bus no program had used finds no manager on it
+/// for the moment between. Taken at its word, that would refuse every
+/// sandbox for the life of the host, the subtree being found once, or take
+/// for undelegated a cgroup a manager runs. CI found it twice: its runner's
+/// bus is started by its tests, and a shard's first sandbox was refused 170
+/// milliseconds after the bus started (2026-11-13). The manager joins in
+/// milliseconds; two seconds bounds one that never does, as on a separate
+/// session bus started without it.
+const MANAGER_JOIN_WAIT: Duration = Duration::from_secs(2);
+
+/// How often the bus is asked again while the host waits for the manager.
+const MANAGER_JOIN_LOOK: Duration = Duration::from_millis(20);
+
 /// The systemd manager's bus name, object and interface.
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
@@ -564,7 +583,9 @@ pub(super) struct UserManager {
 }
 
 impl UserManager {
-    /// Reach it: the session bus, with the manager's name owned on it.
+    /// Reach it: the session bus, with the manager's name owned on it,
+    /// waited for within [`MANAGER_JOIN_WAIT`] where this user has a
+    /// manager, which may be joining a bus this connection started.
     ///
     /// # Errors
     ///
@@ -572,8 +593,13 @@ impl UserManager {
     pub(super) fn connect() -> Result<Self, String> {
         let bus = zbus::blocking::Connection::session()
             .map_err(|e| format!("the user's session bus cannot be reached: {e}"))?;
-        let owned: bool = bus
-            .call_method(
+        let wait = if user_manager_runs() {
+            MANAGER_JOIN_WAIT
+        } else {
+            Duration::ZERO
+        };
+        let owned = owned_within(wait, || {
+            bus.call_method(
                 Some("org.freedesktop.DBus"),
                 "/org/freedesktop/DBus",
                 Some("org.freedesktop.DBus"),
@@ -581,9 +607,18 @@ impl UserManager {
                 &(SYSTEMD,),
             )
             .and_then(|reply| reply.body().deserialize())
-            .map_err(|e| format!("the user's session bus did not answer: {e}"))?;
+            .map_err(|e| format!("the user's session bus did not answer: {e}"))
+        })?;
         if !owned {
-            return Err("no systemd manager is on the user's session bus".to_owned());
+            return Err(if wait.is_zero() {
+                "no systemd manager is on the user's session bus".to_owned()
+            } else {
+                format!(
+                    "no systemd manager is on the user's session bus: this user's manager \
+                     runs, and did not join it within {} seconds",
+                    wait.as_secs()
+                )
+            });
         }
         Ok(Self { bus })
     }
@@ -742,6 +777,42 @@ pub(super) fn delegated_to_host_alone(dir: &Path, pid: u32) -> Result<(), String
         return Err(format!("{others} other processes are in it"));
     }
     Ok(())
+}
+
+/// Whether systemd runs a manager for this user: its `user@<uid>.service`
+/// cgroup is where systemd makes it. Where it is not, as in a container
+/// given a cgroup tree of its own, the bus's word is taken at once, as it
+/// always was.
+fn user_manager_runs() -> bool {
+    let uid = rustix::process::getuid().as_raw();
+    cgroup2_mount().is_ok_and(|mount| {
+        mount
+            .join(format!("user.slice/user-{uid}.slice/user@{uid}.service"))
+            .is_dir()
+    })
+}
+
+/// Whether `owned` says the name is owned, asked again every
+/// [`MANAGER_JOIN_LOOK`] until it does or `wait` has passed, and asked once
+/// where `wait` is zero.
+///
+/// # Errors
+///
+/// Returns the first error `owned` gives.
+fn owned_within(
+    wait: Duration,
+    mut owned: impl FnMut() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if owned()? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(MANAGER_JOIN_LOOK);
+    }
 }
 
 /// Where the unified cgroup hierarchy is mounted, from this process's mount
@@ -1361,5 +1432,64 @@ mod tests {
             ["recovered false", "taken false"],
             "{plain}"
         );
+    }
+
+    // The race CI found (MANAGER_JOIN_WAIT): where this user has a manager,
+    // a bus that answers without it is asked again until the manager joins,
+    // which ends the wait at once.
+    #[test]
+    fn a_manager_joining_the_bus_late_is_waited_for_until_it_joins() {
+        let mut asked = 0;
+        let start = Instant::now();
+        let owned = owned_within(Duration::from_secs(10), || {
+            asked += 1;
+            Ok(asked == 3)
+        });
+        assert_eq!(owned, Ok(true));
+        assert_eq!(asked, 3, "asked until it joined, and no more");
+        assert!(start.elapsed() < Duration::from_secs(5), "not the bound");
+    }
+
+    // Where no manager is expected, a bus that answers without one is taken
+    // at its word at once; and one that never joins is given up on at the
+    // bound, so the first launch is never held past it.
+    #[test]
+    fn a_bus_without_the_manager_is_taken_at_its_word_at_once_or_at_the_bound() {
+        let mut asked = 0;
+        let start = Instant::now();
+        assert_eq!(
+            owned_within(Duration::ZERO, || {
+                asked += 1;
+                Ok(false)
+            }),
+            Ok(false)
+        );
+        assert_eq!(asked, 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        let start = Instant::now();
+        assert_eq!(
+            owned_within(Duration::from_millis(200), || Ok(false)),
+            Ok(false)
+        );
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    // A bus that does not answer is not waited on: its error is the answer.
+    #[test]
+    fn a_bus_that_does_not_answer_is_not_waited_on() {
+        let mut asked = 0;
+        let start = Instant::now();
+        assert_eq!(
+            owned_within(Duration::from_secs(10), || {
+                asked += 1;
+                Err("the user's session bus did not answer".to_owned())
+            }),
+            Err("the user's session bus did not answer".to_owned())
+        );
+        assert_eq!(asked, 1);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
