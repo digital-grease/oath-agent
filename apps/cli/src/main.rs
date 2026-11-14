@@ -3888,6 +3888,29 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             {
                 print_unaccepted(&unaccepted);
             }
+            // Its folder's instruction files while the person has not
+            // trusted it, read with the names the person's files give, as a
+            // host serving them reads them.
+            let root = oath_store::repository::workspace::of_session(
+                &db.reader().map_err(CliError::Store)?,
+                session.id(),
+            )
+            .map_err(CliError::Store)?;
+            if let Some(root) = root {
+                let names = oath_runtime::instructions::load(
+                    &oath_runtime::instructions::ConfigFiles::host(),
+                )
+                .names;
+                let untrusted =
+                    oath_runtime::instructions::untrusted_at_root(&db, &SystemClock, &root, &names)
+                        .map_err(CliError::Runtime)?;
+                if !untrusted.is_empty() {
+                    println!(
+                        "{}",
+                        oath_tui::render::untrusted_line(&untrusted, root.host_path.as_deref())
+                    );
+                }
+            }
             // The tools its agents selected that are held back.
             for held in oath_daemon::snapshot::held_back_tools(&db, session.id())
                 .map_err(CliError::Daemon)?
@@ -4412,6 +4435,16 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     // followed until the person accepts it.
     for unaccepted in &snapshot.unaccepted_instructions {
         print_unaccepted(unaccepted);
+    }
+    // Its folder's instruction files while the person has not trusted it.
+    if !snapshot.untrusted_instructions.is_empty() {
+        println!(
+            "{}",
+            oath_tui::render::untrusted_line(
+                &snapshot.untrusted_instructions,
+                snapshot.session.workspace.as_deref(),
+            )
+        );
     }
     // The tools its agents selected that are held back.
     for held in &snapshot.held_back_tools {

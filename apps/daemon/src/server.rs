@@ -1534,6 +1534,10 @@ impl Daemon {
                     self.clock.as_ref(),
                     session_id,
                 )?;
+                // Its folder's instruction files while no person trusts the
+                // folder, so the person is told they are not followed.
+                snapshot.untrusted_instructions =
+                    self.runtime.untrusted_instructions(session_id)?;
                 // The tools its agents selected that are held back.
                 snapshot.held_back_tools = snapshot::held_back_tools(&self.db, session_id)?;
                 // Replay is the conditional half, and the client must be able

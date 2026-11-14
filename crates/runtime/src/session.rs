@@ -674,6 +674,20 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// The instruction files at the root of `session_id`'s folder that are
+    /// not followed because no person trusts the folder, by name, the
+    /// configured names read as a turn reads them: what its snapshot names
+    /// ([`crate::instructions::untrusted_at_root`]). None for a session
+    /// with no folder, and for a runtime that reads no instruction files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    fn untrusted_instructions(&self, session_id: SessionId) -> RuntimeResult<Vec<String>> {
+        let _ = session_id;
+        Ok(Vec::new())
+    }
+
     /// The active sessions whose turn waits on a sign-in that is over, to
     /// `integration_id`'s alone when it is given: what a host resumes once an
     /// `integration.signed_in` commits, here or in another process.
@@ -5045,6 +5059,20 @@ impl SessionRuntime for InProcessSessionRuntime {
 
     fn pending_sign_ins(&self, session_id: SessionId) -> RuntimeResult<Vec<PendingSignIn>> {
         Self::pending_sign_ins(self, session_id)
+    }
+
+    fn untrusted_instructions(&self, session_id: SessionId) -> RuntimeResult<Vec<String>> {
+        let Some(root) =
+            oath_store::repository::workspace::of_session(&self.db.reader()?, session_id)?
+        else {
+            return Ok(Vec::new());
+        };
+        crate::instructions::untrusted_at_root(
+            &self.db,
+            self.clock.as_ref(),
+            &root,
+            &self.config.instruction_names,
+        )
     }
 
     fn signed_in_sessions(

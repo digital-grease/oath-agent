@@ -189,6 +189,15 @@ pub trait Renderer: Send {
                 }
             ));
         }
+        // Its folder's instruction files while the person has not trusted
+        // it: there, not followed, and how to trust it, which only the
+        // model was told before.
+        if !snapshot.untrusted_instructions.is_empty() {
+            self.line(&untrusted_line(
+                &snapshot.untrusted_instructions,
+                snapshot.session.workspace.as_deref(),
+            ));
+        }
         // The tools its agents selected that their server changed since the
         // person accepted them, offered to no model until the person
         // accepts each: the integration and the commands that show and
@@ -1130,6 +1139,30 @@ pub fn held_reason(held: &oath_protocol::dto::HeldTask) -> String {
     }
 }
 
+/// The line a session's folder's instruction files are shown with while
+/// its person has not trusted the folder, in both shells and in `oath
+/// session show`: which files, that they are not followed, and the command that
+/// trusts the folder, its path revealed and quoted for a shell, `.` where the
+/// session names no folder. Trust is read as each turn begins, so the files
+/// apply from the next.
+#[must_use]
+pub fn untrusted_line(files: &[String], folder: Option<&str>) -> String {
+    let names: Vec<String> = files.iter().map(|f| reveal(f).into_owned()).collect();
+    let (listed, verb) = match names.as_slice() {
+        [one] => (one.clone(), "is"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "are"),
+        [] => (String::new(), "are"),
+    };
+    let folder = folder.map_or_else(
+        || ".".to_owned(),
+        |folder| oath_core::text::shell_word(&reveal(folder)),
+    );
+    format!(
+        "untrusted {listed} {verb} not followed, since you have not trusted this folder: `oath \
+         workspace trust {folder}` trusts it, and its instructions apply from the next turn"
+    )
+}
+
 /// The line the shell shows for a task a daemon held, in its snapshot and
 /// as the hold's frame arrives: why, and that `:resume` continues it.
 #[must_use]
@@ -1356,6 +1389,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            untrusted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
@@ -1630,6 +1664,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            untrusted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
@@ -2222,6 +2257,67 @@ mod tests {
         );
     }
 
+    // A folder's instruction files are shown while its person has not trusted
+    // it, which only the model was told before: which files, that they are not
+    // followed, and the command that trusts the folder, its path quoted for a
+    // shell and revealed, and nothing shown once there are none.
+    #[test]
+    fn an_untrusted_folders_instruction_files_are_shown_with_the_command_that_trusts_it() {
+        let snapshot = SessionSnapshot {
+            untrusted_instructions: vec!["AGENTS.md".to_owned()],
+            ..snapshot_with(Vec::new())
+        };
+        let mut snapshot = snapshot;
+        snapshot.session.workspace = Some("/home/user/project".to_owned());
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot, false);
+        let shown: Vec<&String> = lines
+            .0
+            .iter()
+            .filter(|line| line.starts_with("untrusted "))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "untrusted AGENTS.md is not followed, since you have not trusted this folder: \
+                 `oath workspace trust /home/user/project` trusts it, and its instructions \
+                 apply from the next turn"
+            ],
+            "{:?}",
+            lines.0
+        );
+
+        let both = untrusted_line(
+            &[
+                "AGENTS.md".to_owned(),
+                "CLAUDE.md".to_owned(),
+                "GEMINI.md".to_owned(),
+            ],
+            Some("/home/user/my project's"),
+        );
+        assert!(
+            both.starts_with("untrusted AGENTS.md, CLAUDE.md and GEMINI.md are not followed"),
+            "{both}"
+        );
+        assert!(
+            both.contains("`oath workspace trust '/home/user/my project'\\''s'`"),
+            "{both}"
+        );
+        let hidden = untrusted_line(&["AGENTS.md".to_owned()], Some("/tmp/a\u{202E}b"));
+        assert!(hidden.contains("'/tmp/a\\u{202E}b'"), "{hidden}");
+        assert!(
+            untrusted_line(&["AGENTS.md".to_owned()], None).contains("`oath workspace trust .`")
+        );
+
+        let mut lines = Lines(Vec::new());
+        lines.snapshot(&snapshot_with(Vec::new()), false);
+        assert!(
+            !lines.0.iter().any(|line| line.starts_with("untrusted ")),
+            "{:?}",
+            lines.0
+        );
+    }
+
     fn snapshot_with(pending: Vec<oath_protocol::dto::PendingApproval>) -> SessionSnapshot {
         let now = oath_core::time::Timestamp::UNIX_EPOCH;
         SessionSnapshot {
@@ -2254,6 +2350,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            untrusted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,

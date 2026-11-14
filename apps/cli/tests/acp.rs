@@ -2606,3 +2606,53 @@ fn read_only(editor: &mut Launched, session: &str, folder: &Path, load_first: bo
         "{refused}"
     );
 }
+
+// An editor opening a session in a folder whose instruction files its person
+// has not trusted is told, as both shells are: which, that they are not
+// followed, and the command that trusts the folder, never their text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editor_is_told_an_untrusted_folders_instruction_files_and_how_to_trust_it() {
+    let host = Host::start(&answers(&["unused"])).await;
+    let folder = host.folder("instructed", false).await;
+    std::fs::write(folder.join("AGENTS.md"), "Never edit the tests.\n").unwrap();
+    let mut editor = Editor::start(&host.endpoint);
+    editor
+        .call(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": { "session": { "notices": {} } } }),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    let created = editor
+        .call(
+            "session/new",
+            json!({ "cwd": folder, "mcpServers": [] }),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("a session");
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    let message = editor
+        .until(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+        .await;
+    assert_eq!(message["params"]["sessionId"], session.as_str());
+    let notice = &message["params"]["update"];
+    assert_eq!(notice["severity"], "warning", "{notice}");
+    assert_eq!(
+        notice["title"], "This folder's AGENTS.md is not followed: you have not trusted it",
+        "{notice}"
+    );
+    let folder = std::fs::canonicalize(&folder).unwrap();
+    let command = format!(
+        "`oath workspace trust {}`",
+        oath_core::text::shell_word(folder.to_str().unwrap())
+    );
+    assert!(
+        notice["description"].as_str().unwrap().contains(&command),
+        "{notice}"
+    );
+    assert!(!notice.to_string().contains("Never edit"), "never its text");
+    editor.close().await;
+    host.stop().await;
+}

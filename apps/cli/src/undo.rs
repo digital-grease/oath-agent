@@ -15,6 +15,7 @@
 use std::io::{BufRead, IsTerminal as _, Write};
 
 use oath_core::ids::{RestoreId, SessionId};
+use oath_core::text::shell_word;
 use oath_protocol::command::{Request, Response, SessionUndoParams, SessionUndoResult};
 use oath_protocol::dto::{RestorePlan, RestorePointListing, RestoreState, UndoTarget};
 use oath_protocol::transport::Endpoint;
@@ -413,20 +414,6 @@ fn exact_command(cli: &Cli, remote: Option<&Endpoint>, run: &RunArgs, words: &[S
         .map(|word| shell_word(&oath_core::text::reveal(word)))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// `word` as a shell reads it: as it is when it holds only what no shell
-/// treats specially, single-quoted otherwise.
-fn shell_word(word: &str) -> String {
-    if !word.is_empty()
-        && word.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | ',' | '+')
-        })
-    {
-        return word.to_owned();
-    }
-    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

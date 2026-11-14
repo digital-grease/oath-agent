@@ -101,6 +101,24 @@ pub fn reveal(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `word` as a shell reads it, for a command printed for a person to run:
+/// as it is when it holds only what no shell treats specially, single-quoted
+/// otherwise, a quote in it closed, escaped and reopened, which `sh`, `bash`,
+/// `zsh` and `fish` all read as the word. Reveal `word` first ([`reveal`]),
+/// so what is printed hides nothing.
+#[must_use]
+pub fn shell_word(word: &str) -> String {
+    if !word.is_empty()
+        && word.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | ',' | '+')
+        })
+    {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
 /// `text` as [`reveal`] shows it, but its line feeds and tabs kept, for text
 /// shown on lines of its own: a display's text, a file. A carriage return is
 /// still escaped, since it would let a line write over the one before it.

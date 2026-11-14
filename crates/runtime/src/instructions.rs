@@ -1503,6 +1503,46 @@ pub fn unaccepted(
     Ok(instruction_repo::unaccepted(&db.reader()?, root.id)?)
 }
 
+/// The instruction files at the root of the folder `root`, by name,
+/// `AGENTS.md` first, while no person's trust in it is in force: what a
+/// session's snapshot names, so its person is told that the folder has
+/// instructions, that they are not followed, and how to trust it: before, only
+/// the model was told, by the turn's notice). None for a trusted folder, whose
+/// files are followed and whose changed ones [`unaccepted`] lists, and for a
+/// workspace that is not a folder. Only the root's: a nested directory's apply
+/// once a turn's work reaches it, which the turn's notice names. None is read,
+/// as no untrusted folder's file is: each is only found, as a turn finds it.
+///
+/// # Errors
+///
+/// Returns the store's error if trust cannot be read.
+pub fn untrusted_at_root(
+    db: &Database,
+    clock: &dyn Clock,
+    root: &Workspace,
+    names: &InstructionNames,
+) -> RuntimeResult<Vec<String>> {
+    let Some(host_path) = root
+        .host_path
+        .as_ref()
+        .filter(|_| root.parent_workspace_id.is_none())
+    else {
+        return Ok(Vec::new());
+    };
+    if trusted(db, clock, host_path)? {
+        return Ok(Vec::new());
+    }
+    let folder = Folder {
+        workspace_id: root.id,
+        host_path: PathBuf::from(host_path),
+    };
+    Ok(names
+        .names()
+        .map(|name| rules::file_in("", name))
+        .filter(|path| read_file(&folder, path, 0).is_some())
+        .collect())
+}
+
 /// The paths `agent`'s calls for `task` reached, read from the ledger: each
 /// call it requested, from the model or from code, as its arguments name
 /// them. What a turn begins with, so a nested directory applies for the rest of

@@ -322,7 +322,8 @@ impl Adapter {
         if let Some(session) = self.state().sessions.get_mut(&session_id) {
             session.servers = Some(servers.clone());
         }
-        let notices = self.offer(&client, session_id, servers).await;
+        let mut notices = self.offer(&client, session_id, servers).await;
+        notices.extend(untrusted_notice(&snapshot));
         Ok(Reply {
             result: Ok(to_value(&NewSessionResponse {
                 session_id: session_id.to_string(),
@@ -399,6 +400,7 @@ impl Adapter {
         } else {
             followed.map_or(first, |(_, snapshot)| snapshot)
         };
+        notices.extend(untrusted_notice(&snapshot));
         if let Some(servers) = servers {
             if let Some(session) = self.state().sessions.get_mut(&session_id) {
                 session.servers = Some(servers.clone());
@@ -2343,6 +2345,35 @@ fn deleted_continuation(session_id: SessionId, deleted: SessionId) -> RpcError {
          so nothing is sent; session {session_id} stays archived: `oath session unarchive \
          {session_id}` brings it back, or open a new session"
     ))
+}
+
+/// What the editor is told of a session whose folder has instruction files
+/// its person has not trusted: which, that they are not followed, and the
+/// command that trusts the folder, as both shells say it. `None` when there are
+/// none, or the folder is trusted.
+fn untrusted_notice(snapshot: &oath_protocol::dto::SessionSnapshot) -> Option<Notice> {
+    let files = &snapshot.untrusted_instructions;
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| oath_core::text::reveal(f).into_owned())
+        .collect();
+    let (listed, verb) = match names.as_slice() {
+        [] => return None,
+        [one] => (one.clone(), "is"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "are"),
+    };
+    let folder = snapshot.session.workspace.as_deref().map_or_else(
+        || ".".to_owned(),
+        |folder| oath_core::text::shell_word(&oath_core::text::reveal(folder)),
+    );
+    Some(Notice {
+        severity: "warning",
+        title: format!("This folder's {listed} {verb} not followed: you have not trusted it"),
+        description: Some(format!(
+            "`oath workspace trust {folder}` in a terminal trusts it, and its instructions \
+             apply from your next prompt."
+        )),
+    })
 }
 
 /// What the person is told when the editor's session goes on in another.

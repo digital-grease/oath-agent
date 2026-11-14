@@ -981,6 +981,14 @@ pub struct SessionSnapshot {
     /// Additive, and absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unaccepted_instructions: Vec<UnacceptedInstruction>,
+    /// The project instruction files at the root of the session's folder,
+    /// by name, `AGENTS.md` first, while no person trusts the folder: they
+    /// are there and are not followed, so a client tells its person, and
+    /// how to trust the folder (`oath workspace trust <folder>`), rather
+    /// than leaving only the model told. Never their text, which no untrusted
+    /// folder's file is read for. Additive, and absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untrusted_instructions: Vec<String>,
     /// The tools the session's agents selected that are held back, their
     /// server having changed them since a person accepted them, or listed
     /// them after: offered to no model and called by none until a person
@@ -2905,6 +2913,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            untrusted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -2940,6 +2949,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            untrusted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -3329,6 +3339,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            untrusted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
@@ -3366,6 +3377,7 @@ mod tests {
             pending_questions: Vec::new(),
             pending_sign_ins: Vec::new(),
             unaccepted_instructions: Vec::new(),
+            untrusted_instructions: Vec::new(),
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,

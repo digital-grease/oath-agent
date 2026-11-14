@@ -430,3 +430,66 @@ async fn the_shell_accepts_an_instruction_file_only_as_it_showed_it() {
     assert!(attached.snapshot.unaccepted_instructions.is_empty());
     host.stop().await;
 }
+
+// `oath session show` names a folder's instruction files while its person has
+// not trusted the folder, the compatible names their `config.toml` gives among
+// them, with the command that trusts it, and never their text; and nothing of
+// them once the folder is trusted.
+#[test]
+fn session_show_names_an_untrusted_folders_instruction_files_and_how_to_trust_it() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    std::fs::create_dir_all(dir.path().join("config/oath")).unwrap();
+    std::fs::write(
+        dir.path().join("config/oath/config.toml"),
+        "schema_version = 1\n[instructions]\ncompatible = [\"CLAUDE.md\"]\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("AGENTS.md"), "The person's own rules.\n").unwrap();
+    std::fs::write(project.join("CLAUDE.md"), "Compatible rules.\n").unwrap();
+    let folder = std::fs::canonicalize(&project).unwrap();
+    let folder = folder.to_str().unwrap();
+    let session = succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "new",
+                "--objective",
+                "work",
+                "--workspace",
+                folder,
+            ],
+        ),
+        "session new",
+    )
+    .trim()
+    .to_owned();
+
+    let shown = succeed(oath(dir.path(), &["session", "show", &session]), "show");
+    let line = shown
+        .lines()
+        .find(|line| line.starts_with("untrusted "))
+        .unwrap_or_else(|| panic!("the files are named:\n{shown}"));
+    assert!(
+        line.starts_with("untrusted AGENTS.md and CLAUDE.md are not followed"),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!(
+            "`oath workspace trust {}`",
+            oath_core::text::shell_word(folder)
+        )),
+        "{line}"
+    );
+    assert!(!shown.contains("own rules"), "never their text:\n{shown}");
+
+    succeed(oath(dir.path(), &["workspace", "trust", folder]), "trust");
+    let shown = succeed(oath(dir.path(), &["session", "show", &session]), "show");
+    assert!(
+        !shown.lines().any(|line| line.starts_with("untrusted ")),
+        "followed once trusted:\n{shown}"
+    );
+}

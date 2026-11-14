@@ -17,6 +17,24 @@ credential, a toolchain or a setting below.
 
 [`examples/`](../examples/README.md) holds a commented copy of each file.
 
+## Trusting a folder
+
+A folder's `AGENTS.md`, and the other names `[instructions] compatible`
+lists, are its instructions to the agent. They are followed only once you
+trust the folder: `oath workspace trust <folder>`, or `oath workspace
+trust` in it. Until then the agent is told they are there, and may read
+them as it reads any file, but not that they are its instructions. Both
+shells, `oath session show` and an editor that shows notices say so as a
+session opens: which files are not followed, and the command that trusts
+the folder. Trust
+applies from the next turn. `oath workspace untrust` takes it back.
+
+Trusting a folder also lets its `.oath/` files count. A project's policy
+files deny and protect paths whether trusted or not, since that only
+restricts. In a trusted folder, an instruction file an agent may have
+rewritten is not followed until you accept it: `:show` it, then `:accept`
+it, in either shell.
+
 ## When a file is wrong
 
 Every refusal names the file's absolute path, the line and column, and the

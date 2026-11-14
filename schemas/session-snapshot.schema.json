@@ -142,6 +142,13 @@
         "$ref": "#/$defs/UnacceptedInstruction"
       }
     },
+    "untrusted_instructions": {
+      "description": "The project instruction files at the root of the session's folder, by name,\n`AGENTS.md` first, while no person trusts the folder: they are there and are\nnot followed, so a client tells its person, and how to trust the folder\n(`oath workspace trust <folder>`), rather than leaving only the model told.\nNever their text, which no untrusted folder's file is read for. Additive,\nand absent when none.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "held_back_tools": {
       "description": "The tools the session's agents selected that are held back, their server\nhaving changed them since a person accepted them, or listed them after:\noffered to no model and called by none until a person accepts each with\n`integration.tools.accept`. Additive, and absent when none.",
       "type": "array",

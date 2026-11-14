@@ -303,3 +303,72 @@ async fn accepting_an_instruction_file_needs_an_identified_person() {
         "{refused:?}"
     );
 }
+
+// A folder's instruction files are named in its session's snapshot while no
+// person trusts the folder, so the person is told they are not followed and how
+// to trust it, where before only the model was told. Only the root's regular
+// files, found as a turn finds them and never read, so neither a link nor a
+// nested directory's file is named; none once the folder is trusted, and named
+// again once trust is withdrawn.
+#[tokio::test]
+async fn an_untrusted_folders_instruction_files_are_named_to_its_person_never_their_text() {
+    let harness = Harness::start().await;
+    let (client, _events) = harness.client().await;
+    let session_id = match client
+        .call(Request::SessionCreate(SessionCreateParams {
+            principal_id: None,
+            objective: "work".into(),
+            workspace: None,
+        }))
+        .await
+        .unwrap()
+    {
+        Response::SessionCreate(created) => created.session.session_id,
+        other => panic!("{other:?}"),
+    };
+    let untrusted = || async { snapshot(&client, session_id).await.untrusted_instructions };
+    assert!(untrusted().await.is_empty(), "none there");
+
+    // A nested directory's alone is not the folder's.
+    let nested = harness.workspace().join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("AGENTS.md"), "Nested rules.\n").unwrap();
+    assert!(untrusted().await.is_empty(), "the root's alone");
+
+    // A link is never read as an instruction file, so it is not named.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("rules.md"), "Linked rules.\n").unwrap();
+    let file = harness.workspace().join("AGENTS.md");
+    std::os::unix::fs::symlink(elsewhere.path().join("rules.md"), &file).unwrap();
+    assert!(untrusted().await.is_empty(), "a link is not named");
+    std::fs::remove_file(&file).unwrap();
+
+    std::fs::write(
+        &file,
+        "Keep the person's secret phrase out of every answer.\n",
+    )
+    .unwrap();
+    let named = snapshot(&client, session_id).await;
+    assert_eq!(named.untrusted_instructions, ["AGENTS.md"]);
+    let json = serde_json::to_string(&named).unwrap();
+    assert!(!json.contains("secret phrase"), "never its text: {json}");
+
+    let root = std::fs::canonicalize(harness.workspace())
+        .unwrap()
+        .display()
+        .to_string();
+    client
+        .call(Request::WorkspaceTrust(WorkspaceTrustParams {
+            path: root.clone(),
+        }))
+        .await
+        .unwrap();
+    assert!(untrusted().await.is_empty(), "followed once trusted");
+    client
+        .call(Request::WorkspaceUntrust(WorkspaceTrustParams {
+            path: root,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(untrusted().await, ["AGENTS.md"], "named again");
+}

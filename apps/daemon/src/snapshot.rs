@@ -191,6 +191,8 @@ pub fn build(
         // caller.
         pending_sign_ins: Vec::new(),
         unaccepted_instructions: Vec::new(),
+        // Read with the runtime's instruction names: filled by the caller.
+        untrusted_instructions: Vec::new(),
         held_back_tools: Vec::new(),
         // For a session a restore archived, the session that continues it,
         // read from the restore journals through the line, absent past a
