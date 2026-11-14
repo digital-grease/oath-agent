@@ -182,6 +182,17 @@ jobs:
             --extract-to "$GITHUB_WORKSPACE" --extract-overwrite \
             --profile ci --partition "slice:${{ matrix.part }}/4"
 
+      # What the user manager and its session bus said, should a test have
+      # found either gone: a doctor test once found no systemd manager on
+      # the bus for a moment mid-run, a second before the next found it
+      # there again, and nothing was kept to say why (2026-11-13). The
+      # scopes the hosts are given, one each, are left out.
+      - name: The user manager's journal, on a failure
+        if: failure()
+        run: |
+          sudo journalctl --no-pager -o short-precise _UID="$(id -u)" \
+            | grep -v -e 'oath-host-' -e 'app-oath' | tail -n 400 || true
+
   # The failpoints and their matrix exist only under the fault-injection
   # feature; the binary is pointed at a fake ChatGPT issuer only under
   # test-issuer, which fault-injection implies. The file tools' and the walkers'
@@ -208,6 +219,13 @@ jobs:
           cargo nextest run -p oath-execution --features fault-injection --test handle_races --profile ci
           cargo nextest run -p oath-runtime --features fault-injection --test handle_races --profile ci
           cargo nextest run -p oath-store --features fault-injection --test artifact_durability --profile ci
+
+      # As each shard's (above).
+      - name: The user manager's journal, on a failure
+        if: failure()
+        run: |
+          sudo journalctl --no-pager -o short-precise _UID="$(id -u)" \
+            | grep -v -e 'oath-host-' -e 'app-oath' | tail -n 400 || true
 
   # The workflows themselves, the release's among them, which runs only on
   # a tag: checked here by actionlint at a pinned version.

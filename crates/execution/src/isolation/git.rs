@@ -669,9 +669,21 @@ impl Git {
 
     /// Why a bounded Git that ended unasked for did: `timeout`'s bound when
     /// it was killed, as `timeout` kills it, and its failure otherwise.
+    ///
+    /// Which status says the bound ended it depends on whose `timeout` the
+    /// host has. GNU's, sending `SIGKILL`, exits 128 and the signal, 137;
+    /// uutils', which Ubuntu installs as its `timeout` from 25.10 on, exits
+    /// 124 whatever the signal it sent, as of 0.8.0 and 0.10.0, the versions
+    /// Ubuntu 26.04 has. GNU documents 124 too, for any other signal. Found
+    /// on CI's Ubuntu 26.04 runner, where a Git ended at its bound was taken
+    /// for one that failed (2026-11-13). Neither is a status `check-ignore`
+    /// exits with of its own: 0 or 1 for its answers, 128 for its failure.
     fn why_ended(&self, status: ExitStatus, step: &'static str) -> GitError {
-        // `timeout` in the foreground exits 128 and the signal it sent.
-        if self.timeout.is_some() && (status.code() == Some(128 + 9) || status.signal().is_some()) {
+        /// What `timeout` exits with having ended Git at its bound.
+        const AT_BOUND: [i32; 2] = [128 + 9, 124];
+        let at_bound =
+            status.code().is_some_and(|code| AT_BOUND.contains(&code)) || status.signal().is_some();
+        if self.timeout.is_some() && at_bound {
             Unanswered::PastBound(self.ignore_bounds.whole).into()
         } else {
             GitError::Failed { step }
@@ -1511,6 +1523,92 @@ mod stand_in {
         ));
         assert!(start.elapsed() < Duration::from_secs(20), "the deadline");
         assert!(!still_asleep(&marker), "ended with its group");
+    }
+
+    /// A stand-in for uutils' `timeout` as Ubuntu 26.04 has it, in `dir`:
+    /// run as the host runs `timeout`, it kills a `check-ignore` at its bound
+    /// and exits 124, where GNU's exits 137. Any other Git it runs as itself.
+    fn uutils_timeout(dir: &Path) -> PathBuf {
+        let program = dir.join("timeout");
+        std::fs::write(
+            &program,
+            // `--foreground --signal KILL <bound>s <git> <arguments>`. A
+            // command put in the background reads /dev/null unless given a
+            // standard input of its own, so it is given the host's.
+            "#!/bin/sh\nshift 3\nbound=\"${1%s}\"\nshift\n\
+             case \"$*\" in\n*check-ignore*) ;;\n*) exec \"$@\" ;;\nesac\n\
+             exec 3<&0\n\"$@\" <&3 3<&- &\nexec 3<&-\n\
+             sleep \"$bound\" >/dev/null\nkill -KILL $!\nwait\nexit 124\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    // A Git that `timeout` ended at the whole bound is past the bound whichever
+    // `timeout` the host has: uutils' exits 124 where GNU's exits 137, and CI's Ubuntu
+    // 26.04 runner, with uutils', took it for a Git that failed (2026-11-13). The
+    // host's own `timeout`, GNU's here, is held by
+    // `handle_races::a_git_past_its_whole_bound_is_ended_by_timeout`.
+    #[test]
+    fn a_git_ended_at_its_bound_by_uutils_timeout_is_past_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let (git, marker) = never_answering(
+            dir.path(),
+            IgnoreBounds {
+                whole: Duration::from_secs(2),
+                answer: Duration::from_secs(60),
+            },
+            56,
+        );
+        let git = Git {
+            timeout: Some(uutils_timeout(dir.path())),
+            ..git
+        };
+        let start = std::time::Instant::now();
+        let ended = git.ignored(dir.path(), &["a.c"]);
+        assert!(
+            matches!(ended, Err(GitError::Unanswered(Unanswered::PastBound(whole))) if whole == Duration::from_secs(2)),
+            "{ended:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(20), "the whole bound");
+        assert!(!still_asleep(&marker), "ended by its timeout");
+    }
+
+    // What each status a bounded Git's group ends with says, where the host has
+    // a `timeout`: either `timeout`'s at its bound, or a death by signal, is
+    // the bound; `check-ignore`'s own failure is not. With no `timeout`, no
+    // status is taken for one.
+    #[test]
+    fn each_timeouts_status_at_its_bound_is_past_it_and_gits_own_failure_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = stand_in(dir.path(), "", 0);
+        let exited = |code: i32| ExitStatus::from_raw(code << 8);
+        for (status, past) in [
+            (exited(124), true),
+            (exited(128 + 9), true),
+            (ExitStatus::from_raw(9), true),
+            (exited(128), false),
+            (exited(1), false),
+            (exited(125), false),
+        ] {
+            assert_eq!(
+                matches!(
+                    git.why_ended(status, "check-ignore"),
+                    GitError::Unanswered(Unanswered::PastBound(_))
+                ),
+                past,
+                "{status:?}"
+            );
+        }
+        let without = Git {
+            timeout: None,
+            ..stand_in(dir.path(), "", 0)
+        };
+        assert!(matches!(
+            without.why_ended(exited(124), "check-ignore"),
+            GitError::Failed { .. }
+        ));
     }
 
     // With no `timeout`, a Git that answers is asked as any: the host's own
