@@ -33,11 +33,13 @@
 //! # What it asks
 //!
 //! Short, plain instructions a model of any size can follow, and nothing of
-//! anyone's work: a probe carries no session's content. Tool results reach a
-//! model as text, as the renderers put every fragment that is not policy or
-//! contract, so continuing after a tool's result is checked as the harness
-//! continues one. Hidden reasoning is never inspected: a level is checked by
-//! being accepted and answered.
+//! anyone's work: a probe carries no session's content. A tool's result in
+//! the turn that made its call reaches a model with that call, as its
+//! provider's own pair where the renderer sends one, so continuing after a
+//! tool's result is checked as the harness continues one, and a deployment that
+//! refuses a pair is found by the probe rather than by a person's turn. Hidden
+//! reasoning is never inspected: a level is checked by being accepted and
+//! answered.
 
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
 use oath_core::ids::{ContextManifestId, InvocationId};
@@ -70,7 +72,7 @@ pub const CHECK_IMAGE_RESULT: &str = "operation contract (artifact.view) viewed 
 /// **Provisional** in form: a name and a number, raised whenever a check is
 /// added, removed or made stricter, so that a verification can be told from
 /// one made by a weaker suite.
-pub const SUITE_VERSION: &str = "oath-contract-3";
+pub const SUITE_VERSION: &str = "oath-contract-4";
 
 /// How many identical structured-output requests must each meet the schema
 /// before it is verified (not one lucky sample). **Provisional**: three is the
@@ -199,6 +201,36 @@ fn echo_tool() -> ToolDescriptor {
             "required": ["text"],
             "additionalProperties": false,
         }),
+    }
+}
+
+/// A tool's result, carried with the call it answers, and the question
+/// asked of it: the continuation checks' context.
+fn continuation() -> Vec<SemanticMessage> {
+    let mut messages = instruction(
+        "What code word did the tool return? Answer with the word alone and call no tool.",
+    );
+    messages.insert(
+        1,
+        SemanticMessage::text(
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            "the code word is lantern",
+        )
+        .answering(probe_call("contract_echo", r#"{"text":"the code word"}"#)),
+    );
+    messages
+}
+
+/// The call a check's result answers, as a turn's call is carried with
+/// its result: the model's first answer's, never failed.
+fn probe_call(tool: &str, arguments: &str) -> oath_core::context::AnsweredCall {
+    oath_core::context::AnsweredCall {
+        call_id: "contract_call_1".to_owned(),
+        tool: tool.to_owned(),
+        arguments: arguments.to_owned(),
+        response: 0,
+        failed: false,
     }
 }
 
@@ -497,19 +529,8 @@ impl Run<'_> {
         let chose = self.record("tools.choice", Some(capability::TOOLS), chose.0, chose.1);
 
         // A tool's result read and answered from, as the harness continues.
-        let mut messages = instruction(
-            "What code word did the tool return? Answer with the word alone and call no tool.",
-        );
-        messages.insert(
-            1,
-            SemanticMessage::text(
-                SemanticRole::ToolObservation,
-                ContextAuthority::ExternalEvidence,
-                "contract_echo returned: the code word is lantern",
-            ),
-        );
         let request = self
-            .request(messages, ReasoningIntensity::Off)
+            .request(continuation(), ReasoningIntensity::Off)
             .with_tools(vec![echo_tool()]);
         let continued = match self.call("tools.result", request).await? {
             Called::Answered(result) if result.text().to_lowercase().contains("lantern") => {
@@ -533,9 +554,8 @@ impl Run<'_> {
     }
 
     /// A tool's result with an image beside it (`image_tool_results`): the
-    /// image `artifact.view` shows goes after its result's text in the user
-    /// input, as the renderers put every result, and the model must answer from
-    /// it.
+    /// image `artifact.view` shows goes with its result, as the renderer sends
+    /// that call's result, and the model must answer from it.
     async fn images(&mut self) -> Result<Finding, ProbeError> {
         let artifact_id = oath_core::ids::ArtifactId::generate();
         let mut messages = instruction(
@@ -546,7 +566,8 @@ impl Run<'_> {
             SemanticRole::ToolObservation,
             ContextAuthority::ExternalEvidence,
             CHECK_IMAGE_RESULT,
-        );
+        )
+        .answering(probe_call("contract_echo", r#"{"text":"show the image"}"#));
         observation
             .attachments
             .push(oath_core::context::Attachment {
@@ -559,6 +580,7 @@ impl Run<'_> {
         messages.insert(1, observation);
         let request = self
             .request(messages, ReasoningIntensity::Off)
+            .with_tools(vec![echo_tool()])
             .with_attachment(crate::contract::AttachmentContent {
                 artifact_id,
                 media_type: "image/png".to_owned(),
@@ -582,6 +604,29 @@ impl Run<'_> {
             discovered: Value::Bool(seen),
             verified: seen.then_some(Value::Bool(true)),
         })
+    }
+
+    /// A tool's result read and answered from at `level`, as a turn that
+    /// reasons continues one: told, and no capability's, so a deployment is
+    /// never held to it, but a person reading a probe sees whether the provider
+    /// takes a turn's calls back while its model reasons.
+    async fn continued_while_reasoning(
+        &mut self,
+        level: ReasoningIntensity,
+    ) -> Result<(), ProbeError> {
+        let name = format!("tools.result.{}", level_name(level));
+        let request = self
+            .request(continuation(), level)
+            .with_tools(vec![echo_tool()]);
+        let (passed, detail) = match self.call(&name, request).await? {
+            Called::Answered(result) if result.text().to_lowercase().contains("lantern") => {
+                (true, "answered from the result".to_owned())
+            }
+            Called::Answered(result) => (false, described(&result)),
+            Called::Refused(error) => (false, refused(&error)),
+        };
+        self.record(&name, None, passed, detail);
+        Ok(())
     }
 
     async fn structured_output(&mut self) -> Result<Finding, ProbeError> {
@@ -689,6 +734,19 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
         run.structured_output().await?,
         run.reasoning(&constraints.supported_reasoning).await?,
     ];
+    // A turn's result continued from with reasoning, at the lowest level the
+    // deployment answered at above none, where it answered at any.
+    let reasoned = findings
+        .last()
+        .and_then(|finding| {
+            serde_json::from_value::<Vec<ReasoningIntensity>>(finding.discovered.clone()).ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .find(|level| *level != ReasoningIntensity::Off);
+    if let Some(level) = reasoned {
+        run.continued_while_reasoning(level).await?;
+    }
     // Where claimed: a deployment that declares no image is never sent one, by
     // a probe as by a turn.
     if constraints

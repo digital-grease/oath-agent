@@ -76,9 +76,20 @@ use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Images, Part, Rendered, bounded, measured, reach, reached_through, split, tool_names,
-    transport_error,
+    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through, split,
+    tool_names, transport_error,
 };
+
+/// A call's arguments as a `tool_use` block's `input`, which the API takes
+/// as an object alone: the arguments the model sent where they are one, and
+/// an empty object where they are not, its result saying why the call
+/// failed.
+fn tool_input(arguments: &str) -> Value {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(object @ Value::Object(_)) => object,
+        _ => Value::Object(serde_json::Map::new()),
+    }
+}
 
 /// The Messages API endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
@@ -220,11 +231,23 @@ impl AnthropicAdapter {
         request: &InferenceRequest,
         images: Images<'_>,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        // A turn's calls go as the API's own `tool_use` and `tool_result`
+        // pairs only where the request turns thinking off: with thinking on,
+        // the API requires the assistant message a result answers to begin
+        // with the thinking block the model wrote, signed, which the host
+        // does not keep. There each result is headed by its call in the user
+        // message instead.
+        let pairing = if request.reasoning == ReasoningIntensity::Off {
+            Pairing::Native
+        } else {
+            Pairing::Text
+        };
         let Rendered {
             system,
             user,
             stable_end,
-        } = split(request, &self.deployment.constraints, images)?;
+            pairs,
+        } = split(request, &self.deployment.constraints, images, pairing)?;
         let (mut tools, names) = render_tools(request)?;
         let constraints = &self.deployment.constraints;
         let max_tokens = request
@@ -260,10 +283,52 @@ impl AnthropicAdapter {
                 }
             }
         }
+        let mut messages = vec![json!({ "role": "user", "content": content })];
+        // Each answer's calls as an assistant message of `tool_use` blocks,
+        // then a user message of what each returned, its images within its
+        // `tool_result` as the API documents them, `is_error` where it
+        // failed.
+        for answer in answers(&pairs) {
+            let uses: Vec<Value> = answer
+                .iter()
+                .map(|pair| {
+                    json!({
+                        "type": "tool_use",
+                        "id": pair.call_id,
+                        "name": pair.name,
+                        "input": tool_input(&pair.arguments),
+                    })
+                })
+                .collect();
+            messages.push(json!({ "role": "assistant", "content": uses }));
+            let results: Vec<Value> = answer
+                .iter()
+                .map(|pair| {
+                    let mut content = vec![json!({ "type": "text", "text": pair.output })];
+                    content.extend(pair.images.iter().filter_map(|image| match image {
+                        Part::Image { media_type, data } => Some(json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": media_type, "data": data },
+                        })),
+                        Part::Text(_) => None,
+                    }));
+                    let mut result = json!({
+                        "type": "tool_result",
+                        "tool_use_id": pair.call_id,
+                        "content": content,
+                    });
+                    if pair.failed {
+                        result["is_error"] = Value::Bool(true);
+                    }
+                    result
+                })
+                .collect();
+            messages.push(json!({ "role": "user", "content": results }));
+        }
         let mut body = json!({
             "model": self.deployment.model,
             "max_tokens": max_tokens,
-            "messages": [{ "role": "user", "content": content }],
+            "messages": messages,
         });
         // The system prompt and the tools are the prefix that changes least, so
         // its last block is the first breakpoint; the Messages API reads the

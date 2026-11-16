@@ -573,18 +573,91 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
     }
 }
 
-/// Whether any message or input of `body` holds a content part of `kind`:
-/// an image, which a server answering text alone does not take.
+/// Whether any message or input of `body` holds a content part of `kind`,
+/// at any depth, a tool result's own content among them: an image, which a
+/// server answering text alone does not take.
 fn image_in(body: &Value, kind: &str) -> bool {
-    ["messages", "input"].iter().any(|list| {
-        body[*list].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["content"]
-                    .as_array()
-                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == kind))
-            })
+    fn holds(parts: &Value, kind: &str) -> bool {
+        parts.as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part["type"] == kind || holds(&part["content"], kind))
         })
+    }
+    ["messages", "input"].iter().any(|list| {
+        body[*list]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| holds(&item["content"], kind)))
     })
+}
+
+/// Where `body`, a request in `wire`'s format, carries a call's result in
+/// the wire's own form, its text holding `needle`, after the call it
+/// answers under the same identity: the result's place in its list, the call's
+/// identity, and the result. On a plan, the call names the namespace its tools
+/// are offered in.
+#[must_use]
+pub fn result_of_a_call<'b>(
+    wire: Wire,
+    body: &'b Value,
+    needle: &str,
+) -> Option<(usize, String, &'b Value)> {
+    match wire.format() {
+        Wire::Messages => {
+            let messages = body["messages"].as_array()?;
+            messages
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(at, message)| {
+                    let asked = &messages[at - 1];
+                    if message["role"] != "user" || asked["role"] != "assistant" {
+                        return None;
+                    }
+                    message["content"].as_array()?.iter().find_map(|block| {
+                        let id = block["tool_use_id"].as_str()?;
+                        let text = block["content"].as_array()?.first()?["text"].as_str()?;
+                        let called = asked["content"]
+                            .as_array()?
+                            .iter()
+                            .any(|used| used["type"] == "tool_use" && used["id"] == id);
+                        (block["type"] == "tool_result" && text.contains(needle) && called)
+                            .then(|| (at, id.to_owned(), block))
+                    })
+                })
+        }
+        Wire::Responses | Wire::ResponsesPlan => {
+            let input = body["input"].as_array()?;
+            input.iter().enumerate().find_map(|(at, item)| {
+                let id = item["call_id"].as_str()?;
+                let called = input[..at].iter().any(|call| {
+                    call["type"] == "function_call"
+                        && call["call_id"] == id
+                        && (wire != Wire::ResponsesPlan || call["namespace"] == PLAN_NAMESPACE)
+                });
+                (item["type"] == "function_call_output"
+                    && item["output"].as_str()?.contains(needle)
+                    && called)
+                    .then(|| (at, id.to_owned(), item))
+            })
+        }
+        Wire::ChatCompletions => {
+            let messages = body["messages"].as_array()?;
+            messages.iter().enumerate().find_map(|(at, message)| {
+                let id = message["tool_call_id"].as_str()?;
+                let called = messages[..at].iter().any(|asked| {
+                    asked["role"] == "assistant"
+                        && asked["tool_calls"]
+                            .as_array()
+                            .is_some_and(|calls| calls.iter().any(|call| call["id"] == id))
+                });
+                (message["role"] == "tool"
+                    && message["content"].as_str()?.contains(needle)
+                    && called)
+                    .then(|| (at, id.to_owned(), message))
+            })
+        }
+    }
 }
 
 /// What a capable deployment answers `body` with, in `wire`'s format.
@@ -604,13 +677,19 @@ fn answer(wire: Wire, body: &Value) -> Value {
         Reply::Call("contract_sum", json!({ "a": 2, "b": 3 }))
     } else if text.contains("What colour is the image") {
         // Named only if the image is where the wire documents one, its bytes
-        // whole, right after the text of the result that showed it.
+        // whole, with the result of the call that showed it.
         Reply::Text(if shown_beside_its_result(wire, body) {
             "red".to_owned()
         } else {
             "I was shown no image".to_owned()
         })
-    } else if text.contains("the code word is lantern") {
+    } else if result_of_a_call(wire, body, "the code word is lantern").is_some()
+        || text.contains("the result of your call contract_echo")
+            && text.contains("the code word is lantern")
+    {
+        // Answered only from a result sent with its call: as the wire pairs
+        // them, or where a renderer sends no pair, headed by its call in the
+        // user input.
         Reply::Text("lantern".to_owned())
     } else {
         Reply::Text("READY".to_owned())
@@ -628,27 +707,17 @@ fn answer(wire: Wire, body: &Value) -> Value {
 }
 
 /// Whether `body`, a request in `wire`'s format, carries the suite's image
-/// in the form that wire documents for an image in a user message, right
-/// after the text part that ends the tool result naming it.
+/// in the form that wire documents, with the result that showed it. Sent
+/// with its call: within its `tool_result`, after its text, on the Messages
+/// API; and on the others, whose tool results carry text alone, in the user
+/// message after that answer's results, after a line naming the call. A result
+/// in the user input, one that answers no call or whose call cannot go as a
+/// pair: right after the text part that ends it.
 #[must_use]
 pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(oath_inference::probe::CHECK_IMAGE);
     let url = format!("data:image/png;base64,{data}");
-    let (parts, text_kind) = match wire.format() {
-        Wire::Messages => (&body["messages"][0]["content"], "text"),
-        Wire::Responses | Wire::ResponsesPlan => (&body["input"][0]["content"], "input_text"),
-        Wire::ChatCompletions => (
-            body["messages"]
-                .as_array()
-                .and_then(|m| m.iter().find(|m| m["role"] == "user"))
-                .map_or(&Value::Null, |m| &m["content"]),
-            "text",
-        ),
-    };
-    let Some(parts) = parts.as_array() else {
-        return false;
-    };
     let is_image = |part: &Value| match wire.format() {
         Wire::Messages => {
             part["type"] == "image"
@@ -663,14 +732,58 @@ pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
             part["type"] == "image_url" && part["image_url"]["url"] == url.as_str()
         }
     };
-    parts.windows(2).any(|pair| {
-        pair[0]["type"] == text_kind
-            && pair[0]["text"].as_str().is_some_and(|text| {
-                text.ends_with("</tool_observation>")
-                    && text.contains(oath_inference::probe::CHECK_IMAGE_RESULT)
+    let Some((at, id, result)) =
+        result_of_a_call(wire, body, oath_inference::probe::CHECK_IMAGE_RESULT)
+    else {
+        let (parts, text_kind) = match wire.format() {
+            Wire::Messages => (&body["messages"][0]["content"], "text"),
+            Wire::Responses | Wire::ResponsesPlan => (&body["input"][0]["content"], "input_text"),
+            Wire::ChatCompletions => (
+                body["messages"]
+                    .as_array()
+                    .and_then(|m| m.iter().find(|m| m["role"] == "user"))
+                    .map_or(&Value::Null, |m| &m["content"]),
+                "text",
+            ),
+        };
+        return parts.as_array().is_some_and(|parts| {
+            parts.windows(2).any(|pair| {
+                pair[0]["type"] == text_kind
+                    && pair[0]["text"].as_str().is_some_and(|text| {
+                        text.ends_with("</tool_observation>")
+                            && text.contains(oath_inference::probe::CHECK_IMAGE_RESULT)
+                    })
+                    && is_image(&pair[1])
             })
-            && is_image(&pair[1])
-    })
+        });
+    };
+    let (list, text_kind) = match wire.format() {
+        Wire::Messages => {
+            return result["content"].as_array().is_some_and(|parts| {
+                parts.windows(2).any(|pair| {
+                    pair[0]["type"] == "text"
+                        && pair[0]["text"].as_str().is_some_and(|text| {
+                            text.contains(oath_inference::probe::CHECK_IMAGE_RESULT)
+                        })
+                        && is_image(&pair[1])
+                })
+            });
+        }
+        Wire::Responses | Wire::ResponsesPlan => (&body["input"], "input_text"),
+        Wire::ChatCompletions => (&body["messages"], "text"),
+    };
+    list.as_array()
+        .and_then(|items| items[at + 1..].iter().find(|item| item["role"] == "user"))
+        .and_then(|shown| shown["content"].as_array())
+        .is_some_and(|parts| {
+            parts.windows(2).any(|pair| {
+                pair[0]["type"] == text_kind
+                    && pair[0]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(id.as_str()))
+                    && is_image(&pair[1])
+            })
+        })
 }
 
 enum Reply {

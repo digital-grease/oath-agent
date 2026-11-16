@@ -146,6 +146,7 @@ impl Recalled {
             ],
             note: None,
             stable: false,
+            call: None,
         }
     }
 }

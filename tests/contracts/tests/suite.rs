@@ -87,6 +87,16 @@ async fn every_adapter_against_a_capable_deployment_is_verified_for_everything()
             "{wire:?}: {:#?}",
             report.checks
         );
+        // A turn's result is continued from with reasoning too, as a pair or
+        // headed by its call.
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.name.starts_with("tools.result.") && c.capability.is_none()),
+            "{wire:?}: {:#?}",
+            report.checks
+        );
         runs.push((wire.provider(), report));
     }
     for (provider, report) in runs {

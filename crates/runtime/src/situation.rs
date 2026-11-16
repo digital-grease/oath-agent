@@ -269,6 +269,7 @@ pub fn recent_from(
                     failed: false,
                     evidence: completed.evidence_authority,
                     image: None,
+                    asked: None,
                 });
             }
             // Failed, cancelled or unknown, each said as the host said it.
@@ -288,6 +289,7 @@ pub fn recent_from(
                     failed: true,
                     evidence: None,
                     image: None,
+                    asked: None,
                 });
             }
         }

@@ -149,6 +149,39 @@ fn request() -> InferenceRequest {
     }])
 }
 
+/// `request` with its turn's three calls, over two answers, the last
+/// failed, each with its result.
+fn with_calls(mut request: InferenceRequest) -> InferenceRequest {
+    let call = |id: &str, path: &str, response, failed| oath_core::context::AnsweredCall {
+        call_id: id.to_owned(),
+        tool: "inspect.file".to_owned(),
+        arguments: format!(r#"{{"path":"{path}"}}"#),
+        response,
+        failed,
+    };
+    request.context.messages.extend([
+        message(SemanticRole::ToolObservation, "RESULT A").answering(call(
+            "operation_a",
+            "a.py",
+            0,
+            false,
+        )),
+        message(SemanticRole::ToolObservation, "RESULT B").answering(call(
+            "operation_b",
+            "b.py",
+            0,
+            false,
+        )),
+        message(SemanticRole::ToolObservation, "RESULT C: no such file").answering(call(
+            "operation_c",
+            "c.py",
+            1,
+            true,
+        )),
+    ]);
+    request
+}
+
 /// A completed response whose output is `output`.
 fn answer(output: Value) -> Value {
     json!({
@@ -238,6 +271,56 @@ async fn the_request_carries_the_key_in_its_header_and_instructions_only_for_pol
     );
     assert_eq!(sent.body["reasoning"], json!({ "effort": "medium" }));
     assert!(sent.body.get("text").is_none());
+}
+
+// The turn's calls go after the user input as the API's own items, each
+// answer's calls and then what each returned, under the host's identity, with
+// no item `id` or reasoning item; an earlier turn's result stays in the user
+// input, and no result reaches the instructions.
+#[tokio::test]
+async fn a_turns_calls_go_as_function_calls_and_their_outputs_after_the_user_input() {
+    let server = Server::start(Reply::ok(answer(json!([said("done")])))).await;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(with_calls(request()))
+        .await
+        .unwrap();
+    let sent = &server.requests()[0].body;
+    let input = sent["input"].as_array().unwrap();
+    let user = input[0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(input[0]["role"], "user");
+    assert!(
+        user.contains("OBSERVATION: 3 files"),
+        "an earlier turn's result stays"
+    );
+    assert!(!user.contains("RESULT"), "{user}");
+    assert!(!sent["instructions"].as_str().unwrap().contains("RESULT"));
+    let shape: Vec<(String, String)> = input[1..]
+        .iter()
+        .map(|item| {
+            (
+                item["type"].as_str().unwrap().to_owned(),
+                item["call_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, String)> = [
+        ("function_call", "operation_a"),
+        ("function_call", "operation_b"),
+        ("function_call_output", "operation_a"),
+        ("function_call_output", "operation_b"),
+        ("function_call", "operation_c"),
+        ("function_call_output", "operation_c"),
+    ]
+    .iter()
+    .map(|(kind, id)| ((*kind).to_owned(), (*id).to_owned()))
+    .collect();
+    assert_eq!(shape, expected);
+    assert_eq!(input[1]["name"], "inspect_file");
+    assert_eq!(input[1]["arguments"], r#"{"path":"a.py"}"#);
+    assert!(input[1].get("id").is_none() && input[1].get("namespace").is_none());
+    assert_eq!(input[3]["output"], "RESULT A");
+    assert_eq!(input[6]["output"], "RESULT C: no such file");
+    assert!(input.iter().all(|item| item["type"] != "reasoning"));
 }
 
 #[tokio::test]

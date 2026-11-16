@@ -5898,6 +5898,17 @@ impl InProcessSessionRuntime {
 
         let mut history = crate::turn::TurnHistory::default();
         let mut names = std::collections::HashMap::new();
+        // Each call as the model made it, and which of the turn's model
+        // calls asked for it, counted as the live turn counts them: its
+        // result is sent with it as their provider's own pair. A call whose
+        // arguments cannot be read back has none, and its result goes as
+        // before.
+        let mut asked_by = std::collections::HashMap::new();
+        // The turn's operations running as each call is requested: a call
+        // requested while one runs is its code's, an execution's or a skill
+        // runner's, never the model's, whose calls run one at a time, and
+        // the live turn never shows it as the model's.
+        let mut running = std::collections::HashSet::new();
         // The artifact each `artifact.view` named.
         let mut viewing = std::collections::HashMap::new();
         let mut held = Vec::new();
@@ -5939,8 +5950,41 @@ impl InProcessSessionRuntime {
             .collect::<RuntimeResult<_>>()?;
         for event in &events {
             match &event.payload {
+                E::OperationStarted(started) => {
+                    running.insert(started.operation_id);
+                }
+                E::OperationCompleted(completed) => {
+                    running.remove(&completed.operation_id);
+                }
+                payload => {
+                    if let Some((operation_id, _, _)) = payload.operation_ending() {
+                        running.remove(&operation_id);
+                    }
+                }
+            }
+            match &event.payload {
                 E::ToolCallRequested(requested) => {
                     names.insert(requested.operation_id, requested.tool_name.clone());
+                    // The host's own join at the turn's end is not a call the
+                    // model made, as a call its code made while an operation
+                    // ran is not.
+                    let hosts_join = requested.tool_name == "agents.join"
+                        && crate::messages::join_of(&requested.arguments).1;
+                    if running.is_empty()
+                        && !hosts_join
+                        && let Ok(arguments) = self.content_text(&requested.arguments)
+                    {
+                        asked_by.insert(
+                            requested.operation_id,
+                            crate::observation::Asked {
+                                arguments,
+                                response: u32::try_from(
+                                    history.spend.model_calls.saturating_sub(1),
+                                )
+                                .unwrap_or(u32::MAX),
+                            },
+                        );
+                    }
                     history.spend.tool_calls += 1;
                     if requested.tool_name == "artifact.view"
                         && let Some(artifact_id) = serde_json::from_str::<serde_json::Value>(
@@ -6104,6 +6148,7 @@ impl InProcessSessionRuntime {
                         failed: false,
                         evidence: completed.evidence_authority,
                         image,
+                        asked: asked_by.get(&completed.operation_id).cloned(),
                     });
                 }
                 E::OperationFailed(_) | E::OperationCancelled(_) | E::OperationUnknown(_) => {
@@ -6121,6 +6166,7 @@ impl InProcessSessionRuntime {
                         failed: true,
                         evidence: None,
                         image: None,
+                        asked: asked_by.get(&operation_id).cloned(),
                     });
                 }
                 // A send to a remote agent this turn already made, before it

@@ -418,6 +418,7 @@ fn body(event: &EventEnvelope, tools: &HashMap<OperationId, String>, chars: usiz
                     failed: false,
                     evidence: None,
                     image: None,
+                    asked: None,
                 }
                 .by_identity()
             } else {

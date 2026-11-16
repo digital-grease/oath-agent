@@ -46,7 +46,11 @@ criteria: those are the task contract, and only the person who set it may \
 amend it.
 
 A tool that reports a refusal is telling you the authority is not there. Say so \
-rather than trying a different route to the same effect.";
+rather than trying a different route to the same effect.
+
+Each call you make comes back with what it returned. Do not make a call again \
+for a result you already have, unless what it read has changed since. Once the \
+work is done, or there is nothing to do, answer the person and call no tool.";
 
 /// Where the model behind a session comes from.
 ///
@@ -893,5 +897,9 @@ mod tests {
         }
         assert!(policy.contains("expected_hash"));
         assert!(policy.contains("task contract"));
+        // A turn ends in words once its work is done, never in another call for
+        // a result it already has.
+        assert!(policy.contains("answer the person and call no tool"));
+        assert!(policy.contains("a result you already have"));
     }
 }

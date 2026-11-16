@@ -29,10 +29,15 @@ use oath_telemetry::trace::TraceAccess;
 const READ: &str = r#"{"path":"src/lib.rs"}"#;
 
 fn read() -> serde_json::Value {
+    reading(READ)
+}
+
+/// An answer reading the file `arguments` name.
+fn reading(arguments: &str) -> serde_json::Value {
     serde_json::json!({
         "kind": "RESPOND", "finish_reason": "TOOL_CALL",
         "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
-                    "arguments": READ }]
+                    "arguments": arguments }]
     })
 }
 
@@ -40,9 +45,13 @@ fn answer(text: &str) -> serde_json::Value {
     serde_json::json!({ "kind": "RESPOND", "items": [{ "kind": "ASSISTANT_TEXT", "text": text }] })
 }
 
-/// A session that reads the same file seven times before it answers.
+/// A session that reads the same file seven times, and then a long one
+/// before it answers: its last context is mostly what the long one
+/// returned. A read the same as one before it is said to be unchanged
+/// rather than repeated, so the seven alone would not be most of a context.
 fn rereading(id: &str) -> EvalCase {
     let mut turns: Vec<serde_json::Value> = (0..7).map(|_| read()).collect();
+    turns.push(reading(r#"{"path":"src/long.rs"}"#));
     turns.push(answer("it adds"));
     EvalCase {
         format_version: 2,
@@ -51,10 +60,16 @@ fn rereading(id: &str) -> EvalCase {
         set: CaseSet::Search,
         category: "tools".into(),
         fixture: Fixture {
-            files: [(
-                "src/lib.rs".to_owned(),
-                "pub fn add(a: u8, b: u8) -> u8 { a + b }\n".to_owned(),
-            )]
+            files: [
+                (
+                    "src/lib.rs".to_owned(),
+                    "pub fn add(a: u8, b: u8) -> u8 { a + b }\n".to_owned(),
+                ),
+                (
+                    "src/long.rs".to_owned(),
+                    "// a line of the fixture, so that one read is most of a context\n".repeat(48),
+                ),
+            ]
             .into(),
         },
         setup: CaseSetup {
@@ -239,7 +254,13 @@ fn the_eval_agent_drafts_from_metadata_through_history_mine() {
     let exports = exports(eval.path());
     mining::mine(&production, &exports, clock().as_ref()).unwrap();
     let findings = exports.index().findings(None).unwrap();
-    let exemplar = &findings[1].finding_id;
+    // A repeated read's, the query drafted first: the answer below drafts
+    // from one.
+    let exemplar = &findings
+        .iter()
+        .find(|f| f.query == MiningQuery::RepeatedFileRead)
+        .unwrap()
+        .finding_id;
 
     let script = serde_json::json!({ "turns": [
         { "kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
@@ -300,8 +321,8 @@ fn the_eval_agent_drafts_from_metadata_through_history_mine() {
         "no prompt reached the agent"
     );
     // What it was shown names the session's tools and what it was denied,
-    // as its descriptor says.
-    assert!(text.contains("inspect.file 7 completed"), "{text}");
+    // as its descriptor says. The seven reads and the long one.
+    assert!(text.contains("inspect.file 8 completed"), "{text}");
     assert!(text.contains("denied: nothing"), "{text}");
 }
 
@@ -360,7 +381,8 @@ fn accepting_a_draft_fills_a_case_from_its_session_that_replays() {
             .as_ref()
             .and_then(|m| m.get(oath_telemetry::metrics::MetricName::ToolCalls))
             .cloned(),
-        Some(oath_telemetry::metrics::Measure::Count { value: 7 })
+        // The seven reads, and the long one before the answer.
+        Some(oath_telemetry::metrics::Measure::Count { value: 8 })
     );
 }
 

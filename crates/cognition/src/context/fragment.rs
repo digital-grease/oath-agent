@@ -82,6 +82,11 @@ pub struct FragmentSource {
     /// contract. The compiler to expose stable and dynamic fragments apart; the
     /// demand fingerprints the stable ones.
     pub stable: bool,
+    /// On a tool's result in the turn that made the call, the call it
+    /// answers: carried onto its message whatever rendering is chosen, and
+    /// counted with every one, so the call and its result are kept or left out
+    /// together.
+    pub call: Option<oath_core::context::AnsweredCall>,
 }
 
 impl FragmentSource {
@@ -106,7 +111,16 @@ impl FragmentSource {
             renderings: vec![Rendering::new(Fidelity::Full, text)],
             note: None,
             stable: false,
+            call: None,
         }
+    }
+
+    /// The same fragment, answering `call`: a tool's result in the turn
+    /// that made it.
+    #[must_use]
+    pub fn answering(mut self, call: oath_core::context::AnsweredCall) -> Self {
+        self.call = Some(call);
+        self
     }
 
     /// Add a cheaper rendering the compiler may fall back to.

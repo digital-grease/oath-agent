@@ -546,6 +546,12 @@ pub struct SemanticMessage {
     /// was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stable: bool,
+    /// On a tool's result in the turn that made the call, the call it
+    /// answers: what a renderer sends with it as its provider's own pair of
+    /// a call and its output. A placement, never a standing. Omitted when
+    /// absent, so a message written before reads back as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<AnsweredCall>,
 }
 
 impl SemanticMessage {
@@ -562,6 +568,7 @@ impl SemanticMessage {
             content: content.into(),
             attachments: Vec::new(),
             stable: false,
+            call: None,
         }
     }
 
@@ -571,6 +578,37 @@ impl SemanticMessage {
         self.stable = true;
         self
     }
+
+    /// The same message, answering `call`.
+    #[must_use]
+    pub fn answering(mut self, call: AnsweredCall) -> Self {
+        self.call = Some(call);
+        self
+    }
+}
+
+/// The call a tool's result answers, in the turn that made it.
+///
+/// Rebuilt from the ledger at every compilation, never kept at a provider:
+/// its identity is the host's, so a renderer pairs a call with its result
+/// without any provider's identifier, and a switch of provider rebuilds the
+/// same pairs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AnsweredCall {
+    /// The call's identity on the wire: its operation's.
+    pub call_id: String,
+    /// The tool, by the name the host offers it under; a renderer writes
+    /// its wire form.
+    pub tool: String,
+    /// The arguments the model sent, as JSON text, bounded by the host.
+    pub arguments: String,
+    /// Which of the turn's model calls asked for it, counted from 0: the
+    /// calls one answer made go together, as a provider that groups them
+    /// requires.
+    pub response: u32,
+    /// Whether the call failed. Its result says why.
+    pub failed: bool,
 }
 
 /// A non-text input, held in the artifact store.

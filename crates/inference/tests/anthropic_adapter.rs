@@ -142,6 +142,39 @@ fn request() -> InferenceRequest {
     }])
 }
 
+/// `request` with its turn's three calls, over two answers, the last
+/// failed, each with its result.
+fn with_calls(mut request: InferenceRequest) -> InferenceRequest {
+    let call = |id: &str, path: &str, response, failed| oath_core::context::AnsweredCall {
+        call_id: id.to_owned(),
+        tool: "inspect.file".to_owned(),
+        arguments: format!(r#"{{"path":"{path}"}}"#),
+        response,
+        failed,
+    };
+    request.context.messages.extend([
+        message(SemanticRole::ToolObservation, "RESULT A").answering(call(
+            "operation_a",
+            "a.py",
+            0,
+            false,
+        )),
+        message(SemanticRole::ToolObservation, "RESULT B").answering(call(
+            "operation_b",
+            "b.py",
+            0,
+            false,
+        )),
+        message(SemanticRole::ToolObservation, "RESULT C: no such file").answering(call(
+            "operation_c",
+            "c.py",
+            1,
+            true,
+        )),
+    ]);
+    request
+}
+
 fn answer(content: Value, stop: &str) -> Value {
     json!({
         "id": "msg_0001",
@@ -215,6 +248,86 @@ async fn the_request_carries_the_key_in_its_header_and_system_standing_only_for_
     assert_eq!(sent.body["tools"][0]["name"], "inspect_file");
     assert_eq!(sent.body["output_config"]["effort"], "medium");
     assert!(sent.body.get("thinking").is_none());
+}
+
+// With thinking off, each answer's calls are an assistant message of `tool_use`
+// blocks and what each returned a user message of `tool_result` blocks,
+// `is_error` where it failed, after the user message; an earlier turn's result
+// stays in it.
+#[tokio::test]
+async fn with_thinking_off_a_turns_calls_go_as_tool_use_and_tool_result_pairs() {
+    let server = Server::start(Reply::ok(answer(
+        json!([{ "type": "text", "text": "done" }]),
+        "end_turn",
+    )))
+    .await;
+    let mut asked = with_calls(request());
+    asked.reasoning = ReasoningIntensity::Off;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(asked)
+        .await
+        .unwrap();
+    let messages = server.requests()[0].body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+    let first = messages[0].to_string();
+    assert!(first.contains("OBSERVATION: 3 files") && !first.contains("RESULT"));
+    assert_eq!(
+        messages[1]["content"],
+        json!([
+            { "type": "tool_use", "id": "operation_a", "name": "inspect_file", "input": { "path": "a.py" } },
+            { "type": "tool_use", "id": "operation_b", "name": "inspect_file", "input": { "path": "b.py" } },
+        ])
+    );
+    assert_eq!(
+        messages[2]["content"][0],
+        json!({
+            "type": "tool_result",
+            "tool_use_id": "operation_a",
+            "content": [{ "type": "text", "text": "RESULT A" }],
+        })
+    );
+    assert_eq!(messages[3]["content"][0]["id"], "operation_c");
+    assert_eq!(messages[4]["content"][0]["tool_use_id"], "operation_c");
+    assert_eq!(messages[4]["content"][0]["is_error"], true);
+}
+
+// With thinking on, the API wants the assistant message a result answers to
+// begin with the model's signed thinking, which the host does not keep; so each
+// result goes in the user message, last, headed by its call.
+#[tokio::test]
+async fn with_thinking_on_each_result_goes_in_the_user_message_headed_by_its_call() {
+    let server = Server::start(Reply::ok(answer(
+        json!([{ "type": "text", "text": "done" }]),
+        "end_turn",
+    )))
+    .await;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(with_calls(request()))
+        .await
+        .unwrap();
+    let messages = server.requests()[0].body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(messages.len(), 1, "no tool_use without its thinking");
+    let user = messages[0].to_string();
+    assert!(!user.contains("tool_use"));
+    let heading =
+        "the result of your call inspect.file {\\\"path\\\":\\\"a.py\\\"} (call operation_a):";
+    let at = user.find(heading).unwrap_or_else(|| panic!("{user}"));
+    assert!(
+        user.find("USER: count the files").unwrap() < at,
+        "results last"
+    );
+    assert!(user.contains("(call operation_c), which failed:"));
+    assert!(user.contains("RESULT A") && user.contains("RESULT C: no such file"));
 }
 
 #[tokio::test]

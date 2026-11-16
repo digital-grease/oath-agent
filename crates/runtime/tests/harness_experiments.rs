@@ -66,8 +66,11 @@ const INSPECT_ARGS: &str = r#"{"path":"src/lib.rs"}"#;
 /// 512 overhead and 2048 tool reserve): the default policy, the instruction,
 /// the task records and the file observation fit; a policy about 450 tokens
 /// longer leaves no room for the observation. Measured, not derived: the
-/// estimator is the scripted model's four characters per token.
-const CONTEXT_LIMIT: u64 = 5_308;
+/// estimator is the scripted model's four characters per token. Grown by 59
+/// tokens when the default policy gained its paragraph on calls and their
+/// results, 235 characters, so the budget is the default policy's 700 tokens as
+/// before.
+const CONTEXT_LIMIT: u64 = 5_367;
 
 fn lib_rs() -> String {
     format!(

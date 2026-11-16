@@ -54,8 +54,8 @@ use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Images, Part, Rendered, bounded, measured, reach, reached_through, split, tool_names,
-    transport_error,
+    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through, split,
+    tool_names, transport_error,
 };
 
 /// How long one call may take, when the deployment names no limit.
@@ -168,7 +168,17 @@ impl CompatibleAdapter {
         request: &InferenceRequest,
         images: Images<'_>,
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        let rendered = split(request, &self.deployment.constraints, images)?;
+        // A turn's calls go as the wire's own `tool_calls` and `tool`
+        // messages where the request asks for no reasoning: a server that
+        // reasons may want the reasoning the model wrote sent back with the
+        // calls it made, which the host does not keep, so with a reasoning
+        // level each result is headed by its call in the user message instead.
+        let pairing = if request.reasoning == ReasoningIntensity::Off {
+            Pairing::Native
+        } else {
+            Pairing::Text
+        };
+        let rendered = split(request, &self.deployment.constraints, images, pairing)?;
         let constraints = &self.deployment.constraints;
         if !request.tools.is_empty() && !constraints.supports_tools {
             return Err(ProviderError::new(
@@ -182,11 +192,12 @@ impl CompatibleAdapter {
             .unwrap_or(constraints.output_limit)
             .min(constraints.output_limit);
 
-        // A tool message carries text alone in this wire format, and the
-        // renderers send a tool's result in the user message anyway, so an
-        // image is an `image_url` part of that user message, a data URL of its
-        // bytes, right after the text of the result that showed it and names
-        // its call. With none, the content is the one string it always was.
+        // An image goes with the text of the result that showed it as an
+        // `image_url` part of a user message, a data URL of its bytes: in the
+        // user message where its result is there, and where its result goes as
+        // a tool message, which carries text alone in this wire format, in a
+        // user message after its answer's tool messages. With none, the user
+        // message's content is the one string it always was.
         let content = match rendered.text_only() {
             Some(text) => Value::String(text.to_owned()),
             None => Value::Array(
@@ -203,12 +214,53 @@ impl CompatibleAdapter {
                     .collect(),
             ),
         };
-        let Rendered { system, .. } = rendered;
+        let Rendered { system, pairs, .. } = rendered;
         let mut messages = Vec::new();
         if !system.is_empty() {
             messages.push(json!({ "role": "system", "content": system.join("\n\n") }));
         }
         messages.push(json!({ "role": "user", "content": content }));
+        // Each answer's calls as an assistant message of its `tool_calls`,
+        // then a `tool` message for what each returned.
+        for answer in answers(&pairs) {
+            let calls: Vec<Value> = answer
+                .iter()
+                .map(|pair| {
+                    json!({
+                        "id": pair.call_id,
+                        "type": "function",
+                        "function": { "name": pair.name, "arguments": pair.arguments },
+                    })
+                })
+                .collect();
+            // An empty content rather than none: some servers require the
+            // key, and every one takes it empty beside `tool_calls`.
+            messages.push(json!({ "role": "assistant", "content": "", "tool_calls": calls }));
+            let mut shown: Vec<Value> = Vec::new();
+            for pair in answer {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": pair.call_id,
+                    "content": pair.output,
+                }));
+                if !pair.images.is_empty() {
+                    shown.push(json!({
+                        "type": "text",
+                        "text": format!("The image call {} returned:", pair.call_id),
+                    }));
+                }
+                shown.extend(pair.images.iter().filter_map(|image| match image {
+                    Part::Image { media_type, data } => Some(json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{media_type};base64,{data}") },
+                    })),
+                    Part::Text(_) => None,
+                }));
+            }
+            if !shown.is_empty() {
+                messages.push(json!({ "role": "user", "content": shown }));
+            }
+        }
         let mut body = json!({
             "model": self.deployment.model,
             "messages": messages,

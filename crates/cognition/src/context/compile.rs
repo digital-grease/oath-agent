@@ -219,6 +219,19 @@ impl<'a> Compiler<'a> {
         self
     }
 
+    /// What `rendering` of `fragment` costs, with the call it answers where
+    /// it answers one: the two are sent together, so they are counted
+    /// together.
+    fn priced(&self, fragment: &FragmentSource, rendering: &Rendering) -> u64 {
+        let call = fragment.call.as_ref().map_or(0, |call| {
+            self.estimator
+                .estimate(&format!("{} {}", call.tool, call.arguments))
+        });
+        self.estimator
+            .estimate_rendering(rendering)
+            .saturating_add(call)
+    }
+
     /// Compile the final context for one invocation.
     ///
     /// # Errors
@@ -322,13 +335,12 @@ impl<'a> Compiler<'a> {
             let fullest = fragment
                 .by_descending_fidelity()
                 .find(|rendering| accepts(constraints, rendering));
-            let first_limit =
-                fullest.and_then(|rendering| limit(self.estimator.estimate_rendering(rendering)));
+            let first_limit = fullest.and_then(|rendering| limit(self.priced(fragment, rendering)));
             let chosen = fragment
                 .by_descending_fidelity()
                 .filter(|rendering| accepts(constraints, rendering))
                 .find_map(|rendering| {
-                    let cost = self.estimator.estimate_rendering(rendering);
+                    let cost = self.priced(fragment, rendering);
                     limit(cost).is_none().then_some((rendering, cost))
                 });
 
@@ -349,7 +361,7 @@ impl<'a> Compiler<'a> {
                     .by_descending_fidelity()
                     .filter(|rendering| accepts(constraints, rendering))
                     .last()
-                    .and_then(|rendering| limit(self.estimator.estimate_rendering(rendering)));
+                    .and_then(|rendering| limit(self.priced(fragment, rendering)));
                 excluded.push(ExcludedCandidate {
                     fragment_id: id,
                     source_ref: Some(fragment.source_ref.clone()),
@@ -399,6 +411,7 @@ impl<'a> Compiler<'a> {
                 // A renderer keeps it at the front for the provider's cache;
                 // the order compiled is kept here.
                 stable: fragment.stable,
+                call: fragment.call.clone(),
             });
         }
 
@@ -460,7 +473,7 @@ impl<'a> Compiler<'a> {
             else {
                 continue;
             };
-            let cost = self.estimator.estimate_rendering(rendering);
+            let cost = self.priced(fragment, rendering);
             if spent + cost > budget.input_budget {
                 if fragment.priority.is_mandatory() {
                     out.unmet.push(format!(
@@ -515,6 +528,7 @@ impl<'a> Compiler<'a> {
                 content: rendering.text.clone(),
                 attachments: rendering.attachments.clone(),
                 stable: fragment.stable,
+                call: fragment.call.clone(),
             });
         }
         out
@@ -1879,6 +1893,90 @@ mod tests {
             source,
             text,
         )
+    }
+
+    // A result carries the call it answers onto its message, at whatever
+    // fidelity it is given, and the call's tokens are counted with it, so the
+    // two are kept or left out together.
+    #[test]
+    fn a_results_call_goes_with_it_counted_with_it_and_left_out_with_it() {
+        use oath_core::context::AnsweredCall;
+        let bench = Bench::new();
+        let call = |arguments: String| AnsweredCall {
+            call_id: "operation_a".to_owned(),
+            tool: "inspect.file".to_owned(),
+            arguments,
+            response: 0,
+            failed: false,
+        };
+        let small = call(r#"{"path":"a.py"}"#.to_owned());
+        let compiled = bench
+            .compile(
+                vec![
+                    policy("be careful"),
+                    intent("read it"),
+                    observation("operation:a (inspect.file)", "the file says hello")
+                        .with_rendering(Fidelity::Pointer, "a.py, 1 line")
+                        .answering(small.clone()),
+                    observation("operation:b (inspect.file)", "the file says hello"),
+                ],
+                200_000,
+            )
+            .unwrap();
+        let carried: Vec<Option<&AnsweredCall>> = compiled
+            .context
+            .messages
+            .iter()
+            .filter(|m| m.content == "the file says hello")
+            .map(|m| m.call.as_ref())
+            .collect();
+        assert_eq!(carried, [Some(&small), None]);
+        let cost = |source: &str| {
+            compiled
+                .manifest
+                .selected_fragments
+                .iter()
+                .find(|f| f.source_ref == source)
+                .map(|f| f.token_cost)
+                .unwrap()
+        };
+        let estimator = CharDivisorEstimator::new(4);
+        assert_eq!(
+            cost("operation:a (inspect.file)") - cost("operation:b (inspect.file)"),
+            estimator.estimate(&format!("inspect.file {}", small.arguments))
+        );
+
+        // A call past the optional cap at every rendering of its result
+        // leaves the result out with it; the same result alone is kept.
+        let huge = call(format!(r#"{{"content":"{}"}}"#, "x".repeat(100_000)));
+        let compiled = bench
+            .compile(
+                vec![
+                    policy("be careful"),
+                    intent("read it"),
+                    observation("operation:a (inspect.file)", "the file says hello")
+                        .with_rendering(Fidelity::Pointer, "a.py, 1 line")
+                        .answering(huge),
+                    observation("operation:b (inspect.file)", "the file says hello"),
+                ],
+                200_000,
+            )
+            .unwrap();
+        assert!(compiled.context.messages.iter().all(|m| m.call.is_none()));
+        assert!(
+            compiled
+                .manifest
+                .excluded_candidates
+                .iter()
+                .any(|e| e.source_ref.as_deref() == Some("operation:a (inspect.file)"))
+        );
+        assert!(
+            compiled
+                .context
+                .messages
+                .iter()
+                .any(|m| m.content == "the file says hello")
+        );
     }
 
     // Optional fragments are spent from a cap, so a large window is not filled

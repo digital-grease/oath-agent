@@ -2433,6 +2433,7 @@ mod tests {
             &request,
             &seeing(None),
             crate::wire::Images::Sent(&prepared),
+            crate::wire::Pairing::Native,
         )
         .unwrap();
         let parts = rendered

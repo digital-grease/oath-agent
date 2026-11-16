@@ -50,6 +50,140 @@ pub struct Observation {
     /// The image an `artifact.view` read, until the model call it goes to
     /// has been answered: then it is dropped, and the result is its line alone.
     pub image: Option<PendingImage>,
+    /// The call that asked for it, in the turn that made it: what its
+    /// fragment carries there, so the call and the result are sent as their
+    /// provider's own pair. None for an earlier turn's, and for a call whose
+    /// arguments could not be read back.
+    pub asked: Option<Asked>,
+}
+
+/// The fragments `results` become, standing as `standing`, each stale as
+/// `stale` finds it.
+///
+/// A result whose tool, arguments and text are those of one before it in
+/// `results` is said to be unchanged rather than repeated: the first is kept
+/// whole. One that is stale says so as any stale result does, and one with an
+/// image waiting is its own, its image going with this call alone. In the turn
+/// that made them, only results sent with their calls are collapsed, so the
+/// call an unchanged one names is one the model is shown; an earlier turn's are
+/// collapsed among themselves.
+pub fn fragments_of(
+    results: &[Observation],
+    standing: Standing,
+    stale: impl Fn(&Observation) -> Option<SourceFile>,
+) -> Vec<FragmentSource> {
+    type Key<'r> = (&'r str, Option<&'r str>, &'r str);
+    let mut first: std::collections::HashMap<Key<'_>, OperationId> =
+        std::collections::HashMap::new();
+    results
+        .iter()
+        .flat_map(|result| {
+            let stale = stale(result);
+            let asked = result.asked.as_ref().map(|asked| asked.arguments.as_str());
+            let shown_with_its_call = standing == Standing::EarlierTurn || asked.is_some();
+            if stale.is_none() && result.image.is_none() && shown_with_its_call {
+                match first.entry((result.tool.as_str(), asked, result.text.as_str())) {
+                    std::collections::hash_map::Entry::Occupied(earlier) => {
+                        return vec![result.unchanged(standing, *earlier.get())];
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(result.operation_id);
+                    }
+                }
+            }
+            result.fragments(standing, stale.as_ref())
+        })
+        .collect()
+}
+
+/// A call as the model made it, for the result that answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    /// Its arguments, as the model sent them.
+    pub arguments: String,
+    /// Which of the turn's model calls asked for it, counted from 0.
+    pub response: u32,
+}
+
+/// A call's identity on the wire: its operation's, written as `call_` and
+/// its 32 hexadecimal digits, 37 characters, within the 40 the strictest
+/// wire format takes. The same at every compilation, so a pair, a heading and
+/// an unchanged result all name a call alike.
+#[must_use]
+pub fn call_id(operation_id: OperationId) -> String {
+    format!("call_{}", operation_id.as_uuid().simple())
+}
+
+/// Arguments up to this many bytes are sent again as the model sent them.
+///
+/// **Provisional.** Larger than any ordinary call's, smaller than a file
+/// written whole: a call's own arguments are recognised, and the content it
+/// wrote is in its operation's record, not sent at every call after it.
+pub const MAX_ASKED_BYTES: usize = 16 * 1024;
+
+/// Past [`MAX_ASKED_BYTES`], each string in the arguments longer than this
+/// many bytes is cut. **Provisional**, as the bound.
+const MAX_ASKED_STRING_BYTES: usize = 1024;
+
+/// What a cut string keeps of itself, in bytes. **Provisional.**
+const ASKED_STRING_KEPT_BYTES: usize = 256;
+
+/// `arguments` as a call is sent again, always a JSON object, as every wire
+/// takes a call's arguments: an object whole up to [`MAX_ASKED_BYTES`], and
+/// past it each long string cut to its start and its length; none, an empty
+/// object; and anything else the model sent, which no call ran with, as the one
+/// string of an object, `unparsed_arguments`, cut as a long string is, so the
+/// model sees what it sent and no server refuses the request for it.
+#[must_use]
+pub fn asked_arguments(arguments: &str) -> String {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() {
+        return "{}".to_owned();
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Object(_)) if arguments.len() <= MAX_ASKED_BYTES => {
+            arguments.to_owned()
+        }
+        Ok(mut object @ serde_json::Value::Object(_)) => {
+            cut_strings(&mut object);
+            let cut = object.to_string();
+            if cut.len() <= MAX_ASKED_BYTES {
+                cut
+            } else {
+                serde_json::json!({
+                    "not_repeated": format!("{} bytes of arguments", arguments.len())
+                })
+                .to_string()
+            }
+        }
+        _ => {
+            let mut sent = serde_json::Value::String(arguments.to_owned());
+            cut_strings(&mut sent);
+            serde_json::json!({ "unparsed_arguments": sent }).to_string()
+        }
+    }
+}
+
+/// Each string in `value` longer than [`MAX_ASKED_STRING_BYTES`] cut to its
+/// first [`ASKED_STRING_KEPT_BYTES`], at a character's boundary, and its
+/// length.
+fn cut_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) if text.len() > MAX_ASKED_STRING_BYTES => {
+            let mut end = ASKED_STRING_KEPT_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            *text = format!(
+                "{}… [{} bytes in all, not repeated]",
+                &text[..end],
+                text.len()
+            );
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(cut_strings),
+        serde_json::Value::Object(map) => map.values_mut().for_each(cut_strings),
+        _ => {}
+    }
 }
 
 /// An image waiting to go with its `artifact.view`'s result into the next
@@ -200,9 +334,62 @@ impl Observation {
     }
 
     /// The fragment it becomes, standing as `standing`, stale when `stale`
-    /// names the file that changed.
+    /// names the file that changed: in the turn that made its call, carrying
+    /// that call.
     #[must_use]
     pub fn fragment(&self, standing: Standing, stale: Option<&SourceFile>) -> FragmentSource {
+        let fragment = self.unanswered(standing, stale);
+        self.answered(standing, fragment)
+    }
+
+    /// A result the same as the one `earlier` returned before it in the
+    /// list it is shown in, its tool's and its text alike: said to be so,
+    /// rather than repeated. Its call still goes with it, so the model sees
+    /// what it asked again.
+    #[must_use]
+    pub fn unchanged(&self, standing: Standing, earlier: OperationId) -> FragmentSource {
+        let priority = match standing {
+            Standing::CurrentTurn => ContextPriority::WorkingSet,
+            Standing::EarlierTurn => ContextPriority::RecentTail,
+        };
+        let text = match standing {
+            Standing::CurrentTurn => format!(
+                "Unchanged: the same result as call {} returned.",
+                call_id(earlier)
+            ),
+            Standing::EarlierTurn => format!(
+                "Unchanged: the same result as an earlier {} call returned, shown before it.",
+                self.tool
+            ),
+        };
+        let mut fragment = self
+            .base(priority, Fidelity::Full, text)
+            .with_note(format!("the same result as operation {earlier}"));
+        if let Some(hash) = self.freshness_hash() {
+            fragment = fragment.with_source_hash(hash);
+        }
+        self.answered(standing, fragment)
+    }
+
+    /// `fragment`, carrying the call that asked for it where it stands in
+    /// the turn that made the call.
+    fn answered(&self, standing: Standing, fragment: FragmentSource) -> FragmentSource {
+        match (standing, &self.asked) {
+            (Standing::CurrentTurn, Some(asked)) => {
+                fragment.answering(oath_core::context::AnsweredCall {
+                    call_id: call_id(self.operation_id),
+                    tool: self.tool.clone(),
+                    arguments: asked_arguments(&asked.arguments),
+                    response: asked.response,
+                    failed: self.failed,
+                })
+            }
+            _ => fragment,
+        }
+    }
+
+    /// The fragment it becomes, before the call it answers is added.
+    fn unanswered(&self, standing: Standing, stale: Option<&SourceFile>) -> FragmentSource {
         let priority = match standing {
             Standing::CurrentTurn => ContextPriority::WorkingSet,
             Standing::EarlierTurn => ContextPriority::RecentTail,
@@ -465,7 +652,150 @@ mod tests {
             failed: false,
             evidence: None,
             image: None,
+            asked: None,
         }
+    }
+
+    /// `observation`, asked for in the turn's second answer with `arguments`.
+    fn asked(tool: &str, text: &str, arguments: &str) -> Observation {
+        Observation {
+            asked: Some(Asked {
+                arguments: arguments.to_owned(),
+                response: 1,
+            }),
+            ..observation(tool, text)
+        }
+    }
+
+    // In the turn that made its call, a result's fragment carries that call,
+    // under its operation's identity, failed where the result is; in a later
+    // turn, and where the call is not known, none.
+    #[test]
+    fn a_result_carries_its_call_in_the_turn_that_made_it_and_no_later() {
+        let mut result = asked("inspect.file", "a.py: hello", r#"{"path":"a.py"}"#);
+        result.failed = true;
+        let current = result.fragment(Standing::CurrentTurn, None);
+        assert_eq!(
+            current.call,
+            Some(oath_core::context::AnsweredCall {
+                call_id: call_id(result.operation_id),
+                tool: "inspect.file".to_owned(),
+                arguments: r#"{"path":"a.py"}"#.to_owned(),
+                response: 1,
+                failed: true,
+            })
+        );
+        assert!(result.fragment(Standing::EarlierTurn, None).call.is_none());
+        let unknown = observation("inspect.file", "a.py: hello");
+        assert!(unknown.fragment(Standing::CurrentTurn, None).call.is_none());
+    }
+
+    // A repeat is said to be unchanged, naming the call that returned it first,
+    // its own call still with it.
+    #[test]
+    fn a_repeated_result_is_said_to_be_unchanged_with_its_own_call() {
+        let first = asked("inspect.file", "a.py: hello", r#"{"path":"a.py"}"#);
+        let again = asked("inspect.file", "a.py: hello", r#"{"path":"a.py"}"#);
+        let fragment = again.unchanged(Standing::CurrentTurn, first.operation_id);
+        assert_eq!(
+            fragment.renderings[0].text,
+            format!(
+                "Unchanged: the same result as call {} returned.",
+                call_id(first.operation_id)
+            )
+        );
+        assert_eq!(fragment.renderings.len(), 1);
+        assert_eq!(
+            fragment.call.map(|call| call.call_id),
+            Some(call_id(again.operation_id))
+        );
+        // Within the 40 characters the strictest wire format takes.
+        assert_eq!(call_id(again.operation_id).len(), 37);
+        let earlier = again.unchanged(Standing::EarlierTurn, first.operation_id);
+        assert!(
+            earlier.renderings[0]
+                .text
+                .contains("an earlier inspect.file call")
+        );
+        assert!(earlier.call.is_none());
+    }
+
+    // Only the same call returning the same text is unchanged; the same text
+    // under other arguments is its own; in the turn that made it, a result sent
+    // without its call is never collapsed nor named; a stale one says it is
+    // stale.
+    #[test]
+    fn only_the_same_call_with_the_same_result_is_unchanged() {
+        let read = |path: &str| asked("inspect.file", "hello", &format!(r#"{{"path":"{path}"}}"#));
+        let first = read("a.py");
+        let again = read("a.py");
+        let other = read("b.py");
+        let unasked = observation("inspect.file", "hello");
+        let unchanged =
+            |fragment: &FragmentSource| fragment.renderings[0].text.starts_with("Unchanged:");
+        let fragments = fragments_of(
+            &[first.clone(), unasked.clone(), other, again.clone()],
+            Standing::CurrentTurn,
+            |_| None,
+        );
+        let said: Vec<bool> = fragments.iter().map(unchanged).collect();
+        assert_eq!(said, [false, false, false, true]);
+        assert!(
+            fragments[3].renderings[0]
+                .text
+                .contains(&call_id(first.operation_id))
+        );
+        // Stale, it says so rather than that it is unchanged.
+        let changed = SourceFile {
+            path: "a.py".to_owned(),
+            content_hash: "blake3:0".to_owned(),
+        };
+        let fragments = fragments_of(&[first, again], Standing::CurrentTurn, |result| {
+            (result.asked.is_some()).then(|| changed.clone())
+        });
+        assert!(fragments.iter().all(|f| !unchanged(f)));
+        // An earlier turn's, which carry no calls, among themselves.
+        let fragments = fragments_of(&[unasked.clone(), unasked], Standing::EarlierTurn, |_| None);
+        assert!(!unchanged(&fragments[0]) && unchanged(&fragments[1]));
+    }
+
+    // Arguments within the bound go as the model sent them, none as an empty
+    // object; past it, each long string is cut to its start and its length,
+    // still JSON; and arguments that are not a JSON object go as the string of
+    // one.
+    #[test]
+    fn arguments_past_the_bound_are_cut_and_stay_json() {
+        assert_eq!(asked_arguments(r#"{"path":"a.py"}"#), r#"{"path":"a.py"}"#);
+        assert_eq!(asked_arguments("  "), "{}");
+        let content = "é".repeat(MAX_ASKED_BYTES);
+        let big = serde_json::json!({ "path": "a.py", "content": content }).to_string();
+        let cut = asked_arguments(&big);
+        assert!(cut.len() <= MAX_ASKED_BYTES, "{}", cut.len());
+        let value: serde_json::Value = serde_json::from_str(&cut).unwrap();
+        assert_eq!(value["path"], "a.py");
+        let kept = value["content"].as_str().unwrap();
+        assert!(kept.starts_with("ééé"), "{kept}");
+        assert!(
+            kept.ends_with(&format!("[{} bytes in all, not repeated]", content.len())),
+            "{kept}"
+        );
+        // What no call ran with, as the string of an object, cut as any long
+        // string is: arguments that are not JSON, or JSON but not an object.
+        for (sent, kept) in [
+            ("[1, 2]", "[1, 2]"),
+            ("{'path': 'a.py'}", "{'path': 'a.py'}"),
+        ] {
+            let shown: serde_json::Value = serde_json::from_str(&asked_arguments(sent)).unwrap();
+            assert_eq!(shown, serde_json::json!({ "unparsed_arguments": kept }));
+        }
+        let junk = "x".repeat(MAX_ASKED_BYTES + 1);
+        let shown: serde_json::Value = serde_json::from_str(&asked_arguments(&junk)).unwrap();
+        assert!(
+            shown["unparsed_arguments"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("[{} bytes in all, not repeated]", junk.len()))
+        );
     }
 
     fn fidelities(fragment: &FragmentSource) -> Vec<Fidelity> {

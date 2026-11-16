@@ -24,20 +24,63 @@ use crate::http::{HttpResponse, Reach, TransportError};
 /// not a channel for arbitrary text into the ledger.
 const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
-/// A compiled context, split into what has system standing and the one user
-/// input that carries everything else.
+/// A compiled context, split into what has system standing, the one user
+/// input that carries everything else, and the turn's calls each with its
+/// result.
 pub(crate) struct Rendered<'r> {
     /// The system policy and the agent contract, in order, each with the
     /// characters no person can see removed ([`visible_to_a_person`]).
     pub system: Vec<Cow<'r, str>>,
-    /// Every other fragment, each wrapped in its role's element, in parts:
-    /// text, and an image after the text of the result that showed it. The
-    /// stable fragments first, in the order compiled, then the rest in the
-    /// order compiled ([`split`]).
+    /// Every other fragment but those sent as [`Self::pairs`], each wrapped
+    /// in its role's element, in parts: text, and an image after the text of
+    /// the result that showed it. The stable fragments first, in the order
+    /// compiled, then the rest in the order compiled, a result answering a
+    /// call last ([`split`]).
     pub user: Vec<Part>,
     /// Where the stable fragments of [`Self::user`] end, where any is
     /// there: what a renderer marks for its provider's prompt cache.
     pub stable_end: Option<StableEnd>,
+    /// The turn's calls, each with its result, in the order they were made:
+    /// what a renderer sends after the user input as its provider's own
+    /// pairs. Empty where it sends none ([`Pairing::Text`]).
+    pub pairs: Vec<Pair>,
+}
+
+/// Whether a renderer sends the turn's calls as its provider's own pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pairing {
+    /// As pairs, where the request offers tools and the call's tool can be
+    /// named on the wire.
+    Native,
+    /// In the user input, each result headed by its call: where the
+    /// provider cannot take a pair the host can write.
+    Text,
+}
+
+/// One call the turn made, with its result.
+pub(crate) struct Pair {
+    /// Its identity on the wire, the host's own: its operation's.
+    pub call_id: String,
+    /// Its tool's name as the wire writes it ([`wire_name`]).
+    pub name: String,
+    /// Its arguments, as JSON text, every character a person cannot see
+    /// removed.
+    pub arguments: String,
+    /// Which of the turn's model calls asked for it, from 0: the calls one
+    /// answer made go together ([`answers`]).
+    pub response: u32,
+    /// Whether it failed.
+    pub failed: bool,
+    /// Its result as the compiler rendered it, stripped as every fragment
+    /// is ([`visible_to_a_person`]).
+    pub output: String,
+    /// The images its result carries, in order, each a [`Part::Image`].
+    pub images: Vec<Part>,
+}
+
+/// `pairs` in the groups one answer of the model made, each in order.
+pub(crate) fn answers(pairs: &[Pair]) -> impl Iterator<Item = &[Pair]> {
+    pairs.chunk_by(|a, b| a.response == b.response)
 }
 
 /// Where a user input's stable fragments end.
@@ -117,9 +160,11 @@ pub(crate) fn split<'r>(
     request: &'r InferenceRequest,
     constraints: &ModelConstraints,
     images: Images<'_>,
+    pairing: Pairing,
 ) -> Result<Rendered<'r>, ProviderError> {
     let mut system: Vec<Cow<'r, str>> = Vec::new();
     let mut user: Vec<Part> = Vec::new();
+    let mut pairs: Vec<Pair> = Vec::new();
     let mut text = String::new();
     for message in request.context.messages.iter().filter(|m| standing(m)) {
         // Every fragment's text, whatever its source and however it reached
@@ -147,17 +192,101 @@ pub(crate) fn split<'r>(
     // at each place it is carried (`crate::scale::Prepared`).
     let mut carried: std::collections::HashMap<oath_core::ids::ArtifactId, usize> =
         std::collections::HashMap::new();
+    // The tools the request offers, by the host's name, written as the wire
+    // writes them: a call is sent under the name it was offered under.
+    let offered: HashMap<&str, String> = request
+        .tools
+        .iter()
+        .filter_map(|tool| wire_name(&tool.name).map(|name| (tool.name.as_str(), name)))
+        .collect();
     for (stable, message) in user_input(request) {
         if !stable && any_stable && stable_end.is_none() {
             stable_end = Some(ends_here(&text, &user));
         }
         any_stable |= stable;
         let content = visible_to_a_person(&message.content);
+        // A call the turn made, with its result, sent as its provider's own
+        // pair where it can be: where the request offers tools, the call's tool
+        // has a name on the wire, and the renderer sends pairs at all.
+        let paired = message.call.as_ref().and_then(|call| {
+            let name = (pairing == Pairing::Native && !request.tools.is_empty())
+                .then(|| {
+                    offered
+                        .get(call.tool.as_str())
+                        .cloned()
+                        .or_else(|| wire_name(&call.tool))
+                })
+                .flatten()?;
+            Some((call, name))
+        });
+        if let Some((call, name)) = paired {
+            let (arguments, removed) = oath_core::text::strip_invisible(&call.arguments);
+            // An empty text is refused by some providers' tool results; the
+            // host says so in its own words.
+            let said = if content.trim().is_empty() {
+                Cow::Borrowed("(the call returned nothing)")
+            } else {
+                content
+            };
+            // A result whose role is not a tool's own, a child agent's for
+            // one, keeps its role's element in the output, as it does in the
+            // user input: its standing is said, not lost to the provider's tool
+            // role.
+            let mut output = if message.role == SemanticRole::ToolObservation {
+                said.into_owned()
+            } else {
+                let label = role_label(message.role);
+                format!("<{label}>\n{said}\n</{label}>")
+            };
+            if removed > 0 {
+                output.push_str(&format!(
+                    "\n{} from the call's arguments",
+                    removed_note(removed)
+                ));
+            }
+            let mut shown = Vec::new();
+            for attachment in &message.attachments {
+                let count = carried.entry(attachment.artifact_id).or_insert(0);
+                let nth = *count;
+                *count += 1;
+                match image_part(request, constraints, attachment, images, nth)? {
+                    Some(image) => shown.push(image),
+                    None => {
+                        if let Images::Sent(prepared) = images
+                            && let Some(crate::scale::Outcome::Withheld(note)) =
+                                prepared.of(attachment.artifact_id, nth)
+                        {
+                            output.push('\n');
+                            output.push_str(note);
+                        }
+                    }
+                }
+            }
+            pairs.push(Pair {
+                call_id: call.call_id.clone(),
+                name,
+                arguments: arguments.into_owned(),
+                response: call.response,
+                failed: call.failed,
+                output,
+                images: shown,
+            });
+            continue;
+        }
         let label = role_label(message.role);
         if !text.is_empty() || !user.is_empty() {
             text.push_str("\n\n");
         }
-        text.push_str(&format!("<{label}>\n{content}\n</{label}>"));
+        match &message.call {
+            // A result that answers a call but cannot go as a pair is headed
+            // by its call, so the model can tell what it asked from what it
+            // was given.
+            Some(call) => text.push_str(&format!(
+                "<{label}>\n{}\n{content}\n</{label}>",
+                call_heading(call)
+            )),
+            None => text.push_str(&format!("<{label}>\n{content}\n</{label}>")),
+        }
         for attachment in &message.attachments {
             let count = carried.entry(attachment.artifact_id).or_insert(0);
             let nth = *count;
@@ -198,7 +327,19 @@ pub(crate) fn split<'r>(
         system,
         user,
         stable_end,
+        pairs,
     })
+}
+
+/// The line a result is headed by where its call cannot go as a pair.
+fn call_heading(call: &oath_core::context::AnsweredCall) -> String {
+    let (arguments, _) = oath_core::text::strip_invisible(&call.arguments);
+    format!(
+        "the result of your call {} {arguments} (call {}){}:",
+        call.tool,
+        call.call_id,
+        if call.failed { ", which failed" } else { "" }
+    )
 }
 
 /// Whether `message` stands in the system content: a policy or the
@@ -220,11 +361,20 @@ pub(crate) fn user_input(
     request: &InferenceRequest,
 ) -> impl Iterator<Item = (bool, &oath_core::context::SemanticMessage)> {
     let user_input = request.context.messages.iter().filter(|m| !standing(m));
+    // A result answering a call last, in the order compiled, whether it goes
+    // as a pair or headed in the user input: so the images a call carries
+    // are in one order however its renderer sends them.
     user_input
         .clone()
-        .filter(|m| m.stable)
+        .filter(|m| m.stable && m.call.is_none())
         .map(|m| (true, m))
-        .chain(user_input.filter(|m| !m.stable).map(|m| (false, m)))
+        .chain(
+            user_input
+                .clone()
+                .filter(|m| !m.stable && m.call.is_none())
+                .map(|m| (false, m)),
+        )
+        .chain(user_input.filter(|m| m.call.is_some()).map(|m| (false, m)))
 }
 
 /// `text` as a model is sent it: every character a person cannot see or
@@ -418,6 +568,23 @@ pub(crate) type Named<'r> = (
     HashMap<String, String>,
 );
 
+/// `name` as a provider's API accepts a tool's name: letters, digits, `_`
+/// and `-`, each other character `_`, at most 64; `None` where it cannot
+/// be ([`tool_names`]).
+pub(crate) fn wire_name(name: &str) -> Option<String> {
+    let rendered: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    (!rendered.is_empty() && rendered.len() <= 64).then_some(rendered)
+}
+
 /// Each offered tool under the name a provider's API accepts, and the map
 /// from those names back to the catalogue's.
 ///
@@ -434,18 +601,7 @@ pub(crate) fn tool_names(request: &InferenceRequest) -> Result<Named<'_>, Provid
     let mut tools = Vec::new();
     let mut names = HashMap::new();
     for tool in &request.tools {
-        let rendered: String = tool
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        if rendered.is_empty() || rendered.len() > 64 {
+        let Some(rendered) = wire_name(&tool.name) else {
             return Err(ProviderError::new(
                 ErrorClass::InvalidToolSchema,
                 format!(
@@ -453,7 +609,7 @@ pub(crate) fn tool_names(request: &InferenceRequest) -> Result<Named<'_>, Provid
                     tool.name
                 ),
             ));
-        }
+        };
         if let Some(previous) = names.insert(rendered.clone(), tool.name.clone()) {
             return Err(ProviderError::new(
                 ErrorClass::InvalidToolSchema,
@@ -654,6 +810,153 @@ mod tests {
         assert_eq!(role_label(R::UserConstraint), "user_constraints");
     }
 
+    /// A request whose turn called `tool` twice over two answers, each with
+    /// its result, the first empty and the second's arguments holding a
+    /// character no person can see; `tools` offered.
+    fn calling(tool: &str, tools: Vec<crate::contract::ToolDescriptor>) -> InferenceRequest {
+        use oath_core::context::{AnsweredCall, ContextAuthority, SemanticMessage};
+        let call = |id: &str, arguments: &str, response| AnsweredCall {
+            call_id: id.to_owned(),
+            tool: tool.to_owned(),
+            arguments: arguments.to_owned(),
+            response,
+            failed: false,
+        };
+        let said = |role, text: &str| {
+            SemanticMessage::text(role, ContextAuthority::ExternalEvidence, text)
+        };
+        InferenceRequest::new(
+            oath_core::ids::InvocationId::generate(),
+            oath_core::context::SemanticContext::new(
+                oath_core::ids::ContextManifestId::generate(),
+                vec![
+                    said(SemanticRole::SystemPolicy, "POLICY"),
+                    said(SemanticRole::ToolObservation, "   ").answering(call(
+                        "operation_a",
+                        r#"{"path":"a.py"}"#,
+                        0,
+                    )),
+                    said(SemanticRole::CurrentUser, "fix the build"),
+                    said(SemanticRole::ToolObservation, "it passed").answering(call(
+                        "operation_b",
+                        "{\"cmd\":\"te\u{200B}st\"}",
+                        1,
+                    )),
+                ],
+            ),
+            oath_core::inference::ReasoningIntensity::Off,
+        )
+        .with_tools(tools)
+    }
+
+    fn tool(name: &str) -> crate::contract::ToolDescriptor {
+        crate::contract::ToolDescriptor {
+            name: name.to_owned(),
+            description: "a tool".to_owned(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    fn constraints() -> ModelConstraints {
+        crate::contract::ProviderAdapter::constraints(&crate::scripted::ScriptedModel::new(
+            Vec::new(),
+        ))
+    }
+
+    // A turn's calls leave the user input and the system content for pairs, in
+    // the order made, grouped by the answer that made them, each under its
+    // tool's wire name; an empty result says so; a character no person can see
+    // is stripped from the arguments and counted in the result.
+    #[test]
+    fn a_turns_calls_are_pairs_grouped_by_answer_and_never_in_the_user_input() {
+        let request = calling("run.tests", vec![tool("run.tests")]);
+        let rendered = split(&request, &constraints(), Images::Measured, Pairing::Native).unwrap();
+        let [Part::Text(user)] = rendered.user.as_slice() else {
+            panic!("one text part");
+        };
+        assert_eq!(user, "<current_user>\nfix the build\n</current_user>");
+        assert!(rendered.system.iter().all(|s| !s.contains("passed")));
+        let ids: Vec<&str> = rendered.pairs.iter().map(|p| p.call_id.as_str()).collect();
+        assert_eq!(ids, ["operation_a", "operation_b"]);
+        assert!(rendered.pairs.iter().all(|p| p.name == "run_tests"));
+        assert_eq!(answers(&rendered.pairs).count(), 2);
+        assert_eq!(rendered.pairs[0].output, "(the call returned nothing)");
+        assert_eq!(rendered.pairs[1].arguments, r#"{"cmd":"test"}"#);
+        assert!(
+            rendered.pairs[1]
+                .output
+                .ends_with("[1 invisible character removed] from the call's arguments"),
+            "{}",
+            rendered.pairs[1].output
+        );
+    }
+
+    // A result whose role is not a tool's own, a child agent's, keeps its
+    // role's element inside its pair, so its standing is not lost to the
+    // provider's tool role.
+    #[test]
+    fn a_child_agents_result_keeps_its_element_inside_its_pair() {
+        use oath_core::context::{AnsweredCall, ContextAuthority, SemanticMessage};
+        let request = InferenceRequest::new(
+            oath_core::ids::InvocationId::generate(),
+            oath_core::context::SemanticContext::new(
+                oath_core::ids::ContextManifestId::generate(),
+                vec![
+                    SemanticMessage::text(
+                        SemanticRole::CurrentUser,
+                        ContextAuthority::ExternalEvidence,
+                        "ask the child",
+                    ),
+                    SemanticMessage::text(
+                        SemanticRole::AgentResult,
+                        ContextAuthority::ExternalEvidence,
+                        "the child found it",
+                    )
+                    .answering(AnsweredCall {
+                        call_id: "call_1".to_owned(),
+                        tool: "agents.join".to_owned(),
+                        arguments: "{}".to_owned(),
+                        response: 0,
+                        failed: false,
+                    }),
+                ],
+            ),
+            oath_core::inference::ReasoningIntensity::Off,
+        )
+        .with_tools(vec![tool("agents.join")]);
+        let rendered = split(&request, &constraints(), Images::Measured, Pairing::Native).unwrap();
+        assert_eq!(
+            rendered.pairs[0].output,
+            "<agent_result>\nthe child found it\n</agent_result>"
+        );
+    }
+
+    // Where a pair cannot be sent, with no tools offered, a renderer that sends
+    // none, or a tool with no name on the wire, each result goes last in the
+    // user input, headed by its call.
+    #[test]
+    fn a_call_that_cannot_go_as_a_pair_heads_its_result_last_in_the_user_input() {
+        let long = "t".repeat(65);
+        for (request, pairing) in [
+            (calling("run.tests", Vec::new()), Pairing::Native),
+            (calling("run.tests", vec![tool("run.tests")]), Pairing::Text),
+            (calling(&long, vec![tool("run.tests")]), Pairing::Native),
+        ] {
+            let rendered = split(&request, &constraints(), Images::Measured, pairing).unwrap();
+            assert!(rendered.pairs.is_empty());
+            let [Part::Text(user)] = rendered.user.as_slice() else {
+                panic!("one text part");
+            };
+            let asked = user.find("fix the build").unwrap();
+            let first = user
+                .find("(call operation_a):\n")
+                .unwrap_or_else(|| panic!("{user}"));
+            let second = user.find("(call operation_b):\nit passed").unwrap();
+            assert!(asked < first && first < second, "{user}");
+            assert!(user.contains("<tool_observation>\nthe result of your call "));
+        }
+    }
+
     // An MCP prompt's answer reaches the user input under its own label, never
     // the system content, whatever role a message of it was given by its
     // server.
@@ -674,7 +977,7 @@ mod tests {
         let constraints = crate::contract::ProviderAdapter::constraints(
             &crate::scripted::ScriptedModel::new(Vec::new()),
         );
-        let rendered = split(&request, &constraints, Images::Measured).unwrap();
+        let rendered = split(&request, &constraints, Images::Measured, Pairing::Native).unwrap();
         assert!(rendered.system.is_empty());
         let [Part::Text(text)] = rendered.user.as_slice() else {
             panic!("one text part");
@@ -720,7 +1023,7 @@ mod tests {
         let constraints = crate::contract::ProviderAdapter::constraints(
             &crate::scripted::ScriptedModel::new(Vec::new()),
         );
-        let rendered = split(&request, &constraints, Images::Measured).unwrap();
+        let rendered = split(&request, &constraints, Images::Measured, Pairing::Native).unwrap();
         assert_eq!(rendered.system, ["POLICY"]);
         let [Part::Text(text)] = rendered.user.as_slice() else {
             panic!("one text part");
@@ -759,7 +1062,8 @@ mod tests {
             let constraints = crate::contract::ProviderAdapter::constraints(
                 &crate::scripted::ScriptedModel::new(Vec::new()),
             );
-            let rendered = split(&request, &constraints, Images::Measured).unwrap();
+            let rendered =
+                split(&request, &constraints, Images::Measured, Pairing::Native).unwrap();
             assert!(rendered.system.is_empty(), "{authority:?}");
             let [Part::Text(text)] = rendered.user.as_slice() else {
                 panic!("one text part");
@@ -811,13 +1115,24 @@ mod tests {
             image_long_edge: None,
         };
         let unprepared = crate::scale::Prepared::default();
-        let Err(error) = split(&request, &constraints, Images::Sent(&unprepared)) else {
+        let Err(error) = split(
+            &request,
+            &constraints,
+            Images::Sent(&unprepared),
+            Pairing::Native,
+        ) else {
             panic!("an unprepared image is refused");
         };
         assert_eq!(error.class, ErrorClass::InvalidRequest);
         assert!(error.message.contains("was not prepared"), "{error}");
         let prepared = crate::scale::prepare_here(&request, crate::scale::Target::default());
-        let rendered = split(&request, &constraints, Images::Sent(&prepared)).unwrap();
+        let rendered = split(
+            &request,
+            &constraints,
+            Images::Sent(&prepared),
+            Pairing::Native,
+        )
+        .unwrap();
         assert!(
             rendered
                 .user

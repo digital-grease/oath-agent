@@ -344,6 +344,11 @@ struct TurnProgress {
     /// The results of the tools this turn ran, rendered fresh for each
     /// compilation so their fidelity and freshness are decided then.
     results: Vec<crate::observation::Observation>,
+    /// Which of the turn's model calls asked for the calls now running,
+    /// counted from 0: what each result's call says, so the calls one answer
+    /// made are sent together. Set as an answer's actions are carried out; a
+    /// resumed turn's held calls are its last answer's.
+    answering: u32,
     /// What this turn has already learned, so a repeat is recognisable.
     ///
     /// No-progress signals are all forms of "the same thing happened again",
@@ -635,6 +640,7 @@ impl TurnRunner<'_> {
             state,
             observations: Vec::new(),
             results: Vec::new(),
+            answering: 0,
             seen_observations: std::collections::BTreeSet::new(),
             last_event: started.id,
             consecutive_refused: 0,
@@ -1591,6 +1597,8 @@ impl TurnRunner<'_> {
             state,
             observations: Vec::new(),
             results: Vec::new(),
+            answering: u32::try_from(history.spend.model_calls.saturating_sub(1))
+                .unwrap_or(u32::MAX),
             seen_observations: std::collections::BTreeSet::new(),
             last_event: resumed.id,
             consecutive_refused: 0,
@@ -1755,7 +1763,7 @@ impl TurnRunner<'_> {
                     taints: Vec::new(),
                 };
                 if let Err(reason) = self
-                    .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused)
+                    .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused, true)
                     .and_then(|()| {
                         self.revoke_unspent_answer(handle, &mut progress, call.approval_id)
                             .map_err(StopReason::Host)
@@ -3170,6 +3178,10 @@ impl TurnRunner<'_> {
             made_progress: false,
             held: false,
         };
+        // The answer these actions came from: the turn's model calls so far,
+        // the last of them this one.
+        progress.answering =
+            u32::try_from(budget.spend().model_calls.saturating_sub(1)).unwrap_or(u32::MAX);
 
         for action in &interpreted.actions {
             self.pass_gate().await;
@@ -4507,7 +4519,8 @@ impl TurnRunner<'_> {
         origin: &CallOrigin,
     ) -> Result<(), StopReason> {
         if origin.can_wait() {
-            self.record_tool_outcome(handle, turn_id, progress, call, outcome)
+            let by_the_model = matches!(origin, CallOrigin::Model);
+            self.record_tool_outcome(handle, turn_id, progress, call, outcome, by_the_model)
         } else {
             self.journal_outcome(handle, turn_id, progress, outcome)
         }
@@ -5169,6 +5182,10 @@ impl TurnRunner<'_> {
     /// A tool result is not appended to a conversation array. It becomes an
     /// event, artifacts, and a bounded observation, and the next context
     /// compilation decides what to include.
+    ///
+    /// `by_the_model` where the model made the call: its result carries the
+    /// call, sent with it as their provider's own pair; the host's own join
+    /// at a turn's end, which the model never asked for, carries none.
     fn record_tool_outcome(
         &self,
         handle: &SessionHandle,
@@ -5176,6 +5193,7 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
         outcome: &ToolOutcome,
+        by_the_model: bool,
     ) -> Result<(), StopReason> {
         self.journal_outcome(handle, turn_id, progress, outcome)?;
         progress.results.push(crate::observation::Observation {
@@ -5197,6 +5215,10 @@ impl TurnRunner<'_> {
                     sensitivity: None,
                     withheld: None,
                 }),
+            asked: by_the_model.then(|| crate::observation::Asked {
+                arguments: call.arguments.clone(),
+                response: progress.answering,
+            }),
         });
         Ok(())
     }
@@ -6254,15 +6276,11 @@ impl TurnRunner<'_> {
         results: &[crate::observation::Observation],
         standing: crate::observation::Standing,
     ) -> Vec<FragmentSource> {
-        results
-            .iter()
-            .flat_map(|result| {
-                let stale = result
-                    .stale_source(|path| self.catalog.current_hash(path))
-                    .cloned();
-                result.fragments(standing, stale.as_ref())
-            })
-            .collect()
+        crate::observation::fragments_of(results, standing, |result| {
+            result
+                .stale_source(|path| self.catalog.current_hash(path))
+                .cloned()
+        })
     }
 
     /// The notice a turn begins with when its task's turns before it ended
@@ -9189,6 +9207,7 @@ mod tests {
                 sensitivity: class,
                 withheld: None,
             }),
+            asked: None,
         }
     }
 

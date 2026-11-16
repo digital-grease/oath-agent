@@ -120,6 +120,39 @@ fn with_tool(request: InferenceRequest) -> InferenceRequest {
     }])
 }
 
+/// `request` with its turn's three calls, over two answers, the last
+/// failed, each with its result.
+fn with_calls(mut request: InferenceRequest) -> InferenceRequest {
+    let call = |id: &str, path: &str, response, failed| oath_core::context::AnsweredCall {
+        call_id: id.to_owned(),
+        tool: "inspect.file".to_owned(),
+        arguments: format!(r#"{{"path":"{path}"}}"#),
+        response,
+        failed,
+    };
+    request.context.messages.extend([
+        message(SemanticRole::ToolObservation, "RESULT A").answering(call(
+            "operation_a",
+            "a.py",
+            0,
+            false,
+        )),
+        message(SemanticRole::ToolObservation, "RESULT B").answering(call(
+            "operation_b",
+            "b.py",
+            0,
+            false,
+        )),
+        message(SemanticRole::ToolObservation, "RESULT C: no such file").answering(call(
+            "operation_c",
+            "c.py",
+            1,
+            true,
+        )),
+    ]);
+    request
+}
+
 fn completion(message: Value, finish: &str, usage: Option<Value>) -> Value {
     let mut body = json!({
         "id": "chatcmpl-1",
@@ -175,6 +208,90 @@ async fn policy_is_the_system_message_and_nothing_undeclared_is_sent() {
     for undeclared in ["tools", "reasoning_effort", "response_format"] {
         assert!(sent.body.get(undeclared).is_none(), "{undeclared}");
     }
+}
+
+// Each answer's calls are an assistant message of its `tool_calls`, then a
+// `tool` message for what each returned, after the user message.
+#[tokio::test]
+async fn a_turns_calls_go_as_tool_calls_and_tool_messages_after_the_user_message() {
+    let server = support::Server::start(ok(said("done")), PATH).await;
+    adapter(deployment(
+        &server.url,
+        constraints(true, false, &[ReasoningIntensity::Off]),
+    ))
+    .invoke(with_calls(with_tool(request(ReasoningIntensity::Off))))
+    .await
+    .unwrap();
+    let messages = server.requests()[0].body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "assistant",
+            "tool"
+        ]
+    );
+    assert!(!messages[1].to_string().contains("RESULT"));
+    assert_eq!(
+        messages[2]["tool_calls"],
+        json!([
+            { "id": "operation_a", "type": "function", "function": { "name": "inspect_file", "arguments": r#"{"path":"a.py"}"# } },
+            { "id": "operation_b", "type": "function", "function": { "name": "inspect_file", "arguments": r#"{"path":"b.py"}"# } },
+        ])
+    );
+    assert_eq!(messages[2]["content"], "");
+    assert_eq!(
+        messages[3],
+        json!({ "role": "tool", "tool_call_id": "operation_a", "content": "RESULT A" })
+    );
+    assert_eq!(messages[5]["tool_calls"][0]["id"], "operation_c");
+    assert_eq!(messages[6]["tool_call_id"], "operation_c");
+}
+
+// With a reasoning level, a server that reasons may want its reasoning sent
+// back with the calls, which the host does not keep, so each result is headed
+// by its call in the user message.
+#[tokio::test]
+async fn with_a_reasoning_level_each_result_is_headed_by_its_call_in_the_user_message() {
+    let server = support::Server::start(ok(said("done")), PATH).await;
+    adapter(deployment(
+        &server.url,
+        constraints(
+            true,
+            false,
+            &[ReasoningIntensity::Off, ReasoningIntensity::Low],
+        ),
+    ))
+    .invoke(with_calls(with_tool(request(ReasoningIntensity::Low))))
+    .await
+    .unwrap();
+    let messages = server.requests()[0].body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["system", "user"]);
+    let user = messages[1]["content"].as_str().unwrap();
+    assert!(
+        user.contains(
+            r#"the result of your call inspect.file {"path":"a.py"} (call operation_a):"#
+        ),
+        "{user}"
+    );
 }
 
 #[tokio::test]

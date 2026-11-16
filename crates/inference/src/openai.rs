@@ -72,9 +72,27 @@ use crate::credential::{CredentialBinding, CredentialResolver, Secret, TokenErro
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Images, Part, Rendered, bounded, measured, reach, reached_through, split, tool_names,
-    transport_error,
+    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through, split,
+    tool_names, transport_error,
 };
+
+/// A part of a user message as the Responses API takes it: an image as a
+/// data URL of its bytes, as the API documents one.
+fn input_part(part: Part) -> Value {
+    input_part_ref(&part)
+}
+
+/// As [`input_part`], borrowing the part.
+fn input_part_ref(part: &Part) -> Value {
+    match part {
+        Part::Text(text) => json!({ "type": "input_text", "text": text }),
+        Part::Image { media_type, data } => json!({
+            "type": "input_image",
+            "image_url": format!("data:{media_type};base64,{data}"),
+            "detail": "auto",
+        }),
+    }
+}
 
 /// The Responses API endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/responses";
@@ -230,7 +248,17 @@ impl OpenaiAdapter {
     ) -> Result<(Value, HashMap<String, String>), ProviderError> {
         // The stable fragments' end is a cache mark this API takes none of:
         // it caches a byte-identical prefix by itself.
-        let Rendered { system, user, .. } = split(request, &self.deployment.constraints, images)?;
+        let Rendered {
+            system,
+            user,
+            pairs,
+            ..
+        } = split(
+            request,
+            &self.deployment.constraints,
+            images,
+            Pairing::Native,
+        )?;
         let (tools, names) = tool_names(request)?;
         let constraints = &self.deployment.constraints;
         let max_output_tokens = request
@@ -242,24 +270,53 @@ impl OpenaiAdapter {
         // An image is an `input_image` part of the user input after the
         // text of the result that showed it, as a data URL, as the
         // Responses API documents one; the plan route takes the same input.
-        let content: Vec<Value> = user
-            .into_iter()
-            .map(|part| match part {
-                Part::Text(text) => json!({ "type": "input_text", "text": text }),
-                Part::Image { media_type, data } => json!({
-                    "type": "input_image",
-                    "image_url": format!("data:{media_type};base64,{data}"),
-                    "detail": "auto",
-                }),
-            })
-            .collect();
+        let content: Vec<Value> = user.into_iter().map(input_part).collect();
+        let mut input = vec![json!({
+            "type": "message",
+            "role": "user",
+            "content": content,
+        })];
+        // The turn's calls, each answer's in order and then what each
+        // returned, as the API's own items. Written by the host from its
+        // record: no item's `id` and no reasoning item, the host keeping none;
+        // on the plan route, in the namespace its tools are offered in. An
+        // image a result carries follows that answer's outputs in a user
+        // message, after a line naming its call.
+        for answer in answers(&pairs) {
+            for pair in answer {
+                let mut call = json!({
+                    "type": "function_call",
+                    "call_id": pair.call_id,
+                    "name": pair.name,
+                    "arguments": pair.arguments,
+                });
+                if plan {
+                    call["namespace"] = Value::String(PLAN_NAMESPACE.to_owned());
+                }
+                input.push(call);
+            }
+            let mut shown: Vec<Value> = Vec::new();
+            for pair in answer {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": pair.call_id,
+                    "output": pair.output,
+                }));
+                if !pair.images.is_empty() {
+                    shown.push(json!({
+                        "type": "input_text",
+                        "text": format!("The image call {} returned:", pair.call_id),
+                    }));
+                }
+                shown.extend(pair.images.iter().map(input_part_ref));
+            }
+            if !shown.is_empty() {
+                input.push(json!({ "type": "message", "role": "user", "content": shown }));
+            }
+        }
         let mut body = json!({
             "model": self.deployment.model,
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": content,
-            }],
+            "input": input,
             // Nothing of a call is kept at the provider, so a later call never
             // depends on it.
             "store": false,
