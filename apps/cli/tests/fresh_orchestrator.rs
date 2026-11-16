@@ -338,11 +338,15 @@ fn fresh_runs_the_client_as_its_agent_and_the_same_command_resumes_it() {
     terminal.signal(rustix::process::Signal::HUP);
     let (_, after) = terminal.wait();
     terminal.given_back(&after, true);
+    // Named by the closing line, which the client prints as it leaves
+    // whatever `[shell] print_on_exit` says: the session's identity, whose
+    // last eight digits are its short form.
     let printed = terminal.printed_after();
     let short = printed
-        .split("session …")
+        .split("oath session show ")
         .nth(1)
-        .and_then(|rest| rest.get(..8))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|id| id.get(id.len().saturating_sub(8)..))
         .unwrap_or_else(|| panic!("no session named:\n{printed}"))
         .to_owned();
     drop(terminal);

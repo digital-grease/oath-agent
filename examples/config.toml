@@ -32,8 +32,9 @@ history = 1000
 mouse = true
 color = true
 title = true
-# Print the transcript to the terminal when the shell exits.
-print_on_exit = true
+# Print the transcript to the terminal when the shell exits, so it stays in
+# the terminal's scrollback; by default only the closing line is printed.
+print_on_exit = false
 # How a changed file is opened from the shell; `{path}` and `{line}` are
 # filled in. Without it, $VISUAL or $EDITOR.
 open = ["nvim", "+{line}", "{path}"]

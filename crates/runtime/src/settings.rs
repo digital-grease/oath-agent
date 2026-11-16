@@ -18,7 +18,7 @@
 //! mouse = true
 //! color = true
 //! title = true
-//! print_on_exit = true
+//! print_on_exit = false
 //! open = ["nvim", "+{line}", "{path}"]
 //! open_wait = true
 //!
@@ -547,7 +547,10 @@ pub struct ShellSettings {
     pub color: bool,
     /// Whether it sets the terminal's title.
     pub title: bool,
-    /// Whether it prints its transcript when it exits.
+    /// Whether it prints its transcript when it exits. False by default: the
+    /// conversation stays out of the terminal's scrollback unless a person asks
+    /// for it there; the closing line, and why the client ended where the host
+    /// ended it, are printed either way.
     pub print_on_exit: bool,
     /// The command a changed file is opened with, `{path}` and `{line}`
     /// its placeholders; `None` for `$VISUAL` or `$EDITOR`.
@@ -573,7 +576,7 @@ impl Default for ShellSettings {
             mouse: true,
             color: true,
             title: true,
-            print_on_exit: true,
+            print_on_exit: false,
             open: None,
             open_wait: true,
             theme: None,

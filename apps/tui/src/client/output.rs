@@ -42,6 +42,10 @@ impl Renderer for ClientRenderer {
         let _ = self.shown.send(Shown::Line(text.to_owned()));
     }
 
+    fn ended(&mut self, why: &str) {
+        let _ = self.shown.send(Shown::Ended(why.to_owned()));
+    }
+
     fn snapshot(&mut self, snapshot: &SessionSnapshot, replayed: bool) {
         // The line shell's words for it, as one block.
         let mut kept = Kept(Vec::new());

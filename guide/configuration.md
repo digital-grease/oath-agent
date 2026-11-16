@@ -70,7 +70,8 @@ Yours and the system's, never a project's. Every key is optional.
 | `[memory] idle_consolidation_minutes` | `30` | how long a daemon is idle before it consolidates memory, 0 to 10,080; 0 never does |
 | `[grants] default` | every capability the built-in tools use | what a turn may do when no `--allow` says; `[]` grants none. A file naming `[grants]` that cannot be read stops every start rather than being set aside |
 | `[shell] history` | `1000` | prompts kept in the shell's history, 0 to 100,000 |
-| `[shell] mouse`, `color`, `title`, `print_on_exit`, `open_wait` | `true` | the full-screen client's mouse, colour, terminal title, the transcript printed on exit, and whether opening a file waits for the editor |
+| `[shell] mouse`, `color`, `title`, `open_wait` | `true` | the full-screen client's mouse, colour and terminal title, and whether opening a file waits for the editor |
+| `[shell] print_on_exit` | `false` | whether the full-screen client prints the conversation to the terminal's scrollback as it leaves; it always prints the `oath session show` line |
 | `[shell] open` | `$VISUAL` or `$EDITOR` | how a file is opened from the shell, a program and its arguments, `{path}` and `{line}` filled in |
 | `[shell] theme` | `"default"` | the full-screen client's theme, a built-in or one in `themes/` ([Themes](shell.md#themes)) |
 | `[shell] color_depth` | `"auto"` | the colours the terminal takes, `16`, `256` or `truecolor`; `OATH_COLOR_DEPTH` says over it |

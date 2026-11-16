@@ -62,6 +62,7 @@ fn waiting(lab: &Lab, columns: u16, rows: u16) -> Terminal {
 #[test]
 fn an_approval_answered_from_the_panel_lets_the_turn_go_on_and_the_held_prompt_follow() {
     let lab = lab();
+    crate::client::printing_on_exit(&lab);
     let _daemon = lab.daemon();
     let mut terminal = waiting(&lab, 120, 40);
     terminal.type_in(b"and then the docs\r");

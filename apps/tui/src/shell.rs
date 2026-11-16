@@ -515,7 +515,7 @@ impl Shell {
                         }
                     }
                     None => {
-                        renderer.line("(the host closed the connection)");
+                        renderer.ended("(the host closed the connection)");
                         break;
                     }
                 },

@@ -338,11 +338,13 @@ drag in most terminals.
 
 `:quit` or Ctrl-D leaves the client; the session goes on. However the client
 ends, by `:quit`, a hang-up, a terminate, the daemon going away or a crash, it gives
-the terminal back as it found it, and then prints the latest 2,000 lines of
+the terminal back as it found it and prints the `oath session show` command
+that shows what the session did. The conversation stays out of your
+scrollback: with `print_on_exit = true` the client first prints the latest 2,000 lines of
 what it showed to the terminal's normal screen, so they are in your
-scrollback, closed by the `oath session show` command that prints the rest.
-After a crash the crash's message is printed first, and the line before
-that closing one names it again.
+scrollback above that command. When the daemon went away, the line saying so
+is printed whatever you set. After a crash the crash's message is printed
+first, and the line before that closing one names it again.
 
 ## Settings
 
@@ -357,7 +359,7 @@ theme = "default"     # the theme the client draws in: see Themes below
 color_depth = "auto"  # "16", "256" or "truecolor"; OATH_COLOR_DEPTH says over it
 banner = true         # false hides a theme's welcome banner
 animate = true        # false stops a theme's spinner
-print_on_exit = true  # false prints only the closing line when the client leaves
+print_on_exit = false # true prints the conversation to your scrollback when the client leaves
 open = ["nvim", "+{line}", "{path}"]  # absent: $VISUAL or $EDITOR with +{line} {path}
 open_wait = true      # false starts a graphical editor and does not wait for it
 title = true          # false leaves the terminal's title alone

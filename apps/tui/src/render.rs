@@ -40,6 +40,14 @@ pub trait Renderer: Send {
     /// Show one line.
     fn line(&mut self, text: &str);
 
+    /// Say why the session loop ended where it was the host's doing and not
+    /// the person's: the host closed the connection. A line in the line
+    /// shell; the full-screen client also prints it as it leaves, whether
+    /// or not it prints its transcript.
+    fn ended(&mut self, why: &str) {
+        self.line(why);
+    }
+
     /// Show `lines` apart from the session's history, under `title`: what
     /// `:status`, `:usage`, `:context` and `:show approval` asked for. The
     /// full-screen client opens an overlay; the line shell prints the lines.

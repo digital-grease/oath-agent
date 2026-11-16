@@ -359,12 +359,25 @@ fn answered(lab: &Lab, arguments: &[&str]) -> Terminal {
     terminal
 }
 
+/// `[shell] print_on_exit = true` in the person's configuration: the
+/// transcript printed as the client leaves, as a person who wants it in
+/// their scrollback sets, the default being only the closing line.
+pub(crate) fn printing_on_exit(lab: &Lab) {
+    std::fs::write(
+        lab.path("config/oath/config.toml"),
+        "schema_version = 1\n[shell]\nprint_on_exit = true\n",
+    )
+    .unwrap();
+}
+
 // `:quit` gives the terminal back, its modes as they were and every escape
-// undone, and leaves the transcript in the terminal's normal screen, headed by
-// the session's short id and closed by the command that shows the rest.
+// undone, and with `print_on_exit = true` leaves the transcript in the
+// terminal's normal screen, headed by the session's short id and closed by the
+// command that shows the rest.
 #[test]
 fn quitting_gives_the_terminal_back_and_leaves_the_transcript_in_the_scrollback() {
     let lab = Lab::new();
+    printing_on_exit(&lab);
     let _daemon = lab.daemon();
     let mut terminal = answered(&lab, &[]);
     assert!(count(&terminal.seen(), PASTE_ON) > 0);
@@ -396,10 +409,11 @@ fn quitting_gives_the_terminal_back_and_leaves_the_transcript_in_the_scrollback(
 }
 
 // A hang-up and a terminate from outside each leave as `:quit` does, the
-// terminal given back.
+// terminal given back and the transcript printed.
 #[test]
 fn a_hangup_and_a_terminate_give_the_terminal_back() {
     let lab = Lab::new();
+    printing_on_exit(&lab);
     let _daemon = lab.daemon();
     for signal in [rustix::process::Signal::HUP, rustix::process::Signal::TERM] {
         let mut terminal = answered(&lab, &[]);
@@ -415,7 +429,8 @@ fn a_hangup_and_a_terminate_give_the_terminal_back() {
 }
 
 // The daemon going away leaves the client, the terminal given back and the
-// host's closing in what it prints.
+// host's closing in what it prints, though by default the transcript is not: a
+// person is told why the client closed.
 #[test]
 fn the_daemon_going_away_gives_the_terminal_back() {
     let lab = Lab::new();
@@ -424,12 +439,15 @@ fn the_daemon_going_away_gives_the_terminal_back() {
     drop(daemon);
     let (_, after) = terminal.wait();
     terminal.given_back(&after, true);
+    let printed = terminal.printed_after();
     assert!(
-        terminal
-            .printed_after()
-            .contains("(the host closed the connection)"),
-        "{}",
-        terminal.printed_after()
+        printed.contains("(the host closed the connection)"),
+        "{printed}"
+    );
+    assert!(!printed.contains("< the build is fixed"), "{printed}");
+    assert!(
+        printed.contains("for the rest: oath session show session_"),
+        "{printed}"
     );
 }
 
@@ -451,6 +469,7 @@ fn a_panic_gives_the_terminal_back_before_its_message_then_prints_the_transcript
         ),
     ] {
         let lab = Lab::new();
+        printing_on_exit(&lab);
         let _daemon = lab.daemon();
         let mut command = lab.command(&[], true);
         command.env(variable, "the build is fixed");
@@ -517,16 +536,16 @@ fn a_copy_reaches_the_terminal_as_its_clipboard_escape() {
 
 // A resize draws at once at the new size, the too-small screen below the least,
 // and the whole client again above it; `[shell] mouse = false` leaves the mouse
-// to the terminal, `print_on_exit = false` prints only the closing line, and
-// `color = false` draws no colour. (`NO_COLOR` is held by `oath-tui`'s
-// `no_colour_draws_no_colour`: crossterm itself writes no colour where it is
-// set, so the terminal cannot tell.)
+// to the terminal, `color = false` draws no colour, and `print_on_exit` unset,
+// false by default, prints only the closing line. (`NO_COLOR` is held by
+// `oath-tui`'s `no_colour_draws_no_colour`: crossterm itself writes no colour
+// where it is set, so the terminal cannot tell.)
 #[test]
 fn a_resize_redraws_at_once_and_the_settings_are_followed() {
     let lab = Lab::new();
     std::fs::write(
         lab.path("config/oath/config.toml"),
-        "schema_version = 1\n[shell]\nmouse = false\nprint_on_exit = false\ncolor = false\n",
+        "schema_version = 1\n[shell]\nmouse = false\ncolor = false\n",
     )
     .unwrap();
     let _daemon = lab.daemon();

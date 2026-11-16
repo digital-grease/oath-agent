@@ -803,8 +803,9 @@ fn an_executable_replaced_under_a_serving_daemon_is_told_to_an_attached_client()
 // scrollback.
 #[test]
 fn inside_tmux_and_over_ssh_the_client_takes_only_what_they_forward() {
-    use crate::client::{ALTERNATE, Lab, Terminal, count};
+    use crate::client::{ALTERNATE, Lab, Terminal, count, printing_on_exit};
     let lab = Lab::new();
+    printing_on_exit(&lab);
     let _daemon = lab.daemon();
     let mut command = lab.command(&[], true);
     command

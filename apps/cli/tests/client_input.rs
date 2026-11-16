@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::client::{ALTERNATE, Lab, NORMAL, PATIENCE, Terminal, count};
+use crate::client::{ALTERNATE, Lab, NORMAL, PATIENCE, Terminal, count, printing_on_exit};
 
 /// The client opened in the lab's folder, waiting for its first prompt.
 ///
@@ -66,6 +66,7 @@ fn wait_until(what: &str, terminal: &Terminal, done: impl Fn() -> bool) {
 #[test]
 fn a_paste_and_added_lines_are_each_one_prompt() {
     let lab = Lab::new();
+    printing_on_exit(&lab);
     let _daemon = lab.daemon();
     let mut terminal = opened(&lab, lab.command(&[], true), 40);
     let block: Vec<String> = (1..=10).map(|n| format!("pasted line {n}")).collect();
@@ -97,6 +98,7 @@ fn a_paste_and_added_lines_are_each_one_prompt() {
 #[test]
 fn a_prompt_composed_in_the_editor_is_sent_once_and_an_empty_one_sends_nothing() {
     let lab = Lab::new();
+    printing_on_exit(&lab);
     let _daemon = lab.daemon();
     let count_file = lab.path("compose.count");
     let script = editor(
@@ -262,6 +264,7 @@ fn o_opens_a_changed_file_at_its_line_and_a_path_outside_the_folder_is_refused()
 #[test]
 fn ctrl_c_clears_then_cancels_then_a_second_within_two_seconds_leaves() {
     let lab = Lab::new();
+    printing_on_exit(&lab);
     std::fs::write(
         lab.path("m.json"),
         serde_json::json!({ "turns": [
@@ -294,6 +297,7 @@ fn ctrl_c_clears_then_cancels_then_a_second_within_two_seconds_leaves() {
 #[test]
 fn ctrl_z_gives_the_screen_back_and_ctrl_d_leaves_with_the_output_kept() {
     let lab = Lab::new();
+    printing_on_exit(&lab);
     let _daemon = lab.daemon();
     let mut terminal = opened(&lab, lab.command(&[], true), 24);
     terminal.type_in(b"fix the build\r");

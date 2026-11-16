@@ -516,7 +516,9 @@ fn the_client_opens_only_on_a_terminal_that_is_not_dumb_and_not_plain() {
 
 // Leaving, the client prints its transcript's latest 2,000 lines at the
 // terminal's width, headed by the session's short id and closed by the command
-// that shows the rest; with `print_on_exit = false`, the closing line alone.
+// that shows the rest; with `print_on_exit = false`, the closing line alone,
+// after the line saying why the host ended the session loop where it did, which
+// the transcript holds once.
 #[test]
 fn the_exit_print_keeps_the_latest_lines_within_its_bound_closed_by_session_show() {
     let mut state = attached((80, 24));
@@ -546,6 +548,28 @@ fn the_exit_print_keeps_the_latest_lines_within_its_bound_closed_by_session_show
     assert_eq!(lines[1], "session …4f2a1c9b in /home/pat/project");
     assert_eq!(lines[4], "word word word word word word word word");
     assert_eq!(lines.len(), 8);
+    let mut state = attached((80, 24));
+    note(&mut state, "the build is fixed");
+    state.update(Input::Shown(Shown::Ended(
+        "(the host closed the connection)".to_owned(),
+    )));
+    assert_eq!(
+        exit_lines(&state, 80, false),
+        vec![
+            "(the host closed the connection)".to_owned(),
+            format!("for the rest: oath session show {SESSION}")
+        ]
+    );
+    let printed = exit_lines(&state, 80, true);
+    assert!(printed.iter().any(|line| line == "the build is fixed"));
+    assert_eq!(
+        printed
+            .iter()
+            .filter(|line| line.contains("host closed"))
+            .count(),
+        1,
+        "{printed:?}"
+    );
     // Before any session, nothing names one.
     let mut state = ClientState::new((80, 24), look(true));
     note(&mut state, "no session opened in /home/pat/project");

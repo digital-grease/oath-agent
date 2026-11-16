@@ -41,6 +41,10 @@ pub enum Shown {
     /// A line of the shell's own words: a notice, a refusal, a listing's
     /// line, a recap's line.
     Line(String),
+    /// Why the session loop ended, where the host ended it: shown as a
+    /// line, and printed as the client leaves even where its transcript is
+    /// not.
+    Ended(String),
     /// The session as it is on attach, its lines as the line shell prints
     /// them.
     Snapshot {
@@ -545,6 +549,9 @@ pub struct ClientState {
     pub size: (u16, u16),
     /// The session attached, once a snapshot named it.
     pub session: Option<SessionId>,
+    /// Why the session loop ended, where the host ended it: printed as the
+    /// client leaves whatever `print_on_exit` says.
+    pub ended: Option<String>,
     /// Its folder.
     pub folder: Option<String>,
     /// What the settings let it do.
@@ -607,6 +614,7 @@ impl ClientState {
             notice: None,
             size,
             session: None,
+            ended: None,
             folder: None,
             look,
             ticks: 0,
@@ -820,6 +828,10 @@ impl ClientState {
     fn show(&mut self, shown: Shown) {
         match shown {
             Shown::Line(text) => self.push(Message::new(Kind::Note, &text)),
+            Shown::Ended(why) => {
+                self.push(Message::new(Kind::Note, &why));
+                self.ended = Some(why);
+            }
             Shown::Snapshot { lines, snapshot } => {
                 self.status.snapshot(&snapshot);
                 self.session = Some(snapshot.session.session_id);

@@ -176,7 +176,9 @@ pub fn colour(setting: bool, no_color: Option<&OsStr>) -> bool {
 /// What the client prints as it leaves, at the terminal's `width`: with
 /// `print`, the latest [`EXIT_LINES`] rows of its transcript, headed by the
 /// session's short id; and the line naming the command that shows the
-/// rest, alone without `print`.
+/// rest, without `print` after the line saying why the host ended the
+/// session loop where it did, so a person is told why the client closed
+/// whatever they set.
 #[must_use]
 pub fn exit_lines(state: &ClientState, width: usize, print: bool) -> Vec<String> {
     // The theme's goodbye, the last line printed.
@@ -188,7 +190,7 @@ pub fn exit_lines(state: &ClientState, width: usize, print: bool) -> Vec<String>
         .chain(goodbye)
         .collect();
     if !print {
-        return closing;
+        return state.ended.iter().cloned().chain(closing).collect();
     }
     // The banner is a welcome, never printed.
     let rows: Vec<String> = state
