@@ -26,7 +26,7 @@ use oath_core::authority::EvidenceAuthority;
 use oath_core::context::{
     ContextAuthority, ContextPriority, Fidelity, FragmentKind, SemanticRole, SourceFile,
 };
-use oath_core::ids::{ArtifactId, OperationId};
+use oath_core::ids::{ArtifactId, OperationId, PersonQuestionId, TurnId};
 
 /// One recorded tool result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +112,51 @@ pub struct Asked {
 #[must_use]
 pub fn call_id(operation_id: OperationId) -> String {
     format!("call_{}", operation_id.as_uuid().simple())
+}
+
+/// The identity of a `person.ask` call on the wire: its question's, written
+/// as an operation's is, so a turn resumed with the person's answer names the
+/// call that asked it alike.
+#[must_use]
+pub fn question_call_id(question_id: PersonQuestionId) -> String {
+    format!("call_{}", question_id.as_uuid().simple())
+}
+
+/// The identity of a call the loop carries out itself and records nothing
+/// of, a `task.update` or a call it refuses: derived from its turn, which of
+/// the turn's model calls made it and its place among that answer's calls, so
+/// it is the host's own, the same at every compilation, and mints no identifier
+/// a reproducible run would then depend on. Written as an operation's is, 37
+/// characters.
+#[must_use]
+pub fn loop_call_id(turn_id: TurnId, response: u32, position: usize) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"oath.loop_call\0");
+    hasher.update(turn_id.as_uuid().as_bytes());
+    hasher.update(&response.to_le_bytes());
+    hasher.update(&u64::try_from(position).unwrap_or(u64::MAX).to_le_bytes());
+    let digits = hasher.finalize().to_hex();
+    format!("call_{}", &digits[..32])
+}
+
+/// The call a result the loop gives the model itself answers, the result
+/// of a `task.update`, of a `person.ask` or of a call it refuses: sent with
+/// it as their provider's own pair, its arguments bounded as any call's are.
+#[must_use]
+pub fn loop_call(
+    call_id: String,
+    tool: &str,
+    arguments: &str,
+    response: u32,
+    failed: bool,
+) -> oath_core::context::AnsweredCall {
+    oath_core::context::AnsweredCall {
+        call_id,
+        tool: tool.to_owned(),
+        arguments: asked_arguments(arguments),
+        response,
+        failed,
+    }
 }
 
 /// Arguments up to this many bytes are sent again as the model sent them.
@@ -757,6 +802,39 @@ mod tests {
         // An earlier turn's, which carry no calls, among themselves.
         let fragments = fragments_of(&[unasked.clone(), unasked], Standing::EarlierTurn, |_| None);
         assert!(!unchanged(&fragments[0]) && unchanged(&fragments[1]));
+    }
+
+    // A call the loop carries out itself is named by its turn, its answer and
+    // its place in it, the same each time it is derived and different for any
+    // other call, in the form and length of an operation's, within Chat
+    // Completions' 40; and a question's call by its question, as an operation's
+    // by its operation.
+    #[test]
+    fn a_call_the_loop_carries_out_is_named_alike_every_time_and_unlike_any_other() {
+        use oath_core::ids::{PersonQuestionId, TurnId};
+        let turn = TurnId::generate();
+        let id = loop_call_id(turn, 2, 1);
+        assert_eq!(id, loop_call_id(turn, 2, 1));
+        assert_eq!(id.len(), call_id(OperationId::generate()).len());
+        assert_eq!(id.len(), 37);
+        assert!(id.starts_with("call_"));
+        assert!(id[5..].chars().all(|c| c.is_ascii_hexdigit()));
+        let others = [
+            loop_call_id(turn, 2, 0),
+            loop_call_id(turn, 1, 1),
+            loop_call_id(TurnId::generate(), 2, 1),
+        ];
+        assert!(others.iter().all(|other| *other != id), "{others:?}");
+        let question = PersonQuestionId::generate();
+        assert_eq!(
+            question_call_id(question),
+            format!("call_{}", question.as_uuid().simple())
+        );
+        let call = loop_call(id.clone(), "task.update", "not json", 2, true);
+        assert_eq!(call.call_id, id);
+        assert_eq!(call.response, 2);
+        assert!(call.failed);
+        assert_eq!(call.arguments, asked_arguments("not json"));
     }
 
     // Arguments within the bound go as the model sent them, none as an empty

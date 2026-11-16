@@ -162,6 +162,26 @@ pub fn answered(question: &PersonQuestion) -> String {
     )
 }
 
+/// The `person.ask` call that asked `question`, as the host read it: its
+/// question and the choices it offered, which is what its record keeps of
+/// the call, the call's own text not being recorded. Sent with the answer
+/// as their pair.
+#[must_use]
+pub fn asked_arguments(question: &PersonQuestion) -> String {
+    let mut arguments = serde_json::Map::new();
+    arguments.insert(
+        "question".to_owned(),
+        serde_json::Value::String(question.question.clone()),
+    );
+    if !question.choices.is_empty() {
+        arguments.insert(
+            "choices".to_owned(),
+            serde_json::Value::from(question.choices.clone()),
+        );
+    }
+    serde_json::Value::Object(arguments).to_string()
+}
+
 /// How a question reads in the conversation an agent's later turns are
 /// shown: the agent's words to its person.
 #[must_use]

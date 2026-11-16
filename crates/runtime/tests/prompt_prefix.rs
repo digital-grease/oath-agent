@@ -70,12 +70,16 @@ impl Wire {
 
     /// An answer calling `inspect.file` on `notes.txt`.
     fn tool_call(self) -> Value {
-        let arguments = json!({ "path": "notes.txt" });
+        self.calling("inspect_file", &json!({ "path": "notes.txt" }))
+    }
+
+    /// An answer calling the tool its wire names `name` with `arguments`.
+    fn calling(self, name: &str, arguments: &Value) -> Value {
         match self {
             Self::Messages => json!({
                 "id": "msg_1", "type": "message", "role": "assistant",
                 "content": [{
-                    "type": "tool_use", "id": "toolu_1", "name": "inspect_file",
+                    "type": "tool_use", "id": "toolu_1", "name": name,
                     "input": arguments
                 }],
                 "stop_reason": "tool_use",
@@ -85,7 +89,7 @@ impl Wire {
                 "id": "resp_1", "object": "response", "status": "completed",
                 "output": [{
                     "type": "function_call", "id": "fc_1", "call_id": "call_1",
-                    "name": "inspect_file", "arguments": arguments.to_string(),
+                    "name": name, "arguments": arguments.to_string(),
                     "status": "completed"
                 }],
                 "usage": {
@@ -102,7 +106,7 @@ impl Wire {
                         "role": "assistant", "content": null,
                         "tool_calls": [{
                             "id": "call_1", "type": "function",
-                            "function": { "name": "inspect_file", "arguments": arguments.to_string() }
+                            "function": { "name": name, "arguments": arguments.to_string() }
                         }]
                     },
                     "finish_reason": "tool_calls"
@@ -679,5 +683,136 @@ async fn a_resumed_turn_sends_the_calls_it_made_before_its_wait_as_their_pairs()
     assert_eq!(
         sent[1].3,
         format!("Unchanged: the same result as call {} returned.", sent[0].0)
+    );
+}
+
+// A call the loop carries out itself, a `task.update`, reaches the model as its
+// pair as the broker's do, found when four `task.update` results went back with
+// no call, the last a repeat that changed nothing; and a turn's calls go in the
+// order of the answers that made them, though the loop gathers its own results
+// before the broker's. The proposal names no task the session has, so it is
+// refused, its pair a failure.
+#[tokio::test]
+async fn the_loops_own_calls_reach_the_model_as_pairs_in_the_order_their_answers_made_them() {
+    let update = json!({ "task_id": "task_none", "expected_task_state_version": 1 });
+    for wire in Wire::ALL {
+        let bodies = session(
+            wire,
+            vec![
+                wire.tool_call(),
+                wire.calling("task_update", &update),
+                wire.text("done"),
+            ],
+            &["read the notes"],
+        )
+        .await;
+        assert_eq!(bodies.len(), 3, "{wire:?}");
+        if wire == Wire::Messages && bodies[2]["thinking"]["type"] != "disabled" {
+            let user = wire.user_input(&bodies[2]);
+            let read = user
+                .find("the result of your call inspect.file")
+                .unwrap_or_else(|| panic!("{user}"));
+            let updated = user
+                .find("the result of your call task.update")
+                .unwrap_or_else(|| panic!("{user}"));
+            assert!(read < updated, "{user}");
+            continue;
+        }
+        let sent = pairs(wire, &bodies[2]);
+        assert_eq!(sent.len(), 2, "{wire:?}: {}", bodies[2]);
+        assert_eq!(
+            sent[0].1, "inspect_file",
+            "{wire:?}: the earlier answer first"
+        );
+        assert!(sent[0].3.contains("the build uses make"), "{wire:?}");
+        let (id, name, arguments, output) = &sent[1];
+        assert!(id.starts_with("call_") && id.len() == 37, "{wire:?}: {id}");
+        assert_eq!(name, "task_update");
+        assert_eq!(arguments, &update);
+        assert!(
+            output.starts_with("the task-state proposal was rejected"),
+            "{wire:?}: {output}"
+        );
+        assert_ne!(*id, sent[0].0);
+        assert!(
+            !wire
+                .user_input(&bodies[2])
+                .contains("proposal was rejected"),
+            "{wire:?}: a result in the user input"
+        );
+        if wire == Wire::Messages {
+            let failed = bodies[2]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                .find(|block| block["tool_use_id"] == json!(id))
+                .unwrap();
+            assert_eq!(failed["is_error"], true, "a refused proposal is a failure");
+        }
+        // The call before it was sent the first answer's pair alone.
+        assert_eq!(pairs(wire, &bodies[1]).len(), 1, "{wire:?}");
+    }
+}
+
+// The person's answer to a question the model asked is the call's result, so a
+// turn resumed with it sends it as the `person.ask` call's pair, named by the
+// question, its arguments the question and choices the host recorded.
+#[tokio::test]
+async fn a_persons_answer_reaches_the_resumed_model_as_the_pair_of_the_call_that_asked() {
+    let wire = Wire::Responses;
+    let asked = json!({ "question": "Which branch?", "choices": ["main", "dev"] });
+    let live = Live::start(
+        wire,
+        vec![
+            wire.calling("person_ask", &asked),
+            wire.text("basing it on dev"),
+        ],
+        false,
+    )
+    .await;
+    let session = live
+        .rt
+        .create_session("open the pull request")
+        .await
+        .unwrap();
+    let waited = live
+        .rt
+        .prompt(session, "open the pull request", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{:?}", waited.failure);
+    let question = waited
+        .waiting_on_question
+        .expect("it waits on its question");
+    let person = oath_store::repository::session::get(&live.db.reader().unwrap(), session)
+        .unwrap()
+        .unwrap()
+        .principal_id;
+    live.rt.answer_question(person, question, "dev").unwrap();
+    let resumed = live.rt.resume(session, Cancellation::new()).await.unwrap();
+    assert_eq!(
+        resumed.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        resumed.failure
+    );
+
+    let bodies = live.bodies();
+    assert_eq!(bodies.len(), 2);
+    let sent = pairs(wire, &bodies[1]);
+    assert_eq!(sent.len(), 1, "{}", bodies[1]);
+    let (id, name, arguments, output) = &sent[0];
+    assert_eq!(*id, format!("call_{}", question.as_uuid().simple()));
+    assert_eq!(name, "person_ask");
+    assert_eq!(arguments, &asked);
+    assert!(
+        output.contains(&format!("answered your question {question}: dev")),
+        "{output}"
+    );
+    assert!(
+        !wire
+            .user_input(&bodies[1])
+            .contains("answered your question")
     );
 }

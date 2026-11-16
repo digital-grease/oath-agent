@@ -349,6 +349,10 @@ struct TurnProgress {
     /// made are sent together. Set as an answer's actions are carried out; a
     /// resumed turn's held calls are its last answer's.
     answering: u32,
+    /// Which of that answer's calls the loop carries out now, counted from
+    /// 0: with the turn and `answering`, the identity of a call it carries
+    /// out itself and records nothing of (`crate::observation::loop_call_id`).
+    calling: usize,
     /// What this turn has already learned, so a repeat is recognisable.
     ///
     /// No-progress signals are all forms of "the same thing happened again",
@@ -641,6 +645,7 @@ impl TurnRunner<'_> {
             observations: Vec::new(),
             results: Vec::new(),
             answering: 0,
+            calling: 0,
             seen_observations: std::collections::BTreeSet::new(),
             last_event: started.id,
             consecutive_refused: 0,
@@ -1599,6 +1604,7 @@ impl TurnRunner<'_> {
             results: Vec::new(),
             answering: u32::try_from(history.spend.model_calls.saturating_sub(1))
                 .unwrap_or(u32::MAX),
+            calling: 0,
             seen_observations: std::collections::BTreeSet::new(),
             last_event: resumed.id,
             consecutive_refused: 0,
@@ -1648,10 +1654,11 @@ impl TurnRunner<'_> {
         // The person's answers to its questions are the calls' results. They
         // are their words, and authorize nothing (invariant 10).
         for answer in person_answers {
-            progress.observations.push(situation::observation_fragment(
-                crate::questions::TOOL,
-                &answer,
-            ));
+            let fragment = situation::observation_fragment(crate::questions::TOOL, &answer.text);
+            progress.observations.push(match answer.call {
+                Some(call) => fragment.answering(call),
+                None => fragment,
+            });
         }
         // The answer it waited for, or why there is none, is what it goes on
         // with; an answer is read now, and not compiled again as unread.
@@ -3183,11 +3190,12 @@ impl TurnRunner<'_> {
         progress.answering =
             u32::try_from(budget.spend().model_calls.saturating_sub(1)).unwrap_or(u32::MAX);
 
-        for action in &interpreted.actions {
+        for (position, action) in interpreted.actions.iter().enumerate() {
             self.pass_gate().await;
             if self.cancellation.is_cancelled() {
                 break;
             }
+            progress.calling = position;
             match action {
                 HarnessAction::TaskStateProposal(call) => {
                     let refused = self.apply_proposal(handle, turn_id, progress, call)?;
@@ -3280,10 +3288,10 @@ impl TurnRunner<'_> {
                             format!("`{}` is not available: this host runs no Python", call.name)
                         }
                     };
-                    progress.observations.push(situation::observation_fragment(
-                        format!("tool:{}", call.name),
-                        &said,
-                    ));
+                    progress.observations.push(
+                        situation::observation_fragment(format!("tool:{}", call.name), &said)
+                            .answering(loop_call(turn_id, progress, call, true)),
+                    );
                 }
             }
         }
@@ -5368,51 +5376,56 @@ impl TurnRunner<'_> {
         call: &oath_inference::contract::ToolCall,
     ) -> Result<bool, StopReason> {
         let caused_by = progress.last_event;
-        let said = |progress: &mut TurnProgress, text: &str| {
-            progress
-                .observations
-                .push(situation::observation_fragment("task.update", text));
+        // One result for the call, sent with it as their pair, however many
+        // things it says.
+        let said = |progress: &mut TurnProgress, lines: &[String], failed: bool| {
+            let answered = loop_call(turn_id, progress, call, failed);
+            progress.observations.push(
+                situation::observation_fragment("task.update", &lines.join("\n"))
+                    .answering(answered),
+            );
         };
         match self.propose_state(handle, turn_id, progress, call, caused_by, true)? {
             Proposed::Rejected(reason) => {
                 said(
                     progress,
-                    &format!("the task-state proposal was rejected: {reason}"),
+                    &[format!("the task-state proposal was rejected: {reason}")],
+                    true,
                 );
                 Ok(true)
             }
             Proposed::Unchanged => {
-                said(progress, "the proposal changed nothing");
+                said(
+                    progress,
+                    &["the proposal changed nothing".to_owned()],
+                    false,
+                );
                 Ok(false)
             }
             Proposed::Applied { changed, changeset } => {
+                let mut lines = Vec::new();
                 if let Some(changeset) = changeset {
-                    said(
-                        progress,
-                        &format!(
-                            "your changes were recorded as change set {} ({} file(s){}); it is \
-                             published only once a verifier passes it",
-                            changeset.id,
-                            changeset.file_changes.len(),
-                            if changeset.excluded_paths.is_empty() {
-                                String::new()
-                            } else {
-                                format!(
-                                    ", {} path(s) Git ignores left out",
-                                    changeset.excluded_paths.len()
-                                )
-                            }
-                        ),
-                    );
+                    lines.push(format!(
+                        "your changes were recorded as change set {} ({} file(s){}); it is \
+                         published only once a verifier passes it",
+                        changeset.id,
+                        changeset.file_changes.len(),
+                        if changeset.excluded_paths.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                ", {} path(s) Git ignores left out",
+                                changeset.excluded_paths.len()
+                            )
+                        }
+                    ));
                 }
                 let version = progress.state.version;
-                said(
-                    progress,
-                    &format!(
-                        "execution state is now version {version} ({} field(s) changed)",
-                        changed.len()
-                    ),
-                );
+                lines.push(format!(
+                    "execution state is now version {version} ({} field(s) changed)",
+                    changed.len()
+                ));
+                said(progress, &lines, false);
                 Ok(false)
             }
         }
@@ -6921,10 +6934,14 @@ impl TurnRunner<'_> {
         call: &oath_inference::contract::ToolCall,
     ) -> Result<bool, StopReason> {
         let refuse = |progress: &mut TurnProgress, why: &str| {
-            progress.observations.push(situation::observation_fragment(
-                format!("tool:{}", call.name),
-                &format!("`{}` was refused: {why}", call.name),
-            ));
+            let answered = loop_call(turn_id, progress, call, true);
+            progress.observations.push(
+                situation::observation_fragment(
+                    format!("tool:{}", call.name),
+                    &format!("`{}` was refused: {why}", call.name),
+                )
+                .answering(answered),
+            );
             Ok(false)
         };
         // A child asks its parent, and is never offered the tool: one that
@@ -6984,6 +7001,24 @@ impl TurnRunner<'_> {
         progress.asked = Some(question.id);
         Ok(true)
     }
+}
+
+/// The model's call `call`, which the loop carries out itself, as the
+/// result the loop gives it answers it: named by its turn, its answer and its
+/// place in that answer, since nothing recorded of it would name it.
+fn loop_call(
+    turn_id: TurnId,
+    progress: &TurnProgress,
+    call: &oath_inference::contract::ToolCall,
+    failed: bool,
+) -> oath_core::context::AnsweredCall {
+    crate::observation::loop_call(
+        crate::observation::loop_call_id(turn_id, progress.answering, progress.calling),
+        &call.name,
+        &call.arguments,
+        progress.answering,
+        failed,
+    )
 }
 
 /// The event that ends an operation that did not complete, by how it ended:
@@ -8478,10 +8513,19 @@ pub(crate) struct Resumption {
     )>,
     /// The person's answers to the questions it asked, in order, as its
     /// model is told them: each the result of the call that asked.
-    pub(crate) person_answers: Vec<String>,
+    pub(crate) person_answers: Vec<PersonAnswer>,
     /// The event that let it resume: the last answer to its questions, or the
     /// last awaited child's recorded result.
     pub(crate) caused_by: EventId,
+}
+
+/// A person's answer to a question the turn asked, as its model is told it.
+pub(crate) struct PersonAnswer {
+    /// The answer, in the host's words.
+    pub(crate) text: String,
+    /// The `person.ask` call it answers, sent with it as their pair; none where
+    /// the ledger does not say which of the turn's model calls asked.
+    pub(crate) call: Option<oath_core::context::AnsweredCall>,
 }
 
 /// What became of the question a child's turn waited to have answered.

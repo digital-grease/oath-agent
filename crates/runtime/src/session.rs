@@ -5904,6 +5904,9 @@ impl InProcessSessionRuntime {
         // arguments cannot be read back has none, and its result goes as
         // before.
         let mut asked_by = std::collections::HashMap::new();
+        // Which of the turn's model calls asked each question to its
+        // person, counted alike: its answer is sent with that call.
+        let mut question_asked_by = std::collections::HashMap::new();
         // The turn's operations running as each call is requested: a call
         // requested while one runs is its code's, an execution's or a skill
         // runner's, never the model's, whose calls run one at a time, and
@@ -6174,6 +6177,13 @@ impl InProcessSessionRuntime {
                 E::OperationStarted(started) if crate::agents::is_external_send(started) => {
                     history.spend.external_calls += 1;
                 }
+                E::PersonQuestionAsked(asked) => {
+                    question_asked_by.insert(
+                        asked.question_id,
+                        u32::try_from(history.spend.model_calls.saturating_sub(1))
+                            .unwrap_or(u32::MAX),
+                    );
+                }
                 E::InferenceInvocationStarted(_) => history.spend.model_calls += 1,
                 E::InferenceInvocationCompleted(completed) => {
                     // Its images went with that call, and no later one.
@@ -6270,7 +6280,18 @@ impl InProcessSessionRuntime {
                     oath_store::repository::person_question::get(&reader, question.question_id)?
                 && question.status == oath_core::session::PersonQuestionStatus::Answered
             {
-                person_answers.push(crate::questions::answered(&question));
+                person_answers.push(crate::turn::PersonAnswer {
+                    text: crate::questions::answered(&question),
+                    call: question_asked_by.get(&question.id).map(|response| {
+                        crate::observation::loop_call(
+                            crate::observation::question_call_id(question.id),
+                            crate::questions::TOOL,
+                            &crate::questions::asked_arguments(&question),
+                            *response,
+                            false,
+                        )
+                    }),
+                });
             }
         }
         if held.is_empty()

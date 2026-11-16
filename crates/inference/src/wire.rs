@@ -361,20 +361,25 @@ pub(crate) fn user_input(
     request: &InferenceRequest,
 ) -> impl Iterator<Item = (bool, &oath_core::context::SemanticMessage)> {
     let user_input = request.context.messages.iter().filter(|m| !standing(m));
-    // A result answering a call last, in the order compiled, whether it goes
-    // as a pair or headed in the user input: so the images a call carries
-    // are in one order however its renderer sends them.
+    // A result answering a call last, in the order of the answers that made
+    // the calls and, within one answer, in the order compiled, whether it
+    // goes as a pair or headed in the user input: so one answer's calls go
+    // together and before a later answer's whatever order the compiler's
+    // authority and priority gave them, and the images a call carries are in
+    // one order however its renderer sends them. The sort is stable.
+    let mut answering: Vec<&oath_core::context::SemanticMessage> =
+        user_input.clone().filter(|m| m.call.is_some()).collect();
+    answering.sort_by_key(|m| m.call.as_ref().map(|call| call.response));
     user_input
         .clone()
         .filter(|m| m.stable && m.call.is_none())
         .map(|m| (true, m))
         .chain(
             user_input
-                .clone()
                 .filter(|m| !m.stable && m.call.is_none())
                 .map(|m| (false, m)),
         )
-        .chain(user_input.filter(|m| m.call.is_some()).map(|m| (false, m)))
+        .chain(answering.into_iter().map(|m| (false, m)))
 }
 
 /// `text` as a model is sent it: every character a person cannot see or
@@ -888,6 +893,86 @@ mod tests {
                 .ends_with("[1 invisible character removed] from the call's arguments"),
             "{}",
             rendered.pairs[1].output
+        );
+    }
+
+    // Whatever order the compiler gives a turn's results, by their authority,
+    // their priority or the order the loop gathered them, their calls go in the
+    // order of the answers that made them, one answer's together, as pairs and
+    // headed in the user input alike: a `task.update` the loop carried out
+    // itself, gathered before the broker's results, does not go ahead of an
+    // earlier answer's read.
+    #[test]
+    fn a_turns_calls_go_in_the_order_of_the_answers_that_made_them_whatever_the_compiled_order() {
+        use oath_core::context::{AnsweredCall, ContextAuthority, SemanticMessage};
+        let result = |text: &str, id: &str, tool: &str, response| {
+            SemanticMessage::text(
+                SemanticRole::ToolObservation,
+                ContextAuthority::ExternalEvidence,
+                text,
+            )
+            .answering(AnsweredCall {
+                call_id: id.to_owned(),
+                tool: tool.to_owned(),
+                arguments: "{}".to_owned(),
+                response,
+                failed: false,
+            })
+        };
+        let request = InferenceRequest::new(
+            oath_core::ids::InvocationId::generate(),
+            oath_core::context::SemanticContext::new(
+                oath_core::ids::ContextManifestId::generate(),
+                vec![
+                    result("state is version 3", "call_update", "task.update", 2),
+                    result("a.py read", "call_read_a", "inspect.file", 0),
+                    SemanticMessage::text(
+                        SemanticRole::CurrentUser,
+                        ContextAuthority::ExternalEvidence,
+                        "fix the build",
+                    ),
+                    result("the tests pass", "call_test", "run.tests", 1),
+                    result("b.py read", "call_read_b", "inspect.file", 0),
+                ],
+            ),
+            oath_core::inference::ReasoningIntensity::Off,
+        )
+        .with_tools(vec![
+            tool("task.update"),
+            tool("inspect.file"),
+            tool("run.tests"),
+        ]);
+        let rendered = split(&request, &constraints(), Images::Measured, Pairing::Native).unwrap();
+        let ids: Vec<&str> = rendered.pairs.iter().map(|p| p.call_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["call_read_a", "call_read_b", "call_test", "call_update"]
+        );
+        let grouped: Vec<Vec<&str>> = answers(&rendered.pairs)
+            .map(|answer| answer.iter().map(|p| p.call_id.as_str()).collect())
+            .collect();
+        assert_eq!(
+            grouped,
+            [
+                vec!["call_read_a", "call_read_b"],
+                vec!["call_test"],
+                vec!["call_update"]
+            ]
+        );
+
+        let headed = split(&request, &constraints(), Images::Measured, Pairing::Text).unwrap();
+        let [Part::Text(user)] = headed.user.as_slice() else {
+            panic!("one text part");
+        };
+        let at = |id: &str| {
+            user.find(&format!("(call {id}):"))
+                .unwrap_or_else(|| panic!("{user}"))
+        };
+        assert!(
+            at("call_read_a") < at("call_read_b")
+                && at("call_read_b") < at("call_test")
+                && at("call_test") < at("call_update"),
+            "{user}"
         );
     }
 
