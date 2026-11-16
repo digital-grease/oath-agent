@@ -367,10 +367,11 @@ fn a_selected_message_is_copied_whole_and_capital_y_copies_the_latest_answer() {
     assert_eq!(
         key(&mut state, KeyCode::Char('y')),
         vec![Effect::Copy(
-            "< the build is fixed: a missing import in lib.rs".to_owned()
+            "the build is fixed: a missing import in lib.rs".to_owned()
         )]
     );
-    assert!(screen(&state)[23].contains("copied 48 characters"));
+    // The answer's mark is the theme's, and no part of what it said.
+    assert!(screen(&state)[23].contains("copied 46 characters"));
     // The selection is drawn reversed.
     let buffer = drawn(&state);
     assert!(buffer[(0, 4)].modifier.contains(Modifier::REVERSED));
@@ -378,7 +379,7 @@ fn a_selected_message_is_copied_whole_and_capital_y_copies_the_latest_answer() {
     assert_eq!(
         key(&mut state, KeyCode::Char('Y')),
         vec![Effect::Copy(
-            "< the build is fixed: a missing import in lib.rs".to_owned()
+            "the build is fixed: a missing import in lib.rs".to_owned()
         )]
     );
     key(&mut state, KeyCode::Esc);

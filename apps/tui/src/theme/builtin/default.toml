@@ -1,0 +1,38 @@
+# The client's own look: the sixteen colours every terminal has, in the
+# terminal's own palette, so it reads over SSH and inside tmux. Every
+# style names a palette entry, so a theme that inherits it and changes an
+# entry changes every style using it.
+description = "The sixteen colours every terminal has, in its own palette."
+
+[palette]
+accent = "cyan"
+call = "blue"
+done = "green"
+bad = "red"
+event = "magenta"
+warn = "yellow"
+ink = "black"
+
+[style]
+prompt = { fg = "accent", bold = true }
+answer_label = { dim = true }
+streaming = { italic = true }
+tool = "call"
+tool_failed = "bad"
+turn = "done"
+failure = { fg = "bad", bold = true }
+event = "event"
+note = { dim = true }
+selection = { reverse = true }
+match = { fg = "ink", bg = "warn" }
+match_current = { bold = true }
+border_focused = { bold = true }
+status = { reverse = true }
+status_warn = "warn"
+status_alarm = { fg = "bad", bold = true }
+questions = { fg = "ink", bg = "warn" }
+panel_picked = { reverse = true }
+held = { reverse = true }
+marker = { reverse = true }
+popup_picked = { reverse = true }
+popup_match = { underline = true }

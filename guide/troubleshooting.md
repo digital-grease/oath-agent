@@ -4,7 +4,7 @@
 
 | What | Where |
 | --- | --- |
-| your configuration | `~/.config/oath/`: `config.toml`, `models.toml`, `credentials.toml`, `harness.toml`, `eval.toml`, `policies/`, `profiles/`, `integrations/`, `plugins/` |
+| your configuration | `~/.config/oath/`: `config.toml`, `models.toml`, `credentials.toml`, `harness.toml`, `eval.toml`, `policies/`, `profiles/`, `integrations/`, `plugins/`, `themes/` |
 | the system's configuration | `/etc/oath/`, the same files |
 | a project's | the folder's `.oath/`, read once you trust the folder |
 | the store | `~/.local/share/oath/state.db`, beside `artifacts/`, `restore/`, `python/`, `eval/` and `backups/` |

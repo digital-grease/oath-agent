@@ -16,7 +16,11 @@ fn files(dir: &Path, under: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             files(&path, under, out);
-        } else if path.file_name().is_some_and(|n| n != "README.md") {
+        } else if path.file_name().is_some_and(|n| n != "README.md")
+            // A theme is the full-screen client's, read by its own reader:
+            // the test below holds each to it.
+            && !path.starts_with(examples().join("themes"))
+        {
             out.push(path.strip_prefix(under).unwrap().to_path_buf());
         }
     }
@@ -120,5 +124,55 @@ fn every_example_file_is_read_by_the_hosts_own_reader_without_a_notice() {
                 .is_some_and(|l| l.iter().any(|l| l["source"] == "PERSON")),
             "{key}: {value}"
         );
+    }
+}
+
+// Every example theme, copied where a person keeps it, is read by the client's
+// own reader with no notice, listed with no refusal, and taken at every depth.
+#[test]
+fn every_example_theme_is_listed_unrefused_and_taken_at_every_depth() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let themes = dir.path().join("config/oath/themes");
+    std::fs::create_dir_all(&themes).unwrap();
+    std::fs::create_dir_all(dir.path().join("home")).unwrap();
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(examples().join("themes"))
+        .unwrap()
+        .flatten()
+    {
+        let path = entry.path();
+        std::fs::copy(&path, themes.join(path.file_name().unwrap())).unwrap();
+        names.push(path.file_stem().unwrap().to_string_lossy().into_owned());
+    }
+    assert!(!names.is_empty());
+    let oath = |arguments: &[&str]| {
+        crate::scratch::oath_command()
+            .env("HOME", dir.path().join("home"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .args(arguments)
+            .output()
+            .expect("run oath")
+    };
+    let listed = ok(&oath(&["theme", "list"]));
+    assert!(
+        !listed.contains("refused") && !listed.contains("not read"),
+        "{listed}"
+    );
+    for name in &names {
+        assert!(
+            listed
+                .lines()
+                .any(|line| line.starts_with(&format!("{name}  (yours"))),
+            "{listed}"
+        );
+        let path = themes.join(format!("{name}.toml"));
+        let checked = ok(&oath(&["theme", "check", path.to_str().unwrap()]));
+        assert!(
+            checked.contains("the client takes it at every depth"),
+            "{checked}"
+        );
+        assert!(!checked.contains("not read"), "{checked}");
+        let shown = ok(&oath(&["theme", "show", name]));
+        assert!(!shown.contains('\u{1b}'), "{shown}");
     }
 }

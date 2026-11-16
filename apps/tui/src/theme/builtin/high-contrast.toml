@@ -1,0 +1,25 @@
+# The bright half of the sixteen, bold where a line says what happened,
+# and a selection and a match that cannot be missed.
+description = "Bright colours, bold where it helps, a strong selection."
+inherits = "default"
+
+[palette]
+accent = "bright_cyan"
+call = "bright_blue"
+done = "bright_green"
+bad = "bright_red"
+event = "bright_magenta"
+warn = "bright_yellow"
+ink = "black"
+
+[style]
+prompt = { fg = "accent", bold = true }
+tool_failed = { fg = "bad", bold = true }
+turn = { fg = "done", bold = true }
+event = { fg = "event", bold = true }
+note = { dim = false }
+selection = { reverse = true, bold = true }
+match = { fg = "ink", bg = "warn", bold = true }
+match_current = { underline = true }
+border_focused = { fg = "accent", bold = true }
+status_alarm = { fg = "bad", bold = true, underline = true }

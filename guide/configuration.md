@@ -72,6 +72,11 @@ Yours and the system's, never a project's. Every key is optional.
 | `[shell] history` | `1000` | prompts kept in the shell's history, 0 to 100,000 |
 | `[shell] mouse`, `color`, `title`, `print_on_exit`, `open_wait` | `true` | the full-screen client's mouse, colour, terminal title, the transcript printed on exit, and whether opening a file waits for the editor |
 | `[shell] open` | `$VISUAL` or `$EDITOR` | how a file is opened from the shell, a program and its arguments, `{path}` and `{line}` filled in |
+| `[shell] theme` | `"default"` | the full-screen client's theme, a built-in or one in `themes/` ([Themes](shell.md#themes)) |
+| `[shell] color_depth` | `"auto"` | the colours the terminal takes, `16`, `256` or `truecolor`; `OATH_COLOR_DEPTH` says over it |
+| `[shell] banner`, `animate` | `true` | a theme's welcome banner, and its spinner |
+| `[shell.folder_themes]` | none | a theme for each folder and the folders in it, a folder absolute or under `~`, at most 256 |
+| `[theme]` | none | a theme file's sections, applied over whichever theme is chosen |
 | `[sandbox] toolchains` | none | folders shown read-only in every sandbox, `~/` or absolute, at most 16 ([Sandbox](sandbox.md)) |
 | `[sandbox] path` | none | `PATH` entries inside those folders, before the system's |
 | `[sandbox] cache` | `false` | one writable build cache for every sandbox, `~/.cache/oath/build-cache` |
@@ -198,6 +203,9 @@ decided as it is.
 
 - `profiles/<name>.toml`: an agent profile, a role with a capability
   ceiling and instructions, never a model. `oath profile list` lists them.
+- `themes/<name>.toml`: a theme for the full-screen client, yours or the
+  system's, never a project's. `oath theme list` lists them and `oath theme
+  check` checks one ([Themes](shell.md#themes)).
 - `integrations/<name>.toml`: an MCP server, run on this machine in a
   sandbox (`transport = "stdio"`, `command`, `network`, `[env]` naming
   bindings) or reached over the network, or a remote agent. `oath

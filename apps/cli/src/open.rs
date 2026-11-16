@@ -165,7 +165,13 @@ pub(crate) fn run(cli: &Cli, remote: Option<&Endpoint>, open: &OpenArgs) -> Resu
         std::io::stdout().is_terminal(),
         std::env::var_os("TERM").as_deref(),
     );
-    let settings = full_screen.then(|| client_settings(&data_dir));
+    // The theme of the session's folder: its own where it was named from
+    // elsewhere.
+    let session_folder = named_elsewhere
+        .as_ref()
+        .and_then(|summary| summary.workspace.clone())
+        .unwrap_or_else(|| folder.clone());
+    let settings = full_screen.then(|| client_settings(&data_dir, &session_folder));
     let outcome = crate::block_on_multi(async move {
         let (client, events) = Client::connect(
             &endpoint,
@@ -235,12 +241,14 @@ pub(crate) fn run(cli: &Cli, remote: Option<&Endpoint>, open: &OpenArgs) -> Resu
 }
 
 /// The full-screen client's settings: `config.toml`'s `[shell]`, `NO_COLOR`,
-/// `$VISUAL` and `$EDITOR`, the runtime directory and the history's file.
-fn client_settings(data_dir: &Path) -> oath_tui::client::ClientSettings {
+/// `$VISUAL` and `$EDITOR`, the runtime directory and the history's file, and
+/// its themes for the session's `folder`.
+fn client_settings(data_dir: &Path, folder: &str) -> oath_tui::client::ClientSettings {
     let shell = &crate::config_in_effect().settings.shell;
+    let color = oath_tui::client::colour(shell.color, std::env::var_os("NO_COLOR").as_deref());
     oath_tui::client::ClientSettings {
         mouse: shell.mouse,
-        color: oath_tui::client::colour(shell.color, std::env::var_os("NO_COLOR").as_deref()),
+        color,
         print_on_exit: shell.print_on_exit,
         runtime_dir: oath_store::paths::runtime_dir(None, data_dir),
         history: shell.history,
@@ -252,6 +260,8 @@ fn client_settings(data_dir: &Path) -> oath_tui::client::ClientSettings {
         // The bell and the title.
         bell: crate::config_in_effect().settings.notify.bell,
         title: shell.title,
+        // Its themes, read here: the client reads no file.
+        theme: crate::theme::settings(shell, color, Some(folder)),
     }
 }
 

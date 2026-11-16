@@ -503,7 +503,8 @@ fn a_copy_reaches_the_terminal_as_its_clipboard_escape() {
     let _daemon = lab.daemon();
     let mut terminal = answered(&lab, &[]);
     terminal.type_in(b"\tY");
-    let encoded = base64::engine::general_purpose::STANDARD.encode("< the build is fixed");
+    // What was said, without the answer's mark.
+    let encoded = base64::engine::general_purpose::STANDARD.encode("the build is fixed");
     let escape = format!("\x1b]52;c;{encoded}");
     terminal.wait_for(escape.as_bytes(), 1);
     // Back to the input box, past the panel a narrow terminal has not.

@@ -38,6 +38,27 @@ print_on_exit = true
 # filled in. Without it, $VISUAL or $EDITOR.
 open = ["nvim", "+{line}", "{path}"]
 open_wait = true
+# The full-screen client's theme: a built-in, which `oath theme list`
+# lists, or one of yours in themes/ beside this file (examples/themes/ has
+# one to start from). `:theme <name>` tries one in the client.
+theme = "nord"
+# The colours the terminal takes: "auto" asks COLORTERM and TERM; "16",
+# "256" or "truecolor" says. OATH_COLOR_DEPTH, set for one connection,
+# says over it.
+color_depth = "auto"
+# The theme's welcome banner when the client opens, and its spinner.
+banner = true
+animate = true
+
+# A theme of its own for a folder and every folder in it, the longest that
+# holds a session's folder first.
+[shell.folder_themes]
+"~/work/site" = "light"
+
+# Changes over whichever theme is chosen, in a theme file's sections:
+# here, rounded borders in every theme.
+[theme.marks]
+border = "rounded"
 
 [sandbox]
 # Your toolchain, shown read-only inside every sandbox that runs a command

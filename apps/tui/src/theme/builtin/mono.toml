@@ -1,0 +1,26 @@
+# No colour at all: bold, dim, italic, underline and reverse alone. The
+# client draws these styles whenever NO_COLOR is set or `[shell] color` is
+# false, whatever theme is chosen, and every distinction the colours make
+# is kept by an attribute.
+description = "No colour: bold, dim, italic, underline and reverse alone."
+
+[style]
+prompt = { bold = true }
+answer_label = { dim = true }
+streaming = { italic = true }
+tool_failed = { bold = true }
+failure = { bold = true }
+note = { dim = true }
+selection = { reverse = true }
+match = { reverse = true, underline = true }
+match_current = { bold = true }
+border_focused = { bold = true }
+status = { reverse = true }
+status_warn = { bold = true }
+status_alarm = { bold = true, underline = true }
+questions = { reverse = true }
+panel_picked = { reverse = true }
+held = { reverse = true }
+marker = { reverse = true }
+popup_picked = { reverse = true }
+popup_match = { underline = true }

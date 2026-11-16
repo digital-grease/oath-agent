@@ -429,6 +429,9 @@ pub const CONFIG_KEYS: &[&str] = &[
     "python",
     "notify",
     "turn",
+    // The full-screen client's table, which the command line reads with
+    // the client's own reader.
+    "theme",
 ];
 
 /// The keys `[undo]` reads.

@@ -1,0 +1,56 @@
+# A theme for the full-screen client: copy it to ~/.config/oath/themes/,
+# where its file's name is its name, and pick it with `[shell] theme =
+# "dusk"` in config.toml, or try it with `:theme dusk`. `oath theme check
+# dusk.toml` says whether the client takes it, and `oath theme show nord`
+# prints a whole theme to start from. Every section and key is optional:
+# what a theme leaves out, it takes from the theme it inherits.
+description = "Slate blue on dusk, one warm accent."
+inherits = "nord"
+
+# Colours named once, for the styles to use: one of the sixteen names
+# (black ... bright_white), `ansi:N` for 0 to 255, or "#rrggbb". A hex
+# colour is drawn as the nearest of 256, or of 16, on a terminal that
+# takes no more; OATH_COLOR_DEPTH says what a terminal reached over SSH
+# takes.
+[palette]
+accent = "#6E93BE"
+warm = "#C5A24E"
+
+# Each element's style: a colour or a palette entry for its text, or a
+# table of fg, bg, bold, dim, italic, underline and reverse. An element
+# takes from its parent what it does not set; `oath theme show` lists
+# every element.
+[style]
+prompt = { fg = "accent", bold = true }
+turn = "warm"
+border_focused = { fg = "warm", bold = true }
+
+# The marks drawn beside oath's words, never in their place.
+[marks]
+prompt = "◇ "
+answer = "◆ "
+rail = "┆"
+border = "rounded"
+
+# A line above each answer, one under the banner, and one printed as the
+# client leaves.
+[labels]
+welcome = "dusk: ready when you are"
+goodbye = "dusk falls"
+
+# Turns in the status bar while a turn runs, and stops while a question
+# waits; `[shell] animate = false` stops it whatever the theme says.
+[spinner]
+faces = ["(·  )", "( · )", "(  ·)", "( · )"]
+verbs = ["thinking it over", "working it through"]
+
+# The status bar's parts, in order. One left out still shows while it
+# warns: the context's fill from 80%, the turn while a question waits.
+[layout]
+status = ["session", "turn", "usage", "fill", "folder"]
+
+# Drawn at the top of the transcript when the client opens, whole or not
+# at all; `[shell] banner = false` hides it.
+[[banner]]
+text = "  dusk"
+style = { fg = "accent", bold = true }

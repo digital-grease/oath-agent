@@ -1,0 +1,16 @@
+# For a terminal with a light background: the sixteen names that read on
+# one, the pale ones (yellow, cyan, white) kept off the text.
+description = "For a light terminal: the sixteen names that read on white."
+inherits = "default"
+
+[palette]
+accent = "blue"
+call = "bright_black"
+done = "green"
+bad = "red"
+event = "magenta"
+warn = "yellow"
+ink = "black"
+
+[style]
+status_warn = { fg = "ink", bg = "warn" }

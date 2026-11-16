@@ -86,6 +86,9 @@ pub enum Kind {
     Note,
     /// The session as it was on attach.
     Snapshot,
+    /// The theme's welcome banner, at the transcript's top when the client
+    /// opens: never selected, searched, copied or printed on exit.
+    Banner,
 }
 
 /// One message of the transcript: a block of lines.
@@ -106,9 +109,20 @@ pub struct Message {
     /// A tool call's operation, and its block: `None` for any other
     /// message.
     pub fold: Option<Fold>,
+    /// How many characters of its text are the theme's mark before a
+    /// prompt or an answer, which a copy leaves out; `None` before the theme
+    /// marked it.
+    pub(crate) mark: Option<usize>,
+    /// The theme's label drawn on a line above it: an answer's.
+    pub(crate) label: Option<String>,
     /// Its rows at the width they were last wrapped to.
     rows: RefCell<Option<(usize, Vec<Row>)>>,
 }
+
+/// The line a label's row stands for: none of the message's own, so a
+/// search never matches it and a view kept on a row never mistakes it for
+/// the line beneath.
+pub const LABEL_LINE: usize = usize::MAX;
 
 /// A tool call's block: its head, what the call does and what it came to,
 /// and beneath it, while open, the whole of what it returned.
@@ -128,18 +142,22 @@ pub struct Fold {
     pub open: bool,
 }
 
-/// The arrow a folded call's head begins with.
-pub const FOLDED: char = '▸';
-
-/// The arrow an open call's head begins with.
-pub const OPENED: char = '▾';
-
 impl Fold {
     /// Its text: the head, its arrow saying whether it is open, and
-    /// beneath it every line of what the call came to, indented.
+    /// beneath it every line of what the call came to, indented, the
+    /// theme's rail standing in the indent.
     #[must_use]
-    pub fn text(&self) -> String {
-        let arrow = if self.open { OPENED } else { FOLDED };
+    pub fn text(&self, marks: &crate::theme::Marks) -> String {
+        let arrow = if self.open {
+            &marks.opened
+        } else {
+            &marks.folded
+        };
+        let indent = if marks.rail.is_empty() {
+            "      ".to_owned()
+        } else {
+            format!("    {} ", marks.rail)
+        };
         let mut text = format!("  {arrow} {}: ", self.summary);
         match &self.outcome {
             None => text.push_str("running"),
@@ -150,7 +168,8 @@ impl Fold {
                     text.push_str(&format!(" ({lines} lines)"));
                 }
                 for line in outcome.body.lines() {
-                    text.push_str("\n      ");
+                    text.push('\n');
+                    text.push_str(&indent);
                     text.push_str(line);
                 }
             }
@@ -193,31 +212,38 @@ pub struct Row {
 }
 
 impl Message {
-    fn new(kind: Kind, text: &str) -> Self {
+    pub(crate) fn new(kind: Kind, text: &str) -> Self {
         Self {
             kind,
             text: drawable(text),
             invocation: None,
             change: None,
             fold: None,
+            mark: None,
+            label: None,
             rows: RefCell::new(None),
         }
     }
 
-    /// A tool call's block, `open` or folded.
-    fn call(fold: Fold, change: Option<Change>) -> Self {
-        let mut message = Self::new(Kind::Tool, &fold.text());
+    /// A tool call's block, `open` or folded, its arrow `marks`'.
+    fn call(fold: Fold, change: Option<Change>, marks: &crate::theme::Marks) -> Self {
+        let mut message = Self::new(Kind::Tool, &fold.text(marks));
         message.fold = Some(fold);
         message.change = change;
         message
     }
 
     /// Its text again from its block, and its rows wrapped again, after
-    /// the block changed.
-    fn refold(&mut self) {
+    /// the block or the theme's marks changed.
+    pub(crate) fn refold(&mut self, marks: &crate::theme::Marks) {
         if let Some(fold) = &self.fold {
-            self.text = drawable(&fold.text());
+            self.text = drawable(&fold.text(marks));
         }
+        self.unwrap_rows();
+    }
+
+    /// Its rows to be wrapped again at the next draw.
+    pub(crate) fn unwrap_rows(&self) {
         *self.rows.borrow_mut() = None;
     }
 
@@ -225,9 +251,10 @@ impl Message {
     /// any other message's text.
     #[must_use]
     pub fn copied(&self) -> String {
-        self.fold
-            .as_ref()
-            .map_or_else(|| self.text.clone(), |fold| drawable(&fold.copied()))
+        self.fold.as_ref().map_or_else(
+            || self.text.chars().skip(self.mark.unwrap_or(0)).collect(),
+            |fold| drawable(&fold.copied()),
+        )
     }
 
     /// The message's rows at `width`, as wrapped once and kept: a folded
@@ -241,6 +268,39 @@ impl Message {
         }
         let folded = self.fold.as_ref().is_some_and(|fold| !fold.open);
         let mut rows = Vec::new();
+        if self.kind == Kind::Banner {
+            // Drawn whole or not at all, never cut.
+            let lines: Vec<&str> = self
+                .text
+                .split('\n')
+                .filter(|_| !self.text.is_empty())
+                .collect();
+            if lines
+                .iter()
+                .all(|line| unicode_width::UnicodeWidthStr::width(*line) <= width)
+            {
+                rows.extend(lines.into_iter().enumerate().map(|(line, text)| Row {
+                    message: index,
+                    line,
+                    start: 0,
+                    text: text.to_owned(),
+                }));
+            }
+            *kept = Some((width, rows.clone()));
+            return rows;
+        }
+        if let Some(label) = &self.label {
+            rows.push(Row {
+                message: index,
+                line: LABEL_LINE,
+                start: 0,
+                text: wrap(label, width)
+                    .into_iter()
+                    .next()
+                    .map(|(_, text)| text)
+                    .unwrap_or_default(),
+            });
+        }
         for (line, text) in self.text.split('\n').enumerate() {
             if folded && line > 0 {
                 break;
@@ -377,6 +437,9 @@ pub enum Effect {
     Suspend,
     /// Ring the terminal's bell.
     Bell,
+    /// Read every theme again (`:theme reload`): the command line's
+    /// reading, which the loop runs and answers with [`Input::Themes`].
+    ReloadThemes,
 }
 
 /// A file a tool call changed: its path in the session's folder and its
@@ -508,12 +571,20 @@ pub struct ClientState {
     /// Whether a tool call's block arrives open: Ctrl-O's choice, folded
     /// until the person makes it.
     pub calls_open: bool,
+    /// The theme it draws in, at the depth it draws at.
+    pub theme: crate::theme::Active,
+    /// What it knows of themes: every one the command line read, the
+    /// depth, and where the one in use was chosen.
+    pub themes: super::themed::Themes,
 }
 
 impl ClientState {
-    /// A client of `size` with nothing shown.
+    /// A client of `size` with nothing shown, in the built-in default
+    /// theme, coloured as `look` says.
     #[must_use]
-    pub const fn new(size: (u16, u16), look: Look) -> Self {
+    pub fn new(size: (u16, u16), look: Look) -> Self {
+        let theme = crate::theme::Active::built_in(look.color);
+        let themes = super::themed::Themes::built_in(look.color);
         Self {
             messages: Vec::new(),
             offset: 0,
@@ -552,6 +623,8 @@ impl ClientState {
             overlay: None,
             status: super::status::Status::new(),
             calls_open: false,
+            theme,
+            themes,
         }
     }
 
@@ -650,7 +723,7 @@ impl ClientState {
     }
 
     /// The most the view can stand above the end.
-    fn max_offset(&self) -> usize {
+    pub(super) fn max_offset(&self) -> usize {
         self.total_rows().saturating_sub(self.height())
     }
 
@@ -694,6 +767,10 @@ impl ClientState {
                 Vec::new()
             }
             Input::Composed(composed) => self.composed(composed),
+            Input::Themes(catalog) => {
+                self.reloaded(catalog);
+                Vec::new()
+            }
         }
     }
 
@@ -883,7 +960,7 @@ impl ClientState {
                 outcome: None,
                 open: self.calls_open,
             };
-            self.push(Message::call(fold, change));
+            self.push(Message::call(fold, change, &self.theme.theme().marks));
             return;
         }
         if let Some(outcome) = crate::render::call_outcome(frame)
@@ -942,7 +1019,7 @@ impl ClientState {
         if let Some(fold) = &mut message.fold {
             fold.outcome = Some(outcome);
         }
-        message.refold();
+        message.refold(&self.theme.theme().marks);
         let after = self.messages[index].rows(index, width).len();
         if below_top {
             self.offset = (self.offset + after).saturating_sub(before);
@@ -989,7 +1066,7 @@ impl ClientState {
         };
         if fold.open != open {
             fold.open = open;
-            message.refold();
+            message.refold(&self.theme.theme().marks);
         }
         true
     }
@@ -1060,7 +1137,8 @@ impl ClientState {
 
     /// Add a message at the end: the view follows it when it stands at the
     /// end, and otherwise stays where it is, counting it.
-    fn push(&mut self, message: Message) {
+    pub(super) fn push(&mut self, mut message: Message) {
+        self.decorate(&mut message);
         let width = self.width();
         let rows = message.rows(self.messages.len(), width).len();
         self.messages.push(message);
@@ -1072,7 +1150,7 @@ impl ClientState {
     }
 
     /// The search's matches found again, after the transcript changed.
-    fn research(&mut self) {
+    pub(super) fn research(&mut self) {
         let Some(search) = &self.search else {
             return;
         };
@@ -1376,6 +1454,12 @@ impl ClientState {
         {
             let rest = said[command.name.len()..].trim();
             effects.extend(self.answer_typed(rest));
+            return effects;
+        }
+        if let Some(rest) = said.strip_prefix(":theme")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            effects.extend(self.theme_command(rest.trim()));
             return effects;
         }
         if said == ":drop" {
@@ -1698,9 +1782,15 @@ impl ClientState {
     fn reading(&mut self, action: Action) -> Vec<Effect> {
         match action {
             Action::SelectUp => {
+                // The banner is never selected.
+                let first = self.first_selectable();
                 self.selected = match self.selected {
-                    None => self.messages.len().checked_sub(1),
-                    Some(selected) => Some(selected.saturating_sub(1)),
+                    None => self
+                        .messages
+                        .len()
+                        .checked_sub(1)
+                        .filter(|last| *last >= first),
+                    Some(selected) => Some(selected.saturating_sub(1).max(first)),
                 };
                 self.reveal_selected();
             }
@@ -1740,7 +1830,7 @@ impl ClientState {
                     );
                 }
             }
-            Action::CopyAnswer => match self.latest_answer().map(|m| m.text.clone()) {
+            Action::CopyAnswer => match self.latest_answer().map(Message::copied) {
                 Some(text) => return vec![self.copy(text)],
                 None => self.say("no answer to copy yet".to_owned()),
             },
@@ -1904,7 +1994,10 @@ impl ClientState {
                     let height = self.height();
                     let top = rows.len().saturating_sub(height + self.offset);
                     let index = top + usize::from(mouse.row - areas.transcript.y);
-                    if let Some(row) = rows.get(index) {
+                    if let Some(row) = rows
+                        .get(index)
+                        .filter(|row| self.messages[row.message].kind != Kind::Banner)
+                    {
                         self.selected = Some(row.message);
                         // A call's head, its arrow among it, opens or
                         // folds it.
@@ -1936,6 +2029,8 @@ pub enum Input {
     /// What the person's editor composed (`:edit`, Ctrl-X Ctrl-E): the
     /// prompt, nothing for an empty file, or why nothing is sent.
     Composed(Result<Option<String>, String>),
+    /// Every theme read again, for `:theme reload`.
+    Themes(std::sync::Arc<crate::theme::Catalog>),
 }
 
 /// Every match of `query` in `messages`: ignoring case unless the query
@@ -1956,6 +2051,9 @@ pub fn find(messages: &[Message], query: &str) -> Vec<Match> {
     let needle: Vec<char> = query.chars().map(fold).collect();
     let mut found = Vec::new();
     for (message, held) in messages.iter().enumerate() {
+        if held.kind == Kind::Banner {
+            continue;
+        }
         for (line, text) in held.text.split('\n').enumerate() {
             let hay: Vec<char> = text.chars().map(fold).collect();
             let mut start = 0;

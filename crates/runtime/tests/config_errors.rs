@@ -639,6 +639,7 @@ fn the_daily_settings_are_read_and_a_wrong_value_sets_the_file_aside() {
             print_on_exit: false,
             open: Some(vec!["nvim".into(), "+{line}".into(), "{path}".into()]),
             open_wait: false,
+            ..oath_runtime::settings::ShellSettings::default()
         }
     );
     let (values, _) = oath_runtime::instructions::parse_config_values(
@@ -750,4 +751,58 @@ fn what_a_start_would_refuse_the_inspection_refuses() {
         .unwrap();
     assert!(file.refuses_start);
     assert_eq!(file.reasons[0].line, Some(3));
+}
+
+// `[shell]`'s theme keys are read, the person's folders over the system's
+// folder by folder, and a value they cannot take sets the file aside; `[theme]`
+// is the client's, taken and read nothing of here.
+#[test]
+fn the_shells_theme_keys_are_read_and_a_value_they_cannot_take_sets_the_file_aside() {
+    use oath_runtime::settings::{ColorDepth, DailySettings, GrantKeys, MemoryKeys};
+    let (system, _) = oath_runtime::instructions::parse_config_values(
+        "schema_version = 1\n[shell]\ntheme = \"nord\"\n[shell.folder_themes]\n\"/srv\" = \"light\"\n\"~/a\" = \"dracula\"\n",
+    )
+    .unwrap();
+    let (person, notices) = oath_runtime::instructions::parse_config_values(
+        "schema_version = 1\n[shell]\ntheme = \"dusk\"\ncolor_depth = \"256\"\nbanner = false\n\
+         animate = false\n[shell.folder_themes]\n\"~/a\" = \"warm\"\n\
+         [theme.marks]\nborder = \"rounded\"\n",
+    )
+    .unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    let settings = DailySettings::default()
+        .with(&MemoryKeys::default(), &GrantKeys::default(), &system.shell)
+        .with(&MemoryKeys::default(), &GrantKeys::default(), &person.shell);
+    let shell = settings.shell;
+    assert_eq!(shell.theme.as_deref(), Some("dusk"));
+    assert_eq!(shell.color_depth, ColorDepth::TwoFiftySix);
+    assert!(!shell.banner && !shell.animate);
+    assert_eq!(shell.folder_themes["/srv"], "light");
+    assert_eq!(shell.folder_themes["~/a"], "warm");
+    for (text, key) in [
+        ("[shell]\ntheme = \"Nord\"\n", "shell.theme"),
+        ("[shell]\ncolor_depth = \"lots\"\n", "shell.color_depth"),
+        ("[shell]\nbanner = \"yes\"\n", "shell.banner"),
+        (
+            "[shell.folder_themes]\n\"relative\" = \"nord\"\n",
+            "shell.folder_themes.relative",
+        ),
+        (
+            "[shell.folder_themes]\n\"/srv\" = \"Nord\"\n",
+            "shell.folder_themes",
+        ),
+        (
+            "[shell.folder_themes]\n\"/srv\" = \"nord\"\n\"/srv/\" = \"light\"\n",
+            "shell.folder_themes",
+        ),
+    ] {
+        let fault =
+            oath_runtime::instructions::parse_config_values(&format!("schema_version = 1\n{text}"))
+                .expect_err(text);
+        assert!(fault.key.to_string().starts_with(key), "{text}: {fault}");
+        assert!(
+            !fault.to_string().contains("Nord") && !fault.to_string().contains("lots"),
+            "{fault}"
+        );
+    }
 }

@@ -1,0 +1,49 @@
+# Catppuccin's Mocha flavour (https://github.com/catppuccin/palette,
+# MIT, Copyright (c) 2021 Catppuccin), its own background painted in the
+# cells the client draws. Each part takes the colour Catppuccin's style
+# guide gives it: Mantle for the status line and pop-ups, Overlay 0 for a
+# border and Lavender for the active one, Overlay 1 for subtle text, a
+# search in Teal and the current match in Red, Crust for text on a
+# colour, and the selection in Surface 1, what its guide's Overlay 2 at
+# 30% over Base comes to.
+description = "Catppuccin Mocha: soothing pastels on a dark base."
+inherits = "default"
+
+[palette]
+canvas = "#1E1E2E"
+text = "#CDD6F4"
+bar = "#181825"
+surface = "#313244"
+lift = "#45475A"
+rule = "#6C7086"
+muted = "#7F849C"
+focus = "#B4BEFE"
+accent = "#CBA6F7"
+call = "#89B4FA"
+done = "#A6E3A1"
+bad = "#F38BA8"
+event = "#F5C2E7"
+warn = "#F9E2AF"
+found = "#94E2D5"
+ink = "#11111B"
+
+[style]
+base = { fg = "text", bg = "canvas" }
+note = { fg = "muted", dim = false }
+selection = { bg = "lift", reverse = false }
+match = { fg = "ink", bg = "found" }
+match_current = { fg = "ink", bg = "bad", bold = true }
+border = "rule"
+border_focused = { fg = "focus", bold = true }
+title = { fg = "call", bold = true }
+status = { fg = "text", bg = "bar", reverse = false }
+status_hint = "muted"
+status_warn = { fg = "warn", bold = true }
+status_alarm = { fg = "bad", bold = true, underline = true }
+questions = { fg = "ink", bg = "warn" }
+panel_picked = { bg = "surface", bold = true, reverse = false }
+held = { fg = "ink", bg = "call", reverse = false }
+marker = { fg = "ink", bg = "call", bold = true, reverse = false }
+popup = { bg = "bar" }
+popup_picked = { bg = "surface", bold = true, reverse = false }
+popup_match = { fg = "found", underline = true }

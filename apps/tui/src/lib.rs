@@ -30,8 +30,10 @@
 //! reads, its help shows and `guide/shell.md` holds; its input box, its
 //! history and opening a changed file in the person's editor are its own
 //! ([`client::input`], [`client::history`], [`client::editor`]). It reads no
-//! configuration file: the command line hands it `[shell]`, and the only files
-//! it reads are its history and the ones `:edit` makes.
+//! configuration file: the command line hands it `[shell]` and its themes, every
+//! one already read, with the command line's own reading to run again for
+//! `:theme reload` ([`theme`]), and the only files it reads are its history and
+//! the ones `:edit` makes.
 //!
 //! **Words, never raw names**: a frame is shown by [`render::words`], or not at
 //! all, `:verbose` showing every frame raw; a turn's end is two lines, why it
@@ -117,6 +119,7 @@ pub mod render;
 pub mod shell;
 #[cfg(test)]
 mod test_host;
+pub mod theme;
 
 pub use client::keys::KEY_BINDINGS;
 pub use render::{LineRenderer, Renderer};

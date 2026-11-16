@@ -63,6 +63,16 @@ import tomllib  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DENY = ROOT / "deny.toml"
 TEXTS = ROOT / "scripts/licence-texts"
+# The colour palettes the full-screen client's built-in themes port: each theme,
+# where its palette comes from, and its licence's text, kept beside the theme as
+# its source ships it.
+PALETTES = ROOT / "apps/tui/src/theme/builtin/licences"
+PALETTE_SOURCES = [
+    ("catppuccin", "Catppuccin Mocha", "https://github.com/catppuccin/palette"),
+    ("dracula", "Dracula", "https://github.com/dracula/dracula-theme"),
+    ("nord", "Nord", "https://github.com/nordtheme/nord"),
+    ("tokyo-night", "Tokyo Night", "https://github.com/enkia/tokyo-night-vscode-theme"),
+]
 RELEASE = ROOT / ".github/workflows/release.yml"
 CI = ROOT / ".github/workflows/ci.yml"
 JUSTFILE = ROOT / "justfile"
@@ -148,7 +158,9 @@ it; a text that names a holder is given whole in its crate's section.
 
 One part of oath is not a crate: the public suffix list, under the
 Mozilla Public License, v. 2.0. The "Licence" section of README.md says
-where it comes from and where its source form is.
+where it comes from and where its source form is. The colour palettes
+four of the full-screen client's built-in themes port are given after
+the crates, each with its licence.
 
 This file is generated from the project's Cargo.lock by
 scripts/third_party_notices.py.
@@ -502,6 +514,17 @@ def generate(meta: dict, allowed: set[str], kept: dict[str, str]) -> tuple[str, 
                 out.append(f"---- {label}: {reference}, under \"Shared texts\" below\n")
             else:
                 out.append(f"---- {label}\n\n{text}\n")
+    out.append(f"{RULE}\nCOLOUR PALETTES\n{RULE}\n")
+    for theme, name, source in PALETTE_SOURCES:
+        path = PALETTES / f"{theme}.txt"
+        try:
+            text = uniform(path.read_bytes())
+        except OSError as error:
+            problems.append(f"the {theme} theme: its palette's licence cannot be read: {error}")
+            continue
+        out.append(
+            f"---- {name}, the {theme} theme's palette, from {source}\n\n{text}\n"
+        )
     out.append(f"{RULE}\nSHARED TEXTS\n{RULE}\n")
     for text, number in sorted(shared.items(), key=lambda item: item[1]):
         out.append(f"---- Shared text {number}\n\n{text}\n")

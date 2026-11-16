@@ -1,0 +1,49 @@
+# Tokyo Night, from its VS Code original
+# (https://github.com/enkia/tokyo-night-vscode-theme, MIT, Copyright (c)
+# 2018-present Enkia), its night painted in the cells the client draws.
+# Each part takes the colour Tokyo Night's terminal ports give it, every
+# one of them the original's: #C0CAF5 for text and #9ECE6A for green, the
+# status bar and pop-ups in #16161E, a search in #3D59A1 and the current
+# match in orange, and the selection in #283457, that blue at 40% over
+# the night.
+description = "Tokyo Night: the lights of downtown Tokyo at night."
+inherits = "default"
+
+[palette]
+canvas = "#1A1B26"
+text = "#C0CAF5"
+bar = "#16161E"
+bar_text = "#A9B1D6"
+lift = "#283457"
+found = "#3D59A1"
+muted = "#51597D"
+accent = "#7AA2F7"
+edge = "#2AC3DE"
+call = "#7DCFFF"
+done = "#9ECE6A"
+bad = "#F7768E"
+event = "#BB9AF7"
+warn = "#E0AF68"
+hot = "#FF9E64"
+ink = "#1A1B26"
+
+[style]
+base = { fg = "text", bg = "canvas" }
+note = { fg = "muted", dim = false }
+selection = { bg = "lift", reverse = false }
+match = { fg = "text", bg = "found" }
+match_current = { fg = "ink", bg = "hot", bold = true }
+border = "muted"
+border_focused = { fg = "edge", bold = true }
+title = { fg = "accent", bold = true }
+status = { fg = "bar_text", bg = "bar", reverse = false }
+status_hint = "muted"
+status_warn = { fg = "warn", bold = true }
+status_alarm = { fg = "bad", bold = true, underline = true }
+questions = { fg = "ink", bg = "warn" }
+panel_picked = { bg = "lift", bold = true, reverse = false }
+held = { fg = "ink", bg = "accent", reverse = false }
+marker = { fg = "ink", bg = "accent", bold = true, reverse = false }
+popup = { bg = "bar" }
+popup_picked = { bg = "lift", bold = true, reverse = false }
+popup_match = { fg = "edge", underline = true }

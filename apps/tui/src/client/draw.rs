@@ -2,18 +2,60 @@
 //!
 //! [`draw`] reads a [`ClientState`] and writes a frame; it reads nothing
 //! else, so a test renders it into Ratatui's `TestBackend` and compares the
-//! screen held in the test. Colour is the sixteen a terminal over SSH and
-//! inside `tmux` has, and none at all when the settings say so, a
-//! selection and a match then told apart by reversed and underlined text.
+//! screen held in the test. Every style is the theme's: an element's, at the
+//! depth the client draws at, or `mono`'s with no colour, a selection and a
+//! match then told apart by reversed and underlined text. The default theme
+//! draws what the client drew before themes, the sixteen colours a terminal
+//! over SSH and inside `tmux` has.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use super::layout::TOO_SMALL;
-use super::state::{ClientState, Focus, Kind, Row};
+use super::state::{ClientState, Focus, Kind, LABEL_LINE, Row};
+use crate::theme::{BorderKind, Element};
+
+/// The border lines `kind` draws: `none` the border's cells kept as
+/// spaces, so nothing moves and a click lands where it did.
+const fn border_set(kind: BorderKind) -> border::Set<'static> {
+    match kind {
+        BorderKind::Plain => border::PLAIN,
+        BorderKind::Rounded => border::ROUNDED,
+        BorderKind::Double => border::DOUBLE,
+        BorderKind::Thick => border::THICK,
+        BorderKind::Ascii => border::Set {
+            top_left: "+",
+            top_right: "+",
+            bottom_left: "+",
+            bottom_right: "+",
+            vertical_left: "|",
+            vertical_right: "|",
+            horizontal_top: "-",
+            horizontal_bottom: "-",
+        },
+        BorderKind::None => border::EMPTY,
+    }
+}
+
+/// A block with `borders` in the theme's border lines, its title in the
+/// theme's title style over the border's.
+fn block(state: &ClientState, borders: Borders) -> Block<'static> {
+    Block::new()
+        .borders(borders)
+        .border_set(border_set(state.theme.theme().marks.border))
+        .title_style(state.theme.style(Element::Title))
+}
+
+/// `area` emptied of what was drawn beneath it, and painted in the
+/// theme's canvas.
+fn clear(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::new().style(state.theme.style(Element::Base)), area);
+}
 
 /// Draw `state` into `frame`.
 pub fn draw(frame: &mut Frame<'_>, state: &ClientState) {
@@ -24,6 +66,12 @@ pub fn draw(frame: &mut Frame<'_>, state: &ClientState) {
         frame.render_widget(Paragraph::new(TOO_SMALL), frame.area());
         return;
     }
+    // The canvas, in every cell the client draws; the terminal's own
+    // colours are never changed.
+    frame.render_widget(
+        Block::new().style(state.theme.style(Element::Base)),
+        frame.area(),
+    );
     transcript(frame, state, areas.transcript);
     held(frame, state, areas.transcript);
     folded_panel(frame, state);
@@ -37,61 +85,63 @@ pub fn draw(frame: &mut Frame<'_>, state: &ClientState) {
     status(frame, state, areas.status, areas.full);
 }
 
-/// The style of a pane's border: bold while it has the focus.
+/// The style of a pane's border: the theme's focused one while it has the
+/// focus.
 fn focused(state: &ClientState, pane: Focus) -> Style {
-    if state.focus == pane {
-        Style::new().add_modifier(Modifier::BOLD)
+    state.theme.style(if state.focus == pane {
+        Element::BorderFocused
     } else {
-        Style::new()
-    }
+        Element::Border
+    })
 }
 
 /// How a message of `kind` is drawn.
 fn kind_style(state: &ClientState, kind: Kind) -> Style {
-    let colour = |style: Style, colour: Color| {
-        if state.look.color {
-            style.fg(colour)
-        } else {
-            style
-        }
-    };
-    match kind {
-        Kind::Prompt => colour(Style::new().add_modifier(Modifier::BOLD), Color::Cyan),
-        Kind::Answer => Style::new(),
-        Kind::Streaming => Style::new().add_modifier(Modifier::ITALIC),
-        Kind::Tool => colour(Style::new(), Color::Blue),
-        Kind::Turn => colour(Style::new(), Color::Green),
-        Kind::Failure => colour(Style::new().add_modifier(Modifier::BOLD), Color::Red),
-        Kind::Event => colour(Style::new(), Color::Magenta),
-        Kind::Note | Kind::Snapshot => Style::new().add_modifier(Modifier::DIM),
-    }
-}
-
-/// How a row of a tool call's block is drawn: its head as a call's, red
-/// where the call failed, and what it returned beneath as plain text;
-/// `None` for a message that is no call.
-fn call_style(state: &ClientState, message: &super::state::Message, line: usize) -> Option<Style> {
-    let fold = message.fold.as_ref()?;
-    Some(match (line, fold.failed()) {
-        (0, true) if state.look.color => Style::new().fg(Color::Red),
-        (0, true) => Style::new().add_modifier(Modifier::BOLD),
-        (0, false) => kind_style(state, Kind::Tool),
-        _ => Style::new(),
+    state.theme.style(match kind {
+        Kind::Prompt => Element::Prompt,
+        Kind::Answer => Element::Answer,
+        Kind::Streaming => Element::Streaming,
+        Kind::Tool => Element::Tool,
+        Kind::Turn => Element::Turn,
+        Kind::Failure => Element::Failure,
+        Kind::Event => Element::Event,
+        Kind::Note | Kind::Snapshot => Element::Note,
+        Kind::Banner => Element::Banner,
     })
 }
 
-/// The style of a search's match, the current one bolder.
+/// How a row of a tool call's block is drawn: its head as a call's, as a
+/// failed one's where the call failed, and what it returned beneath as
+/// the call's output; `None` for a message that is no call.
+fn call_style(state: &ClientState, message: &super::state::Message, line: usize) -> Option<Style> {
+    let fold = message.fold.as_ref()?;
+    Some(state.theme.style(match (line, fold.failed()) {
+        (0, true) => Element::ToolFailed,
+        (0, false) => Element::Tool,
+        _ => Element::ToolOutput,
+    }))
+}
+
+/// The style of a search's match, the current one the theme's own.
 fn match_style(state: &ClientState, current: bool) -> Style {
-    let style = if state.look.color {
-        Style::new().bg(Color::Yellow).fg(Color::Black)
+    state.theme.style(if current {
+        Element::MatchCurrent
     } else {
-        Style::new().add_modifier(Modifier::REVERSED | Modifier::UNDERLINED)
-    };
-    if current {
-        style.add_modifier(Modifier::BOLD)
-    } else {
-        style
+        Element::Match
+    })
+}
+
+/// How a row is drawn before any match: a banner line in its own style, a
+/// label in the label's, any other its message's.
+fn row_style(state: &ClientState, row: &Row) -> Style {
+    let message = &state.messages[row.message];
+    if message.kind == Kind::Banner {
+        return state.theme.banner_style(row.line);
     }
+    if row.line == LABEL_LINE {
+        return state.theme.style(Element::AnswerLabel);
+    }
+    call_style(state, message, row.line).unwrap_or_else(|| kind_style(state, message.kind))
 }
 
 /// The rows of the transcript the view shows, top first.
@@ -111,11 +161,18 @@ fn transcript(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
         .iter()
         .map(|row| {
             let message = &state.messages[row.message];
-            let mut base = call_style(state, message, row.line)
-                .unwrap_or_else(|| kind_style(state, message.kind));
+            let mut base = row_style(state, row);
             if state.selected == Some(row.message) && state.focus == Focus::Transcript {
-                base = base.add_modifier(Modifier::REVERSED);
+                base = base.patch(state.theme.style(Element::Selection));
             }
+            // The rail stands in the indent of each line a call returned,
+            // at its fifth column.
+            let rail = (message.fold.is_some()
+                && row.line > 0
+                && row.line != LABEL_LINE
+                && row.start == 0
+                && !state.theme.theme().marks.rail.is_empty())
+            .then_some(4);
             let chars: Vec<char> = row.text.chars().collect();
             // Each character's style: the message's, or a match's.
             let mut spans: Vec<Span<'_>> = Vec::new();
@@ -132,7 +189,16 @@ fn transcript(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
                                 && at < m.start + m.len
                         })
                     })
-                    .map_or(base, |m| match_style(state, Some(*m) == current));
+                    .map_or_else(
+                        || {
+                            if rail == Some(offset) {
+                                base.patch(state.theme.style(Element::Rail))
+                            } else {
+                                base
+                            }
+                        },
+                        |m| match_style(state, Some(*m) == current),
+                    );
                 if style != piece_style && !piece.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut piece), piece_style));
                 }
@@ -160,7 +226,7 @@ fn transcript(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
             1,
         );
         frame.render_widget(
-            Paragraph::new(marker).style(Style::new().add_modifier(Modifier::REVERSED)),
+            Paragraph::new(marker).style(state.theme.style(Element::Marker)),
             at,
         );
     }
@@ -174,15 +240,11 @@ fn panel(frame: &mut Frame<'_>, state: &ClientState, area: Rect, beside: bool) {
     let count = state.questions.items.len();
     let title = format!(
         " {} questions: {count} waiting; Esc folds ",
-        super::state::OPENED
+        state.theme.theme().marks.opened
     );
-    let block = if beside {
-        Block::new().borders(Borders::LEFT)
-    } else {
-        Block::bordered()
-    }
-    .title(title)
-    .border_style(focused(state, Focus::Panel));
+    let block = block(state, if beside { Borders::LEFT } else { Borders::ALL })
+        .title(title)
+        .border_style(focused(state, Focus::Panel));
     let inner = block.inner(area);
     let width = usize::from(inner.width).max(1);
     let lit = state.focus == Focus::Panel;
@@ -200,16 +262,16 @@ fn panel(frame: &mut Frame<'_>, state: &ClientState, area: Rect, beside: bool) {
                 }
                 super::panel::PanelRow::Other => false,
             };
-            let style = if lit && chosen {
-                Style::new().add_modifier(Modifier::REVERSED)
+            let style = state.theme.style(if lit && chosen {
+                Element::PanelPicked
             } else {
-                Style::new()
-            };
+                Element::Panel
+            });
             Line::from(Span::styled(text, style))
         })
         .collect();
     if !beside {
-        frame.render_widget(Clear, area);
+        clear(frame, state, area);
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -220,13 +282,11 @@ fn folded_panel(frame: &mut Frame<'_>, state: &ClientState) {
     let Some((at, text)) = state.panel_bar() else {
         return;
     };
-    frame.render_widget(Clear, at);
-    let style = if state.look.color {
-        Style::new().fg(Color::Black).bg(Color::Yellow)
-    } else {
-        Style::new().add_modifier(Modifier::REVERSED)
-    };
-    frame.render_widget(Paragraph::new(text).style(style), at);
+    clear(frame, state, at);
+    frame.render_widget(
+        Paragraph::new(text).style(state.theme.style(Element::Questions)),
+        at,
+    );
 }
 
 /// The prompt held while a question waits, on the transcript's last row,
@@ -241,9 +301,9 @@ fn held(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
     let first = super::state::drawable(held.lines().next().unwrap_or(""));
     let text = format!(" held until the turn ends: {first}; `:drop` discards it ");
     let at = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
-    frame.render_widget(Clear, at);
+    clear(frame, state, at);
     frame.render_widget(
-        Paragraph::new(text).style(Style::new().add_modifier(Modifier::REVERSED)),
+        Paragraph::new(text).style(state.theme.style(Element::Held)),
         at,
     );
 }
@@ -262,7 +322,7 @@ fn overlay(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
             format!("  {} found: n, N", found.len())
         }
     });
-    let block = Block::bordered().title(format!(
+    let block = block(state, Borders::ALL).title(format!(
         " {}{}; Esc closes, / searches ",
         overlay.title,
         search.unwrap_or_default()
@@ -273,15 +333,15 @@ fn overlay(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
         .enumerate()
         .skip(overlay.top)
         .map(|(at, line)| {
-            let style = if found.contains(&at) {
-                Style::new().add_modifier(Modifier::UNDERLINED)
+            let style = state.theme.style(if found.contains(&at) {
+                Element::PopupMatch
             } else {
-                Style::new()
-            };
+                Element::Popup
+            });
             Line::from(Span::styled(line.clone(), style))
         })
         .collect();
-    frame.render_widget(Clear, area);
+    clear(frame, state, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -299,7 +359,7 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
             None if state.session.is_some() => " prompt ".to_owned(),
             None => " your first prompt starts a session ".to_owned(),
         };
-        let block = Block::bordered()
+        let block = block(state, Borders::ALL)
             .title(title)
             .border_style(focused(state, Focus::Input));
         let inner = block.inner(area);
@@ -308,8 +368,14 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
     } else {
         area
     };
-    let prefix = if full { "" } else { "> " };
-    let width = usize::from(inner.width).saturating_sub(prefix.chars().count());
+    let marks = &state.theme.theme().marks;
+    let prefix = if full {
+        marks.input.as_str()
+    } else {
+        marks.input_short.as_str()
+    };
+    let prefix_width = unicode_width::UnicodeWidthStr::width(prefix);
+    let width = usize::from(inner.width).saturating_sub(prefix_width);
     let drawn = state.input.drawn(width);
     let height = usize::from(inner.height).max(1);
     let (row, column) = drawn.cursor;
@@ -319,7 +385,20 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
         .iter()
         .skip(top)
         .take(height)
-        .map(|text| Line::from(format!("{prefix}{text}")))
+        .enumerate()
+        .map(|(at, text)| {
+            // The mark before the first row, and its width of space before
+            // the rest, so every row starts in one column.
+            let mark = if !full || (at == 0 && top == 0) {
+                prefix.to_owned()
+            } else {
+                " ".repeat(prefix_width)
+            };
+            Line::from(vec![
+                Span::styled(mark, state.theme.style(Element::InputMark)),
+                Span::styled(text.clone(), state.theme.style(Element::Input)),
+            ])
+        })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
     if state.focus == Focus::Input
@@ -329,7 +408,7 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
         && state.overlay.is_none()
     {
         let x = inner.x
-            + u16::try_from(column + prefix.chars().count())
+            + u16::try_from(column + prefix_width)
                 .unwrap_or(0)
                 .min(inner.width.saturating_sub(1));
         let y = inner.y + u16::try_from(row - top).unwrap_or(0);
@@ -354,7 +433,7 @@ fn recall(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
     } else {
         format!("{} of {}", recall.picked + 1, found.len())
     };
-    let block = Block::bordered().title(format!(
+    let block = block(state, Borders::ALL).title(format!(
         " history: {}  {count}; Enter takes, Esc closes ",
         oath_core::text::reveal(&recall.query)
     ));
@@ -364,16 +443,17 @@ fn recall(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
         .skip(recall.picked.saturating_sub(shown - 1))
         .take(shown)
         .map(|(index, entry)| {
-            let text = super::state::drawable(&state.history[*entry]).replace('\n', "↵");
-            let style = if index == recall.picked {
-                Style::new().add_modifier(Modifier::REVERSED)
+            let text = super::state::drawable(&state.history[*entry])
+                .replace('\n', &state.theme.theme().marks.newline);
+            let style = state.theme.style(if index == recall.picked {
+                Element::PopupPicked
             } else {
-                Style::new()
-            };
+                Element::Popup
+            });
             Line::from(Span::styled(text, style))
         })
         .collect();
-    frame.render_widget(Clear, at);
+    clear(frame, state, at);
     frame.render_widget(Paragraph::new(lines).block(block), at);
 }
 
@@ -386,82 +466,102 @@ fn help(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
     let lines: Vec<Line<'_>> = ClientState::help_lines(state.help_width())
         .into_iter()
         .skip(top)
-        .map(Line::from)
+        .map(|line| Line::from(Span::styled(line, state.theme.style(Element::Popup))))
         .collect();
-    let block = Block::bordered().title(" keys ");
-    frame.render_widget(Clear, area);
+    let block = block(state, Borders::ALL).title(" keys ");
+    clear(frame, state, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// The status bar: the session's short id and folder, the turn's state, the
-/// session's usage and cost and the context's fill at its left, the fill drawn
-/// as a warning from 80% and an alarm from 95%; the search, a notice, a
-/// change's "restart to apply" or the focus's keys at its right. Short of room,
-/// the cost goes first, then the folder.
+/// session's usage and cost and the context's fill at its left, in the theme's
+/// order and each in its style, the fill drawn as a warning from 80% and an
+/// alarm from 95%; the search, a notice, a change's "restart to apply" or the
+/// focus's keys at its right. Short of room, the cost goes first, then the
+/// folder, and what still does not fit is cut at its end.
 fn status(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
     let width = usize::from(area.width);
-    let (left, fill, right) = status_parts(state, full, width);
-    let right_width = right.chars().count().min(width);
+    let (left, right) = status_parts(state, full, width);
+    let right_width = unicode_width::UnicodeWidthStr::width(right.as_str()).min(width);
     let left_room = width.saturating_sub(right_width + usize::from(right_width > 0));
-    let left: String = left.chars().take(left_room).collect();
-    let fill_room = left_room.saturating_sub(left.chars().count());
-    let fill = fill
-        .map(|(text, level)| {
-            (
-                format!("  {text}")
-                    .chars()
-                    .take(fill_room)
-                    .collect::<String>(),
-                level,
-            )
-        })
-        .filter(|(text, _)| !text.is_empty());
-    let used = left.chars().count() + fill.as_ref().map_or(0, |(text, _)| text.chars().count());
-    let gap = width.saturating_sub(used + right_width);
-    let right: String = right.chars().take(right_width).collect();
-    let base = Style::new().add_modifier(Modifier::REVERSED);
-    let mut spans = vec![Span::styled(left, base)];
-    if let Some((text, level)) = fill {
-        spans.push(Span::styled(text, fill_style(state, level, base)));
+    let base = state.theme.style(Element::Status);
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (element, text) in left {
+        let room = left_room.saturating_sub(used);
+        let piece = cut_to(&text, room);
+        if piece.is_empty() {
+            break;
+        }
+        used += unicode_width::UnicodeWidthStr::width(piece.as_str());
+        spans.push(Span::styled(piece, state.theme.style(element)));
     }
-    spans.push(Span::styled(format!("{}{right}", " ".repeat(gap)), base));
+    let gap = width.saturating_sub(used + right_width);
+    spans.push(Span::styled(" ".repeat(gap), base));
+    spans.push(Span::styled(
+        cut_to(&right, right_width),
+        state.theme.style(Element::StatusHint),
+    ));
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
 }
 
-/// How the fill is drawn at `level`: in yellow from a warning and red from
-/// an alarm, or with no colour bold and then bold and underlined.
-fn fill_style(state: &ClientState, level: super::status::FillLevel, base: Style) -> Style {
-    use super::status::FillLevel;
-    match (level, state.look.color) {
-        (FillLevel::Ordinary, _) => base,
-        (FillLevel::Warn, true) => base.fg(Color::Yellow),
-        (FillLevel::Alarm, true) => base.fg(Color::Red).add_modifier(Modifier::BOLD),
-        (FillLevel::Warn, false) => base.add_modifier(Modifier::BOLD),
-        (FillLevel::Alarm, false) => base.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-    }
+/// `text` cut to at most `columns` columns.
+fn cut_to(text: &str, columns: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|c| {
+            used += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
+            used <= columns
+        })
+        .collect()
 }
 
-/// The status bar's words, left and right, the fill among the left's.
+/// The status bar's words, left and right.
 #[must_use]
 pub fn status_text(state: &ClientState, full: bool) -> (String, String) {
-    let (mut left, fill, right) = status_parts(state, full, usize::MAX);
-    if let Some((fill, _)) = fill {
-        left.push_str("  ");
-        left.push_str(&fill);
-    }
-    (left, right)
+    let (left, right) = status_parts(state, full, usize::MAX);
+    (left.into_iter().map(|(_, text)| text).collect(), right)
 }
 
-/// The status bar's left words, its fill and its level, and its right
+/// Whether the theme's spinner turns: a turn running, nothing waiting on
+/// the person, the turn neither held nor paused, and `[shell] animate`
+/// not off.
+fn spinning(state: &ClientState) -> bool {
+    state.themes.animate
+        && state.theme.theme().spinner.is_some()
+        && state.session.is_some()
+        && state.turn_running
+        && state.questions.items.is_empty()
+        && state.status.held.is_none()
+        && !state.status.paused
+}
+
+/// Whether a tool call runs: the latest call has not ended.
+fn call_running(state: &ClientState) -> bool {
+    state
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| message.fold.as_ref())
+        .is_some_and(|fold| fold.outcome.is_none())
+}
+
+/// The status bar's left parts, each its words and its element, the
+/// spaces between them among them, in the theme's order, and its right
 /// words, within `width` columns: the cost left out first where they do
-/// not fit, then the folder; below the full layout both are.
+/// not fit, then the folder; below the full layout both are. A part that warns
+/// is shown wherever the layout leaves it out: the fill from a warning, the
+/// turn while a question waits.
 #[must_use]
 pub fn status_parts(
     state: &ClientState,
     full: bool,
     width: usize,
-) -> (String, Option<(String, super::status::FillLevel)>, String) {
+) -> (Vec<(Element, String)>, String) {
+    use super::status::FillLevel;
+    use crate::theme::StatusPart;
     let right = status_right(state);
+    let theme = state.theme.theme();
     let label = state
         .session_label()
         .unwrap_or_else(|| "no session yet".to_owned());
@@ -471,7 +571,7 @@ pub fn status_parts(
         .filter(|_| full)
         .map(|folder| oath_core::text::reveal(folder).into_owned());
     let turn = state.session.map(|_| {
-        state.status.state_words(
+        let words = state.status.state_words(
             state.questions.items.len(),
             state.turn_running,
             // A cancel asked during this turn, not one before it.
@@ -479,29 +579,75 @@ pub fn status_parts(
                 .cancel_asked_at
                 .is_some_and(|at| state.status.started_at.is_none_or(|started| at >= started)),
             state.ticks,
-        )
-    });
-    let fill = state.status.fill_words();
-    let room = width.saturating_sub(right.chars().count() + 1);
-    let compose = |folder: Option<&str>, cost: bool| {
-        let mut left = label.clone();
-        for part in [
-            folder.map(str::to_owned),
-            turn.clone(),
-            state.status.usage_words(cost),
-        ]
-        .into_iter()
-        .flatten()
+        );
+        let mut parts = Vec::new();
+        if spinning(state)
+            && let Some(frame) = theme.spinner.frame(state.ticks, call_running(state))
         {
-            left.push_str("  ");
-            left.push_str(&part);
+            parts.push((Element::Spinner, format!("{frame} ")));
+        }
+        match theme.spinner.verb(state.ticks).filter(|_| spinning(state)) {
+            // The theme's verb after oath's own words, never in their
+            // place.
+            Some(verb) => parts.push((Element::StatusTurn, format!("{words}: {verb}"))),
+            None => parts.push((Element::StatusTurn, words)),
+        }
+        parts
+    });
+    let fill = state.status.fill_words().map(|(text, level)| {
+        let element = match level {
+            FillLevel::Ordinary => Element::StatusFill,
+            FillLevel::Warn => Element::StatusWarn,
+            FillLevel::Alarm => Element::StatusAlarm,
+        };
+        (element, text, level != FillLevel::Ordinary)
+    });
+    let mut order = theme.status.clone();
+    if !order.contains(&StatusPart::Turn) && !state.questions.items.is_empty() {
+        order.insert(
+            usize::from(order.first() == Some(&StatusPart::Session)),
+            StatusPart::Turn,
+        );
+    }
+    if !order.contains(&StatusPart::Fill) && fill.as_ref().is_some_and(|(_, _, warns)| *warns) {
+        order.push(StatusPart::Fill);
+    }
+    let room = width.saturating_sub(unicode_width::UnicodeWidthStr::width(right.as_str()) + 1);
+    let compose = |folder: Option<&str>, cost: bool| {
+        let mut left: Vec<(Element, String)> = Vec::new();
+        for part in &order {
+            let pieces: Vec<(Element, String)> = match part {
+                StatusPart::Session => vec![(Element::StatusSession, label.clone())],
+                StatusPart::Folder => folder
+                    .map(|folder| vec![(Element::StatusFolder, folder.to_owned())])
+                    .unwrap_or_default(),
+                StatusPart::Turn => turn.clone().unwrap_or_default(),
+                StatusPart::Usage => state
+                    .status
+                    .usage_words(cost)
+                    .map(|usage| vec![(Element::StatusUsage, usage)])
+                    .unwrap_or_default(),
+                StatusPart::Fill => fill
+                    .as_ref()
+                    .map(|(element, text, _)| vec![(*element, text.clone())])
+                    .unwrap_or_default(),
+            };
+            if pieces.is_empty() {
+                continue;
+            }
+            if !left.is_empty() {
+                left.push((Element::Status, "  ".to_owned()));
+            }
+            left.extend(pieces);
         }
         left
     };
-    let fill_width = fill
-        .as_ref()
-        .map_or(0, |(text, _)| text.chars().count() + 2);
-    let fits = |left: &String| left.chars().count() + fill_width <= room;
+    let fits = |left: &Vec<(Element, String)>| {
+        left.iter()
+            .map(|(_, text)| unicode_width::UnicodeWidthStr::width(text.as_str()))
+            .sum::<usize>()
+            <= room
+    };
     let mut left = compose(folder.as_deref(), full);
     if !fits(&left) {
         left = compose(folder.as_deref(), false);
@@ -509,7 +655,7 @@ pub fn status_parts(
     if !fits(&left) {
         left = compose(None, false);
     }
-    (left, fill, right)
+    (left, right)
 }
 
 /// The status bar's right words.

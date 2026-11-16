@@ -777,9 +777,15 @@ is under the Mozilla Public License, v. 2.0, as its header says. That file in
 this repository is its source form, and `public_suffix_list.toml` beside it
 records its version and where it came from.
 
+Four of the full-screen client's built-in themes port another project's
+colour palette, each under the MIT licence: Catppuccin, Dracula, Nord and
+Tokyo Night. Each licence's text is kept beside the themes, in
+`apps/tui/src/theme/builtin/licences/`.
+
 A release archive also carries `THIRD-PARTY-NOTICES.txt`, the licence and
-notice texts of every crate compiled into `oath`, generated from `Cargo.lock`
-by `scripts/third_party_notices.py` and checked in CI.
+notice texts of every crate compiled into `oath` and of the four palettes,
+generated from `Cargo.lock` by `scripts/third_party_notices.py` and checked
+in CI.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in the work by you, as defined in the Apache-2.0 license, shall be

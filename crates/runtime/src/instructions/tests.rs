@@ -33,7 +33,7 @@ fn compatible_names_are_plain_file_names_after_agents_md() {
 #[test]
 fn a_configuration_file_gives_its_list_and_names_what_it_does_not_read() {
     let (names, notices) = parse_config(
-        "schema_version = 1\ntheme = \"dark\"\n[instructions]\ncompatible = [\"CLAUDE.md\"]\n\
+        "schema_version = 1\nflavour = \"dark\"\n[instructions]\ncompatible = [\"CLAUDE.md\"]\n\
          also = true\n",
     )
     .unwrap();

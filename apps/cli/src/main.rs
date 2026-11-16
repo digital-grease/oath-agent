@@ -162,6 +162,7 @@ mod reference;
 mod sandbox;
 mod setup;
 mod standing;
+mod theme;
 mod undo;
 mod uninstall;
 
@@ -447,6 +448,14 @@ enum Command {
     /// configuration directories, and from a trusted project's `.oath/`.
     #[command(subcommand)]
     Profile(profile::ProfileCommand),
+
+    /// The full-screen client's themes: listing them, one resolved, and
+    /// checking a theme file.
+    ///
+    /// A theme is read from `themes/` in the system's and your
+    /// configuration directories, never a project's.
+    #[command(subcommand)]
+    Theme(theme::ThemeCommand),
 
     /// Check the state a stopped host left, and say what is wrong.
     ///
@@ -4184,6 +4193,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
 
         Command::Eval(command) => eval::run(cli, command),
         Command::Profile(command) => profile::run(cli, command),
+        Command::Theme(command) => theme::run(command),
         Command::Config(command) => configuration::run(cli, command),
         Command::Sandbox(command) => sandbox::run(command),
 

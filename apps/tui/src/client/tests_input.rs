@@ -18,7 +18,7 @@ use super::state::{AGAIN_TICKS, Change, ClientState, Effect, Focus, Input, Look,
 
 const SESSION: &str = "session_018f2c1e-0000-7000-8000-00004f2a1c9b";
 
-fn snapshot(running: bool) -> oath_protocol::dto::SessionSnapshot {
+pub(super) fn snapshot(running: bool) -> oath_protocol::dto::SessionSnapshot {
     let now = oath_core::time::Timestamp::UNIX_EPOCH;
     oath_protocol::dto::SessionSnapshot {
         session: oath_protocol::dto::SessionSummary {

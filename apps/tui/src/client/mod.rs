@@ -66,6 +66,9 @@ mod tests_input;
 mod tests_panel;
 #[cfg(test)]
 mod tests_status;
+#[cfg(test)]
+mod tests_theme;
+pub mod themed;
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -141,6 +144,9 @@ pub struct ClientSettings {
     /// `[shell] title`: whether the client sets the terminal's title to
     /// the session's short id and its state.
     pub title: bool,
+    /// Its themes, read by the command line, the one chosen, the depth it
+    /// draws at and the reading to run again for `:theme reload`.
+    pub theme: themed::ThemeSettings,
 }
 
 /// Whether `oath` opens the full-screen client rather than the line
@@ -173,15 +179,22 @@ pub fn colour(setting: bool, no_color: Option<&OsStr>) -> bool {
 /// rest, alone without `print`.
 #[must_use]
 pub fn exit_lines(state: &ClientState, width: usize, print: bool) -> Vec<String> {
-    let closing = state
+    // The theme's goodbye, the last line printed.
+    let goodbye = state.theme.theme().labels.goodbye.clone();
+    let closing: Vec<String> = state
         .session
-        .map(|session| format!("for the rest: oath session show {session}"));
+        .map(|session| format!("for the rest: oath session show {session}"))
+        .into_iter()
+        .chain(goodbye)
+        .collect();
     if !print {
-        return closing.into_iter().collect();
+        return closing;
     }
+    // The banner is a welcome, never printed.
     let rows: Vec<String> = state
         .rows(width.max(1))
         .into_iter()
+        .filter(|row| state.messages[row.message].kind != state::Kind::Banner)
         .map(|row| row.text.trim_end().to_owned())
         .collect();
     let kept = rows.len().min(EXIT_LINES);
@@ -270,7 +283,9 @@ pub fn start(settings: ClientSettings) -> std::io::Result<(Running, ClientRender
         },
     )
     .with_history(kept.unwrap_or_default(), limit)
-    .with_bell(settings.bell);
+    .with_bell(settings.bell)
+    // Settled before the first frame, so none is drawn in another theme.
+    .with_theme(&settings.theme);
     if let Some(refused) = refused {
         state.update(Input::Said(refused));
     }
@@ -669,6 +684,25 @@ async fn carry(
         Effect::Send(line) => {
             let _ = sent.send(line);
         }
+        // The command line's reading of the themes, run again away from
+        // the screen's loop; the client reads no file itself.
+        Effect::ReloadThemes => match settings.theme.reload.clone() {
+            Some(source) => match tokio::task::spawn_blocking(move || (source.0)()).await {
+                Ok(catalog) => {
+                    state.update(Input::Themes(std::sync::Arc::new(catalog)));
+                }
+                Err(error) => {
+                    state.update(Input::Said(format!(
+                        "the themes could not be read again: {error}"
+                    )));
+                }
+            },
+            None => {
+                state.update(Input::Said(
+                    "there are no theme files to read again".to_owned(),
+                ));
+            }
+        },
         // A terminal that has gone takes nothing; nothing is lost.
         Effect::Bell => {
             let mut out = std::io::stdout();

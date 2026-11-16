@@ -163,7 +163,7 @@ impl ClientState {
         }
         let text = format!(
             " {} {} waiting: Ctrl-Q or a click opens the questions ",
-            super::state::FOLDED,
+            self.theme.theme().marks.folded,
             if count == 1 {
                 "1 question".to_owned()
             } else {

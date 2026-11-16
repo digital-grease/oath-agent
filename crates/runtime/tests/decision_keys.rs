@@ -47,6 +47,9 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             // What a turn may spend before it is stopped; a file naming it that
             // is set aside refuses a start, as one naming `[grants]` does.
             ("turn", true),
+            // The full-screen client's look, read by the command line with
+            // the client's reader: it decides nothing a turn does.
+            ("theme", false),
         ],
     ),
     (
@@ -105,6 +108,12 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("print_on_exit", false),
             ("open", false),
             ("open_wait", false),
+            // The client's look.
+            ("theme", false),
+            ("color_depth", false),
+            ("banner", false),
+            ("animate", false),
+            ("folder_themes", false),
         ],
     ),
     (

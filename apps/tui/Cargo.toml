@@ -25,6 +25,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# A theme read from the text the command line hands it.
+toml = { workspace = true }
 unicode-width = { workspace = true }
 
 [features]

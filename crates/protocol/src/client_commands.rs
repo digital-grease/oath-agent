@@ -444,6 +444,16 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":copy file",
     },
     ClientCommand {
+        name: ":theme",
+        aliases: &[],
+        arguments: "[<name>]",
+        help: "list the themes or switch this client to one; `:theme reload` reads them again",
+        line_shell: Offered::No("the line shell writes for what is not a terminal, in no theme"),
+        client: CLIENT,
+        editor: Offered::No("the editor draws in its own theme"),
+        example: ":theme nord",
+    },
+    ClientCommand {
         name: ":history clear",
         aliases: &[],
         arguments: "",

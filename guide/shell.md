@@ -269,6 +269,7 @@ few it can as its `/` commands.
 | `:open <path>[:<line>] \| <n>` | the full-screen client | open a file of the folder in your editor at a line, or the nth of `:changes` |
 | `:changes` | the full-screen client | list the files the latest turn changed, numbered for `:open <n>` |
 | `:copy file` | the full-screen client | write the selected message, else the latest answer, to a file only you can read |
+| `:theme [<name>]` | the full-screen client | list the themes or switch this client to one; `:theme reload` reads them again |
 | `:history clear` | the full-screen client | empty the prompts kept across clients |
 
 `:status`, `:usage`, `:context` and `:show approval` open a box over the
@@ -352,6 +353,10 @@ In `~/.config/oath/config.toml` (or the system's `/etc/oath/config.toml`):
 history = 1000        # prompts kept across clients; 0 keeps none
 mouse = true          # false leaves the mouse to the terminal
 color = true          # false draws no colour; so does NO_COLOR
+theme = "default"     # the theme the client draws in: see Themes below
+color_depth = "auto"  # "16", "256" or "truecolor"; OATH_COLOR_DEPTH says over it
+banner = true         # false hides a theme's welcome banner
+animate = true        # false stops a theme's spinner
 print_on_exit = true  # false prints only the closing line when the client leaves
 open = ["nvim", "+{line}", "{path}"]  # absent: $VISUAL or $EDITOR with +{line} {path}
 open_wait = true      # false starts a graphical editor and does not wait for it
@@ -377,8 +382,99 @@ the agent's question waits for you however long it waits, and an approval
 left unanswered for a day lapses, which refuses its call; a notifier
 answers neither.
 
-The client uses the sixteen colours every terminal has, and no colour at all
-with `color = false` or the `NO_COLOR` variable set.
+## Themes
+
+The client draws in a theme. The default uses the sixteen colours every
+terminal has, in your terminal's own palette, so it reads over SSH and
+inside `tmux`; with `color = false` or the `NO_COLOR` variable set it draws
+no colour at all, telling things apart by bold, underline and reverse. Built
+in besides the default: `mono` (no colour), `light` (for a light
+terminal), `high-contrast`, and `catppuccin`, `nord`, `tokyo-night` and
+`dracula`, each painting its own background in the cells the client draws.
+
+`oath theme list` lists every theme, `:theme` lists them in the client, and
+`:theme nord` switches this client to one at once, so you can see it before
+you keep it. The switch lasts until the client leaves: `[shell] theme =
+"nord"` in config.toml keeps it. `[shell.folder_themes]` gives a folder,
+and every folder in it, a theme of its own, the longest that holds a
+session's folder first, so sessions in different projects look apart:
+
+```toml
+[shell.folder_themes]
+"~/git/site" = "nord"
+"~/work" = "light"
+```
+
+A theme of your own is a file in `~/.config/oath/themes/`, its name the
+file's: `dusk.toml` is `dusk`, lower-case letters, digits and hyphens.
+`examples/themes/dusk.toml` shows every section; `oath theme show nord`
+prints a whole theme, every value marked with the theme that set it, to
+start from. A theme names what it starts from with `inherits` (`default`
+when it names none) and lists only what it changes:
+
+- `[palette]` names colours once: one of the sixteen names, `black` to
+  `bright_white`, `ansi:N` for 0 to 255, or `"#rrggbb"` in quotes. A hex
+  colour is drawn as the nearest of 256, or of the sixteen, on a terminal
+  that takes no more. `COLORTERM` says whether a terminal takes true
+  colour, and SSH does not pass it on, so `OATH_COLOR_DEPTH=truecolor` says
+  it for a connection.
+- `[style]` gives each element a colour or palette entry for its text, or
+  a table of `fg`, `bg`, `bold`, `dim`, `italic`, `underline` and
+  `reverse`. Each element takes from its parent what it does not set:
+  `base` is every cell, `status` the status bar and each of its parts,
+  `tool` a call's line and `tool_failed` a failed one's. `oath theme show`
+  lists them all.
+- `[marks]`: the marks before a prompt and an answer, before what you type,
+  beside what a call returned (`rail`), a folded and an opened call, and
+  the borders, `plain`, `rounded`, `double`, `thick`, `ascii` or `none`.
+  A copy takes what was said without them.
+- `[labels]`: a line above each answer, one under the banner, and one
+  printed as the client leaves.
+- `[spinner]`: faces that turn beside "running" while a turn runs, faces
+  of their own while a call runs, wings either side, and verbs said after
+  the client's own words. It stops while a question waits for you.
+- `[layout] status`: the status bar's parts in order, `session`, `folder`,
+  `turn`, `usage` and `fill`. One you leave out still shows while it warns:
+  the context's fill from 80%, the turn while a question waits.
+- `[[banner]]`: lines drawn at the top of the transcript when the client
+  opens, each with a style, whole or not at all.
+
+`[theme]` in config.toml takes the same sections and applies them over
+whichever theme is chosen: `[theme.marks] border = "rounded"` gives every
+theme rounded borders.
+
+A terminal's transparency shows only where the client draws in the
+terminal's own background. The default, `mono`, `light` and
+`high-contrast` leave that background alone. The ported themes, and any
+theme whose `base` sets a `bg`, paint over it, and most terminals draw a
+colour a program paints fully opaque whatever their opacity setting, unless
+told otherwise (Ghostty's `background-opacity-cells`, for one, which does
+so for every program). To keep your terminal's transparency in every
+theme, take the theme's background away in config.toml:
+
+```toml
+[theme.style]
+base = { bg = "none" }
+```
+
+`none` is the terminal's own colour. The transcript, the input and the
+questions panel then sit on the terminal's background, translucent, while
+the status bar, pop-ups, the selection and a picked row keep their own
+colours. A theme's colours were chosen for its own background, so how
+they read now depends on what shows through, and `oath theme check` can no
+longer measure them against it.
+
+A theme changes how things look and never what they say: what a question
+asks, why something failed and every word of the client's are its own. The
+client refuses a theme that draws text a person must read in its
+background's colour, or nearly so, at the colours the terminal takes, and
+one that draws a warning as an alarm, or a selection as nothing. `oath
+theme check dusk.toml` reads a theme as the client would, prints how each
+part reads against its background at 16, 256 and true colour, and names
+the file, line and key of anything refused. A theme the client cannot use
+is not used: it opens in the default and says why. Only your themes and
+the system's are read, never a project's, and after you change one,
+`:theme reload` reads them again.
 
 ## The line shell
 

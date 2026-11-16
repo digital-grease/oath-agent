@@ -107,6 +107,58 @@ pub const MAX_SHELL_HISTORY: u32 = 100_000;
 /// thirty-two refuses only what is not one.
 pub const MAX_OPEN_ARGUMENTS: usize = 32;
 
+/// The most folders `[shell.folder_themes]` maps.
+///
+/// **Provisional**: far more folders than a person gives looks of their own,
+/// and a bound on what a file can make the client compare against.
+pub const MAX_FOLDER_THEMES: usize = 256;
+
+/// The depth the full-screen client draws at, as `[shell] color_depth`
+/// names it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum ColorDepth {
+    /// Whatever `COLORTERM` and `TERM` say.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// The sixteen names alone.
+    #[serde(rename = "16")]
+    Sixteen,
+    /// The sixteen and the 240 fixed colours.
+    #[serde(rename = "256")]
+    TwoFiftySix,
+    /// Any `#rrggbb`.
+    #[serde(rename = "truecolor")]
+    TrueColor,
+}
+
+impl ColorDepth {
+    /// Its word.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sixteen => "16",
+            Self::TwoFiftySix => "256",
+            Self::TrueColor => "truecolor",
+        }
+    }
+}
+
+/// Whether `name` is a theme's name: lower-case letters, digits and
+/// hyphens, starting with a letter or digit, at most 32. The same rule as
+/// the client's (`oath_tui::theme::reader::theme_name`), which a test of
+/// the command line holds this to.
+#[must_use]
+pub fn theme_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && name.chars().count() <= 32
+}
+
 /// The keys `[memory]` reads.
 pub const MEMORY_KEYS: &[&str] = &["embedding", "curator", "idle_consolidation_minutes"];
 
@@ -248,6 +300,11 @@ pub const SHELL_KEYS: &[&str] = &[
     "print_on_exit",
     "open",
     "open_wait",
+    "theme",
+    "color_depth",
+    "banner",
+    "animate",
+    "folder_themes",
 ];
 
 /// Where memory's vectors come from, as `memory.embedding` names it.
@@ -311,6 +368,16 @@ pub struct ShellKeys {
     pub open: Option<Vec<String>>,
     /// `open_wait`.
     pub open_wait: Option<bool>,
+    /// `theme`.
+    pub theme: Option<String>,
+    /// `color_depth`.
+    pub color_depth: Option<ColorDepth>,
+    /// `banner`.
+    pub banner: Option<bool>,
+    /// `animate`.
+    pub animate: Option<bool>,
+    /// `folder_themes`, each folder as written and its theme.
+    pub folder_themes: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// `[sandbox]`'s keys, each absent where a file gives none.
@@ -487,6 +554,16 @@ pub struct ShellSettings {
     pub open: Option<Vec<String>>,
     /// Whether the client waits for the editor it opened.
     pub open_wait: bool,
+    /// The theme the full-screen client draws in; `None` for the default.
+    pub theme: Option<String>,
+    /// The depth it draws at.
+    pub color_depth: ColorDepth,
+    /// Whether it draws its theme's banner when it opens.
+    pub banner: bool,
+    /// Whether anything of its theme moves.
+    pub animate: bool,
+    /// The theme of each folder, as written, `~` for the home.
+    pub folder_themes: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for ShellSettings {
@@ -499,6 +576,11 @@ impl Default for ShellSettings {
             print_on_exit: true,
             open: None,
             open_wait: true,
+            theme: None,
+            color_depth: ColorDepth::Auto,
+            banner: true,
+            animate: true,
+            folder_themes: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -541,6 +623,23 @@ impl DailySettings {
         }
         if let Some(wait) = shell.open_wait {
             s.open_wait = wait;
+        }
+        if let Some(theme) = &shell.theme {
+            s.theme = Some(theme.clone());
+        }
+        if let Some(depth) = shell.color_depth {
+            s.color_depth = depth;
+        }
+        if let Some(banner) = shell.banner {
+            s.banner = banner;
+        }
+        if let Some(animate) = shell.animate {
+            s.animate = animate;
+        }
+        // Folder by folder, the person's over the system's.
+        if let Some(folders) = &shell.folder_themes {
+            s.folder_themes
+                .extend(folders.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         self
     }
@@ -833,6 +932,34 @@ pub fn parse_shell(
             "title" => keys.title = Some(flag(value, here)?),
             "print_on_exit" => keys.print_on_exit = Some(flag(value, here)?),
             "open_wait" => keys.open_wait = Some(flag(value, here)?),
+            "banner" => keys.banner = Some(flag(value, here)?),
+            "animate" => keys.animate = Some(flag(value, here)?),
+            "theme" => {
+                let name = text(value, here.clone(), 64)?;
+                if !theme_name(&name) {
+                    return Err(ConfigFault::invalid(
+                        here,
+                        "is a theme's name: lower-case letters, digits and hyphens",
+                    ));
+                }
+                keys.theme = Some(name);
+            }
+            "color_depth" => {
+                let word = text(value, here.clone(), 16)?;
+                keys.color_depth = Some(match word.as_str() {
+                    "auto" => ColorDepth::Auto,
+                    "16" => ColorDepth::Sixteen,
+                    "256" => ColorDepth::TwoFiftySix,
+                    "truecolor" => ColorDepth::TrueColor,
+                    _ => {
+                        return Err(ConfigFault::invalid(
+                            here,
+                            "is one of auto, 16, 256 or truecolor",
+                        ));
+                    }
+                });
+            }
+            "folder_themes" => keys.folder_themes = Some(parse_folder_themes(value, here)?),
             "open" => {
                 let items = value.as_array().ok_or_else(|| {
                     ConfigFault::wrong_type(here.clone(), "is a list: a program and its arguments")
@@ -853,6 +980,53 @@ pub fn parse_shell(
         }
     }
     Ok(keys)
+}
+
+/// `[shell.folder_themes]`: each folder, absolute or under `~`, and the
+/// theme it is drawn.
+fn parse_folder_themes(
+    value: &toml::Value,
+    at: KeyPath,
+) -> Result<std::collections::BTreeMap<String, String>, ConfigFault> {
+    let section = table(value, &at)?;
+    if section.len() > MAX_FOLDER_THEMES {
+        return Err(ConfigFault::invalid(
+            at,
+            format!("maps at most {MAX_FOLDER_THEMES} folders"),
+        ));
+    }
+    let mut folders = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (folder, theme) in section {
+        let here = at.clone().key(folder);
+        if !(folder.starts_with('/') || folder == "~" || folder.starts_with("~/")) {
+            return Err(ConfigFault::invalid(
+                here,
+                "names a folder by its absolute path, or under `~`",
+            ));
+        }
+        let name = text(theme, here.clone(), 64)?;
+        if !theme_name(&name) {
+            return Err(ConfigFault::invalid(
+                here,
+                "is a theme's name: lower-case letters, digits and hyphens",
+            ));
+        }
+        let same = folder.trim_end_matches('/').to_owned();
+        if !seen.insert(if same.is_empty() {
+            "/".to_owned()
+        } else {
+            same
+        }) {
+            return Err(ConfigFault::new(
+                oath_core::config_error::ConfigErrorKind::Conflict,
+                here,
+                "names a folder named before it",
+            ));
+        }
+        folders.insert(folder.clone(), name);
+    }
+    Ok(folders)
 }
 
 /// `[sandbox]`, its unknown keys added to `notices`.
@@ -1185,6 +1359,23 @@ pub fn entries(
     put("shell.print_on_exit", shell.print_on_exit.map(Into::into));
     put("shell.open", shell.open.clone().map(Into::into));
     put("shell.open_wait", shell.open_wait.map(Into::into));
+    put("shell.theme", shell.theme.clone().map(Into::into));
+    put(
+        "shell.color_depth",
+        shell.color_depth.map(|depth| depth.as_str().into()),
+    );
+    put("shell.banner", shell.banner.map(Into::into));
+    put("shell.animate", shell.animate.map(Into::into));
+    put(
+        "shell.folder_themes",
+        shell.folder_themes.as_ref().map(|folders| {
+            folders
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::from(v.clone())))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        }),
+    );
     out
 }
 
@@ -1212,6 +1403,10 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
         ("shell.title", shell.title.into()),
         ("shell.print_on_exit", shell.print_on_exit.into()),
         ("shell.open_wait", shell.open_wait.into()),
+        ("shell.theme", "default".into()),
+        ("shell.color_depth", shell.color_depth.as_str().into()),
+        ("shell.banner", shell.banner.into()),
+        ("shell.animate", shell.animate.into()),
         ("sandbox.toolchains", serde_json::Value::Array(Vec::new())),
         ("sandbox.path", serde_json::Value::Array(Vec::new())),
         ("sandbox.cache", false.into()),

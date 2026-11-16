@@ -1,0 +1,44 @@
+# Dracula (https://draculatheme.com, MIT, Copyright (c) 2023 Dracula
+# Theme), its background painted in the cells the client draws. Each part
+# takes the colour Dracula's own ports give it: the selection and a picked
+# row in Selection, a search in Green and the current match in Orange,
+# warnings in Orange, the status line in its lighter background and
+# pop-ups in its darker one.
+description = "Dracula: a dark theme of vivid colours."
+inherits = "default"
+
+[palette]
+canvas = "#282A36"
+text = "#F8F8F2"
+selection = "#44475A"
+muted = "#6272A4"
+bar = "#424450"
+float = "#21222C"
+accent = "#BD93F9"
+call = "#8BE9FD"
+done = "#50FA7B"
+bad = "#FF5555"
+event = "#FF79C6"
+warn = "#FFB86C"
+ink = "#282A36"
+
+[style]
+base = { fg = "text", bg = "canvas" }
+note = { fg = "muted", dim = false }
+selection = { bg = "selection", reverse = false }
+match = { fg = "ink", bg = "done" }
+match_current = { fg = "ink", bg = "warn", bold = true }
+border = "muted"
+border_focused = { fg = "accent", bold = true }
+title = { fg = "done", bold = true }
+status = { fg = "text", bg = "bar", reverse = false }
+status_hint = "muted"
+status_warn = { fg = "warn", bold = true }
+status_alarm = { fg = "bad", bold = true, underline = true }
+questions = { fg = "ink", bg = "warn" }
+panel_picked = { bg = "selection", bold = true, reverse = false }
+held = { fg = "ink", bg = "accent", reverse = false }
+marker = { fg = "ink", bg = "accent", bold = true, reverse = false }
+popup = { bg = "float" }
+popup_picked = { bg = "selection", bold = true, reverse = false }
+popup_match = { fg = "call", underline = true }

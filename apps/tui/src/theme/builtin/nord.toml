@@ -1,0 +1,47 @@
+# Nord (https://www.nordtheme.com, MIT, Copyright (c) 2016-present Sven
+# Greb), its Polar Night painted in the cells the client draws. Each part
+# takes the colour Nord's own ports give it: nord1 for the status bar and
+# pop-ups, nord2 for the selection, nord3 for borders and the brighter
+# nord3 its ports draw comments in for notes, nord8 for the accent, a
+# picked row and a search, nord10 for the current match, and nord13 for
+# warnings.
+description = "Nord: an arctic, north-bluish palette."
+inherits = "default"
+
+[palette]
+canvas = "#2E3440"
+bar = "#3B4252"
+lift = "#434C5E"
+rule = "#4C566A"
+comment = "#616E88"
+text = "#D8DEE9"
+bright = "#ECEFF4"
+accent = "#88C0D0"
+call = "#81A1C1"
+deep = "#5E81AC"
+bad = "#BF616A"
+warn = "#EBCB8B"
+done = "#A3BE8C"
+event = "#B48EAD"
+ink = "#2E3440"
+
+[style]
+base = { fg = "text", bg = "canvas" }
+note = { fg = "comment", dim = false }
+selection = { bg = "lift", reverse = false }
+match = { fg = "bar", bg = "accent" }
+match_current = { fg = "bright", bg = "deep", underline = true }
+border = "rule"
+border_focused = { fg = "accent", bold = true }
+title = "text"
+status = { fg = "text", bg = "bar", reverse = false }
+status_hint = "call"
+status_warn = { fg = "warn", bold = true }
+status_alarm = { fg = "bad", bold = true, underline = true }
+questions = { fg = "ink", bg = "warn" }
+panel_picked = { fg = "ink", bg = "accent", reverse = false }
+held = { fg = "ink", bg = "accent", reverse = false }
+marker = { fg = "ink", bg = "accent", bold = true, reverse = false }
+popup = { bg = "bar" }
+popup_picked = { fg = "accent", bg = "rule", bold = true, reverse = false }
+popup_match = { fg = "accent", underline = true }
