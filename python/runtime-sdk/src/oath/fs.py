@@ -19,7 +19,9 @@ async def search(query, root=None, glob=None, limit=None):
 
 
 async def patch(path, operations, expected_hash=None):
-    """Change one file, as `patch` does. `operations` are the same objects."""
+    """Change one file, as `patch` does. `operations` are the same objects: each
+    line number names a line of the file as read, whatever the operations before
+    it change, and operations whose lines overlap are refused."""
     return await _channel.call(
         "fs", "patch", {"path": path, "operations": operations, "expected_hash": expected_hash}
     )

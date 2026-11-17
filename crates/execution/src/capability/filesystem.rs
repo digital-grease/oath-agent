@@ -182,7 +182,9 @@ const fn is_zero(count: &u64) -> bool {
 /// One mutation within a patch.
 ///
 /// The operation list. Line numbers are one-based and inclusive, matching what
-/// `inspect.file` returned, so a caller never has to convert.
+/// `inspect.file` returned, so a caller never has to convert: every operation's
+/// names a line of the file as read, whatever the operations before it change
+/// (`edited`, below).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "op")]
 pub enum PatchOperation {
@@ -235,7 +237,9 @@ pub struct PatchRequest {
     /// to be stale against; supplying it for an existing file is how a caller
     /// avoids overwriting a change it did not see.
     pub expected_hash: Option<String>,
-    /// The mutations, applied in order.
+    /// The mutations, each numbering the file as read, the one
+    /// `expected_hash` names, and none changing a line another does
+    /// (`edited`, below).
     pub operations: Vec<PatchOperation>,
 }
 
@@ -890,53 +894,156 @@ fn join_lines(lines: &[String], ending: &str) -> String {
     out
 }
 
-/// Apply one operation to a line vector.
-fn apply(lines: &mut Vec<String>, operation: &PatchOperation, path: &str) -> CapabilityResult<()> {
+/// The lines `operations` leave of `before`, the file as read
+/// (as built 2026-11-16).
+///
+/// Every line number names a line of the file as read, the one a patch's
+/// `expected_hash` names and `inspect.file` numbered, whatever the
+/// operations before it change: a caller never converts one operation's
+/// numbers for another's. Applying each to the file the one before it left,
+/// as this did until then, put third operation two lines above the line it
+/// named, after an insertion two lines long, and left the code it replaced in
+/// place. Two operations whose lines overlap are refused, naming both, since no
+/// reading of them is surely the caller's; an insertion before a line another
+/// operation replaces or deletes goes before what replaces it, one before the
+/// line after a range after it, and insertions before one line in the order
+/// given. A file created is given its content whole: `CREATE_FILE` is not
+/// combined with an operation on lines, which has no line of the file as read
+/// to name.
+fn edited(
+    before: &str,
+    operations: &[PatchOperation],
+    path: &str,
+) -> CapabilityResult<Vec<String>> {
+    /// One operation on lines, as the run of the file's lines it removes,
+    /// `start..end`, empty for an insertion, and the lines it puts there.
+    struct Edit {
+        /// Its place among the patch's operations, from 1.
+        nth: usize,
+        start: usize,
+        end: usize,
+        lines: Vec<String>,
+        /// The lines it names, in the caller's numbers.
+        names: String,
+    }
     let conflict = |detail: String| CapabilityError::PatchConflict {
         path: path.to_owned(),
         detail,
     };
-    match operation {
-        PatchOperation::CreateFile { content } => {
-            *lines = split_lines(content);
-            Ok(())
-        }
-        PatchOperation::ReplaceRange {
-            first_line,
-            last_line,
-            content,
-        } => {
-            let (first, last) = bounds(*first_line, *last_line, lines.len(), &conflict)?;
-            lines.splice(first..=last, split_lines(content));
-            Ok(())
-        }
-        PatchOperation::Delete {
-            first_line,
-            last_line,
-        } => {
-            let (first, last) = bounds(*first_line, *last_line, lines.len(), &conflict)?;
-            lines.drain(first..=last);
-            Ok(())
-        }
-        PatchOperation::Insert {
-            before_line,
-            content,
-        } => {
-            if *before_line < 1 {
-                return Err(conflict("line numbers are one-based".to_owned()));
+    let original = split_lines(before);
+    let mut created = None;
+    let mut edits = Vec::new();
+    for (index, operation) in operations.iter().enumerate() {
+        let nth = index + 1;
+        let (start, end, content, names) = match operation {
+            PatchOperation::CreateFile { content } => {
+                if created.replace(content).is_some() {
+                    return Err(conflict("a patch creates its file once".to_owned()));
+                }
+                continue;
             }
-            let at = (*before_line - 1) as usize;
-            if at > lines.len() {
-                return Err(conflict(format!(
-                    "cannot insert before line {before_line}: the file has {} lines",
-                    lines.len()
-                )));
+            PatchOperation::ReplaceRange {
+                first_line,
+                last_line,
+                content,
+            } => {
+                let (first, last) = bounds(*first_line, *last_line, original.len(), &conflict)?;
+                (
+                    first,
+                    last + 1,
+                    Some(content),
+                    named(*first_line, *last_line),
+                )
             }
-            lines.splice(at..at, split_lines(content));
-            Ok(())
+            PatchOperation::Delete {
+                first_line,
+                last_line,
+            } => {
+                let (first, last) = bounds(*first_line, *last_line, original.len(), &conflict)?;
+                (first, last + 1, None, named(*first_line, *last_line))
+            }
+            PatchOperation::Insert {
+                before_line,
+                content,
+            } => {
+                if *before_line < 1 {
+                    return Err(conflict("line numbers are one-based".to_owned()));
+                }
+                let at = usize::try_from(*before_line - 1).unwrap_or(usize::MAX);
+                if at > original.len() {
+                    return Err(conflict(format!(
+                        "cannot insert before line {before_line}: the file has {} lines",
+                        original.len()
+                    )));
+                }
+                (at, at, Some(content), format!("before line {before_line}"))
+            }
+            // Handled by the caller: they change which file exists, not its
+            // content.
+            PatchOperation::DeleteFile | PatchOperation::Rename { .. } => continue,
+        };
+        edits.push(Edit {
+            nth,
+            start,
+            end,
+            lines: content
+                .map(|content| split_lines(content))
+                .unwrap_or_default(),
+            names,
+        });
+    }
+    if let Some(content) = created {
+        if !edits.is_empty() {
+            return Err(conflict(
+                "CREATE_FILE gives a file its whole content; change its lines in a patch after it"
+                    .to_owned(),
+            ));
         }
-        // Handled by the caller: they change which file exists, not its content.
-        PatchOperation::DeleteFile | PatchOperation::Rename { .. } => Ok(()),
+        return Ok(split_lines(content));
+    }
+    // In the file's order: an insertion ahead of what replaces the line it
+    // goes before, and otherwise in the order given.
+    edits.sort_by_key(|edit| (edit.start, edit.end > edit.start, edit.nth));
+    // Sorted by where each starts, any two that overlap include two side by
+    // side that do.
+    for pair in edits.windows(2) {
+        let (first, second) = (&pair[0], &pair[1]);
+        if second.start < first.end {
+            return Err(conflict(format!(
+                "operations {} and {} change overlapping lines ({} and {}): each line number \
+                 names a line of the file as read, so each line is changed by one operation",
+                first.nth.min(second.nth),
+                first.nth.max(second.nth),
+                if first.nth < second.nth {
+                    &first.names
+                } else {
+                    &second.names
+                },
+                if first.nth < second.nth {
+                    &second.names
+                } else {
+                    &first.names
+                },
+            )));
+        }
+    }
+    let mut lines = Vec::with_capacity(original.len());
+    let mut kept = 0;
+    for edit in edits {
+        lines.extend_from_slice(&original[kept..edit.start]);
+        lines.extend(edit.lines);
+        kept = edit.end;
+    }
+    lines.extend_from_slice(&original[kept..]);
+    Ok(lines)
+}
+
+/// The lines `first_line..=last_line` name, in a caller's words.
+fn named(first_line: u64, last_line: u64) -> String {
+    if first_line == last_line {
+        format!("line {first_line}")
+    } else {
+        format!("lines {first_line} to {last_line}")
     }
 }
 
@@ -1336,13 +1443,12 @@ impl FilesystemCapability for LocalFilesystem {
 
         // Everything is computed in memory first, so a rejected operation leaves
         // the file exactly as it was rather than half rewritten.
-        let mut lines = split_lines(&before);
+        let lines = edited(&before, &request.operations, &request.path)?;
         let mut destination = request.path.clone();
         let mut target = &source;
         let mut deleted = false;
         let mut renames = renamed.iter();
         for operation in &request.operations {
-            apply(&mut lines, operation, &request.path)?;
             match operation {
                 PatchOperation::DeleteFile => deleted = true,
                 PatchOperation::Rename { to } => {
@@ -1846,6 +1952,168 @@ mod tests {
         assert!(bounds(0, 1, 5, &conflict).is_err(), "zero is not a line");
         assert!(bounds(3, 2, 5, &conflict).is_err(), "backwards range");
         assert!(bounds(1, 6, 5, &conflict).is_err(), "past the end");
+    }
+
+    /// `line 1` to `line {count}`, as a file holds them.
+    fn numbered(count: usize) -> String {
+        (1..=count).map(|n| format!("line {n}\n")).collect()
+    }
+
+    fn replace(first_line: u64, last_line: u64, content: &str) -> PatchOperation {
+        PatchOperation::ReplaceRange {
+            first_line,
+            last_line,
+            content: content.to_owned(),
+        }
+    }
+
+    fn insert(before_line: u64, content: &str) -> PatchOperation {
+        PatchOperation::Insert {
+            before_line,
+            content: content.to_owned(),
+        }
+    }
+
+    fn delete(first_line: u64, last_line: u64) -> PatchOperation {
+        PatchOperation::Delete {
+            first_line,
+            last_line,
+        }
+    }
+
+    // As built 2026-11-16: patch, three operations numbered against the file it
+    // read, a line replaced, two inserted before a later line and a line after
+    // them replaced: each lands on the line it names, the insertion moving none
+    // of the later ones, in whatever order they are given. Applied each to the
+    // file the one before left, the last replaced the line two above its own.
+    #[test]
+    fn every_operation_names_a_line_of_the_file_as_read_whatever_the_ones_before_it_change() {
+        let file = numbered(50);
+        let trial = [
+            replace(33, 33, "thirty-three\n"),
+            insert(37, "new a\nnew b\n"),
+            replace(47, 47, "forty-seven a\nforty-seven b\nforty-seven c\n"),
+        ];
+        let lines = edited(&file, &trial, "f").unwrap();
+        assert_eq!(lines.len(), 54);
+        assert_eq!(lines[31], "line 32");
+        assert_eq!(lines[32], "thirty-three");
+        assert_eq!(lines[35], "line 36");
+        assert_eq!(&lines[36..38], ["new a", "new b"]);
+        assert_eq!(lines[38], "line 37");
+        assert_eq!(lines[47], "line 46");
+        assert_eq!(
+            &lines[48..51],
+            ["forty-seven a", "forty-seven b", "forty-seven c"]
+        );
+        assert_eq!(lines[51], "line 48");
+        assert!(!lines.iter().any(|line| line == "line 47"));
+        let mut reversed = trial.clone();
+        reversed.reverse();
+        assert_eq!(edited(&file, &reversed, "f").unwrap(), lines);
+    }
+
+    // An insertion before the line a range starts at goes before what replaces
+    // the range, one before the line after it goes after it, two before one
+    // line go in the order given, and the file's first line and its end take
+    // one each.
+    #[test]
+    fn an_insertion_beside_a_changed_range_goes_where_its_line_is() {
+        let lines = edited(
+            &numbered(5),
+            &[
+                insert(4, "after\n"),
+                replace(2, 3, "middle\n"),
+                insert(2, "first\n"),
+                insert(2, "second\n"),
+                insert(1, "top\n"),
+                insert(6, "end\n"),
+            ],
+            "f",
+        )
+        .unwrap();
+        assert_eq!(
+            lines,
+            [
+                "top", "line 1", "first", "second", "middle", "after", "line 4", "line 5", "end"
+            ]
+        );
+    }
+
+    // Two operations whose lines overlap are refused, each named by its place
+    // in the patch and the lines it names, in the order given whatever order
+    // the file puts them in; an insertion within a range another changes is
+    // one, and so is a line changed twice.
+    #[test]
+    fn operations_whose_lines_overlap_are_refused_naming_both() {
+        let file = numbered(10);
+        for (operations, said) in [
+            (
+                vec![replace(3, 5, "x\n"), delete(5, 6)],
+                "operations 1 and 2 change overlapping lines (lines 3 to 5 and lines 5 to 6)",
+            ),
+            (
+                vec![delete(5, 6), replace(3, 5, "x\n")],
+                "operations 1 and 2 change overlapping lines (lines 5 to 6 and lines 3 to 5)",
+            ),
+            (
+                vec![replace(3, 5, "x\n"), insert(4, "y\n")],
+                "operations 1 and 2 change overlapping lines (lines 3 to 5 and before line 4)",
+            ),
+            (
+                vec![replace(7, 7, "a\n"), insert(1, "b\n"), replace(7, 7, "c\n")],
+                "operations 1 and 3 change overlapping lines (line 7 and line 7)",
+            ),
+        ] {
+            let Err(CapabilityError::PatchConflict { detail, .. }) =
+                edited(&file, &operations, "f")
+            else {
+                panic!("{said}: not refused");
+            };
+            assert!(detail.starts_with(said), "{detail}");
+        }
+        // Side by side is not overlapping.
+        assert_eq!(
+            edited(&file, &[replace(3, 4, "x\n"), delete(5, 6)], "f")
+                .unwrap()
+                .len(),
+            7
+        );
+    }
+
+    // A line is named within the file as read, so one past its end is refused
+    // though an insertion before it would have made a line there; and
+    // `CREATE_FILE` gives a file its content whole, once and with no operation
+    // on lines beside it.
+    #[test]
+    fn a_line_is_named_within_the_file_as_read_and_a_created_file_is_given_whole() {
+        let Err(CapabilityError::PatchConflict { detail, .. }) = edited(
+            &numbered(3),
+            &[insert(1, "a\nb\n"), replace(5, 5, "x\n")],
+            "f",
+        ) else {
+            panic!("a line past the file as read was replaced");
+        };
+        assert_eq!(detail, "line 5 is past the end of a 3-line file");
+        let create = |content: &str| PatchOperation::CreateFile {
+            content: content.to_owned(),
+        };
+        assert_eq!(
+            edited("", &[create("one\ntwo\n")], "f").unwrap(),
+            ["one", "two"]
+        );
+        for operations in [
+            vec![create("one\n"), insert(1, "zero\n")],
+            vec![create("one\n"), create("two\n")],
+        ] {
+            assert!(
+                matches!(
+                    edited("", &operations, "f"),
+                    Err(CapabilityError::PatchConflict { .. })
+                ),
+                "{operations:?}"
+            );
+        }
     }
 
     #[test]

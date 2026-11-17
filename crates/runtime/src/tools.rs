@@ -988,7 +988,10 @@ impl ToolCatalog {
             ToolDescriptor {
                 name: "patch".into(),
                 description: "Change one workspace file. Supply `expected_hash` from \
-                              `inspect.file` to refuse a write against content you have not seen."
+                              `inspect.file` to refuse a write against content you have not seen. \
+                              Every line number names a line of the file as you read it, \
+                              whatever the operations before it change; operations whose lines \
+                              overlap are refused. CREATE_FILE gives a new file its whole content."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object",

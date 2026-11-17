@@ -592,6 +592,46 @@ fn the_slice_inspects_edits_and_tests() {
     }
 }
 
+// As built 2026-11-16: a patch's operations each change the line they name in
+// the file as read, the insertion at its top moving neither replacement below
+// it, found when patch replaced the line two above the one it named and left
+// the code it meant to replace.
+#[test]
+fn a_patchs_operations_each_change_the_line_they_name_in_the_file_as_read() {
+    let h = Harness::with(&script(&[
+        tool(
+            "1",
+            "patch",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "operations": [
+                    {
+                        "op": "INSERT",
+                        "before_line": 1,
+                        "content": "// adds two numbers\n// and nothing else\n"
+                    },
+                    { "op": "REPLACE_RANGE", "first_line": 2, "last_line": 2, "content": "    a + b" },
+                    {
+                        "op": "REPLACE_RANGE",
+                        "first_line": 7,
+                        "last_line": 7,
+                        "content": "    assert_eq!(add(2, 3), 5);"
+                    }
+                ]
+            }),
+        ),
+        text("added"),
+    ]));
+    let session = open(&h, "make add() add");
+    let outcome = run(&h, session, "fix add() and its test");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(
+        h.workspace_file("src/lib.rs"),
+        "// adds two numbers\n// and nothing else\npub fn add(a: i32, b: i32) -> i32 {\n    \
+         a + b\n}\n\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\n}\n"
+    );
+}
+
 #[test]
 fn each_effect_is_marked_dispatched_before_it_leaves_and_a_read_is_not() {
     // The operation row is the outbox item, and a commit of its own marks it
