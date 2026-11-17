@@ -174,6 +174,12 @@ impl SkillEnvironments {
             move |source| ProvisionError::Io { path, source }
         };
         std::fs::create_dir_all(&self.root).map_err(io(&self.root))?;
+        // And one across processes: another waits here, then finds this
+        // one's made.
+        let _building = super::cache_links::one_builder(&self.root)?;
+        if let Some(made) = self.installed(digest) {
+            return Ok(made);
+        }
         let name = name_of(digest);
         static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let staging = self.root.join(format!(
@@ -190,7 +196,11 @@ impl SkillEnvironments {
             return Err(error);
         }
         let dir = self.root.join(&name);
-        place(&staging, &dir, "COMPLETE")?;
+        // One never completed where this one goes, or part removed since,
+        // is set aside rather than refusing it.
+        super::cache_links::place_whole(&staging, &dir, &self.root, |dir| {
+            dir.join("COMPLETE").is_file()
+        })?;
         Ok(Environment { dir })
     }
 
@@ -255,36 +265,6 @@ impl SkillEnvironments {
         point_at_sandbox_runtime(staging, &runtime_dir)?;
         let complete = staging.join("COMPLETE");
         std::fs::write(&complete, "").map_err(io(&complete))
-    }
-}
-
-/// Rename a made environment's `staging` directory into place at `dir`,
-/// last, so an environment is there whole or not at all; another builder
-/// that made the same one meanwhile, its `marker` written, is as good, and
-/// `staging` is removed. A skill's environment is never checked against its
-/// list once its marker is written, so one with the marker is taken as made; a
-/// kernel's is, and is placed by its own `KernelEnvironments::place`, which
-/// replaces one found altered.
-///
-/// # Errors
-///
-/// Returns [`ProvisionError::Io`] when the rename fails and nothing whole is
-/// at `dir`; `staging` is removed either way.
-fn place(staging: &Path, dir: &Path, marker: &str) -> Result<(), ProvisionError> {
-    match std::fs::rename(staging, dir) {
-        Ok(()) => Ok(()),
-        // Another host made the same environment meanwhile.
-        Err(_) if dir.join(marker).is_file() => {
-            let _ = std::fs::remove_dir_all(staging);
-            Ok(())
-        }
-        Err(source) => {
-            let _ = std::fs::remove_dir_all(staging);
-            Err(ProvisionError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })
-        }
     }
 }
 

@@ -406,6 +406,90 @@ fn name_for(root: &Path, prefix: &str) -> Result<PathBuf, ProvisionError> {
     )))
 }
 
+/// The file under `root` whose lock a builder of what `root` holds takes.
+const BUILDING: &str = ".building.lock";
+
+/// One build at a time of what `root` holds, the managed runtime or a
+/// skill's environment, across processes as well as within one: an
+/// advisory lock on `root`'s [`BUILDING`] file, waited for and held until
+/// the file returned is dropped. A second builder then finds the first's
+/// made rather than building it too, and [`place_whole`] never meets
+/// another builder's copy half placed.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::Io`] when the file cannot be made or locked.
+pub(crate) fn one_builder(root: &Path) -> Result<std::fs::File, ProvisionError> {
+    let path = root.join(BUILDING);
+    crate::isolation::lock_file(&path).map_err(|source| ProvisionError::Io { path, source })
+}
+
+/// Put `staging`, built whole, in place at `dir` under `root`, its builder
+/// holding [`one_builder`], last, so what is there is whole or not at all:
+/// renamed there; or, where `whole` finds what is there made whole, by a
+/// builder of an older host that took no lock, `staging` removed; or, where
+/// anything else stands there, one never completed or part removed by something
+/// not a builder, a cache restored in part or a deletion stopped short,
+/// exchanged for `staging` in one step and set aside under a [`RETIRED`] name
+/// for a host's start to remove ([`remove_set_aside`]). Never removed here: a
+/// running sandbox may hold it mounted. Until this, such a directory refused
+/// every build after it, the rename onto it failing whatever was built, as the
+/// managed runtime of the test host's restored build cache did.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::Io`] when it cannot be put in place, `staging`
+/// then removed.
+pub(crate) fn place_whole(
+    staging: &Path,
+    dir: &Path,
+    root: &Path,
+    whole: impl Fn(&Path) -> bool,
+) -> Result<(), ProvisionError> {
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| ProvisionError::Io { path, source }
+    };
+    let Err(refused) = std::fs::rename(staging, dir) else {
+        return Ok(());
+    };
+    if std::fs::symlink_metadata(dir).is_err() || whole(dir) {
+        let _ = std::fs::remove_dir_all(staging);
+        return if whole(dir) {
+            Ok(())
+        } else {
+            Err(io(dir)(refused))
+        };
+    }
+    // Named first, so nothing after the exchange can fail and leave what
+    // was there under a name no start removes.
+    let retired = match name_for(root, RETIRED) {
+        Ok(retired) => retired,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(staging);
+            return Err(error);
+        }
+    };
+    if let Err(errno) = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        staging,
+        rustix::fs::CWD,
+        dir,
+        rustix::fs::RenameFlags::EXCHANGE,
+    ) {
+        let _ = std::fs::remove_dir_all(staging);
+        return Err(io(dir)(errno.into()));
+    }
+    // `staging` now holds what was at `dir`.
+    match std::fs::rename(staging, &retired) {
+        Ok(()) => tracing::warn!(directory = %dir.display(), set_aside = %retired.display(),
+            "what stood where a build was put was not made whole; it was set aside"),
+        Err(error) => tracing::warn!(%error, directory = %staging.display(),
+            "a build is in place, and what stood there, not made whole, could not be set aside"),
+    }
+    Ok(())
+}
+
 /// A fresh directory beside the environments under `root`, its name
 /// beginning [`REMAKING`], into which [`copy_whole`] copies one.
 ///
@@ -791,6 +875,91 @@ mod tests {
         assert!(env.join("site/pkg/data.txt").is_file());
         std::fs::set_permissions(env.join("site/pkg"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
+    }
+
+    // And the test host's build cache restored on 2026-11-16 holding a runtime
+    // without its mark: a build is put in place whole whatever stands there.
+    // Renamed where nothing does; where another's made whole does, that is as
+    // good and this one removed; and where one never made whole does, exchanged
+    // for it in one step and that set aside for a host's start to remove, never
+    // removed here, a sandbox perhaps holding it.
+    #[test]
+    fn a_build_is_put_in_place_whole_and_what_stood_there_not_whole_is_set_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let whole = |dir: &Path| dir.join("COMPLETE").is_file();
+        let built = |name: &str, said: &str| {
+            let staging = root.path().join(name);
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::write(staging.join("said"), said).unwrap();
+            std::fs::write(staging.join("COMPLETE"), "").unwrap();
+            staging
+        };
+        let said = |dir: &Path| std::fs::read_to_string(dir.join("said")).unwrap();
+        let dir = root.path().join("runtime");
+        place_whole(&built(".staging-a", "first"), &dir, root.path(), whole).unwrap();
+        assert_eq!(said(&dir), "first");
+
+        let second = built(".staging-b", "second");
+        place_whole(&second, &dir, root.path(), whole).unwrap();
+        assert_eq!(said(&dir), "first", "another's made whole is as good");
+        assert!(!second.exists());
+
+        // Part of a runtime, its mark gone, as the restored cache held it.
+        std::fs::remove_file(dir.join("COMPLETE")).unwrap();
+        let third = built(".staging-c", "third");
+        place_whole(&third, &dir, root.path(), whole).unwrap();
+        assert_eq!(said(&dir), "third");
+        assert!(whole(&dir));
+        assert!(!third.exists());
+        let set_aside: Vec<PathBuf> = std::fs::read_dir(root.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(RETIRED))
+            })
+            .collect();
+        assert_eq!(set_aside.len(), 1, "{set_aside:?}");
+        assert_eq!(said(&set_aside[0]), "first");
+
+        struct Gone;
+        impl crate::sandbox::orphans::ProcessTable for Gone {
+            fn start_time(&self, _: u32) -> Option<u64> {
+                None
+            }
+        }
+        let (removed, failures) = remove_set_aside(root.path(), &Gone);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(removed, set_aside);
+        assert_eq!(said(&dir), "third");
+    }
+
+    // A second builder of what one root holds waits for the first to be
+    // done, so it finds the first's made: the lock is held by the file the
+    // first opened, so a second open waits whether it is another process's
+    // or this one's.
+    #[test]
+    fn a_second_builder_waits_for_the_first() {
+        let root = tempfile::tempdir().unwrap();
+        let first = one_builder(root.path()).unwrap();
+        let (went_on, gone_on) = std::sync::mpsc::channel();
+        let path = root.path().to_path_buf();
+        let second = std::thread::spawn(move || {
+            let _held = one_builder(&path).unwrap();
+            went_on.send(()).unwrap();
+        });
+        assert!(
+            gone_on
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the second builder went on while the first held the lock"
+        );
+        drop(first);
+        gone_on
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the second builder goes on once the first is done");
+        second.join().unwrap();
     }
 
     // The module's "Once a host": a directory found holding files of its own

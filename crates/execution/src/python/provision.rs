@@ -289,9 +289,7 @@ impl ManagedPython {
             return Ok(runtime);
         }
         // One install at a time in a process: two sessions starting kernels
-        // together would otherwise download the same runtime twice. Another
-        // process installing at once builds in its own staging directory, and
-        // whichever renames second finds the first's (below).
+        // together would otherwise download the same runtime twice.
         static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = INSTALLING
             .lock()
@@ -306,6 +304,12 @@ impl ManagedPython {
             move |source| ProvisionError::Io { path, source }
         };
         std::fs::create_dir_all(&self.root).map_err(io(&self.root))?;
+        // And one across processes: another waits here, then finds this
+        // one's installed.
+        let _building = super::cache_links::one_builder(&self.root)?;
+        if let Some(runtime) = self.installed() {
+            return Ok(runtime);
+        }
         static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let staging = self.root.join(format!(
             ".staging-{id}-{}-{}",
@@ -319,21 +323,11 @@ impl ManagedPython {
         let result = self.build(&uv, &staging);
         match result {
             Ok(interpreter) => {
-                let final_dir = self.dir_of(&id);
-                match std::fs::rename(&staging, &final_dir) {
-                    Ok(()) => {}
-                    // Another host installed the same runtime meanwhile.
-                    Err(_) if final_dir.join("COMPLETE").is_file() => {
-                        let _ = std::fs::remove_dir_all(&staging);
-                    }
-                    Err(source) => {
-                        let _ = std::fs::remove_dir_all(&staging);
-                        return Err(ProvisionError::Io {
-                            path: final_dir,
-                            source,
-                        });
-                    }
-                }
+                // A runtime never completed where this one goes, or part
+                // removed since, is set aside rather than refusing it.
+                super::cache_links::place_whole(&staging, &self.dir_of(&id), &self.root, |dir| {
+                    dir.join("COMPLETE").is_file()
+                })?;
                 Ok(Runtime {
                     id,
                     dir: self.dir_of(&Self::runtime_id()),
