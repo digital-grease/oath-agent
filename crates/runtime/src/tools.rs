@@ -63,9 +63,43 @@ use oath_inference::contract::{ToolCall, ToolDescriptor};
 ///
 /// **Provisional.** The design fixes the shape — raw result to artifact store
 /// to bounded observation to model context — and not the bound. 2 KiB is enough
-/// for a file window or a compiler's first errors, and small enough that
-/// several observations in one turn do not crowd out the task contract.
+/// for a compiler's first errors, and small enough that several observations in
+/// one turn do not crowd out the task contract. A file read has a bound of its
+/// own, [`MAX_FILE_OBSERVATION_BYTES`].
 pub const MAX_OBSERVATION_BYTES: usize = 2 * 1024;
+
+/// How much of a file an `inspect.file` observation shows, in whole lines.
+///
+/// **Provisional**, as [`MAX_OBSERVATION_BYTES`] is, and larger for a
+/// reason real use gave: read a file of 68 short lines in two reads, the first cut
+/// part way through its line 61, so at 2 KiB an ordinary source file cost a model
+/// call for every sixty lines, which [`DEFAULT_LINE_LIMIT`]'s four hundred never
+/// reached. An observation is recorded inline in its operation's event, so a read's
+/// is as large as an event's inline content may be
+/// ([`oath_core::event::MAX_INLINE_CONTENT_BYTES`]) less the 1 KiB kept free for what
+/// the loop may add after a tool returns (`APPENDED_RESERVE_BYTES`): about 150 lines
+/// of ordinary code, this repository's Rust averaging 39 bytes a line and its Python
+/// 46. A longer file is read on from where a read says it stopped. The compiler
+/// reduces a result under budget pressure rather than dropping it, so a larger read
+/// costs a cheaper rendering, never the task contract.
+///
+/// [`DEFAULT_LINE_LIMIT`]: oath_execution::capability::filesystem::DEFAULT_LINE_LIMIT
+pub const MAX_FILE_OBSERVATION_BYTES: usize =
+    oath_core::event::MAX_INLINE_CONTENT_BYTES - APPENDED_RESERVE_BYTES;
+
+/// What the loop may add to an observation after its tool returned it, kept
+/// free under the inline bound so the largest observation a tool records,
+/// a file read's, is still recorded inline: the line naming the processes a
+/// tainted task's call stopped first, at most
+/// [`oath_execution::background::MAX_RUNNING_PER_SESSION`] of them, which
+/// comes to under 600 bytes.
+const APPENDED_RESERVE_BYTES: usize = 1024;
+
+const _: () = assert!(MAX_OBSERVATION_BYTES <= MAX_FILE_OBSERVATION_BYTES);
+const _: () = assert!(
+    MAX_FILE_OBSERVATION_BYTES + APPENDED_RESERVE_BYTES
+        <= oath_core::event::MAX_INLINE_CONTENT_BYTES
+);
 
 /// What one dispatched tool call produced.
 #[derive(Debug, Clone)]
@@ -142,12 +176,15 @@ impl ToolOutcome {
     ///
     /// # Errors
     ///
-    /// Returns [`oath_core::DomainError::TooLarge`] only if
-    /// [`MAX_OBSERVATION_BYTES`] were ever raised above the event payload's own
-    /// inline bound; the observation is truncated to fit before this is called.
+    /// Returns [`oath_core::DomainError::TooLarge`] only if an observation's
+    /// bound, [`MAX_OBSERVATION_BYTES`] or a file read's
+    /// [`MAX_FILE_OBSERVATION_BYTES`], with what the loop may add after it,
+    /// were ever raised above the event payload's own inline bound, which the
+    /// constants are checked against when this crate is built; the observation
+    /// is truncated to fit before this is called.
     pub fn content(&self) -> oath_core::DomainResult<ContentRef> {
-        // Always inline. The observation is already bounded by
-        // [`MAX_OBSERVATION_BYTES`], so it fits; and a `ContentRef::Artifact`
+        // Always inline. The observation is already bounded by its tool's
+        // bound, so it fits; and a `ContentRef::Artifact`
         // would assert that the named artifact *holds* this content, which is
         // false when a tool produced several — an `exec` observation summarises
         // stdout and stderr, and neither artifact contains it. The artifacts are
@@ -957,7 +994,10 @@ impl ToolCatalog {
             ToolDescriptor {
                 name: "inspect.file".into(),
                 description: "Read a workspace file. Returns numbered lines and a content hash \
-                              that `patch` accepts as a precondition."
+                              that `patch` accepts as a precondition. A read shows whole lines, \
+                              about 150 of ordinary code at most; one that stops before the \
+                              lines asked for ends by saying which it showed and the \
+                              `first_line` to read on from."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -1836,7 +1876,7 @@ impl ToolCatalog {
                 kind: call.name.clone(),
                 recovery_strategy: self.recovery_of(&call.name, &call.arguments),
                 status: OperationStatus::Completed,
-                observation: truncate(&success.observation),
+                observation: truncate_to(&success.observation, success.bound),
                 error: None,
                 artifacts: success.artifacts,
                 denied: false,
@@ -1906,7 +1946,7 @@ impl ToolCatalog {
                     kind: call.name.clone(),
                     recovery_strategy,
                     status: OperationStatus::Completed,
-                    observation: truncate(&success.observation),
+                    observation: truncate_to(&success.observation, success.bound),
                     error: None,
                     artifacts: success.artifacts,
                     denied: false,
@@ -2105,21 +2145,12 @@ impl ToolCatalog {
                     .filesystem
                     .read_authorized(authorization, &request)
                     .await?;
-                let mut rendered = format!(
-                    "{} ({} lines, hash {})\n",
-                    content.path, content.total_lines, content.content_hash
-                );
-                for line in &content.lines {
-                    rendered.push_str(&format!("{:>5}  {}\n", line.number, line.text));
-                }
-                if content.truncated {
-                    rendered.push_str("… truncated; ask for a line range\n");
-                }
                 let source = oath_core::context::SourceFile {
                     path: content.path.clone(),
                     content_hash: content.content_hash.clone(),
                 };
-                Ok(Success::text(rendered)
+                Ok(Success::text(read_observation(&content, &request))
+                    .bounded_at(MAX_FILE_OBSERVATION_BYTES)
                     .with_value(&content)
                     .with_sources(vec![source]))
             }
@@ -2179,6 +2210,7 @@ impl ToolCatalog {
                     state: Vec::new(),
                     viewed: None,
                     taints: Vec::new(),
+                    bound: MAX_OBSERVATION_BYTES,
                 }
                 .with_value(&outcome))
             }
@@ -2220,6 +2252,7 @@ impl ToolCatalog {
                     state: Vec::new(),
                     viewed: None,
                     taints: Vec::new(),
+                    bound: MAX_OBSERVATION_BYTES,
                 }
                 .with_value(&outcome))
             }
@@ -2596,6 +2629,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 state: Vec::new(),
                 viewed: None,
                 taints: Vec::new(),
+                bound: MAX_OBSERVATION_BYTES,
             }
         }
         ControlOutcome::Written => Success::text("written"),
@@ -2609,6 +2643,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
             state: Vec::new(),
             viewed: None,
             taints: Vec::new(),
+            bound: MAX_OBSERVATION_BYTES,
         },
         // A wait's answer names each process and how it ended, or that it
         // still runs.
@@ -2636,6 +2671,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 state: Vec::new(),
                 viewed: None,
                 taints: Vec::new(),
+                bound: MAX_OBSERVATION_BYTES,
             }
         }
     }
@@ -3019,6 +3055,9 @@ struct Success {
     state: Vec<oath_store::StateMutation>,
     viewed: Option<Arc<ViewedImage>>,
     taints: Vec<crate::taint::Tainting>,
+    /// The most of `observation` recorded: [`MAX_OBSERVATION_BYTES`], or a
+    /// file read's [`MAX_FILE_OBSERVATION_BYTES`].
+    bound: usize,
 }
 
 impl Success {
@@ -3032,6 +3071,7 @@ impl Success {
             state: result.state,
             viewed: None,
             taints: result.taints,
+            bound: MAX_OBSERVATION_BYTES,
         }
     }
 
@@ -3045,7 +3085,15 @@ impl Success {
             state: Vec::new(),
             viewed: None,
             taints: Vec::new(),
+            bound: MAX_OBSERVATION_BYTES,
         }
+    }
+
+    /// Recorded within `bound` rather than [`MAX_OBSERVATION_BYTES`]: a file
+    /// read's, whose rendering fits its lines to the bound itself.
+    fn bounded_at(mut self, bound: usize) -> Self {
+        self.bound = bound;
+        self
     }
 
     fn with_sources(mut self, sources: Vec<oath_core::context::SourceFile>) -> Self {
@@ -3214,14 +3262,105 @@ fn keep_end(text: &str, bytes: usize) -> String {
 /// Trim an observation to [`MAX_OBSERVATION_BYTES`] without splitting a
 /// character.
 fn truncate(text: &str) -> String {
-    if text.len() <= MAX_OBSERVATION_BYTES {
+    truncate_to(text, MAX_OBSERVATION_BYTES)
+}
+
+/// Trim an observation to `bound` bytes without splitting a character.
+fn truncate_to(text: &str, bound: usize) -> String {
+    if text.len() <= bound {
         return text.to_owned();
     }
-    let mut end = MAX_OBSERVATION_BYTES;
+    format!("{}\n… truncated", &text[..char_floor(text, bound)])
+}
+
+/// The largest character boundary of `text` at or before `at`.
+fn char_floor(text: &str, at: usize) -> usize {
+    let mut end = at.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n… truncated", &text[..end])
+    end
+}
+
+/// Room [`read_observation`] keeps for its closing line, whatever it says:
+/// every number in it is a line number or a byte count, at most twenty
+/// digits each.
+const READ_CLOSING_BYTES: usize = 256;
+
+/// An `inspect.file` read as the model is shown it: the file's path, length
+/// and hash, then its lines, numbered and whole, from the first the read
+/// returned for as many as fit within [`MAX_FILE_OBSERVATION_BYTES`]; then,
+/// unless the whole file is shown, a line saying which lines are and, when
+/// the read stopped before the last line `request` asked for, the
+/// `first_line` to read on from. A first line longer than a read shows is
+/// shown cut, and said to be.
+///
+/// Until 2026-11-17 every read not of the whole file ended "truncated; ask
+/// for a line range", a read of a range that reached the file's end
+/// included, and one past 2 KiB was cut part way through a line by
+/// [`truncate`], which kept neither that line whole nor where to read on.
+fn read_observation(
+    content: &oath_execution::capability::filesystem::FileContent,
+    request: &ReadRequest,
+) -> String {
+    let mut out = format!(
+        "{} ({} lines, hash {})\n",
+        content.path, content.total_lines, content.content_hash
+    );
+    let room = MAX_FILE_OBSERVATION_BYTES.saturating_sub(READ_CLOSING_BYTES);
+    // The first and last line shown, and a cut first line's bytes shown of
+    // its own.
+    let mut shown: Option<(u64, u64)> = None;
+    let mut cut: Option<(usize, usize)> = None;
+    for line in &content.lines {
+        let number = format!("{:>5}  ", line.number);
+        if out.len() + number.len() + line.text.len() + 1 > room {
+            if shown.is_none() {
+                let kept = char_floor(
+                    &line.text,
+                    room.saturating_sub(out.len() + number.len() + "…\n".len()),
+                );
+                out.push_str(&format!("{number}{}…\n", &line.text[..kept]));
+                cut = Some((kept, line.text.len()));
+                shown = Some((line.number, line.number));
+            }
+            break;
+        }
+        out.push_str(&number);
+        out.push_str(&line.text);
+        out.push('\n');
+        shown = Some((shown.map_or(line.number, |(first, _)| first), line.number));
+    }
+    let total = content.total_lines;
+    let Some((first, last)) = shown else {
+        // Nothing shown: an empty file says all there is in its first line;
+        // a read from past the end of one that is not, says so.
+        if total > 0 {
+            out.push_str(&format!(
+                "(line {} is past the end of the file, which has {total})\n",
+                request.first_line.unwrap_or(1)
+            ));
+        }
+        return out;
+    };
+    if first == 1 && last == total && cut.is_none() {
+        return out;
+    }
+    let mut said = match cut {
+        Some((kept, of)) => format!(
+            "(line {first} of {total} shown, cut at {kept} of its {of} bytes, the most a read \
+             shows"
+        ),
+        None if first == last => format!("(line {first} of {total} shown"),
+        None => format!("(lines {first} to {last} of {total} shown"),
+    };
+    let asked_to = request.last_line.map_or(total, |asked| asked.min(total));
+    if last < asked_to {
+        said.push_str(&format!("; continue at first_line {}", last + 1));
+    }
+    said.push_str(")\n");
+    out.push_str(&said);
+    out
 }
 
 #[cfg(test)]
@@ -3551,6 +3690,197 @@ mod tests {
         assert!(trimmed.len() <= MAX_OBSERVATION_BYTES + "\n… truncated".len());
         assert!(trimmed.ends_with("… truncated"));
         assert_eq!(truncate("short"), "short");
+    }
+
+    /// The file `lines` as `inspect.file` would read it from `first`, to
+    /// `last` if asked, within its line limit, and the request that asked.
+    fn read_of(
+        lines: &[String],
+        first: u64,
+        last: Option<u64>,
+    ) -> (
+        oath_execution::capability::filesystem::FileContent,
+        ReadRequest,
+    ) {
+        use oath_execution::capability::filesystem::{DEFAULT_LINE_LIMIT, FileContent, FileLine};
+        let total = lines.len() as u64;
+        let to = last.unwrap_or(first + DEFAULT_LINE_LIMIT - 1).min(total);
+        let content = FileContent {
+            path: "src/lib.rs".to_owned(),
+            content_hash: "blake3:aa".to_owned(),
+            total_lines: total,
+            lines: (first..=to)
+                .filter(|n| *n >= 1 && *n <= total)
+                .map(|number| FileLine {
+                    number,
+                    text: lines[(number - 1) as usize].clone(),
+                })
+                .collect(),
+            truncated: to < total || first > 1,
+        };
+        let request = ReadRequest {
+            path: "src/lib.rs".to_owned(),
+            first_line: (first != 1).then_some(first),
+            last_line: last,
+        };
+        (content, request)
+    }
+
+    fn ordinary(count: usize) -> Vec<String> {
+        (1..=count)
+            .map(|n| format!("    let value_{n} = compute({n}) + offset; // an ordinary line"))
+            .collect()
+    }
+
+    // A file of 68 short lines took two reads, the first cut part way through
+    // its line 61 by the 2 KiB every observation was held to, saying only "…
+    // truncated". A read now shows whole lines within a file read's own bound,
+    // several times as many, and ends by saying which it showed and where to
+    // read on from.
+    #[test]
+    fn a_file_read_shows_whole_lines_within_its_bound_and_says_where_to_read_on() {
+        let lines = ordinary(400);
+        let (content, request) = read_of(&lines, 1, None);
+        let observed = read_observation(&content, &request);
+        assert!(
+            observed.len() <= MAX_FILE_OBSERVATION_BYTES,
+            "{}",
+            observed.len()
+        );
+        assert!(observed.len() > MAX_OBSERVATION_BYTES, "{}", observed.len());
+        let mut rows = observed.lines();
+        assert_eq!(rows.next(), Some("src/lib.rs (400 lines, hash blake3:aa)"));
+        let rows: Vec<&str> = rows.collect();
+        let (closing, numbered) = rows.split_last().unwrap();
+        for (n, row) in numbered.iter().enumerate() {
+            assert_eq!(
+                *row,
+                format!("{:>5}  {}", n + 1, lines[n]),
+                "every line whole"
+            );
+        }
+        let shown = numbered.len();
+        assert!(shown > 100, "{shown} lines");
+        assert_eq!(
+            *closing,
+            format!(
+                "(lines 1 to {shown} of 400 shown; continue at first_line {})",
+                shown + 1
+            )
+        );
+        assert!(!observed.contains("truncated"), "{observed}");
+    }
+
+    #[test]
+    fn a_whole_file_is_shown_with_nothing_after_its_lines() {
+        let lines = ordinary(3);
+        let (content, request) = read_of(&lines, 1, None);
+        let observed = read_observation(&content, &request);
+        assert_eq!(
+            observed,
+            format!(
+                "src/lib.rs (3 lines, hash blake3:aa)\n    1  {}\n    2  {}\n    3  {}\n",
+                lines[0], lines[1], lines[2]
+            )
+        );
+    }
+
+    // The same trial's second read asked for line 47 on, reached the file's
+    // last line, and was still told "… truncated; ask for a line range",
+    // since lines before the range were not shown.
+    #[test]
+    fn a_read_reaching_the_end_says_which_lines_it_shows_and_nothing_more() {
+        let lines = ordinary(68);
+        let (content, request) = read_of(&lines, 47, None);
+        let observed = read_observation(&content, &request);
+        assert!(
+            observed.ends_with(&format!(
+                "   68  {}\n(lines 47 to 68 of 68 shown)\n",
+                lines[67]
+            )),
+            "{observed}"
+        );
+        assert!(!observed.contains("continue"), "{observed}");
+        assert!(!observed.contains("truncated"), "{observed}");
+    }
+
+    #[test]
+    fn a_range_shown_whole_names_its_lines_without_reading_on() {
+        let lines = ordinary(68);
+        let (content, request) = read_of(&lines, 10, Some(20));
+        let observed = read_observation(&content, &request);
+        assert!(
+            observed.ends_with("\n(lines 10 to 20 of 68 shown)\n"),
+            "{observed}"
+        );
+        let (content, request) = read_of(&lines, 12, Some(12));
+        let observed = read_observation(&content, &request);
+        assert!(
+            observed.ends_with("\n(line 12 of 68 shown)\n"),
+            "{observed}"
+        );
+    }
+
+    #[test]
+    fn a_read_stopped_by_its_line_limit_says_where_to_read_on() {
+        let lines: Vec<String> = (0..1000).map(|_| "x".to_owned()).collect();
+        let (content, request) = read_of(&lines, 1, None);
+        let observed = read_observation(&content, &request);
+        assert!(
+            observed.ends_with("\n(lines 1 to 400 of 1000 shown; continue at first_line 401)\n"),
+            "{observed}"
+        );
+        // And a range wider than the bound holds is read on from where it
+        // stopped, not from where it was asked to end.
+        let (content, request) = read_of(&ordinary(400), 1, Some(300));
+        let observed = read_observation(&content, &request);
+        assert!(observed.contains("; continue at first_line "), "{observed}");
+    }
+
+    #[test]
+    fn a_line_longer_than_a_read_shows_is_cut_and_said_to_be() {
+        let lines = vec!["é".repeat(10_000), "b".to_owned(), "c".to_owned()];
+        let (content, request) = read_of(&lines, 1, None);
+        let observed = read_observation(&content, &request);
+        assert!(
+            observed.len() <= MAX_FILE_OBSERVATION_BYTES,
+            "{}",
+            observed.len()
+        );
+        let closing = observed.lines().last().unwrap();
+        let kept: usize = closing
+            .strip_prefix("(line 1 of 3 shown, cut at ")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{closing}"));
+        assert!(
+            kept > MAX_OBSERVATION_BYTES && kept.is_multiple_of(2),
+            "{kept}"
+        );
+        assert_eq!(
+            closing,
+            format!(
+                "(line 1 of 3 shown, cut at {kept} of its 20000 bytes, the most a read shows; \
+                 continue at first_line 2)"
+            )
+        );
+        assert!(observed.contains(&format!("    1  {}…\n", "é".repeat(kept / 2))));
+        assert!(!observed.contains("    2  b"), "{observed}");
+    }
+
+    #[test]
+    fn a_read_from_past_the_end_says_so_and_an_empty_file_says_nothing_more() {
+        let (content, request) = read_of(&ordinary(68), 100, None);
+        assert_eq!(
+            read_observation(&content, &request),
+            "src/lib.rs (68 lines, hash blake3:aa)\n\
+             (line 100 is past the end of the file, which has 68)\n"
+        );
+        let (content, request) = read_of(&[], 1, None);
+        assert_eq!(
+            read_observation(&content, &request),
+            "src/lib.rs (0 lines, hash blake3:aa)\n"
+        );
     }
 
     #[test]

@@ -9056,6 +9056,28 @@ fn ended_for_taint(ended: &[oath_core::ids::ProcessId]) -> String {
 mod tests {
     use super::*;
 
+    // A file read's observation is the largest a tool records, as large as
+    // an event's inline content less what the loop may add after it: the
+    // line naming the processes a tainted task's call stopped, at most a
+    // session's running processes. With that line on a read filled to its
+    // bound, the observation is still recorded inline; were it not, the
+    // operation could not be recorded and the turn would stop.
+    #[test]
+    fn a_file_read_at_its_bound_with_every_process_a_taint_stops_is_still_recorded_inline() {
+        let ended: Vec<oath_core::ids::ProcessId> = (0
+            ..oath_execution::background::MAX_RUNNING_PER_SESSION)
+            .map(|_| oath_core::ids::ProcessId::generate())
+            .collect();
+        let mut observation = "x".repeat(crate::tools::MAX_FILE_OBSERVATION_BYTES);
+        observation.push_str(&ended_for_taint(&ended));
+        assert!(
+            observation.len() <= oath_core::event::MAX_INLINE_CONTENT_BYTES,
+            "{}",
+            observation.len()
+        );
+        assert!(oath_core::event::ContentRef::inline(observation).is_ok());
+    }
+
     // A turn's ending names at most six attempts, the latest, however many it
     // met.
     #[test]

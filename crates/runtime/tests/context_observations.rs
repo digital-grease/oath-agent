@@ -118,6 +118,34 @@ impl Harness {
             })
             .expect("it completed")
     }
+
+    /// The observation each completed call of `tool` recorded, in order.
+    fn recorded_each(&self, tool: &str) -> Vec<String> {
+        let events = oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::default())
+            .unwrap();
+        let calls: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::ToolCallRequested(r) if r.tool_name == tool => Some(r.operation_id),
+                _ => None,
+            })
+            .collect();
+        events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::OperationCompleted(c) if calls.contains(&c.operation_id) => {
+                    match &c.observation {
+                        oath_core::event::ContentRef::Inline { text, .. } => Some(text.clone()),
+                        oath_core::event::ContentRef::Artifact { .. } => {
+                            panic!("a read is recorded inline")
+                        }
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 fn text(message: &str) -> serde_json::Value {
@@ -281,6 +309,69 @@ async fn a_file_patched_after_it_was_read_is_stale_within_the_turn() {
     let read = of_tool(&last, "inspect.file").expect("kept, as a pointer");
     assert_eq!(read.fidelity, Fidelity::Pointer);
     assert!(read.reason.contains("stale: src/lib.rs"), "{}", read.reason);
+}
+
+// A file of 68 short lines took two reads, the first cut part way through a
+// line by the 2 KiB every observation was held to. Through a real turn, a read
+// of a long file is recorded inline, several times that, in whole lines, and
+// says where to read on from; the model is shown it whole at its next call; and
+// a read of the rest says which lines it showed and nothing about reading on.
+#[tokio::test]
+async fn a_long_file_is_read_in_whole_lines_and_on_from_where_a_read_stopped() {
+    let lines: Vec<String> = (1..=300)
+        .map(|n| format!("pub fn step_{n}(x: u64) -> u64 {{ x.wrapping_mul({n}) + 1 }}"))
+        .collect();
+    let h = Harness::with(&[
+        tool("inspect.file", serde_json::json!({ "path": "src/long.rs" })),
+        tool(
+            "inspect.file",
+            serde_json::json!({ "path": "src/long.rs", "first_line": 290 }),
+        ),
+        text("read it"),
+    ]);
+    h.write("src/long.rs", &(lines.join("\n") + "\n"));
+    let session = h.runtime.create_session("read the file").await.unwrap();
+    say(&h, session, "read src/long.rs").await;
+
+    let observed = h.recorded_each("inspect.file");
+    let [first, rest] = observed.as_slice() else {
+        panic!("two reads: {observed:?}");
+    };
+    assert!(
+        first.len() > oath_runtime::tools::MAX_OBSERVATION_BYTES
+            && first.len() <= oath_runtime::tools::MAX_FILE_OBSERVATION_BYTES,
+        "{}",
+        first.len()
+    );
+    let rows: Vec<&str> = first.lines().skip(1).collect();
+    let (closing, numbered) = rows.split_last().unwrap();
+    for (n, row) in numbered.iter().enumerate() {
+        assert_eq!(
+            *row,
+            format!("{:>5}  {}", n + 1, lines[n]),
+            "every line whole"
+        );
+    }
+    let shown = numbered.len();
+    assert_eq!(
+        *closing,
+        format!(
+            "(lines 1 to {shown} of 300 shown; continue at first_line {})",
+            shown + 1
+        )
+    );
+    assert!(
+        rest.ends_with(&format!(
+            "  300  {}\n(lines 290 to 300 of 300 shown)\n",
+            lines[299]
+        )),
+        "{rest}"
+    );
+
+    let turn = h.turns(session)[0];
+    let second_call = &h.manifests(turn)[1];
+    let read = of_tool(second_call, "inspect.file").expect("the read was shown");
+    assert_eq!(read.fidelity, Fidelity::Full, "{}", read.reason);
 }
 
 // A search carries one digest over the files it matched, and is stale when any
