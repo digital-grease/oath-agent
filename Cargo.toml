@@ -171,15 +171,16 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 
 # The local embedding source: a pinned sentence-embedding model run on the CPU
 # in the host process, on candle and tokenizers. candle's default features add
-# no accelerator. tokenizers' defaults are turned off here, but candle-core
-# itself asks for tokenizers' `onig` feature, so Oniguruma (C) is compiled all
-# the same; the build already needed a C compiler for `ring`, `zstd-sys` and the
-# bundled SQLite. The design concerns what the binary needs to run, no Python
-# and no Node, and this keeps to it.
-candle-core = { version = "0.11", default-features = false }
-candle-nn = { version = "0.11", default-features = false }
-candle-transformers = { version = "0.11", default-features = false }
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+# no accelerator. tokenizers' defaults are turned off here, its regular
+# expressions pure Rust; candle-core asks for tokenizers itself, and since
+# 0.11.1 for the same features, so one tokenizers is built and no Oniguruma. The
+# design concerns what the binary needs to run, no Python and no Node, and this
+# keeps to it. candle is at least 0.11.1, the first on zip 9, where the fixes
+# for zip 8's advisories are.
+candle-core = { version = "0.11.1", default-features = false }
+candle-nn = { version = "0.11.1", default-features = false }
+candle-transformers = { version = "0.11.1", default-features = false }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 # The digests the local model's files are checked against are the ones its
 # publisher states, SHA-256.
 sha2 = "0.10"
