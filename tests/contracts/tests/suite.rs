@@ -187,7 +187,9 @@ async fn one_lucky_schema_is_discovered_and_not_verified() {
 
 // A run that cannot be answered concludes nothing, since a server that is down,
 // slow, gone or refusing the key is no evidence of what it can do; and a basic
-// answer that is not a model's concludes nothing either.
+// answer that is not a model's concludes nothing either, one holding nothing at
+// its check and one cut at its length before any text as the basic check
+// failed.
 #[tokio::test]
 async fn a_deployment_that_cannot_be_reached_concludes_nothing() {
     for wire in Wire::ALL {
@@ -220,8 +222,114 @@ async fn a_deployment_that_cannot_be_reached_concludes_nothing() {
     let empty = ScriptedModel::new(vec![ScriptedResponse::text(" ").into_turn()]);
     assert!(matches!(
         probe::run(&empty, false).await,
+        Err(ProbeError::Inconclusive { ref check, .. }) if check == "basic"
+    ));
+    let cut = ScriptedModel::new(vec![
+        ScriptedResponse {
+            finish_reason: oath_core::inference::FinishReason::Length,
+            ..ScriptedResponse::text("")
+        }
+        .into_turn(),
+    ]);
+    assert!(matches!(
+        probe::run(&cut, false).await,
         Err(ProbeError::Basic(_))
     ));
+}
+
+/// A scripted answer finished with nothing in it.
+fn nothing() -> ScriptedTurn {
+    ScriptedResponse {
+        items: Vec::new(),
+        ..ScriptedResponse::text("")
+    }
+    .into_turn()
+}
+
+// An answer finished with nothing in it, no text, no call, no structured output
+// and no refusal, answers no check, so whichever check meets one, the run
+// concludes nothing there and asks nothing more, and nothing is found absent
+// for it. A plan route answered a probe's call of a tool so just after it
+// streamed the very same call, and the probe had recorded the deployment as not
+// calling tools.
+#[tokio::test]
+async fn an_answer_with_nothing_in_it_concludes_nothing_at_whichever_check_meets_it() {
+    let names: Vec<String> = probe::run(&capable_script(), false)
+        .await
+        .unwrap()
+        .checks
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    let turns = capable_script_turns();
+    assert_eq!(names.len(), turns.len(), "one answer for each check");
+    for (at, name) in names.iter().enumerate() {
+        let mut script = turns.clone();
+        script[at] = nothing();
+        let scripted = ScriptedModel::new(script).with_constraints(probe::probing_constraints(
+            &declared(),
+            ProviderKind::Scripted,
+        ));
+        match probe::run(&scripted, false).await {
+            Err(ProbeError::Inconclusive { check, error }) => {
+                assert_eq!(&check, name);
+                assert_eq!(error.class, ErrorClass::ProviderInternal, "{name}");
+                assert!(
+                    error.message.contains("answered with nothing"),
+                    "{name}: {}",
+                    error.message
+                );
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        assert_eq!(
+            scripted.remaining(),
+            turns.len() - at - 1,
+            "{name}: nothing asked after it"
+        );
+    }
+}
+
+// On every wire, a server answering a request that offers a tool with nothing,
+// in that wire's own form of an empty answer, is read by its adapter as an
+// answer finished with nothing, streamed or whole, and a probe of it concludes
+// nothing at the first check offering a tool, asking nothing after it.
+#[tokio::test]
+async fn a_server_answering_nothing_where_a_tool_is_offered_concludes_nothing_on_every_wire() {
+    for wire in Wire::ALL {
+        let server = Server::start(wire, Behaviour::NothingWithATool).await;
+        let adapted = probing(wire, &server.url);
+        let concluded = probe::run(adapted.as_ref(), false).await;
+        assert!(
+            matches!(
+                &concluded,
+                Err(ProbeError::Inconclusive { check, error })
+                    if check == "stream.tools" && error.class == ErrorClass::ProviderInternal
+            ),
+            "{wire:?}: {concluded:?}"
+        );
+        assert_eq!(
+            server.requests().len(),
+            3,
+            "{wire:?}: the basic call, the stream, then the first offering a tool"
+        );
+        let asked = request(vec![SemanticMessage::text(
+            SemanticRole::CurrentUser,
+            ContextAuthority::CurrentUserInstruction,
+            "Call the tool contract_echo with text set to oath.",
+        )])
+        .with_tools(vec![oath_inference::contract::ToolDescriptor {
+            name: "contract_echo".into(),
+            description: "Echo a piece of text back.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+            }),
+        }]);
+        let whole = adapted.invoke(asked).await.unwrap();
+        assert!(probe::answered_nothing(&whole), "{wire:?}: {whole:?}");
+    }
 }
 
 /// A request carrying `messages`, at no reasoning.

@@ -2891,6 +2891,95 @@ async fn a_deployment_found_once_not_to_read_an_image_is_asked_again_and_restore
     assert!(routed_images(&lab), "restored by what was found");
 }
 
+// A probe whose call of a tool is answered with nothing, no text and no call,
+// concludes nothing: what an earlier probe verified stands, nothing is recorded
+// or withdrawn, and the deployment is still routed a turn offering a tool.
+// Found when a plan route answered a probe so, once, just after it streamed the
+// same call, and the probe withdrew the deployment's tools, routing every turn
+// offering one away from it.
+#[tokio::test]
+async fn a_probe_answered_with_nothing_keeps_what_an_earlier_probe_verified() {
+    let lab = Lab::new();
+    let capable = lab.script(
+        "capable",
+        &[
+            respond("READY"),
+            respond("READY"),
+            call("contract_echo", json!({ "text": "oath" })),
+            call("contract_echo", json!({ "text": "oath" })),
+            call("contract_sum", json!({ "a": 2, "b": 3 })),
+            respond("lantern"),
+            met(),
+            met(),
+            met(),
+            respond("READY"),
+            respond("READY"),
+        ],
+    );
+    lab.models(&plain_scripted(&capable));
+    lab.runtime()
+        .probe(oath_core::principal::LOCAL_USER, "probed")
+        .await
+        .unwrap();
+    let verified = probed_claims(&lab);
+    assert!(
+        verified.contains(&(
+            "tools".into(),
+            "VERIFIED".into(),
+            json!(true),
+            Some(oath_inference::probe::SUITE_VERSION.into())
+        )),
+        "{verified:?}"
+    );
+
+    let empty = lab.script(
+        "empty",
+        &[
+            respond("READY"),
+            respond("READY"),
+            call("contract_echo", json!({ "text": "oath" })),
+            json!({ "kind": "RESPOND", "finish_reason": "STOP", "items": [] }),
+        ],
+    );
+    lab.models(&plain_scripted(&empty));
+    let rt = lab.runtime();
+    let (recorded, withdrawn) = (
+        lab.count("inference.capability.recorded"),
+        lab.count("inference.capability.withdrawn"),
+    );
+    match rt.probe(oath_core::principal::LOCAL_USER, "probed").await {
+        Err(RuntimeError::Probe(oath_inference::probe::ProbeError::Inconclusive {
+            check,
+            error,
+        })) => {
+            assert_eq!(check, "tools.call");
+            assert!(
+                error.message.contains("answered with nothing"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(lab.count("inference.capability.recorded"), recorded);
+    assert_eq!(lab.count("inference.capability.withdrawn"), withdrawn);
+    assert_eq!(probed_claims(&lab), verified, "every claim as it was");
+    drop(rt);
+    let reader = lab.db.reader().unwrap();
+    let model = catalog::find_model(&reader, "plain").unwrap().unwrap();
+    let deployment = catalog::find_deployment(&reader, "probed")
+        .unwrap()
+        .unwrap();
+    let held = catalog::claims(
+        &reader,
+        oath_core::inference::ClaimSubject::Deployment {
+            deployment_id: deployment.id,
+        },
+    )
+    .unwrap();
+    assert!(oath_inference::catalog::constraints_of(&model, &deployment, &held).supports_tools);
+}
+
 // A run that concludes nothing records nothing; a name no file declares is not
 // found; and a host routing the flags' shorthand has no configured deployment
 // to probe.

@@ -940,3 +940,27 @@ async fn the_window_probe_finds_a_front_dropping_servers_window() {
     assert!(found.sentinel_returned);
     assert_eq!(found.served(), None);
 }
+
+// A window call answered with nothing concludes nothing, rather than being read
+// as a server that lost the word from its prompt's front and serves only the
+// count it reported.
+#[tokio::test]
+async fn a_window_call_answered_with_nothing_concludes_nothing() {
+    let empty = Server::start_with(
+        Wire::ChatCompletions,
+        json!({ "id": "c", "object": "chat.completion",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": "" },
+                              "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 2_000, "completion_tokens": 0, "total_tokens": 2_000 } }),
+    )
+    .await;
+    let adapter = bounded(Wire::ChatCompletions, &empty.url, BOUNDS);
+    let concluded = oath_inference::probe::window(adapter.as_ref(), false).await;
+    assert!(
+        matches!(
+            &concluded,
+            Err(oath_inference::probe::ProbeError::Inconclusive { check, .. }) if check == "window"
+        ),
+        "{concluded:?}"
+    );
+}

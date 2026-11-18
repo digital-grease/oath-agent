@@ -15,6 +15,15 @@
 //! concludes nothing: [`ProbeError`], and the caller records nothing. A
 //! server that is down is not evidence that it cannot call tools.
 //!
+//! Nor is an answer with nothing in it: a call the provider finished with no
+//! text, no tool call, no structured output and no refusal. It answers no
+//! check, so a run meeting one concludes nothing as it would for a server
+//! that is down, and what earlier runs found stands; a wrong answer still
+//! fails its check. A plan route was seen to answer so to most of one run's
+//! requests offering a tool while it answered the rest, and one such answer
+//! had been taken as the deployment not calling tools, which routed every
+//! turn offering one away from it.
+//!
 //! Otherwise each capability is concluded from its checks, every one of them
 //! mandatory:
 //!
@@ -164,9 +173,10 @@ pub enum ProbeError {
     /// The basic call was answered, but not as a model answers.
     #[error("the basic check failed: {0}")]
     Basic(String),
-    /// A call failed in a way that says nothing of the capability: the
-    /// deployment's availability, its credential, a cancellation, or a
-    /// cause that cannot be read.
+    /// A call failed, or answered nothing, in a way that says nothing of the
+    /// capability: the deployment's availability, its credential, a
+    /// cancellation, a cause that cannot be read, or an answer with nothing
+    /// in it ([`answered_nothing`]).
     #[error("check {check} could not be concluded: {error}")]
     Inconclusive {
         /// The check whose call failed.
@@ -187,6 +197,35 @@ const fn answers_the_check(class: ErrorClass) -> bool {
             | ErrorClass::ContextOverflow
             | ErrorClass::SafetyRefusal
             | ErrorClass::ContentPolicy
+    )
+}
+
+/// Whether `result` holds nothing: the provider finished it as an answer,
+/// and it carries no text but white space, no tool call, no structured
+/// output and no refusal, a reasoning summary being no answer. An answer
+/// cut at its length, or ended any other way, is not this: it says why it
+/// ended, which its check reads.
+#[must_use]
+pub fn answered_nothing(result: &crate::contract::InferenceResult) -> bool {
+    result.finish_reason == FinishReason::Stop
+        && result.items.iter().all(|item| match item {
+            InferenceOutputItem::AssistantText { text } => text.trim().is_empty(),
+            InferenceOutputItem::ReasoningSummary { .. } => true,
+            InferenceOutputItem::ToolCall(_)
+            | InferenceOutputItem::StructuredOutput { .. }
+            | InferenceOutputItem::Refusal { .. } => false,
+        })
+}
+
+/// What a check meeting an answer with nothing in it was told: classed as
+/// the provider's own failure, since a request it accepted and finished
+/// should carry an answer, and since what a person does next is the same,
+/// to ask again.
+fn nothing_answered() -> ProviderError {
+    ProviderError::new(
+        ErrorClass::ProviderInternal,
+        "the provider answered with nothing, no text, no tool call, no structured output and \
+         no refusal, which says nothing of what it can do",
     )
 }
 
@@ -313,6 +352,10 @@ impl Run<'_> {
 
     async fn call(&self, check: &str, request: InferenceRequest) -> Result<Called, ProbeError> {
         match self.adapter.invoke(request).await {
+            Ok(result) if answered_nothing(&result) => Err(ProbeError::Inconclusive {
+                check: check.to_owned(),
+                error: nothing_answered(),
+            }),
             Ok(result) => Ok(Called::Answered(result)),
             Err(error) if answers_the_check(error.class) => Ok(Called::Refused(error)),
             Err(error) => Err(ProbeError::Inconclusive {
@@ -356,6 +399,16 @@ impl Run<'_> {
             }
         }
         match result {
+            // Nothing streamed and nothing answered. A stream that delivered
+            // something its answer then lacks is the adapter's defect, which
+            // its check fails.
+            Some(result)
+                if answered_nothing(&result)
+                    && calls.is_empty()
+                    && deltas.iter().all(|delta| delta.trim().is_empty()) =>
+            {
+                Err(inconclusive(nothing_answered()))
+            }
             Some(result) => Ok(Streamed::Answered {
                 deltas,
                 calls,
@@ -808,8 +861,10 @@ impl WindowReport {
 /// # Errors
 ///
 /// Returns [`ProbeError::Inconclusive`] when the call fails for a reason
-/// that says nothing of the window, and [`ProbeError::Basic`] for one the
-/// provider refused as no request it serves.
+/// that says nothing of the window, or answers nothing, which would
+/// otherwise be read as the word lost from the front, and
+/// [`ProbeError::Basic`] for one the provider refused as no request it
+/// serves.
 pub async fn window(
     adapter: &dyn ProviderAdapter,
     confined: bool,
@@ -853,6 +908,12 @@ pub async fn window(
     request.max_output_tokens = Some(output_tokens);
     let sent = adapter.estimate_input_tokens(&request).unwrap_or(0);
     let result = match adapter.invoke(request).await {
+        Ok(result) if answered_nothing(&result) => {
+            return Err(ProbeError::Inconclusive {
+                check: "window".to_owned(),
+                error: nothing_answered(),
+            });
+        }
         Ok(result) => result,
         Err(error) if answers_the_check(error.class) => {
             return Err(ProbeError::Basic(refused(&error)));
@@ -968,6 +1029,68 @@ mod tests {
                 .validate(&schema, &json!({ "word": "oath", "count": 4 }))
                 .is_err()
         );
+    }
+
+    // An answer with nothing in it concludes nothing. It is one finished as an
+    // answer with no text but white space, no call, no structured output and no
+    // refusal; anything the model said, and an answer that ended for a reason
+    // of its own, is read by its check.
+    #[test]
+    fn only_a_finished_answer_holding_nothing_is_taken_for_nothing() {
+        use crate::contract::{InferenceResult, ToolCall};
+        let answer =
+            |items: Vec<InferenceOutputItem>, finish_reason: FinishReason| InferenceResult {
+                invocation_id: InvocationId::generate(),
+                items,
+                finish_reason,
+                usage: oath_core::inference::Usage::default(),
+                provider_request_id: None,
+                provider_response_id: None,
+                provider_state: None,
+                reached: None,
+            };
+        let text = |text: &str| InferenceOutputItem::AssistantText {
+            text: text.to_owned(),
+        };
+        for nothing in [
+            vec![],
+            vec![text(""), text(" \n\t")],
+            vec![InferenceOutputItem::ReasoningSummary {
+                text: "thought about it".to_owned(),
+            }],
+        ] {
+            assert!(
+                answered_nothing(&answer(nothing.clone(), FinishReason::Stop)),
+                "{nothing:?}"
+            );
+        }
+        for something in [
+            vec![text("Pink")],
+            vec![text(" "), text("red")],
+            vec![InferenceOutputItem::ToolCall(ToolCall {
+                call_id: "1".to_owned(),
+                name: "contract_echo".to_owned(),
+                arguments: String::new(),
+            })],
+            vec![InferenceOutputItem::StructuredOutput { value: json!({}) }],
+            vec![InferenceOutputItem::Refusal {
+                message: String::new(),
+            }],
+        ] {
+            assert!(
+                !answered_nothing(&answer(something.clone(), FinishReason::Stop)),
+                "{something:?}"
+            );
+        }
+        for ended in [
+            FinishReason::Length,
+            FinishReason::ToolCall,
+            FinishReason::Refusal,
+            FinishReason::ContentFilter,
+            FinishReason::Error,
+        ] {
+            assert!(!answered_nothing(&answer(vec![], ended)), "{ended:?}");
+        }
     }
 
     // A probe asks each adapter for every level it can carry and every

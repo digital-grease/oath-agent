@@ -163,6 +163,11 @@ pub enum Behaviour {
     /// As a capable deployment that ignores a request to stream, answering
     /// whole, as JSON.
     Unstreamed,
+    /// As a capable deployment, except that a request offering a tool is
+    /// answered with nothing, finished with no text and no call, in the
+    /// wire's own form of an empty answer: as a plan route was seen to answer
+    /// while it answered the rest.
+    NothingWithATool,
 }
 
 /// A request a server received.
@@ -257,6 +262,12 @@ impl Server {
                         | Behaviour::StreamCut
                         | Behaviour::StreamError
                         | Behaviour::Unstreamed => (200, answer(wire, &body)),
+                        Behaviour::NothingWithATool
+                            if body.get("tools").is_some_and(|t| !t.is_null()) =>
+                        {
+                            (200, Reply::Nothing.in_wire(wire.format()))
+                        }
+                        Behaviour::NothingWithATool => (200, answer(wire, &body)),
                         Behaviour::TextOnly => match unknown_parameter(wire, &body) {
                             Some(parameter) => (
                                 400,
@@ -789,11 +800,18 @@ pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
 enum Reply {
     Text(String),
     Call(&'static str, Value),
+    /// A finished answer with nothing in it.
+    Nothing,
 }
 
 impl Reply {
     fn in_wire(self, wire: Wire) -> Value {
         match (wire, self) {
+            (Wire::Messages, Self::Nothing) => messages(json!([]), "end_turn"),
+            (Wire::Responses, Self::Nothing) => responses(json!([])),
+            (Wire::ChatCompletions, Self::Nothing) => {
+                completion(json!({ "role": "assistant", "content": null }), "stop")
+            }
             (Wire::Messages, Self::Text(text)) => {
                 messages(json!([{ "type": "text", "text": text }]), "end_turn")
             }
