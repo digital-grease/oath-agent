@@ -17,9 +17,14 @@
 //! * **No provider state.** `store` is `false`, so nothing of a call is kept
 //!   at the provider for a later one to build on, and a switch of route
 //!   abandons nothing.
-//! * **Reasoning** is its `reasoning.effort`, `MINIMAL` to `HIGH`; `OFF` sends
-//!   no reasoning setting at all, which only a model that allows that should
-//!   be declared to support. A level it does not map is refused, never
+//! * **Reasoning** is its `reasoning.effort`, `MINIMAL` to `HIGH`. `OFF` is
+//!   `none` to a model that reasons, one the request says reasons unless
+//!   told not to ([`InferenceRequest::reasons_by_default`]), since leaving
+//!   the setting out asks for the model's own default, which need not be
+//!   none; to one that does not reason it sends no setting (as amended). A
+//!   model that cannot turn its reasoning off refuses `none`, and the probe's
+//!   `reasoning.off` checks, sent with `none` once a higher level answered,
+//!   record `OFF` unsupported. A level it does not map is refused, never
 //!   approximated. Its reasoning items are private and never become output
 //!   items.
 //! * **Output** is a list of items, messages and function calls apart, a
@@ -361,6 +366,9 @@ impl OpenaiAdapter {
         }
         // A provider-native control, never an instruction.
         let effort = match request.reasoning {
+            // A model that reasons is told not to, rather than left to its
+            // own default.
+            ReasoningIntensity::Off if request.reasons_by_default => Some("none"),
             ReasoningIntensity::Off => None,
             ReasoningIntensity::Minimal => Some("minimal"),
             ReasoningIntensity::Low => Some("low"),

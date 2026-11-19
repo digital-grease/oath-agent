@@ -40,6 +40,10 @@
       "description": "See [`ReasoningEffort`].",
       "$ref": "#/$defs/ReasoningEffort"
     },
+    "reasoning_source": {
+      "description": "See [`ReasoningSource`].",
+      "$ref": "#/$defs/ReasoningSource"
+    },
     "structured_output_mechanism": {
       "description": "See [`StructuredOutputMechanism`].",
       "$ref": "#/$defs/StructuredOutputMechanism"
@@ -235,6 +239,7 @@
     "turn_state",
     "turn_outcome",
     "reasoning_effort",
+    "reasoning_source",
     "structured_output_mechanism",
     "public_event",
     "approval_answer",
@@ -654,7 +659,7 @@
       ]
     },
     "ReasoningEffort": {
-      "description": "How much reasoning a route asked for, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Not carried by\nany event this build exposes; published so that the vocabulary a route\ndecision would cross with is decided here rather than at the moment one is\nfirst exposed.",
+      "description": "How much reasoning a route asked for, or a session's turns prefer, as\nthe wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Not carried by\nany event this build exposes; a session's snapshot carries it\n([`ReasoningSummary`]), and `session.set_reasoning` takes it.",
       "oneOf": [
         {
           "description": "None.",
@@ -690,6 +695,21 @@
           "description": "The most the model offers.",
           "type": "string",
           "const": "MAX"
+        }
+      ]
+    },
+    "ReasoningSource": {
+      "description": "Where a session's reasoning level comes. Closed.",
+      "oneOf": [
+        {
+          "description": "A person set it for the session.",
+          "type": "string",
+          "const": "SESSION"
+        },
+        {
+          "description": "The host's default, `[turn] reasoning` in `config.toml`.",
+          "type": "string",
+          "const": "HOST"
         }
       ]
     },

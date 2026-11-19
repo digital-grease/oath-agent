@@ -173,6 +173,81 @@ fn a_session_is_pinned_and_unpinned_from_the_command_line() {
     assert!(!shown.contains("pin "), "{shown}");
 }
 
+// `oath session reasoning` sets the level a session's turns prefer, in process
+// as the local user, `default` returning it to the host's, which `[turn]
+// reasoning` gives; the same level again changes nothing, a word naming no
+// level is refused before anything is sent, and `oath session show` says the
+// level and whose it is.
+#[test]
+fn a_sessions_reasoning_is_set_from_the_command_line_and_shown() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    let session = succeed(
+        oath(
+            dir.path(),
+            &[
+                "session",
+                "new",
+                "--objective",
+                "think",
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ],
+        ),
+        "session new",
+    )
+    .trim()
+    .to_owned();
+    let shown = succeed(oath(dir.path(), &["session", "show", &session]), "show");
+    assert!(
+        shown.contains("reasoning medium, the host's default"),
+        "{shown}"
+    );
+
+    let set = succeed(
+        oath(dir.path(), &["session", "reasoning", &session, "HIGH"]),
+        "reasoning high",
+    );
+    assert!(
+        set.starts_with("reasoning high, the session's, by "),
+        "{set}"
+    );
+    let again = succeed(
+        oath(dir.path(), &["session", "reasoning", &session, "high"]),
+        "reasoning high again",
+    );
+    assert!(again.contains("unchanged"), "{again}");
+    let shown = succeed(oath(dir.path(), &["session", "show", &session]), "show");
+    assert!(
+        shown.contains("reasoning high, the session's, by "),
+        "{shown}"
+    );
+
+    let refused = oath(dir.path(), &["session", "reasoning", &session, "medum"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("unknown reasoning level \"medum\""),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // The host's default is the person's `[turn] reasoning`.
+    let config = dir.path().join("config").join("oath");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "schema_version = 1\n[turn]\nreasoning = \"low\"\n",
+    )
+    .unwrap();
+    let back = succeed(
+        oath(dir.path(), &["session", "reasoning", &session, "default"]),
+        "reasoning default",
+    );
+    assert_eq!(back.trim(), "reasoning low, the host's default");
+}
+
 // `oath model probe` runs the contract suite against a deployment `models.toml`
 // declares, in process, and says what it checked and recorded.
 #[test]

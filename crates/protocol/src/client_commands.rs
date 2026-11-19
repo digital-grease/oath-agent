@@ -263,6 +263,18 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":unpin",
     },
     ClientCommand {
+        name: ":reasoning",
+        aliases: &[":effort"],
+        arguments: "[<level>|default]",
+        help: "how hard the session's turns think, from the next model call: off, minimal, \
+               low, medium, high, xhigh or max, the nearest a model offers where it lacks it; \
+               `default` for the host's; with none named, the level now",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: Offered::No("`oath session reasoning` sets it for an editor's session"),
+        example: ":reasoning high",
+    },
+    ClientCommand {
         name: ":sessions",
         aliases: &[],
         arguments: "",

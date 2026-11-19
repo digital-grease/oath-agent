@@ -54,8 +54,8 @@ pub use payload::{
     ExtensionPluginStarted, ExtensionPluginStopped, InferenceCapabilityRecorded,
     InferenceCapabilityWithdrawn, InferenceDeploymentRecorded, InferenceDeploymentUnavailable,
     InferenceModelRecorded, InstallCause, IntegrationCardRecorded, IntegrationCatalogUpdated,
-    RouteLeaseEnded, RouteLeaseStarted, SessionRoutePinned, SessionRouteUnpinned, SkillActivated,
-    SkillReferenceLoaded,
+    RouteLeaseEnded, RouteLeaseStarted, SessionReasoningSet, SessionRoutePinned,
+    SessionRouteUnpinned, SkillActivated, SkillReferenceLoaded,
 };
 pub use payload::{
     EgressDenied, EgressUsed, ProtectedPathAttempt, ProtectedPathFound, SecretRevealRequested,

@@ -600,6 +600,9 @@ pub const WITHHELD: &[&str] = &[
     "inference.route.lease.ended",
     "session.route.pinned",
     "session.route.unpinned",
+    // A person's reasoning level for a session, withheld as a pin's events
+    // are: a client sees it in the snapshot, and in its method's answer.
+    "session.reasoning.set",
     // The dispatch mark is a timing internal to the host; the grant sweep's two
     // are withheld as every grant event is; and a host's recovery is the
     // host's, a client seeing the settlements that touch its session instead.

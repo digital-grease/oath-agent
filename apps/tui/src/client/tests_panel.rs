@@ -45,6 +45,7 @@ fn snapshot() -> oath_protocol::dto::SessionSnapshot {
         changesets: Vec::new(),
         route: None,
         route_pin: None,
+        reasoning: None,
         unknown_operations: Vec::new(),
         processes: Vec::new(),
         pending_questions: Vec::new(),

@@ -6,6 +6,9 @@
 //! provider. A snapshot shows it, and the route the root holds by its
 //! model's configured name and its provider, never by its deployment.
 //! Neither the pin's events nor routing's reach a client: each is withheld.
+//!
+//! So is the reasoning level a person sets for a session's turns, which a
+//! snapshot shows and which needs no record the host has made.
 
 use crate::common;
 
@@ -15,9 +18,11 @@ use oath_core::principal::LOCAL_USER;
 use oath_protocol::client::{Client, ClientError};
 use oath_protocol::command::{
     Request, Response, SessionAttachParams, SessionCreateParams, SessionDetachParams,
-    SessionPinRouteParams, SessionPromptParams, SessionUnpinRouteParams,
+    SessionPinRouteParams, SessionPromptParams, SessionSetReasoningParams, SessionUnpinRouteParams,
 };
-use oath_protocol::dto::{CurrentRoute, RouteProvider, RouteTarget, SessionSnapshot};
+use oath_protocol::dto::{
+    CurrentRoute, ReasoningEffort, ReasoningSource, RouteProvider, RouteTarget, SessionSnapshot,
+};
 use oath_protocol::error::ProtocolErrorCode;
 
 async fn session(client: &Client) -> SessionId {
@@ -210,5 +215,81 @@ async fn a_pin_to_nothing_the_host_has_recorded_is_refused() {
     .unwrap_err();
     assert_eq!(code(nowhere), ProtocolErrorCode::NotFound);
     assert_eq!(snapshot(&client, session_id).await.route_pin, None);
+    harness.stop().await;
+}
+
+async fn set_reasoning(
+    client: &Client,
+    session_id: SessionId,
+    level: Option<ReasoningEffort>,
+) -> Result<Response, ClientError> {
+    client
+        .call(Request::SessionSetReasoning(SessionSetReasoningParams {
+            session_id,
+            level,
+        }))
+        .await
+}
+
+// A level set over the socket is the identified person's, shown in the snapshot
+// and in the answer; the same level again changes nothing; none returns the
+// session to the host's default, which this host, built with none, does not
+// have; an unknown session is not found; and the level's event never reaches a
+// client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reasoning_level_set_over_the_socket_is_the_persons_and_the_snapshot_shows_it() {
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = session(&client).await;
+    assert_eq!(
+        snapshot(&client, session_id).await.reasoning,
+        None,
+        "a host built with no default, and no level of the session's"
+    );
+
+    let Response::SessionSetReasoning(set) =
+        set_reasoning(&client, session_id, Some(ReasoningEffort::High))
+            .await
+            .expect("set")
+    else {
+        panic!("not the answer of a level set");
+    };
+    assert!(set.changed);
+    let shown = set.reasoning.expect("the session's own");
+    assert_eq!(shown.level, ReasoningEffort::High);
+    assert_eq!(shown.source, ReasoningSource::Session);
+    assert_eq!(shown.set_by, Some(LOCAL_USER), "the socket's person");
+    let Response::SessionSetReasoning(again) =
+        set_reasoning(&client, session_id, Some(ReasoningEffort::High))
+            .await
+            .expect("set again")
+    else {
+        panic!("not the answer of a level set");
+    };
+    assert!(!again.changed);
+    assert_eq!(again.reasoning, Some(shown));
+    assert_eq!(snapshot(&client, session_id).await.reasoning, Some(shown));
+
+    let Response::SessionSetReasoning(back) = set_reasoning(&client, session_id, None)
+        .await
+        .expect("back to the default")
+    else {
+        panic!("not the answer of a level set");
+    };
+    assert!(back.changed);
+    assert_eq!(back.reasoning, None);
+    assert_eq!(snapshot(&client, session_id).await.reasoning, None);
+
+    let nowhere = set_reasoning(&client, SessionId::generate(), Some(ReasoningEffort::Low))
+        .await
+        .unwrap_err();
+    assert_eq!(code(nowhere), ProtocolErrorCode::NotFound);
+    for frame in common::drain(&mut events) {
+        assert_ne!(
+            frame.event.as_str(),
+            "session.reasoning.set",
+            "reached a client"
+        );
+    }
     harness.stop().await;
 }

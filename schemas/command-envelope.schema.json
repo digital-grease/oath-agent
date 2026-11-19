@@ -123,6 +123,11 @@
           "const": "session.unpin_route"
         },
         {
+          "description": "Set the reasoning level a session's turns prefer, or return it to the host's\ndefault: the person's act.",
+          "type": "string",
+          "const": "session.set_reasoning"
+        },
+        {
           "description": "Answer a pending approval.",
           "type": "string",
           "const": "approval.resolve"

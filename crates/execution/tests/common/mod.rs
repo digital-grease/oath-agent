@@ -314,6 +314,7 @@ impl World {
                 updated_at: now,
                 version: 1,
                 route_pin: None,
+                reasoning: None,
             })),
             StateMutation::InsertTask(Box::new(Task {
                 forked_from_task_id: None,

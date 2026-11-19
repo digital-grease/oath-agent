@@ -248,6 +248,7 @@ fn another_session(h: &Harness, b: &common::Bootstrap) -> SessionId {
         created_at: h.now(),
         updated_at: h.now(),
         route_pin: None,
+        reasoning: None,
         archived_from: None,
         version: 1,
     };

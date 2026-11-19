@@ -412,8 +412,12 @@ What works today:
   denied every call is confined to this host's network, a deployment placed
   where its connections actually go. A verifier prefers a model family other
   than its implementer's. A person pins a session to a model or a provider with
-  `oath session pin`, and `oath model probe` runs the provider contract suite
-  against a deployment and records what it found;
+  `oath session pin`, and sets how hard its turns think with `[turn]
+  reasoning`, `medium` unless they say otherwise, or for one session with
+  `:reasoning` or `oath session reasoning`: a model without that level is asked
+  for the nearest one it has, and the route decision records both, while a
+  level an agent's profile states is a requirement. `oath model probe` runs the
+  provider contract suite against a deployment and records what it found;
 - recovery hardening: every effect is marked dispatched in a commit of its
   own just before it leaves the host, and a store durable at every commit.
   At every start, before it serves, a host ends a turn it finds running

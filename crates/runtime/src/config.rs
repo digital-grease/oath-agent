@@ -188,6 +188,12 @@ pub struct RuntimeConfig {
     /// ([`crate::budget::BudgetExhausted::for_person`]); `false` for limits
     /// an embedding or an evaluation sets, which no key of theirs changes.
     pub limits_from_settings: bool,
+    /// The level the host's sessions' turns prefer to reason at where a
+    /// session sets none: a person's `[turn] reasoning`, `MEDIUM` unless
+    /// they set another ([`crate::settings::TurnSettings`]). None by default
+    /// here, so a host an embedding or a test builds asks a deployment for the
+    /// least it offers, as before the setting existed.
+    pub reasoning: Option<oath_core::inference::ReasoningIntensity>,
     /// The floor of free space on the disk holding the store, below which
     /// a new turn is refused and a running one ends at its next iteration: the
     /// host's by default, read by `statvfs`.
@@ -366,6 +372,7 @@ impl RuntimeConfig {
             system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
             limits: TurnLimits::default(),
             limits_from_settings: false,
+            reasoning: None,
             disk_floor: crate::disk::DiskFloor::host(),
             policy_directories: crate::policy_files::PolicyDirectories::none(),
             extension_directories: oath_extensions::ExtensionDirectories::none(),
@@ -760,6 +767,15 @@ impl RuntimeConfig {
     pub const fn with_turn_settings(mut self, limits: TurnLimits) -> Self {
         self.limits = limits;
         self.limits_from_settings = true;
+        self
+    }
+
+    /// Prefer `level` for every session's turns that sets none of its own:
+    /// a person's `[turn] reasoning` ([`crate::settings::TurnSettings`]),
+    /// met by the nearest level a deployment offers where it lacks it.
+    #[must_use]
+    pub const fn with_reasoning(mut self, level: oath_core::inference::ReasoningIntensity) -> Self {
+        self.reasoning = Some(level);
         self
     }
 }

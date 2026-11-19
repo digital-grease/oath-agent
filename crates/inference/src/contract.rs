@@ -89,6 +89,16 @@ pub struct InferenceRequest {
     /// elsewhere. An adapter that connects nowhere ignores it.
     #[serde(default)]
     pub this_network_only: bool,
+    /// Whether the model reasons unless it is told not to: a model whose
+    /// route offers a level above `OFF`, as the host routes it
+    /// ([`oath_core::inference::ModelConstraints::reasons`]). A request at
+    /// `OFF` to one says none, where the API can, rather than leaving the
+    /// model to its own default; to one that does not, it says nothing of
+    /// reasoning, which such a model may not take. False by default, as a
+    /// probe's checks other than its `reasoning.off` ones send it, and an
+    /// adapter whose API has no default to leave ignores it.
+    #[serde(default)]
+    pub reasons_by_default: bool,
 }
 
 impl InferenceRequest {
@@ -109,6 +119,7 @@ impl InferenceRequest {
             provider_state: None,
             attachments: Vec::new(),
             this_network_only: false,
+            reasons_by_default: false,
         }
     }
 
@@ -172,6 +183,14 @@ impl InferenceRequest {
     #[must_use]
     pub const fn within_this_network(mut self, confined: bool) -> Self {
         self.this_network_only = confined;
+        self
+    }
+
+    /// Say whether the model reasons unless it is told not to
+    /// ([`Self::reasons_by_default`]).
+    #[must_use]
+    pub const fn reasoning_by_default(mut self, reasons: bool) -> Self {
+        self.reasons_by_default = reasons;
         self
     }
 }

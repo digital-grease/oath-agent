@@ -197,6 +197,44 @@ impl Lab {
             .unwrap()
     }
 
+    /// A runtime whose host prefers `level` for a session that sets none,
+    /// as a person's `[turn] reasoning` makes one, reading profile files
+    /// from `profiles` where it names a directory.
+    fn runtime_preferring(
+        &self,
+        level: oath_core::inference::ReasoningIntensity,
+        profiles: Option<PathBuf>,
+    ) -> InProcessSessionRuntime {
+        let config = RuntimeConfig::new(self.dir.path().join("work"), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+            .granting(tool_capabilities())
+            .unwrap()
+            .with_extension_directories(ExtensionDirectories {
+                system: None,
+                user: Some(self.config_dir()),
+                project: false,
+            })
+            .with_profile_directories(oath_runtime::profiles::ProfileDirectories {
+                system: None,
+                user: profiles,
+                project: false,
+            })
+            .with_retry_timing(oath_runtime::live::RetryTiming {
+                backoff: [std::time::Duration::ZERO; 2],
+                longest_wait: std::time::Duration::from_secs(30),
+            })
+            .with_reasoning(level);
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+            Arc::new(Resolver::default()),
+        )
+        .unwrap()
+    }
+
     fn events(&self) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::default())
@@ -2556,6 +2594,246 @@ async fn a_person_pins_only_their_live_session_to_what_the_host_has_recorded() {
         .unwrap();
     assert!(matches!(
         acts.pin_route(person, session, RoutePinKind::Model, "fake"),
+        Err(RuntimeError::Refused(_))
+    ));
+}
+
+/// The Anthropic deployment of [`anthropic_file`], its model taking `OFF`,
+/// `LOW`, `MEDIUM` and `HIGH`, at `url`, bound to a key in the environment.
+fn reasoning_anthropic(lab: &Lab, url: &str) {
+    lab.models(&anthropic_file(url).replace(
+        "tools = true\n",
+        "tools = true\nreasoning = [\"OFF\", \"LOW\", \"MEDIUM\", \"HIGH\"]\n",
+    ));
+    lab.credentials(
+        "schema_version = 1\n[credentials.work-key]\ndeployment = \"direct\"\nenvironment = \"K\"\n",
+    );
+}
+
+/// The effort each request `seen` asked of the provider, in order: its
+/// `output_config.effort`, or `off` where it turned thinking off.
+fn efforts(seen: &Mutex<Vec<String>>) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|raw| {
+            let body: serde_json::Value =
+                serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            match body.pointer("/output_config/effort") {
+                Some(effort) => effort.as_str().unwrap().to_owned(),
+                None => {
+                    assert_eq!(body["thinking"]["type"], "disabled", "{body}");
+                    "off".to_owned()
+                }
+            }
+        })
+        .collect()
+}
+
+// A turn asks the host's default where its session sets none, the session's own
+// once a person sets it, from the next route decision, and the nearest level
+// the deployment offers where it lacks it; each decision records the level
+// asked of the provider beside the one preferred, and the request carries the
+// first.
+#[tokio::test]
+async fn a_turn_asks_the_hosts_level_then_the_sessions_and_the_nearest_one_offered() {
+    use oath_core::inference::ReasoningIntensity::{High, Low, Max, Medium, Off};
+    let lab = Lab::new();
+    let (url, seen) = messages_server("thought").await;
+    reasoning_anthropic(&lab, &url);
+    let rt = lab.runtime_preferring(Medium, None);
+    let acts = authority(&lab).with_default_reasoning(Some(Medium));
+    let person = oath_core::principal::LOCAL_USER;
+    let session = rt.create_session("work").await.unwrap();
+    let prompt = |text: &'static str| {
+        let rt = &rt;
+        async move {
+            let outcome = rt.prompt(session, text, Cancellation::new()).await.unwrap();
+            assert_eq!(
+                outcome.outcome,
+                LoopOutcome::TurnComplete,
+                "{:?}",
+                outcome.failure
+            );
+        }
+    };
+    prompt("one").await;
+    // `None` returns the session to the host's default.
+    for level in [Some(High), Some(Max), Some(Off), None, Some(Low)] {
+        let (own, changed) = acts.set_reasoning(person, session, level).unwrap();
+        assert!(changed, "{level:?}");
+        assert_eq!(own.map(|own| own.level), level);
+        prompt("again").await;
+    }
+    assert_eq!(
+        efforts(&seen),
+        ["medium", "high", "high", "off", "medium", "low"],
+        "the nearest offered for Max"
+    );
+    let decisions: Vec<_> = lab
+        .routes()
+        .iter()
+        .map(|route| (route.reasoning_effort, route.reasoning_asked))
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            (Medium, Some(Medium)),
+            (High, Some(High)),
+            (High, Some(Max)),
+            (Off, Some(Off)),
+            (Medium, Some(Medium)),
+            (Low, Some(Low)),
+        ]
+    );
+    let recorded: Vec<_> = lab
+        .events()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::RouteSelected(selected) => {
+                Some((selected.reasoning_effort, selected.reasoning_asked))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, decisions, "the ledger says what the rows say");
+    assert_eq!(lab.count("session.reasoning.set"), 5);
+}
+
+// A host built with no default, as an embedding's or a test's is, asks a
+// deployment for the least it offers and records no preference.
+#[tokio::test]
+async fn a_host_with_no_default_asks_for_the_least_and_records_no_preference() {
+    let lab = Lab::new();
+    let (url, seen) = messages_server("plain").await;
+    reasoning_anthropic(&lab, &url);
+    let rt = lab
+        .try_runtime(ModelSource::Configured, Arc::new(Resolver::default()))
+        .unwrap();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(efforts(&seen), ["off"]);
+    let route = lab.route();
+    assert_eq!(
+        route.reasoning_effort,
+        oath_core::inference::ReasoningIntensity::Off
+    );
+    assert_eq!(route.reasoning_asked, None);
+}
+
+// A profile's requirements reach its agent's intent, so the root profile a
+// person's file gives a level is routed at it, over the person's own
+// preference, and never approximated.
+#[tokio::test]
+async fn a_root_profiles_reasoning_requirement_stands_over_the_persons_level() {
+    use oath_core::inference::ReasoningIntensity::{High, Low};
+    let lab = Lab::new();
+    let (url, seen) = messages_server("required").await;
+    reasoning_anthropic(&lab, &url);
+    let profiles = lab.dir.path().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("root.toml"),
+        "schema_version = 1\nname = \"root\"\nversion = 2\n\
+         role = \"Works one task in one workspace\"\nepistemic_role = \"IMPLEMENTER\"\n\
+         instructions = \"Plan first.\"\n[inference]\nreasoning = \"LOW\"\n",
+    )
+    .unwrap();
+    let rt = lab.runtime_preferring(High, Some(profiles));
+    let session = rt.create_session("work").await.unwrap();
+    authority(&lab)
+        .set_reasoning(oath_core::principal::LOCAL_USER, session, Some(High))
+        .unwrap();
+    let outcome = rt
+        .prompt(session, "hello", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    assert_eq!(efforts(&seen), ["low"]);
+    let route = lab.route();
+    assert_eq!(route.reasoning_effort, Low);
+    assert_eq!(
+        route.reasoning_asked, None,
+        "a requirement, not a preference"
+    );
+}
+
+// The session's level is its person's to set, and only while it can still
+// route; setting the level it has, or returning to the default with none,
+// records nothing.
+#[tokio::test]
+async fn a_person_sets_only_their_live_sessions_reasoning_and_the_same_level_records_nothing() {
+    use oath_core::inference::ReasoningIntensity::High;
+    let lab = Lab::new();
+    let script = lab.script("agent", &[respond("one")]);
+    lab.models(&scripted_file(&[("homelab", &script, "")]));
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    let person = oath_core::principal::LOCAL_USER;
+    let acts = authority(&lab);
+    let stranger = oath_core::ids::PrincipalId::generate();
+    assert!(matches!(
+        acts.set_reasoning(stranger, session, Some(High)),
+        Err(RuntimeError::Refused(_))
+    ));
+    assert!(matches!(
+        acts.set_reasoning(person, oath_core::ids::SessionId::generate(), Some(High)),
+        Err(RuntimeError::SessionNotFound(_))
+    ));
+    assert_eq!(
+        acts.set_reasoning(person, session, None).unwrap(),
+        (None, false)
+    );
+    assert_eq!(lab.count("session.reasoning.set"), 0, "nothing changed");
+
+    let (own, changed) = acts.set_reasoning(person, session, Some(High)).unwrap();
+    assert!(changed);
+    let own = own.unwrap();
+    assert_eq!((own.level, own.principal_id), (High, person));
+    let (again, changed) = acts.set_reasoning(person, session, Some(High)).unwrap();
+    assert!(!changed);
+    assert_eq!(again, Some(own));
+    assert_eq!(lab.count("session.reasoning.set"), 1);
+    let event = lab
+        .events()
+        .into_iter()
+        .find(|e| e.payload.type_name() == "session.reasoning.set")
+        .unwrap();
+    assert_eq!(event.principal_id, Some(person));
+    assert_eq!(event.session_id, Some(session));
+    assert!(matches!(
+        event.payload,
+        DomainEvent::SessionReasoningSet(oath_core::event::SessionReasoningSet {
+            level: Some(High),
+            set_by,
+            ..
+        }) if set_by == person
+    ));
+    let stored = |lab: &Lab| {
+        oath_store::repository::session::get(&lab.db.reader().unwrap(), session)
+            .unwrap()
+            .unwrap()
+            .reasoning
+    };
+    assert_eq!(stored(&lab), Some(own));
+    assert_eq!(
+        acts.set_reasoning(person, session, None).unwrap(),
+        (None, true)
+    );
+    assert_eq!(stored(&lab), None);
+    assert_eq!(lab.count("session.reasoning.set"), 2);
+
+    // A session that has ended routes nothing more.
+    rt.close(person, session, Cancellation::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        acts.set_reasoning(person, session, Some(High)),
         Err(RuntimeError::Refused(_))
     ));
 }

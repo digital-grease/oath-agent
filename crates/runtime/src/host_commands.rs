@@ -1,6 +1,8 @@
 //! What a person does about authority: answer an approval, ask why policy
 //! decided as it did, trust or untrust a workspace, revoke a grant; and pin a
-//! session's routing, which says where its content may be sent.
+//! session's routing, which says where its content may be sent, and set the
+//! reasoning level its turns prefer, which is the session's person's to set as
+//! its pin is.
 //!
 //! One implementation for every host. The daemon calls it for its protocol
 //! methods and the CLI calls it when it runs in-process, so the rules below
@@ -17,7 +19,8 @@
 //!   honoured or discounted from the next decision, not from the next start.
 //!   A pin, too, binds from the next route decision, a running turn's
 //!   included: routing reads the session's pin each time it decides, and
-//!   ends a lease the pin no longer admits.
+//!   ends a lease the pin no longer admits. So does a reasoning level, which
+//!   routing reads with the pin and which ends no lease.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,8 +30,8 @@ use oath_core::capability::{
     ResourceScope,
 };
 use oath_core::event::{
-    CapabilityGrantRevoked, DomainEvent, NewEvent, SessionRoutePinned, SessionRouteUnpinned,
-    StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    CapabilityGrantRevoked, DomainEvent, NewEvent, SessionReasoningSet, SessionRoutePinned,
+    SessionRouteUnpinned, StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 use oath_core::ids::{ApprovalRequestId, GrantId, PrincipalId, SessionId};
 use oath_core::session::{RoutePin, RoutePinKind, Session, SessionStatus};
@@ -74,6 +77,10 @@ pub struct HostAuthority {
     /// The roots a daemon's sessions work in, each read again when its trust
     /// changes.
     roots: Option<Arc<crate::roots::WorkspaceRoots>>,
+    /// The level the host's sessions' turns prefer where a session sets
+    /// none, `[turn] reasoning`: what a session returned to the default is
+    /// told it now prefers.
+    default_reasoning: Option<oath_core::inference::ReasoningIntensity>,
 }
 
 impl HostAuthority {
@@ -87,7 +94,25 @@ impl HostAuthority {
             reload: None,
             extensions: None,
             roots: None,
+            default_reasoning: None,
         }
+    }
+
+    /// The host's default reasoning level, `[turn] reasoning`, which a
+    /// session with no level of its own prefers.
+    #[must_use]
+    pub const fn with_default_reasoning(
+        mut self,
+        level: Option<oath_core::inference::ReasoningIntensity>,
+    ) -> Self {
+        self.default_reasoning = level;
+        self
+    }
+
+    /// The host's default reasoning level, if it has one.
+    #[must_use]
+    pub const fn default_reasoning(&self) -> Option<oath_core::inference::ReasoningIntensity> {
+        self.default_reasoning
     }
 
     /// Re-read `directories`' policy files for `workspace_root` whenever its
@@ -483,7 +508,7 @@ impl HostAuthority {
         kind: RoutePinKind,
         target: &str,
     ) -> RuntimeResult<(RoutePin, bool)> {
-        let session = self.pinnable(by, session_id)?;
+        let session = self.routable(by, session_id, "pin")?;
         match kind {
             // A model the host has never recorded would leave the session
             // no route at all; a typo is refused here rather than found at
@@ -554,7 +579,7 @@ impl HostAuthority {
         by: PrincipalId,
         session_id: SessionId,
     ) -> RuntimeResult<Option<RoutePin>> {
-        let Some(pin) = self.pinnable(by, session_id)?.route_pin else {
+        let Some(pin) = self.routable(by, session_id, "pin")?.route_pin else {
             return Ok(None);
         };
         self.writer.commit(
@@ -575,6 +600,54 @@ impl HostAuthority {
             }],
         )?;
         Ok(Some(pin))
+    }
+
+    /// Set the reasoning level `session_id`'s turns prefer to `level`, or,
+    /// with none, return them to the host's default. It binds from the next
+    /// route decision, a running turn's included; setting the level the session
+    /// already has records nothing. Returns the session's own level as it now
+    /// stands, none for the host's default, and whether this changed it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::SessionNotFound`] for an unknown session, and
+    /// [`RuntimeError::Refused`] for another principal's session or one
+    /// that has ended.
+    pub fn set_reasoning(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        level: Option<oath_core::inference::ReasoningIntensity>,
+    ) -> RuntimeResult<(Option<oath_core::session::SessionReasoning>, bool)> {
+        let session = self.routable(by, session_id, "set the reasoning of")?;
+        if session.reasoning.map(|own| own.level) == level {
+            return Ok((session.reasoning, false));
+        }
+        let now = self.clock.now();
+        let reasoning = level.map(|level| oath_core::session::SessionReasoning {
+            level,
+            principal_id: by,
+            set_at: now,
+        });
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                now,
+                DomainEvent::SessionReasoningSet(SessionReasoningSet {
+                    session_id,
+                    level,
+                    set_by: by,
+                }),
+            )
+            .principal(by)
+            .session(session_id)
+            .build(),
+            vec![StateMutation::SetSessionReasoning {
+                session_id,
+                reasoning,
+            }],
+        )?;
+        Ok((reasoning, true))
     }
 
     /// Settle an operation whose outcome is `UNKNOWN`, as `by` says it
@@ -659,15 +732,21 @@ impl HostAuthority {
         }
     }
 
-    /// `session_id`, if `by` may pin it: theirs, and not ended. A paused
-    /// session may be, since it routes again when it resumes.
-    fn pinnable(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<Session> {
+    /// `session_id`, if `by` may change how it routes, `act` naming the
+    /// change: theirs, and not ended. A paused session may be, since it
+    /// routes again when it resumes.
+    fn routable(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        act: &str,
+    ) -> RuntimeResult<Session> {
         let session = session_repo::get(&self.db.reader()?, session_id)?
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
         if session.principal_id != by {
-            return Err(RuntimeError::Refused(
-                "the session is another principal's to pin".to_owned(),
-            ));
+            return Err(RuntimeError::Refused(format!(
+                "the session is another principal's to {act}"
+            )));
         }
         if matches!(
             session.status,

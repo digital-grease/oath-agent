@@ -483,6 +483,16 @@
 //! `[grants]` does. A root's children are carved from the host's limits now, not those its session stored. A turn no
 //! person watches, evaluation's, keeps the old bounds ([`budget::TurnLimits::unattended`]).
 //!
+//! # A turn's reasoning level
+//!
+//! After every model call on their host had been asked for no reasoning: each route decision of a turn takes the
+//! level its agent's profile requires, which is never approximated, or else the level a person prefers, their
+//! session's ([`host_commands::HostAuthority::set_reasoning`]) or their host's default, `[turn] reasoning`, `MEDIUM`
+//! unless it says otherwise ([`settings::DEFAULT_REASONING`], [`RuntimeConfig::with_reasoning`]), which a deployment
+//! without it meets by the nearest level it offers. A turn reads the session's level with its pin before each
+//! decision, so a change binds from the next model call. A host built with no default asks for the least a deployment
+//! offers, as before.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

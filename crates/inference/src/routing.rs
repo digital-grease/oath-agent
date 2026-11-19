@@ -842,6 +842,15 @@ impl Router {
                 candidate_scores,
                 exclusions,
                 reasoning_effort: winner.effort,
+                // A preference shapes the level asked, never a requirement's:
+                // it is recorded where it did, so a level met by the nearest
+                // one is told apart.
+                reasoning_asked: intent
+                    .requirements
+                    .desired_reasoning
+                    .is_none()
+                    .then_some(intent.desired_reasoning)
+                    .flatten(),
                 route_lease_id: match lease {
                     LeaseVerdict::Held => request.lease.map(|lease| lease.id),
                     LeaseVerdict::Unheld | LeaseVerdict::Ended(_) => None,
@@ -1252,12 +1261,10 @@ fn hard_filter(
         }
     }
     if effective_reasoning(constraints, intent).is_none() {
-        return Some(
-            match intent.desired_reasoning.or(requirements.desired_reasoning) {
-                Some(level) => format!("the deployment does not support reasoning level {level:?}"),
-                None => "the deployment advertises no reasoning level".to_owned(),
-            },
-        );
+        return Some(match requirements.desired_reasoning {
+            Some(level) => format!("the deployment does not support reasoning level {level:?}"),
+            None => "the deployment advertises no reasoning level".to_owned(),
+        });
     }
     None
 }
@@ -1268,21 +1275,32 @@ fn hard_filter(
 /// levels are **not** silently invented unless policy explicitly permits
 /// approximation."
 ///
-/// No policy in this build permits approximation, so there is no downgrade path:
-/// a requested level the deployment does not advertise eliminates the candidate,
-/// and it is the router's job to find one that does support it rather than to
-/// quietly ask for something else. When nothing is requested, the lowest
-/// advertised level is used, which asks for the least rather than assuming a
-/// default the profile never expressed.
+/// Three sources, in order:
+///
+/// 1. A level the agent's profile requires, [`InferenceRequirements`]'
+///    `desired_reasoning`, is never approximated: a deployment that does not
+///    advertise it is eliminated, and it is the router's job to find one
+///    that does rather than to quietly ask for something else.
+/// 2. A level a person prefers, the intent's own `desired_reasoning`, for
+///    their session or as their host's default, is met exactly where the
+///    deployment advertises it and otherwise by the nearest level it does
+///    ([`ModelConstraints::nearest_reasoning`]). That is the approximation
+///    where policy explicitly permits it, the person's level being that policy;
+///    the decision records the level preferred beside the level asked. A
+///    preference never eliminates a candidate that advertises any level, and
+///    never changes which is chosen.
+/// 3. With neither, the lowest advertised level, which asks for the least
+///    rather than assuming a level nobody expressed: a host workload, and a
+///    host built with no default.
 fn effective_reasoning(
     constraints: &ModelConstraints,
     intent: &InferenceIntent,
 ) -> Option<ReasoningIntensity> {
-    match intent
-        .desired_reasoning
-        .or(intent.requirements.desired_reasoning)
-    {
-        Some(level) => constraints.supports_reasoning(level).then_some(level),
+    if let Some(required) = intent.requirements.desired_reasoning {
+        return constraints.supports_reasoning(required).then_some(required);
+    }
+    match intent.desired_reasoning {
+        Some(preferred) => constraints.nearest_reasoning(preferred),
         None => constraints.supported_reasoning.iter().copied().min(),
     }
 }
@@ -2255,6 +2273,137 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decision.reasoning_effort, ReasoningIntensity::Off);
+        assert_eq!(decision.reasoning_asked, None);
+    }
+
+    /// An intent a person's level shapes: their preference, with no
+    /// requirement of a profile's.
+    fn preferring(level: ReasoningIntensity) -> InferenceIntent {
+        InferenceIntent {
+            desired_reasoning: Some(level),
+            ..intent(InferenceRequirements::default())
+        }
+    }
+
+    // Approximation, the person's policy: a preferred level the deployment does
+    // not offer is met by the nearest it does, and the decision records the
+    // level preferred beside the level asked.
+    #[test]
+    fn a_preferred_level_is_met_exactly_or_by_the_nearest_offered_and_recorded() {
+        let only = entry(constraints(128_000, true), 100);
+        let router = Router::new(ModelRegistry::new(vec![only]));
+        for (preferred, asked) in [
+            (ReasoningIntensity::Medium, ReasoningIntensity::Medium),
+            (ReasoningIntensity::Max, ReasoningIntensity::Medium),
+            (ReasoningIntensity::High, ReasoningIntensity::Medium),
+            (ReasoningIntensity::Minimal, ReasoningIntensity::Off),
+            (ReasoningIntensity::Off, ReasoningIntensity::Off),
+        ] {
+            let decision = router
+                .select(
+                    RouteDecisionId::generate(),
+                    &preferring(preferred),
+                    &demand(100, Vec::new()),
+                    Timestamp::UNIX_EPOCH,
+                )
+                .unwrap();
+            assert_eq!(decision.reasoning_effort, asked, "{preferred:?}");
+            assert_eq!(decision.reasoning_asked, Some(preferred), "{preferred:?}");
+        }
+    }
+
+    // A preference is how the chosen deployment is asked to reason, never
+    // which is chosen: the better one is chosen though it does not reason, and
+    // asked for the level it has.
+    #[test]
+    fn a_preferred_level_never_changes_the_deployment_chosen() {
+        let plain = entry(
+            ModelConstraints {
+                supported_reasoning: vec![ReasoningIntensity::Off],
+                ..constraints(128_000, true)
+            },
+            100,
+        );
+        let plain_id = plain.id();
+        let reasoning = entry(constraints(128_000, true), 10);
+        let router = Router::new(ModelRegistry::new(vec![reasoning, plain]));
+        let decision = router
+            .select(
+                RouteDecisionId::generate(),
+                &preferring(ReasoningIntensity::Medium),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.selected_deployment_id, plain_id);
+        assert_eq!(decision.reasoning_effort, ReasoningIntensity::Off);
+        assert_eq!(decision.reasoning_asked, Some(ReasoningIntensity::Medium));
+        assert!(decision.exclusions.is_empty(), "{:?}", decision.exclusions);
+    }
+
+    // A level the profile requires stands over the person's preference, and is
+    // never approximated.
+    #[test]
+    fn a_level_the_profile_requires_stands_over_a_preference_and_is_never_approximated() {
+        let only = entry(constraints(128_000, true), 100);
+        let router = Router::new(ModelRegistry::new(vec![only]));
+        let required = |level| InferenceIntent {
+            desired_reasoning: Some(ReasoningIntensity::High),
+            ..intent(InferenceRequirements {
+                desired_reasoning: Some(level),
+                ..Default::default()
+            })
+        };
+        let decision = router
+            .select(
+                RouteDecisionId::generate(),
+                &required(ReasoningIntensity::Medium),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(decision.reasoning_effort, ReasoningIntensity::Medium);
+        assert_eq!(decision.reasoning_asked, None, "no preference shaped it");
+        let error = router
+            .select(
+                RouteDecisionId::generate(),
+                &required(ReasoningIntensity::Max),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, RoutingError::NoCandidate { exclusions }
+                if exclusions[0].reason.contains("reasoning level Max")),
+            "{error}"
+        );
+    }
+
+    // A deployment advertising no level at all is excluded under a
+    // preference as without one: there is nothing to approximate to.
+    #[test]
+    fn a_deployment_advertising_no_level_is_excluded_under_a_preference_too() {
+        let none = entry(
+            ModelConstraints {
+                supported_reasoning: Vec::new(),
+                ..constraints(128_000, true)
+            },
+            100,
+        );
+        let router = Router::new(ModelRegistry::new(vec![none]));
+        let error = router
+            .select(
+                RouteDecisionId::generate(),
+                &preferring(ReasoningIntensity::Medium),
+                &demand(100, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, RoutingError::NoCandidate { exclusions }
+                if exclusions[0].reason.contains("advertises no reasoning level")),
+            "{error}"
+        );
     }
 
     #[test]

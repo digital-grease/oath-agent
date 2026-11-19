@@ -759,6 +759,44 @@ impl Shell {
                                 });
                                 continue;
                             }
+                            Some(":reasoning") if rest.is_empty() => {
+                                // The level the session's turns prefer, read
+                                // from a snapshot as `:status` reads it: an
+                                // attach that replays nothing.
+                                quiet_caught_up += 1;
+                                let client = Arc::clone(&self.client);
+                                let said = said_tx.clone();
+                                tokio::spawn(async move {
+                                    let lines = reasoning_now(&client, session_id).await;
+                                    let _ = said.send(lines).await;
+                                });
+                                continue;
+                            }
+                            Some(":reasoning") => {
+                                // `default` returns the session to the
+                                // host's level; a word that names no level
+                                // sends nothing.
+                                let level = match reasoning_named(rest) {
+                                    Ok(level) => level,
+                                    Err(said) => {
+                                        renderer.line(&said);
+                                        continue;
+                                    }
+                                };
+                                let request = Request::SessionSetReasoning(
+                                    oath_protocol::command::SessionSetReasoningParams {
+                                        session_id,
+                                        level,
+                                    },
+                                );
+                                let client = Arc::clone(&self.client);
+                                let said = said_tx.clone();
+                                tokio::spawn(async move {
+                                    let lines = session_act(&client, request).await;
+                                    let _ = said.send(lines).await;
+                                });
+                                continue;
+                            }
                             Some(name @ (":pause" | ":pin" | ":unpin")) => {
                                 let request = match name {
                                     ":pause" => Request::SessionPause(
@@ -1968,8 +2006,46 @@ async fn pinnable_models(client: &Client, session_id: SessionId) -> Vec<String> 
     }
 }
 
-/// `:pause`, `:pin <model>` and `:unpin`: the person's act on their
-/// session, and what came of it; the session's frames say the rest.
+/// The level `:reasoning <word>` names: one by its word, in either case, or
+/// `default`, none, for the host's; otherwise what the shell says instead of
+/// sending anything.
+fn reasoning_named(word: &str) -> Result<Option<oath_protocol::dto::ReasoningEffort>, String> {
+    if word.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    oath_core::inference::ReasoningIntensity::named(word)
+        .map(|level| Some(level.into()))
+        .ok_or_else(|| {
+            format!(
+                "({} is no reasoning level: off, minimal, low, medium, high, xhigh, max, or \
+                 default for the host's; nothing was sent)",
+                oath_core::text::reveal(word)
+            )
+        })
+}
+
+/// `:reasoning`'s lines with no level named: the level the session's
+/// turns prefer, from a snapshot an attach gives with no cursor, as
+/// `:status`'s is.
+async fn reasoning_now(client: &Client, session_id: SessionId) -> Vec<String> {
+    match client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+    {
+        Ok(Response::SessionAttach(result)) => {
+            crate::render::reasoning_lines(result.snapshot.reasoning.as_ref())
+        }
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not read: {})", said_by_host(&error))],
+    }
+}
+
+/// `:pause`, `:pin <model>`, `:unpin` and `:reasoning <level>`: the
+/// person's act on their session, and what came of it; the session's
+/// frames say the rest.
 async fn session_act(client: &Client, request: Request) -> Vec<String> {
     let what = request.method().as_str();
     match client.call(request).await {
@@ -1982,6 +2058,7 @@ async fn session_act(client: &Client, request: Request) -> Vec<String> {
         Ok(Response::SessionUnpinRoute(_)) => {
             vec!["(unpinned: routing chooses again)".to_owned()]
         }
+        Ok(Response::SessionSetReasoning(result)) => crate::render::reasoning_set_lines(&result),
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("({what} refused: {})", said_by_host(&error))],
     }
@@ -2766,6 +2843,166 @@ mod tests {
         Ok(Response::ModelList(
             oath_protocol::command::ModelListResult { models },
         ))
+    }
+
+    /// What the line shell prints for `typed`, read until `until`, against
+    /// a host whose snapshot's reasoning is `now` and which answers a level
+    /// set with `set`.
+    async fn reasoning_prints(
+        typed: &str,
+        now: Option<oath_protocol::dto::ReasoningSummary>,
+        set: oath_protocol::command::SessionSetReasoningResult,
+        until: &str,
+    ) -> Vec<String> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut snapshot = crate::test_host::snapshot();
+        snapshot.reasoning = now;
+        let (_host, client, events) = crate::test_host::serve(move |method| match method {
+            oath_protocol::Method::SessionAttach => {
+                Some(crate::test_host::attached(snapshot.clone()))
+            }
+            oath_protocol::Method::SessionSetReasoning => {
+                Some(Ok(Response::SessionSetReasoning(set.clone())))
+            }
+            _ => None,
+        })
+        .await;
+        let (mut keyboard, input) = tokio::io::duplex(1024);
+        let (written, mut printed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shell = Shell::new(client, crate::test_host::SESSION.parse().unwrap());
+        let running = tokio::spawn(async move {
+            let mut renderer = crate::render::LineRenderer::new(Written(written));
+            shell.run(events, input, &mut renderer, None).await
+        });
+        keyboard
+            .write_all(format!("{typed}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut printed = String::new();
+        while !printed.contains(until) {
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(30), printed_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{until:?} was not printed:\n{printed}"))
+                .expect("the shell is still running");
+            printed.push_str(&String::from_utf8(bytes).unwrap());
+        }
+        drop(keyboard);
+        running.await.unwrap().unwrap();
+        printed.lines().map(str::to_owned).collect()
+    }
+
+    fn own(level: oath_protocol::dto::ReasoningEffort) -> oath_protocol::dto::ReasoningSummary {
+        oath_protocol::dto::ReasoningSummary {
+            level,
+            source: oath_protocol::dto::ReasoningSource::Session,
+            set_by: Some(oath_core::principal::LOCAL_USER),
+            set_at: Some(oath_core::time::Timestamp::UNIX_EPOCH),
+        }
+    }
+
+    // A level is named by its word in either case, `default` names the host's,
+    // and any other word is no level.
+    #[test]
+    fn a_reasoning_level_is_its_word_in_either_case_or_default_and_nothing_else() {
+        use oath_protocol::dto::ReasoningEffort;
+        assert_eq!(reasoning_named("high"), Ok(Some(ReasoningEffort::High)));
+        assert_eq!(reasoning_named("XHIGH"), Ok(Some(ReasoningEffort::Xhigh)));
+        assert_eq!(reasoning_named("Off"), Ok(Some(ReasoningEffort::Off)));
+        assert_eq!(reasoning_named("default"), Ok(None));
+        assert_eq!(reasoning_named("DEFAULT"), Ok(None));
+        for nothing in ["med", "none", "hi", "\u{1b}[2J"] {
+            let said = reasoning_named(nothing).unwrap_err();
+            assert!(said.contains("nothing was sent"), "{said}");
+            assert!(!said.contains('\u{1b}'), "{said}");
+        }
+    }
+
+    // `:reasoning <level>` sets the session's level and says what it now is,
+    // from the next model call; `:effort` is another spelling of it; the same
+    // level again says so.
+    #[tokio::test]
+    async fn reasoning_with_a_level_sets_it_and_says_what_the_session_now_prefers() {
+        use oath_protocol::command::SessionSetReasoningResult;
+        use oath_protocol::dto::ReasoningEffort;
+        let printed = reasoning_prints(
+            ":reasoning high",
+            None,
+            SessionSetReasoningResult {
+                reasoning: Some(own(ReasoningEffort::High)),
+                changed: true,
+            },
+            "(reasoning:",
+        )
+        .await;
+        assert!(
+            printed
+                .iter()
+                .any(|line| line == "(reasoning: high, this session's, from the next model call)"),
+            "{printed:?}"
+        );
+        let printed = reasoning_prints(
+            ":effort low",
+            None,
+            SessionSetReasoningResult {
+                reasoning: Some(own(ReasoningEffort::Low)),
+                changed: false,
+            },
+            "(reasoning was",
+        )
+        .await;
+        assert!(
+            printed
+                .iter()
+                .any(|line| line == "(reasoning was already low, this session's)"),
+            "{printed:?}"
+        );
+    }
+
+    // `:reasoning` alone reads the level the session's turns prefer from its
+    // snapshot, and says how to change it; a word naming no level sends
+    // nothing.
+    #[tokio::test]
+    async fn reasoning_alone_says_the_level_now_and_a_word_naming_none_sends_nothing() {
+        use oath_protocol::command::SessionSetReasoningResult;
+        use oath_protocol::dto::{ReasoningEffort, ReasoningSummary};
+        let unused = SessionSetReasoningResult {
+            reasoning: None,
+            changed: true,
+        };
+        let printed = reasoning_prints(
+            ":reasoning",
+            ReasoningSummary::in_effect(
+                None,
+                Some(oath_core::inference::ReasoningIntensity::Medium),
+            ),
+            unused.clone(),
+            "`:reasoning default`",
+        )
+        .await;
+        assert!(
+            printed
+                .iter()
+                .any(|line| line.contains("Reasoning: medium, the host's default.")),
+            "{printed:?}"
+        );
+        let printed = reasoning_prints(
+            ":effort",
+            Some(own(ReasoningEffort::Max)),
+            unused.clone(),
+            "`:reasoning default`",
+        )
+        .await;
+        assert!(
+            printed
+                .iter()
+                .any(|line| line.contains("Reasoning: max, this session's.")),
+            "{printed:?}"
+        );
+        let printed = reasoning_prints(":reasoning medum", None, unused, "nothing was sent").await;
+        assert!(
+            !printed.iter().any(|line| line.starts_with("(reasoning")),
+            "{printed:?}"
+        );
     }
 
     // `:pin` with no model named lists the models the host's `model.list` gives

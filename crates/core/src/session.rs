@@ -117,6 +117,11 @@ pub struct Session {
     pub updated_at: Timestamp,
     /// A person's pin of the session's routing, if any.
     pub route_pin: Option<RoutePin>,
+    /// The reasoning level a person set for the session's turns, if any;
+    /// without one, the host's default. Absent from every record written before
+    /// it existed.
+    #[serde(default)]
+    pub reasoning: Option<SessionReasoning>,
     /// The status an archived session was archived from, which an unarchive
     /// restores, since `ARCHIVED` overwrites it. Present exactly while the
     /// session is `ARCHIVED`, and absent from every record written.
@@ -355,6 +360,22 @@ pub struct RoutePin {
     /// The model's configured name, or the provider kind's configuration
     /// name.
     pub target: String,
+    /// Who set it.
+    pub principal_id: PrincipalId,
+    /// When.
+    pub set_at: Timestamp,
+}
+
+/// The reasoning level a person set for a session's turns: a preference, never
+/// a requirement. Each route decision asks the chosen deployment for it where
+/// it offers it and for the nearest level it offers otherwise
+/// ([`crate::inference::ModelConstraints::nearest_reasoning`]), and the
+/// decision records both. It never changes which deployment is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionReasoning {
+    /// The level.
+    pub level: crate::inference::ReasoningIntensity,
     /// Who set it.
     pub principal_id: PrincipalId,
     /// When.
@@ -1027,6 +1048,7 @@ mod tests {
             created_at: Timestamp::UNIX_EPOCH,
             updated_at: Timestamp::UNIX_EPOCH,
             route_pin: None,
+            reasoning: None,
             archived_from: None,
             version: 1,
         };

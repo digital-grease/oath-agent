@@ -221,7 +221,7 @@ const ROUTE_ENTITY: &str = "route decision";
 const ROUTE_COLUMNS: &str = "id, inference_intent_id, selected_model_id, \
                              selected_deployment_id, selected_credential_binding_id, \
                              candidate_scores, exclusions, reasoning_effort, route_lease_id, \
-                             policy_version, created_at, fallback_step";
+                             policy_version, created_at, fallback_step, reasoning_asked";
 
 /// Insert a route decision.
 ///
@@ -238,8 +238,8 @@ pub(crate) fn insert_route(tx: &Transaction<'_>, route: &RouteDecision) -> Store
                                       selected_deployment_id, selected_credential_binding_id,
                                       candidate_scores, exclusions, reasoning_effort,
                                       route_lease_id, policy_version, created_at,
-                                      fallback_step)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                      fallback_step, reasoning_asked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             route.id.to_string(),
             route.inference_intent_id.to_string(),
@@ -256,6 +256,7 @@ pub(crate) fn insert_route(tx: &Transaction<'_>, route: &RouteDecision) -> Store
             route.policy_version.as_str(),
             route.created_at.to_rfc3339(),
             route.fallback_step.map(|s| enum_to_sql(&s)).transpose()?,
+            route.reasoning_asked.map(|l| enum_to_sql(&l)).transpose()?,
         ],
     );
     match result {
@@ -323,6 +324,9 @@ fn route_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RouteDecision> {
         created_at: timestamp_from_sql(ROUTE_TABLE, "created_at", &column::<String>(row, 10)?)?,
         fallback_step: opt_text(row, 11)?
             .map(|raw| enum_from_sql(ROUTE_TABLE, "fallback_step", &raw))
+            .transpose()?,
+        reasoning_asked: opt_text(row, 12)?
+            .map(|raw| enum_from_sql(ROUTE_TABLE, "reasoning_asked", &raw))
             .transpose()?,
     })
 }

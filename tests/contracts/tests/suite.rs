@@ -142,6 +142,50 @@ async fn a_server_that_answers_text_alone_is_found_without_what_it_lacks() {
     }
 }
 
+// A model that reasons is asked `OFF` as a turn asks it, `none`, once a level
+// above it answered, and one that cannot turn its reasoning off is found
+// without `OFF`, every other check passing, since none of them says anything of
+// reasoning; a model that answers no level above `OFF` is asked it saying
+// nothing, and keeps it (the text-only server above).
+#[tokio::test]
+async fn a_model_that_cannot_stop_reasoning_is_found_without_off_and_passes_the_rest() {
+    for wire in [Wire::Responses, Wire::ResponsesPlan] {
+        let server = Server::start(wire, Behaviour::CannotStopReasoning).await;
+        let report = probe::run(probing(wire, &server.url).as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
+        let reasoning = finding(&report.findings, capability::REASONING);
+        let found: Vec<String> = serde_json::from_value(reasoning.discovered.clone()).unwrap();
+        assert!(!found.contains(&"OFF".to_owned()), "{wire:?}: {found:?}");
+        assert!(found.contains(&"LOW".to_owned()), "{wire:?}: {found:?}");
+        let failed: Vec<&str> = report
+            .checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert!(
+            failed.iter().any(|name| name.starts_with("reasoning.off.")),
+            "{wire:?}: {failed:?}"
+        );
+        assert!(
+            failed.iter().all(|name| name.starts_with("reasoning.")),
+            "{wire:?}: only reasoning checks fail: {failed:?}"
+        );
+        let asked: Vec<Option<Value>> = server
+            .requests()
+            .iter()
+            .map(|received| received.body.pointer("/reasoning/effort").cloned())
+            .collect();
+        assert!(asked.contains(&Some(json!("none"))), "{wire:?}: {asked:?}");
+        assert_eq!(
+            asked.first(),
+            Some(&None),
+            "{wire:?}: the basic check says nothing of reasoning"
+        );
+    }
+}
+
 // Structured output is verified only on every one of several identical
 // requests; one lucky answer is discovered, not verified.
 #[tokio::test]

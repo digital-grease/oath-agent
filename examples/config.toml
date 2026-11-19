@@ -94,6 +94,11 @@ bell = false
 # A turn whose steps change nothing this many times in a row has stopped
 # getting anywhere, and is stopped.
 max_iterations_without_progress = 8
+# How hard a turn asks its model to think: off, minimal, low, medium, high,
+# xhigh or max. A model without the level is asked for the nearest one it
+# has. `:reasoning` in the shell, or `oath session reasoning`, sets one
+# session's own over it.
+reasoning = "medium"
 
 [undo]
 # A restore point before each turn's work, so `oath session undo` can put a

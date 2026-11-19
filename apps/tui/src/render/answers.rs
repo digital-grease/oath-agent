@@ -272,6 +272,10 @@ pub fn status_lines(snapshot: &SessionSnapshot) -> Vec<String> {
         lines.push("pinned    yes; `:unpin` lets routing choose again".to_owned());
     }
     lines.push(format!(
+        "reasoning {}",
+        reasoning_words(snapshot.reasoning.as_ref())
+    ));
+    lines.push(format!(
         "waiting   {} approval(s), {} question(s), {} sign-in(s)",
         snapshot.pending_approvals.len(),
         snapshot.pending_questions.len(),
@@ -288,6 +292,47 @@ pub fn status_lines(snapshot: &SessionSnapshot) -> Vec<String> {
 
 /// What `:pin` prints with no model named: each model the host lists as
 /// one a pin can route to (`model.list`), one a line, its name beside its
+/// The reasoning level a session's turns prefer and where it comes from,
+/// in words: `high, this session's` or `medium, the host's default`.
+#[must_use]
+pub fn reasoning_words(reasoning: Option<&oath_protocol::dto::ReasoningSummary>) -> String {
+    use oath_protocol::dto::ReasoningSource;
+    match reasoning {
+        Some(shown) => match shown.source {
+            ReasoningSource::Session => format!("{}, this session's", shown.level.word()),
+            ReasoningSource::Host => format!("{}, the host's default", shown.level.word()),
+        },
+        None => "the least each model offers".to_owned(),
+    }
+}
+
+/// `:reasoning`'s lines with no level named: the level the session's turns
+/// prefer, where it comes from, and how to change it.
+#[must_use]
+pub fn reasoning_lines(reasoning: Option<&oath_protocol::dto::ReasoningSummary>) -> Vec<String> {
+    vec![
+        format!("Reasoning: {}.", reasoning_words(reasoning)),
+        "A model without the level is asked for the nearest one it offers.".to_owned(),
+        "`:reasoning <off|minimal|low|medium|high|xhigh|max>` sets it for this session; \
+         `:reasoning default` returns it to the host's"
+            .to_owned(),
+    ]
+}
+
+/// What came of `:reasoning <level>`: the level the session's turns now
+/// prefer, from their next model call.
+#[must_use]
+pub fn reasoning_set_lines(
+    result: &oath_protocol::command::SessionSetReasoningResult,
+) -> Vec<String> {
+    let words = reasoning_words(result.reasoning.as_ref());
+    vec![if result.changed {
+        format!("(reasoning: {words}, from the next model call)")
+    } else {
+        format!("(reasoning was already {words})")
+    }]
+}
+
 /// family and version, the one the session is pinned to now marked;
 /// a pin to a model the host does not list, or to a provider, said
 /// beneath; and how to pin one. `pinned` is the snapshot's pin, `None`

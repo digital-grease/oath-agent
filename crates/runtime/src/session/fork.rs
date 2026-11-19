@@ -35,7 +35,9 @@ use oath_cognition::context::FragmentSource;
 use oath_core::agent::{AgentInstance, AgentLineage, AgentStatus};
 use oath_core::checkpoint::LedgerCursor;
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
-use oath_core::event::{DomainEvent, NewEvent, SessionRoutePinned, StreamRef, TaskCreated};
+use oath_core::event::{
+    DomainEvent, NewEvent, SessionReasoningSet, SessionRoutePinned, StreamRef, TaskCreated,
+};
 use oath_core::ids::{AgentId, CheckpointId, PrincipalId, SessionId, TaskId};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, TurnStatus};
 use oath_core::task::{ContractConstraint, Task, TaskState};
@@ -393,6 +395,7 @@ impl InProcessSessionRuntime {
             version: 1,
             // Set by its own event below, as a pin is.
             route_pin: None,
+            reasoning: None,
             archived_from: None,
         };
         // A root's budget from this host's configuration, as any new
@@ -536,6 +539,24 @@ impl InProcessSessionRuntime {
                 vec![StateMutation::SetSessionRoutePin {
                     session_id,
                     pin: Some(Box::new(pin.clone())),
+                }],
+            ));
+        }
+        // The person's reasoning level, copied as the pin is, who set it and
+        // when kept: the fork's turns think as its parent's would.
+        if let Some(reasoning) = parent.reasoning {
+            batch.push((
+                event(
+                    StreamRef::session(session_id),
+                    DomainEvent::SessionReasoningSet(SessionReasoningSet {
+                        session_id,
+                        level: Some(reasoning.level),
+                        set_by: reasoning.principal_id,
+                    }),
+                ),
+                vec![StateMutation::SetSessionReasoning {
+                    session_id,
+                    reasoning: Some(reasoning),
                 }],
             ));
         }

@@ -104,6 +104,17 @@
       ],
       "default": null
     },
+    "reasoning": {
+      "description": "The reasoning level the session's next route decision prefers and where it\ncomes; absent where the host has no default and the session no level, and\nfrom a snapshot of a build before it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReasoningSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "unknown_operations": {
       "description": "The session's operations whose outcome is `UNKNOWN` and that no person has\nresolved, oldest first: what a client settles with `operation.resolve`.",
       "type": "array",
@@ -1439,6 +1450,101 @@
             "kind",
             "provider"
           ]
+        }
+      ]
+    },
+    "ReasoningSummary": {
+      "description": "The reasoning level a session's turns prefer, as a client is shown it: met\nexactly where the deployment a turn is routed to offers it, and otherwise by\nthe nearest level it offers.",
+      "type": "object",
+      "properties": {
+        "level": {
+          "description": "The level.",
+          "$ref": "#/$defs/ReasoningEffort"
+        },
+        "source": {
+          "description": "Where it comes from.",
+          "$ref": "#/$defs/ReasoningSource"
+        },
+        "set_by": {
+          "description": "Who set it, for a session's own.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "set_at": {
+          "description": "When, for a session's own.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "level",
+        "source"
+      ]
+    },
+    "ReasoningEffort": {
+      "description": "How much reasoning a route asked for, or a session's turns prefer, as\nthe wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Not carried by\nany event this build exposes; a session's snapshot carries it\n([`ReasoningSummary`]), and `session.set_reasoning` takes it.",
+      "oneOf": [
+        {
+          "description": "None.",
+          "type": "string",
+          "const": "OFF"
+        },
+        {
+          "description": "The least the model offers.",
+          "type": "string",
+          "const": "MINIMAL"
+        },
+        {
+          "description": "Low.",
+          "type": "string",
+          "const": "LOW"
+        },
+        {
+          "description": "Medium.",
+          "type": "string",
+          "const": "MEDIUM"
+        },
+        {
+          "description": "High.",
+          "type": "string",
+          "const": "HIGH"
+        },
+        {
+          "description": "Higher than high.",
+          "type": "string",
+          "const": "XHIGH"
+        },
+        {
+          "description": "The most the model offers.",
+          "type": "string",
+          "const": "MAX"
+        }
+      ]
+    },
+    "ReasoningSource": {
+      "description": "Where a session's reasoning level comes. Closed.",
+      "oneOf": [
+        {
+          "description": "A person set it for the session.",
+          "type": "string",
+          "const": "SESSION"
+        },
+        {
+          "description": "The host's default, `[turn] reasoning` in `config.toml`.",
+          "type": "string",
+          "const": "HOST"
         }
       ]
     },

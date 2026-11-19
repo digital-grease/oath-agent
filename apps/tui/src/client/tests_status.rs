@@ -46,6 +46,7 @@ fn snapshot() -> oath_protocol::dto::SessionSnapshot {
             provider: oath_protocol::dto::RouteProvider::OpenaiCompatible,
         }),
         route_pin: None,
+        reasoning: None,
         unknown_operations: Vec::new(),
         processes: Vec::new(),
         pending_questions: Vec::new(),

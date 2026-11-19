@@ -168,6 +168,12 @@ pub enum Behaviour {
     /// wire's own form of an empty answer: as a plan route was seen to answer
     /// while it answered the rest.
     NothingWithATool,
+    /// As a capable deployment whose model reasons and cannot turn its
+    /// reasoning off: a request for the effort `none` is refused, as OpenAI
+    /// refuses it of a model without that level, and every other answered. Only
+    /// the Responses API has the value; on another wire it is a capable
+    /// deployment.
+    CannotStopReasoning,
 }
 
 /// A request a server received.
@@ -268,6 +274,20 @@ impl Server {
                             (200, Reply::Nothing.in_wire(wire.format()))
                         }
                         Behaviour::NothingWithATool => (200, answer(wire, &body)),
+                        Behaviour::CannotStopReasoning
+                            if body.pointer("/reasoning/effort") == Some(&json!("none")) =>
+                        {
+                            (
+                                400,
+                                json!({ "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "unsupported_value",
+                                    "message": "Unsupported value: 'none' is not supported with this model.",
+                                    "param": "reasoning.effort",
+                                }}),
+                            )
+                        }
+                        Behaviour::CannotStopReasoning => (200, answer(wire, &body)),
                         Behaviour::TextOnly => match unknown_parameter(wire, &body) {
                             Some(parameter) => (
                                 400,

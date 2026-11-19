@@ -127,6 +127,10 @@ pub enum Method {
     /// Remove a session's pin: the person's act.
     #[serde(rename = "session.unpin_route")]
     SessionUnpinRoute,
+    /// Set the reasoning level a session's turns prefer, or return it to
+    /// the host's default: the person's act.
+    #[serde(rename = "session.set_reasoning")]
+    SessionSetReasoning,
 
     /// Answer a pending approval.
     #[serde(rename = "approval.resolve")]
@@ -335,6 +339,7 @@ impl Method {
             Self::SessionClose => "session.close",
             Self::SessionPinRoute => "session.pin_route",
             Self::SessionUnpinRoute => "session.unpin_route",
+            Self::SessionSetReasoning => "session.set_reasoning",
             Self::ApprovalResolve => "approval.resolve",
             Self::QuestionAnswer => "question.answer",
             Self::TaskInspect => "task.inspect",
@@ -403,6 +408,7 @@ impl Method {
             Self::SessionClose,
             Self::SessionPinRoute,
             Self::SessionUnpinRoute,
+            Self::SessionSetReasoning,
             Self::ApprovalResolve,
             Self::QuestionAnswer,
             Self::TaskInspect,
@@ -494,6 +500,7 @@ impl Method {
                 | Self::SessionClose
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
+                | Self::SessionSetReasoning
                 | Self::MemoryRemember
                 | Self::MemoryForget
                 | Self::MemoryPin
@@ -2030,6 +2037,31 @@ pub struct SessionUnpinRouteResult {
     pub unpinned: Option<RoutePinSummary>,
 }
 
+/// Parameters for [`Method::SessionSetReasoning`].
+///
+/// Who sets it is the connection's identified principal, and only for a session
+/// of theirs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSetReasoningParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// The level its turns prefer from the next route decision; none to
+    /// return to the host's default.
+    #[serde(default)]
+    pub level: Option<crate::dto::ReasoningEffort>,
+}
+
+/// Result of [`Method::SessionSetReasoning`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSetReasoningResult {
+    /// The level the session's turns now prefer and where it comes from;
+    /// none where the host has no default and the session no level.
+    pub reasoning: Option<crate::dto::ReasoningSummary>,
+    /// Whether this changed it: false when the session already had it,
+    /// which records nothing.
+    pub changed: bool,
+}
+
 /// Parameters for [`Method::MemoryRemember`].
 ///
 /// Who remembers is the connection's identified principal. The project a
@@ -2830,6 +2862,9 @@ pub enum Request {
     /// See [`SessionUnpinRouteParams`].
     #[serde(rename = "session.unpin_route")]
     SessionUnpinRoute(SessionUnpinRouteParams),
+    /// See [`SessionSetReasoningParams`].
+    #[serde(rename = "session.set_reasoning")]
+    SessionSetReasoning(SessionSetReasoningParams),
     /// See [`MemoryRememberParams`].
     #[serde(rename = "memory.remember")]
     MemoryRemember(MemoryRememberParams),
@@ -2936,6 +2971,7 @@ impl Request {
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
+            Self::SessionSetReasoning(_) => Method::SessionSetReasoning,
             Self::MemoryRemember(_) => Method::MemoryRemember,
             Self::MemoryForget(_) => Method::MemoryForget,
             Self::MemoryPin(_) => Method::MemoryPin,
@@ -3004,6 +3040,9 @@ impl Request {
                 | Self::SessionUndo(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
+                // The level a session's turns prefer is its person's to
+                // set, as its pin is.
+                | Self::SessionSetReasoning(_)
                 | Self::MemoryRemember(_)
                 | Self::MemoryForget(_)
                 | Self::MemoryPin(_)
@@ -3159,6 +3198,9 @@ pub enum Response {
     /// See [`SessionUnpinRouteResult`].
     #[serde(rename = "session.unpin_route")]
     SessionUnpinRoute(SessionUnpinRouteResult),
+    /// See [`SessionSetReasoningResult`].
+    #[serde(rename = "session.set_reasoning")]
+    SessionSetReasoning(SessionSetReasoningResult),
     /// See [`MemoryActResult`].
     #[serde(rename = "memory.remember")]
     MemoryRemember(MemoryActResult),
@@ -3265,6 +3307,7 @@ impl Response {
             Self::SessionClose(_) => Method::SessionClose,
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
+            Self::SessionSetReasoning(_) => Method::SessionSetReasoning,
             Self::MemoryRemember(_) => Method::MemoryRemember,
             Self::MemoryForget => Method::MemoryForget,
             Self::MemoryPin => Method::MemoryPin,

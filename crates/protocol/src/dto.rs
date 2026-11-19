@@ -952,6 +952,11 @@ pub struct SessionSnapshot {
     /// The person's pin of the session's routing, if there is one.
     #[serde(default)]
     pub route_pin: Option<RoutePinSummary>,
+    /// The reasoning level the session's next route decision prefers and
+    /// where it comes; absent where the host has no default and the session no
+    /// level, and from a snapshot of a build before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningSummary>,
     /// The session's operations whose outcome is `UNKNOWN` and that no person
     /// has resolved, oldest first: what a client settles with
     /// `operation.resolve`.
@@ -1080,6 +1085,59 @@ impl RouteTarget {
             ),
         }
     }
+}
+
+/// The reasoning level a session's turns prefer, as a client is shown it: met
+/// exactly where the deployment a turn is routed to offers it, and otherwise by
+/// the nearest level it offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReasoningSummary {
+    /// The level.
+    pub level: ReasoningEffort,
+    /// Where it comes from.
+    pub source: ReasoningSource,
+    /// Who set it, for a session's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_by: Option<PrincipalId>,
+    /// When, for a session's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<Timestamp>,
+}
+
+impl ReasoningSummary {
+    /// The level in effect for a session whose own is `own`, on a host
+    /// whose default is `default`: the session's where a person set one,
+    /// the host's otherwise, none with neither.
+    #[must_use]
+    pub fn in_effect(
+        own: Option<&oath_core::session::SessionReasoning>,
+        default: Option<oath_core::inference::ReasoningIntensity>,
+    ) -> Option<Self> {
+        match own {
+            Some(own) => Some(Self {
+                level: own.level.into(),
+                source: ReasoningSource::Session,
+                set_by: Some(own.principal_id),
+                set_at: Some(own.set_at),
+            }),
+            None => default.map(|level| Self {
+                level: level.into(),
+                source: ReasoningSource::Host,
+                set_by: None,
+                set_at: None,
+            }),
+        }
+    }
+}
+
+/// Where a session's reasoning level comes. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReasoningSource {
+    /// A person set it for the session.
+    Session,
+    /// The host's default, `[turn] reasoning` in `config.toml`.
+    Host,
 }
 
 /// A person's pin of a session's routing, as a client is shown it.
@@ -2796,6 +2854,7 @@ mod tests {
             updated_at: Timestamp::UNIX_EPOCH,
             version: 7,
             route_pin: None,
+            reasoning: None,
         }
     }
 
@@ -2908,6 +2967,7 @@ mod tests {
             changesets: Vec::new(),
             route: None,
             route_pin: None,
+            reasoning: None,
             unknown_operations: Vec::new(),
             processes: Vec::new(),
             pending_questions: Vec::new(),
@@ -2944,6 +3004,7 @@ mod tests {
             changesets: Vec::new(),
             route: None,
             route_pin: None,
+            reasoning: None,
             unknown_operations: Vec::new(),
             processes: Vec::new(),
             pending_questions: Vec::new(),
@@ -3334,6 +3395,7 @@ mod tests {
             changesets: Vec::new(),
             route: None,
             route_pin: None,
+            reasoning: None,
             unknown_operations: Vec::new(),
             processes: Vec::new(),
             pending_questions: Vec::new(),
@@ -3372,6 +3434,7 @@ mod tests {
             changesets: Vec::new(),
             route: None,
             route_pin: None,
+            reasoning: None,
             unknown_operations: Vec::new(),
             processes: Vec::new(),
             pending_questions: Vec::new(),
@@ -4425,12 +4488,12 @@ impl From<oath_core::inference::StructuredOutputMechanism> for StructuredOutputM
     }
 }
 
-/// How much reasoning a route asked for, as the wire describes it.
+/// How much reasoning a route asked for, or a session's turns prefer, as
+/// the wire describes it.
 ///
 /// A deliberate copy, for the reason given on [`SessionState`]. Not carried by
-/// any event this build exposes; published so that the vocabulary a route
-/// decision would cross with is decided here rather than at the moment one is
-/// first exposed.
+/// any event this build exposes; a session's snapshot carries it
+/// ([`ReasoningSummary`]), and `session.set_reasoning` takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReasoningEffort {
@@ -4448,6 +4511,29 @@ pub enum ReasoningEffort {
     Xhigh,
     /// The most the model offers.
     Max,
+}
+
+impl ReasoningEffort {
+    /// Its name as a person types it: `medium`.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        oath_core::inference::ReasoningIntensity::from(self).word()
+    }
+}
+
+impl From<ReasoningEffort> for oath_core::inference::ReasoningIntensity {
+    fn from(level: ReasoningEffort) -> Self {
+        use ReasoningEffort as E;
+        match level {
+            E::Off => Self::Off,
+            E::Minimal => Self::Minimal,
+            E::Low => Self::Low,
+            E::Medium => Self::Medium,
+            E::High => Self::High,
+            E::Xhigh => Self::Xhigh,
+            E::Max => Self::Max,
+        }
+    }
 }
 
 impl From<oath_core::inference::ReasoningIntensity> for ReasoningEffort {
@@ -4931,6 +5017,8 @@ pub struct Vocabularies {
     pub turn_outcome: TurnOutcome,
     /// See [`ReasoningEffort`].
     pub reasoning_effort: ReasoningEffort,
+    /// See [`ReasoningSource`].
+    pub reasoning_source: ReasoningSource,
     /// See [`StructuredOutputMechanism`].
     pub structured_output_mechanism: StructuredOutputMechanism,
     /// See [`crate::event_name::PublicEvent`].

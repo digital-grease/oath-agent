@@ -407,6 +407,14 @@ pub enum StateMutation {
         /// The pin, or none.
         pin: Option<Box<oath_core::session::RoutePin>>,
     },
+    /// Set or clear the reasoning level a person set for a session's turns.
+    /// Commits with `session.reasoning.set`.
+    SetSessionReasoning {
+        /// The session.
+        session_id: oath_core::ids::SessionId,
+        /// The level, who set it and when, or none for the host's default.
+        reasoning: Option<oath_core::session::SessionReasoning>,
+    },
     /// Record a grant the host minted.
     ///
     /// Commits with `capability.grant.issued`. Build both from one
@@ -1993,6 +2001,12 @@ fn apply_mutation(
         }
         StateMutation::SetSessionRoutePin { session_id, pin } => {
             session::set_route_pin(tx, *session_id, pin.as_deref(), now)?;
+        }
+        StateMutation::SetSessionReasoning {
+            session_id,
+            reasoning,
+        } => {
+            session::set_reasoning(tx, *session_id, reasoning.as_ref(), now)?;
         }
         StateMutation::SetProjectionOffset {
             projector,

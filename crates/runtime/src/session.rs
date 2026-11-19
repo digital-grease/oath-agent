@@ -674,6 +674,14 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// The level this host's sessions' turns prefer to reason at where a
+    /// session sets none, `[turn] reasoning`: what a snapshot shows for a
+    /// session with no level of its own. None for a host built without one,
+    /// whose turns ask for the least.
+    fn default_reasoning(&self) -> Option<oath_core::inference::ReasoningIntensity> {
+        None
+    }
+
     /// The instruction files at the root of `session_id`'s folder that are
     /// not followed because no person trusts the folder, by name, the
     /// configured names read as a turn reads them: what its snapshot names
@@ -1329,6 +1337,7 @@ impl InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: self.config.limits,
             limits_from_settings: self.config.limits_from_settings,
+            default_reasoning: self.config.reasoning,
             cancellation,
             approvals: &approvals,
             python: self.python.as_ref(),
@@ -2514,6 +2523,7 @@ impl InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: scope.limits,
             limits_from_settings: false,
+            default_reasoning: self.config.reasoning,
             cancellation,
             approvals: &approvals,
             python: None,
@@ -2919,6 +2929,7 @@ impl InProcessSessionRuntime {
                 system_policy: &self.config.system_policy,
                 limits: self.config.limits,
                 limits_from_settings: self.config.limits_from_settings,
+                default_reasoning: self.config.reasoning,
                 cancellation: cancellation.clone(),
                 approvals: &approvals,
                 python: self.python.as_ref(),
@@ -2969,6 +2980,7 @@ impl InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: scope.limits,
             limits_from_settings: false,
+            default_reasoning: self.config.reasoning,
             cancellation: child_cancel,
             approvals: &approvals,
             python: None,
@@ -5061,6 +5073,10 @@ impl SessionRuntime for InProcessSessionRuntime {
         Some(Self::process_endings(self))
     }
 
+    fn default_reasoning(&self) -> Option<oath_core::inference::ReasoningIntensity> {
+        self.config.reasoning
+    }
+
     fn pending_sign_ins(&self, session_id: SessionId) -> RuntimeResult<Vec<PendingSignIn>> {
         Self::pending_sign_ins(self, session_id)
     }
@@ -6568,6 +6584,7 @@ impl InProcessSessionRuntime {
             updated_at: now,
             version: 1,
             route_pin: None,
+            reasoning: None,
         };
         // The root's budget: the per-turn limits this host configures and the
         // bounds on its children. Its instance and its task name the same

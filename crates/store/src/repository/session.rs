@@ -27,7 +27,7 @@ const ENTITY: &str = "session";
 const COLUMNS: &str = "id, principal_id, root_agent_id, status, lifecycle, \
                        parent_session_id, fork_event_id, fork_global_seq, current_task_id, \
                        active_worker_id, created_at, updated_at, version, route_pin, \
-                       archived_from";
+                       archived_from, reasoning";
 
 /// Insert a new session.
 ///
@@ -40,8 +40,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
         "INSERT INTO sessions (id, principal_id, root_agent_id, status, lifecycle,
                                parent_session_id, fork_event_id, fork_global_seq,
                                current_task_id, active_worker_id, created_at, updated_at,
-                               version, route_pin, archived_from)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                               version, route_pin, archived_from, reasoning)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             session.id.to_string(),
             session.principal_id.to_string(),
@@ -68,6 +68,11 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
                 .archived_from
                 .as_ref()
                 .map(enum_to_sql)
+                .transpose()?,
+            session
+                .reasoning
+                .as_ref()
+                .map(|reasoning| json_to_sql(TABLE, "reasoning", reasoning))
                 .transpose()?,
         ],
     );
@@ -200,6 +205,41 @@ pub(crate) fn set_route_pin(
         "UPDATE sessions SET route_pin = ?1, updated_at = ?2 WHERE id = ?3",
         params![
             pin.map(|p| json_to_sql(TABLE, "route_pin", p))
+                .transpose()?,
+            now.to_rfc3339(),
+            session_id.to_string(),
+        ],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound {
+            entity: ENTITY,
+            id: session_id.to_string(),
+        })
+    }
+}
+
+/// Set or clear the reasoning level a person set for a session's turns. Commits
+/// with `session.reasoning.set`.
+///
+/// A person's act, as a pin is ([`set_route_pin`]), so it is not
+/// versioned against the runtime's own updates of the session.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::NotFound`] for an unknown session.
+pub(crate) fn set_reasoning(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    reasoning: Option<&oath_core::session::SessionReasoning>,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE sessions SET reasoning = ?1, updated_at = ?2 WHERE id = ?3",
+        params![
+            reasoning
+                .map(|r| json_to_sql(TABLE, "reasoning", r))
                 .transpose()?,
             now.to_rfc3339(),
             session_id.to_string(),
@@ -441,7 +481,7 @@ pub fn list_tolerating(
             continue;
         };
         // A turn's time that cannot be read leaves the record's own.
-        let turned = opt_text(row, 15)
+        let turned = opt_text(row, 16)
             .ok()
             .flatten()
             .and_then(|raw| Timestamp::parse_rfc3339(&raw).ok());
@@ -532,6 +572,9 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Session> {
             .transpose()?,
         archived_from: opt_text(row, 14)?
             .map(|raw| enum_from_sql::<SessionStatus>(TABLE, "archived_from", &raw))
+            .transpose()?,
+        reasoning: opt_text(row, 15)?
+            .map(|raw| json_from_sql(TABLE, "reasoning", &raw))
             .transpose()?,
     })
 }

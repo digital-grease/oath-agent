@@ -88,6 +88,7 @@ Yours and the system's, never a project's. Every key is optional.
 | `[notify] command` | none | a program the daemon runs for each question and each end of a turn of the session's main agent, given `waiting` or `finished`, the session's short id and one line |
 | `[turn] max_model_calls`, `max_tool_calls` | none | the most model calls, and tool calls, one turn makes before it stops, 1 to 1,000,000; without them a turn has no limit on either. A child agent's share is carved from what is left |
 | `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000 |
+| `[turn] reasoning` | `"medium"` | how hard a turn asks its model to think, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; a model without the level is asked for the nearest one it has. A session's own level, set with `:reasoning` or `oath session reasoning`, is used over it |
 | `[undo] enabled` | `true` | a restore point before each turn's work |
 | `[undo] keep_turns`, `keep_days` | `50`, `30` | how many turns, and how many days, of restore points each session keeps |
 | `[undo] keep_bytes`, `keep_present_bytes` | `"2GiB"`, `"4GiB"` | how much of a folder's past versions, and of its present content, restore points keep |
@@ -103,6 +104,14 @@ otherwise Ctrl-C on an empty prompt, `:cancel`, or `oath session cancel`
 stops it. Like `[grants]`, a file
 naming `[turn]` that cannot be read stops every start rather than dropping
 the limits it sets.
+
+A reasoning level is how a model is asked, never which model is chosen:
+`oath session show` and the shell's `:status` say the level a session's
+turns ask for and where it comes from. `off` tells a model that reasons not
+to; one that cannot turn its reasoning off is found by `oath model probe`,
+and is then asked for the least it has. A profile's own `[inference]
+reasoning` is a requirement instead: its agent is routed only to a model
+with that level.
 
 ## `models.toml`
 
@@ -203,7 +212,11 @@ decided as it is.
 ## Profiles, integrations and plugins
 
 - `profiles/<name>.toml`: an agent profile, a role with a capability
-  ceiling and instructions, never a model. `oath profile list` lists them.
+  ceiling and instructions, never a model, and under `[inference]` what it
+  needs of one: `reasoning`, `min_context_tokens`, `min_output_tokens`,
+  `modalities`, `requires_tools`, `requires_structured_output`. A
+  `root.toml` with a higher `version` than the built-in one is the main
+  agent's. `oath profile list` lists them.
 - `themes/<name>.toml`: a theme for the full-screen client, yours or the
   system's, never a project's. `oath theme list` lists them and `oath theme
   check` checks one ([Themes](shell.md#themes)).

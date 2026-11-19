@@ -265,6 +265,12 @@ pub struct RouteSelected {
     pub selected_deployment_id: DeploymentId,
     /// The effort requested.
     pub reasoning_effort: ReasoningIntensity,
+    /// The level a person preferred, where one was, which `reasoning_effort`
+    /// meets exactly or by the nearest level the deployment offers. Absent from
+    /// every decision made before it existed, and from one no preference
+    /// shaped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_asked: Option<ReasoningIntensity>,
 }
 
 /// Final context compilation began, against a known route.
@@ -982,6 +988,22 @@ pub struct SessionRouteUnpinned {
     pub session_id: SessionId,
     /// Who removed it.
     pub unpinned_by: PrincipalId,
+}
+
+/// A person set the reasoning level of a session's turns, or returned it
+/// to the host's default. On the session's stream, attributed to the person;
+/// setting the level a session already has records nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionReasoningSet {
+    /// The session.
+    pub session_id: SessionId,
+    /// The level now set; absent where the session returned to the host's
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<crate::inference::ReasoningIntensity>,
+    /// Who set it.
+    pub set_by: PrincipalId,
 }
 
 /// A person paused a session: `ACTIVE` to `PAUSED`. On the session's stream,
@@ -4230,6 +4252,9 @@ pub enum DomainEvent {
     /// See [`SessionRouteUnpinned`].
     #[serde(rename = "session.route.unpinned")]
     SessionRouteUnpinned(SessionRouteUnpinned),
+    /// See [`SessionReasoningSet`].
+    #[serde(rename = "session.reasoning.set")]
+    SessionReasoningSet(SessionReasoningSet),
     /// See [`SessionPaused`].
     #[serde(rename = "session.paused")]
     SessionPaused(SessionPaused),
@@ -4449,6 +4474,7 @@ impl DomainEvent {
             Self::RouteLeaseEnded(_) => "inference.route.lease.ended",
             Self::SessionRoutePinned(_) => "session.route.pinned",
             Self::SessionRouteUnpinned(_) => "session.route.unpinned",
+            Self::SessionReasoningSet(_) => "session.reasoning.set",
             Self::SessionPaused(_) => "session.paused",
             Self::SessionResumed(_) => "session.resumed",
             Self::SessionArchived(_) => "session.archived",
@@ -4607,6 +4633,7 @@ mod tests {
                 selected_model_id: ModelId::generate(),
                 selected_deployment_id: DeploymentId::generate(),
                 reasoning_effort: ReasoningIntensity::Medium,
+                reasoning_asked: Some(ReasoningIntensity::High),
             }),
             DomainEvent::ContextCompilationStarted(ContextCompilationStarted {
                 context_demand_id: ContextDemandId::generate(),
@@ -5409,6 +5436,11 @@ mod tests {
                 session_id: SessionId::generate(),
                 unpinned_by: crate::principal::LOCAL_USER,
             }),
+            DomainEvent::SessionReasoningSet(SessionReasoningSet {
+                session_id: SessionId::generate(),
+                level: Some(crate::inference::ReasoningIntensity::High),
+                set_by: crate::principal::LOCAL_USER,
+            }),
             DomainEvent::SessionPaused(SessionPaused {
                 session_id: SessionId::generate(),
                 paused_by: crate::principal::LOCAL_USER,
@@ -6064,11 +6096,12 @@ mod tests {
                 DomainEvent::RestorePointsExpired(_) => 152,
                 DomainEvent::TaskContinuationHeld(_) => 153,
                 DomainEvent::StoreRestored(_) => 154,
+                DomainEvent::SessionReasoningSet(_) => 155,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 155);
+        assert_eq!(listed.len(), 156);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -6311,8 +6344,9 @@ mod tests {
         // changed; held sign-in, its decline and the collection; tools accepted
         // and an account changed; restore point taken, closed and expired, and
         // a restore started, completed and rolled back; task held for its
-        // person; restore of the store from a backup.
-        assert_eq!(all_variants().len(), 155);
+        // person; restore of the store from a backup; and a session's reasoning
+        // level.
+        assert_eq!(all_variants().len(), 156);
     }
 
     #[test]
@@ -6523,6 +6557,7 @@ mod tests {
                 "session.question.answered",
                 "session.question.asked",
                 "session.question.withdrawn",
+                "session.reasoning.set",
                 "session.resumed",
                 "session.route.pinned",
                 "session.route.unpinned",

@@ -434,6 +434,7 @@ impl ModelCurator {
                         selected_model_id: route.selected_model_id,
                         selected_deployment_id: route.selected_deployment_id,
                         reasoning_effort: route.reasoning_effort,
+                        reasoning_asked: route.reasoning_asked,
                     }),
                     cause,
                 )
@@ -565,10 +566,12 @@ impl ModelCurator {
             );
 
             // With the cloud denied, the call connects only on this host's
-            // network, as an agent's does.
+            // network, as an agent's does. A model that reasons is told none at
+            // the `OFF` a curator asks for.
             let request =
                 InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort)
-                    .within_this_network(!permissions.cloud);
+                    .within_this_network(!permissions.cloud)
+                    .reasoning_by_default(adapter.constraints().reasons());
             let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
             // How long it took is timed from the slot's grant, as an agent's
             // call is.

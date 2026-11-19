@@ -16,7 +16,8 @@ mod ending;
 mod undo;
 pub use answers::{
     answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
-    model_lines, reach_lines, reach_words, status_lines, usage_lines,
+    model_lines, reach_lines, reach_words, reasoning_lines, reasoning_set_lines, reasoning_words,
+    status_lines, usage_lines,
 };
 pub use calls::{CallOutcome, OUTCOME_HEAD, SUMMARY_VALUE, call_outcome, call_summary};
 pub use ending::{
@@ -1380,6 +1381,7 @@ mod tests {
             changesets: Vec::new(),
             route: None,
             route_pin: None,
+            reasoning: None,
             unknown_operations: vec![oath_protocol::dto::UnknownOperationSummary {
                 operation_id,
                 kind: "exec".to_owned(),
@@ -1662,6 +1664,7 @@ mod tests {
             changesets: Vec::new(),
             route: None,
             route_pin: None,
+            reasoning: None,
             unknown_operations: Vec::new(),
             processes: Vec::new(),
             pending_questions: Vec::new(),
@@ -2358,6 +2361,7 @@ mod tests {
             changesets: Vec::new(),
             route: None,
             route_pin: None,
+            reasoning: None,
             unknown_operations: Vec::new(),
             processes: Vec::new(),
             pending_questions: Vec::new(),

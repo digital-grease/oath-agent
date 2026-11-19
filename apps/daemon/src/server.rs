@@ -414,7 +414,8 @@ impl Daemon {
         // daemon's sessions work in, its own or one an editor opened.
         let authority =
             HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock))
-                .reloading_roots(runtime.roots());
+                .reloading_roots(runtime.roots())
+                .with_default_reasoning(SessionRuntime::default_reasoning(&runtime));
         let daemon = Self::assemble(
             db,
             writer,
@@ -820,7 +821,8 @@ impl Daemon {
         server_name: String,
     ) -> Arc<Self> {
         let authority =
-            HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock));
+            HostAuthority::new(Arc::clone(&db), Arc::clone(&writer), Arc::clone(&clock))
+                .with_default_reasoning(runtime.default_reasoning());
         Self::assemble(
             db,
             writer,
@@ -1518,6 +1520,14 @@ impl Daemon {
                     self.artifacts.as_ref(),
                     session_id,
                 )?;
+                // The host's default level, for a session with none of its
+                // own.
+                if snapshot.reasoning.is_none() {
+                    snapshot.reasoning = oath_protocol::dto::ReasoningSummary::in_effect(
+                        None,
+                        self.runtime.default_reasoning(),
+                    );
+                }
                 // Its calls waiting for a sign-in, read after the cursor as
                 // the rest is.
                 snapshot.pending_sign_ins = self
@@ -2472,6 +2482,7 @@ impl Daemon {
             | Request::PolicyRuleRevoke(_)
             | Request::SessionPinRoute(_)
             | Request::SessionUnpinRoute(_)
+            | Request::SessionSetReasoning(_)
             | Request::OperationResolve(_)
             | Request::InstructionsAccept(_)) => {
                 let answered = match &authority {
@@ -3831,6 +3842,24 @@ pub fn answer_authority_request(
             Ok(Response::SessionUnpinRoute(SessionUnpinRouteResult {
                 unpinned: unpinned.as_ref().map(shown_pin).transpose()?,
             }))
+        }
+
+        // The level a session's turns prefer, the person's to set.
+        Request::SessionSetReasoning(oath_protocol::command::SessionSetReasoningParams {
+            session_id,
+            level,
+        }) => {
+            let by = identified(principal)?;
+            let (own, changed) = authority.set_reasoning(by, session_id, level.map(Into::into))?;
+            Ok(Response::SessionSetReasoning(
+                oath_protocol::command::SessionSetReasoningResult {
+                    reasoning: oath_protocol::dto::ReasoningSummary::in_effect(
+                        own.as_ref(),
+                        authority.default_reasoning(),
+                    ),
+                    changed,
+                },
+            ))
         }
 
         // The person's acceptance of an instruction file an agent of this

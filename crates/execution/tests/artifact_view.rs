@@ -162,6 +162,7 @@ impl Lab {
                         updated_at: now,
                         version: 1,
                         route_pin: None,
+                        reasoning: None,
                     },
                 ))],
             )

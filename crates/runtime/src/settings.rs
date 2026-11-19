@@ -40,6 +40,7 @@
 //! max_model_calls = 200
 //! max_tool_calls = 800
 //! max_iterations_without_progress = 8
+//! reasoning = "medium"
 //! ```
 //!
 //! Each key is a flag's default: the command line's flag overrides it, and
@@ -191,12 +192,20 @@ pub const MAX_KERNELS_BOUND: u32 = 64;
 /// The keys `[notify]` reads.
 pub const NOTIFY_KEYS: &[&str] = &["bell", "command"];
 
-/// The keys `[turn]` reads.
+/// The keys `[turn]` reads (s of 2026-11-13 and, for `reasoning`, 2026-11-18).
 pub const TURN_KEYS: &[&str] = &[
     "max_model_calls",
     "max_tool_calls",
     "max_iterations_without_progress",
+    "reasoning",
 ];
+
+/// The level a turn prefers to reason at where neither `[turn] reasoning`
+/// nor its session sets one: so that a host's turns think before they act
+/// unless a person says otherwise. Met by the nearest level a deployment offers
+/// where it lacks it.
+pub const DEFAULT_REASONING: oath_core::inference::ReasoningIntensity =
+    oath_core::inference::ReasoningIntensity::Medium;
 
 /// The most model calls, or tool calls, `[turn]` may let one turn make.
 ///
@@ -220,9 +229,12 @@ pub struct TurnKeys {
     pub max_tool_calls: Option<u64>,
     /// `max_iterations_without_progress`.
     pub max_iterations_without_progress: Option<u32>,
+    /// `reasoning`.
+    pub reasoning: Option<oath_core::inference::ReasoningIntensity>,
 }
 
-/// `[turn]` in effect: the bounds a turn of the person's runs within.
+/// `[turn]` in effect: the bounds a turn of the person's runs within, and
+/// the level it prefers to reason at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnSettings {
     /// The most model calls one turn makes; `None`, by default, for no
@@ -234,6 +246,9 @@ pub struct TurnSettings {
     /// How many iterations in a row may change nothing before the turn is
     /// stopped.
     pub max_iterations_without_progress: u32,
+    /// The level a turn prefers to reason at where its session sets none;
+    /// [`DEFAULT_REASONING`] unless a file sets another.
+    pub reasoning: oath_core::inference::ReasoningIntensity,
 }
 
 impl Default for TurnSettings {
@@ -245,6 +260,7 @@ impl Default for TurnSettings {
             max_iterations_without_progress: limits
                 .max_no_progress_iterations
                 .unwrap_or(crate::budget::NO_PROGRESS_ITERATIONS),
+            reasoning: DEFAULT_REASONING,
         }
     }
 }
@@ -702,6 +718,9 @@ impl DailySettings {
         }
         if let Some(calls) = turn.max_tool_calls {
             self.turn.max_tool_calls = Some(calls);
+        }
+        if let Some(level) = turn.reasoning {
+            self.turn.reasoning = level;
         }
         if let Some(iterations) = turn.max_iterations_without_progress {
             self.turn.max_iterations_without_progress = iterations;
@@ -1185,8 +1204,9 @@ pub fn parse_python(
 /// # Errors
 ///
 /// The fault that sets the file aside: a value that is not a whole number,
-/// `max_model_calls` or `max_tool_calls` outside 1 to [`MAX_TURN_CALLS`], or
-/// `max_iterations_without_progress` outside 1 to [`MAX_TURN_NO_PROGRESS`].
+/// `max_model_calls` or `max_tool_calls` outside 1 to [`MAX_TURN_CALLS`],
+/// `max_iterations_without_progress` outside 1 to [`MAX_TURN_NO_PROGRESS`],
+/// or a `reasoning` that is not one levels by its word, in either case.
 pub fn parse_turn(
     value: &toml::Value,
     notices: &mut Vec<ConfigFault>,
@@ -1218,6 +1238,20 @@ pub fn parse_turn(
             u64::from(MAX_TURN_NO_PROGRESS),
         )?
         .map(|n| u32::try_from(n).expect("bounded by MAX_TURN_NO_PROGRESS")),
+        reasoning: section
+            .get("reasoning")
+            .map(|value| {
+                let here = at.clone().key("reasoning");
+                let named = |word: &str| oath_core::inference::ReasoningIntensity::named(word);
+                value.as_str().and_then(named).ok_or_else(|| {
+                    ConfigFault::invalid(
+                        here,
+                        "is one of \"off\", \"minimal\", \"low\", \"medium\", \"high\", \
+                         \"xhigh\" and \"max\"",
+                    )
+                })
+            })
+            .transpose()?,
     })
 }
 

@@ -161,6 +161,11 @@ pub fn build(
             .collect(),
         route,
         route_pin,
+        // The session's own level; a host's default is the server's to add.
+        reasoning: oath_protocol::dto::ReasoningSummary::in_effect(
+            session.reasoning.as_ref(),
+            None,
+        ),
         unknown_operations: oath_runtime::inspect::unknown_operations(
             db,
             events,

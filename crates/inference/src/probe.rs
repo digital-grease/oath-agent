@@ -48,7 +48,11 @@
 //! tool's result is checked as the harness continues one, and a deployment that
 //! refuses a pair is found by the probe rather than by a person's turn. Hidden
 //! reasoning is never inspected: a level is checked by being accepted and
-//! answered.
+//! answered. The levels above `OFF` are asked first and `OFF` last, as a turn
+//! would ask it: `none` to a model that answered at any of them, so one that
+//! cannot turn its reasoning off is found without `OFF`, and nothing of
+//! reasoning to one that answered at none. Every other check says nothing of
+//! reasoning, so a refusal of `none` fails no check but `OFF`'s.
 
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
 use oath_core::ids::{ContextManifestId, InvocationId};
@@ -724,11 +728,26 @@ impl Run<'_> {
     async fn reasoning(&mut self, levels: &[ReasoningIntensity]) -> Result<Finding, ProbeError> {
         let mut once = Vec::new();
         let mut always = Vec::new();
-        for &level in levels {
+        // The levels above `OFF` first, then `OFF`: a model that answered at
+        // any of them reasons, and `OFF` is asked of it as a turn asks it,
+        // `none`, which a model that cannot turn its reasoning off refuses;
+        // one that answered at none is asked `OFF` saying nothing of
+        // reasoning, as every other check asks.
+        let mut ordered: Vec<ReasoningIntensity> = levels
+            .iter()
+            .copied()
+            .filter(|level| *level != ReasoningIntensity::Off)
+            .collect();
+        if levels.contains(&ReasoningIntensity::Off) {
+            ordered.push(ReasoningIntensity::Off);
+        }
+        for level in ordered {
             let mut answered = 0;
             for attempt in 1..=REASONING_REPEATS {
                 let name = format!("reasoning.{}.{attempt}", level_name(level));
-                let request = self.request(instruction("Reply with the single word READY."), level);
+                let request = self
+                    .request(instruction("Reply with the single word READY."), level)
+                    .reasoning_by_default(!once.is_empty());
                 let (passed, detail) = match self.call(&name, request).await? {
                     Called::Answered(result)
                         if result.finish_reason == FinishReason::Stop
@@ -750,6 +769,9 @@ impl Run<'_> {
                 always.push(level);
             }
         }
+        // Orders them, `OFF` first, whatever order they were asked in.
+        once.sort_unstable();
+        always.sort_unstable();
         let list = |levels: &[ReasoningIntensity]| {
             serde_json::to_value(levels).expect("reasoning levels serialize")
         };

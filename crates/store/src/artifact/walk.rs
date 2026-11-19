@@ -321,6 +321,11 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ),
     ("sandboxes", "spec", "a sandbox's specification"),
     ("sessions", "route_pin", "a person's pin"),
+    (
+        "sessions",
+        "reasoning",
+        "a person's reasoning level, who set it and when",
+    ),
     ("skill_activations", "reference", "a skill's reference file"),
     (
         "task_state",

@@ -323,21 +323,35 @@ async fn a_turns_calls_go_as_function_calls_and_their_outputs_after_the_user_inp
     assert!(input.iter().all(|item| item["type"] != "reasoning"));
 }
 
+// As amended: `OFF` to a model that reasons is `none`, never the model's own
+// default left to apply; `MINIMAL` is a level this provider has, which the
+// first does not.
 #[tokio::test]
-async fn off_sends_no_reasoning_and_minimal_is_its_own_effort() {
-    // `OFF` omits the setting; `MINIMAL` is a level this provider has, which
-    // the first does not.
+async fn off_tells_a_model_that_reasons_none_and_minimal_is_its_own_effort() {
     let server = Server::start(Reply::ok(answer(json!([said("ok")])))).await;
     let adapter = adapter_at(&server.url, Some(KEY));
-    let mut off = request();
+    let mut off = request().reasoning_by_default(true);
     off.reasoning = ReasoningIntensity::Off;
     adapter.invoke(off).await.unwrap();
     let mut minimal = request();
     minimal.reasoning = ReasoningIntensity::Minimal;
     adapter.invoke(minimal).await.unwrap();
     let sent = server.requests();
-    assert!(sent[0].body.get("reasoning").is_none());
+    assert_eq!(sent[0].body["reasoning"], json!({ "effort": "none" }));
     assert_eq!(sent[1].body["reasoning"], json!({ "effort": "minimal" }));
+}
+
+// A model that does not reason, as a request says by default, is sent no
+// reasoning setting at `OFF`, which it may not take, whatever its deployment
+// declares.
+#[tokio::test]
+async fn off_sends_no_reasoning_setting_to_a_model_that_does_not_reason() {
+    let server = Server::start(Reply::ok(answer(json!([said("ok")])))).await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let mut off = request();
+    off.reasoning = ReasoningIntensity::Off;
+    adapter.invoke(off).await.unwrap();
+    assert!(server.requests()[0].body.get("reasoning").is_none());
 }
 
 #[tokio::test]

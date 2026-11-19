@@ -106,6 +106,9 @@ fn a_route(h: &Harness) -> RouteDecision {
         policy_version: "routing/2026-02-01".into(),
         created_at: h.now(),
         fallback_step: None,
+        // The level a person preferred, which `High` met exactly: stored
+        // beside the level asked.
+        reasoning_asked: Some(ReasoningIntensity::High),
     }
 }
 
@@ -241,6 +244,7 @@ fn commit_route(
                 selected_model_id: route.selected_model_id,
                 selected_deployment_id: route.selected_deployment_id,
                 reasoning_effort: route.reasoning_effort,
+                reasoning_asked: route.reasoning_asked,
             }),
         )
         .id(h.world.next_id())

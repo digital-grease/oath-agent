@@ -1582,21 +1582,34 @@ fn a_restore_whose_staged_migration_fails_moves_nothing_and_records_nothing() {
             behind,
         )
         .unwrap();
-        // A table the next migration makes, already there: that migration
-        // fails where it is staged, once the staging is whole.
+        // A table the next migration makes, or a column it adds, already
+        // there: that migration fails where it is staged, once the staging
+        // is whole.
         let next = oath_store::migration::Schema::Operational
             .migrations()
             .last()
             .unwrap()
             .sql;
-        let table = next
+        let made = next
             .split("CREATE TABLE ")
             .nth(1)
             .and_then(|rest| rest.split_whitespace().next())
-            .expect("the next migration makes a table");
-        connection
-            .execute_batch(&format!("CREATE TABLE {table} (x INTEGER)"))
-            .unwrap();
+            .map(|table| format!("CREATE TABLE {table} (x INTEGER)"));
+        let added = || {
+            let rest = next.split("ALTER TABLE ").nth(1)?;
+            let mut words = rest.split_whitespace();
+            let table = words.next()?;
+            let column = rest
+                .split("ADD COLUMN ")
+                .nth(1)?
+                .split_whitespace()
+                .next()?;
+            Some(format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
+        };
+        let clash = made
+            .or_else(added)
+            .expect("the next migration makes a table or adds a column");
+        connection.execute_batch(&clash).unwrap();
     }
     std::fs::write(
         backup.join("backup.toml"),

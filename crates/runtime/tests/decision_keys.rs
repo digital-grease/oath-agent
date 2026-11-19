@@ -96,6 +96,9 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("max_model_calls", true),
             ("max_tool_calls", true),
             ("max_iterations_without_progress", true),
+            // How hard a deployment is asked to think, never what a call may
+            // do or where content goes.
+            ("reasoning", false),
         ],
     ),
     (

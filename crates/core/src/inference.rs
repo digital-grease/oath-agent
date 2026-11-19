@@ -52,6 +52,42 @@ pub enum ReasoningIntensity {
     Max,
 }
 
+impl ReasoningIntensity {
+    /// Every level, lowest first: scale, which the derived order follows.
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    /// The level `name` names, in either case: `medium` or `MEDIUM`, as a
+    /// person types one into `config.toml`, the shell or the command line.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|level| level.word().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// Its name as a person types it: `medium`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// What a model invocation is for (`LOCKED`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -439,7 +475,9 @@ pub struct InferenceRequirements {
     pub requires_tools: bool,
     /// Whether schema-constrained output is mandatory.
     pub requires_structured_output: bool,
-    /// The reasoning effort the profile prefers.
+    /// The reasoning level the agent's profile requires, its `[inference]
+    /// reasoning`: a deployment that does not advertise it is excluded, never
+    /// asked for another level.
     pub desired_reasoning: Option<ReasoningIntensity>,
     /// Whether the profile prefers a model family other than the one whose
     /// work it checks: a verifier's soft preference, scored and never a
@@ -1116,7 +1154,10 @@ pub struct InferenceIntent {
     pub context_demand_id: Option<ContextDemandId>,
     /// What the invocation needs from a model.
     pub requirements: InferenceRequirements,
-    /// The effort the caller asked for.
+    /// The level a person prefers for this invocation, their session's or
+    /// their host's default: met exactly where the chosen deployment advertises
+    /// it, and otherwise by the nearest level it does. A requirement of the
+    /// profile's, in [`Self::requirements`], stands over it.
     pub desired_reasoning: Option<ReasoningIntensity>,
     /// When the intent was formed.
     pub created_at: Timestamp,
@@ -1174,6 +1215,11 @@ pub struct RouteDecision {
     pub exclusions: Vec<RouteExclusion>,
     /// The effort actually requested of the provider.
     pub reasoning_effort: ReasoningIntensity,
+    /// The level a person preferred, where one shaped the decision: for a
+    /// session or as the host's default, met by `reasoning_effort` exactly
+    /// or by the nearest level the deployment offers.
+    #[serde(default)]
+    pub reasoning_asked: Option<ReasoningIntensity>,
     /// The stability lease this decision was taken under ([`RouteLease`]).
     pub route_lease_id: Option<RouteLeaseId>,
     /// The step fallback order it was made at; absent for a first decision.
@@ -1227,6 +1273,35 @@ impl ModelConstraints {
     #[must_use]
     pub fn supports_reasoning(&self, level: ReasoningIntensity) -> bool {
         self.supported_reasoning.contains(&level)
+    }
+
+    /// Whether the model reasons: it offers a level above `OFF`, so a call
+    /// that leaves its level unsaid asks for its own default, which need
+    /// not be none.
+    #[must_use]
+    pub fn reasons(&self) -> bool {
+        self.supported_reasoning
+            .iter()
+            .any(|level| *level > ReasoningIntensity::Off)
+    }
+
+    /// The level asked of this model for a preference of `preferred`: the
+    /// level itself where the model offers it, and otherwise the nearest it
+    /// offers on scale, the lower of two equally near; none where it offers no
+    /// level at all.
+    ///
+    /// This is the approximation only where policy explicitly permits it, and
+    /// the policy is the person's: a level a person prefers, for a session or
+    /// as a host's default, is met by the nearest one, which the route decision
+    /// records beside the level asked. A level a profile requires is never
+    /// approximated ([`Self::supports_reasoning`]).
+    #[must_use]
+    pub fn nearest_reasoning(&self, preferred: ReasoningIntensity) -> Option<ReasoningIntensity> {
+        let rank = |level: ReasoningIntensity| level as i16;
+        self.supported_reasoning
+            .iter()
+            .copied()
+            .min_by_key(|level| ((rank(*level) - rank(preferred)).abs(), *level))
     }
 
     /// A stable fingerprint of these constraints.
@@ -1704,6 +1779,69 @@ mod tests {
         assert!(ReasoningIntensity::Minimal < ReasoningIntensity::Low);
         assert!(ReasoningIntensity::High < ReasoningIntensity::Xhigh);
         assert!(ReasoningIntensity::Xhigh < ReasoningIntensity::Max);
+        assert!(
+            ReasoningIntensity::ALL
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+    }
+
+    #[test]
+    fn a_level_is_named_by_its_word_in_either_case_and_by_nothing_else() {
+        for level in ReasoningIntensity::ALL {
+            assert_eq!(ReasoningIntensity::named(level.word()), Some(level));
+            assert_eq!(
+                ReasoningIntensity::named(&level.word().to_ascii_uppercase()),
+                Some(level)
+            );
+            // The word is the wire's name, lowered.
+            assert_eq!(
+                serde_json::to_value(level).unwrap(),
+                serde_json::json!(level.word().to_ascii_uppercase())
+            );
+        }
+        assert_eq!(
+            ReasoningIntensity::named(" High "),
+            Some(ReasoningIntensity::High)
+        );
+        for nothing in ["", "default", "med", "x-high", "none"] {
+            assert_eq!(ReasoningIntensity::named(nothing), None, "{nothing}");
+        }
+    }
+
+    // A preferred level is met exactly where it is offered, and otherwise by
+    // the nearest offered, the lower of two equally near.
+    #[test]
+    fn a_preferred_level_is_met_exactly_or_by_the_nearest_offered_the_lower_of_two() {
+        use ReasoningIntensity::{High, Low, Max, Medium, Minimal, Off, Xhigh};
+        let offering = |levels: &[ReasoningIntensity]| ModelConstraints {
+            context_limit: 1,
+            output_limit: 1,
+            supported_modalities: Vec::new(),
+            supported_reasoning: levels.to_vec(),
+            supports_tools: false,
+            supports_structured_output: false,
+            image_long_edge: None,
+        };
+        let plan = offering(&[Off, Low, Medium, High]);
+        assert_eq!(plan.nearest_reasoning(Medium), Some(Medium));
+        assert_eq!(
+            plan.nearest_reasoning(Minimal),
+            Some(Off),
+            "equally near Off and Low"
+        );
+        assert_eq!(plan.nearest_reasoning(Max), Some(High));
+        assert_eq!(plan.nearest_reasoning(Xhigh), Some(High));
+        let gapped = offering(&[Off, Low, High]);
+        assert_eq!(
+            gapped.nearest_reasoning(Medium),
+            Some(Low),
+            "the lower of two"
+        );
+        assert_eq!(offering(&[Off, High]).nearest_reasoning(Medium), Some(High));
+        assert_eq!(offering(&[Off]).nearest_reasoning(Max), Some(Off));
+        assert_eq!(offering(&[Low, Medium]).nearest_reasoning(Off), Some(Low));
+        assert_eq!(offering(&[]).nearest_reasoning(Medium), None);
     }
 
     fn deployment(workloads: Vec<WorkloadClass>) -> DeploymentDescriptor {

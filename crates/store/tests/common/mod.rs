@@ -104,6 +104,7 @@ impl Harness {
             updated_at: now,
             version: 1,
             route_pin: None,
+            reasoning: None,
         };
         let task = Task {
             forked_from_task_id: None,
@@ -243,6 +244,7 @@ pub fn another(h: &Harness, a: &Bootstrap) -> Bootstrap {
         updated_at: now,
         version: 1,
         route_pin: None,
+        reasoning: None,
     };
     let task = oath_core::task::Task {
         forked_from_task_id: None,

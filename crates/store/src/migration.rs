@@ -333,6 +333,14 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "usage_readiness",
         sql: include_str!("migrations/0045_usage_readiness.sql"),
         rebuilds_tables: true,
+    }, // A turn's reasoning level: the level a person set for a session, and
+    // the level a person preferred beside the one a route decision asked
+    // for, two columns added.
+    Migration {
+        version: 46,
+        name: "reasoning",
+        sql: include_str!("migrations/0046_reasoning.sql"),
+        rebuilds_tables: false,
     },
 ];
 

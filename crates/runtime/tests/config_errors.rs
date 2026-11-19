@@ -559,6 +559,71 @@ fn a_turns_bounds_are_never_dropped_and_are_the_persons_over_the_systems() {
     );
 }
 
+// A turn prefers `MEDIUM` unless `[turn] reasoning` names another level, by its
+// word in either case, the person's over the system's; a word naming no level
+// sets the file aside, as `[turn]`'s other faults do.
+#[test]
+fn a_turns_reasoning_is_medium_unless_turn_names_a_level_by_its_word() {
+    use oath_core::inference::ReasoningIntensity;
+    let lab = Lab::new();
+    let files = sources(&lab).config;
+    assert_eq!(
+        oath_runtime::instructions::load(&files)
+            .settings
+            .turn
+            .reasoning,
+        ReasoningIntensity::Medium,
+        "the default, with no file"
+    );
+    lab.write(
+        "system/config.toml",
+        "schema_version = 1\n[turn]\nreasoning = \"low\"\n",
+    );
+    assert_eq!(
+        oath_runtime::instructions::load(&files)
+            .settings
+            .turn
+            .reasoning,
+        ReasoningIntensity::Low,
+        "the system's"
+    );
+    for (written, level) in [
+        ("off", ReasoningIntensity::Off),
+        ("HIGH", ReasoningIntensity::High),
+        ("Xhigh", ReasoningIntensity::Xhigh),
+        ("max", ReasoningIntensity::Max),
+    ] {
+        lab.write(
+            "person/config.toml",
+            &format!("schema_version = 1\n[turn]\nreasoning = \"{written}\"\n"),
+        );
+        let loaded = oath_runtime::instructions::load(&files);
+        assert!(loaded.refusal.is_none(), "{written}: {:?}", loaded.refusal);
+        assert_eq!(
+            loaded.settings.turn.reasoning, level,
+            "the person's: {written}"
+        );
+    }
+    for refused in [
+        "schema_version = 1\n[turn]\nreasoning = \"default\"\n",
+        "schema_version = 1\n[turn]\nreasoning = \"med\"\n",
+        "schema_version = 1\n[turn]\nreasoning = 3\n",
+        "schema_version = 1\n[turn]\nreasoning = [\"high\"]\n",
+    ] {
+        lab.write("person/config.toml", refused);
+        let loaded = oath_runtime::instructions::load(&files);
+        let refusal = loaded
+            .refusal
+            .as_ref()
+            .unwrap_or_else(|| panic!("{refused:?}"));
+        assert!(
+            refusal.message.contains("it names [turn]"),
+            "{refused:?}: {}",
+            refusal.message
+        );
+    }
+}
+
 // The daily settings come from the system's and the person's `config.toml`,
 // never a project's: a folder's `.oath/config.toml` naming a curator, an
 // embedding source and grants is not read.

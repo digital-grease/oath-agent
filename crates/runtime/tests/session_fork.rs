@@ -998,6 +998,44 @@ async fn a_forks_route_pin_is_its_parents() {
     assert_eq!(recorded[0].pin, pin);
 }
 
+// The person's reasoning level is copied as the pin is, who set it and when
+// kept, recorded on the fork's own stream; a parent with none gives a fork
+// none.
+#[tokio::test]
+async fn a_forks_reasoning_level_is_its_parents() {
+    let lab = Lab::new();
+    let parent = one_turn(&lab, "hello", "hi").await;
+    let plain = fork(&lab, parent);
+    assert_eq!(lab.record(plain.session_id).reasoning, None);
+    let acts = oath_runtime::host_commands::HostAuthority::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn oath_core::time::Clock>,
+    );
+    acts.set_reasoning(
+        lab.person(parent),
+        parent,
+        Some(oath_core::inference::ReasoningIntensity::High),
+    )
+    .unwrap();
+    let own = lab.record(parent).reasoning.expect("set");
+
+    let forked = fork(&lab, parent);
+    assert_eq!(lab.record(forked.session_id).reasoning, Some(own));
+    let recorded: Vec<_> = lab
+        .events(forked.session_id)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::SessionReasoningSet(set) => Some(set),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded.len(), 1, "recorded on the fork's own stream");
+    assert_eq!(recorded[0].session_id, forked.session_id);
+    assert_eq!(recorded[0].level, Some(own.level));
+    assert_eq!(recorded[0].set_by, own.principal_id);
+}
+
 fn refused(result: Result<oath_runtime::Forked, RuntimeError>, words: &str) {
     match result {
         Err(RuntimeError::Refused(why)) => assert!(why.contains(words), "{why}"),

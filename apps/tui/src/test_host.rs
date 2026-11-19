@@ -45,6 +45,7 @@ pub(crate) fn snapshot() -> SessionSnapshot {
         changesets: Vec::new(),
         route: None,
         route_pin: None,
+        reasoning: None,
         unknown_operations: Vec::new(),
         processes: Vec::new(),
         pending_questions: Vec::new(),

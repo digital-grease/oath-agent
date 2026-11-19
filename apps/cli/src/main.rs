@@ -1844,6 +1844,24 @@ enum SessionCommand {
         /// The session.
         session: SessionRef,
     },
+    /// Set the reasoning level a session's turns prefer, or return them to
+    /// the host's default.
+    ///
+    /// A preference, not a requirement: a deployment that does not offer
+    /// the level is asked for the nearest one it does, and each route
+    /// decision records both. It binds from the next route decision, a
+    /// running turn's included, and never changes which deployment is
+    /// chosen. The host's default is `[turn] reasoning` in `config.toml`,
+    /// medium unless it says otherwise.
+    Reasoning {
+        /// The session.
+        session: SessionRef,
+
+        /// off, minimal, low, medium, high, xhigh or max; or default, for
+        /// the host's.
+        #[arg(value_name = "LEVEL")]
+        level: String,
+    },
     /// Show a session, its task, and its execution state.
     Show {
         /// The session.
@@ -2370,7 +2388,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         | Command::Instructions(_)
         | Command::Grant(_)
         | Command::Operation(OperationCommand::Resolve { .. })
-        | Command::Session(SessionCommand::Pin { .. } | SessionCommand::Unpin { .. }) => {
+        | Command::Session(
+            SessionCommand::Pin { .. }
+            | SessionCommand::Unpin { .. }
+            | SessionCommand::Reasoning { .. },
+        ) => {
             let (request, reload) = authority_request(&cli.command)?;
             let response = match &remote {
                 Some(endpoint) => {
@@ -2389,7 +2411,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         Arc::clone(&db),
                         Arc::clone(&writer),
                         Arc::clone(&clock),
-                    );
+                    )
+                    // The level a session returned to the default is told it
+                    // prefers, `[turn] reasoning`.
+                    .with_default_reasoning(Some(config_in_effect().settings.turn.reasoning));
                     if let Some(dir) = reload {
                         authority = authority
                             .reloading(dir, oath_runtime::policy_files::PolicyDirectories::host())
@@ -3827,6 +3852,13 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     })
                     .as_ref(),
             );
+            print_reasoning(
+                oath_protocol::dto::ReasoningSummary::in_effect(
+                    record.reasoning.as_ref(),
+                    Some(config_in_effect().settings.turn.reasoning),
+                )
+                .as_ref(),
+            );
             if let Some(pin) = &record.route_pin {
                 match oath_protocol::dto::RoutePinSummary::from_domain(pin) {
                     Some(shown) => print_pin("pin      ", &shown),
@@ -4361,6 +4393,25 @@ fn named_code_points(points: &[String]) -> String {
 
 /// A pin, as the CLI shows it: what it holds the session to, and who set
 /// it when.
+/// The reasoning level a session's turns prefer and where it comes.
+fn print_reasoning(reasoning: Option<&oath_protocol::dto::ReasoningSummary>) {
+    match reasoning {
+        Some(shown) => match (shown.source, shown.set_by, shown.set_at) {
+            (oath_protocol::dto::ReasoningSource::Session, Some(by), Some(at)) => println!(
+                "reasoning {}, the session's, by {by} at {at}",
+                shown.level.word()
+            ),
+            (oath_protocol::dto::ReasoningSource::Session, _, _) => {
+                println!("reasoning {}, the session's", shown.level.word());
+            }
+            (oath_protocol::dto::ReasoningSource::Host, _, _) => {
+                println!("reasoning {}, the host's default", shown.level.word());
+            }
+        },
+        None => println!("reasoning the least each deployment offers"),
+    }
+}
+
 fn print_pin(label: &str, pin: &oath_protocol::dto::RoutePinSummary) {
     println!(
         "{label} {} by {} at {}",
@@ -4432,6 +4483,7 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
         None => println!("turn      none running"),
     }
     print_route(snapshot.route.as_ref());
+    print_reasoning(snapshot.reasoning.as_ref());
     if let Some(pin) = &snapshot.route_pin {
         print_pin("pin      ", pin);
     }
@@ -4586,6 +4638,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
             | SessionCommand::Answer { session, .. }
             | SessionCommand::Pin { session, .. }
             | SessionCommand::Unpin { session }
+            | SessionCommand::Reasoning { session, .. }
             | SessionCommand::Show { session }
             | SessionCommand::Attach { session, .. },
         ) => Some(session),
@@ -4741,7 +4794,10 @@ fn runtime_config(
     config = config.with_kernel_bounds(files.settings.python.bounds());
     // The bounds each turn runs within, `[turn]`: no call limit unless it
     // names one.
-    config = config.with_turn_settings(files.settings.turn.limits());
+    config = config
+        .with_turn_settings(files.settings.turn.limits())
+        // The level a session's turns prefer where it sets none.
+        .with_reasoning(files.settings.turn.reasoning);
     // The person's notifier, `[notify]`, which a daemon runs.
     config = config.with_notify(files.settings.notify.clone());
     // The accounts a plan is used through are the host's, and no session
@@ -6348,6 +6404,24 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
             }),
             None,
         ),
+        Command::Session(SessionCommand::Reasoning { session, level }) => {
+            let level = if level.trim().eq_ignore_ascii_case("default") {
+                None
+            } else {
+                Some(
+                    ReasoningIntensity::named(level)
+                        .ok_or_else(|| CliError::UnknownSessionReasoning(level.clone()))?
+                        .into(),
+                )
+            };
+            (
+                Request::SessionSetReasoning(oath_protocol::command::SessionSetReasoningParams {
+                    session_id: session.id(),
+                    level,
+                }),
+                None,
+            )
+        }
         Command::Operation(OperationCommand::Resolve {
             operation,
             happened,
@@ -6439,6 +6513,12 @@ fn print_authority_response(response: &Response) {
             Some(pin) => print_pin("unpinned ", pin),
             None => println!("not pinned"),
         },
+        Response::SessionSetReasoning(result) => {
+            print_reasoning(result.reasoning.as_ref());
+            if !result.changed {
+                println!("unchanged: the session already preferred it");
+            }
+        }
         other => println!("{other:?}"),
     }
 }
@@ -7365,6 +7445,12 @@ enum CliError {
 
     #[error("unknown reasoning level {0:?}; use off, low, medium or high")]
     UnknownReasoning(String),
+
+    #[error(
+        "unknown reasoning level {0:?}; use off, minimal, low, medium, high, xhigh or max, or \
+         default for the host's"
+    )]
+    UnknownSessionReasoning(String),
 
     #[error(
         "a daemon is already serving this state at {endpoint}; run the command without \

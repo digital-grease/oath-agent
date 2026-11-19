@@ -667,6 +667,23 @@
       ]
     },
     {
+      "description": "See [`SessionSetReasoningParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.set_reasoning"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionSetReasoningParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`MemoryRememberParams`].",
       "type": "object",
       "properties": {
@@ -2176,6 +2193,71 @@
       },
       "required": [
         "session_id"
+      ]
+    },
+    "SessionSetReasoningParams": {
+      "description": "Parameters for [`Method::SessionSetReasoning`].\n\nWho sets it is the connection's identified principal, and only for a session\nof theirs.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "level": {
+          "description": "The level its turns prefer from the next route decision; none to\nreturn to the host's default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningEffort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "ReasoningEffort": {
+      "description": "How much reasoning a route asked for, or a session's turns prefer, as\nthe wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. Not carried by\nany event this build exposes; a session's snapshot carries it\n([`ReasoningSummary`]), and `session.set_reasoning` takes it.",
+      "oneOf": [
+        {
+          "description": "None.",
+          "type": "string",
+          "const": "OFF"
+        },
+        {
+          "description": "The least the model offers.",
+          "type": "string",
+          "const": "MINIMAL"
+        },
+        {
+          "description": "Low.",
+          "type": "string",
+          "const": "LOW"
+        },
+        {
+          "description": "Medium.",
+          "type": "string",
+          "const": "MEDIUM"
+        },
+        {
+          "description": "High.",
+          "type": "string",
+          "const": "HIGH"
+        },
+        {
+          "description": "Higher than high.",
+          "type": "string",
+          "const": "XHIGH"
+        },
+        {
+          "description": "The most the model offers.",
+          "type": "string",
+          "const": "MAX"
+        }
       ]
     },
     "MemoryRememberParams": {

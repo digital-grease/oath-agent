@@ -271,6 +271,10 @@ pub(crate) struct TurnRunner<'a> {
     /// one says how to go on and which key raises it
     /// ([`BudgetExhausted::for_person`]); a child's are its allocation.
     pub(crate) limits_from_settings: bool,
+    /// The level the host prefers its sessions' turns to reason at where a
+    /// session sets none, `[turn] reasoning`; none asks a deployment for the
+    /// least it offers, as a host built with no default does.
+    pub(crate) default_reasoning: Option<oath_core::inference::ReasoningIntensity>,
     pub(crate) cancellation: Cancellation,
     /// Where a call that needs a principal's answer raises its question.
     pub(crate) approvals: &'a oath_execution::ApprovalDesk,
@@ -1999,6 +2003,8 @@ impl TurnRunner<'_> {
             prefers_another_family,
             other_family,
         } = self.routing_role(handle, &progress.task)?;
+        // What its profile requires of a model.
+        let profile_requires = self.profile_requirements(handle)?;
 
         'attempt: loop {
             self.pass_gate().await;
@@ -2128,12 +2134,21 @@ impl TurnRunner<'_> {
             // route.
             let mut reconsidered = false;
             let mut unsatisfied: Option<ContextUnsatisfied> = None;
-            // A person's pin, read as the session holds it now.
-            let pin = oath_store::repository::session::get(
+            // A person's pin and reasoning level, read as the session holds
+            // them now, so each binds from the next route decision, a
+            // running turn's included; without a level of the session's, the
+            // host's default.
+            let session_now = oath_store::repository::session::get(
                 &self.writer.database().reader()?,
                 handle.session_id,
-            )?
-            .and_then(|session| session.route_pin);
+            )?;
+            let pin = session_now
+                .as_ref()
+                .and_then(|session| session.route_pin.clone());
+            let preferred = session_now
+                .and_then(|session| session.reasoning)
+                .map(|reasoning| reasoning.level)
+                .or(self.default_reasoning);
             // Policy, evaluated once for this attempt.
             let permissions = self.routing_permissions(handle, &task, &demand);
             // The steps this attempt routes through: one decision for a first
@@ -2157,13 +2172,26 @@ impl TurnRunner<'_> {
                 }
             };
             let (route, compiled, adapter) = loop {
-                let mut intent = self.intent(handle, &task, &demand, workload);
+                let mut intent = self.intent(
+                    handle,
+                    &task,
+                    &demand,
+                    workload,
+                    &profile_requires,
+                    preferred,
+                );
                 intent.requirements.prefer_different_model_family = prefers_another_family;
                 // Past a window a compacted context did not fit, only a larger
                 // one is a candidate, and a decision says so of each it
                 // excludes.
                 if let Some(window) = larger_than {
-                    intent.requirements.min_context_tokens = Some(window.saturating_add(1));
+                    let larger = window.saturating_add(1);
+                    intent.requirements.min_context_tokens = Some(
+                        intent
+                            .requirements
+                            .min_context_tokens
+                            .map_or(larger, |profile| profile.max(larger)),
+                    );
                 }
                 let route_id: RouteDecisionId = self.writer.ids().next();
                 // The agent holds a lease for its task, read as it stands now:
@@ -2269,6 +2297,7 @@ impl TurnRunner<'_> {
                             selected_model_id: route.selected_model_id,
                             selected_deployment_id: route.selected_deployment_id,
                             reasoning_effort: route.reasoning_effort,
+                            reasoning_asked: route.reasoning_asked,
                         }),
                     )
                     .principal(handle.principal_id)
@@ -2441,7 +2470,10 @@ impl TurnRunner<'_> {
             .with_tools(self.offered_tools(handle.agent_id, progress.task.id))
             // With the cloud denied, the call connects only on this host's
             // network, wherever its deployment's name resolves now.
-            .within_this_network(!permissions.cloud);
+            .within_this_network(!permissions.cloud)
+            // A model that reasons is told none at `OFF`, not left to its
+            // default.
+            .reasoning_by_default(adapter.constraints().reasons());
             // The bytes of each image the context carries, as read when it
             // was viewed: the adapter puts them beside the result that showed
             // them.
@@ -6649,13 +6681,43 @@ impl TurnRunner<'_> {
         })
     }
 
+    /// What `handle`'s agent's profile requires of a model, its
+    /// `[inference]` (`LOCKED`: a profile expresses requirements such as
+    /// reasoning strength, tool support, a context minimum, modalities and
+    /// structured output); none where the agent has no profile. The built-in
+    /// profiles state none but a verifier's preference for another family, so
+    /// it is a file a person writes, a `root.toml` among them, that gives one.
+    fn profile_requirements(&self, handle: &SessionHandle) -> RuntimeResult<InferenceRequirements> {
+        let reader = self.writer.database().reader()?;
+        Ok(agent_repo::get_agent(&reader, handle.agent_id)?
+            .map(|agent| agent_repo::get_profile(&reader, agent.profile_id))
+            .transpose()?
+            .flatten()
+            .map(|profile| profile.inference_requirements)
+            .unwrap_or_default())
+    }
+
+    /// The intent an invocation of `task`'s is routed by: what `demand`
+    /// needs, what the agent's `profile` requires on top of it, and the
+    /// level a person `preferred`, the session's or the host's default. A
+    /// requirement only ever adds to the demand's: the larger minimum, either's
+    /// modalities, either's need of tools or of a schema.
+    #[allow(clippy::too_many_arguments)]
     fn intent(
         &self,
         handle: &SessionHandle,
         task: &Task,
         demand: &oath_core::context::ContextDemand,
         workload: WorkloadClass,
+        profile: &InferenceRequirements,
+        preferred: Option<oath_core::inference::ReasoningIntensity>,
     ) -> InferenceIntent {
+        let mut modalities = demand.modality_requirements.clone();
+        for modality in &profile.required_modalities {
+            if !modalities.contains(modality) {
+                modalities.push(*modality);
+            }
+        }
         InferenceIntent {
             id: self.writer.ids().next(),
             workload_class: workload,
@@ -6665,21 +6727,26 @@ impl TurnRunner<'_> {
             budget_id: task.budget_id,
             context_demand_id: Some(demand.id),
             requirements: InferenceRequirements {
-                min_context_tokens: None,
-                min_output_tokens: demand.minimum_output_capacity,
-                required_modalities: demand.modality_requirements.clone(),
-                requires_tools: !demand.tool_requirements.is_empty(),
-                requires_structured_output: demand.structured_output_required,
-                // A profile expresses requirements, not a level it guessed. The
-                // design has no profile policy that sets one, so nothing is
-                // requested and the router asks for the least the deployment
-                // offers.
-                desired_reasoning: None,
+                min_context_tokens: profile.min_context_tokens,
+                min_output_tokens: match (demand.minimum_output_capacity, profile.min_output_tokens)
+                {
+                    (Some(demand), Some(profile)) => Some(demand.max(profile)),
+                    (demand, profile) => demand.or(profile),
+                },
+                required_modalities: modalities,
+                requires_tools: !demand.tool_requirements.is_empty() || profile.requires_tools,
+                requires_structured_output: demand.structured_output_required
+                    || profile.requires_structured_output,
+                // The level the profile requires, if it states one, which no
+                // deployment is asked to approximate.
+                desired_reasoning: profile.desired_reasoning,
                 // The profile's, set by the caller with the family it prefers
                 // away.
                 prefer_different_model_family: false,
             },
-            desired_reasoning: None,
+            // The person's, met by the nearest level a deployment offers
+            // where it lacks it (approximation, their policy).
+            desired_reasoning: preferred,
             created_at: self.clock.now(),
         }
     }
