@@ -8921,6 +8921,7 @@ fn refusal_result(
         provider_state: None,
         reasoning_state: None,
         reasoning_carried: None,
+        reasoning_unkept: None,
         reached: error.reached,
     }
 }

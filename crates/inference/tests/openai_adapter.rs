@@ -19,7 +19,7 @@ use oath_core::inference::{
     FinishReason, Modality, ModelConstraints, PolicyTag, ProviderKind, ReasoningIntensity,
 };
 use oath_inference::contract::{
-    InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor,
+    InferenceOutputItem, InferenceRequest, ProviderAdapter, ReasoningUnkept, ToolDescriptor,
 };
 use oath_inference::credential::{
     CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
@@ -859,6 +859,7 @@ async fn an_answers_reasoning_is_kept_only_where_asked_and_only_what_led_to_a_ca
     assert_eq!(state.len(), 2);
     assert_eq!(state.tokens(), 23, "the provider's count of the reasoning");
     assert_eq!(kept.reasoning_carried, None, "nothing was carried");
+    assert_eq!(kept.reasoning_unkept, None, "it kept some");
     assert!(
         kept.items
             .iter()
@@ -872,6 +873,10 @@ async fn an_answers_reasoning_is_kept_only_where_asked_and_only_what_led_to_a_ca
 
     let unkept = adapter.invoke(request()).await.unwrap();
     assert_eq!(unkept.reasoning_state, None);
+    assert_eq!(
+        unkept.reasoning_unkept, None,
+        "it was not asked to keep any"
+    );
     assert!(server.requests()[1].body.get("include").is_none());
 
     // `OFF` asks for no reasoning, so for no state.
@@ -1104,6 +1109,7 @@ async fn a_call_refused_for_its_reasoning_state_is_sent_again_without_it_and_non
     let result = adapter.invoke(carrying(state.clone())).await.unwrap();
     assert_eq!(result.text(), "done");
     assert_eq!(result.reasoning_carried, None, "sent without it");
+    assert_eq!(result.reasoning_unkept, Some(ReasoningUnkept::Refused));
     let sent = server.requests();
     assert_eq!(sent.len(), 2, "once with the state, once without");
     assert!(sent[0].body.get("include").is_some());
@@ -1115,11 +1121,49 @@ async fn a_call_refused_for_its_reasoning_state_is_sent_again_without_it_and_non
     );
 
     // Its server refused the state: the adapter asks for none again.
-    adapter.invoke(carrying(state)).await.unwrap();
+    let after = adapter.invoke(carrying(state)).await.unwrap();
+    assert_eq!(after.reasoning_unkept, Some(ReasoningUnkept::Refused));
     let sent = server.requests();
     assert_eq!(sent.len(), 3);
     assert!(sent[2].body.get("include").is_none());
     assert!(!sent[2].body.to_string().contains("ENC-"));
+}
+
+// The live check of 2026-11-21: the plan's carried check failed with no
+// reasoning to carry and no way to tell why. An answer asked to keep its
+// reasoning that keeps none says which of the reasons it was, and nothing of
+// the reasoning itself.
+#[tokio::test]
+async fn an_answer_that_kept_no_reasoning_says_why() {
+    let thin = json!({ "type": "reasoning", "id": "rs_t", "summary": [] });
+    for (output, why) in [
+        (json!([called("call_1", "a.py")]), ReasoningUnkept::Absent),
+        (
+            json!([thin, called("call_1", "a.py")]),
+            ReasoningUnkept::Unencrypted,
+        ),
+        (
+            json!([encrypted("rs_a", "ENC-A"), said("all done")]),
+            ReasoningUnkept::NotBeforeACall,
+        ),
+        (
+            json!([
+                encrypted("rs_a", "ENC-A"),
+                said("calling it"),
+                called("call_1", "a.py")
+            ]),
+            ReasoningUnkept::NotBeforeACall,
+        ),
+    ] {
+        let server = Server::start(Reply::ok(answer(output.clone()))).await;
+        let result = adapter_at(&server.url, Some(KEY))
+            .invoke(request().keeping_reasoning(true))
+            .await
+            .unwrap();
+        assert_eq!(result.reasoning_state, None, "{output}");
+        assert_eq!(result.reasoning_unkept, Some(why), "{output}");
+        assert!(!why.to_string().contains("ENC-"), "{why}");
+    }
 }
 
 #[tokio::test]

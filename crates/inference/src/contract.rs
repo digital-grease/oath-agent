@@ -375,6 +375,33 @@ pub struct ReasoningCarried {
     pub withheld: Vec<String>,
 }
 
+/// Why an answer whose reasoning its request kept left none
+/// ([`InferenceResult::reasoning_unkept`]), so a person reading a probe sees
+/// which: what the answer's reasoning was, never anything of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningUnkept {
+    /// The answer held no reasoning at all.
+    Absent,
+    /// Its reasoning came without the encrypted form it is carried in.
+    Unencrypted,
+    /// Its reasoning was not right before one of its calls: it led to text,
+    /// or to nothing.
+    NotBeforeACall,
+    /// Its server refused reasoning state, so none was asked for.
+    Refused,
+}
+
+impl std::fmt::Display for ReasoningUnkept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "the answer held no reasoning",
+            Self::Unencrypted => "its reasoning came without its encrypted form",
+            Self::NotBeforeACall => "its reasoning was not right before a call",
+            Self::Refused => "its server refused reasoning state",
+        })
+    }
+}
+
 /// The bytes of an attachment a context names, which the host read and
 /// checked before the call.
 ///
@@ -487,6 +514,10 @@ pub struct InferenceResult {
     /// was sent, a call its adapter sent again without it included.
     #[serde(skip)]
     pub reasoning_carried: Option<ReasoningCarried>,
+    /// Why the answer left no reasoning state where its request kept it;
+    /// nothing where it left some or was not asked to.
+    #[serde(skip)]
+    pub reasoning_unkept: Option<ReasoningUnkept>,
 }
 
 impl InferenceResult {

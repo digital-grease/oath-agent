@@ -966,6 +966,7 @@ fn normalize_answer(
         provider_state: None,
         reasoning_state: None,
         reasoning_carried: None,
+        reasoning_unkept: None,
         reached: None,
     })
 }

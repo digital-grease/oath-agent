@@ -736,11 +736,14 @@ impl Run<'_> {
             return Ok(());
         };
         let Some(state) = first.reasoning_state.clone() else {
+            let why = first
+                .reasoning_unkept
+                .map_or_else(String::new, |why| format!(": {why}"));
             self.record(
                 &name,
                 None,
                 false,
-                "called contract_echo and left no reasoning to carry".to_owned(),
+                format!("called contract_echo and left no reasoning to carry{why}"),
             );
             return Ok(());
         };
@@ -1184,6 +1187,7 @@ mod tests {
                 provider_state: None,
                 reasoning_state: None,
                 reasoning_carried: None,
+                reasoning_unkept: None,
                 reached: None,
             };
         let text = |text: &str| InferenceOutputItem::AssistantText {

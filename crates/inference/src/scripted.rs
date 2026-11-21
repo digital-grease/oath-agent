@@ -468,6 +468,9 @@ impl ScriptedModel {
                 ..Usage::default()
             };
         }
+        // A scripted answer kept nothing only where its script gave none.
+        let reasoning_unkept = (request.keeps_reasoning && scripted.reasoning_state.is_none())
+            .then_some(crate::contract::ReasoningUnkept::Absent);
         Ok(InferenceResult {
             invocation_id: request.invocation_id,
             items: scripted.items,
@@ -488,6 +491,7 @@ impl ScriptedModel {
                     withheld: Vec::new(),
                 }
             }),
+            reasoning_unkept,
             // The scripted model connects nowhere.
             reached: None,
         })

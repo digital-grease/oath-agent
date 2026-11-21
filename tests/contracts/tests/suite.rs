@@ -257,7 +257,7 @@ async fn reasoning_set_aside_or_refused_fails_its_check_alone_and_says_why() {
             ),
             (
                 Behaviour::RefusesReasoningState,
-                "left no reasoning to carry",
+                "left no reasoning to carry: its server refused reasoning state",
             ),
         ] {
             let server = Server::start(wire, behaviour).await;
@@ -277,6 +277,38 @@ async fn reasoning_set_aside_or_refused_fails_its_check_alone_and_says_why() {
                 failed[0].detail
             );
         }
+    }
+}
+
+// The live check of 2026-11-21: the ChatGPT plan answered the carried check's
+// call with none of the reasoning it was asked to keep. A stream is read from
+// the items it delivered whole, so a server ending its stream with a response
+// that lists none of them passes every check a capable one does, the carried
+// check among them.
+#[tokio::test]
+async fn a_stream_ending_with_none_of_its_items_listed_is_read_from_what_it_streamed() {
+    for wire in [Wire::Responses, Wire::ResponsesPlan] {
+        let mut outcomes = Vec::new();
+        for behaviour in [Behaviour::Capable, Behaviour::EndsBare] {
+            let server = Server::start(wire, behaviour).await;
+            let report = probe::run(probing(wire, &server.url).as_ref(), false)
+                .await
+                .unwrap_or_else(|e| panic!("{wire:?} {behaviour:?}: {e}"));
+            let carried = report
+                .checks
+                .iter()
+                .find(|c| c.name.starts_with("tools.result.") && c.name.ends_with(".carried"))
+                .unwrap_or_else(|| panic!("{wire:?} {behaviour:?}: {:#?}", report.checks));
+            assert!(carried.passed, "{wire:?} {behaviour:?}: {carried:?}");
+            outcomes.push(
+                report
+                    .checks
+                    .iter()
+                    .map(|c| (c.name.clone(), c.passed))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(outcomes[0], outcomes[1], "{wire:?}");
     }
 }
 

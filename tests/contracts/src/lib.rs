@@ -184,6 +184,12 @@ pub enum Behaviour {
     /// an unknown parameter, as a server speaking the Responses API that is
     /// not OpenAI's might. On another wire it is a capable deployment.
     RefusesReasoningState,
+    /// As a capable deployment whose stream ends with a response listing
+    /// none of the items it streamed whole: each item arrives only as its
+    /// `response.output_item.done`, the shape the live check of 2026-11-21
+    /// suggested of the ChatGPT plan. Only the Responses API streams items;
+    /// on another wire it is a capable deployment.
+    EndsBare,
 }
 
 /// The encrypted reasoning a capable Responses stand-in gives with a call
@@ -363,7 +369,8 @@ impl Server {
                         Behaviour::Capable
                         | Behaviour::StreamCut
                         | Behaviour::StreamError
-                        | Behaviour::Unstreamed => (200, answer(wire, &body)),
+                        | Behaviour::Unstreamed
+                        | Behaviour::EndsBare => (200, answer(wire, &body)),
                         Behaviour::NothingWithATool
                             if body.get("tools").is_some_and(|t| !t.is_null()) =>
                         {
@@ -399,7 +406,8 @@ impl Server {
                         && body["stream"] == true
                         && behaviour != Behaviour::Unstreamed;
                     let (kind, payload) = if streaming {
-                        let whole = streamed(wire.format(), &reply);
+                        let whole =
+                            streamed(wire.format(), &reply, behaviour == Behaviour::EndsBare);
                         let payload = match behaviour {
                             Behaviour::StreamCut => cut(wire.format(), &whole),
                             Behaviour::StreamError => broken(wire.format(), &whole),
@@ -976,8 +984,9 @@ impl Reply {
 }
 
 /// A whole answer in `wire`'s format, as that wire streams it: every text
-/// and every argument in two deltas, then the event that ends the stream.
-fn streamed(wire: Wire, reply: &Value) -> String {
+/// and every argument in two deltas, then the event that ends the stream,
+/// on the Responses API its response listing no items where `bare`.
+fn streamed(wire: Wire, reply: &Value, bare: bool) -> String {
     let halves = |text: &str| -> Vec<String> {
         let cut = text
             .char_indices()
@@ -1098,9 +1107,13 @@ fn streamed(wire: Wire, reply: &Value) -> String {
                 Some("failed") => "response.failed",
                 _ => "response.completed",
             };
+            let mut ending = reply.clone();
+            if bare {
+                ending["output"] = json!([]);
+            }
             event(
                 Some(terminal),
-                &json!({ "type": terminal, "response": reply }),
+                &json!({ "type": terminal, "response": ending }),
             );
         }
         Wire::ChatCompletions => {

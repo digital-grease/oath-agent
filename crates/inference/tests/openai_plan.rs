@@ -333,6 +333,80 @@ async fn a_plans_streamed_reasoning_is_kept_and_carried_and_a_refusal_of_it_sent
     assert!(!sent[1].body.to_string().contains("ENC-PLAN"));
 }
 
+/// A stream delivering each of `items` whole, then ending with `ending`.
+fn delivering(items: &[Value], ending: &Value) -> support::Reply {
+    let mut events: Vec<Value> = items
+        .iter()
+        .enumerate()
+        .map(|(at, item)| {
+            json!({ "type": "response.output_item.done", "output_index": at, "item": item })
+        })
+        .collect();
+    events.push(json!({ "type": "response.completed", "response": ending }));
+    support::Reply::events(&events)
+}
+
+// The live check of 2026-11-21: the plan answered the probe's carried check
+// with its call and none of the reasoning it was asked to keep. A streamed
+// answer is each item its stream delivered whole, then each of its last
+// response's the stream did not deliver, so a last response listing fewer
+// items, or less in them, takes nothing from the answer, and an item it
+// lists that was delivered is not read twice.
+#[tokio::test]
+async fn a_plans_answer_is_what_its_stream_delivered_whole_where_its_last_response_lists_less() {
+    let reasoning = json!({
+        "type": "reasoning", "id": "rs_plan", "summary": [], "encrypted_content": "ENC-PLAN"
+    });
+    let thin = json!({ "type": "reasoning", "id": "rs_plan", "summary": [] });
+    let call = call_in(PLAN_NAMESPACE);
+    for (shape, listed) in [
+        ("none listed", json!([])),
+        ("its reasoning listed thin", json!([thin, call.clone()])),
+        ("its reasoning left out", json!([call.clone()])),
+        ("all listed", json!([reasoning.clone(), call.clone()])),
+    ] {
+        let server = server(delivering(
+            &[reasoning.clone(), call.clone()],
+            &completed(listed),
+        ))
+        .await;
+        let result = adapter(&server.url, Plan::giving("access-plan"))
+            .invoke(request().keeping_reasoning(true))
+            .await
+            .unwrap();
+        assert_eq!(result.tool_calls().len(), 1, "{shape}: {:?}", result.items);
+        assert_eq!(result.tool_calls()[0].name, "inspect.file", "{shape}");
+        let state = result
+            .reasoning_state
+            .unwrap_or_else(|| panic!("{shape}: {:?}", result.reasoning_unkept));
+        assert_eq!(state.len(), 1, "{shape}");
+        assert_eq!(result.reasoning_unkept, None, "{shape}");
+    }
+
+    // An item the stream never delivered whole is its last response's: here
+    // the answer's text, which the reasoning led to, so none is kept.
+    let text = json!({
+        "type": "message", "id": "m", "role": "assistant", "status": "completed",
+        "content": [{ "type": "output_text", "text": "three", "annotations": [] }]
+    });
+    let server = server(delivering(
+        std::slice::from_ref(&reasoning),
+        &completed(json!([reasoning.clone(), text])),
+    ))
+    .await;
+    let result = adapter(&server.url, Plan::giving("access-plan"))
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap();
+    assert_eq!(result.text(), "three");
+    assert!(result.tool_calls().is_empty());
+    assert_eq!(result.reasoning_state, None);
+    assert_eq!(
+        result.reasoning_unkept,
+        Some(oath_inference::contract::ReasoningUnkept::NotBeforeACall)
+    );
+}
+
 // The first live sign-in, 2026-11-12: OpenAI's plan route answered `200`
 // with its stream and no content type, which the adapter read as one JSON
 // body and refused. A plan's answer is read however its stream is typed.

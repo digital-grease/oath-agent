@@ -119,7 +119,10 @@ For the rest of that turn oath sends it back with the call's result, so the
 model carries on from where it was rather than reasoning again from the
 start. It is kept in memory for the turn alone, never written to disk, and
 sent only to the deployment that gave it. `oath model probe` checks that
-the provider takes it back, as `tools.result.<level>.carried`.
+the provider takes it back, as `tools.result.<level>.carried`; where it
+fails because the model left nothing to carry, the check says why: the
+answer held no reasoning, its reasoning came without its encrypted form, it
+was not right before the call, or the server refused it.
 
 ## `models.toml`
 

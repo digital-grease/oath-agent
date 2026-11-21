@@ -68,10 +68,14 @@
 //! The answer is read as the Responses API streams it: output text and a
 //! function call's arguments as they arrive, and at `response.completed`,
 //! `response.incomplete` or `response.failed` the response that event carries,
-//! read by the same code as a whole answer. Reasoning is not streamed, as it is
-//! not kept.
+//! read by the same code as a whole answer. Its items are each item the stream
+//! delivered whole, `response.output_item.done`, in its order, then each of
+//! that response's the stream did not deliver, so an answer is never less than
+//! what was streamed of it: a server may end its stream with a response that
+//! lists fewer items than it streamed. Reasoning is not streamed as text, as it
+//! is not shown.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -84,7 +88,7 @@ use serde_json::{Value, json};
 
 use crate::contract::{
     InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
-    ReasoningCarried, ReasoningState, StreamEvent, ToolCall,
+    ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
 };
 use crate::credential::{CredentialBinding, CredentialResolver, Secret, TokenError, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
@@ -148,6 +152,9 @@ struct Rendering {
     carried_tokens: u64,
     /// Whether it asks for the answer's reasoning state.
     asked: bool,
+    /// Whether its request keeps reasoning and its server refused the
+    /// state, so it asks for none.
+    refused: bool,
 }
 
 impl Rendering {
@@ -164,6 +171,7 @@ impl Rendering {
 struct Kept {
     keep: bool,
     carried: usize,
+    refused: bool,
 }
 
 impl From<&Rendering> for Kept {
@@ -171,6 +179,7 @@ impl From<&Rendering> for Kept {
         Self {
             keep: rendering.keep,
             carried: rendering.carried,
+            refused: rendering.refused,
         }
     }
 }
@@ -524,6 +533,9 @@ impl OpenaiAdapter {
             carried,
             carried_tokens,
             asked,
+            // A request keeping reasoning is rendered without it only once
+            // its server refused it.
+            refused: request.keeps_reasoning && !carry,
         })
     }
 
@@ -848,6 +860,9 @@ fn normalize_answer(
     // right before, and those not yet followed by one.
     let mut reasoning: Vec<(usize, Value)> = Vec::new();
     let mut pending: Vec<Value> = Vec::new();
+    // What the answer's reasoning was, where none of it is kept, for the
+    // reason the result gives.
+    let (mut reasoned, mut encrypted) = (false, false);
     for item in body["output"]
         .as_array()
         .map(Vec::as_slice)
@@ -926,11 +941,12 @@ fn normalize_answer(
             // item. Its encrypted form is kept, where the request keeps it, as
             // opaque state for the turn's next call alone.
             "reasoning" => {
-                if kept.keep
-                    && item["encrypted_content"]
-                        .as_str()
-                        .is_some_and(|content| !content.is_empty())
-                {
+                reasoned = true;
+                let sealed = item["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|content| !content.is_empty());
+                encrypted |= sealed;
+                if kept.keep && sealed {
                     pending.push(item.clone());
                 }
             }
@@ -982,6 +998,17 @@ fn normalize_answer(
             .collect(),
         tokens,
     );
+    let reasoning_unkept = if kept.refused {
+        Some(ReasoningUnkept::Refused)
+    } else {
+        (kept.keep && reasoning_state.is_none()).then_some(if !reasoned {
+            ReasoningUnkept::Absent
+        } else if !encrypted {
+            ReasoningUnkept::Unencrypted
+        } else {
+            ReasoningUnkept::NotBeforeACall
+        })
+    };
     let reasoning_carried = (kept.carried > 0).then(|| ReasoningCarried {
         sent: kept.carried,
         withheld: withheld(body),
@@ -1023,6 +1050,7 @@ fn normalize_answer(
         provider_state: None,
         reasoning_state,
         reasoning_carried,
+        reasoning_unkept,
         reached: None,
     })
 }
@@ -1103,6 +1131,8 @@ struct ResponsesStream {
     /// What it keeps of the answer's reasoning, and carried of earlier
     /// answers'.
     kept: Kept,
+    /// Each item the stream delivered whole, by its index in the answer.
+    delivered: BTreeMap<u64, Value>,
 }
 
 impl crate::sse::Assembler for ResponsesStream {
@@ -1111,7 +1141,7 @@ impl crate::sse::Assembler for ResponsesStream {
         event: crate::sse::SseEvent,
     ) -> Result<crate::sse::Assembled, ProviderError> {
         let mut out = crate::sse::Assembled::default();
-        let data: Value = serde_json::from_str(&event.data).map_err(|_| {
+        let mut data: Value = serde_json::from_str(&event.data).map_err(|_| {
             ProviderError::new(ErrorClass::Unknown, "a streamed event that is not JSON")
         })?;
         let kind = data["type"]
@@ -1143,7 +1173,7 @@ impl crate::sse::Assembler for ResponsesStream {
                     });
                 }
             }
-            "response.output_item.done" if data["item"]["type"] == "function_call" => {
+            "response.output_item.done" => {
                 let item = &data["item"];
                 let offered = item
                     .get("namespace")
@@ -1152,7 +1182,7 @@ impl crate::sse::Assembler for ResponsesStream {
                 if let Some(name) = self
                     .names
                     .get(item["name"].as_str().unwrap_or_default())
-                    .filter(|_| offered)
+                    .filter(|_| offered && item["type"] == "function_call")
                 {
                     out.events.push(StreamEvent::ToolCallCompleted(ToolCall {
                         call_id: item["call_id"].as_str().unwrap_or_default().to_owned(),
@@ -1160,16 +1190,24 @@ impl crate::sse::Assembler for ResponsesStream {
                         arguments: item["arguments"].as_str().unwrap_or_default().to_owned(),
                     }));
                 }
+                // An item its server gives no index is the next one.
+                let at = data["output_index"].as_u64().unwrap_or_else(|| {
+                    self.delivered.keys().next_back().map_or(0, |last| last + 1)
+                });
+                if item.is_object() {
+                    self.delivered.insert(at, item.clone());
+                }
             }
             "response.completed" | "response.incomplete" | "response.failed" => {
-                let response = &data["response"];
+                let mut response = data["response"].take();
+                with_delivered(&mut response, std::mem::take(&mut self.delivered));
                 let usage = usage_of(&response["usage"], self.plan);
                 self.usage = usage;
                 out.events.push(StreamEvent::UsageUpdate(usage));
                 out.done = Some(
                     normalize_answer(
                         &self.request,
-                        response,
+                        &response,
                         &self.names,
                         self.schema_requested,
                         self.request_id.clone(),
@@ -1189,6 +1227,37 @@ impl crate::sse::Assembler for ResponsesStream {
     fn ended(self) -> Result<InferenceResult, ProviderError> {
         Err(crate::sse::cut_short().with_usage(self.usage))
     }
+}
+
+/// `response`, a stream's last, given the items the stream delivered whole
+/// (module docs): those, in their order, then each of its own the stream did
+/// not deliver, an item known by its id, or by its place where it has none.
+/// An answer is never less than what was streamed of it, as a server may end
+/// its stream with a response listing fewer items than it streamed, or
+/// listing them with less in them: the live check of 2026-11-21 found the
+/// ChatGPT plan's answer, with its call, holding none of the reasoning it was
+/// asked to keep.
+fn with_delivered(response: &mut Value, delivered: BTreeMap<u64, Value>) {
+    if delivered.is_empty() || !response.is_object() {
+        return;
+    }
+    let ids: HashSet<String> = delivered
+        .values()
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    let undelivered: Vec<Value> = response["output"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .filter(|(at, item)| match item["id"].as_str() {
+            Some(id) => !ids.contains(id),
+            None => !delivered.contains_key(&(*at as u64)),
+        })
+        .map(|(_, item)| item)
+        .collect();
+    response["output"] = Value::Array(delivered.into_values().chain(undelivered).collect());
 }
 
 /// The prompt's tokens as an overflow's message counts them, where it does,
@@ -1473,6 +1542,7 @@ impl OpenaiAdapter {
                 usage: Usage::default(),
                 plan,
                 kept,
+                delivered: BTreeMap::new(),
             },
             self.deployment.timeout,
             self.bounds,
