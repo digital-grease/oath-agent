@@ -53,6 +53,15 @@
 //! cannot turn its reasoning off is found without `OFF`, and nothing of
 //! reasoning to one that answered at none. Every other check says nothing of
 //! reasoning, so a refusal of `none` fails no check but `OFF`'s.
+//!
+//! At the lowest level above `OFF` the deployment answered at, a tool's
+//! result is continued from, told and no capability's, from the record
+//! alone, as every call can be; and where the adapter keeps a reasoning
+//! model's state ([`carries_reasoning`]), again with the reasoning that led
+//! to its call carried back, as a turn carries it, the user input unchanged so
+//! nothing precedes the reasoning that was not there when it was given. The
+//! second passes only where the answer came from the result and the provider
+//! set none of the reasoning aside.
 
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
 use oath_core::ids::{ContextManifestId, InvocationId};
@@ -61,7 +70,9 @@ use oath_core::inference::{
 };
 use serde_json::{Value, json};
 
-use crate::contract::{InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor};
+use crate::contract::{
+    CarriedReasoning, InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor,
+};
 use crate::error::{ErrorClass, ProviderError};
 use crate::validation::{JsonSchemaValidator, SchemaValidator};
 
@@ -85,7 +96,7 @@ pub const CHECK_IMAGE_RESULT: &str = "operation contract (artifact.view) viewed 
 /// **Provisional** in form: a name and a number, raised whenever a check is
 /// added, removed or made stricter, so that a verification can be told from
 /// one made by a weaker suite.
-pub const SUITE_VERSION: &str = "oath-contract-4";
+pub const SUITE_VERSION: &str = "oath-contract-5";
 
 /// How many identical structured-output requests must each meet the schema
 /// before it is verified (not one lucky sample). **Provisional**: three is the
@@ -115,6 +126,14 @@ pub const fn mappable_reasoning(provider: ProviderKind) -> &'static [ReasoningIn
         // The scripted model sends nothing, so nothing is mapped.
         ProviderKind::Scripted => &[R::Off],
     }
+}
+
+/// Whether `provider`'s adapter keeps a reasoning model's state for its
+/// turn's next call, so a probe checks it carried: the Responses API's alone so
+/// far.
+#[must_use]
+pub const fn carries_reasoning(provider: ProviderKind) -> bool {
+    matches!(provider, ProviderKind::Openai)
 }
 
 /// `declared`, opened to everything a probe asks of `provider`: tools,
@@ -247,6 +266,10 @@ fn echo_tool() -> ToolDescriptor {
     }
 }
 
+/// What the carried check asks: a call, then an answer from its result.
+const CARRIED_ASK: &str = "Call the tool contract_echo with text set to the code word. Once it \
+                           has returned, answer with the word it returned alone and call no tool.";
+
 /// A tool's result, carried with the call it answers, and the question
 /// asked of it: the continuation checks' context.
 fn continuation() -> Vec<SemanticMessage> {
@@ -319,7 +342,7 @@ enum Streamed {
         deltas: Vec<String>,
         calls: Vec<crate::contract::ToolCall>,
         last: bool,
-        result: crate::contract::InferenceResult,
+        result: Box<crate::contract::InferenceResult>,
     },
     Refused(ProviderError),
 }
@@ -417,7 +440,7 @@ impl Run<'_> {
                 deltas,
                 calls,
                 last,
-                result,
+                result: Box::new(result),
             }),
             None => Err(inconclusive(ProviderError::new(
                 ErrorClass::Unknown,
@@ -686,6 +709,93 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// A tool's result answered from at `level` with the reasoning that led
+    /// to its call carried back: told, and no capability's, as
+    /// [`Self::continued_while_reasoning`] is, since the host works without the
+    /// state; a person reading a probe sees whether it is used.
+    async fn carried_while_reasoning(
+        &mut self,
+        level: ReasoningIntensity,
+    ) -> Result<(), ProbeError> {
+        let name = format!("tools.result.{}.carried", level_name(level));
+        let request = self
+            .request(instruction(CARRIED_ASK), level)
+            .with_tools(vec![echo_tool()])
+            .keeping_reasoning(true);
+        let first = match self.call(&name, request).await? {
+            Called::Answered(result) => result,
+            Called::Refused(error) => {
+                self.record(&name, None, false, refused(&error));
+                return Ok(());
+            }
+        };
+        let calls = first.tool_calls().len();
+        let arguments = tool_arguments(&first, "contract_echo");
+        let (Some(arguments), 1) = (arguments, calls) else {
+            self.record(&name, None, false, described(&first));
+            return Ok(());
+        };
+        let Some(state) = first.reasoning_state.clone() else {
+            self.record(
+                &name,
+                None,
+                false,
+                "called contract_echo and left no reasoning to carry".to_owned(),
+            );
+            return Ok(());
+        };
+        // The same input, the call after it with its result, and the
+        // reasoning right before the call.
+        let mut messages = instruction(CARRIED_ASK);
+        messages.insert(
+            1,
+            SemanticMessage::text(
+                SemanticRole::ToolObservation,
+                ContextAuthority::ExternalEvidence,
+                "the code word is lantern",
+            )
+            .answering(probe_call("contract_echo", &arguments.to_string())),
+        );
+        let request = self
+            .request(messages, level)
+            .with_tools(vec![echo_tool()])
+            .keeping_reasoning(true)
+            .carrying(CarriedReasoning { response: 0, state });
+        let (passed, detail) = match self.call(&name, request).await? {
+            Called::Answered(result) if result.text().to_lowercase().contains("lantern") => {
+                match &result.reasoning_carried {
+                    Some(carried) if carried.withheld.is_empty() => (
+                        true,
+                        format!(
+                            "answered from the result, {} reasoning {} carried",
+                            carried.sent,
+                            if carried.sent == 1 { "item" } else { "items" }
+                        ),
+                    ),
+                    Some(carried) => (
+                        false,
+                        format!(
+                            "answered from the result; the provider set aside {} of {} reasoning \
+                             items: {}",
+                            carried.withheld.len(),
+                            carried.sent,
+                            carried.withheld.join(", ")
+                        ),
+                    ),
+                    None => (
+                        false,
+                        "answered from the result without its reasoning, refused or not sent"
+                            .to_owned(),
+                    ),
+                }
+            }
+            Called::Answered(result) => (false, described(&result)),
+            Called::Refused(error) => (false, refused(&error)),
+        };
+        self.record(&name, None, passed, detail);
+        Ok(())
+    }
+
     async fn structured_output(&mut self) -> Result<Finding, ProbeError> {
         let schema = structured_schema();
         let mut met = 0;
@@ -821,6 +931,9 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
         .find(|level| *level != ReasoningIntensity::Off);
     if let Some(level) = reasoned {
         run.continued_while_reasoning(level).await?;
+        if carries_reasoning(adapter.provider_kind()) {
+            run.carried_while_reasoning(level).await?;
+        }
     }
     // Where claimed: a deployment that declares no image is never sent one, by
     // a probe as by a turn.
@@ -1069,6 +1182,8 @@ mod tests {
                 provider_request_id: None,
                 provider_response_id: None,
                 provider_state: None,
+                reasoning_state: None,
+                reasoning_carried: None,
                 reached: None,
             };
         let text = |text: &str| InferenceOutputItem::AssistantText {

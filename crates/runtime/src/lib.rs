@@ -493,6 +493,11 @@
 //! decision, so a change binds from the next model call. A host built with no default asks for the least a deployment
 //! offers, as before.
 //!
+//! A turn also keeps the reasoning each answer leaves, opaque ([`oath_inference::contract::ReasoningState`]), in its
+//! own memory and nowhere else, and carries it to each later call of the turn on the deployment that gave it: the
+//! newest first, within an eighth of the call's input budget and only what the compiled context leaves, let go on
+//! another deployment and on an overflow. A resumed turn has none.
+//!
 //! # What is deliberately absent
 //!
 //! * **Orchestration past depth one.** Children run while their parent

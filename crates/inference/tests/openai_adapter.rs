@@ -796,6 +796,398 @@ async fn a_cancelled_call_returns_cancelled_promptly() {
     assert_eq!(error.class, ErrorClass::Cancelled);
 }
 
+// ── A reasoning model's state, carried through its turn ──────────────────: an
+// answer's encrypted reasoning items are opaque state the turn holds in memory,
+// sent back verbatim right before the call each led to, and never stored.
+
+/// A reasoning item as the provider gives one, its encrypted reasoning
+/// `content`.
+fn encrypted(id: &str, content: &str) -> Value {
+    json!({ "type": "reasoning", "id": id, "summary": [], "encrypted_content": content })
+}
+
+fn called(call_id: &str, path: &str) -> Value {
+    json!({
+        "type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+        "name": "inspect_file", "arguments": format!(r#"{{"path":"{path}"}}"#),
+        "status": "completed"
+    })
+}
+
+/// An answer that reasoned before each of its two calls, and before a
+/// message between them, which led to no call.
+fn reasoned_twice() -> Value {
+    answer(json!([
+        encrypted("rs_a", "ENC-A"),
+        called("call_1", "a.py"),
+        encrypted("rs_b", "ENC-B"),
+        said("checking the next one"),
+        encrypted("rs_c", "ENC-C"),
+        called("call_2", "b.py"),
+    ]))
+}
+
+/// The state `reply`'s answer leaves, asked for at `MEDIUM`.
+async fn state_of(reply: Value) -> oath_inference::contract::ReasoningState {
+    let server = Server::start(Reply::ok(reply)).await;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap()
+        .reasoning_state
+        .expect("the answer left reasoning")
+}
+
+/// `request` with its turn's three calls (`with_calls`), carrying `state`
+/// as the first answer's.
+fn carrying(state: oath_inference::contract::ReasoningState) -> InferenceRequest {
+    with_calls(request())
+        .keeping_reasoning(true)
+        .carrying(oath_inference::contract::CarriedReasoning { response: 0, state })
+}
+
+#[tokio::test]
+async fn an_answers_reasoning_is_kept_only_where_asked_and_only_what_led_to_a_call() {
+    let server = Server::start(Reply::ok(reasoned_twice())).await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let kept = adapter
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap();
+    let state = kept.reasoning_state.expect("kept");
+    // The item before the message led to no call and is not kept.
+    assert_eq!(state.len(), 2);
+    assert_eq!(state.tokens(), 23, "the provider's count of the reasoning");
+    assert_eq!(kept.reasoning_carried, None, "nothing was carried");
+    assert!(
+        kept.items
+            .iter()
+            .all(|item| !format!("{item:?}").contains("ENC-")),
+        "never an output item"
+    );
+    assert_eq!(
+        server.requests()[0].body["include"],
+        json!(["reasoning.encrypted_content"])
+    );
+
+    let unkept = adapter.invoke(request()).await.unwrap();
+    assert_eq!(unkept.reasoning_state, None);
+    assert!(server.requests()[1].body.get("include").is_none());
+
+    // `OFF` asks for no reasoning, so for no state.
+    let mut off = request().keeping_reasoning(true).reasoning_by_default(true);
+    off.reasoning = ReasoningIntensity::Off;
+    adapter.invoke(off).await.unwrap();
+    assert_eq!(server.requests()[2].body["reasoning"]["effort"], "none");
+    assert!(server.requests()[2].body.get("include").is_none());
+}
+
+#[tokio::test]
+async fn kept_reasoning_goes_back_verbatim_right_before_the_call_it_led_to() {
+    let state = state_of(reasoned_twice()).await;
+    let server = Server::start(Reply::ok(answer(json!([said("done")])))).await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(carrying(state))
+        .await
+        .unwrap();
+    let input = server.requests()[0].body["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let shape: Vec<String> = input[1..]
+        .iter()
+        .map(|item| {
+            format!(
+                "{} {}",
+                item["type"].as_str().unwrap(),
+                item["call_id"].as_str().or(item["id"].as_str()).unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            "reasoning rs_a",
+            "function_call operation_a",
+            "reasoning rs_c",
+            "function_call operation_b",
+            "function_call_output operation_a",
+            "function_call_output operation_b",
+            "function_call operation_c",
+            "function_call_output operation_c",
+        ]
+    );
+    assert_eq!(
+        input[1],
+        encrypted("rs_a", "ENC-A"),
+        "as the provider gave it"
+    );
+    assert_eq!(input[3], encrypted("rs_c", "ENC-C"));
+    assert_eq!(
+        result.reasoning_carried,
+        Some(oath_inference::contract::ReasoningCarried {
+            sent: 2,
+            withheld: Vec::new(),
+        })
+    );
+}
+
+// The compiler may order an answer's results otherwise than the model made its
+// calls; carried with their reasoning, the answer's calls go back in the
+// model's order, each reasoning item right before its own call.
+#[tokio::test]
+async fn an_answers_calls_go_back_in_the_models_order_with_each_reasoning_before_its_own() {
+    let two_tools = || {
+        request().with_tools(vec![
+            ToolDescriptor {
+                name: "inspect.file".into(),
+                description: "read a file".into(),
+                input_schema: json!({ "type": "object" }),
+            },
+            ToolDescriptor {
+                name: "inspect.list".into(),
+                description: "list a directory".into(),
+                input_schema: json!({ "type": "object" }),
+            },
+        ])
+    };
+    let server = Server::start(Reply::ok(answer(json!([
+        encrypted("rs_a", "ENC-A"),
+        called("call_1", "a.py"),
+        encrypted("rs_b", "ENC-B"),
+        {
+            "type": "function_call", "id": "fc_call_2", "call_id": "call_2",
+            "name": "inspect_list", "arguments": r#"{"path":"src"}"#, "status": "completed"
+        },
+    ]))))
+    .await;
+    let state = adapter_at(&server.url, Some(KEY))
+        .invoke(two_tools().keeping_reasoning(true))
+        .await
+        .unwrap()
+        .reasoning_state
+        .expect("kept");
+
+    let call = |id: &str, tool: &str, arguments: &str| oath_core::context::AnsweredCall {
+        call_id: id.to_owned(),
+        tool: tool.to_owned(),
+        arguments: arguments.to_owned(),
+        response: 0,
+        failed: false,
+    };
+    let mut carrying = two_tools()
+        .keeping_reasoning(true)
+        .carrying(oath_inference::contract::CarriedReasoning { response: 0, state });
+    // Compiled the other way about.
+    carrying.context.messages.extend([
+        message(SemanticRole::ToolObservation, "LISTED").answering(call(
+            "operation_list",
+            "inspect.list",
+            r#"{"path":"src"}"#,
+        )),
+        message(SemanticRole::ToolObservation, "READ").answering(call(
+            "operation_file",
+            "inspect.file",
+            r#"{"path":"a.py"}"#,
+        )),
+    ]);
+    let server = Server::start(Reply::ok(answer(json!([said("done")])))).await;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(carrying)
+        .await
+        .unwrap();
+    let input = server.requests()[0].body["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let shape: Vec<String> = input[1..]
+        .iter()
+        .map(|item| {
+            format!(
+                "{} {}",
+                item["type"].as_str().unwrap(),
+                item["call_id"].as_str().or(item["id"].as_str()).unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            "reasoning rs_a",
+            "function_call operation_file",
+            "reasoning rs_b",
+            "function_call operation_list",
+            "function_call_output operation_file",
+            "function_call_output operation_list",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reasoning_goes_only_with_the_calls_its_answer_made() {
+    // An answer of one call cannot be sent with an answer of two.
+    let state = state_of(answer(json!([
+        encrypted("rs_a", "ENC-A"),
+        called("call_1", "a.py"),
+    ])))
+    .await;
+    let server = Server::start(Reply::ok(answer(json!([said("done")])))).await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let result = adapter.invoke(carrying(state.clone())).await.unwrap();
+    assert!(
+        server.requests()[0].body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "reasoning")
+    );
+    assert_eq!(result.reasoning_carried, None, "none was sent");
+
+    // Nor where the caller keeps none.
+    let mut unkept = carrying(state);
+    unkept.keeps_reasoning = false;
+    adapter.invoke(unkept).await.unwrap();
+    assert!(!server.requests()[1].body.to_string().contains("ENC-A"));
+}
+
+#[tokio::test]
+async fn reasoning_the_provider_set_aside_is_reported_with_its_reason() {
+    let state = state_of(reasoned_twice()).await;
+    let mut reply = answer(json!([said("done")]));
+    reply["input_transformations"] = json!([
+        { "id": "rs_a", "action": "removed", "reason": "prefix_mismatch", "type": "reasoning" }
+    ]);
+    let server = Server::start(Reply::ok(reply)).await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(carrying(state))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.reasoning_carried,
+        Some(oath_inference::contract::ReasoningCarried {
+            sent: 2,
+            withheld: vec!["prefix_mismatch".to_owned()],
+        })
+    );
+}
+
+/// A server that refuses any request carrying or asking for reasoning
+/// state, as one that does not know it might, and answers the rest.
+async fn refusing_state() -> support::Server {
+    support::Server::answering(
+        |body| {
+            let stateful = body.get("include").is_some()
+                || body["input"]
+                    .as_array()
+                    .is_some_and(|input| input.iter().any(|item| item["type"] == "reasoning"));
+            if stateful {
+                Reply::error(
+                    400,
+                    "invalid_request_error",
+                    None,
+                    "Unknown parameter: include",
+                )
+            } else {
+                Reply::ok(answer(json!([said("done")])))
+            }
+        },
+        "/v1/responses",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_call_refused_for_its_reasoning_state_is_sent_again_without_it_and_none_after() {
+    let state = state_of(reasoned_twice()).await;
+    let server = refusing_state().await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let result = adapter.invoke(carrying(state.clone())).await.unwrap();
+    assert_eq!(result.text(), "done");
+    assert_eq!(result.reasoning_carried, None, "sent without it");
+    let sent = server.requests();
+    assert_eq!(sent.len(), 2, "once with the state, once without");
+    assert!(sent[0].body.get("include").is_some());
+    assert!(sent[1].body.get("include").is_none());
+    assert!(!sent[1].body.to_string().contains("ENC-"));
+    assert_eq!(
+        sent[0].body["input"][2], sent[1].body["input"][1],
+        "the same call"
+    );
+
+    // Its server refused the state: the adapter asks for none again.
+    adapter.invoke(carrying(state)).await.unwrap();
+    let sent = server.requests();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2].body.get("include").is_none());
+    assert!(!sent[2].body.to_string().contains("ENC-"));
+}
+
+#[tokio::test]
+async fn a_refusal_the_state_did_not_cause_is_the_calls_and_the_state_still_asked() {
+    let server = Server::start(Reply::error(
+        400,
+        "invalid_request_error",
+        None,
+        "Invalid value for input",
+    ))
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let error = adapter
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, ErrorClass::InvalidRequest);
+    assert_eq!(server.requests().len(), 2, "sent again without the state");
+    let _ = adapter.invoke(request().keeping_reasoning(true)).await;
+    assert!(
+        server.requests()[2].body.get("include").is_some(),
+        "the state was not the cause, so it is still asked for"
+    );
+}
+
+#[tokio::test]
+async fn carried_reasoning_is_estimated_by_its_tokens_never_its_encrypted_text() {
+    let long = "E".repeat(30_000);
+    let mut reply = answer(json!([
+        encrypted("rs_a", &long),
+        called("call_1", "a.py"),
+        called("call_2", "b.py"),
+    ]));
+    reply["usage"]["output_tokens_details"]["reasoning_tokens"] = json!(50);
+    let state = state_of(reply).await;
+    assert_eq!(state.tokens(), 50);
+    let adapter = adapter_at("http://127.0.0.1:9/v1/responses", Some(KEY));
+    let without = adapter
+        .estimate_input_tokens(&with_calls(request()).keeping_reasoning(true))
+        .unwrap();
+    let with = adapter.estimate_input_tokens(&carrying(state)).unwrap();
+    assert!(
+        (without + 50..without + 100).contains(&with),
+        "{without} without, {with} with: its tokens, and the item's framing"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_state_is_in_no_serialized_or_debug_form() {
+    let state = state_of(reasoned_twice()).await;
+    let request = carrying(state.clone());
+    let server = Server::start(Reply::ok(reasoned_twice())).await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(request.clone())
+        .await
+        .unwrap();
+    assert!(result.reasoning_state.is_some());
+    for shown in [
+        serde_json::to_string(&request).unwrap(),
+        serde_json::to_string(&result).unwrap(),
+        format!("{request:?}"),
+        format!("{result:?}"),
+        format!("{state:?}"),
+    ] {
+        assert!(!shown.contains("ENC-"), "{shown}");
+    }
+}
+
 // ── Live, by hand ─────────────────────────────────────────────────────────
 
 /// A real call to the Responses API. Ignored by default.

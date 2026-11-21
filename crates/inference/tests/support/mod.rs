@@ -81,13 +81,23 @@ pub(crate) struct Server {
 impl Server {
     /// A server answering every request at `path` with `reply`.
     pub(crate) async fn start(reply: Reply, path: &str) -> Self {
+        Self::answering(move |_| reply.clone(), path).await
+    }
+
+    /// A server answering each request at `path` as `answer` says of its
+    /// body.
+    pub(crate) async fn answering(
+        answer: impl Fn(&Value) -> Reply + Send + Sync + 'static,
+        path: &str,
+    ) -> Self {
+        let answer = Arc::new(answer);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}{path}", listener.local_addr().unwrap());
         let received = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&received);
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let reply = reply.clone();
+                let answer = Arc::clone(&answer);
                 let log = Arc::clone(&log);
                 tokio::spawn(async move {
                     let mut buffer = Vec::new();
@@ -123,6 +133,7 @@ impl Server {
                         .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
                         .collect();
                     let body = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
+                    let reply = answer(&body);
                     log.lock().unwrap().push(Received { headers, body });
 
                     tokio::time::sleep(reply.delay).await;

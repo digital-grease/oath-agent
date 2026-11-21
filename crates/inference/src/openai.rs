@@ -27,6 +27,18 @@
 //!   record `OFF` unsupported. A level it does not map is refused, never
 //!   approximated. Its reasoning items are private and never become output
 //!   items.
+//! * **Reasoning state.** Where a request keeps it, an answer's reasoning
+//!   items, encrypted by the provider, are the result's opaque
+//!   [`ReasoningState`], each with the call it came right before, and a later
+//!   call of the turn sends them back verbatim right before those calls, as
+//!   OpenAI asks, to the same deployment alone and only where the answer's
+//!   calls are sent whole. The host keeps them in memory for the turn and never
+//!   stores them; a call without them is answered from the same context. A
+//!   request keeping state that asks a level above `OFF` includes
+//!   `reasoning.encrypted_content`. A server that refuses a call for its state
+//!   is sent it again without, and once that is answered the adapter asks for
+//!   and sends no state again. What the provider set aside of what was sent,
+//!   its `input_transformations`, is the result's [`ReasoningCarried`].
 //! * **Output** is a list of items, messages and function calls apart, a
 //!   refusal as a content part of its own, and a response cut short says why
 //!   in `incomplete_details`.
@@ -60,6 +72,7 @@
 //! not kept.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,7 +84,7 @@ use serde_json::{Value, json};
 
 use crate::contract::{
     InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
-    StreamEvent, ToolCall,
+    ReasoningCarried, ReasoningState, StreamEvent, ToolCall,
 };
 use crate::credential::{CredentialBinding, CredentialResolver, Secret, TokenError, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
@@ -117,6 +130,51 @@ const SCHEMA_NAME: &str = "result";
 /// plan route takes them.
 pub const PLAN_NAMESPACE: &str = "host";
 
+/// What a request includes so that a reasoning item comes back with its
+/// encrypted reasoning: the default where nothing is stored, and still
+/// accepted, so a server that returns it only when asked returns it.
+pub const REASONING_STATE_INCLUDE: &str = "reasoning.encrypted_content";
+
+/// A call's body, rendered, and what it says of reasoning state.
+struct Rendering {
+    body: Value,
+    /// The rendered tool names, back to the catalogue's.
+    names: HashMap<String, String>,
+    /// Whether the answer's reasoning is kept for the turn's next call.
+    keep: bool,
+    /// How many items of earlier answers' reasoning it carries.
+    carried: usize,
+    /// What those take of the window, as each state counts itself.
+    carried_tokens: u64,
+    /// Whether it asks for the answer's reasoning state.
+    asked: bool,
+}
+
+impl Rendering {
+    /// Whether it carries reasoning state or asks for any: what a server
+    /// that does not know it may refuse it for.
+    const fn uses_state(&self) -> bool {
+        self.asked || self.carried > 0
+    }
+}
+
+/// What the reading of an answer keeps of its reasoning, and what the call
+/// carried of earlier answers'.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    keep: bool,
+    carried: usize,
+}
+
+impl From<&Rendering> for Kept {
+    fn from(rendering: &Rendering) -> Self {
+        Self {
+            keep: rendering.keep,
+            carried: rendering.carried,
+        }
+    }
+}
+
 /// How a call is paid for, and so what is sent with it.
 enum Access {
     /// An API key, resolved at each call.
@@ -152,6 +210,9 @@ pub struct OpenaiAdapter {
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
     bounds: crate::sse::StreamBounds,
+    /// Whether its server refused reasoning state, so it asks for none and
+    /// sends none for the rest of its life.
+    refuses_state: AtomicBool,
 }
 
 impl std::fmt::Debug for OpenaiAdapter {
@@ -177,6 +238,7 @@ impl OpenaiAdapter {
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
+            refuses_state: AtomicBool::new(false),
         }
     }
 
@@ -195,6 +257,7 @@ impl OpenaiAdapter {
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
+            refuses_state: AtomicBool::new(false),
         }
     }
 
@@ -235,7 +298,14 @@ impl OpenaiAdapter {
         // Prepared on the calling thread: a caller of this is not on the
         // async executor, where the adapter's own calls prepare off it.
         let prepared = crate::scale::prepare_here(request, self.image_target());
-        self.render_with(request, Images::Sent(&prepared))
+        self.render_with(request, Images::Sent(&prepared), self.carries(request))
+            .map(|rendering| (rendering.body, rendering.names))
+    }
+
+    /// Whether `request` keeps and carries reasoning state on this adapter:
+    /// where it asks to, unless the server refused that state once.
+    fn carries(&self, request: &InferenceRequest) -> bool {
+        request.keeps_reasoning && !self.refuses_state.load(Ordering::Relaxed)
     }
 
     /// What a call's images are scaled to: the native edge its model
@@ -245,12 +315,14 @@ impl OpenaiAdapter {
     }
 
     /// As [`Self::render`], its images written as their call prepared them
-    /// or, to be measured, left empty.
+    /// or, to be measured, left empty, and reasoning state kept and carried
+    /// where `carry`.
     fn render_with(
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
-    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        carry: bool,
+    ) -> Result<Rendering, ProviderError> {
         // The stable fragments' end is a cache mark this API takes none of:
         // it caches a byte-identical prefix by itself.
         let Rendered {
@@ -283,12 +355,49 @@ impl OpenaiAdapter {
         })];
         // The turn's calls, each answer's in order and then what each
         // returned, as the API's own items. Written by the host from its
-        // record: no item's `id` and no reasoning item, the host keeping none;
-        // on the plan route, in the namespace its tools are offered in. An
-        // image a result carries follows that answer's outputs in a user
-        // message, after a line naming its call.
+        // record, no item's `id`; on the plan route, in the namespace its tools
+        // are offered in. An image a result carries follows that answer's
+        // outputs in a user message, after a line naming its call.
+        //
+        // Before each call, the reasoning that led to it, as the provider
+        // gave it, where the turn kept that answer's and the answer's calls
+        // here are the calls it made, every one, each answer's calls then
+        // sent in the order the model made them: opaque state the host holds in
+        // memory for the turn alone. Measured, each is counted by its tokens,
+        // never by its encrypted text.
+        let (mut carried, mut carried_tokens) = (0, 0);
         for answer in answers(&pairs) {
-            for pair in answer {
+            let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
+            // The answer's calls in the order the model made them, where its
+            // reasoning goes with them; otherwise as compiled.
+            let carrying = answer
+                .first()
+                .filter(|_| carry)
+                .and_then(|first| request.carried_for(first.response))
+                .and_then(|state| state.order(&names).map(|order| (state, order)));
+            let order: Vec<usize> = match &carrying {
+                Some((state, order)) => {
+                    carried += state.len();
+                    carried_tokens += state.tokens();
+                    order.clone()
+                }
+                None => (0..answer.len()).collect(),
+            };
+            for (position, &at) in order.iter().enumerate() {
+                let pair = &answer[at];
+                for item in carrying
+                    .iter()
+                    .flat_map(|(state, _)| state.before(position))
+                {
+                    input.push(match images {
+                        Images::Measured => json!({
+                            "type": "reasoning",
+                            "id": item["id"],
+                            "summary": [],
+                        }),
+                        Images::Sent(_) => item.clone(),
+                    });
+                }
                 let mut call = json!({
                     "type": "function_call",
                     "call_id": pair.call_id,
@@ -301,7 +410,7 @@ impl OpenaiAdapter {
                 input.push(call);
             }
             let mut shown: Vec<Value> = Vec::new();
-            for pair in answer {
+            for pair in order.iter().map(|&at| &answer[at]) {
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": pair.call_id,
@@ -386,6 +495,12 @@ impl OpenaiAdapter {
         if let Some(effort) = effort {
             body["reasoning"] = json!({ "effort": effort });
         }
+        // The answer's reasoning, asked for where it is kept and the model
+        // reasons.
+        let asked = carry && effort.is_some_and(|effort| effort != "none");
+        if asked {
+            body["include"] = json!([REASONING_STATE_INCLUDE]);
+        }
         if let Some(schema) = &request.output_schema {
             if !self.natively_represents(schema) {
                 return Err(ProviderError::new(
@@ -402,7 +517,14 @@ impl OpenaiAdapter {
                 }
             });
         }
-        Ok((body, names))
+        Ok(Rendering {
+            body,
+            names,
+            keep: carry,
+            carried,
+            carried_tokens,
+            asked,
+        })
     }
 
     async fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
@@ -455,7 +577,38 @@ impl OpenaiAdapter {
 
     async fn send(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
         let prepared = crate::scale::prepare_off_executor(request, self.image_target()).await?;
-        let (body, names) = self.render_with(request, Images::Sent(&prepared))?;
+        let rendering =
+            self.render_with(request, Images::Sent(&prepared), self.carries(request))?;
+        if !rendering.uses_state() {
+            return self.post(request, rendering).await;
+        }
+        match self.post(request, rendering).await {
+            Err(error) if refused_as_asked(&error) => {
+                let bare = self.render_with(request, Images::Sent(&prepared), false)?;
+                let answered = self.post(request, bare).await;
+                self.refused_state(&answered);
+                answered
+            }
+            answered => answered,
+        }
+    }
+
+    /// Where a call sent again without reasoning state was answered, the
+    /// state was what its server refused: it is asked for and sent no more.
+    fn refused_state<T>(&self, answered: &Result<T, ProviderError>) {
+        if answered.is_ok() {
+            self.refuses_state.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Send `rendering`, `request`'s body, unstreamed.
+    async fn post(
+        &self,
+        request: &InferenceRequest,
+        rendering: Rendering,
+    ) -> Result<InferenceResult, ProviderError> {
+        let kept = Kept::from(&rendering);
+        let Rendering { body, names, .. } = rendering;
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
         let headers = self.headers().await?;
@@ -480,6 +633,7 @@ impl OpenaiAdapter {
                 &names,
                 request.output_schema.is_some(),
                 false,
+                kept,
             ),
         )
     }
@@ -618,6 +772,7 @@ fn normalize(
     names: &HashMap<String, String>,
     schema_requested: bool,
     plan: bool,
+    kept: Kept,
 ) -> Result<InferenceResult, ProviderError> {
     let request_id = response.header("x-request-id").map(str::to_owned);
     if response.status != 200 {
@@ -629,8 +784,16 @@ fn normalize(
     // Read first: a 200 response this adapter refuses was still billed, and
     // the refusal carries what it cost.
     let usage = usage_of(&body["usage"], plan);
-    normalize_answer(request, &body, names, schema_requested, request_id, usage)
-        .map_err(|error| error.with_usage(usage))
+    normalize_answer(
+        request,
+        &body,
+        names,
+        schema_requested,
+        request_id,
+        usage,
+        kept,
+    )
+    .map_err(|error| error.with_usage(usage))
 }
 
 /// The provider's usage, in [`Usage`]'s terms: cached input apart from the
@@ -662,6 +825,7 @@ fn normalize_answer(
     schema_requested: bool,
     request_id: Option<String>,
     usage: Usage,
+    kept: Kept,
 ) -> Result<InferenceResult, ProviderError> {
     match body["status"].as_str().unwrap_or_default() {
         "completed" | "incomplete" => {}
@@ -680,6 +844,10 @@ fn normalize_answer(
     let mut absent: Vec<bool> = Vec::new();
     let mut unfinished = false;
     let mut refusals: Vec<String> = Vec::new();
+    // The reasoning items kept, each with the position of the call it came
+    // right before, and those not yet followed by one.
+    let mut reasoning: Vec<(usize, Value)> = Vec::new();
+    let mut pending: Vec<Value> = Vec::new();
     for item in body["output"]
         .as_array()
         .map(Vec::as_slice)
@@ -687,6 +855,10 @@ fn normalize_answer(
     {
         match item["type"].as_str().unwrap_or_default() {
             "message" => {
+                // Reasoning that led to text is not kept: the answer's text
+                // is never sent back as an item, and nothing the model did
+                // not write follows an item that is.
+                pending.clear();
                 for part in item["content"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -738,6 +910,8 @@ fn normalize_answer(
                         format!("the model called {rendered:?}, which was not offered"),
                     ));
                 };
+                let position = calls.len();
+                reasoning.extend(pending.drain(..).map(|item| (position, item)));
                 calls.push(ToolCall {
                     call_id: item["call_id"].as_str().unwrap_or_default().to_owned(),
                     name: name.clone(),
@@ -748,9 +922,18 @@ fn normalize_answer(
                 });
                 absent.push(item["arguments"].is_null());
             }
-            // Private reasoning is not persisted; it never becomes an output
-            // item.
-            "reasoning" => {}
+            // Private reasoning is not persisted and never becomes an output
+            // item. Its encrypted form is kept, where the request keeps it, as
+            // opaque state for the turn's next call alone.
+            "reasoning" => {
+                if kept.keep
+                    && item["encrypted_content"]
+                        .as_str()
+                        .is_some_and(|content| !content.is_empty())
+                {
+                    pending.push(item.clone());
+                }
+            }
             other => {
                 return Err(ProviderError::new(
                     ErrorClass::Unknown,
@@ -777,6 +960,32 @@ fn normalize_answer(
             }
         }
     }
+
+    // Its size is what the provider counted of the answer's reasoning, or,
+    // where it said nothing, its encrypted text as text is estimated.
+    let tokens = body["usage"]["output_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            reasoning
+                .iter()
+                .map(|(_, item)| {
+                    (item["encrypted_content"].as_str().unwrap_or_default().len() as u64)
+                        .div_ceil(3)
+                })
+                .sum()
+        });
+    let reasoning_state = ReasoningState::new(
+        reasoning,
+        calls
+            .iter()
+            .filter_map(|call| crate::wire::wire_name(&call.name))
+            .collect(),
+        tokens,
+    );
+    let reasoning_carried = (kept.carried > 0).then(|| ReasoningCarried {
+        sent: kept.carried,
+        withheld: withheld(body),
+    });
 
     let mut items: Vec<InferenceOutputItem> = Vec::new();
     let text = texts.join("");
@@ -812,8 +1021,40 @@ fn normalize_answer(
         provider_request_id: request_id,
         provider_response_id: body["id"].as_str().map(str::to_owned),
         provider_state: None,
+        reasoning_state,
+        reasoning_carried,
         reached: None,
     })
+}
+
+/// Why the provider set aside each reasoning item it was sent, in its
+/// words: its `input_transformations`, each item `removed` with a reason.
+fn withheld(body: &Value) -> Vec<String> {
+    body["input_transformations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|change| {
+            change["type"]
+                .as_str()
+                .is_none_or(|kind| kind == "reasoning")
+                && change["action"]
+                    .as_str()
+                    .is_none_or(|action| action == "removed")
+        })
+        .map(|change| bounded(change["reason"].as_str().unwrap_or("unsaid")))
+        .collect()
+}
+
+/// Whether `error` is a server refusing a request as one it cannot take,
+/// which reasoning state it does not know would be: never a window, a
+/// credential or an outage.
+const fn refused_as_asked(error: &ProviderError) -> bool {
+    matches!(
+        error.class,
+        ErrorClass::InvalidRequest | ErrorClass::UnsupportedParameter
+    )
 }
 
 /// A response that failed with this `error`, normalized by its code.
@@ -859,6 +1100,9 @@ struct ResponsesStream {
     usage: Usage,
     /// Whether the call is on a plan, so its usage costs nothing per token.
     plan: bool,
+    /// What it keeps of the answer's reasoning, and carried of earlier
+    /// answers'.
+    kept: Kept,
 }
 
 impl crate::sse::Assembler for ResponsesStream {
@@ -930,6 +1174,7 @@ impl crate::sse::Assembler for ResponsesStream {
                         self.schema_requested,
                         self.request_id.clone(),
                         usage,
+                        self.kept,
                     )
                     .map_err(|error| error.with_usage(usage))?,
                 );
@@ -1074,13 +1319,15 @@ impl ProviderAdapter for OpenaiAdapter {
     }
 
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
-        let (body, _) = self.render_with(request, Images::Measured)?;
+        let rendering = self.render_with(request, Images::Measured, self.carries(request))?;
+        // Carried reasoning by what it holds, never by its encrypted text.
         Ok(measured(
             request,
-            &body,
+            &rendering.body,
             |text| self.estimate_text_tokens(text),
             |attachment| self.estimate_attachment_tokens(attachment),
-        ))
+        )
+        .saturating_add(rendering.carried_tokens))
     }
 
     /// **Provisional**, as the first adapter's: the provider's tokenizer is
@@ -1127,7 +1374,48 @@ impl ProviderAdapter for OpenaiAdapter {
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
         let prepared = crate::scale::prepare_off_executor(&request, self.image_target()).await?;
-        let (mut body, names) = self.render_with(&request, Images::Sent(&prepared))?;
+        let rendering =
+            self.render_with(&request, Images::Sent(&prepared), self.carries(&request))?;
+        if !rendering.uses_state() {
+            return self.open(request, rendering).await;
+        }
+        // Refused before it streams anything, so sent again whole.
+        let again = request.clone();
+        match self.open(request, rendering).await {
+            Err(error) if refused_as_asked(&error) => {
+                let bare = self.render_with(&again, Images::Sent(&prepared), false)?;
+                let answered = self.open(again, bare).await;
+                self.refused_state(&answered);
+                answered
+            }
+            answered => answered,
+        }
+    }
+
+    async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {
+        if let Some(stop) = self
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&invocation_id)
+        {
+            let _ = stop.send(());
+        }
+        Ok(())
+    }
+}
+
+impl OpenaiAdapter {
+    /// Open `rendering`, `request`'s body, as a stream.
+    async fn open(
+        &self,
+        request: InferenceRequest,
+        rendering: Rendering,
+    ) -> Result<InferenceStream, ProviderError> {
+        let kept = Kept::from(&rendering);
+        let Rendering {
+            mut body, names, ..
+        } = rendering;
         body["stream"] = Value::Bool(true);
         let secret = self.credential().await?;
         let headers = self.headers_with(&secret)?;
@@ -1162,7 +1450,7 @@ impl ProviderAdapter for OpenaiAdapter {
             let schema_requested = request.output_schema.is_some();
             return reached_through(
                 &whole,
-                normalize(&request, &whole, &names, schema_requested, plan),
+                normalize(&request, &whole, &names, schema_requested, plan, kept),
             )
             .map(crate::sse::answered);
         }
@@ -1184,6 +1472,7 @@ impl ProviderAdapter for OpenaiAdapter {
                 calls: HashMap::new(),
                 usage: Usage::default(),
                 plan,
+                kept,
             },
             self.deployment.timeout,
             self.bounds,
@@ -1196,18 +1485,6 @@ impl ProviderAdapter for OpenaiAdapter {
             }),
             reached,
         ))
-    }
-
-    async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {
-        if let Some(stop) = self
-            .inflight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&invocation_id)
-        {
-            let _ = stop.send(());
-        }
-        Ok(())
     }
 }
 

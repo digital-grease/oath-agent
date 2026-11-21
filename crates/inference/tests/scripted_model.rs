@@ -44,6 +44,7 @@ fn declines_in_response(message: &str) -> ScriptedResponse {
         finish_reason: FinishReason::Refusal,
         usage: Usage::default(),
         provider_state: None,
+        reasoning_state: None,
         provider_request_id: None,
         provider_response_id: None,
     }

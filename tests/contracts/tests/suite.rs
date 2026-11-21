@@ -186,6 +186,100 @@ async fn a_model_that_cannot_stop_reasoning_is_found_without_off_and_passes_the_
     }
 }
 
+// On a key's and a plan's Responses API a reasoning model's state is carried
+// back with its call, and the probe says so; the stand-in answers that call
+// only where the reasoning it gave comes back unchanged, right before its call,
+// so a carried check that passes proves the placement. Only the carried check
+// asks for state, and an adapter that keeps none is not checked for it.
+#[tokio::test]
+async fn a_reasoning_models_state_is_carried_back_before_its_call_on_a_key_and_a_plan() {
+    for wire in [Wire::Responses, Wire::ResponsesPlan] {
+        let server = Server::start(wire, Behaviour::Capable).await;
+        let report = probe::run(probing(wire, &server.url).as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
+        let carried = report
+            .checks
+            .iter()
+            .find(|c| c.name.starts_with("tools.result.") && c.name.ends_with(".carried"))
+            .unwrap_or_else(|| panic!("{wire:?}: {:#?}", report.checks));
+        assert!(carried.passed, "{wire:?}: {carried:?}");
+        assert_eq!(carried.capability, None, "{wire:?}: told, no capability's");
+        let requests = server.requests();
+        let asked: Vec<usize> = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.body.get("include").is_some())
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            asked.len(),
+            2,
+            "{wire:?}: the carried check's two calls alone"
+        );
+        let carrying = &requests[asked[1]].body;
+        let input = carrying["input"].as_array().unwrap();
+        let at = input
+            .iter()
+            .position(|item| item["type"] == "reasoning")
+            .unwrap_or_else(|| panic!("{wire:?}: {carrying}"));
+        assert_eq!(input[at], oath_contracts::reasoning_item(), "{wire:?}");
+        assert_eq!(input[at + 1]["type"], "function_call", "{wire:?}");
+        assert_eq!(
+            input[0], requests[asked[0]].body["input"][0],
+            "{wire:?}: the user input unchanged"
+        );
+    }
+    for wire in [Wire::Messages, Wire::ChatCompletions] {
+        let server = Server::start(wire, Behaviour::Capable).await;
+        let report = probe::run(probing(wire, &server.url).as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
+        assert!(
+            report.checks.iter().all(|c| !c.name.ends_with(".carried")),
+            "{wire:?}: {:#?}",
+            report.checks
+        );
+    }
+}
+
+// A provider that sets the carried reasoning aside, and a server that refuses
+// reasoning state, each fail the carried check alone, saying why; every other
+// check passes, since none of them asks for state, and the refused call is
+// answered without it.
+#[tokio::test]
+async fn reasoning_set_aside_or_refused_fails_its_check_alone_and_says_why() {
+    for wire in [Wire::Responses, Wire::ResponsesPlan] {
+        for (behaviour, said) in [
+            (
+                Behaviour::WithholdsReasoning,
+                "set aside 1 of 1 reasoning items: prefix_mismatch",
+            ),
+            (
+                Behaviour::RefusesReasoningState,
+                "left no reasoning to carry",
+            ),
+        ] {
+            let server = Server::start(wire, behaviour).await;
+            let report = probe::run(probing(wire, &server.url).as_ref(), false)
+                .await
+                .unwrap_or_else(|e| panic!("{wire:?} {behaviour:?}: {e}"));
+            let failed: Vec<_> = report.checks.iter().filter(|c| !c.passed).collect();
+            assert_eq!(failed.len(), 1, "{wire:?} {behaviour:?}: {failed:#?}");
+            assert!(
+                failed[0].name.starts_with("tools.result.") && failed[0].name.ends_with(".carried"),
+                "{wire:?} {behaviour:?}: {}",
+                failed[0].name
+            );
+            assert!(
+                failed[0].detail.contains(said),
+                "{wire:?} {behaviour:?}: {}",
+                failed[0].detail
+            );
+        }
+    }
+}
+
 // Structured output is verified only on every one of several identical
 // requests; one lucky answer is discovered, not verified.
 #[tokio::test]

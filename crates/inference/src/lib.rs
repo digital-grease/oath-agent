@@ -119,6 +119,14 @@
 //! [`routing::Router::constraints_of`] routes and compiles for; [`probe::window`] is
 //! the window probe `oath model probe` runs for one.
 //!
+//! # A reasoning model's state
+//!
+//! A request may keep the reasoning an answer leaves and carry earlier answers' back
+//! ([`contract::InferenceRequest::keeps_reasoning`], [`contract::CarriedReasoning`]):
+//! opaque provider state with no serialized form, which only [`openai`] makes and
+//! reads so far. [`probe`]'s `tools.result.<level>.carried` checks a deployment takes
+//! it.
+//!
 //! # Where a sign-in reaches
 //!
 //! [`oauth`] checks a callback's `iss` against the issuer asked before its code is

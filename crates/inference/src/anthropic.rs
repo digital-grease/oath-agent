@@ -964,6 +964,8 @@ fn normalize_answer(
         provider_request_id: request_id,
         provider_response_id: body["id"].as_str().map(str::to_owned),
         provider_state: None,
+        reasoning_state: None,
+        reasoning_carried: None,
         reached: None,
     })
 }

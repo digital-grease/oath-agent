@@ -344,6 +344,8 @@ mod tests {
             provider_request_id: None,
             provider_response_id: None,
             provider_state: None,
+            reasoning_state: None,
+            reasoning_carried: None,
             reached: None,
         }
     }

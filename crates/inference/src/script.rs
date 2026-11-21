@@ -114,6 +114,7 @@ impl ScriptFile {
                     finish_reason,
                     usage: oath_core::inference::Usage::default(),
                     provider_state: None,
+                    reasoning_state: None,
                     provider_request_id: None,
                     provider_response_id: None,
                 }
@@ -143,6 +144,7 @@ impl ScriptFile {
                         finish_reason: FinishReason::Stop,
                         usage: oath_core::inference::Usage::default(),
                         provider_state: None,
+                        reasoning_state: None,
                         provider_request_id: None,
                         provider_response_id: None,
                     }),

@@ -99,6 +99,19 @@ pub struct InferenceRequest {
     /// adapter whose API has no default to leave ignores it.
     #[serde(default)]
     pub reasons_by_default: bool,
+    /// Whether the caller keeps the reasoning an answer leaves, for its
+    /// turn's next call: a turn's do, as no other caller does but the
+    /// probe's check of it. An adapter whose API returns that state only
+    /// when asked asks for it, where the request asks a level above `OFF`; one
+    /// whose API has none ignores it.
+    #[serde(default)]
+    pub keeps_reasoning: bool,
+    /// The reasoning earlier answers of the turn left, each sent with that
+    /// answer's calls, to a deployment of the model that gave it alone.
+    /// Optional by construction: a call without it is answered from the same
+    /// context. Never serialized.
+    #[serde(skip)]
+    pub carried_reasoning: Vec<CarriedReasoning>,
 }
 
 impl InferenceRequest {
@@ -120,6 +133,8 @@ impl InferenceRequest {
             attachments: Vec::new(),
             this_network_only: false,
             reasons_by_default: false,
+            keeps_reasoning: false,
+            carried_reasoning: Vec::new(),
         }
     }
 
@@ -193,6 +208,171 @@ impl InferenceRequest {
         self.reasons_by_default = reasons;
         self
     }
+
+    /// Say whether the caller keeps the reasoning an answer leaves for its
+    /// turn's next call ([`Self::keeps_reasoning`]).
+    #[must_use]
+    pub const fn keeping_reasoning(mut self, keeps: bool) -> Self {
+        self.keeps_reasoning = keeps;
+        self
+    }
+
+    /// Send `carried`, the reasoning an earlier answer of the turn left,
+    /// with that answer's calls ([`Self::carried_reasoning`]).
+    #[must_use]
+    pub fn carrying(mut self, carried: CarriedReasoning) -> Self {
+        self.carried_reasoning.push(carried);
+        self
+    }
+
+    /// The reasoning carried for the turn's model call `response`, counted
+    /// from 0 as [`oath_core::context::AnsweredCall::response`] counts it.
+    #[must_use]
+    pub fn carried_for(&self, response: u32) -> Option<&ReasoningState> {
+        self.carried_reasoning
+            .iter()
+            .find(|carried| carried.response == response)
+            .map(|carried| &carried.state)
+    }
+}
+
+/// The reasoning one answer of a model left for its turn's next call:
+/// opaque provider continuation state.
+///
+/// Reasoning continuation state may be cached as an optimization and is never
+/// canonical, and private reasoning is not persisted by default. So this type
+/// has no serialized form, and the request and the result that carry it skip it
+/// when they are serialized: it lives in a turn's memory from its answer to the
+/// turn's end, and a turn resumed from the record has none. Losing it costs the
+/// model the reasoning it did, never a session.
+///
+/// Only an adapter makes one, of what its provider returned, and only an
+/// adapter of the same deployment reads one. Cloned cheaply: a turn sends
+/// each to every later call of the turn.
+///
+/// `Debug` is written by hand: it says how much, never what, so a log line
+/// about a request or a result is no copy of a model's reasoning.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReasoningState(std::sync::Arc<ReasoningItems>);
+
+/// What a [`ReasoningState`] holds.
+#[derive(PartialEq, Eq)]
+struct ReasoningItems {
+    /// Each item as the provider gave it, with the position, among the
+    /// answer's calls, of the call it came right before.
+    items: Vec<(usize, serde_json::Value)>,
+    /// The answer's calls, by their names on the wire, in order: the calls
+    /// its items may be sent with.
+    calls: Vec<String>,
+    /// The reasoning tokens it holds: the provider's count for its answer,
+    /// or an estimate where it gave none.
+    tokens: u64,
+}
+
+impl ReasoningState {
+    /// The state of an answer whose calls are named `calls`, of `items`,
+    /// each with the position of the call it came right before; `None`
+    /// where there is no item, so that an answer without a call leaves
+    /// none.
+    #[must_use]
+    pub(crate) fn new(
+        items: Vec<(usize, serde_json::Value)>,
+        calls: Vec<String>,
+        tokens: u64,
+    ) -> Option<Self> {
+        (!items.is_empty()).then(|| {
+            Self(std::sync::Arc::new(ReasoningItems {
+                items,
+                calls,
+                tokens,
+            }))
+        })
+    }
+
+    /// The reasoning tokens it holds, as its provider counted them for the
+    /// answer or, where it did not say, as its adapter estimates: what it
+    /// takes of a call's window when it is sent.
+    #[must_use]
+    pub fn tokens(&self) -> u64 {
+        self.0.tokens
+    }
+
+    /// How many items it holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.items.len()
+    }
+
+    /// Whether it holds none, which a state never does.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.items.is_empty()
+    }
+
+    /// Where each of its answer's calls is among an answer's calls as the
+    /// request carries them, named `calls` in that order: by the model's
+    /// order, the index in `calls` of each, the m-th call of a name taken
+    /// as the m-th of that name. `None` where they are not its answer's
+    /// calls, every one, so it is sent with no other answer's.
+    pub(crate) fn order(&self, calls: &[&str]) -> Option<Vec<usize>> {
+        if calls.len() != self.0.calls.len() {
+            return None;
+        }
+        let mut taken = vec![false; calls.len()];
+        self.0
+            .calls
+            .iter()
+            .map(|name| {
+                let at = (0..calls.len()).find(|&at| !taken[at] && calls[at] == name)?;
+                taken[at] = true;
+                Some(at)
+            })
+            .collect()
+    }
+
+    /// The items that came right before the answer's call at `position`,
+    /// in order.
+    pub(crate) fn before(&self, position: usize) -> impl Iterator<Item = &serde_json::Value> {
+        self.0
+            .items
+            .iter()
+            .filter(move |(at, _)| *at == position)
+            .map(|(_, item)| item)
+    }
+}
+
+impl std::fmt::Debug for ReasoningState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReasoningState")
+            .field("items", &self.0.items.len())
+            .field("calls", &self.0.calls.len())
+            .field("tokens", &self.0.tokens)
+            .finish()
+    }
+}
+
+/// One answer's reasoning, carried into a later call of its turn
+/// ([`InferenceRequest::carried_reasoning`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriedReasoning {
+    /// Which of the turn's model calls left it, counted from 0, as
+    /// [`oath_core::context::AnsweredCall::response`] counts them: the
+    /// answer whose calls it goes with.
+    pub response: u32,
+    /// What it left.
+    pub state: ReasoningState,
+}
+
+/// What became of the reasoning a call carried
+/// ([`InferenceResult::reasoning_carried`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningCarried {
+    /// How many items were sent.
+    pub sent: usize,
+    /// The reason the provider gave for each it set aside, in its words, in
+    /// the order sent: a provider keeps none it cannot use, as OpenAI's
+    /// `input_transformations` says of each.
+    pub withheld: Vec<String>,
 }
 
 /// The bytes of an attachment a context names, which the host read and
@@ -298,6 +478,15 @@ pub struct InferenceResult {
     /// the scripted model's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached: Option<oath_core::inference::PolicyTag>,
+    /// The reasoning this answer left for its turn's next call, where the
+    /// request kept it ([`InferenceRequest::keeps_reasoning`]) and the
+    /// provider gave any that led to one of its calls. Never serialized.
+    #[serde(skip)]
+    pub reasoning_state: Option<ReasoningState>,
+    /// What became of the reasoning the request carried; nothing where none
+    /// was sent, a call its adapter sent again without it included.
+    #[serde(skip)]
+    pub reasoning_carried: Option<ReasoningCarried>,
 }
 
 impl InferenceResult {

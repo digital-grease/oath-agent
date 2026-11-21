@@ -2872,6 +2872,240 @@ async fn the_current_route_is_the_roots_open_lease_by_model_and_provider() {
     );
 }
 
+/// A Responses API answer that reasoned, its reasoning encrypted as
+/// `encrypted`, and called `inspect.file` on `path`, as `call_id`.
+fn responses_reasoned_call(call_id: &str, encrypted: &str, path: &str) -> serde_json::Value {
+    json!({
+        "id": format!("resp_{call_id}"),
+        "object": "response",
+        "status": "completed",
+        "output": [
+            {
+                "type": "reasoning", "id": format!("rs_{call_id}"), "summary": [],
+                "encrypted_content": encrypted
+            },
+            {
+                "type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+                "name": "inspect_file", "arguments": json!({ "path": path }).to_string(),
+                "status": "completed"
+            }
+        ],
+        "usage": {
+            "input_tokens": 10,
+            "input_tokens_details": { "cached_tokens": 0 },
+            "output_tokens": 50,
+            "output_tokens_details": { "reasoning_tokens": 40 }
+        }
+    })
+}
+
+/// The OpenAI deployments `endpoints` name, in order, each of one model that
+/// reasons, each bound to a key of its own.
+fn reasoning_openai(lab: &Lab, endpoints: &[(&str, &str)]) {
+    let mut models = String::from(
+        "schema_version = 1\n\
+         [models.gpt]\nfamily = \"gpt\"\nversion = \"5\"\ncontext_limit = 400000\n\
+         output_limit = 8192\ntools = true\nreasoning = [\"OFF\", \"LOW\", \"MEDIUM\", \"HIGH\"]\n\
+         quality = { AGENT_FOREGROUND = 80 }\n",
+    );
+    let mut credentials = String::from("schema_version = 1\n");
+    for (name, endpoint) in endpoints {
+        models.push_str(&format!(
+            "[deployments.{name}]\nmodel = \"gpt\"\nprovider = \"openai\"\n\
+             provider_model = \"gpt-test\"\nendpoint = \"{endpoint}\"\ncredential = \"{name}-key\"\n"
+        ));
+        credentials.push_str(&format!(
+            "[credentials.{name}-key]\ndeployment = \"{name}\"\n\
+             keyring = {{ service = \"oath\", account = \"{name}\" }}\n"
+        ));
+    }
+    lab.models(&models);
+    lab.credentials(&credentials);
+}
+
+/// The bodies of the requests `seen`, in order.
+fn bodies(seen: &Mutex<Vec<String>>) -> Vec<serde_json::Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|raw| serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap())
+        .collect()
+}
+
+/// Each input item of `body` as its type and its call or item id.
+fn shape(body: &serde_json::Value) -> Vec<String> {
+    body["input"].as_array().unwrap()[1..]
+        .iter()
+        .map(|item| {
+            let kind = item["type"].as_str().unwrap();
+            match item["type"].as_str() {
+                Some("reasoning") => format!("{kind} {}", item["id"].as_str().unwrap()),
+                _ => kind.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// Whether any file under `dir` holds `needle`'s bytes.
+fn any_file_holds(dir: &Path, needle: &[u8]) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            if let Some(found) = any_file_holds(&path, needle) {
+                return Some(found);
+            }
+        } else if std::fs::read(&path)
+            .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+// A turn keeps each answer's reasoning in memory and sends it to each later
+// call of the turn on its deployment, verbatim, right before the call it led
+// to, the answers in order; nothing of it reaches the ledger, the current state
+// or the artifacts, and the next turn starts with none.
+#[tokio::test]
+async fn a_turns_later_calls_carry_its_answers_reasoning_and_nothing_stores_it() {
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\ntwo\n").unwrap();
+    let (url, seen) = loopback_server(
+        "/v1/responses",
+        vec![
+            (
+                200,
+                responses_reasoned_call("c1", "ENC-ONE-7f3a", "notes.txt"),
+            ),
+            (
+                200,
+                responses_reasoned_call("c2", "ENC-TWO-7f3a", "notes.txt"),
+            ),
+            (200, responses_answer("read twice")),
+        ],
+    )
+    .await;
+    reasoning_openai(&lab, &[("gpt", &url)]);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    let outcome = rt
+        .prompt(session, "read notes.txt twice", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("read twice"),
+        "{:?}",
+        outcome.failure
+    );
+    let sent = bodies(&seen);
+    assert_eq!(sent.len(), 3);
+    for body in &sent {
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    }
+    assert!(shape(&sent[0]).is_empty(), "{:?}", shape(&sent[0]));
+    assert_eq!(
+        shape(&sent[1]),
+        ["reasoning rs_c1", "function_call", "function_call_output"]
+    );
+    assert_eq!(
+        shape(&sent[2]),
+        [
+            "reasoning rs_c1",
+            "function_call",
+            "function_call_output",
+            "reasoning rs_c2",
+            "function_call",
+            "function_call_output",
+        ]
+    );
+    assert_eq!(
+        sent[2]["input"][4]["encrypted_content"], "ENC-TWO-7f3a",
+        "as the provider gave it"
+    );
+
+    // The next turn's first call carries none.
+    let (url, again) = loopback_server("/v1/responses", vec![(200, responses_answer("yes"))]).await;
+    reasoning_openai(&lab, &[("gpt", &url)]);
+    drop(rt);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    rt.prompt(session, "still there?", Cancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        !again.lock().unwrap()[0].contains("ENC-"),
+        "a new turn starts with none"
+    );
+
+    drop(rt);
+    assert!(
+        any_file_holds(lab.dir.path(), b"read twice").is_some(),
+        "the scan finds what the store keeps, the answer's text"
+    );
+    for marker in ["ENC-ONE-7f3a", "ENC-TWO-7f3a"] {
+        assert_eq!(
+            any_file_holds(lab.dir.path(), marker.as_bytes()),
+            None,
+            "{marker} was written"
+        );
+    }
+}
+
+// Reasoning is one deployment's. A turn whose route falls back to the model on
+// another deployment sends it none of what the first gave, and its retries on
+// the first carry it.
+#[tokio::test]
+async fn a_call_on_another_deployment_carries_none_of_the_first_ones_reasoning() {
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\n").unwrap();
+    let overloaded = json!({ "error": { "type": "server_error", "message": "busy" } });
+    let (first, first_seen) = loopback_server(
+        "/v1/responses",
+        vec![
+            (
+                200,
+                responses_reasoned_call("c1", "ENC-FIRST-7f3a", "notes.txt"),
+            ),
+            (503, overloaded.clone()),
+            (503, overloaded.clone()),
+            (503, overloaded),
+        ],
+    )
+    .await;
+    let (second, second_seen) = loopback_server(
+        "/v1/responses",
+        vec![(200, responses_answer("from the second"))],
+    )
+    .await;
+    reasoning_openai(&lab, &[("first", &first), ("second", &second)]);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    let outcome = rt
+        .prompt(session, "read notes.txt", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("from the second"),
+        "{:?}",
+        outcome.failure
+    );
+    let retried = bodies(&first_seen);
+    assert_eq!(retried.len(), 4, "the answer, then three attempts");
+    for body in &retried[1..] {
+        assert_eq!(shape(body)[0], "reasoning rs_c1", "its own deployment's");
+    }
+    let elsewhere = bodies(&second_seen);
+    assert_eq!(elsewhere.len(), 1);
+    assert_eq!(
+        shape(&elsewhere[0]),
+        ["function_call", "function_call_output"]
+    );
+    assert!(!elsewhere[0].to_string().contains("ENC-FIRST"));
+}
+
 /// A scripted answer calling `tool` with `arguments`.
 fn call(tool: &str, arguments: serde_json::Value) -> serde_json::Value {
     json!({

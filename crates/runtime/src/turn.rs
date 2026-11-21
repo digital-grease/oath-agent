@@ -339,6 +339,26 @@ pub(crate) trait SessionChildren: Send + Sync {
 }
 
 /// State carried between iterations of one turn.
+/// One answer's reasoning, as its turn holds it.
+#[derive(Debug, Clone)]
+struct KeptReasoning {
+    /// Which of the turn's model calls left it, counted from 0, as its calls'
+    /// [`oath_core::context::AnsweredCall::response`] counts them.
+    response: u32,
+    /// The deployment whose model gave it: meaningless to any other.
+    deployment_id: DeploymentId,
+    /// What it left.
+    state: oath_inference::contract::ReasoningState,
+}
+
+/// The most of a call's input budget the reasoning a turn carries may take,
+/// as a divisor: an eighth.
+///
+/// **Provisional**: room for several answers' reasoning at `MEDIUM` on a large
+/// window, without letting state the host cannot read crowd a smaller one. A
+/// benchmark of real turns can move it.
+const CARRIED_REASONING_SHARE: u64 = 8;
+
 struct TurnProgress {
     task: Task,
     state: TaskState,
@@ -429,6 +449,10 @@ struct TurnProgress {
     /// refused. None until a call is routed, and a resumed turn reads its last
     /// one's.
     view_route: Option<crate::tools::ViewRoute>,
+    /// The reasoning each of the turn's answers left, opaque, oldest first,
+    /// for the turn's later calls to its deployment: held here and nowhere
+    /// else, never recorded, so a resumed turn starts with none.
+    reasoning: Vec<KeptReasoning>,
     /// The folder's project instruction files this turn holds, read at its
     /// start and for each directory its work reaches, each held for the rest
     /// of the turn. A child's turn reads its own the same way, from the
@@ -672,6 +696,7 @@ impl TurnRunner<'_> {
             asked: None,
             held_sign_ins: Vec::new(),
             view_route: None,
+            reasoning: Vec::new(),
             instructions: None,
             answers: Answers::default(),
             span,
@@ -1631,6 +1656,7 @@ impl TurnRunner<'_> {
             asked: None,
             held_sign_ins: Vec::new(),
             view_route: None,
+            reasoning: Vec::new(),
             instructions: None,
             answers: Answers::default(),
             span,
@@ -2485,6 +2511,37 @@ impl TurnRunner<'_> {
             {
                 request = request.with_output_schema(contract.schema.clone());
             }
+            // The reasoning the turn's earlier answers left on this
+            // deployment, the newest first, in what the compiled context
+            // leaves of its input budget and within its share of it, never in
+            // its place; another deployment's is let go.
+            request = request.keeping_reasoning(true);
+            progress
+                .reasoning
+                .retain(|kept| kept.deployment_id == route.selected_deployment_id);
+            if !progress.reasoning.is_empty() {
+                let bare = adapter.estimate_input_tokens(&request).unwrap_or(u64::MAX);
+                let input_budget = compiled.manifest.input_budget;
+                let room = input_budget
+                    .saturating_sub(bare)
+                    .min(input_budget / CARRIED_REASONING_SHARE);
+                let mut taken = 0_u64;
+                let carried: Vec<&KeptReasoning> = progress
+                    .reasoning
+                    .iter()
+                    .rev()
+                    .take_while(|kept| {
+                        taken = taken.saturating_add(kept.state.tokens());
+                        taken <= room
+                    })
+                    .collect();
+                for kept in carried.into_iter().rev() {
+                    request = request.carrying(oath_inference::contract::CarriedReasoning {
+                        response: kept.response,
+                        state: kept.state.clone(),
+                    });
+                }
+            }
 
             // What the host estimates it sends, against which a provider's
             // count of an overflow corrects the route.
@@ -2787,6 +2844,9 @@ impl TurnRunner<'_> {
                     // route again, a new attempt in the same chain. Only an
                     // overflow after that is the chain's, for a larger route.
                     if error.class.prefers_compaction_over_rerouting() {
+                        // The window held less than was sent: the reasoning
+                        // the turn carries is let go before the context is.
+                        progress.reasoning.clear();
                         if let Some(counted) = error.reported_input_tokens {
                             self.router.health().correct_estimate(
                                 route.selected_deployment_id,
@@ -2897,7 +2957,16 @@ impl TurnRunner<'_> {
             // mechanism it records is known only from the answer: it is set
             // when a value was produced, and absent otherwise. An answer cut
             // off produced nothing, whatever it holds: it is continued before
-            // any output contract judges it.
+            // any output contract judges it. The reasoning the answer left,
+            // held for the turn's later calls to its deployment.
+            if let Some(state) = result.reasoning_state.clone() {
+                progress.reasoning.push(KeptReasoning {
+                    response: u32::try_from(budget.spend().model_calls.saturating_sub(1))
+                        .unwrap_or(u32::MAX),
+                    deployment_id: route.selected_deployment_id,
+                    state,
+                });
+            }
             let interpretation = interpret(&result);
             let cut_off = crate::action::cut_off(result.finish_reason);
             let produced = match (&interpretation, mechanism) {
@@ -8850,6 +8919,8 @@ fn refusal_result(
         provider_request_id: None,
         provider_response_id: None,
         provider_state: None,
+        reasoning_state: None,
+        reasoning_carried: None,
         reached: error.reached,
     }
 }

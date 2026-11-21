@@ -113,6 +113,14 @@ and is then asked for the least it has. A profile's own `[inference]
 reasoning` is a requirement instead: its agent is routed only to a model
 with that level.
 
+On OpenAI's Responses API, a key's or a ChatGPT plan's, a model that
+reasons hands back its reasoning, encrypted, with each tool call it makes.
+For the rest of that turn oath sends it back with the call's result, so the
+model carries on from where it was rather than reasoning again from the
+start. It is kept in memory for the turn alone, never written to disk, and
+sent only to the deployment that gave it. `oath model probe` checks that
+the provider takes it back, as `tools.result.<level>.carried`.
+
 ## `models.toml`
 
 Yours and the system's: your deployments, and routing's preferences. `oath

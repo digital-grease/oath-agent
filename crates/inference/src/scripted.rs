@@ -38,7 +38,7 @@ use oath_core::inference::{FinishReason, Modality, ProviderStateRef, ReasoningIn
 
 use crate::contract::{
     InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ModelConstraints,
-    ProviderAdapter, SemanticContext, StreamEvent, ToolCall,
+    ProviderAdapter, ReasoningState, SemanticContext, StreamEvent, ToolCall,
 };
 use crate::error::{ErrorClass, ProviderError};
 
@@ -79,6 +79,9 @@ pub struct ScriptedResponse {
     pub usage: Usage,
     /// A continuation handle to hand back, when a test needs one.
     pub provider_state: Option<ProviderStateRef>,
+    /// The reasoning the answer leaves for its turn's next call, handed back
+    /// where the request keeps it ([`InferenceRequest::keeps_reasoning`]).
+    pub reasoning_state: Option<ReasoningState>,
     /// A provider request identifier to report, for diagnostics tests.
     pub provider_request_id: Option<String>,
     /// A provider response identifier to report, likewise.
@@ -94,6 +97,7 @@ impl ScriptedResponse {
             finish_reason: FinishReason::Stop,
             usage: Usage::default(),
             provider_state: None,
+            reasoning_state: None,
             provider_request_id: None,
             provider_response_id: None,
         }
@@ -115,6 +119,7 @@ impl ScriptedResponse {
             finish_reason: FinishReason::ToolCall,
             usage: Usage::default(),
             provider_state: None,
+            reasoning_state: None,
             provider_request_id: None,
             provider_response_id: None,
         }
@@ -128,6 +133,7 @@ impl ScriptedResponse {
             finish_reason: FinishReason::Stop,
             usage: Usage::default(),
             provider_state: None,
+            reasoning_state: None,
             provider_request_id: None,
             provider_response_id: None,
         }
@@ -144,6 +150,41 @@ impl ScriptedResponse {
     #[must_use]
     pub fn with_provider_state(mut self, state: ProviderStateRef) -> Self {
         self.provider_state = Some(state);
+        self
+    }
+
+    /// Leave reasoning of `tokens` for the turn's next call, as a reasoning
+    /// model's answer does: one item, before the answer's first call, which
+    /// it must make. Handed back only where the request keeps it.
+    #[must_use]
+    pub fn with_reasoning(mut self, tokens: u64) -> Self {
+        let calls: Vec<String> = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                InferenceOutputItem::ToolCall(call) => {
+                    Some(crate::wire::wire_name(&call.name).unwrap_or_else(|| call.name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        self.reasoning_state = (!calls.is_empty())
+            .then(|| {
+                ReasoningState::new(
+                    vec![(
+                        0,
+                        serde_json::json!({
+                            "type": "reasoning",
+                            "id": "rs_scripted",
+                            "summary": [],
+                            "encrypted_content": "scripted reasoning",
+                        }),
+                    )],
+                    calls,
+                    tokens,
+                )
+            })
+            .flatten();
         self
     }
 
@@ -181,6 +222,11 @@ pub struct RecordedInvocation {
     pub tool_names: Vec<String>,
     /// Whether the caller supplied a continuation handle.
     pub had_provider_state: bool,
+    /// Whether the caller keeps the reasoning an answer leaves.
+    pub kept_reasoning: bool,
+    /// Which of the turn's earlier answers' reasoning it carried, by their
+    /// [`crate::contract::CarriedReasoning::response`], in order.
+    pub carried_reasoning: Vec<u32>,
     /// Whether a schema was required.
     pub required_structured_output: bool,
     /// The bytes the host gave for the attachments its context names: an
@@ -299,6 +345,12 @@ impl ScriptedModel {
                 context: request.context.clone(),
                 tool_names: request.tools.iter().map(|t| t.name.clone()).collect(),
                 had_provider_state: request.provider_state.is_some(),
+                kept_reasoning: request.keeps_reasoning,
+                carried_reasoning: request
+                    .carried_reasoning
+                    .iter()
+                    .map(|carried| carried.response)
+                    .collect(),
                 required_structured_output: request.output_schema.is_some(),
                 attachments: request.attachments.clone(),
             });
@@ -424,6 +476,18 @@ impl ScriptedModel {
             provider_request_id: scripted.provider_request_id,
             provider_response_id: scripted.provider_response_id,
             provider_state: scripted.provider_state,
+            reasoning_state: scripted.reasoning_state.filter(|_| request.keeps_reasoning),
+            // What it was sent of earlier answers' reasoning, every item kept.
+            reasoning_carried: (!request.carried_reasoning.is_empty()).then(|| {
+                crate::contract::ReasoningCarried {
+                    sent: request
+                        .carried_reasoning
+                        .iter()
+                        .map(|carried| carried.state.len())
+                        .sum(),
+                    withheld: Vec::new(),
+                }
+            }),
             // The scripted model connects nowhere.
             reached: None,
         })

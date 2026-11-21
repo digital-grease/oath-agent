@@ -236,6 +236,103 @@ async fn a_streamed_plan_answer_is_read_and_a_foreign_namespace_refused() {
     assert_eq!(refused.class, ErrorClass::Unknown);
 }
 
+// On the plan route, which always streams, an answer's reasoning is read from
+// the response its stream ends with and goes back right before its call, in the
+// tools' namespace; a route that refuses the state before it streams is sent
+// the call again without it.
+#[tokio::test]
+async fn a_plans_streamed_reasoning_is_kept_and_carried_and_a_refusal_of_it_sent_without() {
+    let reasoning = json!({
+        "type": "reasoning", "id": "rs_plan", "summary": [], "encrypted_content": "ENC-PLAN"
+    });
+    let answer = completed(json!([reasoning.clone(), call_in(PLAN_NAMESPACE)]));
+    let first = server(support::Reply::events(&[
+        json!({ "type": "response.completed", "response": answer }),
+    ]))
+    .await;
+    let plan = Plan::giving("access-plan");
+    let kept = adapter(&first.url, Arc::clone(&plan))
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.requests()[0].body["include"],
+        json!(["reasoning.encrypted_content"])
+    );
+    let state = kept.reasoning_state.expect("kept from the stream's answer");
+    // The plan said nothing of its reasoning's tokens: its text, estimated.
+    assert_eq!(state.tokens(), 3);
+
+    let mut carrying = request()
+        .keeping_reasoning(true)
+        .carrying(oath_inference::contract::CarriedReasoning { response: 0, state });
+    carrying.context.messages.insert(
+        1,
+        SemanticMessage::text(
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            "3 files",
+        )
+        .answering(oath_core::context::AnsweredCall {
+            call_id: "operation_1".to_owned(),
+            tool: "inspect.file".to_owned(),
+            arguments: r#"{"path":"src/lib.rs"}"#.to_owned(),
+            response: 0,
+            failed: false,
+        }),
+    );
+    let refusing = support::Server::answering(
+        |body| {
+            if body.get("include").is_some() || body.to_string().contains("ENC-PLAN") {
+                support::Reply::new(
+                    400,
+                    json!({ "error": {
+                        "type": "invalid_request_error",
+                        "code": "subscription_sharing_unsupported_capability",
+                        "message": "unsupported on this route",
+                        "param": "include",
+                    }}),
+                    "x-request-id",
+                    "req_refused",
+                )
+            } else {
+                support::Reply::events(&[json!({
+                    "type": "response.completed",
+                    "response": completed(json!([{
+                        "type": "message", "id": "m", "role": "assistant", "status": "completed",
+                        "content": [{ "type": "output_text", "text": "three", "annotations": [] }]
+                    }])),
+                })])
+            }
+        },
+        "/v1/responses",
+    )
+    .await;
+    let carried = server(support::Reply::events(&[json!({
+        "type": "response.completed",
+        "response": completed(json!([])),
+    })]))
+    .await;
+    let _ = adapter(&carried.url, Arc::clone(&plan))
+        .invoke(carrying.clone())
+        .await;
+    let input = carried.requests()[0].body["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(input[1], reasoning, "verbatim, right before its call");
+    assert_eq!(input[2]["type"], "function_call");
+    assert_eq!(input[2]["namespace"], PLAN_NAMESPACE);
+
+    let answered = adapter(&refusing.url, plan).invoke(carrying).await.unwrap();
+    assert_eq!(answered.text(), "three");
+    assert_eq!(answered.reasoning_carried, None);
+    let sent = refusing.requests();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].body.get("include").is_none());
+    assert!(!sent[1].body.to_string().contains("ENC-PLAN"));
+}
+
 // The first live sign-in, 2026-11-12: OpenAI's plan route answered `200`
 // with its stream and no content type, which the adapter read as one JSON
 // body and refused. A plan's answer is read however its stream is typed.

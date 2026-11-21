@@ -174,6 +174,58 @@ pub enum Behaviour {
     /// the Responses API has the value; on another wire it is a capable
     /// deployment.
     CannotStopReasoning,
+    /// As a capable deployment that sets aside every reasoning item it is
+    /// sent, saying why in `input_transformations`, as OpenAI does of one
+    /// that follows a changed prefix. Only the Responses API has the items; on
+    /// another wire it is a capable deployment.
+    WithholdsReasoning,
+    /// As a capable deployment that does not know reasoning state: a
+    /// request that asks for it or carries a reasoning item is refused as
+    /// an unknown parameter, as a server speaking the Responses API that is
+    /// not OpenAI's might. On another wire it is a capable deployment.
+    RefusesReasoningState,
+}
+
+/// The encrypted reasoning a capable Responses stand-in gives with a call
+/// asked at a level above `OFF`: what it takes back, unchanged, right before
+/// that call, and refuses in any other form.
+pub const ENCRYPTED_REASONING: &str = "gAAAA-contract-reasoning";
+
+/// The reasoning item that carries it.
+#[must_use]
+pub fn reasoning_item() -> Value {
+    json!({
+        "type": "reasoning", "id": "rs_contract", "summary": [],
+        "encrypted_content": ENCRYPTED_REASONING,
+    })
+}
+
+/// What a Responses server refuses of the reasoning items `body` carries, as
+/// OpenAI's would: an item not as it gave it, or one that does not come
+/// right before a call.
+fn reasoning_refused(wire: Wire, body: &Value) -> Option<&'static str> {
+    if wire.format() != Wire::Responses {
+        return None;
+    }
+    let input = body["input"].as_array()?;
+    input.iter().enumerate().find_map(|(at, item)| {
+        if item["type"] != "reasoning" {
+            return None;
+        }
+        if *item != reasoning_item() {
+            return Some("The encrypted content for item rs_contract could not be verified.");
+        }
+        (input.get(at + 1).map(|next| &next["type"]) != Some(&json!("function_call")))
+            .then_some("Item 'rs_contract' of type 'reasoning' was provided without its required following item.")
+    })
+}
+
+/// Whether `body` asks for reasoning state or carries any.
+fn stateful(body: &Value) -> bool {
+    body.get("include").is_some()
+        || body["input"]
+            .as_array()
+            .is_some_and(|input| input.iter().any(|item| item["type"] == "reasoning"))
 }
 
 /// A request a server received.
@@ -247,6 +299,7 @@ impl Server {
                     let refused = (wire == Wire::ResponsesPlan)
                         .then(|| plan_refuses(&body))
                         .flatten();
+                    let reasoning = reasoning_refused(wire, &body);
                     let (status, reply) = match behaviour {
                         _ if refused.is_some() => (
                             400,
@@ -258,6 +311,49 @@ impl Server {
                             }}),
                         ),
                         _ if fixed.is_some() => fixed.unwrap_or_default(),
+                        Behaviour::RefusesReasoningState
+                            if wire.format() == Wire::Responses && stateful(&body) =>
+                        {
+                            (
+                                400,
+                                json!({ "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "unknown_parameter",
+                                    "message": "Unknown parameter: 'include'.",
+                                    "param": "include",
+                                }}),
+                            )
+                        }
+                        Behaviour::RefusesReasoningState => (200, answer(wire, &body)),
+                        _ if reasoning.is_some() => (
+                            400,
+                            json!({ "error": {
+                                "type": "invalid_request_error",
+                                "code": "invalid_encrypted_content",
+                                "message": reasoning,
+                                "param": "input",
+                            }}),
+                        ),
+                        Behaviour::WithholdsReasoning => {
+                            let mut reply = answer(wire, &body);
+                            let withheld: Vec<Value> = body["input"]
+                                .as_array()
+                                .map(Vec::as_slice)
+                                .unwrap_or_default()
+                                .iter()
+                                .filter(|item| item["type"] == "reasoning")
+                                .map(|item| {
+                                    json!({
+                                        "id": item["id"], "action": "removed",
+                                        "reason": "prefix_mismatch", "type": "reasoning",
+                                    })
+                                })
+                                .collect();
+                            if wire.format() == Wire::Responses && !withheld.is_empty() {
+                                reply["input_transformations"] = Value::Array(withheld);
+                            }
+                            (200, reply)
+                        }
                         Behaviour::Hanging => return,
                         Behaviour::Slow(delay) => {
                             tokio::time::sleep(delay).await;
@@ -700,8 +796,16 @@ fn answer(wire: Wire, body: &Value) -> Value {
         Wire::ChatCompletions => body.get("response_format").is_some(),
     };
     let tools = body.get("tools").is_some_and(|t| !t.is_null());
+    let answered = result_of_a_call(wire, body, "the code word is lantern").is_some()
+        || text.contains("the result of your call contract_echo")
+            && text.contains("the code word is lantern");
     let reply = if schema {
         Reply::Text(json!({ "word": "oath", "count": 3 }).to_string())
+    } else if answered {
+        // Answered only from a result sent with its call: as the wire pairs
+        // them, or where a renderer sends no pair, headed by its call in the
+        // user input.
+        Reply::Text("lantern".to_owned())
     } else if tools && text.contains("Call the tool contract_echo") {
         Reply::Call("contract_echo", json!({ "text": "oath" }))
     } else if tools && text.contains("Call the tool contract_sum") {
@@ -714,18 +818,24 @@ fn answer(wire: Wire, body: &Value) -> Value {
         } else {
             "I was shown no image".to_owned()
         })
-    } else if result_of_a_call(wire, body, "the code word is lantern").is_some()
-        || text.contains("the result of your call contract_echo")
-            && text.contains("the code word is lantern")
-    {
-        // Answered only from a result sent with its call: as the wire pairs
-        // them, or where a renderer sends no pair, headed by its call in the
-        // user input.
-        Reply::Text("lantern".to_owned())
     } else {
         Reply::Text("READY".to_owned())
     };
     let mut reply = reply.in_wire(wire.format());
+    // A model that reasons gives its reasoning, encrypted, before each call:
+    // asked at a level above `OFF`.
+    let reasons = body
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        .is_some_and(|effort| effort != "none");
+    if wire.format() == Wire::Responses
+        && reasons
+        && let Some(output) = reply["output"].as_array_mut()
+        && output.iter().any(|item| item["type"] == "function_call")
+    {
+        output.insert(0, reasoning_item());
+        reply["usage"]["output_tokens_details"]["reasoning_tokens"] = json!(12);
+    }
     // A plan's calls come back in the namespace its tools were offered in.
     if wire == Wire::ResponsesPlan
         && let Some(output) = reply["output"].as_array_mut()
