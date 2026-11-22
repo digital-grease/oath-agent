@@ -270,13 +270,17 @@ fn echo_tool() -> ToolDescriptor {
     }
 }
 
-/// What the carried check asks: a sum worked out, a call with it, then an
-/// answer from the call's result. The sum is something to reason about
-/// before the call, so a model at a low level has reasoning to carry; a
-/// call that needs no thought may be made with none.
-const CARRIED_ASK: &str = "Work out 17 times 23. Call the tool contract_echo with text set to \
-                           the product. Once it has returned, answer with the code word it \
-                           returned alone and call no tool.";
+/// What the carried check asks: a number searched for, a call with it, then
+/// an answer from the call's result. The search is something to reason
+/// about before the call, so the call has reasoning to carry: a model that
+/// fits its reasoning to the task makes a call that needs no thought with
+/// none, as the live trace of 2026-11-21 found the ChatGPT plan's model
+/// making one after a product of two small numbers even at `high`. Whether
+/// the number found is right is never checked.
+const CARRIED_ASK: &str = "Find the smallest prime number greater than 7000 whose digits add \
+                           up to 20. Call the tool contract_echo with text set to that prime. \
+                           Once it has returned, answer with the code word it returned alone \
+                           and call no tool.";
 
 /// A tool's result, carried with the call it answers, and the question
 /// asked of it: the continuation checks' context.
