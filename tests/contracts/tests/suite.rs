@@ -186,6 +186,65 @@ async fn a_model_that_cannot_stop_reasoning_is_found_without_off_and_passes_the_
     }
 }
 
+// A probe asks a deployment on the Responses API every level, `xhigh` and `max`
+// among them, and a model that has neither refuses both; it is found with the
+// levels it has, verified, so a person's `max` is met by the nearest of them,
+// and no check but those two levels' fails.
+#[tokio::test]
+async fn a_model_with_no_level_above_high_is_found_without_xhigh_and_max_and_passes_the_rest() {
+    for wire in [Wire::Responses, Wire::ResponsesPlan] {
+        let server = Server::start(wire, Behaviour::TakesNoneAboveHigh).await;
+        let report = probe::run(probing(wire, &server.url).as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
+        let reasoning = finding(&report.findings, capability::REASONING);
+        let has = json!(["OFF", "MINIMAL", "LOW", "MEDIUM", "HIGH"]);
+        assert_eq!(reasoning.discovered, has, "{wire:?}");
+        assert_eq!(reasoning.verified, Some(has), "{wire:?}");
+        for level in ["xhigh", "max"] {
+            for attempt in 1..=probe::REASONING_REPEATS {
+                let name = format!("reasoning.{level}.{attempt}");
+                let check = report
+                    .checks
+                    .iter()
+                    .find(|c| c.name == name)
+                    .unwrap_or_else(|| panic!("{wire:?}: no check {name}"));
+                assert!(
+                    !check.passed
+                        && check.detail.starts_with("refused")
+                        && check.detail.contains(&format!("'{level}'")),
+                    "{wire:?}: {name} says the provider refused its level: {}",
+                    check.detail
+                );
+            }
+        }
+        let failed: Vec<&str> = report
+            .checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            failed.len(),
+            2 * probe::REASONING_REPEATS,
+            "{wire:?}: {failed:?}"
+        );
+        let asked: Vec<Value> = server
+            .requests()
+            .iter()
+            .filter_map(|received| received.body.pointer("/reasoning/effort").cloned())
+            .collect();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|effort| **effort == json!("max"))
+                .count(),
+            probe::REASONING_REPEATS,
+            "{wire:?}: max asked as a level, and by nothing after it: {asked:?}"
+        );
+    }
+}
+
 // On a key's and a plan's Responses API a reasoning model's state is carried
 // back with its call, and the probe says so; the stand-in answers that call
 // only where the reasoning it gave comes back unchanged, right before its call,

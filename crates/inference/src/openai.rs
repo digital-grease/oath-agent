@@ -482,7 +482,9 @@ impl OpenaiAdapter {
                 Value::Array(functions)
             };
         }
-        // A provider-native control, never an instruction.
+        // A provider-native control, never an instruction. Each level is one of
+        // the API's own efforts, so none is approximated: a model without one
+        // refuses it, which is how a probe finds the levels it has.
         let effort = match request.reasoning {
             // A model that reasons is told not to, rather than left to its
             // own default.
@@ -492,14 +494,8 @@ impl OpenaiAdapter {
             ReasoningIntensity::Low => Some("low"),
             ReasoningIntensity::Medium => Some("medium"),
             ReasoningIntensity::High => Some("high"),
-            other => {
-                // An unsupported level is not silently mapped to a nearby one.
-                // The deployment should not have advertised it.
-                return Err(ProviderError::new(
-                    ErrorClass::UnsupportedParameter,
-                    format!("reasoning level {other:?} has no mapping for this provider"),
-                ));
-            }
+            ReasoningIntensity::Xhigh => Some("xhigh"),
+            ReasoningIntensity::Max => Some("max"),
         };
         if let Some(effort) = effort {
             body["reasoning"] = json!({ "effort": effort });

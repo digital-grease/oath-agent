@@ -113,6 +113,16 @@ and is then asked for the least it has. A profile's own `[inference]
 reasoning` is a requirement instead: its agent is routed only to a model
 with that level.
 
+`oath model probe` asks a model each level oath can send its provider, and
+records those it answered. OpenAI's Responses API, a key's or a ChatGPT
+plan's, has all seven, `xhigh` and `max` among them, though not every model
+takes every one: a model without `max` refuses it, its probe's
+`reasoning.max` checks fail saying so, and a session asking for `max` is
+asked for the nearest level the model has. oath asks Anthropic's Messages
+API for no `minimal`, `xhigh` or `max`, and a compatible server for none
+above `high`. A deployment probed before oath sent `xhigh` and `max` is asked for
+`high` in their place until it is probed again.
+
 On OpenAI's Responses API, a key's or a ChatGPT plan's, a model that
 reasons hands back its reasoning, encrypted, with each tool call it makes.
 For the rest of that turn oath sends it back with the call's result, so the

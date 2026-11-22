@@ -100,7 +100,7 @@ pub const CHECK_IMAGE_RESULT: &str = "operation contract (artifact.view) viewed 
 /// **Provisional** in form: a name and a number, raised whenever a check is
 /// added, removed or made stricter, so that a verification can be told from
 /// one made by a weaker suite.
-pub const SUITE_VERSION: &str = "oath-contract-5";
+pub const SUITE_VERSION: &str = "oath-contract-6";
 
 /// How many identical structured-output requests must each meet the schema
 /// before it is verified (not one lucky sample). **Provisional**: three is the
@@ -119,14 +119,18 @@ pub const CHECK_OUTPUT_TOKENS: u64 = 1024;
 /// The reasoning levels each adapter can carry: what a probe asks of a
 /// deployment, whatever it declares, since a probe is how a level not declared
 /// is found.
+///
+/// The Responses API has an effort for every level, `xhigh` and `max`
+/// among them, though not every model takes every one; a compatible server's
+/// `reasoning_effort` is its own, and only the levels up to `high` are common
+/// to them.
 #[must_use]
 pub const fn mappable_reasoning(provider: ProviderKind) -> &'static [ReasoningIntensity] {
     use ReasoningIntensity as R;
     match provider {
         ProviderKind::Anthropic => &[R::Off, R::Low, R::Medium, R::High],
-        ProviderKind::Openai | ProviderKind::OpenaiCompatible => {
-            &[R::Off, R::Minimal, R::Low, R::Medium, R::High]
-        }
+        ProviderKind::Openai => &R::ALL,
+        ProviderKind::OpenaiCompatible => &[R::Off, R::Minimal, R::Low, R::Medium, R::High],
         // The scripted model sends nothing, so nothing is mapped.
         ProviderKind::Scripted => &[R::Off],
     }
@@ -1326,6 +1330,22 @@ mod tests {
         assert!(
             !mappable_reasoning(ProviderKind::Anthropic).contains(&ReasoningIntensity::Minimal),
             "the Messages API maps no minimal level"
+        );
+    }
+
+    // The Responses API has an effort for every level, so a probe asks an
+    // OpenAI deployment each of them, `xhigh` and `max` among them; a
+    // compatible server, whose `reasoning_effort` is its own, is asked none
+    // above `HIGH`.
+    #[test]
+    fn a_probe_asks_the_responses_api_every_level_and_a_compatible_server_none_above_high() {
+        assert_eq!(
+            mappable_reasoning(ProviderKind::Openai),
+            ReasoningIntensity::ALL
+        );
+        assert_eq!(
+            mappable_reasoning(ProviderKind::OpenaiCompatible).last(),
+            Some(&ReasoningIntensity::High)
         );
     }
 }

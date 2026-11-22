@@ -201,6 +201,11 @@ pub enum Behaviour {
     /// that keeps a model's reasoning back. Only the Responses API gives
     /// reasoning; on another wire it is a capable deployment.
     HoldsReasoningBack,
+    /// As a capable deployment whose model has no level above `high`: a
+    /// request for the effort `xhigh` or `max` is refused, as OpenAI refuses
+    /// a value a model lacks, and every other answered. Only the Responses API
+    /// has the values; on another wire it is a capable deployment.
+    TakesNoneAboveHigh,
 }
 
 /// The encrypted reasoning a capable Responses stand-in gives with a call
@@ -414,6 +419,22 @@ impl Server {
                             )
                         }
                         Behaviour::CannotStopReasoning => (200, answer(wire, &body)),
+                        Behaviour::TakesNoneAboveHigh => {
+                            match body.pointer("/reasoning/effort").and_then(Value::as_str) {
+                                Some(effort @ ("xhigh" | "max")) => (
+                                    400,
+                                    json!({ "error": {
+                                        "type": "invalid_request_error",
+                                        "code": "unsupported_value",
+                                        "message": format!(
+                                            "Unsupported value: '{effort}' is not supported with this model."
+                                        ),
+                                        "param": "reasoning.effort",
+                                    }}),
+                                ),
+                                _ => (200, answer(wire, &body)),
+                            }
+                        }
                         Behaviour::TextOnly => match unknown_parameter(wire, &body) {
                             Some(parameter) => (
                                 400,

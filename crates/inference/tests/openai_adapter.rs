@@ -354,18 +354,30 @@ async fn off_sends_no_reasoning_setting_to_a_model_that_does_not_reason() {
     assert!(server.requests()[0].body.get("reasoning").is_none());
 }
 
+// Every level above `OFF` is sent as the API's own effort of its name, `xhigh`
+// and `max` among them, never approximated to a nearby one; a model without one
+// refuses it, which is how a probe finds the levels it has.
 #[tokio::test]
-async fn a_level_it_does_not_map_is_refused_and_never_sent() {
-    // Never approximated to a nearby level.
+async fn every_level_is_sent_as_its_own_effort_xhigh_and_max_among_them() {
     let server = Server::start(Reply::ok(answer(json!([said("ok")])))).await;
-    let mut max = request();
-    max.reasoning = ReasoningIntensity::Max;
-    let error = adapter_at(&server.url, Some(KEY))
-        .invoke(max)
-        .await
-        .unwrap_err();
-    assert_eq!(error.class, ErrorClass::UnsupportedParameter);
-    assert!(server.requests().is_empty());
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let levels = &ReasoningIntensity::ALL[1..];
+    for &level in levels {
+        let mut asked = request();
+        asked.reasoning = level;
+        adapter.invoke(asked).await.unwrap();
+    }
+    let sent: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|received| received.body["reasoning"].clone())
+        .collect();
+    let named: Vec<Value> = levels
+        .iter()
+        .map(|level| json!({ "effort": level.word() }))
+        .collect();
+    assert_eq!(sent, named);
+    assert_eq!(sent.last(), Some(&json!({ "effort": "max" })));
 }
 
 #[tokio::test]
