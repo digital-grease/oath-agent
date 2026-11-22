@@ -61,7 +61,11 @@
 //! to its call carried back, as a turn carries it, the user input unchanged so
 //! nothing precedes the reasoning that was not there when it was given. The
 //! second passes only where the answer came from the result and the provider
-//! set none of the reasoning aside.
+//! set none of the reasoning aside. It is asked at the next level up wherever
+//! nothing says the model reasoned at the one below, since a model may reason
+//! none for a call, and named for the level it ends at. Whether the model
+//! reasoned is the provider's count of its reasoning tokens, never anything of
+//! the reasoning.
 
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
 use oath_core::ids::{ContextManifestId, InvocationId};
@@ -266,9 +270,13 @@ fn echo_tool() -> ToolDescriptor {
     }
 }
 
-/// What the carried check asks: a call, then an answer from its result.
-const CARRIED_ASK: &str = "Call the tool contract_echo with text set to the code word. Once it \
-                           has returned, answer with the word it returned alone and call no tool.";
+/// What the carried check asks: a sum worked out, a call with it, then an
+/// answer from the call's result. The sum is something to reason about
+/// before the call, so a model at a low level has reasoning to carry; a
+/// call that needs no thought may be made with none.
+const CARRIED_ASK: &str = "Work out 17 times 23. Call the tool contract_echo with text set to \
+                           the product. Once it has returned, answer with the code word it \
+                           returned alone and call no tool.";
 
 /// A tool's result, carried with the call it answers, and the question
 /// asked of it: the continuation checks' context.
@@ -709,44 +717,81 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// A tool's result answered from at `level` with the reasoning that led
-    /// to its call carried back: told, and no capability's, as
+    /// A tool's result answered from with the reasoning that led to its call
+    /// carried back: told, and no capability's, as
     /// [`Self::continued_while_reasoning`] is, since the host works without the
     /// state; a person reading a probe sees whether it is used.
+    ///
+    /// It is asked at the lowest of `levels`, in order, and again at the
+    /// next wherever nothing says the model reasoned at the one before
+    /// ([`ReasoningUnkept::unreasoned`]): a model that reasoned none left
+    /// nothing to carry, which says nothing of whether its provider takes
+    /// reasoning back. The check is named for the level it ends at and says
+    /// which it passed. A provider that counted reasoning and gave none of
+    /// it back fails it at once.
+    ///
+    /// [`ReasoningUnkept::unreasoned`]: crate::contract::ReasoningUnkept::unreasoned
     async fn carried_while_reasoning(
         &mut self,
-        level: ReasoningIntensity,
+        levels: &[ReasoningIntensity],
     ) -> Result<(), ProbeError> {
-        let name = format!("tools.result.{}.carried", level_name(level));
-        let request = self
-            .request(instruction(CARRIED_ASK), level)
-            .with_tools(vec![echo_tool()])
-            .keeping_reasoning(true);
-        let first = match self.call(&name, request).await? {
-            Called::Answered(result) => result,
-            Called::Refused(error) => {
-                self.record(&name, None, false, refused(&error));
+        let mut passed_over: Vec<String> = Vec::new();
+        for (at, &level) in levels.iter().enumerate() {
+            let name = format!("tools.result.{}.carried", level_name(level));
+            let request = self
+                .request(instruction(CARRIED_ASK), level)
+                .with_tools(vec![echo_tool()])
+                .keeping_reasoning(true);
+            let first = match self.call(&name, request).await? {
+                Called::Answered(result) => result,
+                Called::Refused(error) => {
+                    self.record(&name, None, false, refused(&error));
+                    return Ok(());
+                }
+            };
+            let calls = first.tool_calls().len();
+            let arguments = tool_arguments(&first, "contract_echo");
+            let (Some(arguments), 1) = (arguments, calls) else {
+                self.record(&name, None, false, described(&first));
                 return Ok(());
-            }
-        };
-        let calls = first.tool_calls().len();
-        let arguments = tool_arguments(&first, "contract_echo");
-        let (Some(arguments), 1) = (arguments, calls) else {
-            self.record(&name, None, false, described(&first));
+            };
+            let Some(state) = first.reasoning_state.clone() else {
+                let unkept = first.reasoning_unkept;
+                if unkept.is_some_and(|why| why.unreasoned()) && at + 1 < levels.len() {
+                    passed_over.push(level_name(level));
+                    continue;
+                }
+                let why = unkept.map_or_else(String::new, |why| format!(": {why}"));
+                self.record(
+                    &name,
+                    None,
+                    false,
+                    format!(
+                        "called contract_echo and left no reasoning to carry{why}{}",
+                        unreasoned_below(&passed_over)
+                    ),
+                );
+                return Ok(());
+            };
+            self.carried_back(&name, level, &arguments, state, &passed_over)
+                .await?;
             return Ok(());
-        };
-        let Some(state) = first.reasoning_state.clone() else {
-            let why = first
-                .reasoning_unkept
-                .map_or_else(String::new, |why| format!(": {why}"));
-            self.record(
-                &name,
-                None,
-                false,
-                format!("called contract_echo and left no reasoning to carry{why}"),
-            );
-            return Ok(());
-        };
+        }
+        Ok(())
+    }
+
+    /// The carried check's second call, at `level`: the first call's input,
+    /// its call with the call's result, and `state`, the reasoning right
+    /// before the call. `passed_over` are the levels below at which the
+    /// first call's answer held no reasoning.
+    async fn carried_back(
+        &mut self,
+        name: &str,
+        level: ReasoningIntensity,
+        arguments: &Value,
+        state: crate::contract::ReasoningState,
+        passed_over: &[String],
+    ) -> Result<(), ProbeError> {
         // The same input, the call after it with its result, and the
         // reasoning right before the call.
         let mut messages = instruction(CARRIED_ASK);
@@ -764,7 +809,7 @@ impl Run<'_> {
             .with_tools(vec![echo_tool()])
             .keeping_reasoning(true)
             .carrying(CarriedReasoning { response: 0, state });
-        let (passed, detail) = match self.call(&name, request).await? {
+        let (passed, detail) = match self.call(name, request).await? {
             Called::Answered(result) if result.text().to_lowercase().contains("lantern") => {
                 match &result.reasoning_carried {
                     Some(carried) if carried.withheld.is_empty() => (
@@ -795,7 +840,8 @@ impl Run<'_> {
             Called::Answered(result) => (false, described(&result)),
             Called::Refused(error) => (false, refused(&error)),
         };
-        self.record(&name, None, passed, detail);
+        let detail = format!("{detail}{}", unreasoned_below(passed_over));
+        self.record(name, None, passed, detail);
         Ok(())
     }
 
@@ -923,19 +969,23 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
         run.reasoning(&constraints.supported_reasoning).await?,
     ];
     // A turn's result continued from with reasoning, at the lowest level the
-    // deployment answered at above none, where it answered at any.
-    let reasoned = findings
+    // deployment answered at above none, where it answered at any; and
+    // carried from at the lowest of them at which its model reasoned.
+    let mut reasoned: Vec<ReasoningIntensity> = findings
         .last()
         .and_then(|finding| {
             serde_json::from_value::<Vec<ReasoningIntensity>>(finding.discovered.clone()).ok()
         })
         .unwrap_or_default()
         .into_iter()
-        .find(|level| *level != ReasoningIntensity::Off);
-    if let Some(level) = reasoned {
+        .filter(|level| *level != ReasoningIntensity::Off)
+        .collect();
+    reasoned.sort_unstable();
+    reasoned.dedup();
+    if let Some(&level) = reasoned.first() {
         run.continued_while_reasoning(level).await?;
         if carries_reasoning(adapter.provider_kind()) {
-            run.carried_while_reasoning(level).await?;
+            run.carried_while_reasoning(&reasoned).await?;
         }
     }
     // Where claimed: a deployment that declares no image is never sent one, by
@@ -1136,6 +1186,20 @@ fn excerpt(text: &str) -> String {
     match line.char_indices().nth(60) {
         Some((cut, _)) => format!("{:?}…", &line[..cut]),
         None => format!("{line:?}"),
+    }
+}
+
+/// What a carried check adds of the levels it passed over, `levels`, at
+/// each of which its first call's answer held no reasoning: nothing where
+/// it passed over none.
+fn unreasoned_below(levels: &[String]) -> String {
+    match levels {
+        [] => String::new(),
+        [one] => format!("; at {one} its answer held no reasoning"),
+        [rest @ .., last] => format!(
+            "; at {} and {last} its answers held no reasoning",
+            rest.join(", ")
+        ),
     }
 }
 

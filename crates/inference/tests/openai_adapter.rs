@@ -1136,33 +1136,97 @@ async fn a_call_refused_for_its_reasoning_state_is_sent_again_without_it_and_non
 #[tokio::test]
 async fn an_answer_that_kept_no_reasoning_says_why() {
     let thin = json!({ "type": "reasoning", "id": "rs_t", "summary": [] });
-    for (output, why) in [
-        (json!([called("call_1", "a.py")]), ReasoningUnkept::Absent),
+    // An answer holding no reasoning says what its provider counted of it:
+    // the fixture's answer counts 23 reasoning tokens.
+    let uncounted = {
+        let mut body = answer(json!([called("call_1", "a.py")]));
+        body["usage"]["output_tokens_details"] = json!({});
+        body
+    };
+    let none_counted = {
+        let mut body = answer(json!([called("call_1", "a.py")]));
+        body["usage"]["output_tokens_details"]["reasoning_tokens"] = json!(0);
+        body
+    };
+    for (body, why) in [
         (
-            json!([thin, called("call_1", "a.py")]),
+            answer(json!([called("call_1", "a.py")])),
+            ReasoningUnkept::Absent { counted: Some(23) },
+        ),
+        (none_counted, ReasoningUnkept::Absent { counted: Some(0) }),
+        (uncounted, ReasoningUnkept::Absent { counted: None }),
+        (
+            answer(json!([thin, called("call_1", "a.py")])),
             ReasoningUnkept::Unencrypted,
         ),
         (
-            json!([encrypted("rs_a", "ENC-A"), said("all done")]),
+            answer(json!([encrypted("rs_a", "ENC-A"), said("all done")])),
             ReasoningUnkept::NotBeforeACall,
         ),
         (
-            json!([
+            answer(json!([
                 encrypted("rs_a", "ENC-A"),
                 said("calling it"),
                 called("call_1", "a.py")
-            ]),
+            ])),
             ReasoningUnkept::NotBeforeACall,
         ),
     ] {
-        let server = Server::start(Reply::ok(answer(output.clone()))).await;
+        let server = Server::start(Reply::ok(body.clone())).await;
         let result = adapter_at(&server.url, Some(KEY))
             .invoke(request().keeping_reasoning(true))
             .await
             .unwrap();
-        assert_eq!(result.reasoning_state, None, "{output}");
-        assert_eq!(result.reasoning_unkept, Some(why), "{output}");
+        assert_eq!(result.reasoning_state, None, "{body}");
+        assert_eq!(result.reasoning_unkept, Some(why), "{body}");
         assert!(!why.to_string().contains("ENC-"), "{why}");
+    }
+}
+
+// What a person reading a probe is told of an answer that held no reasoning,
+// and which of them say nothing of its model having reasoned: a count above
+// none says it reasoned and gave none of it back.
+#[test]
+fn an_answer_with_no_reasoning_says_what_its_provider_counted() {
+    for (why, said, unreasoned) in [
+        (
+            ReasoningUnkept::Absent { counted: None },
+            "the answer held no reasoning",
+            true,
+        ),
+        (
+            ReasoningUnkept::Absent { counted: Some(0) },
+            "the answer held no reasoning, and its provider counted none",
+            true,
+        ),
+        (
+            ReasoningUnkept::Absent { counted: Some(1) },
+            "the answer held no reasoning, though its provider counted 1 reasoning token",
+            false,
+        ),
+        (
+            ReasoningUnkept::Absent { counted: Some(64) },
+            "the answer held no reasoning, though its provider counted 64 reasoning tokens",
+            false,
+        ),
+        (
+            ReasoningUnkept::Unencrypted,
+            "its reasoning came without its encrypted form",
+            false,
+        ),
+        (
+            ReasoningUnkept::NotBeforeACall,
+            "its reasoning was not right before a call",
+            false,
+        ),
+        (
+            ReasoningUnkept::Refused,
+            "its server refused reasoning state",
+            false,
+        ),
+    ] {
+        assert_eq!(why.to_string(), said);
+        assert_eq!(why.unreasoned(), unreasoned, "{why}");
     }
 }
 

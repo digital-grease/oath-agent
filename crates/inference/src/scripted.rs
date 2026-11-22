@@ -470,7 +470,9 @@ impl ScriptedModel {
         }
         // A scripted answer kept nothing only where its script gave none.
         let reasoning_unkept = (request.keeps_reasoning && scripted.reasoning_state.is_none())
-            .then_some(crate::contract::ReasoningUnkept::Absent);
+            .then_some(crate::contract::ReasoningUnkept::Absent {
+                counted: usage.reasoning_tokens,
+            });
         Ok(InferenceResult {
             invocation_id: request.invocation_id,
             items: scripted.items,

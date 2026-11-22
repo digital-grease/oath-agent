@@ -312,6 +312,79 @@ async fn a_stream_ending_with_none_of_its_items_listed_is_read_from_what_it_stre
     }
 }
 
+// The live check of 2026-11-21, read again once the stream was read from
+// what it delivered: the plan's answer to the carried check's call held no
+// reasoning at all. A model that reasons none at a level leaves nothing to
+// carry, which says nothing of whether its provider takes reasoning back, so
+// the check is asked again a level up, ends where the model reasoned, and
+// says which levels it passed; every other check is unchanged. A provider
+// that counted reasoning and gave none back fails the check at once, at the
+// lowest level, saying what it counted.
+#[tokio::test]
+async fn the_carried_check_passes_levels_its_model_reasons_none_at_and_fails_reasoning_held_back() {
+    let asked = |server: &Server| {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.body.get("include").is_some())
+            .map(|r| {
+                r.body["reasoning"]["effort"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    for wire in [Wire::Responses, Wire::ResponsesPlan] {
+        let server = Server::start(wire, Behaviour::ReasonsNoneBelowMedium).await;
+        let report = probe::run(probing(wire, &server.url).as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
+        let failed: Vec<_> = report.checks.iter().filter(|c| !c.passed).collect();
+        assert!(failed.is_empty(), "{wire:?}: {failed:#?}");
+        let carried: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|c| c.name.ends_with(".carried"))
+            .collect();
+        assert_eq!(carried.len(), 1, "{wire:?}: one check, at its last level");
+        assert_eq!(carried[0].name, "tools.result.medium.carried", "{wire:?}");
+        assert_eq!(
+            carried[0].detail,
+            "answered from the result, 1 reasoning item carried; at minimal and low its \
+             answers held no reasoning",
+            "{wire:?}"
+        );
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.name == "tools.result.minimal" && c.passed),
+            "{wire:?}: the result is continued from at the lowest level still"
+        );
+        assert_eq!(
+            asked(&server),
+            ["minimal", "low", "medium", "medium"],
+            "{wire:?}: a first call at each level, and the carrying call"
+        );
+
+        let server = Server::start(wire, Behaviour::HoldsReasoningBack).await;
+        let report = probe::run(probing(wire, &server.url).as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
+        let failed: Vec<_> = report.checks.iter().filter(|c| !c.passed).collect();
+        assert_eq!(failed.len(), 1, "{wire:?}: {failed:#?}");
+        assert_eq!(failed[0].name, "tools.result.minimal.carried", "{wire:?}");
+        assert_eq!(
+            failed[0].detail,
+            "called contract_echo and left no reasoning to carry: the answer held no \
+             reasoning, though its provider counted 12 reasoning tokens",
+            "{wire:?}"
+        );
+        assert_eq!(asked(&server), ["minimal"], "{wire:?}: never asked again");
+    }
+}
+
 // Structured output is verified only on every one of several identical
 // requests; one lucky answer is discovered, not verified.
 #[tokio::test]

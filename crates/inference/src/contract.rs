@@ -380,8 +380,15 @@ pub struct ReasoningCarried {
 /// which: what the answer's reasoning was, never anything of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningUnkept {
-    /// The answer held no reasoning at all.
-    Absent,
+    /// The answer held no reasoning at all. `counted` is what its provider
+    /// counted of the answer's reasoning tokens, where it said: none
+    /// counted, its model reasoned none, as a model asked to reason may for
+    /// a call that needs no thought; some counted, it reasoned and gave none
+    /// of its reasoning back.
+    Absent {
+        /// The provider's count of the answer's reasoning tokens.
+        counted: Option<u64>,
+    },
     /// Its reasoning came without the encrypted form it is carried in.
     Unencrypted,
     /// Its reasoning was not right before one of its calls: it led to text,
@@ -391,14 +398,32 @@ pub enum ReasoningUnkept {
     Refused,
 }
 
+impl ReasoningUnkept {
+    /// Whether nothing says the answer's model reasoned: it held no
+    /// reasoning, and its provider counted no reasoning tokens or said
+    /// nothing of them.
+    #[must_use]
+    pub fn unreasoned(self) -> bool {
+        matches!(self, Self::Absent { counted } if counted.is_none_or(|n| n == 0))
+    }
+}
+
 impl std::fmt::Display for ReasoningUnkept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Absent => "the answer held no reasoning",
-            Self::Unencrypted => "its reasoning came without its encrypted form",
-            Self::NotBeforeACall => "its reasoning was not right before a call",
-            Self::Refused => "its server refused reasoning state",
-        })
+        match self {
+            Self::Absent { counted: None } => f.write_str("the answer held no reasoning"),
+            Self::Absent { counted: Some(0) } => {
+                f.write_str("the answer held no reasoning, and its provider counted none")
+            }
+            Self::Absent { counted: Some(n) } => write!(
+                f,
+                "the answer held no reasoning, though its provider counted {n} reasoning {}",
+                if *n == 1 { "token" } else { "tokens" }
+            ),
+            Self::Unencrypted => f.write_str("its reasoning came without its encrypted form"),
+            Self::NotBeforeACall => f.write_str("its reasoning was not right before a call"),
+            Self::Refused => f.write_str("its server refused reasoning state"),
+        }
     }
 }
 

@@ -979,17 +979,15 @@ fn normalize_answer(
 
     // Its size is what the provider counted of the answer's reasoning, or,
     // where it said nothing, its encrypted text as text is estimated.
-    let tokens = body["usage"]["output_tokens_details"]["reasoning_tokens"]
-        .as_u64()
-        .unwrap_or_else(|| {
-            reasoning
-                .iter()
-                .map(|(_, item)| {
-                    (item["encrypted_content"].as_str().unwrap_or_default().len() as u64)
-                        .div_ceil(3)
-                })
-                .sum()
-        });
+    let counted = body["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64();
+    let tokens = counted.unwrap_or_else(|| {
+        reasoning
+            .iter()
+            .map(|(_, item)| {
+                (item["encrypted_content"].as_str().unwrap_or_default().len() as u64).div_ceil(3)
+            })
+            .sum()
+    });
     let reasoning_state = ReasoningState::new(
         reasoning,
         calls
@@ -1002,7 +1000,7 @@ fn normalize_answer(
         Some(ReasoningUnkept::Refused)
     } else {
         (kept.keep && reasoning_state.is_none()).then_some(if !reasoned {
-            ReasoningUnkept::Absent
+            ReasoningUnkept::Absent { counted }
         } else if !encrypted {
             ReasoningUnkept::Unencrypted
         } else {

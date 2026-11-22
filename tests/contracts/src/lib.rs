@@ -190,6 +190,17 @@ pub enum Behaviour {
     /// suggested of the ChatGPT plan. Only the Responses API streams items;
     /// on another wire it is a capable deployment.
     EndsBare,
+    /// As a capable deployment whose model reasons none below `medium`: at
+    /// `minimal` and `low` an answer holds no reasoning and its usage counts
+    /// none, as a model asked to reason may answer a call that needs no
+    /// thought. Only the Responses API gives reasoning; on another wire it
+    /// is a capable deployment.
+    ReasonsNoneBelowMedium,
+    /// As a capable deployment whose model reasons, its usage counting the
+    /// reasoning, and whose answers hold none of it: the shape of a provider
+    /// that keeps a model's reasoning back. Only the Responses API gives
+    /// reasoning; on another wire it is a capable deployment.
+    HoldsReasoningBack,
 }
 
 /// The encrypted reasoning a capable Responses stand-in gives with a call
@@ -377,6 +388,18 @@ impl Server {
                             (200, Reply::Nothing.in_wire(wire.format()))
                         }
                         Behaviour::NothingWithATool => (200, answer(wire, &body)),
+                        Behaviour::ReasonsNoneBelowMedium
+                            if matches!(
+                                body.pointer("/reasoning/effort").and_then(Value::as_str),
+                                Some("minimal" | "low")
+                            ) =>
+                        {
+                            (200, without_reasoning(answer(wire, &body), Some(0)))
+                        }
+                        Behaviour::ReasonsNoneBelowMedium => (200, answer(wire, &body)),
+                        Behaviour::HoldsReasoningBack => {
+                            (200, without_reasoning(answer(wire, &body), None))
+                        }
                         Behaviour::CannotStopReasoning
                             if body.pointer("/reasoning/effort") == Some(&json!("none")) =>
                         {
@@ -851,6 +874,20 @@ fn answer(wire: Wire, body: &Value) -> Value {
         for item in output.iter_mut().filter(|i| i["type"] == "function_call") {
             item["namespace"] = json!(PLAN_NAMESPACE);
         }
+    }
+    reply
+}
+
+/// `reply`, a Responses answer, holding no reasoning item, its usage
+/// counting `counted` reasoning tokens where given and what it counted
+/// otherwise. An answer on another wire holds none, and is unchanged.
+fn without_reasoning(mut reply: Value, counted: Option<u64>) -> Value {
+    let Some(output) = reply.get_mut("output").and_then(Value::as_array_mut) else {
+        return reply;
+    };
+    output.retain(|item| item["type"] != "reasoning");
+    if let Some(counted) = counted {
+        reply["usage"]["output_tokens_details"]["reasoning_tokens"] = json!(counted);
     }
     reply
 }
