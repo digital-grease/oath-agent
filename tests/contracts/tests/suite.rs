@@ -261,8 +261,7 @@ async fn the_messages_api_is_asked_six_levels_each_with_adaptive_thinking() {
     for received in server.requests() {
         match received.body.pointer("/output_config/effort") {
             Some(_) => assert_eq!(
-                received.body["thinking"],
-                json!({ "type": "adaptive" }),
+                received.body["thinking"]["type"], "adaptive",
                 "an effort goes with adaptive thinking: {}",
                 received.body
             ),
@@ -272,6 +271,23 @@ async fn the_messages_api_is_asked_six_levels_each_with_adaptive_thinking() {
                 "no adaptive thinking without an effort"
             ),
         }
+        // There: a block binding, under its beta, only with thinking carried.
+        let carries = received
+            .body
+            .to_string()
+            .contains(oath_contracts::THINKING_SIGNATURE);
+        assert_eq!(
+            received.body.pointer("/thinking/block_binding").is_some(),
+            carries,
+            "{}",
+            received.body
+        );
+        assert_eq!(
+            received.beta(oath_inference::anthropic::THINKING_BINDING_BETA),
+            carries,
+            "{}",
+            received.body
+        );
     }
 }
 
@@ -369,7 +385,57 @@ async fn a_reasoning_models_state_is_carried_back_before_its_call_on_a_key_and_a
             "{wire:?}: the user input unchanged"
         );
     }
-    for wire in [Wire::Messages, Wire::ChatCompletions] {
+    {
+        // There: on the Messages API the thinking before the call goes back
+        // unchanged right before it, in the assistant message, its result then
+        // a pair; the call that carries it says what becomes of a block whose
+        // prefix changed, under its beta, and the one that asked for it carries
+        // none.
+        let server = Server::start(Wire::Messages, Behaviour::Capable).await;
+        let report = probe::run(probing(Wire::Messages, &server.url).as_ref(), false)
+            .await
+            .unwrap();
+        let carried = report
+            .checks
+            .iter()
+            .find(|c| c.name.starts_with("tools.result.") && c.name.ends_with(".carried"))
+            .unwrap_or_else(|| panic!("{:#?}", report.checks));
+        assert!(carried.passed, "{carried:?}");
+        assert_eq!(
+            carried.detail,
+            "answered from the result, 1 reasoning item carried"
+        );
+        assert_eq!(carried.capability, None, "told, no capability's");
+        let requests: Vec<_> = server
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.body
+                    .to_string()
+                    .contains("smallest prime number greater than 7000")
+            })
+            .collect();
+        assert_eq!(requests.len(), 2, "the carried check's two calls");
+        let (asking, carrying) = (&requests[0], &requests[1]);
+        assert!(!asking.beta(oath_inference::anthropic::THINKING_BINDING_BETA));
+        assert_eq!(asking.body.pointer("/thinking/block_binding"), None);
+        assert!(carrying.beta(oath_inference::anthropic::THINKING_BINDING_BETA));
+        assert_eq!(
+            carrying.body["thinking"]["block_binding"],
+            json!({ "prefix_mismatch_behavior": "drop_block" })
+        );
+        let messages = carrying.body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "{}", carrying.body);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0], oath_contracts::thinking_block());
+        assert_eq!(messages[1]["content"][1]["type"], "tool_use");
+        assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+        assert_eq!(
+            messages[0], asking.body["messages"][0],
+            "the user message unchanged"
+        );
+    }
+    for wire in [Wire::ChatCompletions] {
         let server = Server::start(wire, Behaviour::Capable).await;
         let report = probe::run(probing(wire, &server.url).as_ref(), false)
             .await
@@ -388,16 +454,29 @@ async fn a_reasoning_models_state_is_carried_back_before_its_call_on_a_key_and_a
 // answered without it.
 #[tokio::test]
 async fn reasoning_set_aside_or_refused_fails_its_check_alone_and_says_why() {
-    for wire in [Wire::Responses, Wire::ResponsesPlan] {
+    for (wire, withheld, refused) in [
+        (
+            Wire::Responses,
+            "set aside 1 of 1 reasoning items: prefix_mismatch",
+            "left no reasoning to carry: its server refused reasoning state",
+        ),
+        (
+            Wire::ResponsesPlan,
+            "set aside 1 of 1 reasoning items: prefix_mismatch",
+            "left no reasoning to carry: its server refused reasoning state",
+        ),
+        // There: the Messages API drops a block whose prefix changed, saying
+        // so; a server without the beta refuses the call carrying thinking,
+        // which is answered again without it.
+        (
+            Wire::Messages,
+            "set aside 1 of 1 reasoning items: prefix_binding_mismatch",
+            "answered from the result without its reasoning, refused or not sent",
+        ),
+    ] {
         for (behaviour, said) in [
-            (
-                Behaviour::WithholdsReasoning,
-                "set aside 1 of 1 reasoning items: prefix_mismatch",
-            ),
-            (
-                Behaviour::RefusesReasoningState,
-                "left no reasoning to carry: its server refused reasoning state",
-            ),
+            (Behaviour::WithholdsReasoning, withheld),
+            (Behaviour::RefusesReasoningState, refused),
         ] {
             let server = Server::start(wire, behaviour).await;
             let report = probe::run(probing(wire, &server.url).as_ref(), false)
@@ -474,6 +553,48 @@ async fn the_carried_check_passes_levels_its_model_reasons_none_at_and_fails_rea
             })
             .collect::<Vec<_>>()
     };
+    // There: on the Messages API, whose usage counts no reasoning apart, an
+    // answer without thinking is one its model reasoned none for.
+    {
+        let server = Server::start(Wire::Messages, Behaviour::ReasonsNoneBelowMedium).await;
+        let report = probe::run(probing(Wire::Messages, &server.url).as_ref(), false)
+            .await
+            .unwrap();
+        let failed: Vec<_> = report.checks.iter().filter(|c| !c.passed).collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        let carried: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|c| c.name.ends_with(".carried"))
+            .collect();
+        assert_eq!(carried.len(), 1, "one check, at its last level");
+        assert_eq!(carried[0].name, "tools.result.medium.carried");
+        assert_eq!(
+            carried[0].detail,
+            "answered from the result, 1 reasoning item carried; at low its answer held no \
+             reasoning"
+        );
+        let efforts: Vec<String> = server
+            .requests()
+            .iter()
+            .filter(|r| {
+                r.body
+                    .to_string()
+                    .contains("smallest prime number greater than 7000")
+            })
+            .map(|r| {
+                r.body["output_config"]["effort"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            efforts,
+            ["low", "medium", "medium"],
+            "a first call at each level, and the carrying call"
+        );
+    }
     for wire in [Wire::Responses, Wire::ResponsesPlan] {
         let server = Server::start(wire, Behaviour::ReasonsNoneBelowMedium).await;
         let report = probe::run(probing(wire, &server.url).as_ref(), false)

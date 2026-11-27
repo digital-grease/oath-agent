@@ -100,7 +100,7 @@ pub const CHECK_IMAGE_RESULT: &str = "operation contract (artifact.view) viewed 
 /// **Provisional** in form: a name and a number, raised whenever a check is
 /// added, removed or made stricter, so that a verification can be told from
 /// one made by a weaker suite.
-pub const SUITE_VERSION: &str = "oath-contract-7";
+pub const SUITE_VERSION: &str = "oath-contract-8";
 
 /// How many identical structured-output requests must each meet the schema
 /// before it is verified (not one lucky sample). **Provisional**: three is the
@@ -138,11 +138,13 @@ pub const fn mappable_reasoning(provider: ProviderKind) -> &'static [ReasoningIn
 }
 
 /// Whether `provider`'s adapter keeps a reasoning model's state for its
-/// turn's next call, so a probe checks it carried: the Responses API's alone so
-/// far.
+/// turn's next call, so a probe checks it carried: the Responses API's
+/// encrypted reasoning items, and the Messages API's signed thinking blocks
+/// (there). A compatible server's reasoning is not kept, since how each wants
+/// it sent back differs by server.
 #[must_use]
 pub const fn carries_reasoning(provider: ProviderKind) -> bool {
-    matches!(provider, ProviderKind::Openai)
+    matches!(provider, ProviderKind::Openai | ProviderKind::Anthropic)
 }
 
 /// `declared`, opened to everything a probe asks of `provider`: tools,
@@ -372,9 +374,10 @@ struct Run<'a> {
     checks: Vec<CheckOutcome>,
 }
 
-/// What a check's call came to.
+/// What a check's call came to: an answer boxed, as it is the larger by
+/// far.
 enum Called {
-    Answered(crate::contract::InferenceResult),
+    Answered(Box<crate::contract::InferenceResult>),
     Refused(ProviderError),
 }
 
@@ -400,7 +403,7 @@ impl Run<'_> {
                 check: check.to_owned(),
                 error: nothing_answered(),
             }),
-            Ok(result) => Ok(Called::Answered(result)),
+            Ok(result) => Ok(Called::Answered(Box::new(result))),
             Err(error) if answers_the_check(error.class) => Ok(Called::Refused(error)),
             Err(error) => Err(ProbeError::Inconclusive {
                 check: check.to_owned(),
@@ -817,7 +820,7 @@ impl Run<'_> {
             .request(messages, level)
             .with_tools(vec![echo_tool()])
             .keeping_reasoning(true)
-            .carrying(CarriedReasoning { response: 0, state });
+            .carrying(CarriedReasoning::sent(0, state));
         let (passed, detail) = match self.call(name, request).await? {
             Called::Answered(result) if result.text().to_lowercase().contains("lantern") => {
                 match &result.reasoning_carried {

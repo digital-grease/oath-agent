@@ -2538,7 +2538,10 @@ impl TurnRunner<'_> {
             // The reasoning the turn's earlier answers left on this
             // deployment, the newest first, in what the compiled context
             // leaves of its input budget and within its share of it, never in
-            // its place; another deployment's is let go.
+            // its place; another deployment's is let go. What does not fit is
+            // given too, marked so, and not sent: its answer's calls then go in
+            // the order the model made them, as they went when the later
+            // answers' reasoning was given (there).
             request = request.keeping_reasoning(true);
             progress
                 .reasoning
@@ -2550,7 +2553,7 @@ impl TurnRunner<'_> {
                     .saturating_sub(bare)
                     .min(input_budget / CARRIED_REASONING_SHARE);
                 let mut taken = 0_u64;
-                let carried: Vec<&KeptReasoning> = progress
+                let fitting = progress
                     .reasoning
                     .iter()
                     .rev()
@@ -2558,11 +2561,13 @@ impl TurnRunner<'_> {
                         taken = taken.saturating_add(kept.state.tokens());
                         taken <= room
                     })
-                    .collect();
-                for kept in carried.into_iter().rev() {
+                    .count();
+                let unfitting = progress.reasoning.len() - fitting;
+                for (at, kept) in progress.reasoning.iter().enumerate() {
                     request = request.carrying(oath_inference::contract::CarriedReasoning {
                         response: kept.response,
                         state: kept.state.clone(),
+                        fits: at >= unfitting,
                     });
                 }
             }
@@ -2985,8 +2990,16 @@ impl TurnRunner<'_> {
             // mechanism it records is known only from the answer: it is set
             // when a value was produced, and absent otherwise. An answer cut
             // off produced nothing, whatever it holds: it is continued before
-            // any output contract judges it. The reasoning the answer left,
-            // held for the turn's later calls to its deployment.
+            // any output contract judges it. What the provider set aside of
+            // what was carried it sets aside again, and on Anthropic every
+            // block after it with it: let go.
+            if let Some(carried) = &result.reasoning_carried {
+                progress
+                    .reasoning
+                    .retain(|kept| !carried.let_go.contains(&kept.response));
+            }
+            // The reasoning the answer left, held for the turn's later calls
+            // to its deployment.
             if let Some(state) = result.reasoning_state.clone() {
                 progress.reasoning.push(KeptReasoning {
                     response: u32::try_from(budget.spend().model_calls.saturating_sub(1))

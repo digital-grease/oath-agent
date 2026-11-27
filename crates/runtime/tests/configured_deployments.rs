@@ -3086,6 +3086,301 @@ async fn a_turns_later_calls_carry_its_answers_reasoning_and_nothing_stores_it()
     }
 }
 
+/// A Messages API answer that thought, its thinking signed `signature`, and
+/// called `inspect.file` on `path`, as `id`.
+fn messages_thought_call(id: &str, signature: &str, path: &str) -> serde_json::Value {
+    json!({
+        "id": format!("msg_{id}"),
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            { "type": "thinking", "thinking": format!("THOUGHT-{id}"), "signature": signature },
+            { "type": "tool_use", "id": id, "name": "inspect_file", "input": { "path": path } }
+        ],
+        "stop_reason": "tool_use",
+        "usage": { "input_tokens": 10, "output_tokens": 50 }
+    })
+}
+
+/// Each message after the user message of a Messages body, as its role and
+/// each block's kind, a thinking block by its signature.
+fn messages_shape(body: &serde_json::Value) -> Vec<String> {
+    body["messages"].as_array().unwrap()[1..]
+        .iter()
+        .map(|message| {
+            let blocks: Vec<String> = message["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|block| match block["type"].as_str().unwrap() {
+                    "thinking" => format!("thinking {}", block["signature"].as_str().unwrap()),
+                    kind => kind.to_owned(),
+                })
+                .collect();
+            format!(
+                "{}: {}",
+                message["role"].as_str().unwrap(),
+                blocks.join(", ")
+            )
+        })
+        .collect()
+}
+
+// On the Messages API a turn keeps each answer's signed thinking in memory and
+// sends it to each later call of the turn, verbatim, right before the call it
+// led to, its results then the API's own pairs, under the beta that drops a
+// block whose prefix changed; nothing of it reaches the ledger, the current
+// state or the artifacts, and the next turn starts with none.
+#[tokio::test]
+async fn a_turns_later_calls_carry_its_answers_thinking_and_nothing_stores_it() {
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\ntwo\n").unwrap();
+    let (url, seen) = loopback_server(
+        "/v1/messages",
+        vec![
+            (
+                200,
+                messages_thought_call("toolu_1", "SIG-ONE-7f3a", "notes.txt"),
+            ),
+            (
+                200,
+                messages_thought_call("toolu_2", "SIG-TWO-7f3a", "notes.txt"),
+            ),
+            (200, messages_answer("read twice")),
+        ],
+    )
+    .await;
+    reasoning_anthropic(&lab, &url);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    let outcome = rt
+        .prompt(session, "read notes.txt twice", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("read twice"),
+        "{:?}",
+        outcome.failure
+    );
+    let raw = seen.lock().unwrap().clone();
+    let sent = bodies(&seen);
+    assert_eq!(sent.len(), 3);
+    for body in &sent {
+        assert_eq!(body["output_config"]["effort"], "medium");
+        assert_eq!(body["thinking"]["type"], "adaptive");
+    }
+    assert!(messages_shape(&sent[0]).is_empty());
+    assert_eq!(
+        messages_shape(&sent[1]),
+        [
+            "assistant: thinking SIG-ONE-7f3a, tool_use",
+            "user: tool_result"
+        ]
+    );
+    assert_eq!(
+        messages_shape(&sent[2]),
+        [
+            "assistant: thinking SIG-ONE-7f3a, tool_use",
+            "user: tool_result",
+            "assistant: thinking SIG-TWO-7f3a, tool_use",
+            "user: tool_result",
+        ]
+    );
+    assert_eq!(
+        sent[2]["messages"][3]["content"][0]["thinking"], "THOUGHT-toolu_2",
+        "as the model wrote it"
+    );
+    assert_eq!(
+        sent[1]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+        "drop_block"
+    );
+    assert!(
+        !raw[0].to_lowercase().contains("anthropic-beta"),
+        "the first call carries nothing"
+    );
+    assert!(raw[1].to_lowercase().contains(&format!(
+        "anthropic-beta: {}",
+        oath_inference::anthropic::THINKING_BINDING_BETA
+    )));
+    // Of the proposal: each call's record counts what it carried, the first
+    // none, and nothing withheld.
+    assert_eq!(carried_counts(&lab), [None, Some((1, 0)), Some((2, 0))]);
+
+    // The next turn's first call carries none.
+    let (url, again) = loopback_server("/v1/messages", vec![(200, messages_answer("yes"))]).await;
+    reasoning_anthropic(&lab, &url);
+    drop(rt);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    rt.prompt(session, "still there?", Cancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        !again.lock().unwrap()[0].contains("SIG-"),
+        "a new turn starts with none"
+    );
+
+    drop(rt);
+    assert!(
+        any_file_holds(lab.dir.path(), b"read twice").is_some(),
+        "the scan finds what the store keeps, the answer's text"
+    );
+    for marker in [
+        "SIG-ONE-7f3a",
+        "SIG-TWO-7f3a",
+        "THOUGHT-toolu_1",
+        "THOUGHT-toolu_2",
+    ] {
+        assert_eq!(
+            any_file_holds(lab.dir.path(), marker.as_bytes()),
+            None,
+            "{marker} was written"
+        );
+    }
+}
+
+// A turn's working text beside a call is said in the next call's user message,
+// which a thinking block's signature binds, as a task's new state is. The
+// thinking given before that change is let go of, never sent to be dropped with
+// every block after it, and what is given after it is carried.
+#[tokio::test]
+async fn a_change_to_the_user_message_lets_go_of_the_thinking_before_it_and_carries_what_follows() {
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\ntwo\n").unwrap();
+    let mut saying = messages_thought_call("toolu_1", "SIG-ONE-7f3a", "notes.txt");
+    saying["content"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!({ "type": "text", "text": "Reading it again." }));
+    let (url, seen) = loopback_server(
+        "/v1/messages",
+        vec![
+            (
+                200,
+                messages_thought_call("toolu_0", "SIG-ZERO-7f3a", "notes.txt"),
+            ),
+            (200, saying),
+            (
+                200,
+                messages_thought_call("toolu_2", "SIG-TWO-7f3a", "notes.txt"),
+            ),
+            (200, messages_answer("read thrice")),
+        ],
+    )
+    .await;
+    reasoning_anthropic(&lab, &url);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    let outcome = rt
+        .prompt(session, "read notes.txt thrice", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("read thrice"),
+        "{:?}",
+        outcome.failure
+    );
+    let sent = bodies(&seen);
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[1]["messages"][0], sent[0]["messages"][0]);
+    assert_ne!(
+        sent[2]["messages"][0], sent[1]["messages"][0],
+        "the working text is in the next user message"
+    );
+    assert_eq!(
+        messages_shape(&sent[1]),
+        [
+            "assistant: thinking SIG-ZERO-7f3a, tool_use",
+            "user: tool_result"
+        ]
+    );
+    assert_eq!(
+        messages_shape(&sent[2]),
+        [
+            "assistant: tool_use",
+            "user: tool_result",
+            "assistant: tool_use",
+            "user: tool_result",
+        ],
+        "both answers' thinking was given before the change"
+    );
+    assert_eq!(sent[2]["thinking"], json!({ "type": "adaptive" }));
+    assert_eq!(
+        messages_shape(&sent[3]),
+        [
+            "assistant: tool_use",
+            "user: tool_result",
+            "assistant: tool_use",
+            "user: tool_result",
+            "assistant: thinking SIG-TWO-7f3a, tool_use",
+            "user: tool_result",
+        ],
+        "the thinking given since the change is carried"
+    );
+    assert_eq!(
+        carried_counts(&lab),
+        [None, Some((1, 0)), None, Some((1, 0))]
+    );
+}
+
+// Thinking the provider dropped it drops again at every call, and every block
+// after it with it, so the turn lets go of it, and of every answer's before it,
+// and carries what was given since.
+#[tokio::test]
+async fn a_turn_lets_go_of_thinking_its_provider_dropped_and_carries_what_follows() {
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\ntwo\n").unwrap();
+    let mut dropping = messages_thought_call("toolu_1", "SIG-ONE-7f3a", "notes.txt");
+    dropping["input_transformations"] = json!([
+        { "type": "thinking_dropped", "path": "messages.1.content.0", "reason": "prefix_binding_mismatch" }
+    ]);
+    let (url, seen) = loopback_server(
+        "/v1/messages",
+        vec![
+            (
+                200,
+                messages_thought_call("toolu_0", "SIG-ZERO-7f3a", "notes.txt"),
+            ),
+            (200, dropping),
+            (200, messages_answer("read twice")),
+        ],
+    )
+    .await;
+    reasoning_anthropic(&lab, &url);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    let outcome = rt
+        .prompt(session, "read notes.txt twice", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("read twice"),
+        "{:?}",
+        outcome.failure
+    );
+    let sent = bodies(&seen);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(
+        messages_shape(&sent[1]),
+        [
+            "assistant: thinking SIG-ZERO-7f3a, tool_use",
+            "user: tool_result"
+        ]
+    );
+    assert_eq!(
+        messages_shape(&sent[2]),
+        [
+            "assistant: tool_use",
+            "user: tool_result",
+            "assistant: thinking SIG-ONE-7f3a, tool_use",
+            "user: tool_result",
+        ]
+    );
+    assert_eq!(carried_counts(&lab), [None, Some((1, 1)), Some((1, 0))]);
+}
+
 // Reasoning is one deployment's. A turn whose route falls back to the model on
 // another deployment sends it none of what the first gave, and its retries on
 // the first carry it.

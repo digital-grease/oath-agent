@@ -621,30 +621,57 @@ impl Lab {
     }
 }
 
-/// The images a Messages API request's user message carries, and the text
-/// part each follows.
+/// The images a Messages API request carries, and the text part each
+/// follows: in its user message, after a result headed by its call there,
+/// and within a `tool_result`, after its text, where the turn's calls go as
+/// pairs, with thinking on as off.
 pub(crate) fn images_in(body: &Value) -> Vec<(String, Value)> {
-    let parts = body["messages"][0]["content"]
-        .as_array()
-        .cloned()
+    let after_text = |parts: &[Value]| -> Vec<(String, Value)> {
+        parts
+            .windows(2)
+            .filter(|pair| pair[1]["type"] == "image")
+            .map(|pair| {
+                (
+                    pair[0]["text"].as_str().unwrap_or_default().to_owned(),
+                    pair[1].clone(),
+                )
+            })
+            .collect()
+    };
+    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    let mut shown = messages
+        .first()
+        .and_then(|first| first["content"].as_array())
+        .map(|parts| after_text(parts))
         .unwrap_or_default();
-    parts
-        .windows(2)
-        .filter(|pair| pair[1]["type"] == "image")
-        .map(|pair| {
-            (
-                pair[0]["text"].as_str().unwrap_or_default().to_owned(),
-                pair[1].clone(),
-            )
-        })
-        .collect()
+    for message in messages.iter().skip(1).filter(|m| m["role"] == "user") {
+        for block in message["content"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            if block["type"] == "tool_result"
+                && let Some(parts) = block["content"].as_array()
+            {
+                shown.extend(after_text(parts));
+            }
+        }
+    }
+    shown
+}
+
+/// Whether `body`'s images all go within the `tool_result` of the call
+/// whose result showed them.
+fn within_results(body: &Value) -> bool {
+    let first = body["messages"][0]["content"].to_string();
+    !first.contains("\"image\"") && !images_in(body).is_empty()
 }
 
 // Through the live Anthropic adapter over a loopback server: a deployment that
 // takes an image is offered `artifact.view`; the call after the view carries
-// the image as the Messages API documents one, its bytes whole, right after the
-// text of the result that showed it and names its operation; and the call after
-// that carries the result's line and no image.
+// the image as the Messages API documents one, its bytes whole, within the
+// `tool_result` of the view, right after its text, which names its operation;
+// and the call after that carries the result's line and no image.
 #[tokio::test]
 async fn the_live_adapter_sends_the_image_beside_its_result_once() {
     let lab = Lab::new();
@@ -695,7 +722,7 @@ async fn the_live_adapter_sends_the_image_beside_its_result_once() {
     assert_eq!(block["source"]["type"], "base64");
     assert_eq!(block["source"]["media_type"], "image/png");
     assert_eq!(block["source"]["data"], PNG_BASE64);
-    assert!(before.ends_with("</tool_observation>"), "{before}");
+    assert!(within_results(&sent[1]), "beside its result: {}", sent[1]);
     assert!(
         before.contains("(artifact.view) follows this result"),
         "{before}"

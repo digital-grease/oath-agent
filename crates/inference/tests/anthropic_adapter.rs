@@ -19,7 +19,8 @@ use oath_core::inference::{
 };
 use oath_inference::anthropic::{AnthropicAdapter, AnthropicDeployment};
 use oath_inference::contract::{
-    InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor,
+    CarriedReasoning, InferenceOutputItem, InferenceRequest, ProviderAdapter, ReasoningCarried,
+    ReasoningState, ReasoningUnkept, StreamEvent, ToolDescriptor,
 };
 use oath_inference::credential::{
     CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
@@ -296,38 +297,6 @@ async fn with_thinking_off_a_turns_calls_go_as_tool_use_and_tool_result_pairs() 
     assert_eq!(messages[3]["content"][0]["id"], "operation_c");
     assert_eq!(messages[4]["content"][0]["tool_use_id"], "operation_c");
     assert_eq!(messages[4]["content"][0]["is_error"], true);
-}
-
-// With thinking on, the API wants the assistant message a result answers to
-// begin with the model's signed thinking, which the host does not keep; so each
-// result goes in the user message, last, headed by its call.
-#[tokio::test]
-async fn with_thinking_on_each_result_goes_in_the_user_message_headed_by_its_call() {
-    let server = Server::start(Reply::ok(answer(
-        json!([{ "type": "text", "text": "done" }]),
-        "end_turn",
-    )))
-    .await;
-    adapter_at(&server.url, Some(KEY))
-        .invoke(with_calls(request()))
-        .await
-        .unwrap();
-    let messages = server.requests()[0].body["messages"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(messages.len(), 1, "no tool_use without its thinking");
-    let user = messages[0].to_string();
-    assert!(!user.contains("tool_use"));
-    let heading =
-        "the result of your call inspect.file {\\\"path\\\":\\\"a.py\\\"} (call operation_a):";
-    let at = user.find(heading).unwrap_or_else(|| panic!("{user}"));
-    assert!(
-        user.find("USER: count the files").unwrap() < at,
-        "results last"
-    );
-    assert!(user.contains("(call operation_c), which failed:"));
-    assert!(user.contains("RESULT A") && user.contains("RESULT C: no such file"));
 }
 
 // Each level above `OFF` but `MINIMAL` is the effort of its name with adaptive
@@ -1053,6 +1022,940 @@ async fn a_request_too_large_says_its_bytes_and_its_images() {
         bytes >= sent.saturating_sub(64) && bytes <= sent + 64,
         "{bytes} {sent}"
     );
+}
+
+// ── Thinking carried through a turn ──────────────────────────────────────
+//
+// An answer's signed thinking before its calls is kept in the turn's memory and
+// sent back, verbatim, right before the call it led to, where what precedes its
+// calls is what preceded them when it was given; a turn's results go as pairs
+// with thinking on.
+
+/// A `thinking` block of `text`, signed `signature`.
+fn thought(text: &str, signature: &str) -> Value {
+    json!({ "type": "thinking", "thinking": text, "signature": signature })
+}
+
+/// A call of `inspect.file` on `path`, as `id`.
+fn used(id: &str, path: &str) -> Value {
+    json!({ "type": "tool_use", "id": id, "name": "inspect_file", "input": { "path": path } })
+}
+
+/// A text block.
+fn said(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+/// An answered call of `inspect.file` on `path`, as `id`, by the turn's
+/// model call `response`.
+fn answered(id: &str, path: &str, response: u32, failed: bool) -> oath_core::context::AnsweredCall {
+    oath_core::context::AnsweredCall {
+        call_id: id.to_owned(),
+        tool: "inspect.file".to_owned(),
+        arguments: format!(r#"{{"path":"{path}"}}"#),
+        response,
+        failed,
+    }
+}
+
+/// `request` with its turn's first answer's two calls, each with its
+/// result: `with_calls`'s first two.
+fn with_first_calls(mut request: InferenceRequest) -> InferenceRequest {
+    request.context.messages.extend([
+        message(SemanticRole::ToolObservation, "RESULT A").answering(answered(
+            "operation_a",
+            "a.py",
+            0,
+            false,
+        )),
+        message(SemanticRole::ToolObservation, "RESULT B").answering(answered(
+            "operation_b",
+            "b.py",
+            0,
+            false,
+        )),
+    ]);
+    request
+}
+
+/// The state the answer of `content` to `asked` leaves.
+async fn left(asked: InferenceRequest, content: Value) -> ReasoningState {
+    let server = Server::start(Reply::ok(answer(content, "tool_use"))).await;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(asked)
+        .await
+        .unwrap()
+        .reasoning_state
+        .expect("the answer left thinking")
+}
+
+/// The turn's first answer, which thought before each of its two calls.
+async fn first_answers() -> ReasoningState {
+    left(
+        request().keeping_reasoning(true),
+        json!([
+            thought("which file first", "SIG-A"),
+            used("toolu_1", "a.py"),
+            thought("and then the other", "SIG-B"),
+            used("toolu_2", "b.py"),
+        ]),
+    )
+    .await
+}
+
+/// The turn's second answer, given after the first's calls and results,
+/// `first` carried: it thought before its call.
+async fn second_answers(first: &ReasoningState) -> ReasoningState {
+    left(
+        with_first_calls(request())
+            .keeping_reasoning(true)
+            .carrying(CarriedReasoning::sent(0, first.clone())),
+        json!([thought("one more", "SIG-C"), used("toolu_3", "c.py")]),
+    )
+    .await
+}
+
+/// `with_calls`'s request, keeping reasoning and carrying each of `states`
+/// as the answer it names.
+fn carrying(states: Vec<(u32, ReasoningState)>) -> InferenceRequest {
+    carried(with_calls(request()), states)
+}
+
+/// `asked`, keeping reasoning and carrying each of `states` as the answer
+/// it names.
+fn carried(asked: InferenceRequest, states: Vec<(u32, ReasoningState)>) -> InferenceRequest {
+    states.into_iter().fold(
+        asked.keeping_reasoning(true),
+        |request, (response, state)| request.carrying(CarriedReasoning::sent(response, state)),
+    )
+}
+
+/// Each message after the user message, as its role and each block's kind
+/// and identity: a thinking block by its signature, a call and a result by
+/// their call.
+fn shape(body: &Value) -> Vec<String> {
+    body["messages"].as_array().unwrap()[1..]
+        .iter()
+        .map(|message| {
+            let blocks: Vec<String> = message["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|block| {
+                    let kind = block["type"].as_str().unwrap();
+                    let named = block["signature"]
+                        .as_str()
+                        .or(block["data"].as_str())
+                        .or(block["id"].as_str())
+                        .or(block["tool_use_id"].as_str())
+                        .unwrap_or_default();
+                    format!("{kind} {named}")
+                })
+                .collect();
+            format!(
+                "{}: {}",
+                message["role"].as_str().unwrap(),
+                blocks.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// The shape of `with_calls`'s pairs, no thinking among them.
+const BARE: [&str; 4] = [
+    "assistant: tool_use operation_a, tool_use operation_b",
+    "user: tool_result operation_a, tool_result operation_b",
+    "assistant: tool_use operation_c",
+    "user: tool_result operation_c",
+];
+
+/// A server answering `done` to every request.
+async fn done() -> support::Server {
+    Server::start(Reply::ok(answer(json!([said("done")]), "end_turn"))).await
+}
+
+#[tokio::test]
+async fn an_answers_thinking_is_kept_only_where_asked_and_only_what_came_before_a_call() {
+    let server = Server::start(Reply::ok(answer(
+        json!([
+            thought("which file first", "SIG-A"),
+            said("reading a.py"),
+            used("toolu_1", "a.py"),
+            { "type": "redacted_thinking", "data": "RED-B" },
+            used("toolu_2", "b.py"),
+            thought("after the last call", "SIG-Z"),
+        ]),
+        "tool_use",
+    )))
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let kept = adapter
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap();
+    let state = kept.reasoning_state.expect("kept");
+    // Text between a block and its call does not part them; a block after
+    // the last call led to none and is not kept.
+    assert_eq!(state.len(), 2);
+    let bytes = thought("which file first", "SIG-A").to_string().len()
+        + json!({ "type": "redacted_thinking", "data": "RED-B" })
+            .to_string()
+            .len();
+    let tokens = u64::try_from(bytes).unwrap();
+    assert!(
+        (tokens / 3..=tokens / 3 + 2).contains(&state.tokens()),
+        "its blocks' bytes as text is estimated: {}",
+        state.tokens()
+    );
+    assert_eq!(kept.reasoning_carried, None, "nothing was carried");
+    assert_eq!(kept.reasoning_unkept, None, "it kept some");
+    assert!(
+        kept.items
+            .iter()
+            .all(|item| !format!("{item:?}").contains("SIG-")
+                && !format!("{item:?}").contains("which file")),
+        "never an output item"
+    );
+    assert!(
+        !server.requests()[0].headers.contains_key("anthropic-beta"),
+        "nothing carried, no beta"
+    );
+
+    let unkept = adapter.invoke(request()).await.unwrap();
+    assert_eq!(unkept.reasoning_state, None);
+    assert_eq!(
+        unkept.reasoning_unkept, None,
+        "it was not asked to keep any"
+    );
+
+    // `OFF` asks for no thinking, so for none to keep.
+    let mut off = request().keeping_reasoning(true).reasoning_by_default(true);
+    off.reasoning = ReasoningIntensity::Off;
+    let off = adapter.invoke(off).await.unwrap();
+    assert_eq!(off.reasoning_state, None);
+    assert_eq!(off.reasoning_unkept, None);
+}
+
+// Of the reasoning-state proposal: with thinking on, a turn's calls go as pairs
+// where none of their thinking is kept, as Anthropic's own recovery from a
+// refused block strips every one and keeps the calls; nothing is carried, so
+// nothing goes under the beta.
+#[tokio::test]
+async fn with_thinking_on_a_turns_calls_go_as_pairs_where_none_of_its_thinking_is_kept() {
+    let server = done().await;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(with_calls(request()))
+        .await
+        .unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(shape(&sent.body), BARE);
+    let first = sent.body["messages"][0].to_string();
+    assert!(!first.contains("RESULT") && !first.contains("the result of your call"));
+    assert_eq!(sent.body["thinking"], json!({ "type": "adaptive" }));
+    assert!(!sent.headers.contains_key("anthropic-beta"));
+}
+
+#[tokio::test]
+async fn kept_thinking_goes_back_verbatim_right_before_the_call_it_led_to() {
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let server = done().await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(carrying(vec![(0, first), (1, second)]))
+        .await
+        .unwrap();
+    let sent = &server.requests()[0];
+    assert_eq!(
+        shape(&sent.body),
+        [
+            "assistant: thinking SIG-A, tool_use operation_a, thinking SIG-B, tool_use operation_b",
+            "user: tool_result operation_a, tool_result operation_b",
+            "assistant: thinking SIG-C, tool_use operation_c",
+            "user: tool_result operation_c",
+        ]
+    );
+    assert_eq!(
+        sent.body["messages"][1]["content"][0],
+        thought("which file first", "SIG-A"),
+        "as the model wrote it"
+    );
+    // A block whose prefix changed in a way the host did not see is dropped
+    // rather than the call refused, under the beta that lets a request say
+    // so.
+    assert_eq!(
+        sent.body["thinking"],
+        json!({
+            "type": "adaptive",
+            "block_binding": { "prefix_mismatch_behavior": "drop_block" },
+        })
+    );
+    assert_eq!(
+        sent.headers["anthropic-beta"],
+        oath_inference::anthropic::THINKING_BINDING_BETA
+    );
+    assert_eq!(
+        result.reasoning_carried,
+        Some(ReasoningCarried {
+            sent: 3,
+            withheld: Vec::new(),
+            let_go: Vec::new(),
+        })
+    );
+}
+
+// An answer whose thinking the turn did not carry, a leading run it could not
+// fit or a trailing one, goes as its calls alone, and the rest's thinking still
+// goes, which the API takes.
+#[tokio::test]
+async fn an_answer_whose_thinking_is_not_carried_goes_as_its_calls_alone() {
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let server = done().await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+
+    let latest = adapter.invoke(carrying(vec![(1, second)])).await.unwrap();
+    assert_eq!(
+        shape(&server.requests()[0].body),
+        [
+            "assistant: tool_use operation_a, tool_use operation_b",
+            "user: tool_result operation_a, tool_result operation_b",
+            "assistant: thinking SIG-C, tool_use operation_c",
+            "user: tool_result operation_c",
+        ]
+    );
+    assert_eq!(latest.reasoning_carried.map(|c| c.sent), Some(1));
+
+    let earliest = adapter.invoke(carrying(vec![(0, first)])).await.unwrap();
+    assert_eq!(
+        shape(&server.requests()[1].body),
+        [
+            "assistant: thinking SIG-A, tool_use operation_a, thinking SIG-B, tool_use operation_b",
+            "user: tool_result operation_a, tool_result operation_b",
+            "assistant: tool_use operation_c",
+            "user: tool_result operation_c",
+        ]
+    );
+    assert_eq!(earliest.reasoning_carried.map(|c| c.sent), Some(2));
+}
+
+// A block's signature binds what preceded it. Where the user message changed
+// since an answer's thinking was given, as a turn's working text or a task's
+// state changes it, that thinking is left out, with every answer's before it,
+// rather than sent to be dropped with every block after it; the thinking given
+// since the change still goes.
+#[tokio::test]
+async fn thinking_given_before_a_change_is_left_out_and_what_followed_the_change_goes() {
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let changed = || {
+        let mut asked = with_calls(request());
+        asked.context.messages[3] = message(SemanticRole::MemoryEvidence, "MEMORY: it moved");
+        asked
+    };
+    // Given after the change, both earlier answers' thinking carried.
+    let third = left(
+        carried(changed(), vec![(0, first.clone()), (1, second.clone())]),
+        json!([thought("the last", "SIG-D"), used("toolu_4", "d.py")]),
+    )
+    .await;
+    let server = done().await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let mut asked = changed();
+    asked.context.messages.push(
+        message(SemanticRole::ToolObservation, "RESULT D").answering(answered(
+            "operation_d",
+            "d.py",
+            2,
+            false,
+        )),
+    );
+    let result = adapter
+        .invoke(carried(
+            asked,
+            vec![(0, first.clone()), (1, second.clone()), (2, third)],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&server.requests()[0].body),
+        [
+            "assistant: tool_use operation_a, tool_use operation_b",
+            "user: tool_result operation_a, tool_result operation_b",
+            "assistant: tool_use operation_c",
+            "user: tool_result operation_c",
+            "assistant: thinking SIG-D, tool_use operation_d",
+            "user: tool_result operation_d",
+        ]
+    );
+    assert_eq!(
+        result.reasoning_carried,
+        Some(ReasoningCarried {
+            sent: 1,
+            withheld: Vec::new(),
+            let_go: Vec::new(),
+        })
+    );
+
+    // With nothing given since the change, nothing is carried, and nothing
+    // goes under the beta.
+    adapter
+        .invoke(carried(changed(), vec![(0, first), (1, second)]))
+        .await
+        .unwrap();
+    let sent = &server.requests()[1];
+    assert_eq!(shape(&sent.body), BARE);
+    assert!(!sent.headers.contains_key("anthropic-beta"));
+    assert_eq!(sent.body["thinking"], json!({ "type": "adaptive" }));
+}
+
+// The compiler may order an answer's results otherwise than the model made its
+// calls; carried with their thinking, the answer's calls go back in the model's
+// order, each block right before its own call.
+#[tokio::test]
+async fn an_answers_calls_go_back_in_the_models_order_with_each_thinking_before_its_own() {
+    let two_tools = || {
+        request().with_tools(vec![
+            ToolDescriptor {
+                name: "inspect.file".into(),
+                description: "read a file".into(),
+                input_schema: json!({ "type": "object" }),
+            },
+            ToolDescriptor {
+                name: "inspect.list".into(),
+                description: "list a directory".into(),
+                input_schema: json!({ "type": "object" }),
+            },
+        ])
+    };
+    let state = left(
+        two_tools().keeping_reasoning(true),
+        json!([
+            thought("read it", "SIG-A"),
+            used("toolu_1", "a.py"),
+            thought("then list", "SIG-B"),
+            { "type": "tool_use", "id": "toolu_2", "name": "inspect_list", "input": { "path": "src" } },
+        ]),
+    )
+    .await;
+    let call = |id: &str, tool: &str, arguments: &str| oath_core::context::AnsweredCall {
+        call_id: id.to_owned(),
+        tool: tool.to_owned(),
+        arguments: arguments.to_owned(),
+        response: 0,
+        failed: false,
+    };
+    let mut asked = carried(two_tools(), vec![(0, state)]);
+    // Compiled the other way about.
+    asked.context.messages.extend([
+        message(SemanticRole::ToolObservation, "LISTED").answering(call(
+            "operation_list",
+            "inspect.list",
+            r#"{"path":"src"}"#,
+        )),
+        message(SemanticRole::ToolObservation, "READ").answering(call(
+            "operation_file",
+            "inspect.file",
+            r#"{"path":"a.py"}"#,
+        )),
+    ]);
+    let server = done().await;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(asked)
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&server.requests()[0].body),
+        [
+            "assistant: thinking SIG-A, tool_use operation_file, thinking SIG-B, tool_use operation_list",
+            "user: tool_result operation_file, tool_result operation_list",
+        ]
+    );
+}
+
+// An answer whose thinking the turn keeps but has no room to send still has its
+// calls in the order the model made them, as they went when the later answers'
+// thinking was given, so that thinking still goes; were they in the compiled
+// order, every later answer's prefix would have changed.
+#[tokio::test]
+async fn an_answer_whose_thinking_does_not_fit_keeps_its_calls_in_the_models_order() {
+    let two_tools = || {
+        request().with_tools(vec![
+            ToolDescriptor {
+                name: "inspect.file".into(),
+                description: "read a file".into(),
+                input_schema: json!({ "type": "object" }),
+            },
+            ToolDescriptor {
+                name: "inspect.list".into(),
+                description: "list a directory".into(),
+                input_schema: json!({ "type": "object" }),
+            },
+        ])
+    };
+    let call = |id: &str, tool: &str, arguments: &str, response| oath_core::context::AnsweredCall {
+        call_id: id.to_owned(),
+        tool: tool.to_owned(),
+        arguments: arguments.to_owned(),
+        response,
+        failed: false,
+    };
+    // The first answer's results compiled the other way about.
+    let with_first = |asked: InferenceRequest| {
+        let mut asked = asked;
+        asked.context.messages.extend([
+            message(SemanticRole::ToolObservation, "LISTED").answering(call(
+                "operation_list",
+                "inspect.list",
+                r#"{"path":"src"}"#,
+                0,
+            )),
+            message(SemanticRole::ToolObservation, "READ").answering(call(
+                "operation_file",
+                "inspect.file",
+                r#"{"path":"a.py"}"#,
+                0,
+            )),
+        ]);
+        asked
+    };
+    let first = left(
+        two_tools().keeping_reasoning(true),
+        json!([
+            thought("read it", "SIG-A"),
+            used("toolu_1", "a.py"),
+            { "type": "tool_use", "id": "toolu_2", "name": "inspect_list", "input": { "path": "src" } },
+        ]),
+    )
+    .await;
+    let second = left(
+        carried(with_first(two_tools()), vec![(0, first.clone())]),
+        json!([thought("one more", "SIG-C"), used("toolu_3", "c.py")]),
+    )
+    .await;
+    let mut asked = with_first(two_tools()).keeping_reasoning(true);
+    asked.context.messages.push(
+        message(SemanticRole::ToolObservation, "RESULT C").answering(answered(
+            "operation_c",
+            "c.py",
+            1,
+            false,
+        )),
+    );
+    let asked = asked
+        .carrying(CarriedReasoning {
+            response: 0,
+            state: first,
+            fits: false,
+        })
+        .carrying(CarriedReasoning::sent(1, second));
+    let server = done().await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(asked)
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&server.requests()[0].body),
+        [
+            "assistant: tool_use operation_file, tool_use operation_list",
+            "user: tool_result operation_file, tool_result operation_list",
+            "assistant: thinking SIG-C, tool_use operation_c",
+            "user: tool_result operation_c",
+        ]
+    );
+    assert_eq!(result.reasoning_carried.map(|c| c.sent), Some(1));
+}
+
+#[tokio::test]
+async fn thinking_goes_only_with_the_calls_its_answer_made_and_only_with_thinking_on() {
+    // An answer of one call cannot be sent with an answer of two: that
+    // answer's calls go alone, and the latest answer's thinking still goes.
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let one = left(
+        request().keeping_reasoning(true),
+        json!([thought("just one", "SIG-1"), used("toolu_1", "a.py")]),
+    )
+    .await;
+    let server = done().await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let result = adapter
+        .invoke(carrying(vec![(0, one), (1, second.clone())]))
+        .await
+        .unwrap();
+    assert_eq!(
+        shape(&server.requests()[0].body),
+        [
+            "assistant: tool_use operation_a, tool_use operation_b",
+            "user: tool_result operation_a, tool_result operation_b",
+            "assistant: thinking SIG-C, tool_use operation_c",
+            "user: tool_result operation_c",
+        ]
+    );
+    assert_eq!(result.reasoning_carried.map(|c| c.sent), Some(1));
+
+    // Nor where the caller keeps none, nor with thinking off.
+    let mut unkept = carrying(vec![(1, second.clone())]);
+    unkept.keeps_reasoning = false;
+    adapter.invoke(unkept).await.unwrap();
+    assert_eq!(shape(&server.requests()[1].body), BARE);
+    let mut off = carrying(vec![(1, second)]);
+    off.reasoning = ReasoningIntensity::Off;
+    let off = adapter.invoke(off).await.unwrap();
+    let sent = &server.requests()[2];
+    assert_eq!(shape(&sent.body), BARE);
+    assert!(!sent.headers.contains_key("anthropic-beta"));
+    assert_eq!(off.reasoning_carried, None);
+}
+
+#[tokio::test]
+async fn thinking_the_provider_dropped_is_reported_with_its_reason() {
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let mut reply = answer(json!([said("done")]), "end_turn");
+    reply["input_transformations"] = json!([
+        { "type": "thinking_dropped", "path": "messages.1.content.2", "reason": "prefix_binding_mismatch" },
+        { "type": "thinking_dropped", "path": "messages.3.content.0", "reason": "prefix_binding_mismatch" },
+        // Of a type it does not count, which says nothing of a block dropped.
+        { "type": "thinking_mismatch_allowed", "path": "messages.1.content.0", "reason": "prefix_binding_mismatch" },
+    ]);
+    let server = Server::start(Reply::ok(reply)).await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(carrying(vec![(0, first), (1, second)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.reasoning_carried,
+        Some(ReasoningCarried {
+            sent: 3,
+            withheld: vec![
+                "prefix_binding_mismatch".to_owned(),
+                "prefix_binding_mismatch".to_owned()
+            ],
+            // The first block dropped was the first answer's, which goes
+            // again at every call, taking the second's with it.
+            let_go: vec![0],
+        })
+    );
+}
+
+/// A server that refuses any request `refuses` says it refuses, and answers
+/// the rest.
+async fn refusing(refuses: fn(&Value) -> bool) -> support::Server {
+    support::Server::answering(
+        move |body| {
+            if refuses(body) {
+                Reply::error(
+                    400,
+                    "invalid_request_error",
+                    "thinking.block_binding: Extra inputs are not permitted",
+                )
+            } else {
+                Reply::ok(answer(json!([said("done")]), "end_turn"))
+            }
+        },
+        "/v1/messages",
+    )
+    .await
+}
+
+// A server that refuses a call for the thinking it carried, as one without the
+// beta does, is sent it again without, its results then headed in the user
+// message; once that is answered the adapter carries none and sends no pair
+// with thinking on again.
+#[tokio::test]
+async fn a_call_refused_for_its_thinking_is_sent_again_without_it_and_none_after() {
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let server = refusing(|body| body.pointer("/thinking/block_binding").is_some()).await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let result = adapter
+        .invoke(carrying(vec![(1, second.clone())]))
+        .await
+        .unwrap();
+    assert_eq!(result.text(), "done");
+    assert_eq!(result.reasoning_carried, None, "sent without it");
+    assert_eq!(result.reasoning_unkept, Some(ReasoningUnkept::Refused));
+    let sent = server.requests();
+    assert_eq!(sent.len(), 2, "once with the thinking, once without");
+    assert!(sent[0].body.to_string().contains("SIG-C"));
+    assert!(sent[0].headers.contains_key("anthropic-beta"));
+    assert!(!sent[1].body.to_string().contains("SIG-"));
+    assert!(!sent[1].headers.contains_key("anthropic-beta"));
+    assert_eq!(sent[1].body["messages"].as_array().unwrap().len(), 1);
+    assert!(sent[1].body.to_string().contains("(call operation_c)"));
+
+    // Its server refused it: the adapter carries none again.
+    let after = adapter
+        .invoke(carrying(vec![(1, second.clone())]))
+        .await
+        .unwrap();
+    assert_eq!(after.reasoning_unkept, Some(ReasoningUnkept::Refused));
+    assert_eq!(server.requests().len(), 3);
+    assert_eq!(
+        server.requests()[2].body["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+// A server that refuses a turn's calls as pairs with thinking on, whatever
+// thinking they carry, is sent them headed in the user message, and from then
+// on always.
+#[tokio::test]
+async fn a_server_refusing_pairs_with_thinking_on_is_sent_them_headed_and_after() {
+    let server = refusing(|body| {
+        body.pointer("/thinking/type") == Some(&json!("adaptive"))
+            && body["messages"].as_array().is_some_and(|m| m.len() > 1)
+    })
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let result = adapter.invoke(with_calls(request())).await.unwrap();
+    assert_eq!(result.text(), "done");
+    let sent = server.requests();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(shape(&sent[0].body), BARE);
+    assert_eq!(sent[1].body["messages"].as_array().unwrap().len(), 1);
+    adapter.invoke(with_calls(request())).await.unwrap();
+    assert_eq!(server.requests().len(), 3, "headed at once");
+    // With thinking off its pairs go as before.
+    let mut off = with_calls(request());
+    off.reasoning = ReasoningIntensity::Off;
+    adapter.invoke(off).await.unwrap();
+    assert_eq!(shape(&server.requests()[3].body), BARE);
+}
+
+#[tokio::test]
+async fn a_refusal_the_thinking_did_not_cause_is_the_calls_and_thinking_still_carried() {
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let server = Server::start(Reply::error(
+        400,
+        "invalid_request_error",
+        "messages.0: something else",
+    ))
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let error = adapter
+        .invoke(carrying(vec![(1, second.clone())]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, ErrorClass::InvalidRequest);
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "sent again without the thinking"
+    );
+    let _ = adapter.invoke(carrying(vec![(1, second)])).await;
+    assert!(
+        server.requests()[2].body.to_string().contains("SIG-C"),
+        "the thinking was not the cause, so it is still carried"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_kept_no_thinking_says_why() {
+    for (content, why) in [
+        (
+            json!([used("toolu_1", "a.py")]),
+            ReasoningUnkept::Absent { counted: None },
+        ),
+        (
+            json!([{ "type": "thinking", "thinking": "unsigned" }, used("toolu_1", "a.py")]),
+            ReasoningUnkept::Unencrypted,
+        ),
+        (
+            json!([{ "type": "redacted_thinking", "data": "" }, used("toolu_1", "a.py")]),
+            ReasoningUnkept::Unencrypted,
+        ),
+        (
+            json!([thought("all done", "SIG-A"), said("done")]),
+            ReasoningUnkept::NotBeforeACall,
+        ),
+    ] {
+        let server = Server::start(Reply::ok(answer(content.clone(), "tool_use"))).await;
+        let result = adapter_at(&server.url, Some(KEY))
+            .invoke(request().keeping_reasoning(true))
+            .await
+            .unwrap();
+        assert_eq!(result.reasoning_state, None, "{content}");
+        assert_eq!(result.reasoning_unkept, Some(why), "{content}");
+    }
+}
+
+// The module docs: thinking is never streamed as text, and is rebuilt from
+// its deltas, so a streamed answer's is kept as the model wrote it; what was
+// dropped of what a streamed call carried is said in its `message_start`.
+#[tokio::test]
+async fn streamed_thinking_is_rebuilt_whole_and_kept_as_the_model_wrote_it() {
+    use futures_util::StreamExt as _;
+    let start = |transformations: Value| {
+        json!({ "type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "content": [],
+            "usage": { "input_tokens": 1, "output_tokens": 0 },
+            "input_transformations": transformations,
+        }})
+    };
+    let call = |index: usize, id: &str, path: &str| {
+        [
+            json!({ "type": "content_block_start", "index": index,
+                    "content_block": { "type": "tool_use", "id": id, "name": "inspect_file", "input": {} } }),
+            json!({ "type": "content_block_delta", "index": index,
+                    "delta": { "type": "input_json_delta", "partial_json": format!(r#"{{"path":"{path}"}}"#) } }),
+            json!({ "type": "content_block_stop", "index": index }),
+        ]
+    };
+    let mut events = vec![
+        start(json!([])),
+        json!({ "type": "content_block_start", "index": 0,
+                "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+        json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "which file " } }),
+        json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "first" } }),
+        json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "signature_delta", "signature": "SIG-S" } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "content_block_start", "index": 1,
+                "content_block": { "type": "redacted_thinking", "data": "RED-S" } }),
+        json!({ "type": "content_block_stop", "index": 1 }),
+    ];
+    events.extend(call(2, "toolu_1", "a.py"));
+    events.extend(call(3, "toolu_2", "b.py"));
+    events.extend([
+        json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" },
+                "usage": { "output_tokens": 30 } }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let server = Server::start(support::Reply::events(&events)).await;
+    let mut stream = adapter_at(&server.url, Some(KEY))
+        .stream(request().keeping_reasoning(true))
+        .await
+        .unwrap();
+    let mut answered = None;
+    while let Some(event) = stream.next().await {
+        let event = event.unwrap();
+        if let StreamEvent::Completed(result) = event {
+            answered = Some(*result);
+        } else {
+            assert!(
+                !format!("{event:?}").contains("which file"),
+                "thinking is never streamed as text: {event:?}"
+            );
+        }
+    }
+    let state = answered.unwrap().reasoning_state.expect("kept");
+    assert_eq!(state.len(), 2);
+
+    // Sent back as the model wrote it.
+    let server = Server::start(support::Reply::events(&[
+        start(json!([
+            { "type": "thinking_dropped", "path": "messages.1.content.0", "reason": "model_binding_mismatch" }
+        ])),
+        json!({ "type": "content_block_start", "index": 0,
+                "content_block": { "type": "text", "text": "" } }),
+        json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "text_delta", "text": "done" } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" },
+                "usage": { "output_tokens": 1 } }),
+        json!({ "type": "message_stop" }),
+    ]))
+    .await;
+    let mut stream = adapter_at(&server.url, Some(KEY))
+        .stream(carried(with_first_calls(request()), vec![(0, state)]))
+        .await
+        .unwrap();
+    let mut carried = None;
+    while let Some(event) = stream.next().await {
+        if let StreamEvent::Completed(result) = event.unwrap() {
+            carried = result.reasoning_carried;
+        }
+    }
+    let sent = &server.requests()[0];
+    assert_eq!(
+        sent.body["messages"][1]["content"],
+        json!([
+            thought("which file first", "SIG-S"),
+            { "type": "redacted_thinking", "data": "RED-S" },
+            { "type": "tool_use", "id": "operation_a", "name": "inspect_file", "input": { "path": "a.py" } },
+            { "type": "tool_use", "id": "operation_b", "name": "inspect_file", "input": { "path": "b.py" } },
+        ])
+    );
+    assert_eq!(sent.body["stream"], true);
+    assert!(sent.headers.contains_key("anthropic-beta"));
+    assert_eq!(
+        carried,
+        Some(ReasoningCarried {
+            sent: 2,
+            withheld: vec!["model_binding_mismatch".to_owned()],
+            let_go: vec![0],
+        })
+    );
+}
+
+#[tokio::test]
+async fn carried_thinking_is_estimated_by_its_bytes() {
+    let long = "T".repeat(30_000);
+    let first = first_answers().await;
+    let mint = |text: String| {
+        let first = first.clone();
+        async move {
+            left(
+                carried(with_first_calls(request()), vec![(0, first)]),
+                json!([thought(&text, "SIG-C"), used("toolu_3", "c.py")]),
+            )
+            .await
+        }
+    };
+    let short = mint("t".to_owned()).await;
+    let long = mint(long).await;
+    assert!(
+        (10_000..10_020).contains(&long.tokens()),
+        "its bytes as text is estimated: {}",
+        long.tokens()
+    );
+    let adapter = adapter_at("http://127.0.0.1:9/v1/messages", Some(KEY));
+    let small = adapter
+        .estimate_input_tokens(&carrying(vec![(1, short)]))
+        .unwrap();
+    let large = adapter
+        .estimate_input_tokens(&carrying(vec![(1, long)]))
+        .unwrap();
+    assert!(
+        (9_990..10_010).contains(&(large - small)),
+        "{small} and {large}: the state counts as it is sent"
+    );
+}
+
+#[tokio::test]
+async fn thinking_state_is_in_no_serialized_or_debug_form() {
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let request = carrying(vec![(0, first), (1, second.clone())]);
+    let server = Server::start(Reply::ok(answer(
+        json!([thought("one more", "SIG-E"), used("toolu_5", "e.py")]),
+        "tool_use",
+    )))
+    .await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(request.clone())
+        .await
+        .unwrap();
+    assert!(result.reasoning_state.is_some());
+    for shown in [
+        serde_json::to_string(&request).unwrap(),
+        serde_json::to_string(&result).unwrap(),
+        format!("{request:?}"),
+        format!("{result:?}"),
+        format!("{second:?}"),
+    ] {
+        assert!(
+            !shown.contains("SIG-") && !shown.contains("one more"),
+            "{shown}"
+        );
+    }
 }
 
 // ── Live, by hand ─────────────────────────────────────────────────────────

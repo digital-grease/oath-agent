@@ -23,9 +23,35 @@
 //! message for the model; it is not the security boundary, which is that
 //! nothing else reaches the system field.
 //!
-//! The context is recompiled for every invocation, so a prior tool
-//! call's result arrives as a `TOOL_OBSERVATION` fragment rather than as a
-//! paired `tool_result` block, and no provider conversation state is kept.
+//! The context is recompiled for every invocation, and the turn's
+//! own calls follow the user message as the API's `tool_use` and
+//! `tool_result` pairs, with thinking on as off: the API takes an answer's
+//! calls without its thinking. A server that refused such pairs with thinking
+//! on is sent each result headed by its call in the user message instead
+//! (there).
+//!
+//! # Thinking carried through a turn
+//!
+//! Where a request keeps it and asks a level above `OFF`, each `thinking` and
+//! `redacted_thinking` block an answer wrote before one of its calls is the
+//! result's opaque [`ReasoningState`], verbatim, with the call it came before,
+//! and a later call of the turn sends it back right before that call, to the
+//! same deployment alone and only where the answer's calls are sent whole. The
+//! host keeps it in memory for the turn and never stores it; a call without it
+//! is answered from the same context.
+//!
+//! A block's signature binds what preceded it, and a turn's user message is
+//! compiled again for each call: its working text and its task's state may
+//! change it. So a state is bound to a digest of its request's prefix
+//! (`Prefix`), and an answer's thinking is sent only where what precedes
+//! its calls is the same, never for an answer before one whose thinking is
+//! stale, which leaves the rest valid (there). For a change the digest does not
+//! see, a request carrying thinking asks, under the beta
+//! [`THINKING_BINDING_BETA`], that a block whose prefix changed be dropped
+//! rather than refused; what the provider dropped, its `input_transformations`,
+//! is the result's [`ReasoningCarried`]. A server that refuses a call for its
+//! thinking or its pairs is sent it again without either, and once that is
+//! answered the adapter sends neither again (there).
 //!
 //! # Images
 //!
@@ -55,10 +81,12 @@
 //! ([`ProviderAdapter::stream`]) the answer is read as the Messages API streams
 //! it: text and a tool call's input as they arrive, and at `message_stop` the
 //! message rebuilt from its blocks and read by the same code as a whole answer,
-//! so a streamed answer and an invoked one are the same result. Thinking is not
-//! streamed, as it is not kept.
+//! so a streamed answer and an invoked one are the same result. Thinking is
+//! never streamed as text, as it is not shown; its blocks are rebuilt from
+//! their deltas, so one its request keeps is kept as the model wrote it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -69,15 +97,15 @@ use oath_core::inference::{FinishReason, ModelConstraints, ReasoningIntensity, U
 use serde_json::{Value, json};
 
 use crate::contract::{
-    InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
-    StreamEvent, ToolCall,
+    CarriedReasoning, InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream,
+    ProviderAdapter, ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
 };
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through, split,
-    tool_names, transport_error,
+    Images, Pair, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through,
+    refused_as_asked, split, tool_names, transport_error,
 };
 
 /// A call's arguments as a `tool_use` block's `input`, which the API takes
@@ -96,6 +124,178 @@ pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 
 /// The API version every request declares.
 pub const API_VERSION: &str = "2023-06-01";
+
+/// The beta a request carrying thinking is sent under, so that it may say
+/// what becomes of a block whose prefix changed and is told which blocks
+/// were dropped.
+///
+/// **Provisional**: a beta, read 2026-11-26 from Anthropic's documentation
+/// of preserved thinking. A server that refuses it refuses the call, which
+/// is then sent again without the thinking it carried and any after it
+/// (there), so a beta that changes or ends costs a turn its carried thinking,
+/// never a call.
+pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// What a request carrying thinking asks of a block whose prefix changed:
+/// that it be dropped, and every block after it, and the call answered,
+/// rather than the call refused (there).
+const DROP_BLOCK: &str = "drop_block";
+
+/// A call's body, rendered, and what it says of thinking carried.
+struct Rendering {
+    body: Value,
+    /// The rendered tool names, back to the catalogue's.
+    names: HashMap<String, String>,
+    /// Whether the answer's thinking is kept for the turn's next call.
+    keep: bool,
+    /// How many thinking blocks of earlier answers it carries.
+    carried: usize,
+    /// Whether it sends the turn's calls as pairs with thinking on.
+    paired: bool,
+    /// What its answer's thinking is bound to: the digest of its prefix as
+    /// sent ([`Prefix`]).
+    bound: u64,
+    /// Where each answer whose thinking the request carries, sent or not,
+    /// has its assistant message, and which of the turn's model calls it
+    /// was: what a drop the provider reports is read against.
+    placed: Vec<(usize, u32)>,
+    /// Whether its request keeps reasoning and its server refused the
+    /// state, so it carries none.
+    refused: bool,
+}
+
+impl Rendering {
+    /// Whether it carries thinking, and so goes under
+    /// [`THINKING_BINDING_BETA`].
+    const fn carrying(&self) -> bool {
+        self.carried > 0
+    }
+
+    /// Whether it carries thinking or sends pairs with thinking on: what a
+    /// server that takes neither may refuse it for, and it is then sent
+    /// again without either.
+    const fn uses_state(&self) -> bool {
+        self.carried > 0 || self.paired
+    }
+}
+
+/// What the reading of an answer keeps of its thinking, and what the call
+/// carried of earlier answers'.
+#[derive(Debug, Clone)]
+struct Kept {
+    keep: bool,
+    carried: usize,
+    bound: u64,
+    placed: Vec<(usize, u32)>,
+    refused: bool,
+}
+
+impl From<&Rendering> for Kept {
+    fn from(rendering: &Rendering) -> Self {
+        Self {
+            keep: rendering.keep,
+            carried: rendering.carried,
+            bound: rendering.bound,
+            placed: rendering.placed.clone(),
+            refused: rendering.refused,
+        }
+    }
+}
+
+/// One answer's calls as a request renders them, before its thinking is
+/// placed among them.
+struct Answer<'q> {
+    /// The thinking the turn kept of it, and its calls' order as the model
+    /// made them, where the request carries it, sent or not.
+    carrying: Option<(&'q CarriedReasoning, Vec<usize>)>,
+    /// Whether that thinking goes: it fits the call, and what precedes its
+    /// calls is what preceded them when it was given.
+    current: bool,
+    /// Its `tool_use` blocks, in order.
+    uses: Vec<Value>,
+    /// The user message of what each returned.
+    results: Value,
+}
+
+/// What a thinking block's signature binds, as Anthropic documents it: the
+/// system prompt, the set of tools and every message before the block,
+/// earlier thinking blocks and cache marks not among it. A digest the host
+/// keeps in memory for the turn, never a copy: what an answer's thinking was
+/// given after, and at each later call what precedes its calls now, so a block
+/// whose prefix changed is left out rather than sent to be refused.
+///
+/// **Provisional** in what it reads: stricter than the provider's check in
+/// any doubt, since a block left out costs its reasoning alone, while one
+/// sent stale is dropped with every block after it.
+struct Prefix(std::hash::DefaultHasher);
+
+impl Prefix {
+    /// The prefix of `system`, the system prompt as sent, and `tools`, as a
+    /// set.
+    fn new(system: &str, tools: &[Value]) -> Self {
+        use std::hash::Hasher as _;
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(system.as_bytes());
+        hasher.write_u8(0xff);
+        let mut tools: Vec<String> = tools
+            .iter()
+            .map(|tool| unmarked(tool).to_string())
+            .collect();
+        tools.sort_unstable();
+        for tool in tools {
+            hasher.write(tool.as_bytes());
+            hasher.write_u8(0xfe);
+        }
+        Self(hasher)
+    }
+
+    /// The prefix followed by `message`, as sent.
+    fn add(&mut self, message: &Value) {
+        use std::hash::Hasher as _;
+        self.0.write(unmarked(message).to_string().as_bytes());
+        self.0.write_u8(0xfd);
+    }
+
+    /// Its digest.
+    fn digest(&self) -> u64 {
+        use std::hash::Hasher as _;
+        self.0.finish()
+    }
+}
+
+/// `value` as a block's prefix reads it: without its cache marks or the
+/// thinking blocks it holds, which the API does not count.
+fn unmarked(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| *key != "cache_control")
+                .map(|(key, value)| (key.clone(), unmarked(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .filter(|item| item["type"] != "thinking" && item["type"] != "redacted_thinking")
+                .map(unmarked)
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The thinking the turn kept of the answer whose calls are `answer`, sent
+/// or not, and where each of the answer's calls is among them in the order
+/// the model made them, where the request carries that answer's and its
+/// calls here are the calls it made, every one.
+fn carried_with<'q>(
+    request: &'q InferenceRequest,
+    answer: &[Pair],
+) -> Option<(&'q CarriedReasoning, Vec<usize>)> {
+    let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
+    let carried = request.carried_for(answer.first()?.response)?;
+    carried.state.order(&names).map(|order| (carried, order))
+}
 
 /// The most images a request may carry before each is held to
 /// [`MANY_IMAGES_SIDE`].
@@ -151,6 +351,9 @@ pub struct AnthropicAdapter {
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
     bounds: crate::sse::StreamBounds,
+    /// Whether its server refused a call for the thinking it carried, so it
+    /// carries none for the rest of its life.
+    refuses_state: AtomicBool,
 }
 
 impl std::fmt::Debug for AnthropicAdapter {
@@ -176,6 +379,7 @@ impl AnthropicAdapter {
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
+            refuses_state: AtomicBool::new(false),
         }
     }
 
@@ -210,7 +414,24 @@ impl AnthropicAdapter {
         // Prepared on the calling thread: a caller of this is not on the
         // async executor, where the adapter's own calls prepare off it.
         let prepared = crate::scale::prepare_here(request, self.image_target(request));
-        self.render_with(request, Images::Sent(&prepared))
+        self.render_with(request, Images::Sent(&prepared), self.stateful())
+            .map(|rendering| (rendering.body, rendering.names))
+    }
+
+    /// Whether this adapter sends pairs with thinking on, and keeps and
+    /// carries thinking where a request asks: unless its server refused them
+    /// once.
+    fn stateful(&self) -> bool {
+        !self.refuses_state.load(Ordering::Relaxed)
+    }
+
+    /// Where a call sent again without the thinking it carried was
+    /// answered, that thinking was what its server refused: none is carried
+    /// again.
+    fn refused_state<T>(&self, answered: &Result<T, ProviderError>) {
+        if answered.is_ok() {
+            self.refuses_state.store(true, Ordering::Relaxed);
+        }
     }
 
     /// What `request`'s images are scaled to: the model's native edge, and
@@ -225,35 +446,44 @@ impl AnthropicAdapter {
     }
 
     /// As [`Self::render`], its images written as their call prepared them
-    /// or, to be measured, left empty.
+    /// or, to be measured, left empty, and its pairs and thinking as its
+    /// server takes them: `stateful` unless the server refused them once,
+    /// or the call is sent again without them.
     fn render_with(
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
-    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        stateful: bool,
+    ) -> Result<Rendering, ProviderError> {
+        let constraints = &self.deployment.constraints;
         // A turn's calls go as the API's own `tool_use` and `tool_result`
-        // pairs only where the request turns thinking off: with thinking on,
-        // the API requires the assistant message a result answers to begin
-        // with the thinking block the model wrote, signed, which the host
-        // does not keep. There each result is headed by its call in the user
-        // message instead.
-        let pairing = if request.reasoning == ReasoningIntensity::Off {
-            Pairing::Native
-        } else {
+        // pairs, with thinking on as off: the API takes an answer's calls
+        // without its thinking, as Anthropic's own recovery from a refused
+        // block strips every one and keeps the calls. A server that refused
+        // them so is sent each result headed by its call in the user message
+        // instead (there).
+        let thinks = request.reasoning != ReasoningIntensity::Off;
+        let pairing = if thinks && !stateful {
             Pairing::Text
+        } else {
+            Pairing::Native
         };
+        let carry = stateful && thinks && request.keeps_reasoning;
         let Rendered {
             system,
             user,
             stable_end,
             pairs,
-        } = split(request, &self.deployment.constraints, images, pairing)?;
+        } = split(request, constraints, images, pairing)?;
         let (mut tools, names) = render_tools(request)?;
-        let constraints = &self.deployment.constraints;
         let max_tokens = request
             .max_output_tokens
             .unwrap_or(constraints.output_limit)
             .min(constraints.output_limit);
+        let system = system.join("\n\n");
+        // What a block's signature binds, as the API reads it: the system
+        // prompt, the tools and every message before it (there).
+        let mut prefix = Prefix::new(&system, &tools);
 
         // An image is a content block of the user message after the text
         // of the result that showed it, as the Messages API documents an
@@ -284,14 +514,44 @@ impl AnthropicAdapter {
             }
         }
         let mut messages = vec![json!({ "role": "user", "content": content })];
+        prefix.add(&messages[0]);
         // Each answer's calls as an assistant message of `tool_use` blocks,
         // then a user message of what each returned, its images within its
         // `tool_result` as the API documents them, `is_error` where it
         // failed.
+        //
+        // With thinking on, before each call the thinking that led to it,
+        // as the model wrote it, where the turn kept that answer's and the
+        // answer's calls here are the calls it made, every one, each
+        // answer's calls then sent in the order the model made them: opaque
+        // state the host holds in memory for the turn alone. An answer's
+        // thinking is sent only where it fits the call and what precedes its
+        // calls is what preceded them when it was given, and never with an
+        // earlier answer's that is not: the API refuses a block whose prefix
+        // changed, and drops every block after one, so a stale block left out,
+        // and every one before it, leaves the rest valid. An answer whose
+        // thinking is carried has its calls in the model's order, its thinking
+        // sent or not, so a later answer's prefix does not turn on it.
+        // Measured, a block counts by its bytes, as the state counts itself,
+        // and every one that fits is counted, so the estimate errs high.
+        let mut rendered: Vec<Answer<'_>> = Vec::new();
         for answer in answers(&pairs) {
-            let uses: Vec<Value> = answer
+            let carrying = carry.then(|| carried_with(request, answer)).flatten();
+            let order: Vec<usize> = carrying
+                .as_ref()
+                .map_or_else(|| (0..answer.len()).collect(), |(_, order)| order.clone());
+            let current = carrying.as_ref().is_some_and(|(carried, _)| {
+                carried.fits
+                    && (matches!(images, Images::Measured)
+                        || carried
+                            .state
+                            .binding()
+                            .is_none_or(|bound| bound == prefix.digest()))
+            });
+            let uses: Vec<Value> = order
                 .iter()
-                .map(|pair| {
+                .map(|&at| {
+                    let pair = &answer[at];
                     json!({
                         "type": "tool_use",
                         "id": pair.call_id,
@@ -300,9 +560,9 @@ impl AnthropicAdapter {
                     })
                 })
                 .collect();
-            messages.push(json!({ "role": "assistant", "content": uses }));
-            let results: Vec<Value> = answer
+            let results: Vec<Value> = order
                 .iter()
+                .map(|&at| &answer[at])
                 .map(|pair| {
                     let mut content = vec![json!({ "type": "text", "text": pair.output })];
                     content.extend(pair.images.iter().filter_map(|image| match image {
@@ -323,7 +583,54 @@ impl AnthropicAdapter {
                     result
                 })
                 .collect();
-            messages.push(json!({ "role": "user", "content": results }));
+            let results = json!({ "role": "user", "content": results });
+            prefix.add(&json!({ "role": "assistant", "content": uses }));
+            prefix.add(&results);
+            rendered.push(Answer {
+                carrying,
+                current,
+                uses,
+                results,
+            });
+        }
+        // The first answer whose thinking may go: after the last whose kept
+        // thinking does not, stale or left out for room.
+        let from = rendered
+            .iter()
+            .rposition(|answer| answer.carrying.is_some() && !answer.current)
+            .map_or(0, |stale| stale + 1);
+        let mut carried = 0;
+        let mut placed = Vec::new();
+        for (
+            at,
+            Answer {
+                carrying,
+                current,
+                uses,
+                results,
+            },
+        ) in rendered.into_iter().enumerate()
+        {
+            if let Some((kept, _)) = &carrying {
+                placed.push((messages.len(), kept.response));
+            }
+            let content: Vec<Value> = match carrying.filter(|_| current && at >= from) {
+                Some((kept, _)) => {
+                    carried += kept.state.len();
+                    uses.into_iter()
+                        .enumerate()
+                        .flat_map(|(position, used)| {
+                            kept.state
+                                .before(position)
+                                .cloned()
+                                .chain(std::iter::once(used))
+                        })
+                        .collect()
+                }
+                None => uses,
+            };
+            messages.push(json!({ "role": "assistant", "content": content }));
+            messages.push(results);
         }
         let mut body = json!({
             "model": self.deployment.model,
@@ -336,7 +643,7 @@ impl AnthropicAdapter {
         if !system.is_empty() {
             body["system"] = json!([cached(json!({
                 "type": "text",
-                "text": system.join("\n\n"),
+                "text": system,
             }))]);
         } else if let Some(last) = tools.last_mut() {
             *last = cached(last.take());
@@ -374,7 +681,14 @@ impl AnthropicAdapter {
             None => body["thinking"] = json!({ "type": "disabled" }),
             Some(None) => {}
             Some(Some(effort)) => {
-                body["thinking"] = json!({ "type": "adaptive" });
+                let mut thinking = json!({ "type": "adaptive" });
+                // A carried block whose prefix changed in a way the host did
+                // not see is dropped, with every block after it, rather than
+                // the call refused (there).
+                if carried > 0 {
+                    thinking["block_binding"] = json!({ "prefix_mismatch_behavior": DROP_BLOCK });
+                }
+                body["thinking"] = thinking;
                 output_config.insert("effort".into(), json!(effort));
             }
         }
@@ -393,10 +707,23 @@ impl AnthropicAdapter {
         if !output_config.is_empty() {
             body["output_config"] = Value::Object(output_config);
         }
-        Ok((body, names))
+        Ok(Rendering {
+            body,
+            names,
+            keep: carry,
+            carried,
+            paired: thinks && !pairs.is_empty(),
+            bound: prefix.digest(),
+            placed,
+            // A request keeping reasoning is rendered without it only once
+            // its server refused it.
+            refused: request.keeps_reasoning && thinks && !stateful,
+        })
     }
 
-    fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
+    /// The headers of a call, under [`THINKING_BINDING_BETA`] where it
+    /// carries thinking.
+    fn headers(&self, carrying: bool) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
         let secret = self
             .deployment
             .binding
@@ -414,7 +741,7 @@ impl AnthropicAdapter {
         // Kept out of any debug rendering of the request, and out of HPACK's
         // dynamic table on HTTP/2.
         key.set_sensitive(true);
-        Ok(vec![
+        let mut headers = vec![
             (HeaderName::from_static("x-api-key"), key),
             (
                 HeaderName::from_static("anthropic-version"),
@@ -424,17 +751,50 @@ impl AnthropicAdapter {
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             ),
-        ])
+        ];
+        if carrying {
+            headers.push((
+                HeaderName::from_static("anthropic-beta"),
+                HeaderValue::from_static(THINKING_BINDING_BETA),
+            ));
+        }
+        Ok(headers)
     }
 
     async fn send(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
         let prepared =
             crate::scale::prepare_off_executor(request, self.image_target(request)).await?;
-        let (body, names) = self.render_with(request, Images::Sent(&prepared))?;
+        let rendering = self.render_with(request, Images::Sent(&prepared), self.stateful())?;
+        if !rendering.uses_state() {
+            return self.post(request, rendering).await;
+        }
+        match self.post(request, rendering).await {
+            Err(error) if refused_as_asked(&error) => {
+                let bare = self.render_with(request, Images::Sent(&prepared), false)?;
+                let answered = self.post(request, bare).await;
+                self.refused_state(&answered);
+                answered
+            }
+            answered => answered,
+        }
+    }
+
+    /// Send `rendering`, `request`'s body, unstreamed.
+    async fn post(
+        &self,
+        request: &InferenceRequest,
+        rendering: Rendering,
+    ) -> Result<InferenceResult, ProviderError> {
+        let kept = Kept::from(&rendering);
+        let carrying = rendering.carrying();
+        let Rendering {
+            body: rendered,
+            names,
+            ..
+        } = rendering;
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
-        let headers = self.headers()?;
-        let rendered = body;
+        let headers = self.headers(carrying)?;
         let body = serde_json::to_vec(&rendered)
             .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
         let sent = Sent::of(&rendered, body.len());
@@ -457,8 +817,87 @@ impl AnthropicAdapter {
                 &names,
                 request.output_schema.is_some(),
                 sent,
+                &kept,
             ),
         )
+    }
+
+    /// Open `rendering`, `request`'s body, as a stream.
+    async fn open(
+        &self,
+        request: InferenceRequest,
+        rendering: Rendering,
+    ) -> Result<InferenceStream, ProviderError> {
+        let kept = Kept::from(&rendering);
+        let carrying = rendering.carrying();
+        let Rendering {
+            body: mut rendered,
+            names,
+            ..
+        } = rendering;
+        rendered["stream"] = Value::Bool(true);
+        let headers = self.headers(carrying)?;
+        let body = serde_json::to_vec(&rendered)
+            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let sent = Sent::of(&rendered, body.len());
+        let mut response = self
+            .transport
+            .post_streaming(
+                &self.deployment.endpoint,
+                headers,
+                body,
+                self.deployment.timeout,
+                reach(Reach::Anywhere, &request),
+            )
+            .await
+            .map_err(transport_error)?;
+        let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
+        let request_id = response.header("request-id").map(str::to_owned);
+        if response.status != 200 {
+            let whole = response.collect().await.map_err(transport_error)?;
+            return Err(error_from(&whole, request_id, Some(sent)).with_reached(reached));
+        }
+        let schema_requested = request.output_schema.is_some();
+        if !crate::sse::is_event_stream(&mut response).await {
+            let whole = response.collect().await.map_err(transport_error)?;
+            return reached_through(
+                &whole,
+                normalize(&request, &whole, &names, schema_requested, sent, &kept),
+            )
+            .map(crate::sse::answered);
+        }
+        let invocation_id = request.invocation_id;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(invocation_id, stop);
+        let inflight = Arc::clone(&self.inflight);
+        Ok(crate::sse::drive(
+            response,
+            MessagesStream {
+                request,
+                names,
+                schema_requested,
+                request_id,
+                id: None,
+                usage: serde_json::Map::new(),
+                blocks: Vec::new(),
+                stop_reason: None,
+                kept,
+                transformations: None,
+            },
+            self.deployment.timeout,
+            self.bounds,
+            stopped,
+            Box::new(move || {
+                inflight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&invocation_id);
+            }),
+            reached,
+        ))
     }
 }
 
@@ -600,6 +1039,7 @@ fn normalize(
     names: &HashMap<String, String>,
     schema_requested: bool,
     sent: Sent,
+    kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     let request_id = response.header("request-id").map(str::to_owned);
     if response.status != 200 {
@@ -607,7 +1047,7 @@ fn normalize(
     }
     let body: Value = serde_json::from_slice(&response.body)
         .map_err(|e| crate::error::not_json(response, request_id.as_deref(), &e))?;
-    normalize_body(request, &body, names, schema_requested, request_id)
+    normalize_body(request, &body, names, schema_requested, request_id, kept)
 }
 
 /// A 200 response's message, whole or rebuilt from its stream.
@@ -617,6 +1057,7 @@ fn normalize_body(
     names: &HashMap<String, String>,
     schema_requested: bool,
     request_id: Option<String>,
+    kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     // Read first: a 200 response this adapter refuses was still billed, and
     // the refusal carries what it cost.
@@ -631,8 +1072,16 @@ fn normalize_body(
         provider_reported: true,
         cost_source: None,
     };
-    normalize_answer(request, body, names, schema_requested, request_id, usage)
-        .map_err(|error| error.with_usage(usage))
+    normalize_answer(
+        request,
+        body,
+        names,
+        schema_requested,
+        request_id,
+        usage,
+        kept,
+    )
+    .map_err(|error| error.with_usage(usage))
 }
 
 /// An error type the Messages API names, as a class, where its status does
@@ -653,7 +1102,6 @@ fn class_of_kind(kind: &str) -> ErrorClass {
 }
 
 /// A content block as its stream builds it.
-#[derive(Debug)]
 enum Block {
     Text(String),
     Tool {
@@ -661,7 +1109,39 @@ enum Block {
         name: String,
         input: String,
     },
-    Thinking,
+    /// A `thinking` or `redacted_thinking` block as it started, its
+    /// thinking and its signature added as they stream, so one its request
+    /// keeps is kept as the model wrote it.
+    Thinking(Value),
+}
+
+/// Written by hand: a thinking block says how much, never what, so a log
+/// line about a stream is no copy of a model's reasoning.
+impl std::fmt::Debug for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
+            Self::Tool { id, name, input } => f
+                .debug_struct("Tool")
+                .field("id", id)
+                .field("name", name)
+                .field("input", input)
+                .finish(),
+            Self::Thinking(block) => f
+                .debug_struct("Thinking")
+                .field("bytes", &block.to_string().len())
+                .finish(),
+        }
+    }
+}
+
+/// `piece`, a streamed fragment, added to `block`'s `field`.
+fn extend(block: &mut Value, field: &str, piece: &Value) {
+    let piece = piece.as_str().unwrap_or_default();
+    match block.get_mut(field) {
+        Some(Value::String(text)) => text.push_str(piece),
+        _ => block[field] = Value::String(piece.to_owned()),
+    }
 }
 
 /// The Messages API's stream, rebuilt into its message (module docs).
@@ -675,6 +1155,12 @@ struct MessagesStream {
     usage: serde_json::Map<String, Value>,
     blocks: Vec<Block>,
     stop_reason: Option<String>,
+    /// What it keeps of the answer's thinking, and carried of earlier
+    /// answers'.
+    kept: Kept,
+    /// What the provider did to the request's input, as `message_start`
+    /// says it, or a later `message_delta` again.
+    transformations: Option<Value>,
 }
 
 impl MessagesStream {
@@ -717,15 +1203,19 @@ impl MessagesStream {
                     "name": name,
                     STREAMED_INPUT: input,
                 }),
-                Block::Thinking => json!({ "type": "thinking" }),
+                Block::Thinking(block) => block.clone(),
             })
             .collect();
-        json!({
+        let mut message = json!({
             "id": self.id,
             "content": content,
             "stop_reason": self.stop_reason,
             "usage": Value::Object(self.usage.clone()),
-        })
+        });
+        if let Some(transformations) = &self.transformations {
+            message["input_transformations"] = transformations.clone();
+        }
+        message
     }
 }
 
@@ -748,6 +1238,7 @@ impl crate::sse::Assembler for MessagesStream {
             "message_start" => {
                 self.id = data["message"]["id"].as_str().map(str::to_owned);
                 self.merge_usage(&data["message"]["usage"]);
+                self.transformations = data["message"].get("input_transformations").cloned();
             }
             "content_block_start" => {
                 let block = &data["content_block"];
@@ -761,7 +1252,7 @@ impl crate::sse::Assembler for MessagesStream {
                             name: block["name"].as_str().unwrap_or_default().to_owned(),
                             input: String::new(),
                         },
-                        "thinking" | "redacted_thinking" => Block::Thinking,
+                        "thinking" | "redacted_thinking" => Block::Thinking(block.clone()),
                         other => {
                             return Err(ProviderError::new(
                                 ErrorClass::Unknown,
@@ -793,7 +1284,14 @@ impl crate::sse::Assembler for MessagesStream {
                             arguments: piece.to_owned(),
                         });
                     }
-                    // Thinking and its signature are not kept, so not streamed.
+                    // Thinking and its signature are rebuilt, never streamed
+                    // as text: they are not shown.
+                    (Some(Block::Thinking(block)), Some("thinking_delta")) => {
+                        extend(block, "thinking", &delta["thinking"]);
+                    }
+                    (Some(Block::Thinking(block)), Some("signature_delta")) => {
+                        extend(block, "signature", &delta["signature"]);
+                    }
                     _ => {}
                 }
             }
@@ -819,6 +1317,13 @@ impl crate::sse::Assembler for MessagesStream {
                 if let Some(reason) = data["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_owned());
                 }
+                // Said again where a server-side fallback answered mid-stream.
+                if let Some(transformations) = data
+                    .get("input_transformations")
+                    .or_else(|| data["delta"].get("input_transformations"))
+                {
+                    self.transformations = Some(transformations.clone());
+                }
                 self.merge_usage(&data["usage"]);
                 out.events.push(StreamEvent::UsageUpdate(self.usage_now()));
             }
@@ -829,6 +1334,7 @@ impl crate::sse::Assembler for MessagesStream {
                     &self.names,
                     self.schema_requested,
                     self.request_id.clone(),
+                    &self.kept,
                 )?);
             }
             "error" => {
@@ -865,6 +1371,7 @@ fn normalize_answer(
     schema_requested: bool,
     request_id: Option<String>,
     usage: Usage,
+    kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     let stop_reason = body["stop_reason"].as_str().unwrap_or_default();
     let finish_reason = match stop_reason {
@@ -900,12 +1407,22 @@ fn normalize_answer(
 
     let mut texts: Vec<String> = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
+    // The thinking kept, each block with the position of the call it came
+    // before, and the blocks not yet followed by one. Text between does not
+    // part a block from its call: the answer's text is not sent back in its
+    // pair, and a block's own prefix is what came before it.
+    let mut reasoning: Vec<(usize, Value)> = Vec::new();
+    let mut pending: Vec<Value> = Vec::new();
+    // What the answer's thinking was, where none of it is kept, for the
+    // reason the result gives.
+    let (mut reasoned, mut signed) = (false, false);
     for block in body["content"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
     {
-        match block["type"].as_str().unwrap_or_default() {
+        let kind = block["type"].as_str().unwrap_or_default();
+        match kind {
             "text" => texts.push(block["text"].as_str().unwrap_or_default().to_owned()),
             "tool_use" => {
                 let rendered = block["name"].as_str().unwrap_or_default();
@@ -926,15 +1443,34 @@ fn normalize_answer(
                     (None, Value::Null) => String::new(),
                     (None, input) => input.to_string(),
                 };
+                let position = calls.len();
+                reasoning.extend(pending.drain(..).map(|block| (position, block)));
                 calls.push(ToolCall {
                     call_id: block["id"].as_str().unwrap_or_default().to_owned(),
                     name: name.clone(),
                     arguments,
                 });
             }
-            // Private reasoning is not persisted; it never becomes an output
-            // item.
-            "thinking" | "redacted_thinking" => {}
+            // Private reasoning is not persisted and never becomes an output
+            // item. A block is kept, signed, where the request keeps it, as
+            // opaque state for the turn's next call alone: a `thinking` block's
+            // signature, or a redacted one's data, is the form the provider
+            // reads it back in.
+            "thinking" | "redacted_thinking" => {
+                reasoned = true;
+                let seal = if kind == "thinking" {
+                    "signature"
+                } else {
+                    "data"
+                };
+                let sealed = block[seal]
+                    .as_str()
+                    .is_some_and(|sealed| !sealed.is_empty());
+                signed |= sealed;
+                if kept.keep && sealed {
+                    pending.push(block.clone());
+                }
+            }
             other => {
                 return Err(ProviderError::new(
                     ErrorClass::Unknown,
@@ -943,6 +1479,38 @@ fn normalize_answer(
             }
         }
     }
+
+    // Its size is its blocks' bytes as text is estimated: the Messages API
+    // counts an answer's thinking within its output, not apart.
+    let tokens = reasoning
+        .iter()
+        .map(|(_, block)| (block.to_string().len() as u64).div_ceil(3))
+        .sum();
+    let reasoning_state = ReasoningState::bound(
+        reasoning,
+        calls
+            .iter()
+            .filter_map(|call| crate::wire::wire_name(&call.name))
+            .collect(),
+        tokens,
+        kept.bound,
+    );
+    let reasoning_unkept = if kept.refused {
+        Some(ReasoningUnkept::Refused)
+    } else {
+        (kept.keep && reasoning_state.is_none()).then_some(if !reasoned {
+            ReasoningUnkept::Absent { counted: None }
+        } else if !signed {
+            ReasoningUnkept::Unencrypted
+        } else {
+            ReasoningUnkept::NotBeforeACall
+        })
+    };
+    let reasoning_carried = (kept.carried > 0).then(|| ReasoningCarried {
+        sent: kept.carried,
+        withheld: dropped(body),
+        let_go: let_go(body, &kept.placed),
+    });
 
     let mut items: Vec<InferenceOutputItem> = Vec::new();
     let text = texts.join("");
@@ -973,11 +1541,61 @@ fn normalize_answer(
         provider_request_id: request_id,
         provider_response_id: body["id"].as_str().map(str::to_owned),
         provider_state: None,
-        reasoning_state: None,
-        reasoning_carried: None,
-        reasoning_unkept: None,
+        reasoning_state,
+        reasoning_carried,
+        reasoning_unkept,
         reached: None,
     })
+}
+
+/// The turn's model calls whose thinking its caller lets go of, where the
+/// provider dropped any it was sent: every carried answer up to the one
+/// holding the first block dropped, `placed` saying where each answer is.
+/// The API drops a block it cannot use again at every call, and every block
+/// after it with it, while a leading run's removal leaves the rest valid. Where
+/// a drop's place cannot be read, every answer carried.
+fn let_go(body: &Value, placed: &[(usize, u32)]) -> Vec<u32> {
+    let places: Option<Vec<usize>> = body["input_transformations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|change| change["type"] == "thinking_dropped")
+        .map(|change| {
+            change["path"]
+                .as_str()
+                .and_then(|path| path.strip_prefix("messages."))
+                .and_then(|path| path.split('.').next())
+                .and_then(|at| at.parse::<usize>().ok())
+        })
+        .collect();
+    match places {
+        Some(places) if places.is_empty() => Vec::new(),
+        Some(places) => {
+            let first = places.into_iter().min().unwrap_or(usize::MAX);
+            placed
+                .iter()
+                .filter(|(at, _)| *at <= first)
+                .map(|(_, response)| *response)
+                .collect()
+        }
+        None => placed.iter().map(|(_, response)| *response).collect(),
+    }
+}
+
+/// Why the provider dropped each thinking block it was sent, in its words:
+/// each of its `input_transformations` of type `thinking_dropped`, with its
+/// reason. An entry of another type says nothing of a block dropped and is
+/// passed over, as the API asks of one a reader does not know.
+fn dropped(body: &Value) -> Vec<String> {
+    body["input_transformations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|change| change["type"] == "thinking_dropped")
+        .map(|change| bounded(change["reason"].as_str().unwrap_or("unsaid")))
+        .collect()
 }
 
 /// The prompt's tokens as an overflow's message counts them, `prompt is too
@@ -1100,10 +1718,11 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
-        let (body, _) = self.render_with(request, Images::Measured)?;
+        // Carried thinking by its blocks' bytes, as each state counts itself.
+        let rendering = self.render_with(request, Images::Measured, self.stateful())?;
         Ok(measured(
             request,
-            &body,
+            &rendering.body,
             |text| self.estimate_text_tokens(text),
             |attachment| self.estimate_attachment_tokens(attachment),
         ))
@@ -1141,70 +1760,21 @@ impl ProviderAdapter for AnthropicAdapter {
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
         let prepared =
             crate::scale::prepare_off_executor(&request, self.image_target(&request)).await?;
-        let (mut body, names) = self.render_with(&request, Images::Sent(&prepared))?;
-        body["stream"] = Value::Bool(true);
-        let headers = self.headers()?;
-        let rendered = body;
-        let body = serde_json::to_vec(&rendered)
-            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
-        let sent = Sent::of(&rendered, body.len());
-        let mut response = self
-            .transport
-            .post_streaming(
-                &self.deployment.endpoint,
-                headers,
-                body,
-                self.deployment.timeout,
-                reach(Reach::Anywhere, &request),
-            )
-            .await
-            .map_err(transport_error)?;
-        let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
-        let request_id = response.header("request-id").map(str::to_owned);
-        if response.status != 200 {
-            let whole = response.collect().await.map_err(transport_error)?;
-            return Err(error_from(&whole, request_id, Some(sent)).with_reached(reached));
+        let rendering = self.render_with(&request, Images::Sent(&prepared), self.stateful())?;
+        if !rendering.uses_state() {
+            return self.open(request, rendering).await;
         }
-        if !crate::sse::is_event_stream(&mut response).await {
-            let whole = response.collect().await.map_err(transport_error)?;
-            let schema_requested = request.output_schema.is_some();
-            return reached_through(
-                &whole,
-                normalize(&request, &whole, &names, schema_requested, sent),
-            )
-            .map(crate::sse::answered);
+        // Refused before it streams anything, so sent again whole.
+        let again = request.clone();
+        match self.open(request, rendering).await {
+            Err(error) if refused_as_asked(&error) => {
+                let bare = self.render_with(&again, Images::Sent(&prepared), false)?;
+                let answered = self.open(again, bare).await;
+                self.refused_state(&answered);
+                answered
+            }
+            answered => answered,
         }
-        let invocation_id = request.invocation_id;
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        self.inflight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(invocation_id, stop);
-        let inflight = Arc::clone(&self.inflight);
-        let schema_requested = request.output_schema.is_some();
-        Ok(crate::sse::drive(
-            response,
-            MessagesStream {
-                request,
-                names,
-                schema_requested,
-                request_id,
-                id: None,
-                usage: serde_json::Map::new(),
-                blocks: Vec::new(),
-                stop_reason: None,
-            },
-            self.deployment.timeout,
-            self.bounds,
-            stopped,
-            Box::new(move || {
-                inflight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&invocation_id);
-            }),
-            reached,
-        ))
     }
 
     async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {

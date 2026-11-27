@@ -94,8 +94,8 @@ use crate::credential::{CredentialBinding, CredentialResolver, Secret, TokenErro
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through, split,
-    tool_names, transport_error,
+    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through,
+    refused_as_asked, split, tool_names, transport_error,
 };
 
 /// A part of a user message as the Responses API takes it: an image as a
@@ -150,6 +150,9 @@ struct Rendering {
     carried: usize,
     /// What those take of the window, as each state counts itself.
     carried_tokens: u64,
+    /// The id of each item it carries, with which of the turn's model calls
+    /// left it: what a withheld item the provider reports is read against.
+    carried_ids: Vec<(String, u32)>,
     /// Whether it asks for the answer's reasoning state.
     asked: bool,
     /// Whether its request keeps reasoning and its server refused the
@@ -167,10 +170,11 @@ impl Rendering {
 
 /// What the reading of an answer keeps of its reasoning, and what the call
 /// carried of earlier answers'.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Kept {
     keep: bool,
     carried: usize,
+    carried_ids: Vec<(String, u32)>,
     refused: bool,
 }
 
@@ -179,6 +183,7 @@ impl From<&Rendering> for Kept {
         Self {
             keep: rendering.keep,
             carried: rendering.carried,
+            carried_ids: rendering.carried_ids.clone(),
             refused: rendering.refused,
         }
     }
@@ -373,25 +378,32 @@ impl OpenaiAdapter {
         // here are the calls it made, every one, each answer's calls then
         // sent in the order the model made them: opaque state the host holds in
         // memory for the turn alone. Measured, each is counted by its tokens,
-        // never by its encrypted text.
+        // never by its encrypted text. An answer whose reasoning is carried has
+        // its calls in the model's order, its reasoning sent or left out for
+        // room, so what precedes a later answer's items does not turn on it
+        // (there).
         let (mut carried, mut carried_tokens) = (0, 0);
+        let mut carried_ids = Vec::new();
         for answer in answers(&pairs) {
             let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
             // The answer's calls in the order the model made them, where its
-            // reasoning goes with them; otherwise as compiled.
-            let carrying = answer
+            // reasoning is carried; otherwise as compiled.
+            let ordered = answer
                 .first()
                 .filter(|_| carry)
                 .and_then(|first| request.carried_for(first.response))
-                .and_then(|state| state.order(&names).map(|order| (state, order)));
-            let order: Vec<usize> = match &carrying {
-                Some((state, order)) => {
-                    carried += state.len();
-                    carried_tokens += state.tokens();
-                    order.clone()
-                }
-                None => (0..answer.len()).collect(),
-            };
+                .and_then(|kept| kept.state.order(&names).map(|order| (kept, order)));
+            let order: Vec<usize> = ordered
+                .as_ref()
+                .map_or_else(|| (0..answer.len()).collect(), |(_, order)| order.clone());
+            let carrying = ordered.filter(|(kept, _)| kept.fits).map(|(kept, order)| {
+                carried += kept.state.len();
+                carried_tokens += kept.state.tokens();
+                carried_ids.extend(kept.state.items().filter_map(|item| {
+                    item["id"].as_str().map(|id| (id.to_owned(), kept.response))
+                }));
+                (&kept.state, order)
+            });
             for (position, &at) in order.iter().enumerate() {
                 let pair = &answer[at];
                 for item in carrying
@@ -528,6 +540,7 @@ impl OpenaiAdapter {
             keep: carry,
             carried,
             carried_tokens,
+            carried_ids,
             asked,
             // A request keeping reasoning is rendered without it only once
             // its server refused it.
@@ -641,7 +654,7 @@ impl OpenaiAdapter {
                 &names,
                 request.output_schema.is_some(),
                 false,
-                kept,
+                &kept,
             ),
         )
     }
@@ -780,7 +793,7 @@ fn normalize(
     names: &HashMap<String, String>,
     schema_requested: bool,
     plan: bool,
-    kept: Kept,
+    kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     let request_id = response.header("x-request-id").map(str::to_owned);
     if response.status != 200 {
@@ -833,7 +846,7 @@ fn normalize_answer(
     schema_requested: bool,
     request_id: Option<String>,
     usage: Usage,
-    kept: Kept,
+    kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     match body["status"].as_str().unwrap_or_default() {
         "completed" | "incomplete" => {}
@@ -1006,6 +1019,7 @@ fn normalize_answer(
     let reasoning_carried = (kept.carried > 0).then(|| ReasoningCarried {
         sent: kept.carried,
         withheld: withheld(body),
+        let_go: let_go(body, &kept.carried_ids),
     });
 
     let mut items: Vec<InferenceOutputItem> = Vec::new();
@@ -1052,6 +1066,14 @@ fn normalize_answer(
 /// Why the provider set aside each reasoning item it was sent, in its
 /// words: its `input_transformations`, each item `removed` with a reason.
 fn withheld(body: &Value) -> Vec<String> {
+    removed(body)
+        .map(|change| bounded(change["reason"].as_str().unwrap_or("unsaid")))
+        .collect()
+}
+
+/// Each of `body`'s `input_transformations` that says a reasoning item was
+/// removed.
+fn removed(body: &Value) -> impl Iterator<Item = &Value> {
     body["input_transformations"]
         .as_array()
         .map(Vec::as_slice)
@@ -1065,18 +1087,28 @@ fn withheld(body: &Value) -> Vec<String> {
                     .as_str()
                     .is_none_or(|action| action == "removed")
         })
-        .map(|change| bounded(change["reason"].as_str().unwrap_or("unsaid")))
-        .collect()
 }
 
-/// Whether `error` is a server refusing a request as one it cannot take,
-/// which reasoning state it does not know would be: never a window, a
-/// credential or an outage.
-const fn refused_as_asked(error: &ProviderError) -> bool {
-    matches!(
-        error.class,
-        ErrorClass::InvalidRequest | ErrorClass::UnsupportedParameter
-    )
+/// The turn's model calls whose reasoning its caller lets go of: each whose
+/// item the provider set aside, as it would again at every call, `carried`
+/// naming which call left each item sent; every one sent where a removal
+/// names no item.
+fn let_go(body: &Value, carried: &[(String, u32)]) -> Vec<u32> {
+    let mut let_go: Vec<u32> = Vec::new();
+    for change in removed(body) {
+        let named: Vec<u32> = match change["id"].as_str() {
+            Some(id) => carried
+                .iter()
+                .filter(|(item, _)| item == id)
+                .map(|(_, response)| *response)
+                .collect(),
+            None => carried.iter().map(|(_, response)| *response).collect(),
+        };
+        let_go.extend(named);
+    }
+    let_go.sort_unstable();
+    let_go.dedup();
+    let_go
 }
 
 /// A response that failed with this `error`, normalized by its code.
@@ -1206,7 +1238,7 @@ impl crate::sse::Assembler for ResponsesStream {
                         self.schema_requested,
                         self.request_id.clone(),
                         usage,
-                        self.kept,
+                        &self.kept,
                     )
                     .map_err(|error| error.with_usage(usage))?,
                 );
@@ -1513,7 +1545,7 @@ impl OpenaiAdapter {
             let schema_requested = request.output_schema.is_some();
             return reached_through(
                 &whole,
-                normalize(&request, &whole, &names, schema_requested, plan, kept),
+                normalize(&request, &whole, &names, schema_requested, plan, &kept),
             )
             .map(crate::sse::answered);
         }

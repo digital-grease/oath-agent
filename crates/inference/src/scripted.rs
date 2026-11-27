@@ -483,16 +483,20 @@ impl ScriptedModel {
             provider_state: scripted.provider_state,
             reasoning_state: scripted.reasoning_state.filter(|_| request.keeps_reasoning),
             // What it was sent of earlier answers' reasoning, every item kept.
-            reasoning_carried: (!request.carried_reasoning.is_empty()).then(|| {
-                crate::contract::ReasoningCarried {
+            reasoning_carried: request
+                .carried_reasoning
+                .iter()
+                .any(|carried| carried.fits)
+                .then(|| crate::contract::ReasoningCarried {
                     sent: request
                         .carried_reasoning
                         .iter()
+                        .filter(|carried| carried.fits)
                         .map(|carried| carried.state.len())
                         .sum(),
                     withheld: Vec::new(),
-                }
-            }),
+                    let_go: Vec::new(),
+                }),
             reasoning_unkept,
             // The scripted model connects nowhere.
             reached: None,

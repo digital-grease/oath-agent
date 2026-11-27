@@ -566,9 +566,9 @@ fn pairs(wire: Wire, body: &Value) -> Vec<(String, String, Value, String)> {
 // Through a real session on each wire format, the model's calls reach it as its
 // provider's own pairs, each under its operation's identity with the arguments
 // it sent and what it returned, never in the user input; and a call that
-// returned what one before it did says so. The Messages API sends pairs only
-// with thinking off, and with thinking on heads each result by its call in the
-// user message instead.
+// returned what one before it did says so. The Messages API sends them with
+// thinking on as off, its calls with whatever thinking the turn kept before
+// them, none here.
 #[tokio::test]
 async fn a_turns_calls_reach_the_model_as_its_own_pairs_and_a_repeat_is_unchanged() {
     for wire in Wire::ALL {
@@ -581,22 +581,9 @@ async fn a_turns_calls_reach_the_model_as_its_own_pairs_and_a_repeat_is_unchange
         assert_eq!(bodies.len(), 3, "{wire:?}");
         for body in &bodies[1..] {
             assert!(
-                !wire.user_input(body).contains("the build uses make")
-                    || (wire == Wire::Messages && body["thinking"]["type"] == "adaptive"),
+                !wire.user_input(body).contains("the build uses make"),
                 "{wire:?}: a result in the user input"
             );
-        }
-        if wire == Wire::Messages && bodies[2]["thinking"]["type"] == "adaptive" {
-            let user = wire.user_input(&bodies[2]);
-            assert!(
-                user.contains("the result of your call inspect.file"),
-                "{user}"
-            );
-            assert!(
-                user.contains("Unchanged: the same result as call call_"),
-                "{user}"
-            );
-            continue;
         }
         let first = pairs(wire, &bodies[1]);
         assert_eq!(first.len(), 1, "{wire:?}: {}", bodies[1]);
@@ -707,17 +694,6 @@ async fn the_loops_own_calls_reach_the_model_as_pairs_in_the_order_their_answers
         )
         .await;
         assert_eq!(bodies.len(), 3, "{wire:?}");
-        if wire == Wire::Messages && bodies[2]["thinking"]["type"] == "adaptive" {
-            let user = wire.user_input(&bodies[2]);
-            let read = user
-                .find("the result of your call inspect.file")
-                .unwrap_or_else(|| panic!("{user}"));
-            let updated = user
-                .find("the result of your call task.update")
-                .unwrap_or_else(|| panic!("{user}"));
-            assert!(read < updated, "{user}");
-            continue;
-        }
         let sent = pairs(wire, &bodies[2]);
         assert_eq!(sent.len(), 2, "{wire:?}: {}", bodies[2]);
         assert_eq!(

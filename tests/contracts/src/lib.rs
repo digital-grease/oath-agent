@@ -177,13 +177,16 @@ pub enum Behaviour {
     CannotStopReasoning,
     /// As a capable deployment that sets aside every reasoning item it is
     /// sent, saying why in `input_transformations`, as OpenAI does of one
-    /// that follows a changed prefix. Only the Responses API has the items; on
-    /// another wire it is a capable deployment.
+    /// that follows a changed prefix, and as Anthropic drops a thinking block
+    /// whose prefix changed (there). On Chat Completions it is a capable
+    /// deployment.
     WithholdsReasoning,
     /// As a capable deployment that does not know reasoning state: a
     /// request that asks for it or carries a reasoning item is refused as
     /// an unknown parameter, as a server speaking the Responses API that is
-    /// not OpenAI's might. On another wire it is a capable deployment.
+    /// not OpenAI's might; on the Messages API one that carries thinking is
+    /// refused for its block binding, as a server without the beta refuses it
+    /// (there). On Chat Completions it is a capable deployment.
     RefusesReasoningState,
     /// As a capable deployment whose stream ends with a response listing
     /// none of the items it streamed whole: each item arrives only as its
@@ -194,13 +197,13 @@ pub enum Behaviour {
     /// As a capable deployment whose model reasons none below `medium`: at
     /// `minimal` and `low` an answer holds no reasoning and its usage counts
     /// none, as a model asked to reason may answer a call that needs no
-    /// thought. Only the Responses API gives reasoning; on another wire it
-    /// is a capable deployment.
+    /// thought. On the Messages API, at `low` an answer holds no thinking;
+    /// on Chat Completions it is a capable deployment.
     ReasonsNoneBelowMedium,
     /// As a capable deployment whose model reasons, its usage counting the
     /// reasoning, and whose answers hold none of it: the shape of a provider
-    /// that keeps a model's reasoning back. Only the Responses API gives
-    /// reasoning; on another wire it is a capable deployment.
+    /// that keeps a model's reasoning back. Only the Responses API counts
+    /// reasoning apart; on another wire it is a capable deployment.
     HoldsReasoningBack,
     /// As a capable deployment whose model has no level above `high`: a
     /// request for the effort `xhigh` or `max` is refused, as OpenAI refuses
@@ -222,6 +225,79 @@ pub fn reasoning_item() -> Value {
         "type": "reasoning", "id": "rs_contract", "summary": [],
         "encrypted_content": ENCRYPTED_REASONING,
     })
+}
+
+/// The signature a capable Messages stand-in gives its thinking with, before
+/// a call asked at a level above `OFF`: what it takes back, unchanged, right
+/// before that call, and refuses in any other form.
+pub const THINKING_SIGNATURE: &str = "EqQBCgIYAhIM-contract-thinking";
+
+/// The thinking block that carries it.
+#[must_use]
+pub fn thinking_block() -> Value {
+    json!({
+        "type": "thinking", "thinking": "a prime to find, then the call",
+        "signature": THINKING_SIGNATURE,
+    })
+}
+
+/// What a Messages server refuses of the thinking `received` carries, as
+/// Anthropic's would: a block binding without its beta, a block not as it
+/// gave it, or one that does not come right before a call.
+fn thinking_refused(wire: Wire, received: &Received) -> Option<String> {
+    if wire.format() != Wire::Messages {
+        return None;
+    }
+    let body = &received.body;
+    if body.pointer("/thinking/block_binding").is_some()
+        && !received.beta(oath_inference::anthropic::THINKING_BINDING_BETA)
+    {
+        return Some("thinking.block_binding: Extra inputs are not permitted".to_owned());
+    }
+    let messages = body["messages"].as_array()?;
+    messages.iter().enumerate().find_map(|(at, message)| {
+        let content = message["content"].as_array()?;
+        content.iter().enumerate().find_map(|(index, block)| {
+            if block["type"] != "thinking" && block["type"] != "redacted_thinking" {
+                return None;
+            }
+            if *block != thinking_block() || message["role"] != "assistant" {
+                return Some(format!(
+                    "messages.{at}.content.{index}: Invalid `signature` in `thinking` block"
+                ));
+            }
+            (content.get(index + 1).map(|next| &next["type"]) != Some(&json!("tool_use"))).then(
+                || {
+                    format!(
+                        "messages.{at}.content.{index}: a `thinking` block must come right \
+                         before the `tool_use` it led to"
+                    )
+                },
+            )
+        })
+    })
+}
+
+/// Each thinking block `body` carries, as the Messages API names its place.
+fn thinking_paths(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .flat_map(|(at, message)| {
+            message["content"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| block["type"] == "thinking")
+                .map(move |(index, _)| format!("messages.{at}.content.{index}"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// What a Responses server refuses of the reasoning items `body` carries, as
@@ -257,6 +333,18 @@ fn stateful(body: &Value) -> bool {
 pub struct Received {
     /// Its body.
     pub body: Value,
+    /// Its headers, each name in lower case, the key's value left out.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Received {
+    /// Whether it was sent under the Messages API's beta `name`.
+    #[must_use]
+    pub fn beta(&self, name: &str) -> bool {
+        self.headers.iter().any(|(header, value)| {
+            header == "anthropic-beta" && value.split(',').any(|beta| beta.trim() == name)
+        })
+    }
 }
 
 /// A loopback server speaking one wire format.
@@ -314,12 +402,15 @@ impl Server {
                 let log = Arc::clone(&log);
                 let fixed = fixed.clone();
                 tokio::spawn(async move {
-                    let Some(body) = read_request(&mut socket).await else {
+                    let Some(received) = read_request(&mut socket).await else {
                         return;
                     };
+                    let body = received.body.clone();
+                    let thinking = thinking_refused(wire, &received);
+                    let binding = received.beta(oath_inference::anthropic::THINKING_BINDING_BETA);
                     log.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(Received { body: body.clone() });
+                        .push(received);
                     let refused = (wire == Wire::ResponsesPlan)
                         .then(|| plan_refuses(&body))
                         .flatten();
@@ -348,7 +439,21 @@ impl Server {
                                 }}),
                             )
                         }
+                        Behaviour::RefusesReasoningState
+                            if wire.format() == Wire::Messages
+                                && body.pointer("/thinking/block_binding").is_some() =>
+                        {
+                            (
+                                400,
+                                messages_error(
+                                    "thinking.block_binding: Extra inputs are not permitted",
+                                ),
+                            )
+                        }
                         Behaviour::RefusesReasoningState => (200, answer(wire, &body)),
+                        _ if thinking.is_some() => {
+                            (400, messages_error(thinking.as_deref().unwrap_or_default()))
+                        }
                         _ if reasoning.is_some() => (
                             400,
                             json!({ "error": {
@@ -376,6 +481,17 @@ impl Server {
                             if wire.format() == Wire::Responses && !withheld.is_empty() {
                                 reply["input_transformations"] = Value::Array(withheld);
                             }
+                            if wire.format() == Wire::Messages && binding {
+                                reply["input_transformations"] = thinking_paths(&body)
+                                    .into_iter()
+                                    .map(|path| {
+                                        json!({
+                                            "type": "thinking_dropped", "path": path,
+                                            "reason": "prefix_binding_mismatch",
+                                        })
+                                    })
+                                    .collect();
+                            }
                             (200, reply)
                         }
                         Behaviour::Hanging => return,
@@ -400,6 +516,12 @@ impl Server {
                                 body.pointer("/reasoning/effort").and_then(Value::as_str),
                                 Some("minimal" | "low")
                             ) =>
+                        {
+                            (200, without_reasoning(answer(wire, &body), Some(0)))
+                        }
+                        Behaviour::ReasonsNoneBelowMedium
+                            if wire.format() == Wire::Messages
+                                && body.pointer("/output_config/effort") == Some(&json!("low")) =>
                         {
                             (200, without_reasoning(answer(wire, &body), Some(0)))
                         }
@@ -471,6 +593,17 @@ impl Server {
                             None => (200, answer(wire, &body)),
                         },
                     };
+                    // Under the beta, every answer says what was dropped of
+                    // the thinking sent, an empty list where nothing was, as
+                    // Anthropic's does.
+                    let mut reply = reply;
+                    if status == 200
+                        && wire.format() == Wire::Messages
+                        && binding
+                        && reply.get("input_transformations").is_none()
+                    {
+                        reply["input_transformations"] = json!([]);
+                    }
                     // A request to stream is answered as the wire streams:
                     // the same answer, as events, written in two pieces so an
                     // event is split across reads.
@@ -594,12 +727,12 @@ impl Server {
                 let log = Arc::clone(&log);
                 let frames = frames.clone();
                 tokio::spawn(async move {
-                    let Some(body) = read_request(&mut socket).await else {
+                    let Some(received) = read_request(&mut socket).await else {
                         return;
                     };
                     log.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(Received { body });
+                        .push(received);
                     let head = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n\
                          x-request-id: req_frames\r\nconnection: close\r\n\r\n"
@@ -662,9 +795,10 @@ impl Server {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let log = Arc::clone(&log);
                 tokio::spawn(async move {
-                    let Some(body) = read_request(&mut socket).await else {
+                    let Some(received) = read_request(&mut socket).await else {
                         return;
                     };
+                    let body = received.body.clone();
                     let prompt: String = body["messages"]
                         .as_array()
                         .map(Vec::as_slice)
@@ -675,7 +809,7 @@ impl Server {
                         .join("\n");
                     log.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(Received { body });
+                        .push(received);
                     let tokens = (prompt.len() as u64).div_ceil(4);
                     let kept = if tokens > window {
                         let cut = prompt.len() - usize::try_from(window * 4).unwrap_or(0);
@@ -713,23 +847,30 @@ impl Server {
     }
 }
 
-async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Value> {
+async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Received> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
-    let (head_end, length) = loop {
+    let (head_end, length, headers) = loop {
         let n = socket.read(&mut chunk).await.unwrap_or(0);
         if n == 0 {
             return None;
         }
         buffer.extend_from_slice(&chunk[..n]);
         if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
-            let length = head
+            let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
+            let headers: Vec<(String, String)> = head
                 .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .and_then(|v| v.trim().parse::<usize>().ok())
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_owned()))
+                .filter(|(name, _)| name != "x-api-key" && name != "authorization")
+                .collect();
+            let length = headers
+                .iter()
+                .find(|(name, _)| name == "content-length")
+                .and_then(|(_, v)| v.parse::<usize>().ok())
                 .unwrap_or(0);
-            break (end + 4, length);
+            break (end + 4, length, headers);
         }
     };
     while buffer.len() < head_end + length {
@@ -739,7 +880,10 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Value> {
         }
         buffer.extend_from_slice(&chunk[..n]);
     }
-    Some(serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null))
+    Some(Received {
+        body: serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null),
+        headers,
+    })
 }
 
 /// The Messages API's refusal of an invalid request, `message` its words.
@@ -921,6 +1065,15 @@ fn answer(wire: Wire, body: &Value) -> Value {
         output.insert(0, reasoning_item());
         reply["usage"]["output_tokens_details"]["reasoning_tokens"] = json!(12);
     }
+    // A model thinking adaptively gives its thinking, signed, before each
+    // call.
+    if wire.format() == Wire::Messages
+        && body.pointer("/thinking/type") == Some(&json!("adaptive"))
+        && let Some(content) = reply["content"].as_array_mut()
+        && content.iter().any(|block| block["type"] == "tool_use")
+    {
+        content.insert(0, thinking_block());
+    }
     // A plan's calls come back in the namespace its tools were offered in.
     if wire == Wire::ResponsesPlan
         && let Some(output) = reply["output"].as_array_mut()
@@ -936,6 +1089,10 @@ fn answer(wire: Wire, body: &Value) -> Value {
 /// counting `counted` reasoning tokens where given and what it counted
 /// otherwise. An answer on another wire holds none, and is unchanged.
 fn without_reasoning(mut reply: Value, counted: Option<u64>) -> Value {
+    if let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) {
+        content.retain(|block| block["type"] != "thinking");
+        return reply;
+    }
     let Some(output) = reply.get_mut("output").and_then(Value::as_array_mut) else {
         return reply;
     };
@@ -1100,7 +1257,8 @@ fn streamed(wire: Wire, reply: &Value, bare: bool) -> String {
                 &json!({
                     "type": "message_start",
                     "message": { "id": reply["id"], "type": "message", "role": "assistant",
-                                 "content": [], "usage": { "input_tokens": reply["usage"]["input_tokens"], "output_tokens": 1 } }
+                                 "content": [], "usage": { "input_tokens": reply["usage"]["input_tokens"], "output_tokens": 1 },
+                                 "input_transformations": reply.get("input_transformations") }
                 }),
             );
             event(Some("ping"), &json!({ "type": "ping" }));
@@ -1112,6 +1270,22 @@ fn streamed(wire: Wire, reply: &Value, bare: bool) -> String {
                 .enumerate()
             {
                 match block["type"].as_str() {
+                    Some("thinking") => {
+                        event(
+                            Some("content_block_start"),
+                            &json!({ "type": "content_block_start", "index": index, "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+                        );
+                        for piece in halves(block["thinking"].as_str().unwrap_or_default()) {
+                            event(
+                                Some("content_block_delta"),
+                                &json!({ "type": "content_block_delta", "index": index, "delta": { "type": "thinking_delta", "thinking": piece } }),
+                            );
+                        }
+                        event(
+                            Some("content_block_delta"),
+                            &json!({ "type": "content_block_delta", "index": index, "delta": { "type": "signature_delta", "signature": block["signature"] } }),
+                        );
+                    }
                     Some("text") => {
                         event(
                             Some("content_block_start"),

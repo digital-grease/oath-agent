@@ -512,6 +512,16 @@ fn image_part(
     }
 }
 
+/// Whether `error` is a server refusing a request as one it cannot take,
+/// which reasoning state it does not know would be: never a window, a
+/// credential or an outage.
+pub(crate) const fn refused_as_asked(error: &ProviderError) -> bool {
+    matches!(
+        error.class,
+        ErrorClass::InvalidRequest | ErrorClass::UnsupportedParameter
+    )
+}
+
 /// The tokens `request` is estimated to consume: `body`, rendered with its
 /// images left empty, as `estimate` counts text, and each image as
 /// `per_image`.

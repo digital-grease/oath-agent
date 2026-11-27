@@ -226,13 +226,13 @@ impl InferenceRequest {
     }
 
     /// The reasoning carried for the turn's model call `response`, counted
-    /// from 0 as [`oath_core::context::AnsweredCall::response`] counts it.
+    /// from 0 as [`oath_core::context::AnsweredCall::response`] counts it,
+    /// sent or not ([`CarriedReasoning::fits`]).
     #[must_use]
-    pub fn carried_for(&self, response: u32) -> Option<&ReasoningState> {
+    pub fn carried_for(&self, response: u32) -> Option<&CarriedReasoning> {
         self.carried_reasoning
             .iter()
             .find(|carried| carried.response == response)
-            .map(|carried| &carried.state)
     }
 }
 
@@ -267,6 +267,10 @@ struct ReasoningItems {
     /// The reasoning tokens it holds: the provider's count for its answer,
     /// or an estimate where it gave none.
     tokens: u64,
+    /// A digest of what preceded its answer when it was given, where its
+    /// provider binds its reasoning to that: a renderer sends it only where
+    /// what precedes its calls now is the same.
+    bound: Option<u64>,
 }
 
 impl ReasoningState {
@@ -280,13 +284,41 @@ impl ReasoningState {
         calls: Vec<String>,
         tokens: u64,
     ) -> Option<Self> {
+        Self::made(items, calls, tokens, None)
+    }
+
+    /// As [`Self::new`], bound to `bound`, a digest of what preceded its
+    /// answer when it was given.
+    #[must_use]
+    pub(crate) fn bound(
+        items: Vec<(usize, serde_json::Value)>,
+        calls: Vec<String>,
+        tokens: u64,
+        bound: u64,
+    ) -> Option<Self> {
+        Self::made(items, calls, tokens, Some(bound))
+    }
+
+    fn made(
+        items: Vec<(usize, serde_json::Value)>,
+        calls: Vec<String>,
+        tokens: u64,
+        bound: Option<u64>,
+    ) -> Option<Self> {
         (!items.is_empty()).then(|| {
             Self(std::sync::Arc::new(ReasoningItems {
                 items,
                 calls,
                 tokens,
+                bound,
             }))
         })
+    }
+
+    /// What it is bound to, where its provider binds it
+    /// ([`Self::bound`]).
+    pub(crate) fn binding(&self) -> Option<u64> {
+        self.0.bound
     }
 
     /// The reasoning tokens it holds, as its provider counted them for the
@@ -330,6 +362,11 @@ impl ReasoningState {
             .collect()
     }
 
+    /// Its items, in order.
+    pub(crate) fn items(&self) -> impl Iterator<Item = &serde_json::Value> {
+        self.0.items.iter().map(|(_, item)| item)
+    }
+
     /// The items that came right before the answer's call at `position`,
     /// in order.
     pub(crate) fn before(&self, position: usize) -> impl Iterator<Item = &serde_json::Value> {
@@ -361,6 +398,24 @@ pub struct CarriedReasoning {
     pub response: u32,
     /// What it left.
     pub state: ReasoningState,
+    /// Whether it fits what the call leaves for carried reasoning, and so
+    /// is sent. One that does not is still given, so that its answer's calls go
+    /// in the order the model made them, as they went when the later answers'
+    /// reasoning was given: a provider binding reasoning to what preceded it
+    /// would otherwise see that changed (there).
+    pub fits: bool,
+}
+
+impl CarriedReasoning {
+    /// `state`, the reasoning the turn's model call `response` left, sent.
+    #[must_use]
+    pub const fn sent(response: u32, state: ReasoningState) -> Self {
+        Self {
+            response,
+            state,
+            fits: true,
+        }
+    }
 }
 
 /// What became of the reasoning a call carried
@@ -373,6 +428,12 @@ pub struct ReasoningCarried {
     /// the order sent: a provider keeps none it cannot use, as OpenAI's
     /// `input_transformations` says of each.
     pub withheld: Vec<String>,
+    /// The turn's model calls, as [`CarriedReasoning::response`] counts
+    /// them, whose reasoning its caller lets go of: what the provider set
+    /// aside it sets aside again, and on a provider that chains an answer's
+    /// reasoning to the one before, as Anthropic does, every earlier
+    /// answer's with it, so that what follows stays valid.
+    pub let_go: Vec<u32>,
 }
 
 impl ReasoningCarried {

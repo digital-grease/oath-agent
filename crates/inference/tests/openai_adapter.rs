@@ -855,7 +855,7 @@ async fn state_of(reply: Value) -> oath_inference::contract::ReasoningState {
 fn carrying(state: oath_inference::contract::ReasoningState) -> InferenceRequest {
     with_calls(request())
         .keeping_reasoning(true)
-        .carrying(oath_inference::contract::CarriedReasoning { response: 0, state })
+        .carrying(oath_inference::contract::CarriedReasoning::sent(0, state))
 }
 
 #[tokio::test]
@@ -945,6 +945,7 @@ async fn kept_reasoning_goes_back_verbatim_right_before_the_call_it_led_to() {
         Some(oath_inference::contract::ReasoningCarried {
             sent: 2,
             withheld: Vec::new(),
+            let_go: Vec::new(),
         })
     );
 }
@@ -994,7 +995,7 @@ async fn an_answers_calls_go_back_in_the_models_order_with_each_reasoning_before
     };
     let mut carrying = two_tools()
         .keeping_reasoning(true)
-        .carrying(oath_inference::contract::CarriedReasoning { response: 0, state });
+        .carrying(oath_inference::contract::CarriedReasoning::sent(0, state));
     // Compiled the other way about.
     carrying.context.messages.extend([
         message(SemanticRole::ToolObservation, "LISTED").answering(call(
@@ -1084,6 +1085,8 @@ async fn reasoning_the_provider_set_aside_is_reported_with_its_reason() {
         Some(oath_inference::contract::ReasoningCarried {
             sent: 2,
             withheld: vec!["prefix_mismatch".to_owned()],
+            // The answer whose item it set aside, which it would again.
+            let_go: vec![0],
         })
     );
 }

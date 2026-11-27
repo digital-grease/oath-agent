@@ -127,12 +127,19 @@ probed before oath sent `xhigh` and `max` is asked for `high` in their
 place until it is probed again.
 
 On OpenAI's Responses API, a key's or a ChatGPT plan's, a model that
-reasons hands back its reasoning, encrypted, with each tool call it makes.
-For the rest of that turn oath sends it back with the call's result, so the
-model carries on from where it was rather than reasoning again from the
-start. It is kept in memory for the turn alone, never written to disk, and
-sent only to the deployment that gave it. `oath model probe` checks that
-the provider takes it back, as `tools.result.<level>.carried`. A model may
+reasons hands back its reasoning, encrypted, with each tool call it makes;
+on Anthropic's Messages API a Claude model that thinks hands back its
+thinking, signed. For the rest of that turn oath sends it back with the
+call's result, so the model carries on from where it was rather than
+reasoning again from the start, and on the Messages API the turn's results
+then go as the API's own tool results rather than as text. It is kept in
+memory for the turn alone, never written to disk, and sent only to the
+deployment that gave it. Anthropic binds thinking to everything before it,
+so where something before it changed during the turn, a task's state
+among them, oath asks Anthropic to drop that thinking rather than refuse
+the call; `:verbose` shows each call's count of what was carried and what
+the provider set aside. `oath model probe` checks that the provider takes
+it back, as `tools.result.<level>.carried`. A model may
 reason none for a call that needs no thought, which leaves nothing to
 carry, so where the provider counted no reasoning the check is asked again
 a level up, named for the level it ends at, and says which levels it

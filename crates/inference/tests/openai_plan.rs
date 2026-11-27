@@ -265,7 +265,7 @@ async fn a_plans_streamed_reasoning_is_kept_and_carried_and_a_refusal_of_it_sent
 
     let mut carrying = request()
         .keeping_reasoning(true)
-        .carrying(oath_inference::contract::CarriedReasoning { response: 0, state });
+        .carrying(oath_inference::contract::CarriedReasoning::sent(0, state));
     carrying.context.messages.insert(
         1,
         SemanticMessage::text(
