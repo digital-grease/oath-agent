@@ -279,6 +279,7 @@ pub fn verifier_details_schema() -> serde_json::Value {
         "properties": {
             "verdict": { "type": "string", "enum": ["PASS", "FAIL"] },
             "checks": {
+                "description": "A PASS rests on at least one check that PASSED and none that FAILED.",
                 "type": "array",
                 "items": {
                     "type": "object",
@@ -793,6 +794,29 @@ impl AgentHost {
                 }
             }
         }
+        // What it is offered shows no more of another agent's reasoning than
+        // its `sibling_reasoning` does: below `FULL`, no offered artifact is a
+        // result's whole record, a task's delivered answer or a rendering of a
+        // model's words. Such a result is handed on in `inputs`, which shows it
+        // as the level allows; an offer would show it whole, and `HIDDEN` would
+        // hide nothing from a verifier offered its implementer's result.
+        if sibling_reasoning < oath_core::task::SiblingReasoning::Full {
+            let level = match sibling_reasoning {
+                oath_core::task::SiblingReasoning::Hidden => "HIDDEN",
+                oath_core::task::SiblingReasoning::Summary => "SUMMARY",
+                oath_core::task::SiblingReasoning::Full => "FULL",
+            };
+            for artifact in &request.artifacts {
+                if agent_repo::holds_an_agents_reasoning(&reader, *artifact)? {
+                    return Err(refused(format!(
+                        "artifact {artifact} holds an agent's conclusions, which a child shown \
+                         {level} reasoning is not offered; hand its result on in `inputs`, \
+                         where it is shown as {level} allows"
+                    )));
+                }
+            }
+        }
+
         // A verifier verifies exactly one change set still waiting to be
         // published, and may be handed results besides.
         let verified = if verifier {
@@ -1413,6 +1437,11 @@ impl AgentHost {
         else {
             return Ok(None);
         };
+        // A pass its checks do not support is refused at delivery, so none
+        // reaches here; were one to, it reviews nothing.
+        if !details.rests_on_its_checks() {
+            return Ok(None);
+        }
         let verdict = details.verdict;
         let Some(task) = task_repo::get(reader, child.task_id)? else {
             return Ok(None);
@@ -3235,7 +3264,8 @@ pub fn render_contract(task: &Task) -> String {
                  requires, from what you run and read, not from what anyone said about it. In \
                  your result's details give a verdict, PASS or FAIL, and each check you made: \
                  what you ran or read, whether it PASSED, FAILED or was NOT_RUN, and what it \
-                 showed.\n"
+                 showed. A PASS rests on at least one check that PASSED and none that \
+                 FAILED.\n"
             ));
         } else {
             text.push_str(&format!(

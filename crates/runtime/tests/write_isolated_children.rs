@@ -23,6 +23,7 @@ use oath_store::repository::{agent, grant, session, task, workspace};
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 
 const SEED: u64 = 9;
+const ARTIFACT_SEED: u64 = SEED + 0x100;
 
 pub(crate) struct Lab {
     dir: crate::scratch::Scratch,
@@ -50,13 +51,16 @@ impl Lab {
             EventWriter::new(Arc::clone(&db), clock.clone(), 64)
                 .with_ids(Arc::new(SeededIds::new(SEED))),
         );
+        // Artifacts' identities seeded too, so a script can name what a run
+        // stored, as it names the tasks and change sets it made.
         let artifacts: Arc<dyn ArtifactStore> = Arc::new(
             LocalCasArtifactStore::open(
                 dir.path().join("artifacts"),
                 Arc::clone(&db),
                 clock.clone(),
             )
-            .unwrap(),
+            .unwrap()
+            .with_ids(Arc::new(SeededIds::new(ARTIFACT_SEED))),
         );
         Self {
             dir,
@@ -768,6 +772,14 @@ pub(crate) struct Named {
     second_verifier: oath_core::ids::TaskId,
     result: oath_core::ids::AgentResultId,
     second_implementer: oath_core::ids::TaskId,
+    /// The implementer's result whole, as stored.
+    result_record: oath_core::ids::ArtifactId,
+    /// The structured answer the implementer delivered.
+    deliverable: oath_core::ids::ArtifactId,
+    /// The diff of the implementer's change set.
+    diff: oath_core::ids::ArtifactId,
+    /// The words of a verifier's answer its contract refused.
+    refused_words: oath_core::ids::ArtifactId,
 }
 
 impl Named {
@@ -783,8 +795,33 @@ impl Named {
                 .parse()
                 .unwrap(),
             second_implementer: "task_00000000-0000-7000-8000-000000000003".parse().unwrap(),
+            result_record: "artifact_00000000-0000-7000-8000-000000000000"
+                .parse()
+                .unwrap(),
+            deliverable: "artifact_00000000-0000-7000-8000-000000000001"
+                .parse()
+                .unwrap(),
+            diff: "artifact_00000000-0000-7000-8000-000000000002"
+                .parse()
+                .unwrap(),
+            refused_words: "artifact_00000000-0000-7000-8000-000000000003"
+                .parse()
+                .unwrap(),
         }
     }
+}
+
+/// The kind an artifact was stored as, as the store writes it.
+fn kind_of(lab: &Lab, artifact: oath_core::ids::ArtifactId) -> String {
+    lab.db
+        .reader()
+        .unwrap()
+        .query_row(
+            "SELECT kind FROM artifacts WHERE id = ?1",
+            [artifact.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 fn children(lab: &Lab, session_id: SessionId) -> Vec<AgentInstance> {
@@ -817,14 +854,41 @@ fn named_by(lab: &Lab, session_id: SessionId, was: Named) -> Named {
                     agent::result_for_agent(&lab.db.reader().unwrap(), child.id).unwrap()
                 {
                     named.result = result.id;
+                    named.result_record = result.artifact_id;
                     if let Some(changeset) = result.changesets.first() {
                         named.changeset = *changeset;
                     }
+                    if let Some(made) = result.changesets.first().and_then(|id| {
+                        oath_store::repository::changeset::get(&lab.db.reader().unwrap(), *id)
+                            .unwrap()
+                    }) {
+                        named.diff = made.diff_artifact_id;
+                    }
+                }
+                if let Some(delivered) = task::get_state(&lab.db.reader().unwrap(), child.task_id)
+                    .unwrap()
+                    .and_then(|state| state.deliverable_ref)
+                {
+                    named.deliverable = delivered;
                 }
             }
             "verifier" => {
                 if verifiers == 0 {
                     named.verifier = child.task_id;
+                    if let Some(words) =
+                        lab.events(session_id)
+                            .iter()
+                            .find_map(|e| match &e.payload {
+                                DomainEvent::InferenceOutputRejected(rejected)
+                                    if e.agent_id == Some(child.id) =>
+                                {
+                                    rejected.raw_value_ref
+                                }
+                                _ => None,
+                            })
+                    {
+                        named.refused_words = words;
+                    }
                 } else {
                     named.second_verifier = child.task_id;
                 }
@@ -883,6 +947,20 @@ fn delegate_verifier(changeset: oath_core::ids::ChangeSetId) -> serde_json::Valu
 
 /// A verifier's closing answer: its verdict, delivered and completed together.
 fn verdict(task_id: oath_core::ids::TaskId, verdict: &str) -> serde_json::Value {
+    verdict_over(
+        task_id,
+        verdict,
+        &serde_json::json!([{ "subject": "cat notes.txt", "outcome": "PASSED",
+                              "detail": "it says who wrote it" }]),
+    )
+}
+
+/// A verifier's closing answer giving `verdict` over `checks`.
+fn verdict_over(
+    task_id: oath_core::ids::TaskId,
+    verdict: &str,
+    checks: &serde_json::Value,
+) -> serde_json::Value {
     serde_json::json!({
         "kind": "RESPOND",
         "finish_reason": "TOOL_CALL",
@@ -890,9 +968,7 @@ fn verdict(task_id: oath_core::ids::TaskId, verdict: &str) -> serde_json::Value 
             { "kind": "STRUCTURED_OUTPUT", "value": {
                 "summary": format!("the change set {verdict}ES"),
                 "findings": [], "unresolved": [],
-                "details": { "verdict": verdict, "checks": [
-                    { "subject": "cat notes.txt", "outcome": "PASSED",
-                      "detail": "it says who wrote it" } ] } } },
+                "details": { "verdict": verdict, "checks": checks } } },
             { "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
               "arguments": serde_json::json!({ "task_id": task_id.to_string(),
                                                "expected_task_state_version": 2,
@@ -1014,6 +1090,239 @@ async fn a_verifiers_fail_is_recorded_and_leaves_the_change_set_created() {
     .unwrap();
     assert_eq!(verdicts.len(), 1);
     assert_eq!(verdicts[0].verdict, oath_core::workspace::Verdict::Fail);
+}
+
+/// An implementer that adds notes, then a verifier of its change set that
+/// reads them and passes it over `checks`, then the root's answer, and what
+/// `after` adds to it.
+fn implement_then_pass_over(
+    checks: serde_json::Value,
+    after: fn(Named) -> Vec<serde_json::Value>,
+) -> impl Fn(Named) -> Vec<serde_json::Value> {
+    move |named: Named| {
+        let mut turns = vec![
+            delegate("implementer"),
+            join(),
+            create_notes(),
+            complete(named.implementer, 2),
+            answer("done"),
+            delegate_verifier(named.changeset),
+            join(),
+            shell("cat notes.txt"),
+            verdict_over(named.verifier, "PASS", &checks),
+        ];
+        turns.extend(after(named));
+        turns.push(answer("the change set was not verified"));
+        turns
+    }
+}
+
+// A pass reviews a change set only on a check it passed and none it failed,
+// since a person's standing answer publishes a reviewed change set unread. A
+// pass over no check, or beside a failed one, is refused as its contract's
+// value: the verifier's turn fails, it gives no verdict, and the change set
+// stays CREATED.
+#[tokio::test]
+async fn a_pass_its_checks_do_not_support_reviews_nothing() {
+    for checks in [
+        serde_json::json!([]),
+        serde_json::json!([{ "subject": "cat notes.txt", "outcome": "NOT_RUN" }]),
+        serde_json::json!([
+            { "subject": "cat notes.txt", "outcome": "PASSED" },
+            { "subject": "sh test.sh", "outcome": "FAILED", "detail": "it exited 1" }]),
+    ] {
+        let (lab, session_id, named) = run_naming(
+            |_| {},
+            implement_then_pass_over(checks.clone(), |_| Vec::new()),
+        )
+        .await;
+        let made = changeset(&lab, named.changeset);
+        assert_eq!(
+            made.status,
+            oath_core::workspace::ChangeSetStatus::Created,
+            "{checks}"
+        );
+        assert_eq!(made.reviewed_revision, None, "{checks}");
+        assert!(
+            oath_store::repository::changeset::verifications(
+                &lab.db.reader().unwrap(),
+                named.changeset
+            )
+            .unwrap()
+            .is_empty(),
+            "no verdict over {checks}"
+        );
+        let verifier = the_child(&lab, session_id, "verifier");
+        assert_eq!(
+            result_of(&lab, verifier.id).status,
+            oath_core::agent::AgentResultStatus::Failed,
+            "{checks}"
+        );
+        let refused = lab
+            .events(session_id)
+            .iter()
+            .find_map(|e| match &e.payload {
+                DomainEvent::InferenceOutputRejected(rejected)
+                    if e.agent_id == Some(verifier.id) =>
+                {
+                    Some(rejected.detail.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the pass over {checks} was refused"));
+        assert!(
+            refused.contains("a PASS rests on at least one check that PASSED"),
+            "{refused}"
+        );
+    }
+}
+
+/// A delegation of a verifier of `changeset` offered `artifact`.
+fn offer_verifier(
+    changeset: oath_core::ids::ChangeSetId,
+    artifact: oath_core::ids::ArtifactId,
+) -> serde_json::Value {
+    call(
+        "agents.delegate",
+        serde_json::json!({ "profile": "verifier",
+                            "objective": "check that notes.txt says who wrote it",
+                            "inputs": [{ "kind": "CHANGESET", "id": changeset.to_string() }],
+                            "artifacts": [artifact.to_string()],
+                            "budget": { "max_calls": 3 } }),
+    )
+}
+
+// Under HIDDEN the artifacts passed on are a sibling's command outputs and its
+// change sets' diffs, never its conclusions. A verifier offered its
+// implementer's whole result, or the answer the implementer delivered, is
+// refused, since the offer would show it what HIDDEN hides; one offered the
+// diff of the change set it verifies is admitted with it.
+#[tokio::test]
+async fn a_verifier_is_never_offered_its_implementers_conclusions() {
+    let (lab, session_id, named) = run_naming(
+        |_| {},
+        |named: Named| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                complete(named.implementer, 2),
+                answer("done"),
+                offer_verifier(named.changeset, named.result_record),
+                offer_verifier(named.changeset, named.deliverable),
+                offer_verifier(named.changeset, named.diff),
+                join(),
+                shell("cat notes.txt"),
+                verdict(named.verifier, "PASS"),
+                answer("checked"),
+                answer("offered"),
+            ]
+        },
+    )
+    .await;
+    assert_eq!(kind_of(&lab, named.diff), "DIFF");
+    let failures = root_failures(&lab, session_id);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    for (refused, offered) in failures
+        .iter()
+        .zip([named.result_record, named.deliverable])
+    {
+        assert!(
+            refused.contains(&format!("artifact {offered} holds an agent's conclusions"))
+                && refused.contains("HIDDEN"),
+            "{refused}"
+        );
+    }
+    let verifier = the_child(&lab, session_id, "verifier");
+    let contract = task::get(&lab.db.reader().unwrap(), verifier.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(contract.context_spec.artifacts, vec![named.diff]);
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Reviewed
+    );
+}
+
+// Below FULL no child is offered a sibling's conclusions, a verifier's or any
+// other's; at FULL it may be, as its inputs would show the whole result anyway.
+#[tokio::test]
+async fn a_child_is_offered_a_siblings_conclusions_only_at_full() {
+    let explorer = |reasoning: Option<&str>, artifact: oath_core::ids::ArtifactId| {
+        let mut arguments = serde_json::json!({
+            "profile": "explorer", "objective": "look at what the implementer did",
+            "artifacts": [artifact.to_string()], "budget": { "max_calls": 2 } });
+        if let Some(reasoning) = reasoning {
+            arguments["sibling_reasoning"] = serde_json::json!(reasoning);
+        }
+        call("agents.delegate", arguments)
+    };
+    let (lab, session_id, named) = run_naming(
+        |_| {},
+        |named: Named| {
+            vec![
+                delegate("implementer"),
+                join(),
+                create_notes(),
+                complete(named.implementer, 2),
+                answer("done"),
+                explorer(None, named.result_record),
+                explorer(Some("FULL"), named.result_record),
+                join(),
+                answer("seen"),
+                answer("offered"),
+            ]
+        },
+    )
+    .await;
+    let failures = root_failures(&lab, session_id);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("holds an agent's conclusions") && failures[0].contains("SUMMARY"),
+        "{}",
+        failures[0]
+    );
+    let child = the_child(&lab, session_id, "explorer");
+    let contract = task::get(&lab.db.reader().unwrap(), child.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        contract.context_spec.sibling_reasoning,
+        oath_core::task::SiblingReasoning::Full
+    );
+    assert_eq!(contract.context_spec.artifacts, vec![named.result_record]);
+}
+
+// The words of a verifier's refused answer are a model's words, so the next
+// verifier is not offered them.
+#[tokio::test]
+async fn a_refused_answers_words_are_not_offered_to_the_next_verifier() {
+    let (lab, session_id, named) = run_naming(
+        |_| {},
+        implement_then_pass_over(serde_json::json!([]), |named| {
+            vec![offer_verifier(named.changeset, named.refused_words)]
+        }),
+    )
+    .await;
+    assert_eq!(kind_of(&lab, named.refused_words), "MODEL_IO_TRACE");
+    let failures = root_failures(&lab, session_id);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains(&format!(
+            "artifact {} holds an agent's conclusions",
+            named.refused_words
+        )),
+        "{}",
+        failures[0]
+    );
+    assert_eq!(
+        children(&lab, session_id)
+            .iter()
+            .filter(|c| profile_of(&lab, c) == "verifier")
+            .count(),
+        1,
+        "only the first verifier was admitted"
+    );
 }
 
 // A verifier is refused without exactly one change set, a change set that is

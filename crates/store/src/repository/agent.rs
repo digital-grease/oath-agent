@@ -572,6 +572,33 @@ pub fn result_names_artifact(
     )?)
 }
 
+/// Whether `artifact_id` holds an agent's reasoning rather than primary
+/// evidence of its work: a result's whole record, a child's or a remote
+/// task's; the structured answer a task delivered; or a rendering of a
+/// model's input or output. What a sibling's commands printed and the diffs
+/// of its change sets are evidence, and none of these.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn holds_an_agents_reasoning(
+    connection: &Connection,
+    artifact_id: oath_core::ids::ArtifactId,
+) -> StoreResult<bool> {
+    let traces = [
+        super::enum_to_sql(&oath_core::artifact::ArtifactKind::ModelIoTrace)?,
+        super::enum_to_sql(&oath_core::artifact::ArtifactKind::ContextTrace)?,
+    ];
+    let id = artifact_id.to_string();
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM agent_results WHERE artifact_id = ?1)
+             OR EXISTS (SELECT 1 FROM task_state WHERE deliverable_ref = ?1)
+             OR EXISTS (SELECT 1 FROM artifacts WHERE id = ?1 AND kind IN (?2, ?3))",
+        params![id, traces[0], traces[1]],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 /// The result of the remote task `remote_task_id`, once it has one.
 ///
 /// # Errors

@@ -559,6 +559,37 @@ pub struct VerifierDetails {
     pub checks: Vec<VerificationCheck>,
 }
 
+impl VerifierDetails {
+    /// Whether the verdict rests on the checks it reports: a `PASS` on at least
+    /// one check that `PASSED` and on none that `FAILED`. A `FAIL` needs no
+    /// check, since it publishes nothing.
+    ///
+    /// A pass is what a person's standing answer lets publish without being
+    /// asked, so one that names no check it passed, or a check it failed, must
+    /// not review a change set: the person who would have read its checks is
+    /// not there to.
+    ///
+    /// **Provisional**, as the rule: a check `NOT_RUN` beside one `PASSED`
+    /// still allows a pass, since a verifier may meet a check it cannot run
+    /// and judge from the rest; one `FAILED` does not, since a pass beside a
+    /// failure is exactly what a person should read before it publishes.
+    #[must_use]
+    pub fn rests_on_its_checks(&self) -> bool {
+        match self.verdict {
+            Verdict::Fail => true,
+            Verdict::Pass => {
+                self.checks
+                    .iter()
+                    .any(|check| check.outcome == CheckOutcome::Passed)
+                    && self
+                        .checks
+                        .iter()
+                        .all(|check| check.outcome != CheckOutcome::Failed)
+            }
+        }
+    }
+}
+
 /// One verifier's verdict on one change set.
 ///
 /// Recorded when the verifier's task completes, with its result and
@@ -943,6 +974,46 @@ impl InstructionFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn details(verdict: Verdict, outcomes: &[CheckOutcome]) -> VerifierDetails {
+        VerifierDetails {
+            verdict,
+            checks: outcomes
+                .iter()
+                .map(|outcome| VerificationCheck {
+                    subject: "cat notes.txt".to_owned(),
+                    outcome: *outcome,
+                    detail: None,
+                })
+                .collect(),
+        }
+    }
+
+    // A pass reviews a change set only on a check it passed and none it failed,
+    // since a standing answer publishes it unread; a fail needs no check, since
+    // it publishes nothing.
+    #[test]
+    fn a_pass_rests_on_a_passed_check_and_no_failed_one() {
+        use CheckOutcome::{Failed, NotRun, Passed};
+        for (outcomes, holds) in [
+            (&[][..], false),
+            (&[NotRun][..], false),
+            (&[Passed][..], true),
+            (&[Passed, NotRun][..], true),
+            (&[Passed, Failed][..], false),
+            (&[Failed][..], false),
+        ] {
+            assert_eq!(
+                details(Verdict::Pass, outcomes).rests_on_its_checks(),
+                holds,
+                "PASS over {outcomes:?}"
+            );
+            assert!(
+                details(Verdict::Fail, outcomes).rests_on_its_checks(),
+                "FAIL over {outcomes:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_live_rw_writes_straight_to_the_parent() {

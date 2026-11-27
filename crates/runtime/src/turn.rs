@@ -511,6 +511,10 @@ struct OutputContract {
     schema: serde_json::Value,
     artifact_id: oath_core::ids::ArtifactId,
     digest: String,
+    /// Whether the value carries a verifier's verdict, whose pass must rest
+    /// on the checks it reports: a rule of the contract the host sets a
+    /// verifier, held in the same validation as its schema.
+    verdict: bool,
 }
 
 /// What an invocation produced against a requested schema, after the one host
@@ -539,6 +543,15 @@ fn check(contract: &OutputContract, produced: Produced) -> Checked {
         },
         Produced::Value(value) => {
             match JsonSchemaValidator::new().validate(&contract.schema, &value) {
+                Ok(()) if contract.verdict && !verdict_rests_on_its_checks(&value) => {
+                    Checked::Rejected {
+                        reason: OutputRejectionReason::ValueRejected,
+                        detail: "/details: a PASS rests on at least one check that PASSED and \
+                                 none that FAILED; give the checks that show it, or a FAIL"
+                            .to_owned(),
+                        raw: value.to_string(),
+                    }
+                }
                 Ok(()) => Checked::Valid(value),
                 Err(ValidationError::InvalidSchema { detail }) => Checked::Rejected {
                     reason: OutputRejectionReason::SchemaInvalid,
@@ -561,6 +574,17 @@ fn check(contract: &OutputContract, produced: Produced) -> Checked {
             }
         }
     }
+}
+
+/// Whether a verifier's value, its schema already satisfied, gives a verdict
+/// its checks support. Details that do not read as a verdict support none.
+fn verdict_rests_on_its_checks(value: &serde_json::Value) -> bool {
+    value
+        .get("details")
+        .and_then(|details| {
+            serde_json::from_value::<oath_core::workspace::VerifierDetails>(details.clone()).ok()
+        })
+        .is_some_and(|details| details.rests_on_its_checks())
 }
 
 /// What an invocation produced against a requested schema, before validation.
@@ -701,7 +725,7 @@ impl TurnRunner<'_> {
             answers: Answers::default(),
             span,
         };
-        progress.output_contract = self.output_contract(&progress.task)?;
+        progress.output_contract = self.output_contract(handle, &progress.task)?;
         progress.notice = self.notices(handle, turn_id, &progress.task)?;
         // The folder's instruction files, read once as the root turn begins
         // and held for it.
@@ -1661,7 +1685,7 @@ impl TurnRunner<'_> {
             answers: Answers::default(),
             span,
         };
-        progress.output_contract = self.output_contract(&progress.task)?;
+        progress.output_contract = self.output_contract(handle, &progress.task)?;
         // A resumed turn reads its folder's instruction files again: what it
         // held was never recorded, and a wait may outlast its host.
         progress.instructions = self.begin_instructions(handle, &progress.task);
@@ -6821,10 +6845,26 @@ impl TurnRunner<'_> {
     }
 
     /// The output contract a task's `result_schema` asks for, stored once so
-    /// every invocation can cite it.
-    fn output_contract(&self, task: &Task) -> RuntimeResult<Option<OutputContract>> {
+    /// every invocation can cite it; for a verifier's task, with the rule its
+    /// verdict is held to.
+    fn output_contract(
+        &self,
+        handle: &SessionHandle,
+        task: &Task,
+    ) -> RuntimeResult<Option<OutputContract>> {
         let Some(schema) = &task.result_schema else {
             return Ok(None);
+        };
+        let verdict = {
+            use oath_store::repository::agent as agent_repo;
+            let reader = self.writer.database().reader()?;
+            agent_repo::get_agent(&reader, handle.agent_id)?
+                .map(|agent| agent_repo::get_profile(&reader, agent.profile_id))
+                .transpose()?
+                .flatten()
+                .is_some_and(|profile| {
+                    profile.epistemic_role == oath_core::agent::EpistemicRole::Verifier
+                })
         };
         let bytes = serde_json::to_vec(schema)
             .map_err(|e| RuntimeError::Configuration(format!("the result schema: {e}")))?;
@@ -6841,6 +6881,7 @@ impl TurnRunner<'_> {
             schema: schema.clone(),
             artifact_id: artifact.id,
             digest: artifact.digest.to_string(),
+            verdict,
         }))
     }
 

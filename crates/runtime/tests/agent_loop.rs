@@ -1770,11 +1770,17 @@ fn repeating_the_same_call_without_progress_stops() {
     let session = open(&h, "spin");
     let outcome = run(&h, session, "search repeatedly");
 
-    // A successful read *is* progress by the loop's rule, so this stops on the
-    // model-call ceiling rather than the no-progress one. The assertion that
-    // matters is that it stops.
+    // The first read is progress, since its observation is new; each read
+    // after it shows what the last did, which is not. A watched turn has no
+    // model-call ceiling to stop it first, so it stops on the no-progress
+    // bound, after the two reads that changed nothing.
     assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted);
-    assert!(outcome.model_calls <= 16);
+    assert_eq!(outcome.model_calls, 3);
+    let failure = outcome.failure.expect("why it stopped");
+    assert!(
+        failure.contains("iterations without progress reached its limit of 2"),
+        "{failure}"
+    );
 }
 
 #[test]
