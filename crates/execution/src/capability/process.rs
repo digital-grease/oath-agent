@@ -431,6 +431,11 @@ pub struct ExecOutcome {
     /// own making. Left out when none was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_reached: Option<oath_core::process::LimitReached>,
+    /// Each toolchain folder the person declared that its sandbox did not
+    /// bind, and why, which `summary` tells too, so an agent whose program is
+    /// not found learns the reason. Left out when none was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchain_left_out: Vec<crate::sandbox::toolchain::LeftOutFolder>,
 }
 
 impl ExecOutcome {
@@ -688,6 +693,10 @@ pub struct StartOutcome {
     pub process_id: oath_core::ids::ProcessId,
     /// The program it runs.
     pub program: String,
+    /// Each toolchain folder the person declared that its sandbox did not
+    /// bind, and why. Left out when none was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchain_left_out: Vec<crate::sandbox::toolchain::LeftOutFolder>,
 }
 
 /// What may be asked of a started process, and the capability each needs.
@@ -1032,7 +1041,7 @@ impl ProcessCapability for LocalProcess {
         let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
         let extensions = self.extensions(&context)?;
         let elevated = self.elevated(&authorization)?;
-        let process_id = self
+        let started = self
             .supervisor
             .start(Launch {
                 context: &context,
@@ -1054,8 +1063,11 @@ impl ProcessCapability for LocalProcess {
             })
             .await?;
         Ok(StartOutcome {
-            process_id,
+            process_id: started.process_id,
             program: program.clone(),
+            toolchain_left_out: crate::sandbox::toolchain::LeftOutFolder::all(
+                &started.toolchain_left_out,
+            ),
         })
     }
 
@@ -1282,6 +1294,14 @@ impl ProcessCapability for LocalProcess {
             summary.push('\n');
             summary.push_str(&notice);
         }
+        // A declared toolchain folder its sandbox left out, and why: the
+        // program's own error would not say.
+        let toolchain_left_out =
+            crate::sandbox::toolchain::LeftOutFolder::all(&supervised.toolchain_left_out);
+        if let Some(notice) = crate::sandbox::toolchain::left_out_notice(&toolchain_left_out) {
+            summary.push('\n');
+            summary.push_str(&notice);
+        }
         if truncated {
             summary.push_str(&format!(
                 "\n(output truncated: {out_total} bytes stdout and {err_total} bytes stderr \
@@ -1300,6 +1320,7 @@ impl ProcessCapability for LocalProcess {
             stderr: supervised.stderr,
             protected_paths: supervised.protected_paths,
             limit_reached: supervised.limit_reached,
+            toolchain_left_out,
         };
         match stopped {
             None => Ok(outcome),

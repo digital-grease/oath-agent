@@ -2005,6 +2005,16 @@ impl Lab {
         toolchain: Option<&Arc<Toolchain>>,
         script: &str,
     ) -> Shell {
+        Shell::from(self.toolchain_exec(home, toolchain, script))
+    }
+
+    /// As [`Self::toolchain_sh`], its whole outcome.
+    fn toolchain_exec(
+        &self,
+        home: &std::path::Path,
+        toolchain: Option<&Arc<Toolchain>>,
+        script: &str,
+    ) -> ExecOutcome {
         let supervisor = ProcessSupervisor::new(
             Arc::new(bubblewrap()),
             self.world.writer.clone(),
@@ -2021,7 +2031,7 @@ impl Lab {
             self.broker(FULL),
             Arc::new(supervisor),
         );
-        let outcome = runtime()
+        runtime()
             .block_on(process.exec(
                 &self.context(),
                 &ExecRequest {
@@ -2031,8 +2041,46 @@ impl Lab {
                     timeout_ms: Some(30_000),
                 },
             ))
-            .expect("exec");
-        Shell::from(outcome)
+            .expect("exec")
+    }
+
+    /// Start `script` as a background process whose sandbox binds
+    /// `toolchain`, as `process.start` does.
+    fn toolchain_start(
+        &self,
+        home: &std::path::Path,
+        toolchain: &Arc<Toolchain>,
+        script: &str,
+    ) -> oath_execution::capability::process::StartOutcome {
+        let supervisor = ProcessSupervisor::new(
+            Arc::new(bubblewrap()),
+            self.world.writer.clone(),
+            self.world.clock.clone(),
+            Arc::clone(&self.artifacts),
+        )
+        .with_reserved(self.reserved_for(home))
+        .with_toolchain(Arc::clone(toolchain));
+        let mut grants = FULL.to_vec();
+        grants.push("process.spawn_background");
+        let process = LocalProcess::new(
+            WorkspaceRoot::open(&self.workspace).unwrap(),
+            self.broker(&grants),
+            Arc::new(supervisor),
+        );
+        let authorization = process
+            .authorize_start(&self.context(), &Default::default())
+            .expect("authorized");
+        runtime()
+            .block_on(process.start_authorized(
+                authorization,
+                &oath_execution::capability::process::StartRequest {
+                    elevation: Default::default(),
+                    argv: ["sh", "-c", script].map(str::to_owned).to_vec(),
+                    cwd: None,
+                },
+                &mut oath_execution::capability::dispatch::Unjournaled,
+            ))
+            .expect("start")
     }
 }
 
@@ -2272,12 +2320,44 @@ fn a_declared_home_a_folder_holding_it_or_a_link_to_etc_is_refused_and_nothing_b
     );
     assert_eq!(toolchain.refused().len(), 3, "{:?}", toolchain.refused());
     assert!(toolchain.is_empty());
-    let shell = lab.toolchain_sh(
+    let outcome = lab.toolchain_exec(
         &home,
         Some(&toolchain),
         "ls -A /home/agent; ls /home/agent/etc-link/; echo DONE",
     );
-    assert_eq!(shell.out, "DONE\n");
+    // Its result names each folder left out and why, since what the
+    // program says when its toolchain is missing would not.
+    let left_out: Vec<&str> = outcome
+        .toolchain_left_out
+        .iter()
+        .map(|left| left.folder.as_str())
+        .collect();
+    assert_eq!(
+        left_out,
+        [
+            home.to_str().unwrap(),
+            home.parent().unwrap().to_str().unwrap(),
+            "~/etc-link"
+        ]
+    );
+    for (folder, why) in toolchain.refused() {
+        assert!(
+            outcome.summary.contains(&format!(
+                "the toolchain folder {folder} the person declares is not in this sandbox: {why}"
+            )),
+            "{}",
+            outcome.summary
+        );
+    }
+    assert_eq!(Shell::from(outcome).out, "DONE\n");
+    // A background process's start says the same.
+    let started = lab.toolchain_start(&home, &toolchain, "exit 0");
+    assert_eq!(
+        started.toolchain_left_out.len(),
+        3,
+        "{:?}",
+        started.toolchain_left_out
+    );
 }
 
 #[test]

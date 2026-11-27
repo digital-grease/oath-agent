@@ -49,6 +49,7 @@ every folder's path a short digest, the home `~`, and no credential.
 | `executable_replaced` | nothing yet: the oath on disk is not the one the daemon runs | `oath daemon restart` |
 | `configuration_changed` | nothing yet: a file changed since the daemon started | `oath daemon restart`, after `oath config validate` |
 | `build_cache_size` | nothing: how much the build cache holds | `oath sandbox cache clear` |
+| `toolchain_folder_unbound` | a build that needs a toolchain folder you declared: no sandbox binds it, for the reason given | change it in `[sandbox] toolchains` as the reason says, or declare the folders within it a build needs |
 
 The store's findings (a turn left running, an operation whose outcome is
 unknown, an artifact missing or corrupt, a gap in the history, and the

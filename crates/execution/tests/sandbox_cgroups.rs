@@ -544,7 +544,8 @@ fn a_sandbox_at_its_memory_bound_is_ended_whole_and_recorded_failed_with_memory(
             .block_on(
                 supervisor.start(lab.launch(&context, &format!("exec sleep {neighbour_mark}"))),
             )
-            .unwrap();
+            .unwrap()
+            .process_id;
         (supervisor, runtime, id)
     };
     assert!(within_twenty_seconds(
@@ -654,7 +655,8 @@ for _ in range(64):
 '";
     let process_id = runtime
         .block_on(supervisor.start(lab.launch(&context, script)))
-        .unwrap();
+        .unwrap()
+        .process_id;
     let report = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -698,7 +700,8 @@ fn a_stop_ends_every_process_of_a_sandbox_at_once_and_removes_its_cgroup() {
         format!("trap '' TERM; setsid sleep {mark} & (sleep {mark} &); sleep {mark} & wait");
     let process_id = runtime
         .block_on(supervisor.start(lab.launch(&context, &script)))
-        .unwrap();
+        .unwrap()
+        .process_id;
     assert!(within_twenty_seconds(|| sleeping(&mark).len() == 3));
     let sandbox = lab.process(process_id).sandbox_id;
     let cgroup = cgroup_of(sandbox);
@@ -1162,7 +1165,8 @@ fn several_sandboxes_within_their_own_bounds_are_held_under_the_shared_one_and_t
         .map(|n| {
             let id = runtime
                 .block_on(supervisor.start(lab.launch(&context, script)))
-                .unwrap();
+                .unwrap()
+                .process_id;
             if n < 2 {
                 written(&runtime, &supervisor, &lab, id);
             }
@@ -1227,7 +1231,8 @@ fn tasks_across_sandboxes_are_held_under_the_shared_bound() {
             &context,
             &format!("for i in $(seq 30); do sleep {first} & done; wait"),
         )))
-        .unwrap();
+        .unwrap()
+        .process_id;
     assert!(
         within_twenty_seconds(|| sleeping(&first).len() == 30),
         "the first holds thirty"

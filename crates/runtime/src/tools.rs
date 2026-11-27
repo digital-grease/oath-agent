@@ -2261,11 +2261,18 @@ impl ToolCatalog {
                     .process
                     .start_authorized(authorization, &request, mark)
                     .await?;
-                Ok(Success::text(format!(
+                let mut said = format!(
                     "started {} as {}; read its output with process.read",
                     started.program, started.process_id
-                ))
-                .with_value(&started))
+                );
+                // A declared toolchain folder its sandbox left out, and why.
+                if let Some(notice) =
+                    oath_execution::sandbox::toolchain::left_out_notice(&started.toolchain_left_out)
+                {
+                    said.push('\n');
+                    said.push_str(&notice);
+                }
+                Ok(Success::text(said).with_value(&started))
             }
             PreparedRequest::Control(control) => {
                 let outcome = self

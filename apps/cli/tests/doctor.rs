@@ -1164,3 +1164,45 @@ fn doctor_runs_a_program_from_the_persons_toolchain_and_reports_the_build_cache(
         "{toolchains}"
     );
 }
+
+// As amended 2026-11-26: doctor reports each toolchain folder the person
+// declares that a launch would leave out, `toolchain_folder_unbound`,
+// information, naming the folder as declared and why; a folder a launch binds
+// is not reported, and nothing declared reports nothing.
+#[test]
+fn doctor_reports_a_declared_toolchain_folder_no_sandbox_binds() {
+    let machine = Machine::new();
+    std::fs::create_dir_all(machine.path("home/.cargo/bin")).unwrap();
+    let unbound = |machine: &Machine| -> Vec<serde_json::Value> {
+        let output = machine
+            .with_bus()
+            .args(["doctor", "--environment", "--json"])
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stdout)));
+        report["machine"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["kind"] == "toolchain_folder_unbound")
+            .cloned()
+            .collect()
+    };
+    assert!(unbound(&machine).is_empty(), "nothing declared");
+
+    std::fs::write(
+        machine.path("home/.config/oath/config.toml"),
+        "schema_version = 1\n[sandbox]\ntoolchains = [\"~/.cargo\", \"~/missing\"]\n",
+    )
+    .unwrap();
+    let found = unbound(&machine);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["subject"], "~/missing");
+    assert_eq!(found[0]["weight"], "information");
+    let detail = found[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("no sandbox binds it") && detail.contains("cannot be found"),
+        "{detail}"
+    );
+}

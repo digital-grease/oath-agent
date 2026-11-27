@@ -299,6 +299,32 @@ pub struct Supervised {
     /// The cgroup limit its sandbox reached, as its end records it, which its
     /// result tells the agent.
     pub limit_reached: Option<oath_core::process::LimitReached>,
+    /// Each toolchain folder the person declared that its sandbox did not
+    /// bind, and why, which its result tells the agent, since a program
+    /// from it is then not found, or found without its files.
+    pub toolchain_left_out: Vec<(String, String)>,
+}
+
+/// A process registered with its sandbox prepared, before it runs.
+struct Registered {
+    prepared: crate::sandbox::PreparedSandbox,
+    process_id: ProcessId,
+    sandbox_id: SandboxId,
+    protected: Option<Arc<crate::protected::ProtectedWatch>>,
+    egress: Option<crate::egress::EgressGateway>,
+    /// Each declared toolchain folder its sandbox does not bind, and why.
+    toolchain_left_out: Vec<(String, String)>,
+}
+
+/// A process the supervisor started and keeps
+/// ([`ProcessSupervisor::start`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    /// The registered process.
+    pub process_id: ProcessId,
+    /// Each toolchain folder the person declared that its sandbox did not
+    /// bind, and why, which its result tells the agent.
+    pub toolchain_left_out: Vec<(String, String)>,
 }
 
 impl Supervised {
@@ -380,14 +406,16 @@ impl ProcessSupervisor {
     }
 
     /// What one launch binds of the person's toolchain, its folders walked
-    /// by the secret paths `protection`'s root names, on a blocking thread:
-    /// `None` where the host binds none.
+    /// by the secret paths `protection`'s root names, on a blocking thread,
+    /// and what it leaves out: `None` where the person declared nothing it
+    /// could bind or refuse. A toolchain whose every folder was refused at
+    /// the start binds nothing and still says what it left out.
     async fn place_toolchain(
         &self,
         protection: &crate::protected::Protection,
     ) -> Option<crate::sandbox::toolchain::Placed> {
         let toolchain = Arc::clone(self.toolchain.as_ref()?);
-        if toolchain.is_empty() {
+        if toolchain.is_empty() && toolchain.refused().is_empty() {
             return None;
         }
         let secrets = protection.classification().secrets().rules();
@@ -552,7 +580,14 @@ impl ProcessSupervisor {
         // Boxed: a launch's future is held inside a turn's, polled deep in
         // a debug build's two-megabyte stack ('s note on the stack), and
         // registering grew with the walk's masks.
-        let (prepared, process_id, sandbox_id, protected, egress) = Box::pin(self.register(
+        let Registered {
+            prepared,
+            process_id,
+            sandbox_id,
+            protected,
+            egress,
+            toolchain_left_out,
+        } = Box::pin(self.register(
             context,
             launch.access,
             launch.workspace_root,
@@ -601,7 +636,10 @@ impl ProcessSupervisor {
             .await;
         drop(child);
         self.release(process_id);
-        supervised
+        supervised.map(|supervised| Supervised {
+            toolchain_left_out,
+            ..supervised
+        })
     }
 
     /// End what is left of a process's sandbox and walk its workspace once
@@ -631,7 +669,7 @@ impl ProcessSupervisor {
     /// As [`ProcessSupervisor::run`], and
     /// [`CapabilityError::InvalidArguments`] when the session already has
     /// [`crate::background::MAX_RUNNING_PER_SESSION`] running.
-    pub async fn start(&self, mut launch: Launch<'_>) -> CapabilityResult<ProcessId> {
+    pub async fn start(&self, mut launch: Launch<'_>) -> CapabilityResult<Started> {
         let context = launch.context;
         if self.held.running_in(context.session_id) >= MAX_RUNNING_PER_SESSION {
             return Err(CapabilityError::InvalidArguments {
@@ -641,7 +679,14 @@ impl ProcessSupervisor {
         // Boxed: a launch's future is held inside a turn's, polled deep in
         // a debug build's two-megabyte stack ('s note on the stack), and
         // registering grew with the walk's masks.
-        let (prepared, process_id, sandbox_id, protected, egress) = Box::pin(self.register(
+        let Registered {
+            prepared,
+            process_id,
+            sandbox_id,
+            protected,
+            egress,
+            toolchain_left_out,
+        } = Box::pin(self.register(
             context,
             launch.access,
             launch.workspace_root,
@@ -688,7 +733,10 @@ impl ProcessSupervisor {
             scrubber: launch.elevated.scrubber(),
             egress,
         });
-        Ok(process_id)
+        Ok(Started {
+            process_id,
+            toolchain_left_out,
+        })
     }
 
     /// Launch a process whose standard streams are a channel: a kernel.
@@ -743,7 +791,17 @@ impl ProcessSupervisor {
         // Boxed: a launch's future is held inside a turn's, polled deep in
         // a debug build's two-megabyte stack ('s note on the stack), and
         // registering grew with the walk's masks.
-        let (prepared, process_id, sandbox_id, protected, egress) = Box::pin(self.register(
+        let Registered {
+            prepared,
+            process_id,
+            sandbox_id,
+            protected,
+            egress,
+            // A kernel's or an extension's: no result says it, so the
+            // host's log does, and `oath doctor` reports each folder a
+            // launch would leave out.
+            toolchain_left_out: _,
+        } = Box::pin(self.register(
             context,
             launch.access,
             launch.workspace_root,
@@ -1166,13 +1224,7 @@ impl ProcessSupervisor {
         protection: &crate::protected::Protection,
         elevated: &Elevated,
         toolchain: bool,
-    ) -> CapabilityResult<(
-        crate::sandbox::PreparedSandbox,
-        ProcessId,
-        SandboxId,
-        Option<Arc<crate::protected::ProtectedWatch>>,
-        Option<crate::egress::EgressGateway>,
-    )> {
+    ) -> CapabilityResult<Registered> {
         let git_metadata = std::fs::symlink_metadata(workspace_root.join(".git")).is_ok();
         let mut spec = derive_spec(access, git_metadata, &self.layout);
         // What the process holds of its own: each reference by variable,
@@ -1314,6 +1366,7 @@ impl ProcessSupervisor {
             landlock: self.landlock_step(),
             toolchain: placed
                 .as_ref()
+                .filter(|placed| !placed.is_empty())
                 .map(crate::sandbox::toolchain::Placed::binding),
         };
 
@@ -1412,7 +1465,14 @@ impl ProcessSupervisor {
                 .insert(process_id, Arc::clone(&watch));
             watch
         });
-        Ok((prepared, process_id, sandbox_id, protected, gateway))
+        Ok(Registered {
+            prepared,
+            process_id,
+            sandbox_id,
+            protected,
+            egress: gateway,
+            toolchain_left_out: placed.map(|placed| placed.left_out).unwrap_or_default(),
+        })
     }
 
     /// `spec` with `launch`'s protected paths bound read-only and its
@@ -1597,6 +1657,7 @@ impl ProcessSupervisor {
             stopped,
             protected_paths,
             limit_reached,
+            toolchain_left_out: Vec::new(),
         })
     }
 

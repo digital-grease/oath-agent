@@ -70,20 +70,27 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
         } else {
             None
         };
-        // Each program run with the person's toolchain laid over its
-        // sandbox, judged as a host's start judges it: its folders and `PATH`,
-        // and not its build cache, which a host's start makes and doctor, which
-        // writes nothing, does not.
-        let toolchain = (!args.run.is_empty()).then(|| {
-            let mut toolchain = crate::toolchain_in_effect();
-            toolchain.declaration.cache = false;
-            let reserved = oath_runtime::roots::reserved_on_host(
-                crate::paths::data_dir(cli.data_dir.clone()),
-                crate::accounts::state_root(),
-                toolchain.cache.clone(),
+        // The person's toolchain, judged as a host's start judges it: its
+        // folders and `PATH`, and not its build cache, which a host's start
+        // makes and doctor, which writes nothing, does not. Each folder a
+        // launch would leave out is reported, and each program `--run` names
+        // runs with the rest laid over its sandbox.
+        let mut toolchain = crate::toolchain_in_effect();
+        toolchain.declaration.cache = false;
+        let declared = !toolchain.declaration.is_empty();
+        let reserved = oath_runtime::roots::reserved_on_host(
+            crate::paths::data_dir(cli.data_dir.clone()),
+            crate::accounts::state_root(),
+            toolchain.cache.clone(),
+        );
+        let toolchain = (declared || !args.run.is_empty())
+            .then(|| std::sync::Arc::new(toolchain.judge(&reserved)));
+        let mut found = found;
+        if declared && let Some(toolchain) = &toolchain {
+            found.extend(
+                environment::toolchain_unbound(std::sync::Arc::clone(toolchain), reserved).await,
             );
-            std::sync::Arc::new(toolchain.judge(&reserved))
-        });
+        }
         let mut ran = Vec::new();
         for program in &args.run {
             ran.push((

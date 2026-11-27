@@ -30,11 +30,14 @@
 //! (`~/.rustup` at `/home/agent/.rustup`), so a tool that finds its files
 //! from `HOME` finds them; one outside it at its own path. The spec records
 //! each as a `TOOLCHAIN` mount by its target alone, the declared form's
-//! place inside, never the host path. A folder refused is left out of every
-//! sandbox, the host's log saying why: nothing it would have shown is shown, so
-//! nothing widens (**Judgment**: "refused to sandboxes" read as not bound,
-//! rather than every launch refused, which would leave a person who declared a
-//! folder too large unable to run anything).
+//! place inside, never the host path. A folder refused is left out of every sandbox, the
+//! host's log saying why: nothing it would have shown is shown, so nothing widens
+//! (**Judgment**: "refused to sandboxes" read as not bound, rather than every launch refused,
+//! which would leave a person who declared a folder too large unable to run anything). Since
+//! 2026-11-26 each launch says what it left out ([`Placed::left_out`], the folders refused at
+//! the start among them), and the result of the command or background process it runs tells it
+//! ([`left_out_notice`]), since a program missing its toolchain does not say why; `oath
+//! doctor` reports each as `toolchain_folder_unbound`.
 //!
 //! # Secrets within one
 //!
@@ -46,9 +49,10 @@
 //! of thousands of files is walked once per host and the walk kept, walked
 //! again when any directory it listed has another change time, since an
 //! entry's creation, removal or rename changes its directory's
-//! (**Provisional**); bounded as the host's walks are, 200,000 entries and
-//! 60 seconds, a folder past its bound refused with the reason, the person
-//! narrowing it by declaring its subfolders. A failed walk is kept too,
+//! (**Provisional**); bounded at 2,000,000 entries and 60 seconds
+//! ([`crate::isolation::walk::Bounds::TOOLCHAIN`], which says why it is
+//! past the host's walks' 200,000), a folder past its bound refused with
+//! the reason, the person narrowing it by declaring its subfolders. A failed walk is kept too,
 //! made again only when the folder's own directory changes, so a folder
 //! too large costs one walk and not one per launch.
 //!
@@ -371,6 +375,51 @@ impl Placed {
     }
 }
 
+/// A toolchain folder a person declared that a sandbox did not bind, and
+/// why, as a command's result tells it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeftOutFolder {
+    /// The folder, as declared.
+    pub folder: String,
+    /// Why it was not bound, in the host's words.
+    pub why: String,
+}
+
+impl LeftOutFolder {
+    /// Each of `left_out`, as `Placed::left_out` holds them.
+    #[must_use]
+    pub fn all(left_out: &[(String, String)]) -> Vec<Self> {
+        left_out
+            .iter()
+            .map(|(folder, why)| Self {
+                folder: folder.clone(),
+                why: why.clone(),
+            })
+            .collect()
+    }
+}
+
+/// What a command's result says of the toolchain folders its sandbox left
+/// out, one line each, or `None` where it left out none: a program from
+/// one is then not found, or found without its files, and the program's
+/// own error would not say why.
+#[must_use]
+pub fn left_out_notice(left_out: &[LeftOutFolder]) -> Option<String> {
+    (!left_out.is_empty()).then(|| {
+        left_out
+            .iter()
+            .map(|left| {
+                format!(
+                    "(the toolchain folder {} the person declares is not in this sandbox: {}; \
+                     a program from it is not found here, or is found without its files)",
+                    left.folder, left.why
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
 /// Where a spec's `TOOLCHAIN` and `BUILD_CACHE` mounts are on the host, by
 /// target, and the cache's variables (a spec names no host path).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -499,8 +548,11 @@ impl Toolchain {
     /// lists the folder.
     #[must_use]
     pub fn place(&self, secrets: &Arc<SecretRules>, reserved: &ReservedDirectories) -> Placed {
+        // A folder refused at the start is left out of every launch, and
+        // each launch says so as it says of the rest.
         let mut placed = Placed {
             cache: self.cache.clone(),
+            left_out: self.refused.clone(),
             ..Placed::default()
         };
         let mut bound = Vec::new();
@@ -600,7 +652,7 @@ impl Toolchain {
         let walked = crate::protected::toolchain_walk(
             &folder.host,
             Arc::clone(secrets),
-            crate::isolation::walk::Bounds::HOST,
+            crate::isolation::walk::Bounds::TOOLCHAIN,
         )
         .map_err(|refusal| (folder_refusal(&refusal), root_stamp));
         let result = walked.clone().map_err(|(why, _)| why);
@@ -1087,6 +1139,50 @@ mod tests {
         assert!(why("~/a-file").contains("not a directory"));
         assert!(why("~/missing").contains("cannot be found"));
         assert!(judged.refused().last().unwrap().1.contains("another"));
+
+        // Every launch says what it leaves out, the folders refused at the
+        // start among them, and a command's result tells each, with why.
+        let placed = judged.place(&built_in(), &home.reserved());
+        assert_eq!(placed.left_out, judged.refused());
+        let notice = left_out_notice(&LeftOutFolder::all(&placed.left_out)).unwrap();
+        assert_eq!(notice.lines().count(), 10, "{notice}");
+        assert!(
+            notice.contains(&format!(
+                "the toolchain folder ~/missing the person declares is not in this sandbox: {}",
+                why("~/missing")
+            )),
+            "{notice}"
+        );
+        assert_eq!(left_out_notice(&[]), None);
+    }
+
+    // A toolchain folder's walk keeps no entry, only its masks and a stamp per
+    // directory, so its bound on entries is past the host's, whose walks keep
+    // every one; its bytes and its time are the host's. A folder past the
+    // host's bound and within its own is walked whole.
+    #[test]
+    fn a_toolchain_folders_walk_lists_more_than_a_hosts_walk_keeps() {
+        use crate::isolation::walk::Bounds;
+        const {
+            assert!(Bounds::TOOLCHAIN.entries >= 10 * Bounds::HOST.entries);
+            assert!(Bounds::TOOLCHAIN.bytes == Bounds::HOST.bytes);
+        }
+        assert_eq!(Bounds::TOOLCHAIN.time, Bounds::HOST.time);
+        let home = Home::new();
+        let root = home.home.join(".rustup");
+        for n in 0..8 {
+            std::fs::write(root.join(format!("f{n}")), b"").unwrap();
+        }
+        let host = Bounds {
+            entries: 4,
+            ..Bounds::HOST
+        };
+        let toolchain = Bounds {
+            entries: 40,
+            ..Bounds::TOOLCHAIN
+        };
+        assert!(crate::protected::toolchain_walk(&root, built_in(), host).is_err());
+        assert!(crate::protected::toolchain_walk(&root, built_in(), toolchain).is_ok());
     }
 
     // Each `PATH` entry is mapped as its folder is, and one in a folder refused

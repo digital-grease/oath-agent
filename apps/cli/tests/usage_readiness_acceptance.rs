@@ -978,6 +978,7 @@ fn the_guide_covers_each_subject_every_machine_finding_and_every_provider_class(
         FindingKind::ExecutableReplaced,
         FindingKind::ConfigurationChanged,
         FindingKind::BuildCacheSize,
+        FindingKind::ToolchainFolderUnbound,
     ] {
         assert_eq!(
             row(finding.label()),

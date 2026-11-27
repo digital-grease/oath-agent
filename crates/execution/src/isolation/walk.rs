@@ -68,6 +68,26 @@ impl Bounds {
         entries: 200_000,
         time: Duration::from_secs(60),
     };
+
+    /// The bounds of the walk of a person's toolchain folder for its secret
+    /// paths: read-only in every sandbox, walked once per host and kept.
+    ///
+    /// **Provisional**: [`Self::HOST`]'s bytes and time, and 2,000,000
+    /// entries. The walk keeps the paths it masks and one stamp per
+    /// directory, never its entries, so the entries it lists cost time
+    /// alone, which the time bound holds; [`Self::HOST`]'s 200,000 was
+    /// chosen for trees whose every entry a walk keeps. A `~/.rustup` of
+    /// three toolchains with their documentation, a common setup, lists
+    /// 203,529 entries in 4,576 directories and was walked whole in 1.25
+    /// seconds; each toolchain's documentation is nearly 68,000 of them. So
+    /// HOST's bound left such a folder out of every sandbox, and two
+    /// million holds about thirty such toolchains while the time bound
+    /// still stops a slow disk.
+    pub const TOOLCHAIN: Self = Self {
+        bytes: Self::HOST.bytes,
+        entries: 2_000_000,
+        time: Self::HOST.time,
+    };
 }
 
 /// Why a walk stopped before it was whole.

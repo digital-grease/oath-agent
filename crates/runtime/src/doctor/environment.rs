@@ -347,6 +347,52 @@ pub fn build_cache_size(dir: &Path) -> Option<EnvironmentFinding> {
     ))
 }
 
+/// Each toolchain folder the person declares that a launch would leave
+/// out, `toolchain_folder_unbound`, information: `toolchain` judged as a host's
+/// start judges it, against `reserved`, and placed as a launch places it, each
+/// folder walked for its secret paths by the built-in globs, bounded as a
+/// launch's walk is. A program from such a folder is not found in a sandbox, or
+/// found without its files, and what it then says does not say why. Reads only:
+/// a walk lists a folder.
+pub async fn toolchain_unbound(
+    toolchain: std::sync::Arc<oath_execution::sandbox::toolchain::Toolchain>,
+    reserved: oath_execution::reserved::ReservedDirectories,
+) -> Vec<EnvironmentFinding> {
+    let placed = tokio::task::spawn_blocking(move || {
+        toolchain.place(
+            &std::sync::Arc::new(oath_execution::secret_paths::SecretRules::built_in()),
+            &reserved,
+        )
+    })
+    .await;
+    let Ok(placed) = placed else {
+        return vec![EnvironmentFinding::new(
+            FindingKind::ToolchainFolderUnbound,
+            "the person's toolchain",
+            "could not be judged: its walk did not finish".to_owned(),
+            None,
+        )];
+    };
+    placed
+        .left_out
+        .into_iter()
+        .map(|(folder, why)| {
+            EnvironmentFinding::new(
+                FindingKind::ToolchainFolderUnbound,
+                folder,
+                format!(
+                    "no sandbox binds it: {why}; a program from it is not found in a \
+                     sandbox, or found without its files"
+                ),
+                Some(
+                    "change it in `[sandbox] toolchains` in config.toml, as the reason says"
+                        .to_owned(),
+                ),
+            )
+        })
+        .collect()
+}
+
 /// What a trivial sandbox's failure, `detail`, is: its user namespace
 /// refused, by bubblewrap's words or the kernel's settings, the AppArmor
 /// restriction named where it is set; otherwise a sandbox that does not

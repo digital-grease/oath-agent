@@ -231,6 +231,10 @@ pub enum FindingKind {
     /// What the person's build cache holds: its size and entries, which
     /// nothing bounds and `oath sandbox cache clear` empties.
     BuildCacheSize,
+    /// A toolchain folder the person declares that no sandbox binds, and
+    /// why: a program from it is not found in a sandbox, or found without
+    /// its files.
+    ToolchainFolderUnbound,
 }
 
 impl FindingKind {
@@ -293,6 +297,7 @@ impl FindingKind {
             Self::ExecutableReplaced => "executable_replaced",
             Self::ConfigurationChanged => "configuration_changed",
             Self::BuildCacheSize => "build_cache_size",
+            Self::ToolchainFolderUnbound => "toolchain_folder_unbound",
         }
     }
 
@@ -332,7 +337,9 @@ impl FindingKind {
     /// keyring out of reach, whose keys go to protected files, a deployment its
     /// listing could not be had from, and a serving daemon's replaced
     /// executable or changed configuration, which a restart applies; and what
-    /// the build cache holds, the person's to clear.
+    /// the build cache holds, the person's to clear, and a toolchain folder no
+    /// sandbox binds, which only the builds that need it miss, as only Python
+    /// needs `uv`.
     #[must_use]
     pub const fn weight(self, strict: bool) -> Weight {
         match self {
@@ -361,7 +368,8 @@ impl FindingKind {
             | Self::DeploymentUnreachable
             | Self::ExecutableReplaced
             | Self::ConfigurationChanged
-            | Self::BuildCacheSize => Weight::Information,
+            | Self::BuildCacheSize
+            | Self::ToolchainFolderUnbound => Weight::Information,
             _ => Weight::Defect,
         }
     }
