@@ -3,11 +3,53 @@
 An agent for long, tool-using work on your own machine: coding, research
 and automation, with the model of your choice.
 
-oath works in a folder you choose, from your terminal or your editor.
-Every command it runs is sandboxed, every step it takes is recorded, and
-what it does to your files can be undone. The model is replaceable:
-Anthropic, OpenAI with an API key or a ChatGPT plan, or any
-OpenAI-compatible server, a local one included.
+## How oath is different
+
+An agent harness is usually a loop around a model's conversation. oath is
+built the other way round: a runtime that owns the state, the authority,
+the memory and the tools, with the model as a replaceable part that does
+the reasoning. A good deal follows from that.
+
+- **The record is the state, not the chat.** Every step is an event in a
+  ledger on your machine, and the conversation you see is rebuilt from it.
+  Each call's context is compiled from those records to a budget, with a
+  reason for everything it keeps or leaves out. A long session is condensed
+  into checkpoints assembled from its records rather than summarized by a
+  model, so nothing is lost, and `oath context` shows why the model saw what
+  it saw.
+- **Any model, and none of them holds your session.** Nothing depends on a
+  provider keeping the conversation. A task moves to another model when one
+  fails, and runs on a local server as it does on a cloud one: Anthropic,
+  OpenAI with a key or a ChatGPT plan, or anything that speaks Chat
+  Completions.
+- **Authority comes from grants, never from text.** A repository's files, a
+  skill, an MCP server's tool descriptions and the model's own words can ask
+  for anything, but none of them can grant it. What an agent may do comes
+  only from grants and policy you hold, and a child agent never gets more
+  than its parent. Text planted in a repository can steer what the agent
+  tries, never what it is allowed to do.
+- **Sandboxed always, and closed when it cannot be.** Every process the
+  agent starts, its Python code and MCP servers included, runs in a sandbox
+  under the same checks. Approving a call never turns the sandbox off.
+  A credential stays outside it, swapped in at a gateway for the
+  destinations it belongs to, unless you hand it to a process yourself. A
+  machine that cannot build the sandbox runs nothing.
+- **Crash-safe without guessing.** Each effect is marked just before it
+  leaves the host, so after a crash oath knows what did not happen, what it
+  can confirm did, and what it cannot know. It never repeats that last kind
+  on a guess; it asks you. This is tested by killing the real binary at
+  named points.
+- **Changes you review and take back.** Agents working in parallel write
+  only in overlays of their own, and their work reaches your folder as a
+  change set that a verifier agent passed and you approved. The agent's own
+  edits are undone together with the conversation that made them.
+- **It learns only what you accept.** What an agent infers about you or a
+  project stays a proposal until it is curated, and each memory keeps where
+  it came from. A change oath proposes to how it runs, to a profile or the
+  harness policy, is measured against a corpus of cases and waits for you to
+  adopt it.
+
+## Quick start
 
 ```sh
 just install                # oath into ~/.local/bin, then a check of what this machine lacks
