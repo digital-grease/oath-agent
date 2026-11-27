@@ -211,7 +211,22 @@ pub enum Behaviour {
     /// effort `xhigh` or `max` is refused as Anthropic refuses an effort a
     /// model lacks (there); on Chat Completions it is a capable deployment.
     TakesNoneAboveHigh,
+    /// As a capable deployment whose model turns thinking off its own way,
+    /// as Claude Sonnet 5.5 does: on the Messages API `thinking` `disabled` is
+    /// refused in the words Anthropic refuses it with, naming `between_tools`;
+    /// `between_tools` is answered, but refused with any other field in
+    /// `thinking` or at the effort `xhigh` or `max`. On another wire it is a
+    /// capable deployment.
+    StopsThinkingBetweenTools,
 }
+
+/// What Claude Sonnet 5.5 answers `thinking` `disabled` with, as
+/// Anthropic's migration guide quotes it and the live check of 2026-11-27
+/// was answered.
+pub const BETWEEN_TOOLS_REFUSAL: &str = "To turn thinking off on this model, send \"thinking\": \
+     {\"type\": \"between_tools\"} instead of {\"type\": \"disabled\"}. The model does not \
+     think before responding. The short updates it writes between tool calls come back as \
+     thinking blocks.";
 
 /// The encrypted reasoning a capable Responses stand-in gives with a call
 /// asked at a level above `OFF`: what it takes back, unchanged, right before
@@ -569,6 +584,42 @@ impl Server {
                                 _ => (200, answer(wire, &body)),
                             }
                         }
+                        Behaviour::StopsThinkingBetweenTools if wire.format() == Wire::Messages => {
+                            let effort = body
+                                .pointer("/output_config/effort")
+                                .and_then(Value::as_str);
+                            match body.pointer("/thinking/type").and_then(Value::as_str) {
+                                Some("disabled") => (400, messages_error(BETWEEN_TOOLS_REFUSAL)),
+                                Some("between_tools")
+                                    if body["thinking"]
+                                        .as_object()
+                                        .is_some_and(|thinking| thinking.len() > 1) =>
+                                {
+                                    (
+                                        400,
+                                        messages_error(
+                                            "thinking: no other field is permitted with type \
+                                             'between_tools'",
+                                        ),
+                                    )
+                                }
+                                Some("between_tools")
+                                    if matches!(effort, Some("xhigh" | "max")) =>
+                                {
+                                    (
+                                        400,
+                                        messages_error(&format!(
+                                            "output_config.effort '{}' is not supported when thinking \
+                                         is disabled on this model. Use effort 'high' or below, or \
+                                         enable thinking.",
+                                            effort.unwrap_or_default()
+                                        )),
+                                    )
+                                }
+                                _ => (200, answer(wire, &body)),
+                            }
+                        }
+                        Behaviour::StopsThinkingBetweenTools => (200, answer(wire, &body)),
                         Behaviour::TakesNoneAboveHigh => {
                             match body.pointer("/reasoning/effort").and_then(Value::as_str) {
                                 Some(effort @ ("xhigh" | "max")) => (

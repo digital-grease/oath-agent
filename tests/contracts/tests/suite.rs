@@ -341,6 +341,52 @@ async fn a_messages_model_is_found_with_the_levels_it_has() {
     }
 }
 
+// A model on the Messages API that refuses `thinking` `disabled`, naming
+// `between_tools` as its way to turn thinking off, as Claude Sonnet 5.5 was
+// found, is sent `between_tools` instead, with no effort and no other field,
+// and is found with `OFF` and every level above it, verified, no check failing;
+// its adapter turns thinking off so from then on, `disabled` sent once.
+#[tokio::test]
+async fn a_messages_model_that_turns_thinking_off_between_tools_is_found_with_off() {
+    let server = Server::start(Wire::Messages, Behaviour::StopsThinkingBetweenTools).await;
+    let report = probe::run(probing(Wire::Messages, &server.url).as_ref(), false)
+        .await
+        .unwrap();
+    let reasoning = finding(&report.findings, capability::REASONING);
+    let has = json!(["OFF", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]);
+    assert_eq!(reasoning.discovered, has);
+    assert_eq!(reasoning.verified, Some(has));
+    let failed: Vec<&str> = report
+        .checks
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    let requests = server.requests();
+    let off: Vec<&Value> = requests
+        .iter()
+        .filter_map(|received| received.body.get("thinking"))
+        .filter(|thinking| thinking["type"] != "adaptive")
+        .collect();
+    assert_eq!(
+        off,
+        [
+            &json!({ "type": "disabled" }),
+            &json!({ "type": "between_tools" }),
+            &json!({ "type": "between_tools" }),
+        ],
+        "each reasoning.off check turned thinking off, its way after the first refusal"
+    );
+    assert!(
+        requests
+            .iter()
+            .filter(|r| r.body.pointer("/thinking/type") == Some(&json!("between_tools")))
+            .all(|r| r.body.pointer("/output_config/effort").is_none()),
+        "between_tools goes with no effort"
+    );
+}
+
 // On a key's and a plan's Responses API a reasoning model's state is carried
 // back with its call, and the probe says so; the stand-in answers that call
 // only where the reasoning it gave comes back unchanged, right before its call,

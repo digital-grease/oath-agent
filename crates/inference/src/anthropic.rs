@@ -141,6 +141,22 @@ pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// rather than the call refused (there).
 const DROP_BLOCK: &str = "drop_block";
 
+/// What the refusal of thinking turned off as `disabled` says where its
+/// model turns thinking off as `between_tools`.
+///
+/// **Provisional**: read from Claude Sonnet 5.5's refusal, `To turn thinking
+/// off on this model, send "thinking": {"type": "between_tools"} instead of
+/// {"type": "disabled"}.`, as Anthropic's migration guide quotes it. A refusal
+/// worded otherwise is classed as any other invalid request, and the model is
+/// found without `OFF`, as before.
+const BETWEEN_TOOLS_NAMED: &str = "\"between_tools\"";
+
+/// Whether `error` is the refusal of `disabled` that names `between_tools`
+/// as its model's way to turn thinking off, as [`error_from`] classes it.
+fn names_its_off(error: &ProviderError) -> bool {
+    error.class == ErrorClass::UnsupportedParameter
+}
+
 /// A call's body, rendered, and what it says of thinking carried.
 struct Rendering {
     body: Value,
@@ -162,6 +178,21 @@ struct Rendering {
     /// Whether its request keeps reasoning and its server refused the
     /// state, so it carries none.
     refused: bool,
+    /// Whether it turns thinking off as `disabled`: what a server that
+    /// turns it off as `between_tools` refuses, saying so, and the call is
+    /// then sent again so.
+    disabled: bool,
+}
+
+/// How a request turns thinking off: `disabled`, the Messages API's own, or
+/// `between_tools`, which a model that refuses `disabled` may name as its way
+/// instead, Claude Sonnet 5.5 the first. Under `between_tools` the model does
+/// no thinking before it answers, and the short notes it writes between its
+/// calls come back as thinking blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Off {
+    Disabled,
+    BetweenTools,
 }
 
 impl Rendering {
@@ -354,6 +385,10 @@ pub struct AnthropicAdapter {
     /// Whether its server refused a call for the thinking it carried, so it
     /// carries none for the rest of its life.
     refuses_state: AtomicBool,
+    /// Whether its server refused thinking turned off as `disabled`, naming
+    /// `between_tools`, and answered that: it turns thinking off so for the
+    /// rest of its life.
+    off_between_tools: AtomicBool,
 }
 
 impl std::fmt::Debug for AnthropicAdapter {
@@ -380,6 +415,7 @@ impl AnthropicAdapter {
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
             refuses_state: AtomicBool::new(false),
+            off_between_tools: AtomicBool::new(false),
         }
     }
 
@@ -414,8 +450,13 @@ impl AnthropicAdapter {
         // Prepared on the calling thread: a caller of this is not on the
         // async executor, where the adapter's own calls prepare off it.
         let prepared = crate::scale::prepare_here(request, self.image_target(request));
-        self.render_with(request, Images::Sent(&prepared), self.stateful())
-            .map(|rendering| (rendering.body, rendering.names))
+        self.render_with(
+            request,
+            Images::Sent(&prepared),
+            self.stateful(),
+            self.off(),
+        )
+        .map(|rendering| (rendering.body, rendering.names))
     }
 
     /// Whether this adapter sends pairs with thinking on, and keeps and
@@ -434,6 +475,25 @@ impl AnthropicAdapter {
         }
     }
 
+    /// How this adapter turns thinking off: `between_tools` once its server
+    /// took that in place of `disabled`, and `disabled` until then.
+    fn off(&self) -> Off {
+        if self.off_between_tools.load(Ordering::Relaxed) {
+            Off::BetweenTools
+        } else {
+            Off::Disabled
+        }
+    }
+
+    /// Where a call refused for `disabled` was answered sent again with
+    /// `between_tools`, that is how its server turns thinking off, and every
+    /// later call turns it off so (there).
+    fn turned_off_between_tools<T>(&self, answered: &Result<T, ProviderError>) {
+        if answered.is_ok() {
+            self.off_between_tools.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// What `request`'s images are scaled to: the model's native edge, and
     /// past [`MANY_IMAGES`] images [`MANY_IMAGES_SIDE`], counting every
     /// image block the request carries, resent ones included, as the
@@ -448,12 +508,14 @@ impl AnthropicAdapter {
     /// As [`Self::render`], its images written as their call prepared them
     /// or, to be measured, left empty, and its pairs and thinking as its
     /// server takes them: `stateful` unless the server refused them once,
-    /// or the call is sent again without them.
+    /// or the call is sent again without them, and thinking turned off as `off`
+    /// says (there).
     fn render_with(
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
         stateful: bool,
+        off: Off,
     ) -> Result<Rendering, ProviderError> {
         let constraints = &self.deployment.constraints;
         // A turn's calls go as the API's own `tool_use` and `tool_result`
@@ -656,10 +718,13 @@ impl AnthropicAdapter {
         // A provider-native control, never an instruction. Each level above
         // `OFF` is the effort of its name with adaptive thinking, which a model
         // reasons under only where it is asked for. `OFF` is thinking turned
-        // off for a model that reasons unless told not to, which a model that
-        // always reasons refuses, and the probe then records it absent; to a
-        // request that says nothing of reasoning it sends no setting, so a
-        // probe's other checks are answered by such a model too.
+        // off for a model that reasons unless told not to, as `disabled`, or as
+        // `between_tools` where its server refused `disabled` naming that
+        // (there), with no effort, so the model's own default, and no other
+        // field, which `between_tools` refuses. A model that always reasons
+        // refuses both, and the probe then records `OFF` absent; to a request
+        // that says nothing of reasoning it sends no setting, so a probe's
+        // other checks are answered by such a model too.
         let effort = match request.reasoning {
             ReasoningIntensity::Off if !request.reasons_by_default => Some(None),
             ReasoningIntensity::Off => None,
@@ -678,7 +743,12 @@ impl AnthropicAdapter {
             }
         };
         match effort {
-            None => body["thinking"] = json!({ "type": "disabled" }),
+            None => {
+                body["thinking"] = match off {
+                    Off::Disabled => json!({ "type": "disabled" }),
+                    Off::BetweenTools => json!({ "type": "between_tools" }),
+                };
+            }
             Some(None) => {}
             Some(Some(effort)) => {
                 let mut thinking = json!({ "type": "adaptive" });
@@ -718,6 +788,7 @@ impl AnthropicAdapter {
             // A request keeping reasoning is rendered without it only once
             // its server refused it.
             refused: request.keeps_reasoning && thinks && !stateful,
+            disabled: effort.is_none() && off == Off::Disabled,
         })
     }
 
@@ -764,13 +835,26 @@ impl AnthropicAdapter {
     async fn send(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
         let prepared =
             crate::scale::prepare_off_executor(request, self.image_target(request)).await?;
-        let rendering = self.render_with(request, Images::Sent(&prepared), self.stateful())?;
-        if !rendering.uses_state() {
+        let (stateful, off) = (self.stateful(), self.off());
+        let rendering = self.render_with(request, Images::Sent(&prepared), stateful, off)?;
+        let (disabled, uses_state) = (rendering.disabled, rendering.uses_state());
+        if !disabled && !uses_state {
             return self.post(request, rendering).await;
         }
         match self.post(request, rendering).await {
-            Err(error) if refused_as_asked(&error) => {
-                let bare = self.render_with(request, Images::Sent(&prepared), false)?;
+            Err(error) if disabled && names_its_off(&error) => {
+                let between = self.render_with(
+                    request,
+                    Images::Sent(&prepared),
+                    stateful,
+                    Off::BetweenTools,
+                )?;
+                let answered = self.post(request, between).await;
+                self.turned_off_between_tools(&answered);
+                answered
+            }
+            Err(error) if uses_state && refused_as_asked(&error) => {
+                let bare = self.render_with(request, Images::Sent(&prepared), false, off)?;
                 let answered = self.post(request, bare).await;
                 self.refused_state(&answered);
                 answered
@@ -1658,6 +1742,12 @@ fn error_from(
         {
             ErrorClass::ContextOverflow
         }
+        // A model that turns thinking off its own way refuses `disabled`
+        // naming that way, `between_tools`, and only the words say so: the
+        // adapter sends the call again so. The refusal of `between_tools`
+        // itself names it as `thinking.type.between_tools`, unquoted, and is
+        // not this.
+        (400, _) if message.contains(BETWEEN_TOOLS_NAMED) => ErrorClass::UnsupportedParameter,
         (400, _) => ErrorClass::InvalidRequest,
         (401, _) => ErrorClass::Authentication,
         (402 | 403, _) => ErrorClass::Authorization,
@@ -1719,7 +1809,7 @@ impl ProviderAdapter for AnthropicAdapter {
 
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
         // Carried thinking by its blocks' bytes, as each state counts itself.
-        let rendering = self.render_with(request, Images::Measured, self.stateful())?;
+        let rendering = self.render_with(request, Images::Measured, self.stateful(), self.off())?;
         Ok(measured(
             request,
             &rendering.body,
@@ -1760,15 +1850,24 @@ impl ProviderAdapter for AnthropicAdapter {
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
         let prepared =
             crate::scale::prepare_off_executor(&request, self.image_target(&request)).await?;
-        let rendering = self.render_with(&request, Images::Sent(&prepared), self.stateful())?;
-        if !rendering.uses_state() {
+        let (stateful, off) = (self.stateful(), self.off());
+        let rendering = self.render_with(&request, Images::Sent(&prepared), stateful, off)?;
+        let (disabled, uses_state) = (rendering.disabled, rendering.uses_state());
+        if !disabled && !uses_state {
             return self.open(request, rendering).await;
         }
         // Refused before it streams anything, so sent again whole.
         let again = request.clone();
         match self.open(request, rendering).await {
-            Err(error) if refused_as_asked(&error) => {
-                let bare = self.render_with(&again, Images::Sent(&prepared), false)?;
+            Err(error) if disabled && names_its_off(&error) => {
+                let between =
+                    self.render_with(&again, Images::Sent(&prepared), stateful, Off::BetweenTools)?;
+                let answered = self.open(again, between).await;
+                self.turned_off_between_tools(&answered);
+                answered
+            }
+            Err(error) if uses_state && refused_as_asked(&error) => {
+                let bare = self.render_with(&again, Images::Sent(&prepared), false, off)?;
                 let answered = self.open(again, bare).await;
                 self.refused_state(&answered);
                 answered

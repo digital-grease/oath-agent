@@ -122,7 +122,9 @@ asked for the nearest level the model has. oath asks Anthropic's Messages
 API every level but `minimal`, each with adaptive thinking at the effort of
 its name, `xhigh` and `max` among them; a Claude model that always thinks
 refuses `off`, and a session asking for `off` is asked for the least level
-it has. oath asks a compatible server for none above `high`. A deployment
+it has. A Claude model that turns thinking off its own way, as Claude
+Sonnet 5.5 does, names that way when it refuses oath's, and oath turns
+thinking off that way from then on. oath asks a compatible server for none above `high`. A deployment
 probed before oath sent `xhigh` and `max` is asked for `high` in their
 place until it is probed again.
 

@@ -369,6 +369,151 @@ async fn off_disables_thinking_through_the_provider_control() {
     assert!(sent.body.get("output_config").is_none());
 }
 
+/// What Claude Sonnet 5.5 refused `thinking` `disabled`, as Anthropic's
+/// migration guide quotes it.
+const BETWEEN_TOOLS_REFUSAL: &str = "To turn thinking off on this model, send \"thinking\": \
+     {\"type\": \"between_tools\"} instead of {\"type\": \"disabled\"}. The model does not think \
+     before responding. The short updates it writes between tool calls come back as thinking \
+     blocks.";
+
+/// A request at `OFF` to a model that reasons unless told not to.
+fn off() -> oath_inference::contract::InferenceRequest {
+    let mut off = request().reasoning_by_default(true);
+    off.reasoning = ReasoningIntensity::Off;
+    off
+}
+
+/// A server that refuses `disabled` as `refusal` says, and `between_tools`
+/// as `between` says where it refuses that too.
+async fn turning_off(refusal: &'static str, between: Option<&'static str>) -> support::Server {
+    support::Server::answering(
+        move |body| match body.pointer("/thinking/type").and_then(Value::as_str) {
+            Some("disabled") => Reply::error(400, "invalid_request_error", refusal),
+            Some("between_tools") if let Some(refused) = between => {
+                Reply::error(400, "invalid_request_error", refused)
+            }
+            _ => Reply::ok(answer(json!([said("done")]), "end_turn")),
+        },
+        "/v1/messages",
+    )
+    .await
+}
+
+// A server that refuses thinking turned off as `disabled`, naming
+// `between_tools` as its model's way, as Claude Sonnet 5.5's did, is sent the
+// call again with `between_tools`, no effort, no other field and no beta; once
+// that is answered the adapter turns thinking off so and never sends `disabled`
+// again, a level above `OFF` still adaptive.
+#[tokio::test]
+async fn off_refused_as_disabled_naming_between_tools_is_sent_so_and_so_after() {
+    let server = turning_off(BETWEEN_TOOLS_REFUSAL, None).await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    assert_eq!(adapter.invoke(off()).await.unwrap().text(), "done");
+    assert_eq!(adapter.invoke(off()).await.unwrap().text(), "done");
+    let thinking: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|sent| sent.body["thinking"].clone())
+        .collect();
+    assert_eq!(
+        thinking,
+        vec![
+            json!({ "type": "disabled" }),
+            json!({ "type": "between_tools" }),
+            json!({ "type": "between_tools" }),
+        ],
+        "refused once, then turned off its way alone"
+    );
+    for sent in server.requests() {
+        assert!(sent.body.get("output_config").is_none(), "{}", sent.body);
+        assert!(!sent.headers.contains_key("anthropic-beta"));
+    }
+    let mut high = request();
+    high.reasoning = ReasoningIntensity::High;
+    adapter.invoke(high).await.unwrap();
+    assert_eq!(
+        server.requests()[3].body["thinking"],
+        json!({ "type": "adaptive" })
+    );
+}
+
+// A refusal of `disabled` that names no other way, as a model that always
+// thinks refuses it, is the call's answer: nothing is sent again, and the
+// adapter goes on sending `disabled`.
+#[tokio::test]
+async fn off_refused_as_disabled_naming_no_other_way_is_refused_once() {
+    let server = turning_off(
+        "thinking.type: 'disabled' is not supported for this model",
+        None,
+    )
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let refused = adapter.invoke(off()).await.unwrap_err();
+    assert_eq!(refused.class, ErrorClass::InvalidRequest);
+    assert_eq!(server.requests().len(), 1, "never sent again");
+    adapter.invoke(off()).await.unwrap_err();
+    assert_eq!(
+        server.requests()[1].body["thinking"],
+        json!({ "type": "disabled" })
+    );
+}
+
+// Where `between_tools` is refused too, the call is refused as its second
+// sending was, an invalid request, since that refusal names `between_tools`
+// only unquoted, as `thinking.type.between_tools`; and the adapter, never
+// answered so, goes on sending `disabled`.
+#[tokio::test]
+async fn off_refused_both_ways_is_refused_as_the_second_was_and_learns_nothing() {
+    let server = turning_off(
+        BETWEEN_TOOLS_REFUSAL,
+        Some("\"thinking.type.between_tools\" is not supported for this model."),
+    )
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let refused = adapter.invoke(off()).await.unwrap_err();
+    assert_eq!(refused.class, ErrorClass::InvalidRequest);
+    assert!(refused.message.contains("thinking.type.between_tools"));
+    assert_eq!(server.requests().len(), 2);
+    adapter.invoke(off()).await.unwrap_err();
+    assert_eq!(
+        server.requests()[2].body["thinking"],
+        json!({ "type": "disabled" })
+    );
+}
+
+// A streamed call is refused before it streams anything, so it is sent again
+// whole with `between_tools`, and the adapter learns as an unstreamed call's
+// does.
+#[tokio::test]
+async fn a_streamed_off_refused_as_disabled_naming_between_tools_is_sent_again_so() {
+    use futures_util::StreamExt as _;
+    let server = turning_off(BETWEEN_TOOLS_REFUSAL, None).await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    for _ in 0..2 {
+        let mut stream = adapter.stream(off()).await.unwrap();
+        let mut answered = None;
+        while let Some(event) = stream.next().await {
+            if let StreamEvent::Completed(result) = event.unwrap() {
+                answered = Some(*result);
+            }
+        }
+        assert_eq!(answered.unwrap().text(), "done");
+    }
+    let thinking: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|sent| sent.body["thinking"].clone())
+        .collect();
+    assert_eq!(
+        thinking,
+        vec![
+            json!({ "type": "disabled" }),
+            json!({ "type": "between_tools" }),
+            json!({ "type": "between_tools" }),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_requested_schema_is_sent_as_the_providers_constraint() {
     let schema = json!({
