@@ -346,20 +346,21 @@ impl AnthropicAdapter {
         }
 
         let mut output_config = serde_json::Map::new();
-        match request.reasoning {
-            // A provider-native control, never an instruction.
-            ReasoningIntensity::Off => {
-                body["thinking"] = json!({ "type": "disabled" });
-            }
-            ReasoningIntensity::Low => {
-                output_config.insert("effort".into(), json!("low"));
-            }
-            ReasoningIntensity::Medium => {
-                output_config.insert("effort".into(), json!("medium"));
-            }
-            ReasoningIntensity::High => {
-                output_config.insert("effort".into(), json!("high"));
-            }
+        // A provider-native control, never an instruction. Each level above
+        // `OFF` is the effort of its name with adaptive thinking, which a model
+        // reasons under only where it is asked for. `OFF` is thinking turned
+        // off for a model that reasons unless told not to, which a model that
+        // always reasons refuses, and the probe then records it absent; to a
+        // request that says nothing of reasoning it sends no setting, so a
+        // probe's other checks are answered by such a model too.
+        let effort = match request.reasoning {
+            ReasoningIntensity::Off if !request.reasons_by_default => Some(None),
+            ReasoningIntensity::Off => None,
+            ReasoningIntensity::Low => Some(Some("low")),
+            ReasoningIntensity::Medium => Some(Some("medium")),
+            ReasoningIntensity::High => Some(Some("high")),
+            ReasoningIntensity::Xhigh => Some(Some("xhigh")),
+            ReasoningIntensity::Max => Some(Some("max")),
             other => {
                 // An unsupported level is not silently mapped to a nearby one.
                 // The deployment should not have advertised it.
@@ -367,6 +368,14 @@ impl AnthropicAdapter {
                     ErrorClass::UnsupportedParameter,
                     format!("reasoning level {other:?} has no mapping for this provider"),
                 ));
+            }
+        };
+        match effort {
+            None => body["thinking"] = json!({ "type": "disabled" }),
+            Some(None) => {}
+            Some(Some(effort)) => {
+                body["thinking"] = json!({ "type": "adaptive" });
+                output_config.insert("effort".into(), json!(effort));
             }
         }
         if let Some(schema) = &request.output_schema {

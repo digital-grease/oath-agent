@@ -247,7 +247,7 @@ async fn the_request_carries_the_key_in_its_header_and_system_standing_only_for_
     assert_eq!(sent.body["max_tokens"], 4_096);
     assert_eq!(sent.body["tools"][0]["name"], "inspect_file");
     assert_eq!(sent.body["output_config"]["effort"], "medium");
-    assert!(sent.body.get("thinking").is_none());
+    assert_eq!(sent.body["thinking"], json!({ "type": "adaptive" }));
 }
 
 // With thinking off, each answer's calls are an assistant message of `tool_use`
@@ -330,11 +330,55 @@ async fn with_thinking_on_each_result_goes_in_the_user_message_headed_by_its_cal
     assert!(user.contains("RESULT A") && user.contains("RESULT C: no such file"));
 }
 
+// Each level above `OFF` but `MINIMAL` is the effort of its name with adaptive
+// thinking, which a model that reasons only when asked reasons under, `xhigh`
+// and `max` among them; `MINIMAL` has no counterpart, and is refused rather
+// than approximated.
+#[tokio::test]
+async fn each_level_is_its_effort_with_adaptive_thinking_and_minimal_is_refused() {
+    use ReasoningIntensity as R;
+    for (level, effort) in [
+        (R::Low, "low"),
+        (R::Medium, "medium"),
+        (R::High, "high"),
+        (R::Xhigh, "xhigh"),
+        (R::Max, "max"),
+    ] {
+        let server = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
+        let mut asked = request();
+        asked.reasoning = level;
+        adapter_at(&server.url, Some(KEY))
+            .invoke(asked)
+            .await
+            .unwrap();
+        let sent = &server.requests()[0];
+        assert_eq!(
+            sent.body["thinking"],
+            json!({ "type": "adaptive" }),
+            "{level:?}"
+        );
+        assert_eq!(sent.body["output_config"]["effort"], effort, "{level:?}");
+        assert!(sent.body["thinking"].get("budget_tokens").is_none());
+    }
+    let server = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
+    let mut minimal = request();
+    minimal.reasoning = R::Minimal;
+    let refused = adapter_at(&server.url, Some(KEY))
+        .invoke(minimal)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.class, ErrorClass::UnsupportedParameter);
+    assert!(server.requests().is_empty(), "nothing was sent");
+}
+
+// A provider-native control, never an instruction. `OFF` turns thinking off for
+// a model that reasons unless told not to, and says nothing of reasoning to a
+// request that does not say the model reasons, as a probe's checks but its
+// `reasoning.off` ones send, so a model that always thinks answers them.
 #[tokio::test]
 async fn off_disables_thinking_through_the_provider_control() {
-    // A provider-native control, never an instruction.
     let server = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
-    let mut off = request();
+    let mut off = request().reasoning_by_default(true);
     off.reasoning = ReasoningIntensity::Off;
     adapter_at(&server.url, Some(KEY))
         .invoke(off)
@@ -342,6 +386,17 @@ async fn off_disables_thinking_through_the_provider_control() {
         .unwrap();
     let sent = &server.requests()[0];
     assert_eq!(sent.body["thinking"], json!({ "type": "disabled" }));
+    assert!(sent.body.get("output_config").is_none());
+
+    let server = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
+    let mut unsaid = request().reasoning_by_default(false);
+    unsaid.reasoning = ReasoningIntensity::Off;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(unsaid)
+        .await
+        .unwrap();
+    let sent = &server.requests()[0];
+    assert!(sent.body.get("thinking").is_none(), "{}", sent.body);
     assert!(sent.body.get("output_config").is_none());
 }
 

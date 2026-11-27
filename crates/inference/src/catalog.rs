@@ -614,10 +614,11 @@ mod tests {
         )];
         let scripted = constraints_of(&entry.model, &entry.deployment, &[]);
         assert_eq!(scripted.supported_reasoning.len(), 3);
+        // The Messages API has every level but `MINIMAL`.
         entry.deployment.provider = ProviderKind::Anthropic;
         assert_eq!(
             constraints_of(&entry.model, &entry.deployment, &[]).supported_reasoning,
-            [ReasoningIntensity::Low]
+            [ReasoningIntensity::Low, ReasoningIntensity::Max]
         );
         entry.model.capability_claims = vec![claim(
             of_model,

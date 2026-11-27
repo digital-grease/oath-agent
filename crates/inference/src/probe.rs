@@ -100,7 +100,7 @@ pub const CHECK_IMAGE_RESULT: &str = "operation contract (artifact.view) viewed 
 /// **Provisional** in form: a name and a number, raised whenever a check is
 /// added, removed or made stricter, so that a verification can be told from
 /// one made by a weaker suite.
-pub const SUITE_VERSION: &str = "oath-contract-6";
+pub const SUITE_VERSION: &str = "oath-contract-7";
 
 /// How many identical structured-output requests must each meet the schema
 /// before it is verified (not one lucky sample). **Provisional**: three is the
@@ -121,14 +121,15 @@ pub const CHECK_OUTPUT_TOKENS: u64 = 1024;
 /// is found.
 ///
 /// The Responses API has an effort for every level, `xhigh` and `max`
-/// among them, though not every model takes every one; a compatible server's
-/// `reasoning_effort` is its own, and only the levels up to `high` are common
-/// to them.
+/// among them, though not every model takes every one; the Messages API has
+/// every level but `minimal`, its effort with adaptive thinking (there); a
+/// compatible server's `reasoning_effort` is its own, and only the levels up to
+/// `high` are common to them.
 #[must_use]
 pub const fn mappable_reasoning(provider: ProviderKind) -> &'static [ReasoningIntensity] {
     use ReasoningIntensity as R;
     match provider {
-        ProviderKind::Anthropic => &[R::Off, R::Low, R::Medium, R::High],
+        ProviderKind::Anthropic => &[R::Off, R::Low, R::Medium, R::High, R::Xhigh, R::Max],
         ProviderKind::Openai => &R::ALL,
         ProviderKind::OpenaiCompatible => &[R::Off, R::Minimal, R::Low, R::Medium, R::High],
         // The scripted model sends nothing, so nothing is mapped.
@@ -1330,6 +1331,17 @@ mod tests {
         assert!(
             !mappable_reasoning(ProviderKind::Anthropic).contains(&ReasoningIntensity::Minimal),
             "the Messages API maps no minimal level"
+        );
+    }
+
+    // The Messages API has an effort for every level but `minimal`, `xhigh` and
+    // `max` among them, so a probe asks an Anthropic deployment all six.
+    #[test]
+    fn a_probe_asks_the_messages_api_every_level_but_minimal() {
+        use ReasoningIntensity as R;
+        assert_eq!(
+            mappable_reasoning(ProviderKind::Anthropic),
+            [R::Off, R::Low, R::Medium, R::High, R::Xhigh, R::Max]
         );
     }
 

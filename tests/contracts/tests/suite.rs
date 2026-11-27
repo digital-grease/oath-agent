@@ -245,6 +245,86 @@ async fn a_model_with_no_level_above_high_is_found_without_xhigh_and_max_and_pas
     }
 }
 
+// On the Messages API a probe asks every level but `minimal`, each above `OFF`
+// as its effort with adaptive thinking; a capable deployment is found with all
+// six, verified.
+#[tokio::test]
+async fn the_messages_api_is_asked_six_levels_each_with_adaptive_thinking() {
+    let server = Server::start(Wire::Messages, Behaviour::Capable).await;
+    let report = probe::run(probing(Wire::Messages, &server.url).as_ref(), false)
+        .await
+        .unwrap();
+    let reasoning = finding(&report.findings, capability::REASONING);
+    let all = json!(["OFF", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]);
+    assert_eq!(reasoning.discovered, all);
+    assert_eq!(reasoning.verified, Some(all));
+    for received in server.requests() {
+        match received.body.pointer("/output_config/effort") {
+            Some(_) => assert_eq!(
+                received.body["thinking"],
+                json!({ "type": "adaptive" }),
+                "an effort goes with adaptive thinking: {}",
+                received.body
+            ),
+            None => assert_ne!(
+                received.body.pointer("/thinking/type"),
+                Some(&json!("adaptive")),
+                "no adaptive thinking without an effort"
+            ),
+        }
+    }
+}
+
+// A model on the Messages API that always thinks refuses `thinking` `disabled`,
+// and one with no effort above `high` refuses `xhigh` and `max`; each is found
+// with the levels it has, verified, and only the checks of the levels it lacks
+// fail, each saying the provider refused it.
+#[tokio::test]
+async fn a_messages_model_is_found_with_the_levels_it_has() {
+    for (behaviour, has, lacks) in [
+        (
+            Behaviour::CannotStopReasoning,
+            json!(["LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]),
+            vec!["off"],
+        ),
+        (
+            Behaviour::TakesNoneAboveHigh,
+            json!(["OFF", "LOW", "MEDIUM", "HIGH"]),
+            vec!["xhigh", "max"],
+        ),
+    ] {
+        let server = Server::start(Wire::Messages, behaviour).await;
+        let report = probe::run(probing(Wire::Messages, &server.url).as_ref(), false)
+            .await
+            .unwrap_or_else(|e| panic!("{behaviour:?}: {e}"));
+        let reasoning = finding(&report.findings, capability::REASONING);
+        assert_eq!(reasoning.discovered, has, "{behaviour:?}");
+        assert_eq!(reasoning.verified, Some(has.clone()), "{behaviour:?}");
+        let failed: Vec<&str> = report
+            .checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            failed.len(),
+            lacks.len() * probe::REASONING_REPEATS,
+            "{behaviour:?}: {failed:?}"
+        );
+        for level in lacks {
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .filter(|c| c.name.starts_with(&format!("reasoning.{level}.")))
+                    .all(|c| !c.passed && c.detail.starts_with("refused")),
+                "{behaviour:?}: {level}: {:#?}",
+                report.checks
+            );
+        }
+    }
+}
+
 // On a key's and a plan's Responses API a reasoning model's state is carried
 // back with its call, and the probe says so; the stand-in answers that call
 // only where the reasoning it gave comes back unchanged, right before its call,

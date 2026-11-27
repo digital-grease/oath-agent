@@ -170,8 +170,9 @@ pub enum Behaviour {
     NothingWithATool,
     /// As a capable deployment whose model reasons and cannot turn its
     /// reasoning off: a request for the effort `none` is refused, as OpenAI
-    /// refuses it of a model without that level, and every other answered. Only
-    /// the Responses API has the value; on another wire it is a capable
+    /// refuses it of a model without that level, and every other answered. On
+    /// the Messages API, `thinking` `disabled` is refused, as Anthropic refuses
+    /// it of a model that always thinks; on Chat Completions it is a capable
     /// deployment.
     CannotStopReasoning,
     /// As a capable deployment that sets aside every reasoning item it is
@@ -203,8 +204,9 @@ pub enum Behaviour {
     HoldsReasoningBack,
     /// As a capable deployment whose model has no level above `high`: a
     /// request for the effort `xhigh` or `max` is refused, as OpenAI refuses
-    /// a value a model lacks, and every other answered. Only the Responses API
-    /// has the values; on another wire it is a capable deployment.
+    /// a value a model lacks, and every other answered. On the Messages API the
+    /// effort `xhigh` or `max` is refused as Anthropic refuses an effort a
+    /// model lacks (there); on Chat Completions it is a capable deployment.
     TakesNoneAboveHigh,
 }
 
@@ -406,6 +408,17 @@ impl Server {
                             (200, without_reasoning(answer(wire, &body), None))
                         }
                         Behaviour::CannotStopReasoning
+                            if wire.format() == Wire::Messages
+                                && body.pointer("/thinking/type") == Some(&json!("disabled")) =>
+                        {
+                            (
+                                400,
+                                messages_error(
+                                    "thinking.type: 'disabled' is not supported for this model",
+                                ),
+                            )
+                        }
+                        Behaviour::CannotStopReasoning
                             if body.pointer("/reasoning/effort") == Some(&json!("none")) =>
                         {
                             (
@@ -419,6 +432,21 @@ impl Server {
                             )
                         }
                         Behaviour::CannotStopReasoning => (200, answer(wire, &body)),
+                        Behaviour::TakesNoneAboveHigh if wire.format() == Wire::Messages => {
+                            match body
+                                .pointer("/output_config/effort")
+                                .and_then(Value::as_str)
+                            {
+                                Some(effort @ ("xhigh" | "max")) => (
+                                    400,
+                                    messages_error(&format!(
+                                        "output_config.effort: '{effort}' is not supported for \
+                                         this model"
+                                    )),
+                                ),
+                                _ => (200, answer(wire, &body)),
+                            }
+                        }
                         Behaviour::TakesNoneAboveHigh => {
                             match body.pointer("/reasoning/effort").and_then(Value::as_str) {
                                 Some(effort @ ("xhigh" | "max")) => (
@@ -712,6 +740,11 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Value> {
         buffer.extend_from_slice(&chunk[..n]);
     }
     Some(serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null))
+}
+
+/// The Messages API's refusal of an invalid request, `message` its words.
+fn messages_error(message: &str) -> Value {
+    json!({ "type": "error", "error": { "type": "invalid_request_error", "message": message } })
 }
 
 /// The parameter a text-only server does not know, if `body` sends one.

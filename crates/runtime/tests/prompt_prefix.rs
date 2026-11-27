@@ -582,11 +582,11 @@ async fn a_turns_calls_reach_the_model_as_its_own_pairs_and_a_repeat_is_unchange
         for body in &bodies[1..] {
             assert!(
                 !wire.user_input(body).contains("the build uses make")
-                    || (wire == Wire::Messages && body["thinking"]["type"] != "disabled"),
+                    || (wire == Wire::Messages && body["thinking"]["type"] == "adaptive"),
                 "{wire:?}: a result in the user input"
             );
         }
-        if wire == Wire::Messages && bodies[2]["thinking"]["type"] != "disabled" {
+        if wire == Wire::Messages && bodies[2]["thinking"]["type"] == "adaptive" {
             let user = wire.user_input(&bodies[2]);
             assert!(
                 user.contains("the result of your call inspect.file"),
@@ -707,7 +707,7 @@ async fn the_loops_own_calls_reach_the_model_as_pairs_in_the_order_their_answers
         )
         .await;
         assert_eq!(bodies.len(), 3, "{wire:?}");
-        if wire == Wire::Messages && bodies[2]["thinking"]["type"] != "disabled" {
+        if wire == Wire::Messages && bodies[2]["thinking"]["type"] == "adaptive" {
             let user = wire.user_input(&bodies[2]);
             let read = user
                 .find("the result of your call inspect.file")
