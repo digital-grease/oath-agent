@@ -341,6 +341,13 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "reasoning",
         sql: include_str!("migrations/0046_reasoning.sql"),
         rebuilds_tables: false,
+    }, // How much of its turn's reasoning state an invocation carried, and
+    // how much of that its provider set aside, two columns added.
+    Migration {
+        version: 47,
+        name: "reasoning_carried",
+        sql: include_str!("migrations/0047_reasoning_carried.sql"),
+        rebuilds_tables: false,
     },
 ];
 
@@ -2834,6 +2841,79 @@ mod tests {
         connection
             .pragma_update(None, "ignore_check_constraints", "OFF")
             .unwrap();
+    }
+
+    // Migration 0047 adds an invocation's two counts of the reasoning it
+    // carried, NULL on every row before, none of which recorded it, and keeps
+    // every other table's every column and row; no table is rebuilt and no row
+    // rewritten.
+    #[test]
+    fn migration_0047_adds_an_invocations_carried_counts_null_on_every_row_before() {
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version    INTEGER PRIMARY KEY,
+                     name       TEXT    NOT NULL,
+                     checksum   TEXT    NOT NULL,
+                     applied_at TEXT    NOT NULL
+                 ) STRICT;",
+            )
+            .unwrap();
+        let apply = |below: i64, from: i64| {
+            for migration in MIGRATIONS
+                .iter()
+                .filter(|m| m.version >= from && m.version < below)
+            {
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "OFF")
+                        .unwrap();
+                }
+                apply_one(&connection, migration, &checksum(migration.sql)).unwrap();
+                if migration.rebuilds_tables {
+                    connection
+                        .pragma_update(None, "foreign_keys", "ON")
+                        .unwrap();
+                }
+            }
+        };
+        apply(47, 0);
+        plant_everywhere(&connection);
+        // SQLite holds every row to its table's checks when a column with a
+        // check is added, as a real row always meets them; the planted one,
+        // written with checks off, is made to meet the table's one.
+        connection
+            .execute("UPDATE inference_invocations SET error_class = NULL", [])
+            .unwrap();
+        let before = every_row(&connection);
+        let migration = MIGRATIONS.iter().find(|m| m.version == 47).unwrap();
+        assert!(!migration.rebuilds_tables, "no table is rebuilt");
+        apply(48, 47);
+        let after = every_row(&connection);
+        assert_eq!(after.len(), before.len(), "no table is added");
+        for ((table, columns, rows), (_, columns_before, rows_before)) in after.iter().zip(&before)
+        {
+            assert!(!rows.is_empty(), "{table} was planted");
+            if table != "inference_invocations" {
+                assert_eq!(columns, columns_before, "{table} kept every column");
+                assert_eq!(rows, rows_before, "{table} kept every row");
+                continue;
+            }
+            assert_eq!(&columns[..columns_before.len()], &columns_before[..]);
+            assert_eq!(
+                &columns[columns_before.len()..],
+                ["reasoning_items_carried", "reasoning_items_withheld"]
+            );
+            for (row, row_before) in rows.iter().zip(rows_before) {
+                assert_eq!(&row[..row_before.len()], &row_before[..], "kept as it was");
+                assert_eq!(
+                    &row[row_before.len()..],
+                    ["Null", "Null"],
+                    "recorded nothing"
+                );
+            }
+        }
     }
 
     // Migration 0044 adds its eight tables and keeps every other table's every

@@ -35,8 +35,8 @@ use oath_core::ids::{
     TurnId,
 };
 use oath_core::inference::{
-    FinishReason, InferenceInvocation, InvocationStatus, RetryReason, RouteDecision,
-    StructuredOutputMechanism, Usage,
+    FinishReason, InferenceInvocation, InvocationStatus, ReasoningCarriedCounts, RetryReason,
+    RouteDecision, StructuredOutputMechanism, Usage,
 };
 
 use super::{
@@ -524,7 +524,8 @@ const INVOCATION_COLUMNS: &str = "id, route_decision_id, context_manifest_id, st
                                   provider_state_ref, structured_output_mechanism, \
                                   output_schema_artifact_ref, output_schema_digest, \
                                   attempt_index, retry_of_invocation_id, retry_reason, \
-                                  error_class";
+                                  error_class, reasoning_items_carried, \
+                                  reasoning_items_withheld";
 
 /// Insert an invocation as it starts.
 ///
@@ -558,9 +559,10 @@ pub(crate) fn insert_invocation(
                                             provider_state_ref, structured_output_mechanism,
                                             output_schema_artifact_ref, output_schema_digest,
                                             attempt_index, retry_of_invocation_id, retry_reason,
-                                            error_class)
+                                            error_class, reasoning_items_carried,
+                                            reasoning_items_withheld)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18)",
+                 ?18, ?19, ?20)",
         params![
             invocation.id.to_string(),
             invocation.route_decision_id.to_string(),
@@ -588,6 +590,12 @@ pub(crate) fn insert_invocation(
                 .error_class
                 .map(|r| enum_to_sql(&r))
                 .transpose()?,
+            invocation
+                .reasoning_carried
+                .map(|counts| i64::from(counts.items())),
+            invocation
+                .reasoning_carried
+                .map(|counts| i64::from(counts.withheld())),
         ],
     );
     match result {
@@ -608,7 +616,8 @@ pub(crate) fn insert_invocation(
 ///
 /// `provider_state_ref` is deliberately left alone. Cached provider continuation
 /// state is not part of the outcome, and a caller that has already discarded it
-/// must not have that discard undone here.
+/// must not have that discard undone here. How much of its turn's reasoning
+/// state it carried is recorded, as counts: what the state was is never written.
 ///
 /// # Errors
 ///
@@ -623,11 +632,13 @@ pub(crate) fn complete_invocation(
     finish_reason: Option<FinishReason>,
     structured_output_mechanism: Option<StructuredOutputMechanism>,
     error_class: Option<RetryReason>,
+    reasoning_carried: Option<ReasoningCarriedCounts>,
 ) -> StoreResult<()> {
     let changed = tx.execute(
         "UPDATE inference_invocations
          SET status = ?1, completed_at = ?2, usage = ?3, finish_reason = ?4,
-             structured_output_mechanism = ?5, error_class = ?7
+             structured_output_mechanism = ?5, error_class = ?7,
+             reasoning_items_carried = ?8, reasoning_items_withheld = ?9
          WHERE id = ?6",
         params![
             enum_to_sql(&status)?,
@@ -639,6 +650,8 @@ pub(crate) fn complete_invocation(
                 .transpose()?,
             invocation_id.to_string(),
             error_class.map(|r| enum_to_sql(&r)).transpose()?,
+            reasoning_carried.map(|counts| i64::from(counts.items())),
+            reasoning_carried.map(|counts| i64::from(counts.withheld())),
         ],
     )?;
     if changed == 0 {
@@ -711,7 +724,7 @@ pub fn list_invocations_for_turn(
     let mut rows = statement.query([turn_id.to_string()])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let limit = u64_from_sql(MANIFEST_TABLE, "context_limit", column::<i64>(row, 18)?)?;
+        let limit = u64_from_sql(MANIFEST_TABLE, "context_limit", column::<i64>(row, 20)?)?;
         out.push((invocation_from_row(row)?, limit));
     }
     Ok(out)
@@ -769,5 +782,40 @@ fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocati
         error_class: opt_text(row, 17)?
             .map(|raw| enum_from_sql(INVOCATION_TABLE, "error_class", &raw))
             .transpose()?,
+        reasoning_carried: reasoning_carried_from_row(row, 18)?,
     })
+}
+
+/// The counts of the reasoning an invocation carried, from the two columns
+/// starting at `at`: none where both are NULL, damage where one is and the
+/// other is not, or where they break the counts' rules, which the table's
+/// checks also hold.
+fn reasoning_carried_from_row(
+    row: &rusqlite::Row<'_>,
+    at: usize,
+) -> StoreResult<Option<ReasoningCarriedCounts>> {
+    let carried = column::<Option<i64>>(row, at)?;
+    let withheld = column::<Option<i64>>(row, at + 1)?;
+    match (carried, withheld) {
+        (None, None) => Ok(None),
+        (Some(carried), Some(withheld)) if carried >= 1 && (0..=carried).contains(&withheld) => {
+            let count = |column: &'static str, value: i64| {
+                usize::try_from(value).map_err(|e| StoreError::corrupt(INVOCATION_TABLE, column, e))
+            };
+            Ok(ReasoningCarriedCounts::new(
+                count("reasoning_items_carried", carried)?,
+                count("reasoning_items_withheld", withheld)?,
+            ))
+        }
+        (Some(_), Some(_)) => Err(StoreError::corrupt(
+            INVOCATION_TABLE,
+            "reasoning_items_withheld",
+            "carries none, or withholds more than it carried",
+        )),
+        _ => Err(StoreError::corrupt(
+            INVOCATION_TABLE,
+            "reasoning_items_withheld",
+            "recorded without the count it is part of",
+        )),
+    }
 }

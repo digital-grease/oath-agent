@@ -2645,6 +2645,9 @@ impl TurnRunner<'_> {
                             retry_of_invocation_id,
                             retry_reason,
                             error_class: None,
+                            // Known only once the answer is in: set by
+                            // `close_invocation`.
+                            reasoning_carried: None,
                         },
                     ))],
                 )?
@@ -2802,7 +2805,8 @@ impl TurnRunner<'_> {
                     invocation_id,
                     InvocationCompletion::cancelled_after(
                         answered.as_ref().map_or(Usage::default(), |r| r.usage),
-                    ),
+                    )
+                    .carrying(answered.as_ref().ok().and_then(carried_counts)),
                 )?;
                 return Ok(LoopOutcome::Cancelled);
             }
@@ -3016,7 +3020,8 @@ impl TurnRunner<'_> {
                 progress,
                 invocation_id,
                 InvocationCompletion::completed(result.usage, result.finish_reason)
-                    .with_mechanism(recorded_mechanism),
+                    .with_mechanism(recorded_mechanism)
+                    .carrying(carried_counts(&result)),
             )?;
             budget
                 .record_usage(&result.usage)
@@ -5797,6 +5802,7 @@ impl TurnRunner<'_> {
             finish_reason,
             structured_output_mechanism,
             error_class,
+            reasoning_carried,
         } = completion;
         progress.last_event = self
             .commit(
@@ -5816,6 +5822,7 @@ impl TurnRunner<'_> {
                             usage,
                             structured_output_mechanism,
                             error_class,
+                            reasoning_carried,
                         },
                     ),
                 )
@@ -5832,6 +5839,7 @@ impl TurnRunner<'_> {
                     finish_reason,
                     structured_output_mechanism,
                     error_class,
+                    reasoning_carried,
                 }],
             )?
             .id;
@@ -8544,6 +8552,9 @@ struct InvocationCompletion {
     structured_output_mechanism: Option<StructuredOutputMechanism>,
     /// The class a failed attempt ended.
     error_class: Option<RetryReason>,
+    /// How much of the turn's reasoning state the call carried, and how
+    /// much its provider set aside, where an answer says.
+    reasoning_carried: Option<oath_core::inference::ReasoningCarriedCounts>,
 }
 
 impl InvocationCompletion {
@@ -8554,12 +8565,23 @@ impl InvocationCompletion {
             finish_reason: Some(finish_reason),
             structured_output_mechanism: None,
             error_class: None,
+            reasoning_carried: None,
         }
     }
 
     /// The same completion, recording how a structured value was produced.
     const fn with_mechanism(mut self, mechanism: Option<StructuredOutputMechanism>) -> Self {
         self.structured_output_mechanism = mechanism;
+        self
+    }
+
+    /// The same completion, recording how much of the turn's reasoning
+    /// state the call carried.
+    const fn carrying(
+        mut self,
+        counts: Option<oath_core::inference::ReasoningCarriedCounts>,
+    ) -> Self {
+        self.reasoning_carried = counts;
         self
     }
 
@@ -8596,6 +8618,7 @@ impl InvocationCompletion {
             finish_reason: None,
             structured_output_mechanism: None,
             error_class: None,
+            reasoning_carried: None,
         }
     }
 
@@ -8608,6 +8631,7 @@ impl InvocationCompletion {
             finish_reason: None,
             structured_output_mechanism: None,
             error_class: None,
+            reasoning_carried: None,
         }
     }
 
@@ -8641,8 +8665,21 @@ impl InvocationCompletion {
             finish_reason: None,
             structured_output_mechanism: None,
             error_class: None,
+            reasoning_carried: None,
         }
     }
+}
+
+/// How much of the turn's reasoning state `result`'s call carried, and how
+/// much its provider set aside, as the call's record holds it: none where it
+/// carried none.
+fn carried_counts(
+    result: &oath_inference::contract::InferenceResult,
+) -> Option<oath_core::inference::ReasoningCarriedCounts> {
+    result
+        .reasoning_carried
+        .as_ref()
+        .and_then(oath_inference::contract::ReasoningCarried::counts)
 }
 
 /// What one iteration's actions amounted to.

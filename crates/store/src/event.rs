@@ -362,6 +362,9 @@ pub enum StateMutation {
         structured_output_mechanism: Option<oath_core::inference::StructuredOutputMechanism>,
         /// The class a `FAILED` attempt ended.
         error_class: Option<oath_core::inference::RetryReason>,
+        /// How much of its turn's reasoning state it carried, and how much
+        /// of that its provider set aside. Known only once the answer is in.
+        reasoning_carried: Option<oath_core::inference::ReasoningCarriedCounts>,
     },
     /// Record a model as declared, its `DECLARED` claims replacing those of
     /// an earlier declaration. Commits with `inference.model.recorded`.
@@ -1972,6 +1975,7 @@ fn apply_mutation(
             finish_reason,
             structured_output_mechanism,
             error_class,
+            reasoning_carried,
         } => {
             inference::complete_invocation(
                 tx,
@@ -1982,6 +1986,7 @@ fn apply_mutation(
                 *finish_reason,
                 *structured_output_mechanism,
                 *error_class,
+                *reasoning_carried,
             )?;
         }
         StateMutation::RecordModel(m) => catalog::record_model(tx, m)?,

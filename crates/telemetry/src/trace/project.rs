@@ -660,6 +660,7 @@ impl<'a> Projection<'a> {
                     attempt_index: started.attempt_index,
                     retry_of_invocation_id: started.retry_of_invocation_id,
                     retry_reason: started.retry_reason,
+                    reasoning_carried: None,
                 });
             }
             DomainEvent::InferenceInvocationCompleted(completed) => {
@@ -678,6 +679,7 @@ impl<'a> Projection<'a> {
                         .cost_micros
                         .map_or(Metric::Unknown, Metric::Value);
                     invocation.provider_reported = Some(completed.usage.provider_reported);
+                    invocation.reasoning_carried = completed.reasoning_carried;
                 }
             }
             DomainEvent::ToolCallRequested(requested) => {
@@ -1141,6 +1143,75 @@ mod tests {
             Timestamp::UNIX_EPOCH,
         )
         .unwrap()
+    }
+
+    // A bundle's invocation says how much of its turn's reasoning it carried
+    // and how much its provider set aside, at every visibility, as its tokens
+    // are; one that carried none says nothing of it, so a bundle written before
+    // the counts reads the same.
+    #[test]
+    fn a_bundles_invocation_counts_the_reasoning_it_carried() {
+        use oath_core::event::{InferenceInvocationCompleted, InferenceInvocationStarted};
+        use oath_core::inference::{FinishReason, ReasoningCarriedCounts, Usage};
+        let world = DeterministicWorld::new(13);
+        let mut f = fixture();
+        let session_id = f.records.session_id;
+        let mut seq = 2;
+        let mut call = |carried| {
+            let invocation_id: oath_core::ids::InvocationId = world.next_id();
+            seq += 2;
+            [
+                envelope(
+                    &world,
+                    seq - 1,
+                    session_id,
+                    Sensitivity::Normal,
+                    DomainEvent::InferenceInvocationStarted(InferenceInvocationStarted {
+                        invocation_id,
+                        route_decision_id: world.next_id(),
+                        context_manifest_id: world.next_id(),
+                        attempt_index: 1,
+                        retry_of_invocation_id: None,
+                        retry_reason: None,
+                    }),
+                ),
+                envelope(
+                    &world,
+                    seq,
+                    session_id,
+                    Sensitivity::Normal,
+                    DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
+                        invocation_id,
+                        finish_reason: FinishReason::ToolCall,
+                        usage: Usage::default(),
+                        structured_output_mechanism: None,
+                        error_class: None,
+                        reasoning_carried: carried,
+                    }),
+                ),
+            ]
+        };
+        let first = call(None);
+        let second = call(ReasoningCarriedCounts::new(2, 1));
+        f.records.events.extend(first);
+        f.records.events.extend(second);
+        f.records.high_water = GlobalSeq::new(seq);
+        for visibility in [
+            TraceVisibility::Metadata,
+            TraceVisibility::Safe,
+            TraceVisibility::Full,
+        ] {
+            let bundle = at(&f, visibility);
+            let carried: Vec<_> = bundle
+                .inference
+                .invocations
+                .iter()
+                .map(|i| i.reasoning_carried.map(|c| (c.items(), c.withheld())))
+                .collect();
+            assert_eq!(carried, [None, Some((2, 1))], "{visibility:?}");
+            let text = serde_json::to_value(&bundle.inference.invocations[0]).unwrap();
+            assert!(text.get("reasoning_carried").is_none(), "{text}");
+        }
     }
 
     // A trace export carries no credential the secret gate's patterns know, at

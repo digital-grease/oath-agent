@@ -1558,6 +1558,84 @@ pub struct InferenceInvocation {
     /// are [`RetryReason`]'s, which are.
     #[serde(default)]
     pub error_class: Option<RetryReason>,
+    /// How much of its turn's reasoning state it carried, and how much of
+    /// that its provider set aside. Absent where it carried none, or ended
+    /// without an answer to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_carried: Option<ReasoningCarriedCounts>,
+}
+
+/// How much of a turn's reasoning state an invocation carried, counted,
+/// never what it carried: so a person or an evaluation can see whether a
+/// deployment takes the reasoning it is sent.
+///
+/// Made only by [`ReasoningCarriedCounts::new`], which holds its rules: at
+/// least one item, and no more withheld than were sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(try_from = "UncheckedCarriedCounts")]
+pub struct ReasoningCarriedCounts {
+    items: u32,
+    withheld: u32,
+}
+
+/// [`ReasoningCarriedCounts`] as read, before its rules are checked; its
+/// schema is the counts' too.
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+struct UncheckedCarriedCounts {
+    items: u32,
+    withheld: u32,
+}
+
+impl TryFrom<UncheckedCarriedCounts> for ReasoningCarriedCounts {
+    type Error = &'static str;
+
+    fn try_from(read: UncheckedCarriedCounts) -> Result<Self, Self::Error> {
+        if read.items == 0 {
+            return Err("reasoning_carried counts at least one item");
+        }
+        if read.withheld > read.items {
+            return Err("reasoning_carried withholds no more items than it carried");
+        }
+        Ok(Self {
+            items: read.items,
+            withheld: read.withheld,
+        })
+    }
+}
+
+impl ReasoningCarriedCounts {
+    /// `items` carried, `withheld` of them set aside; `None` where none was
+    /// carried. A provider that says it set aside more than it was sent is
+    /// taken to have set aside all of them, the most it could have.
+    #[must_use]
+    pub fn new(items: usize, withheld: usize) -> Option<Self> {
+        let items = u32::try_from(items).unwrap_or(u32::MAX);
+        (items > 0).then(|| Self {
+            items,
+            withheld: u32::try_from(withheld).unwrap_or(u32::MAX).min(items),
+        })
+    }
+
+    /// How many reasoning items were sent.
+    #[must_use]
+    pub const fn items(self) -> u32 {
+        self.items
+    }
+
+    /// How many of them the provider set aside.
+    #[must_use]
+    pub const fn withheld(self) -> u32 {
+        self.withheld
+    }
+
+    /// How many of them the provider kept, which is what the model could
+    /// use.
+    #[must_use]
+    pub const fn kept(self) -> u32 {
+        self.items - self.withheld
+    }
 }
 
 /// The attempt index of an invocation that retries nothing.
@@ -2223,5 +2301,38 @@ mod tests {
         );
         assert_ne!(RetryReason::NotFound, RetryReason::InvalidRequest);
         assert_ne!(RetryReason::NotFound, RetryReason::Authorization);
+    }
+
+    // Counts of the reasoning an invocation carried hold at least one item and
+    // no more withheld than were sent, whether made or read; a provider saying
+    // it set aside more than it was sent is taken to have set aside them all.
+    #[test]
+    fn carried_counts_hold_an_item_and_withhold_no_more_than_they_carry() {
+        assert_eq!(ReasoningCarriedCounts::new(0, 0), None);
+        let counts = ReasoningCarriedCounts::new(3, 1).unwrap();
+        assert_eq!(
+            (counts.items(), counts.withheld(), counts.kept()),
+            (3, 1, 2)
+        );
+        let over = ReasoningCarriedCounts::new(2, 5).unwrap();
+        assert_eq!((over.withheld(), over.kept()), (2, 0));
+
+        assert_eq!(
+            serde_json::to_value(counts).unwrap(),
+            serde_json::json!({ "items": 3, "withheld": 1 })
+        );
+        let read: ReasoningCarriedCounts =
+            serde_json::from_value(serde_json::json!({ "items": 3, "withheld": 1 })).unwrap();
+        assert_eq!(read, counts);
+        for refused in [
+            serde_json::json!({ "items": 0, "withheld": 0 }),
+            serde_json::json!({ "items": 2, "withheld": 3 }),
+            serde_json::json!({ "items": 2 }),
+        ] {
+            assert!(
+                serde_json::from_value::<ReasoningCarriedCounts>(refused.clone()).is_err(),
+                "{refused} is refused"
+            );
+        }
     }
 }

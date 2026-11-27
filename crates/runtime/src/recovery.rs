@@ -851,6 +851,8 @@ impl HostRecovery {
                     usage,
                     structured_output_mechanism: None,
                     error_class: None,
+                    // No answer, so nothing says what it carried.
+                    reasoning_carried: None,
                 }),
             );
             if let Some(started) = &started {
@@ -868,6 +870,7 @@ impl HostRecovery {
                     finish_reason: None,
                     structured_output_mechanism: None,
                     error_class: None,
+                    reasoning_carried: None,
                 }],
             )?;
             self.counts.invocations_unknown += 1;

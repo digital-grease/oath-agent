@@ -559,6 +559,7 @@ impl ModelCurator {
                             retry_of_invocation_id,
                             retry_reason,
                             error_class: None,
+                            reasoning_carried: None,
                         },
                     ))],
                 )
@@ -779,6 +780,8 @@ impl ModelCurator {
                     usage,
                     structured_output_mechanism: None,
                     error_class,
+                    // The curator's calls keep no reasoning, so carry none.
+                    reasoning_carried: None,
                 },
             ),
             caused_by,
@@ -789,6 +792,7 @@ impl ModelCurator {
                 finish_reason: Some(finish_reason),
                 structured_output_mechanism: None,
                 error_class,
+                reasoning_carried: None,
             }],
         )
     }

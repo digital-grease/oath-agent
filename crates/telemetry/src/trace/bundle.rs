@@ -45,7 +45,7 @@ use oath_core::ids::{
     EventId, GrantId, InvocationId, ModelId, OperationId, PrincipalId, RouteDecisionId, SessionId,
     TaskId, TurnId, WorkspaceId,
 };
-use oath_core::inference::{FinishReason, ReasoningIntensity, RetryReason};
+use oath_core::inference::{FinishReason, ReasoningCarriedCounts, ReasoningIntensity, RetryReason};
 use oath_core::operation::OperationStatus;
 use oath_core::sensitivity::Sensitivity;
 use oath_core::session::{LoopOutcome, TurnStatus};
@@ -493,6 +493,12 @@ pub struct InvocationTrace {
     pub retry_of_invocation_id: Option<InvocationId>,
     /// Why the retried attempt ended.
     pub retry_reason: Option<RetryReason>,
+    /// How much of its turn's reasoning state it carried, and how much of
+    /// that its provider set aside, where it carried any: so a reader sees
+    /// whether a deployment uses the reasoning it is sent. Absent from a bundle
+    /// written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_carried: Option<ReasoningCarriedCounts>,
 }
 
 /// Demands and manifests.

@@ -1265,6 +1265,13 @@ pub struct InferenceInvocationCompleted {
     /// invocation that did not fail and on every one written (10b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_class: Option<crate::inference::RetryReason>,
+    /// How much of its turn's reasoning state the invocation carried, and
+    /// how much of that its provider set aside, as its record's
+    /// `reasoning_carried` holds it: counts, never the reasoning. Additive, and
+    /// absent where it carried none and on every completion written before
+    /// 2026-11-26.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_carried: Option<crate::inference::ReasoningCarriedCounts>,
 }
 
 /// The model asked for a tool.
@@ -4660,6 +4667,7 @@ mod tests {
                 usage: Usage::default(),
                 structured_output_mechanism: None,
                 error_class: None,
+                reasoning_carried: None,
             }),
             DomainEvent::ToolCallRequested(ToolCallRequested {
                 operation_id: OperationId::generate(),

@@ -2963,6 +2963,36 @@ fn any_file_holds(dir: &Path, needle: &[u8]) -> Option<PathBuf> {
     None
 }
 
+/// How much of its turn's reasoning each invocation carried, oldest
+/// first, as its record and its completion both say: `(items, withheld)`.
+fn carried_counts(lab: &Lab) -> Vec<Option<(u32, u32)>> {
+    let pair = |counts: Option<oath_core::inference::ReasoningCarriedCounts>| {
+        counts.map(|c| (c.items(), c.withheld()))
+    };
+    let completions: Vec<_> = lab
+        .events()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::InferenceInvocationCompleted(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    completions
+        .iter()
+        .map(|completed| {
+            let record =
+                inference::get_invocation(&lab.db.reader().unwrap(), completed.invocation_id)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                record.reasoning_carried, completed.reasoning_carried,
+                "the record says as the completion"
+            );
+            pair(completed.reasoning_carried)
+        })
+        .collect()
+}
+
 // A turn keeps each answer's reasoning in memory and sends it to each later
 // call of the turn on its deployment, verbatim, right before the call it led
 // to, the answers in order; nothing of it reaches the ledger, the current state
@@ -3025,6 +3055,9 @@ async fn a_turns_later_calls_carry_its_answers_reasoning_and_nothing_stores_it()
         sent[2]["input"][4]["encrypted_content"], "ENC-TWO-7f3a",
         "as the provider gave it"
     );
+    // Of the proposal: each call's record counts what it carried, the first
+    // none, and nothing withheld.
+    assert_eq!(carried_counts(&lab), [None, Some((1, 0)), Some((2, 0))]);
 
     // The next turn's first call carries none.
     let (url, again) = loopback_server("/v1/responses", vec![(200, responses_answer("yes"))]).await;
@@ -3104,6 +3137,60 @@ async fn a_call_on_another_deployment_carries_none_of_the_first_ones_reasoning()
         ["function_call", "function_call_output"]
     );
     assert!(!elsewhere[0].to_string().contains("ENC-FIRST"));
+}
+
+// A call whose provider set aside the reasoning it was sent records that it
+// carried it and that it was withheld, counts alone: neither the provider's
+// reason nor anything of the reasoning reaches the store. A call that fails
+// carried nothing it can say, and records none.
+#[tokio::test]
+async fn a_calls_record_counts_the_reasoning_its_provider_set_aside() {
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\n").unwrap();
+    let mut withheld = responses_answer("read once");
+    withheld["input_transformations"] = json!([{
+        "id": "rs_c1", "type": "reasoning", "action": "removed",
+        "reason": "model_mismatch-7f3a"
+    }]);
+    let overloaded = json!({ "error": { "type": "server_error", "message": "busy" } });
+    let (url, _seen) = loopback_server(
+        "/v1/responses",
+        vec![
+            (
+                200,
+                responses_reasoned_call("c1", "ENC-SET-ASIDE-7f3a", "notes.txt"),
+            ),
+            (503, overloaded),
+            (200, withheld),
+        ],
+    )
+    .await;
+    reasoning_openai(&lab, &[("gpt", &url)]);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    let outcome = rt
+        .prompt(session, "read notes.txt", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("read once"),
+        "{:?}",
+        outcome.failure
+    );
+    assert_eq!(
+        carried_counts(&lab),
+        [None, None, Some((1, 1))],
+        "the answer, the failed retry, then the call answered"
+    );
+    drop(rt);
+    for marker in ["ENC-SET-ASIDE-7f3a", "model_mismatch-7f3a"] {
+        assert_eq!(
+            any_file_holds(lab.dir.path(), marker.as_bytes()),
+            None,
+            "{marker} was written"
+        );
+    }
 }
 
 /// A scripted answer calling `tool` with `arguments`.

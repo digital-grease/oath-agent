@@ -204,6 +204,7 @@ fn an_invocation(
         retry_of_invocation_id: None,
         retry_reason: None,
         error_class: None,
+        reasoning_carried: None,
     }
 }
 
@@ -333,6 +334,7 @@ fn commit_completion(
                 usage: Usage::default(),
                 structured_output_mechanism: None,
                 error_class: None,
+                reasoning_carried: None,
             }),
         )
         .id(h.world.next_id())
@@ -346,6 +348,7 @@ fn commit_completion(
             finish_reason: Some(finish_reason),
             structured_output_mechanism: None,
             error_class: None,
+            reasoning_carried: None,
         }],
     )
 }
@@ -890,6 +893,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                     usage,
                     structured_output_mechanism: None,
                     error_class: None,
+                    reasoning_carried: None,
                 }),
             )
             .id(h.world.next_id())
@@ -903,6 +907,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                 finish_reason: Some(FinishReason::ToolCall),
                 structured_output_mechanism: None,
                 error_class: None,
+                reasoning_carried: None,
             }],
         )
         .expect("commit the completion");
@@ -1267,6 +1272,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                     usage: Usage::default(),
                     structured_output_mechanism: None,
                     error_class: None,
+                    reasoning_carried: None,
                 }),
             )
             .id(h.world.next_id())
@@ -1279,6 +1285,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                 finish_reason: Some(FinishReason::Stop),
                 structured_output_mechanism: None,
                 error_class: None,
+                reasoning_carried: None,
             }],
         )
         .expect_err("there is nothing to complete");
@@ -1697,6 +1704,7 @@ fn commit_closing(
                 usage,
                 structured_output_mechanism: None,
                 error_class: None,
+                reasoning_carried: None,
             }),
         )
         .id(h.world.next_id())
@@ -1710,6 +1718,7 @@ fn commit_closing(
             finish_reason: Some(FinishReason::Error),
             structured_output_mechanism: None,
             error_class,
+            reasoning_carried: None,
         }],
     )
 }
@@ -1798,5 +1807,123 @@ fn a_fallback_decision_keeps_the_step_it_was_made_at() {
             .unwrap()
             .unwrap(),
         route
+    );
+}
+
+/// Close one invocation completed, having carried `counts` of its turn's
+/// reasoning.
+fn commit_carrying(
+    h: &Harness,
+    b: &Bootstrap,
+    invocation_id: InvocationId,
+    counts: Option<oath_core::inference::ReasoningCarriedCounts>,
+) -> StoreResult<EventEnvelope> {
+    h.writer.commit(
+        NewEvent::builder(
+            StreamRef::inference(invocation_id),
+            h.now(),
+            DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
+                invocation_id,
+                finish_reason: FinishReason::ToolCall,
+                usage: Usage::default(),
+                structured_output_mechanism: None,
+                error_class: None,
+                reasoning_carried: counts,
+            }),
+        )
+        .id(h.world.next_id())
+        .session(b.session_id)
+        .agent(b.agent_id)
+        .build(),
+        vec![StateMutation::CompleteInferenceInvocation {
+            invocation_id,
+            status: InvocationStatus::Completed,
+            usage: Usage::default(),
+            finish_reason: Some(FinishReason::ToolCall),
+            structured_output_mechanism: None,
+            error_class: None,
+            reasoning_carried: counts,
+        }],
+    )
+}
+
+// An invocation records how much of its turn's reasoning it carried and how
+// much its provider set aside, as counts, on its row and on its completion
+// alike; one that carried none records none, and its completion says nothing of
+// it; the table refuses counts that break their rules, and a row that holds
+// such counts anyway reads as damage, never as a count.
+#[test]
+fn an_invocation_records_the_reasoning_it_carried_as_counts_and_refuses_broken_ones() {
+    use oath_core::inference::ReasoningCarriedCounts;
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let store = SqliteEventStore::from_writer(&h.writer);
+
+    let carried = commit_pass(&h, &b, common::turn_id(&h.world), None);
+    let counts = ReasoningCarriedCounts::new(3, 1);
+    let completion = commit_carrying(&h, &b, carried.invocation.id, counts).unwrap();
+    let stored = inference::get_invocation(&h.db.reader().unwrap(), carried.invocation.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.reasoning_carried, counts);
+    let read = store.read_one(completion.id).unwrap().unwrap();
+    let DomainEvent::InferenceInvocationCompleted(read) = read.payload else {
+        panic!("the completion reads back as itself");
+    };
+    assert_eq!(read.reasoning_carried, counts, "the ledger says as the row");
+
+    let none = commit_pass(&h, &b, common::turn_id(&h.world), None);
+    let completion = commit_carrying(&h, &b, none.invocation.id, None).unwrap();
+    let stored = inference::get_invocation(&h.db.reader().unwrap(), none.invocation.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.reasoning_carried, None);
+    let read = store.read_one(completion.id).unwrap().unwrap();
+    let payload = serde_json::to_value(&read.payload).unwrap();
+    assert!(
+        !payload.to_string().contains("reasoning_carried"),
+        "absent, not null: {payload}"
+    );
+
+    let raw = rusqlite::Connection::open(h.db.path()).unwrap();
+    let set = |carried: Option<i64>, withheld: Option<i64>| {
+        raw.execute(
+            "UPDATE inference_invocations
+             SET reasoning_items_carried = ?1, reasoning_items_withheld = ?2
+             WHERE id = ?3",
+            rusqlite::params![carried, withheld, none.invocation.id.to_string()],
+        )
+    };
+    for (carried, withheld) in [
+        (Some(0), Some(0)),
+        (Some(2), Some(3)),
+        (Some(2), Some(-1)),
+        (Some(2), None),
+        (None, Some(0)),
+    ] {
+        assert!(
+            set(carried, withheld).is_err(),
+            "{carried:?} carried, {withheld:?} withheld is refused"
+        );
+    }
+    set(Some(2), Some(2)).expect("every item withheld is a count");
+
+    raw.pragma_update(None, "ignore_check_constraints", "ON")
+        .unwrap();
+    set(Some(2), Some(3)).unwrap();
+    assert!(
+        matches!(
+            inference::get_invocation(&h.db.reader().unwrap(), none.invocation.id),
+            Err(StoreError::CorruptRow { .. })
+        ),
+        "more withheld than carried is damage"
+    );
+    set(None, Some(1)).unwrap();
+    assert!(
+        matches!(
+            inference::get_invocation(&h.db.reader().unwrap(), none.invocation.id),
+            Err(StoreError::CorruptRow { .. })
+        ),
+        "a count without the one it is part of is damage"
     );
 }

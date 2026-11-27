@@ -212,6 +212,13 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "structured_output_mechanism": completed
                 .structured_output_mechanism
                 .map(crate::dto::StructuredOutputMechanism::from),
+            // How much of its turn's reasoning the call carried and how much
+            // its provider set aside, counts alone, absent where it carried
+            // none.
+            "reasoning_carried": completed.reasoning_carried.map(|counts| json!({
+                "items": counts.items(),
+                "withheld": counts.withheld(),
+            })),
         })),
         DomainEvent::ToolCallRequested(requested) => Some(json!({
             "operation_id": requested.operation_id,
@@ -797,6 +804,7 @@ mod tests {
                     },
                     structured_output_mechanism: None,
                     error_class: class,
+                    reasoning_carried: None,
                 },
             )
         };
@@ -829,6 +837,35 @@ mod tests {
         assert_eq!(plan["usage"]["priced"], "PLAN");
     }
 
+    // A call's frame says how much of its turn's reasoning it carried and how
+    // much its provider set aside, as counts, and is silent where it carried
+    // none.
+    #[test]
+    fn a_calls_frame_counts_the_reasoning_it_carried_and_names_none_of_it() {
+        let completed = |carried| {
+            DomainEvent::InferenceInvocationCompleted(
+                oath_core::event::InferenceInvocationCompleted {
+                    invocation_id: oath_core::ids::InvocationId::generate(),
+                    finish_reason: oath_core::inference::FinishReason::ToolCall,
+                    usage: oath_core::inference::Usage::default(),
+                    structured_output_mechanism: None,
+                    error_class: None,
+                    reasoning_carried: carried,
+                },
+            )
+        };
+        let carried = body(&completed(
+            oath_core::inference::ReasoningCarriedCounts::new(3, 1),
+        ))
+        .unwrap();
+        assert_eq!(
+            carried["reasoning_carried"],
+            json!({ "items": 3, "withheld": 1 })
+        );
+        let none = body(&completed(None)).unwrap();
+        assert!(none["reasoning_carried"].is_null(), "{none}");
+    }
+
     #[test]
     fn the_structured_output_mechanism_crosses_as_a_wire_vocabulary() {
         // The design exposes provenance so a consumer can tell how a value was
@@ -843,6 +880,7 @@ mod tests {
                     usage: oath_core::inference::Usage::default(),
                     structured_output_mechanism: mechanism,
                     error_class: None,
+                    reasoning_carried: None,
                 },
             )
         };

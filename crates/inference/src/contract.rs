@@ -375,6 +375,16 @@ pub struct ReasoningCarried {
     pub withheld: Vec<String>,
 }
 
+impl ReasoningCarried {
+    /// How much was carried and how much set aside, as an invocation's
+    /// record holds it: the counts alone, never the reasons' words, which are
+    /// the provider's; `None` where nothing was sent.
+    #[must_use]
+    pub fn counts(&self) -> Option<oath_core::inference::ReasoningCarriedCounts> {
+        oath_core::inference::ReasoningCarriedCounts::new(self.sent, self.withheld.len())
+    }
+}
+
 /// Why an answer whose reasoning its request kept left none
 /// ([`InferenceResult::reasoning_unkept`]), so a person reading a probe sees
 /// which: what the answer's reasoning was, never anything of it.

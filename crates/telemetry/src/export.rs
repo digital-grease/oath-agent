@@ -200,6 +200,13 @@ pub struct Measures {
     pub exit_code: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<u64>,
+    /// The reasoning items a call carried of its turn's earlier answers,
+    /// where it carried any: counts, never the reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_items_carried: Option<u64>,
+    /// How many of those its provider set aside, beside the count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_items_withheld: Option<u64>,
 }
 
 impl Measures {
@@ -473,6 +480,8 @@ fn measures_of(payload: &DomainEvent) -> Measures {
             m.cached_input_tokens = e.usage.cached_input_tokens;
             m.cache_write_tokens = e.usage.cache_write_tokens;
             m.cost_micros = e.usage.cost_micros;
+            m.reasoning_items_carried = e.reasoning_carried.map(|c| u64::from(c.items()));
+            m.reasoning_items_withheld = e.reasoning_carried.map(|c| u64::from(c.withheld()));
         }
         DomainEvent::ContextCompiled(e) => {
             m.selected_fragments = Some(u64::from(e.selected_fragment_count));
@@ -644,6 +653,38 @@ mod tests {
         assert_eq!(record.event_type, "tool.call.requested");
         assert_eq!(record.global_seq, 7);
         assert_eq!(record.trace_id, call.session_id.map(|s| s.to_string()));
+    }
+
+    // A call's counts of the reasoning it carried are measures, at every
+    // visibility, as its tokens are; a call that carried none measures none.
+    #[test]
+    fn a_calls_carried_reasoning_is_counted_among_its_measures() {
+        let completed = |carried| {
+            envelope(
+                DomainEvent::InferenceInvocationCompleted(
+                    oath_core::event::InferenceInvocationCompleted {
+                        invocation_id: oath_core::ids::InvocationId::generate(),
+                        finish_reason: oath_core::inference::FinishReason::ToolCall,
+                        usage: oath_core::inference::Usage::default(),
+                        structured_output_mechanism: None,
+                        error_class: None,
+                        reasoning_carried: carried,
+                    },
+                ),
+                Sensitivity::Normal,
+            )
+        };
+        let carried = completed(oath_core::inference::ReasoningCarriedCounts::new(2, 1));
+        for visibility in [ExportVisibility::Metadata, ExportVisibility::Safe] {
+            let record = project_event(&carried, visibility, &NoLookup);
+            assert_eq!(record.measures.reasoning_items_carried, Some(2));
+            assert_eq!(record.measures.reasoning_items_withheld, Some(1));
+        }
+        let none = project_event(&completed(None), ExportVisibility::Metadata, &NoLookup);
+        assert_eq!(none.measures.reasoning_items_carried, None);
+        assert_eq!(none.measures.reasoning_items_withheld, None);
+        let text = serde_json::to_string(&none).unwrap();
+        assert!(!text.contains("reasoning_items"), "{text}");
     }
 
     // SAFE adds named fields, cut, and never a body, here the call's arguments.
