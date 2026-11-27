@@ -795,11 +795,13 @@ impl AgentHost {
             }
         }
         // What it is offered shows no more of another agent's reasoning than
-        // its `sibling_reasoning` does: below `FULL`, no offered artifact is a
-        // result's whole record, a task's delivered answer or a rendering of a
-        // model's words. Such a result is handed on in `inputs`, which shows it
-        // as the level allows; an offer would show it whole, and `HIDDEN` would
-        // hide nothing from a verifier offered its implementer's result.
+        // its `sibling_reasoning` does: below `FULL`, an offered artifact is
+        // the output of work or what a person's message brought, and nothing
+        // else. A result is handed on in `inputs`, which shows it as the level
+        // allows; an offer would show it whole, and `HIDDEN` would hide nothing
+        // from a verifier offered its implementer's result, or its long last
+        // message. The rule is closed, so an artifact of a kind added later is
+        // refused until it is named.
         if sibling_reasoning < oath_core::task::SiblingReasoning::Full {
             let level = match sibling_reasoning {
                 oath_core::task::SiblingReasoning::Hidden => "HIDDEN",
@@ -807,12 +809,20 @@ impl AgentHost {
                 oath_core::task::SiblingReasoning::Full => "FULL",
             };
             for artifact in &request.artifacts {
-                if agent_repo::holds_an_agents_reasoning(&reader, *artifact)? {
-                    return Err(refused(format!(
-                        "artifact {artifact} holds an agent's conclusions, which a child shown \
-                         {level} reasoning is not offered; hand its result on in `inputs`, \
-                         where it is shown as {level} allows"
-                    )));
+                match agent_repo::offered_artifact(&reader, *artifact)? {
+                    agent_repo::OfferedArtifact::Evidence => {}
+                    agent_repo::OfferedArtifact::Unknown => {
+                        return Err(refused(format!("there is no artifact {artifact}")));
+                    }
+                    agent_repo::OfferedArtifact::MayHoldReasoning => {
+                        return Err(refused(format!(
+                            "artifact {artifact} is not a command's output, a diff, a workspace \
+                             snapshot, a display or what a person's message brought, so it may \
+                             hold an agent's words, which a child shown {level} reasoning is \
+                             not offered; hand a result on in `inputs`, where it is shown as \
+                             {level} allows"
+                        )));
+                    }
                 }
             }
         }

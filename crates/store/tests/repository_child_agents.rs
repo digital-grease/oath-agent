@@ -426,3 +426,83 @@ fn a_batch_commits_all_of_its_events_or_none() {
     );
     assert_eq!(budget::get(&reader, budget.id).unwrap(), Some(budget));
 }
+
+// What a child shown less than its siblings' whole reasoning may be offered is
+// closed. The output of work is offered, a process's output, a diff, a
+// workspace snapshot, a display, and so is what a person's message brought,
+// though it is stored as any bytes are; every other artifact may hold an
+// agent's words, a long message, a tool call's arguments or a note among them,
+// and is not; and an artifact that does not exist is said to be unknown.
+#[test]
+fn below_full_a_child_is_offered_the_output_of_work_and_what_a_person_brought() {
+    use oath_core::artifact::{ArtifactRef, ArtifactRole};
+    use oath_core::event::{ContentRef, DomainEvent, EditorAttachment, UserMessageReceived};
+    use oath_store::repository::agent::OfferedArtifact;
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let put = |kind: ArtifactKind| {
+        h.artifacts
+            .put(b"words or work", PutRequest::new(kind, "text/plain"))
+            .unwrap()
+            .id
+    };
+    let offered =
+        |artifact: ArtifactId| agent::offered_artifact(&h.db.reader().unwrap(), artifact).unwrap();
+    for kind in [
+        ArtifactKind::ProcessStdout,
+        ArtifactKind::ProcessStderr,
+        ArtifactKind::Diff,
+        ArtifactKind::WorkspaceSnapshot,
+        ArtifactKind::Display,
+    ] {
+        let label = format!("{kind:?}");
+        assert_eq!(offered(put(kind)), OfferedArtifact::Evidence, "{label}");
+    }
+    for kind in [
+        ArtifactKind::Report,
+        ArtifactKind::Trace,
+        ArtifactKind::ModelIoTrace,
+        ArtifactKind::ContextTrace,
+        ArtifactKind::AgentReport,
+        ArtifactKind::ResultSet,
+        ArtifactKind::Blob,
+    ] {
+        let label = format!("{kind:?}");
+        assert_eq!(
+            offered(put(kind)),
+            OfferedArtifact::MayHoldReasoning,
+            "{label}"
+        );
+    }
+
+    let attached = put(ArtifactKind::Blob);
+    let said = put(ArtifactKind::Blob);
+    let mut message = h.user_message(b.session_id, "check it against my spec");
+    message.payload = DomainEvent::UserMessageReceived(UserMessageReceived {
+        content: ContentRef::artifact(said, "a long instruction").unwrap(),
+        attachments: vec![EditorAttachment {
+            artifact_id: attached,
+            uri: "file:///home/person/spec.md".into(),
+            media_type: "text/markdown".into(),
+        }],
+        integration_prompt: None,
+        integration_prompt_answer: None,
+    });
+    message.artifact_refs = vec![
+        ArtifactRef::new(said, ArtifactRole::Input),
+        ArtifactRef::new(attached, ArtifactRole::Input),
+    ];
+    h.writer.commit(message, Vec::new()).unwrap();
+    assert_eq!(offered(attached), OfferedArtifact::Evidence, "the person's");
+    assert_eq!(
+        offered(said),
+        OfferedArtifact::Evidence,
+        "the person's words"
+    );
+    assert_eq!(
+        offered(put(ArtifactKind::Blob)),
+        OfferedArtifact::MayHoldReasoning,
+        "bytes no message brought"
+    );
+    assert_eq!(offered(ArtifactId::generate()), OfferedArtifact::Unknown);
+}

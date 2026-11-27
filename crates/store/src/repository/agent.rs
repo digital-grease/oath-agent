@@ -572,31 +572,84 @@ pub fn result_names_artifact(
     )?)
 }
 
-/// Whether `artifact_id` holds an agent's reasoning rather than primary
-/// evidence of its work: a result's whole record, a child's or a remote
-/// task's; the structured answer a task delivered; or a rendering of a
-/// model's input or output. What a sibling's commands printed and the diffs
-/// of its change sets are evidence, and none of these.
+/// What an artifact offered to a child is, for a child shown less than its
+/// siblings' whole reasoning: see [`offered_artifact`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferedArtifact {
+    /// There is no such artifact.
+    Unknown,
+    /// The output of work, or what a person's message brought: what a
+    /// child is offered at any level.
+    Evidence,
+    /// Anything else, which may hold an agent's words.
+    MayHoldReasoning,
+}
+
+/// What `artifact_id` is, offered to a child shown less than its siblings'
+/// whole reasoning: [`OfferedArtifact::Evidence`] only where it is the output
+/// of work, a process's output, a diff, a workspace snapshot or a display, or
+/// where a person's message brought it, its words, an attachment or an
+/// integration's answer to the prompt it invoked; and never a result's whole
+/// record or the answer a task delivered, whatever its kind. Everything else
+/// may hold an agent's words: a long message, a tool call's arguments, a note,
+/// a checkpoint's summary, a rendering of a model's input or output, a remote
+/// agent's record. So the rule is closed: an artifact of a kind added later is
+/// not offered below `FULL` until it is named here.
 ///
 /// # Errors
 ///
 /// Returns the store's error.
-pub fn holds_an_agents_reasoning(
+pub fn offered_artifact(
     connection: &Connection,
     artifact_id: oath_core::ids::ArtifactId,
-) -> StoreResult<bool> {
-    let traces = [
-        super::enum_to_sql(&oath_core::artifact::ArtifactKind::ModelIoTrace)?,
-        super::enum_to_sql(&oath_core::artifact::ArtifactKind::ContextTrace)?,
-    ];
+) -> StoreResult<OfferedArtifact> {
+    use oath_core::artifact::ArtifactKind;
     let id = artifact_id.to_string();
-    Ok(connection.query_row(
+    let Some(kind) = connection
+        .query_row("SELECT kind FROM artifacts WHERE id = ?1", [&id], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        return Ok(OfferedArtifact::Unknown);
+    };
+    let answered = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM agent_results WHERE artifact_id = ?1)
-             OR EXISTS (SELECT 1 FROM task_state WHERE deliverable_ref = ?1)
-             OR EXISTS (SELECT 1 FROM artifacts WHERE id = ?1 AND kind IN (?2, ?3))",
-        params![id, traces[0], traces[1]],
+             OR EXISTS (SELECT 1 FROM task_state WHERE deliverable_ref = ?1)",
+        [&id],
         |row| row.get::<_, bool>(0),
-    )?)
+    )?;
+    if answered {
+        return Ok(OfferedArtifact::MayHoldReasoning);
+    }
+    let work = [
+        ArtifactKind::ProcessStdout,
+        ArtifactKind::ProcessStderr,
+        ArtifactKind::Diff,
+        ArtifactKind::WorkspaceSnapshot,
+        ArtifactKind::Display,
+    ]
+    .iter()
+    .map(super::enum_to_sql)
+    .collect::<StoreResult<Vec<String>>>()?;
+    if work.contains(&kind) {
+        return Ok(OfferedArtifact::Evidence);
+    }
+    // A person's message names everything it brought among its references
+    // (`DomainEvent::referenced_artifacts`), which its commit checks.
+    let brought = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM event_artifact_refs r
+                         JOIN events e ON e.global_seq = r.event_global_seq
+                         WHERE r.artifact_id = ?1
+                           AND e.type = 'session.user_message.received')",
+        [&id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(if brought {
+        OfferedArtifact::Evidence
+    } else {
+        OfferedArtifact::MayHoldReasoning
+    })
 }
 
 /// The result of the remote task `remote_task_id`, once it has one.

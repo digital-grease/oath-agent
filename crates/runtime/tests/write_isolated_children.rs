@@ -780,6 +780,9 @@ pub(crate) struct Named {
     diff: oath_core::ids::ArtifactId,
     /// The words of a verifier's answer its contract refused.
     refused_words: oath_core::ids::ArtifactId,
+    /// The implementer's last message, where it was long enough to be
+    /// stored apart from its event.
+    last_message: oath_core::ids::ArtifactId,
 }
 
 impl Named {
@@ -805,6 +808,9 @@ impl Named {
                 .parse()
                 .unwrap(),
             refused_words: "artifact_00000000-0000-7000-8000-000000000003"
+                .parse()
+                .unwrap(),
+            last_message: "artifact_00000000-0000-7000-8000-000000000004"
                 .parse()
                 .unwrap(),
         }
@@ -870,6 +876,21 @@ fn named_by(lab: &Lab, session_id: SessionId, was: Named) -> Named {
                     .and_then(|state| state.deliverable_ref)
                 {
                     named.deliverable = delivered;
+                }
+                if let Some(said) =
+                    lab.events(session_id)
+                        .iter()
+                        .rev()
+                        .find_map(|e| match &e.payload {
+                            DomainEvent::AssistantMessageCompleted(said)
+                                if e.agent_id == Some(child.id) =>
+                            {
+                                said.content.artifact_id()
+                            }
+                            _ => None,
+                        })
+                {
+                    named.last_message = said;
                 }
             }
             "verifier" => {
@@ -1192,13 +1213,18 @@ fn offer_verifier(
     )
 }
 
-// Under HIDDEN the artifacts passed on are a sibling's command outputs and its
-// change sets' diffs, never its conclusions. A verifier offered its
-// implementer's whole result, or the answer the implementer delivered, is
-// refused, since the offer would show it what HIDDEN hides; one offered the
-// diff of the change set it verifies is admitted with it.
+// Under HIDDEN the artifacts passed on are the output of work, a sibling's
+// command outputs and its change sets' diffs, never its words. A verifier
+// offered its implementer's whole result, the answer the implementer delivered,
+// or its last message, stored apart for its length, is refused, since the offer
+// would show it what HIDDEN hides; one offered the diff of the change set it
+// verifies is admitted with it.
 #[tokio::test]
 async fn a_verifier_is_never_offered_its_implementers_conclusions() {
+    let reasons = format!(
+        "done: {}",
+        "the notes say who wrote them, so the change is right. ".repeat(200)
+    );
     let (lab, session_id, named) = run_naming(
         |_| {},
         |named: Named| {
@@ -1207,9 +1233,10 @@ async fn a_verifier_is_never_offered_its_implementers_conclusions() {
                 join(),
                 create_notes(),
                 complete(named.implementer, 2),
-                answer("done"),
+                answer(&reasons),
                 offer_verifier(named.changeset, named.result_record),
                 offer_verifier(named.changeset, named.deliverable),
+                offer_verifier(named.changeset, named.last_message),
                 offer_verifier(named.changeset, named.diff),
                 join(),
                 shell("cat notes.txt"),
@@ -1221,14 +1248,17 @@ async fn a_verifier_is_never_offered_its_implementers_conclusions() {
     )
     .await;
     assert_eq!(kind_of(&lab, named.diff), "DIFF");
+    assert_eq!(kind_of(&lab, named.last_message), "REPORT");
     let failures = root_failures(&lab, session_id);
-    assert_eq!(failures.len(), 2, "{failures:?}");
-    for (refused, offered) in failures
-        .iter()
-        .zip([named.result_record, named.deliverable])
+    assert_eq!(failures.len(), 3, "{failures:?}");
+    for (refused, offered) in
+        failures
+            .iter()
+            .zip([named.result_record, named.deliverable, named.last_message])
     {
         assert!(
-            refused.contains(&format!("artifact {offered} holds an agent's conclusions"))
+            refused.contains(&format!("artifact {offered} is not a command's output"))
+                && refused.contains("may hold an agent's words")
                 && refused.contains("HIDDEN"),
             "{refused}"
         );
@@ -1278,7 +1308,7 @@ async fn a_child_is_offered_a_siblings_conclusions_only_at_full() {
     let failures = root_failures(&lab, session_id);
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
-        failures[0].contains("holds an agent's conclusions") && failures[0].contains("SUMMARY"),
+        failures[0].contains("may hold an agent's words") && failures[0].contains("SUMMARY"),
         "{}",
         failures[0]
     );
@@ -1309,7 +1339,7 @@ async fn a_refused_answers_words_are_not_offered_to_the_next_verifier() {
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
         failures[0].contains(&format!(
-            "artifact {} holds an agent's conclusions",
+            "artifact {} is not a command's output",
             named.refused_words
         )),
         "{}",
