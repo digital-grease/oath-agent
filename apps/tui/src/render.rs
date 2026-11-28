@@ -63,8 +63,8 @@ pub trait Renderer: Send {
 
     /// Show the session's last exchange as it is opened again: `frames`, its
     /// latest prompt and the answers its root agent gave after it. The line
-    /// shell prints them bounded ([`crate::shell::recap_lines`]); the
-    /// full-screen client draws them as it draws any prompt and answer.
+    /// shell prints them bounded (`crate::shell::recap_lines`); the full-screen
+    /// client draws them as it draws any prompt and answer.
     fn recap(&mut self, frames: &[EventFrame], root_agent: Option<oath_core::ids::AgentId>) {
         for line in crate::shell::recap_lines(frames, root_agent) {
             self.line(&line);
