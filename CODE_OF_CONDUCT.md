@@ -21,16 +21,17 @@ These are not accepted, anywhere in the project's spaces:
 
 ## Reporting
 
-On the comment, issue, discussion or pull request, use **Report content**,
-then **Report to repository admins**, which reaches the maintainer and no
-one else. Anything else, such as a private message, can be reported to
-GitHub itself from the same menu.
+On the comment, issue, discussion or pull request, use **Report content**
+in its menu. The report goes to GitHub privately, and GitHub acts on what
+breaks its own rules, as
+[Reporting abuse or spam](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam)
+describes.
 
 ## What happens
 
-The maintainer reads every report and acts in proportion: a word in
-private, editing or removing what was posted, locking a conversation, or
-blocking someone from the repository. The person reported is told why,
+The maintainer acts on what breaks this code wherever they see it, in
+proportion: a word with the person, editing or removing what was posted,
+locking a conversation, or blocking someone. The person is told why,
 except where telling them would put someone at risk.
 
 This applies in the repository and its issues, discussions and pull
