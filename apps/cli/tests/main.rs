@@ -12,6 +12,7 @@ mod client;
 mod client_answers;
 mod client_endings;
 mod client_input;
+mod closed_output;
 mod config_commands;
 mod corpus;
 mod daemon_client;

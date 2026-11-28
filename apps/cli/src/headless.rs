@@ -82,6 +82,10 @@ pub(crate) const BUDGET: u8 = 9;
 pub(crate) const REFUSED: u8 = 10;
 /// Interrupted: by the person, or by its host's stop.
 pub(crate) const INTERRUPTED: u8 = 130;
+/// Standard output or standard error was closed under the command, as
+/// every command ends then ([`crate::closed_output`]): 128 and `SIGPIPE`'s
+/// 13, as a shell reports a program that signal stopped.
+pub(crate) const CLOSED_OUTPUT: u8 = 141;
 
 /// Every exit code a command that runs a turn ends with, and what it means,
 /// in the words `guide/headless.md`'s table gives. Closed: a test and the
@@ -111,6 +115,10 @@ pub(crate) const EXIT_CODES: &[(u8, &str)] = &[
     (BUDGET, "a budget ran out"),
     (REFUSED, "the model declined to answer"),
     (INTERRUPTED, "interrupted, by you or by its host's stop"),
+    (
+        CLOSED_OUTPUT,
+        "its output was closed before it was done, as `head` closes it",
+    ),
 ];
 
 /// What `code` means, in the table's words.
@@ -1072,7 +1080,7 @@ mod tests {
     #[test]
     fn the_exit_codes_are_one_closed_table() {
         let codes: Vec<u8> = EXIT_CODES.iter().map(|(code, _)| *code).collect();
-        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 130]);
+        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 130, 141]);
         let guide = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guide/headless.md"),
         )

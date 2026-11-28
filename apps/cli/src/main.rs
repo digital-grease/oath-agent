@@ -141,6 +141,7 @@
 mod accounts;
 mod acp;
 mod backup;
+mod closed_output;
 mod configuration;
 mod daemon;
 mod daemon_log;
@@ -2037,6 +2038,9 @@ fn main() -> ExitCode {
         eprintln!("oath: refused to start: {why}");
         return ExitCode::from(FAILURE);
     }
+    // A reader that stops reading, as `head` does, ends the process quietly
+    // with 141 rather than a panic's message.
+    closed_output::end_quietly_when_closed();
     // Inside a sandbox, before its command: Landlock's step restricts
     // itself and becomes the command, whose words no option parser may
     // read, and whose descriptors it passes on as it found them. Nothing else

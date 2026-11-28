@@ -55,6 +55,7 @@ answer it, and `oath session resume <session>` goes on once you have.
 | `9` | a budget ran out |
 | `10` | the model declined to answer |
 | `130` | interrupted, by you or by its host's stop |
+| `141` | its output was closed before it was done, as `head` closes it |
 
 A failed turn whose provider refused a key, or a plan whose sign-in has
 lapsed, ends with `4` even when another deployment it fell back to failed
@@ -83,6 +84,10 @@ it, `oath backup` and `oath restore` among them, but `oath daemon run`,
 which ends with `3` when it refuses its configuration. `oath doctor` keeps
 its own: `0` when it finds nothing wrong, `1` when it finds something, and
 `2` when it could not look.
+
+Every oath command, not these alone, ends with `141` and says nothing when
+whatever reads its output stops reading, as `head` does in
+`oath events | head`: the code a shell gives a program stopped that way.
 
 ## `--json`
 
