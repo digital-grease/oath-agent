@@ -62,8 +62,6 @@ pub enum Action {
     Close,
     /// Clear the prompt; on an empty one cancel the turn; again, leave.
     Interrupt,
-    /// Leave the client, the session going on.
-    Leave,
     /// Leave the screen and suspend.
     Suspend,
     /// Send the prompt.
@@ -315,17 +313,10 @@ pub const KEY_BINDINGS: &[KeyBinding] = &[
     KeyBinding {
         keys: "Ctrl-C",
         places: EVERYWHERE,
-        help: "clear the prompt; on an empty one cancel the running turn, and again within \
-               two seconds leave",
+        help: "clear the prompt; on an empty one cancel the running turn; twice within two \
+               seconds, leave the client, the session going on",
         action: Action::Interrupt,
         chords: &[&[Chord::ctrl('c')]],
-    },
-    KeyBinding {
-        keys: "Ctrl-D",
-        places: EVERYWHERE,
-        help: "on an empty prompt leave the client; the session goes on",
-        action: Action::Leave,
-        chords: &[&[Chord::ctrl('d')]],
     },
     KeyBinding {
         keys: "Ctrl-Z",

@@ -156,10 +156,10 @@ closes. `[shell] history = 0` keeps none.
 
 Ctrl-C clears the box. On an empty box with a turn running it cancels the
 turn, as `:cancel` does, and the status bar says `cancelling` until the turn
-ends, whichever of the two asked; a second Ctrl-C within two seconds of the
-first leaves the client. Ctrl-D on an empty box leaves the client; the
-session goes on. Ctrl-Z leaves the screen and suspends the client; `fg`
-brings it back.
+ends, whichever of the two asked. A second Ctrl-C within two seconds of one
+on an empty box, a turn running or not, leaves the client; the session goes
+on. Any other key between the two makes the second a first again. Ctrl-Z
+leaves the screen and suspends the client; `fg` brings it back.
 
 ## Opening a changed file
 
@@ -195,8 +195,7 @@ back to the input box.
 | Tab | everywhere | move the focus: the input box, the transcript, the panel |
 | Shift-Tab | everywhere | move the focus back |
 | Esc | everywhere | close the search, the history or the keys; else back to the input box |
-| Ctrl-C | everywhere | clear the prompt; on an empty one cancel the running turn, and again within two seconds leave |
-| Ctrl-D | everywhere | on an empty prompt leave the client; the session goes on |
+| Ctrl-C | everywhere | clear the prompt; on an empty one cancel the running turn; twice within two seconds, leave the client, the session going on |
 | Ctrl-Z | everywhere | leave the screen and suspend; `fg` brings it back |
 | Enter | the input box | send the prompt, whatever lines it holds; after a `\` at a line's end, a new line |
 | Alt-Enter, Ctrl-J | the input box | add a line |
@@ -350,9 +349,10 @@ drag in most terminals.
 
 ## Leaving
 
-`:quit` or Ctrl-D leaves the client; the session goes on. However the client
-ends, by `:quit`, a hang-up, a terminate, the daemon going away or a crash, it gives
-the terminal back as it found it and prints the `oath session show` command
+`:quit`, or Ctrl-C twice on an empty prompt, leaves the client; the
+session goes on. However the client ends, by `:quit`, a hang-up, a
+terminate, the daemon going away or a crash, it gives the terminal back as
+it found it and prints the `oath session show` command
 that shows what the session did. The conversation stays out of your
 scrollback: with `print_on_exit = true` the client first prints the latest 2,000 lines of
 what it showed to the terminal's normal screen, so they are in your

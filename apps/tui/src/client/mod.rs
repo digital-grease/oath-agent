@@ -32,9 +32,9 @@
 //! lines edited as a line editor edits one, a paste and a prompt composed in the
 //! person's editor each one prompt; its history, kept across clients in the state
 //! directory ([`history`]) and searched with Ctrl-R; the one table of keys
-//! ([`keys`]) and its overlay; Ctrl-C, Ctrl-D and Ctrl-Z; and a changed file opened
-//! in the person's editor at its line ([`editor`]). For a program of the person's
-//! own, an editor, the client leaves the screen and takes it again once it ends. The
+//! ([`keys`]) and its overlay; Ctrl-C and Ctrl-Z; and a changed file opened in the
+//! person's editor at its line ([`editor`]). For a program of the person's own, an
+//! editor, the client leaves the screen and takes it again once it ends. The
 //! questions panel, every approval, question and sign-in answered in place, a policy
 //! answer asked once more, a prompt typed while one waits held, the overlays a
 //! command opens, and the commands beside the keys in the help ([`panel`]). The

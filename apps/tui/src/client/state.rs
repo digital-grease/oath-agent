@@ -9,7 +9,7 @@
 //!
 //! A key reaches it through the one table of keys ([`super::keys`]): the
 //! input box's editing (its buffer, [`super::input::InputBox`]), the
-//! history walked and searched, the help, Ctrl-C, Ctrl-D and Ctrl-Z, and
+//! history walked and searched, the help, Ctrl-C and Ctrl-Z, and
 //! the transcript's selection, search, copy and opening a changed file.
 //!
 //! Each tool call is one block, folded to a line saying what it does and
@@ -747,12 +747,13 @@ pub struct ClientState {
     pub pending: Option<Chord>,
     /// Whether a turn of the session is running, as the frames say.
     pub turn_running: bool,
-    /// The tick a Ctrl-C asked the turn to cancel at, for a second
-    /// Ctrl-C's "really".
-    pub cancelled_at: Option<u64>,
+    /// The tick a Ctrl-C on an empty prompt was pressed at, cancelling a
+    /// running turn or with none: a second within two seconds, no other key
+    /// between, leaves the client (Ctrl-C twice the one way out by a key).
+    pub leave_armed_at: Option<u64>,
     /// The tick a cancel of the running turn was asked at, by Ctrl-C or a
     /// typed `:cancel`: the status bar's "cancelling" until the turn ends.
-    /// Apart from [`Self::cancelled_at`], so a Ctrl-C after a typed `:cancel`
+    /// Apart from [`Self::leave_armed_at`], so a Ctrl-C after a typed `:cancel`
     /// cancels rather than leaves.
     pub cancel_asked_at: Option<u64>,
     /// The files the latest turn changed, in the order they were first
@@ -833,7 +834,7 @@ impl ClientState {
             help: None,
             pending: None,
             turn_running: false,
-            cancelled_at: None,
+            leave_armed_at: None,
             cancel_asked_at: None,
             changes: Vec::new(),
             requested: Vec::new(),
@@ -1538,6 +1539,12 @@ impl ClientState {
 
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Any key but Ctrl-C between two Ctrl-Cs: the second is a first
+        // again, so a Ctrl-C after a new prompt cancels its turn rather than
+        // leaving.
+        if !(control && key.code == KeyCode::Char('c')) {
+            self.leave_armed_at = None;
+        }
         // The keys' overlay, while open, takes every key.
         if self.help.is_some() {
             self.help_key(key);
@@ -1649,12 +1656,6 @@ impl ClientState {
             Action::AnswerSession => return self.answer_selected(ApprovalAnswer::AllowedSession),
             Action::AnswerPolicy => return self.answer_selected(ApprovalAnswer::AllowedPolicy),
             Action::Interrupt => return self.interrupt(),
-            Action::Leave => {
-                if self.input.is_empty() {
-                    return vec![Effect::Send(":quit".to_owned())];
-                }
-                self.say("Ctrl-D leaves once the prompt is empty; Ctrl-C clears it".to_owned());
-            }
             Action::Suspend => return vec![Effect::Suspend],
             Action::Send => return self.enter(),
             Action::Newline => self.input.insert('\n'),
@@ -1703,31 +1704,36 @@ impl ClientState {
     }
 
     /// Ctrl-C: the prompt cleared; on an empty one a running turn asked to
-    /// cancel, as `:cancel` does; a second within two seconds of that the
-    /// person's "really", leaving the client as an in-process command's
-    /// second ends it. The status bar says which.
+    /// cancel, as `:cancel` does; and a second within two seconds of a
+    /// Ctrl-C on an empty prompt, running or not, the person's "really",
+    /// leaving the client as an in-process command's second ends it (Ctrl-D no
+    /// longer leaving). The status bar says which.
     fn interrupt(&mut self) -> Vec<Effect> {
         if !self.input.is_empty() {
             self.input.clear();
             self.walk = None;
-            self.say("cleared; Ctrl-C on an empty prompt cancels a running turn".to_owned());
+            self.say(
+                "cleared; Ctrl-C on an empty prompt cancels a running turn, and twice leaves"
+                    .to_owned(),
+            );
             return Vec::new();
         }
-        if let Some(at) = self.cancelled_at
+        if let Some(at) = self.leave_armed_at
             && self.ticks.saturating_sub(at) <= AGAIN_TICKS
         {
             self.say("leaving; the session goes on".to_owned());
             return vec![Effect::Send(":quit".to_owned())];
         }
         if self.turn_running {
-            self.cancelled_at = Some(self.ticks);
+            self.leave_armed_at = Some(self.ticks);
             self.cancel_asked_at = Some(self.ticks);
             self.say(
                 "cancelling the turn; Ctrl-C again within two seconds leaves the client".to_owned(),
             );
             return vec![Effect::Send(":cancel".to_owned())];
         }
-        self.say("no turn is running; Ctrl-D or `:quit` leaves".to_owned());
+        self.leave_armed_at = Some(self.ticks);
+        self.say("Ctrl-C again within two seconds leaves; the session goes on".to_owned());
         Vec::new()
     }
 

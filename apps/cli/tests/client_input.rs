@@ -5,9 +5,9 @@
 //! across clients in a file of the person's alone, and none kept with `[shell]
 //! history = 0`; a changed file opened in the person's editor at its line and a
 //! path outside the folder refused; Ctrl-C clearing, cancelling and leaving;
-//! Ctrl-Z giving the screen back and taking it again; Ctrl-D leaving with the
-//! output kept. The screens themselves are held by `oath-tui`'s `TestBackend`
-//! tests; the lab and the terminal are `client`'s.
+//! Ctrl-Z giving the screen back and taking it again; Ctrl-C twice leaving with
+//! the output kept. The screens themselves are held by `oath-tui`'s
+//! `TestBackend` tests; the lab and the terminal are `client`'s.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -297,11 +297,11 @@ fn ctrl_c_clears_then_cancels_then_a_second_within_two_seconds_leaves() {
     assert!(!printed.contains("half typed"), "{printed}");
 }
 
-// Ctrl-Z gives the screen back and takes it again once continued; Ctrl-D on an
-// empty buffer leaves the client, the output kept in the scrollback and the
-// session going on.
+// Ctrl-Z gives the screen back and takes it again once continued; Ctrl-C twice
+// on an empty buffer leaves the client, the output kept in the scrollback and
+// the session going on.
 #[test]
-fn ctrl_z_gives_the_screen_back_and_ctrl_d_leaves_with_the_output_kept() {
+fn ctrl_z_gives_the_screen_back_and_ctrl_c_twice_leaves_with_the_output_kept() {
     let lab = Lab::new();
     printing_on_exit(&lab);
     let _daemon = lab.daemon();
@@ -314,7 +314,7 @@ fn ctrl_z_gives_the_screen_back_and_ctrl_d_leaves_with_the_output_kept() {
     // process group has no shell to stop it for, the stop is not made.
     terminal.signal(rustix::process::Signal::CONT);
     terminal.wait_for(ALTERNATE, 2);
-    terminal.type_in(b"\x04");
+    terminal.type_in(b"\x03\x03");
     let (status, after) = terminal.wait();
     assert!(status.success(), "{status}\n{}", terminal.text());
     terminal.given_back(&after, true);

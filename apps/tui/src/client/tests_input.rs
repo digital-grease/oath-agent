@@ -683,13 +683,29 @@ fn f1_question_mark_and_help_show_every_key_and_question_mark_types_in_the_box()
 
 // Ctrl-C clears a buffer with text; on an empty one with a turn running it asks
 // the turn to cancel, as `:cancel` does; a second within two seconds is the
-// person's "really" and leaves; past two seconds it cancels again; with no turn
-// running it says so.
+// person's "really" and leaves; past two seconds it cancels again. With no turn
+// running: Ctrl-C twice is the way out, the first saying so; and a key between
+// the two makes the second a first again.
 #[test]
 fn ctrl_c_clears_then_cancels_then_a_second_within_two_seconds_leaves() {
+    let mut idle = client((80, 24), 10);
+    assert!(ctrl(&mut idle, 'c').is_empty());
+    assert!(
+        screen(&idle)[23].contains("Ctrl-C again within two seconds leaves"),
+        "{}",
+        screen(&idle)[23]
+    );
+    assert_eq!(ctrl(&mut idle, 'c'), vec![Effect::Send(":quit".to_owned())]);
+    let mut between = client((80, 24), 10);
+    ctrl(&mut between, 'c');
+    typed(&mut between, "x");
+    assert!(ctrl(&mut between, 'c').is_empty(), "cleared");
+    assert!(ctrl(&mut between, 'c').is_empty(), "a first again");
+    assert_eq!(
+        ctrl(&mut between, 'c'),
+        vec![Effect::Send(":quit".to_owned())]
+    );
     let mut state = client((80, 24), 10);
-    assert!(ctrl(&mut state, 'c').is_empty());
-    assert!(screen(&state)[23].contains("no turn is running"));
     said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
     typed(&mut state, "a prompt half typed");
     assert!(ctrl(&mut state, 'c').is_empty());
@@ -730,7 +746,10 @@ fn ctrl_c_clears_then_cancels_then_a_second_within_two_seconds_leaves() {
     for _ in 0..=AGAIN_TICKS {
         later.update(Input::Tick);
     }
-    assert!(ctrl(&mut later, 'c').is_empty());
+    assert!(
+        ctrl(&mut later, 'c').is_empty(),
+        "a first again, past two seconds"
+    );
     // A session attached mid-turn is running.
     let mut attached = ClientState::new(
         (80, 24),
@@ -749,24 +768,24 @@ fn ctrl_c_clears_then_cancels_then_a_second_within_two_seconds_leaves() {
     );
 }
 
-// Ctrl-D on an empty buffer leaves the client, the session going on; with text
-// it leaves nothing; Ctrl-Z suspends.
+// Ctrl-D is no key of the client, on an empty prompt or not, anywhere; Ctrl-C
+// twice is the way out by a key, and `:quit`; Ctrl-Z suspends.
 #[test]
-fn ctrl_d_leaves_on_an_empty_prompt_and_ctrl_z_suspends() {
+fn ctrl_d_leaves_nothing_and_ctrl_z_suspends() {
     let mut state = client((80, 24), 10);
     typed(&mut state, "not yet");
     assert!(ctrl(&mut state, 'd').is_empty());
     assert_eq!(state.input.text(), "not yet");
     state.input.clear();
-    assert_eq!(
-        ctrl(&mut state, 'd'),
-        vec![Effect::Send(":quit".to_owned())]
-    );
+    assert!(ctrl(&mut state, 'd').is_empty());
     assert_eq!(ctrl(&mut state, 'z'), vec![Effect::Suspend]);
     key(&mut state, KeyCode::Tab);
-    assert_eq!(
-        ctrl(&mut state, 'd'),
-        vec![Effect::Send(":quit".to_owned())]
+    assert!(ctrl(&mut state, 'd').is_empty());
+    assert!(
+        !ClientState::help_lines(1000)
+            .iter()
+            .any(|line| line.starts_with("Ctrl-D")),
+        "the keys list no Ctrl-D"
     );
 }
 
