@@ -72,6 +72,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &ClientState) {
         Block::new().style(state.theme.style(Element::Base)),
         frame.area(),
     );
+    if let Some(area) = areas.header {
+        header(frame, state, area);
+    }
     transcript(frame, state, areas.transcript);
     held(frame, state, areas.transcript);
     folded_panel(frame, state);
@@ -83,6 +86,76 @@ pub fn draw(frame: &mut Frame<'_>, state: &ClientState) {
     overlay(frame, state, areas.transcript);
     input(frame, state, areas.input, areas.full);
     status(frame, state, areas.status, areas.full);
+}
+
+/// The header: `oath` and the folder at its left, the model the session's route
+/// holds and the reasoning level its turns prefer at its right, a column in
+/// from either edge as the transcript keeps; the folder cut short from its
+/// start where the row is short of room.
+fn header(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
+    frame.render_widget(Block::new().style(state.theme.style(Element::Header)), area);
+    let area = super::layout::margined(area);
+    let width = usize::from(area.width);
+    let right = header_right(state);
+    let right_width = unicode_width::UnicodeWidthStr::width(right.as_str()).min(width);
+    let name = "oath";
+    let mut spans = vec![Span::styled(name, state.theme.style(Element::HeaderName))];
+    let mut used = name.len();
+    if let Some(folder) = state.folder_shown() {
+        // Two spaces at least between the folder and the right.
+        let room = width.saturating_sub(used + 2 + right_width + 2 * usize::from(right_width > 0));
+        if room > 1 {
+            spans.push(Span::styled("  ", state.theme.style(Element::Header)));
+            let shown = cut_from_start(&folder, room);
+            used += 2 + unicode_width::UnicodeWidthStr::width(shown.as_str());
+            spans.push(Span::styled(shown, state.theme.style(Element::Header)));
+        }
+    }
+    if right_width > 0 && used + right_width < width {
+        spans.push(Span::styled(
+            " ".repeat(width - used - right_width),
+            state.theme.style(Element::Header),
+        ));
+        spans.push(Span::styled(right, state.theme.style(Element::Header)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The header's right: the model and the reasoning level, a dot between,
+/// what is known of them.
+#[must_use]
+pub fn header_right(state: &ClientState) -> String {
+    [
+        state
+            .status
+            .route
+            .as_deref()
+            .map(|model| oath_core::text::reveal(model).into_owned()),
+        state.reasoning.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+/// `text` within `columns` columns, cut from its start behind `…`: a
+/// folder's end is the part a person tells it by.
+fn cut_from_start(text: &str, columns: usize) -> String {
+    if unicode_width::UnicodeWidthStr::width(text) <= columns {
+        return text.to_owned();
+    }
+    let mut kept: Vec<char> = Vec::new();
+    let mut used = 1;
+    for c in text.chars().rev() {
+        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + width > columns {
+            break;
+        }
+        used += width;
+        kept.push(c);
+    }
+    std::iter::once('…').chain(kept.into_iter().rev()).collect()
 }
 
 /// The style of a pane's title: the theme's title's, and over it the

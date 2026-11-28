@@ -170,14 +170,11 @@ fn ended(outcome: &str, usage: Option<serde_json::Value>) -> serde_json::Value {
 #[test]
 fn the_status_bar_says_the_turns_state_in_each_state() {
     let mut state = client((100, 24), false);
-    assert_eq!(status_line(&state), " …4f2a1c9b · /home/pat/project · idle");
+    assert_eq!(status_line(&state), " …4f2a1c9b · idle");
 
     said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
     ticks(&mut state, 50);
-    assert_eq!(
-        status_line(&state),
-        " …4f2a1c9b · /home/pat/project · running 12s on box"
-    );
+    assert_eq!(status_line(&state), " …4f2a1c9b · running 12s on box");
 
     // A failed call while the turn runs: retrying, its class and attempt.
     said(
@@ -187,7 +184,7 @@ fn the_status_bar_says_the_turns_state_in_each_state() {
     );
     assert_eq!(
         status_line(&state),
-        " …4f2a1c9b · /home/pat/project · retrying (rate limit, attempt 2)"
+        " …4f2a1c9b · retrying (rate limit, attempt 2)"
     );
     // One that answers ends the retry, its usage counted.
     said(
@@ -197,7 +194,7 @@ fn the_status_bar_says_the_turns_state_in_each_state() {
     );
     assert_eq!(
         status_line(&state),
-        " …4f2a1c9b · /home/pat/project · running 12s on box · 12.3k in 1.1k out · not priced"
+        " …4f2a1c9b · running 12s on box · 12.3k in 1.1k out · not priced"
     );
 
     // Cancelling, after Ctrl-C on an empty input box.
@@ -370,26 +367,92 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
     assert!(status_line(&attached).ends_with("idle · 1k in 100 out · not priced"));
 }
 
-// Short of room the cost goes first, then the folder; below the full layout
-// both.
+// The default bar leaves the folder to the header; below the full layout, where
+// no header is drawn, it leaves out the cost (`tests_theme` for a bar naming
+// the folder, short of room).
 #[test]
-fn short_of_room_the_bar_drops_the_cost_then_the_folder() {
+fn the_default_bar_leaves_the_folder_to_the_header_and_folded_the_cost() {
     let mut state = client((100, 24), false);
     said(
         &mut state,
         PublicEvent::InferenceInvocationCompleted,
         invocation("STOP", None, used(100, 10, None, "UNPRICED")),
     );
-    assert!(status_line(&state).ends_with("idle · 100 in 10 out · not priced"));
-    state.update(Input::Terminal(Event::Resize(60, 24)));
     assert_eq!(
         status_line(&state),
-        " …4f2a1c9b · /home/pat/project · idle · 100 in 10 out"
+        " …4f2a1c9b · idle · 100 in 10 out · not priced"
     );
-    // Below the full layout, neither.
+    // The header names the folder, and the model the snapshot's route holds.
+    let header = &screen(&state)[0];
+    assert!(header.starts_with(" oath  /home/pat/project "), "{header}");
+    assert!(header.ends_with(" box"), "{header}");
     state.update(Input::Terminal(Event::Resize(50, 24)));
     // No margin below the full layout: every column is the bar's.
     assert_eq!(status_line(&state), "…4f2a1c9b · idle · 100 in 10 out");
+    assert!(!screen(&state)[0].contains("oath  "), "no header folded");
+}
+
+// The header names the folder under the person's home behind `~`, and at its
+// right the model the route holds and the reasoning level the turns prefer,
+// from the snapshot and then from each reading the session loop makes as they
+// may change; the bar's running words name the same model.
+#[test]
+fn the_header_names_the_folder_and_the_model_and_level_as_they_change() {
+    let mut state = ClientState::new(
+        (100, 24),
+        Look {
+            color: false,
+            mouse: true,
+        },
+    )
+    .with_home(Some("/home/pat".to_owned()));
+    let mut snapshot = snapshot();
+    snapshot.reasoning = Some(oath_protocol::dto::ReasoningSummary {
+        level: oath_protocol::dto::ReasoningEffort::Medium,
+        source: oath_protocol::dto::ReasoningSource::Host,
+        set_by: None,
+        set_at: None,
+    });
+    state.update(Input::Shown(Shown::Snapshot {
+        lines: Vec::new(),
+        snapshot: Box::new(snapshot),
+    }));
+    let header = |state: &ClientState| screen(state)[0].clone();
+    assert!(
+        header(&state).starts_with(" oath  ~/project "),
+        "{}",
+        header(&state)
+    );
+    assert!(
+        header(&state).ends_with(" box · medium"),
+        "{}",
+        header(&state)
+    );
+    state.update(Input::Shown(Shown::Heading {
+        model: Some("claude-sonnet-5-5".to_owned()),
+        reasoning: Some("high".to_owned()),
+    }));
+    assert!(
+        header(&state).ends_with(" claude-sonnet-5-5 · high"),
+        "{}",
+        header(&state)
+    );
+    said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
+    assert!(
+        status_line(&state).contains("running 0s on claude-sonnet-5-5"),
+        "{}",
+        status_line(&state)
+    );
+    // A reading that names no route keeps the model the header had.
+    state.update(Input::Shown(Shown::Heading {
+        model: None,
+        reasoning: Some("low".to_owned()),
+    }));
+    assert!(
+        header(&state).ends_with(" claude-sonnet-5-5 · low"),
+        "{}",
+        header(&state)
+    );
 }
 
 // The context's fill as a percentage and a bar, drawn as a warning from 80% and

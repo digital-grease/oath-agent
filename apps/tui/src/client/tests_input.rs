@@ -625,16 +625,16 @@ fn f1_question_mark_and_help_show_every_key_and_question_mark_types_in_the_box()
     assert!(state.help.is_none());
     key(&mut state, KeyCode::F(1));
     let lines = screen(&state);
-    assert!(lines[0].starts_with(" ╭ keys "), "{lines:?}");
+    assert!(lines[1].starts_with(" ╭ keys "), "{lines:?}");
     assert_eq!(
-        lines[3],
+        lines[4],
         format!(
             " │{:<116}│",
             "F1                 show the keys; Esc closes (everywhere)"
         )
     );
     assert_eq!(
-        lines[4],
+        lines[5],
         format!(
             " │{:<116}│",
             "?                  show the keys; in the input box it is a character of the prompt (the \

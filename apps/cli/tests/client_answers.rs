@@ -118,8 +118,9 @@ fn a_turn_is_cancelled_from_the_client() {
     let _daemon = lab.daemon();
     let mut terminal = waiting(&lab, 80, 24);
     terminal.type_in(b":cancel\r");
-    // The turn's end: its context's fill reaches the status bar.
-    terminal.wait_for(b"ctx", 1);
+    // The turn's end: its context's fill reaches the status bar, the cells
+    // of its bar, which nothing in the bar drew before, written together.
+    terminal.wait_for("━━━━━".as_bytes(), 1);
     terminal.type_in(b":quit\r");
     let (status, after) = terminal.wait();
     assert!(status.success(), "{}", terminal.text());

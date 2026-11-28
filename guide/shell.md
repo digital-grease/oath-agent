@@ -13,6 +13,10 @@ the line shell, which reads a line per prompt and prints a line per event.
 
 From the top:
 
+- **The header**: `oath` and the folder, and at its right the model the
+  session runs on and how hard its turns think, `claude-sonnet-5-5 ·
+  high`. It follows a change of either within a turn's first model call,
+  and at once after `:reasoning` or `:pin`.
 - **The transcript**: everything the client has shown since it opened, a
   recap of the session's last exchange first. Your prompts start with
   `›`, and the agent's answers are drawn as they stream, their Markdown
@@ -26,7 +30,7 @@ From the top:
   the terminal is at least 120 columns wide, and narrower, a box over the
   transcript's foot (see Questions and answers below).
 - **The input box**, where you type a prompt or a `:` command.
-- **The status bar**: the session's short id and its folder; the turn's
+- **The status bar**: the session's short id; the turn's
   state, one of idle, running (for how long, and on what model), retrying
   (with why and the attempt), waiting on you (with how many questions),
   paused, cancelling, or held (and why); the session's tokens so far and
@@ -37,12 +41,13 @@ From the top:
   a dot. At its right, what the client has to tell you: a search's count, a
   copy, `restart to apply` once the daemon's configuration or executable
   changed, or the keys of the pane you are in. Short of room it leaves out
-  the cost, then the folder.
+  the cost. The folder is the header's; a theme's `[layout] status` can put
+  it in the bar too.
 
-From 60 columns by 16 rows the screen is as above. Below that the input box
-is one line and the status bar leaves out the folder and the cost, keeping
-the short id, the turn's state, the tokens and the context's fill. And
-below 40 by 10 the client says the terminal is too small and draws
+From 60 columns by 16 rows the screen is as above. Below that there is no
+header, the input box is one line and the status bar leaves out the cost,
+keeping the short id, the turn's state, the tokens and the context's fill.
+And below 40 by 10 the client says the terminal is too small and draws
 everything again once it is larger. Nothing that arrives meanwhile is lost.
 
 ## Typing

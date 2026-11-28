@@ -71,6 +71,13 @@ pub trait Renderer: Send {
         }
     }
 
+    /// The model the session's route holds and the reasoning level its turns
+    /// prefer, read again as they may have changed: the full-screen client's
+    /// header shows them; the line shell says nothing of it.
+    fn heading(&mut self, model: Option<&str>, reasoning: Option<&str>) {
+        let _ = (model, reasoning);
+    }
+
     /// Show what a session looks like on attach.
     ///
     /// A snapshot is a projection, not history: what it can say is what the

@@ -76,6 +76,13 @@ impl Renderer for ClientRenderer {
         }
     }
 
+    fn heading(&mut self, model: Option<&str>, reasoning: Option<&str>) {
+        let _ = self.shown.send(Shown::Heading {
+            model: model.map(str::to_owned),
+            reasoning: reasoning.map(str::to_owned),
+        });
+    }
+
     fn wants_person(&mut self, why: crate::render::Wanted) {
         let _ = self.shown.send(Shown::Wanted(why));
     }

@@ -56,6 +56,9 @@ pub fn margined(area: Rect) -> Rect {
 /// Where each part stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Areas {
+    /// The header: the folder, and the model and its reasoning level, in
+    /// the full layout alone.
+    pub header: Option<Rect>,
     /// The transcript pane.
     pub transcript: Rect,
     /// The questions panel beside it, where the terminal is wide enough.
@@ -93,6 +96,7 @@ pub fn input_box_most(rows: u16) -> u16 {
 pub fn areas_with((columns, rows): (u16, u16), wanted: u16) -> Areas {
     if columns < LEAST.0 || rows < LEAST.1 {
         return Areas {
+            header: None,
             transcript: Rect::new(0, 0, 0, 0),
             panel: None,
             input: Rect::new(0, 0, 0, 0),
@@ -111,13 +115,16 @@ pub fn areas_with((columns, rows): (u16, u16), wanted: u16) -> Areas {
     };
     let status = Rect::new(0, rows - 1, columns, 1);
     let input = Rect::new(0, rows - 1 - input_rows, columns, input_rows);
-    let above = Rect::new(0, 0, columns, rows - 1 - input_rows);
+    // The header's row above the transcript, in the full layout.
+    let top = u16::from(full);
+    let header = full.then(|| Rect::new(0, 0, columns, 1));
+    let above = Rect::new(0, top, columns, rows - 1 - input_rows - top);
     let (transcript, panel) = if full && columns >= PANEL_BESIDE_FROM {
         (
-            margined(Rect::new(0, 0, columns - PANEL_WIDTH, above.height)),
+            margined(Rect::new(0, top, columns - PANEL_WIDTH, above.height)),
             Some(Rect::new(
                 columns - PANEL_WIDTH,
-                0,
+                top,
                 PANEL_WIDTH,
                 above.height,
             )),
@@ -128,6 +135,7 @@ pub fn areas_with((columns, rows): (u16, u16), wanted: u16) -> Areas {
         (above, None)
     };
     Areas {
+        header,
         transcript,
         panel,
         input,

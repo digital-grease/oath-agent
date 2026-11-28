@@ -262,6 +262,8 @@ fn client_settings(data_dir: &Path, folder: &str) -> oath_tui::client::ClientSet
         title: shell.title,
         // Its themes, read here: the client reads no file.
         theme: crate::theme::settings(shell, color, Some(folder)),
+        folder: Some(folder.to_owned()),
+        home: std::env::var("HOME").ok(),
     }
 }
 

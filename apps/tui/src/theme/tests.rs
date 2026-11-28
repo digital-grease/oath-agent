@@ -144,7 +144,21 @@ fn the_default_is_quiet_in_the_terminals_own_sixteen_colours() {
     assert_eq!(theme.marks.prompt, "› ");
     assert_eq!(theme.marks.answer, "");
     assert_eq!(theme.marks.border, BorderKind::Rounded);
-    assert_eq!(theme.status, StatusPart::ALL.to_vec());
+    // The folder is the header's, not the bar's.
+    assert_eq!(
+        theme.status,
+        [
+            StatusPart::Session,
+            StatusPart::Turn,
+            StatusPart::Usage,
+            StatusPart::Fill
+        ]
+    );
+    assert_eq!(drawn(Element::Header), dim);
+    assert_eq!(
+        drawn(Element::HeaderName),
+        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    );
     assert!(!theme.spinner.is_some());
     assert!(theme.banner.is_empty());
 }

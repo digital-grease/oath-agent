@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crossterm::event::KeyCode;
+use crossterm::event::{Event, KeyCode};
 use oath_protocol::event_name::PublicEvent;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -148,7 +148,8 @@ fn question(state: &mut ClientState) {
 fn sentinel_theme() -> String {
     let mut text = String::from(
         "[marks]\nrail = \"┆\"\ninput = \"› \"\n[labels]\nanswer = \"ANSWER\"\nwelcome = \"WELCOME\"\n\
-         [spinner]\nfaces = [\"(o)\"]\n[[banner]]\ntext = \"BANNER\"\n[style]\n",
+         [spinner]\nfaces = [\"(o)\"]\n[[banner]]\ntext = \"BANNER\"\n\
+         [layout]\nstatus = [\"session\", \"folder\", \"turn\", \"usage\", \"fill\"]\n[style]\n",
     );
     for (at, element) in Element::ALL.iter().enumerate() {
         text.push_str(&format!(
@@ -415,9 +416,10 @@ fn the_banner_opens_the_transcript_whole_or_not_at_all_and_is_never_printed() {
     let theme = settings(vec![found("slate", text)], "slate", Some(Depth::TrueColour));
     let mut state = client_in((80, 24), &theme);
     let lines = screen(&state);
-    assert_eq!(lines[0], "   LANTERN   ::   THE NIGHT SHIFT");
-    assert_eq!(lines[1], "   a second line, lower");
-    assert_eq!(lines[2], " good evening");
+    // Below the header, the transcript's first rows.
+    assert_eq!(lines[1], "   LANTERN   ::   THE NIGHT SHIFT");
+    assert_eq!(lines[2], "   a second line, lower");
+    assert_eq!(lines[3], " good evening");
     prompt(&mut state, "go");
     key(&mut state, KeyCode::Tab);
     for _ in 0..10 {
@@ -486,10 +488,33 @@ fn the_spinner_turns_only_while_a_turn_runs_and_nothing_waits() {
     let mut plain = client_in((120, 24), &ThemeSettings::built_in(true));
     said(&mut plain, PublicEvent::TurnStarted, serde_json::json!({}));
     assert!(
-        status(&plain).contains("…4f2a1c9b · /home/pat/project · running"),
+        status(&plain).contains("…4f2a1c9b · running"),
         "{}",
         status(&plain)
     );
+}
+
+// A bar that names the folder, short of room, leaves out the cost first, then
+// the folder.
+#[test]
+fn short_of_room_a_bar_naming_the_folder_drops_the_cost_then_the_folder() {
+    let text = "[layout]\nstatus = [\"session\", \"folder\", \"turn\", \"usage\", \"fill\"]\n";
+    let theme = settings(vec![found("roomy", text)], "roomy", Some(Depth::Sixteen));
+    let status = |state: &ClientState| screen(state).last().cloned().unwrap_or_default();
+    let mut state = client_in((100, 24), &theme);
+    used(&mut state);
+    assert!(
+        status(&state).ends_with("/home/pat/project · idle · 1.2k in 10 out · not priced"),
+        "{}",
+        status(&state)
+    );
+    state.update(Input::Terminal(Event::Resize(60, 24)));
+    assert_eq!(
+        status(&state),
+        " …4f2a1c9b · /home/pat/project · idle · 1.2k in 10 out"
+    );
+    state.update(Input::Terminal(Event::Resize(50, 24)));
+    assert_eq!(status(&state), "…4f2a1c9b · idle · 1.2k in 10 out");
 }
 
 // A layout orders the bar's parts, and a part it leaves out comes back while it

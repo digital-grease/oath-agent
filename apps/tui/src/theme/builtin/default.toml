@@ -14,6 +14,11 @@ warn = "yellow"
 ink = "black"
 
 [style]
+# The header: oath and the folder at its left, the model and its reasoning
+# level at its right, a step down.
+header = { dim = true }
+header_name = { fg = "accent", bold = true, dim = false }
+
 # What you said: a quiet mark, your words in bold.
 prompt = { bold = true }
 prompt_mark = { fg = "accent", bold = true }
@@ -62,3 +67,7 @@ held = { reverse = true }
 marker = { reverse = true }
 popup_picked = { reverse = true }
 popup_match = { underline = true }
+
+# The status bar's parts: the folder is the header's.
+[layout]
+status = ["session", "turn", "usage", "fill"]

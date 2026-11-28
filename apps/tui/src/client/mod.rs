@@ -148,6 +148,12 @@ pub struct ClientSettings {
     /// Its themes, read by the command line, the one chosen, the depth it
     /// draws at and the reading to run again for `:theme reload`.
     pub theme: themed::ThemeSettings,
+    /// The folder it opens on, named in its header before a session's
+    /// snapshot names it.
+    pub folder: Option<String>,
+    /// The person's home, `$HOME` as the command line read it, so the
+    /// header names a folder under it behind `~`.
+    pub home: Option<String>,
 }
 
 /// Whether `oath` opens the full-screen client rather than the line
@@ -287,6 +293,8 @@ pub fn start(settings: ClientSettings) -> std::io::Result<(Running, ClientRender
     )
     .with_history(kept.unwrap_or_default(), limit)
     .with_bell(settings.bell)
+    .with_home(settings.home.clone())
+    .with_folder(settings.folder.clone())
     // Settled before the first frame, so none is drawn in another theme.
     .with_theme(&settings.theme);
     if let Some(refused) = refused {

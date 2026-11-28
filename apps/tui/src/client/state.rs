@@ -68,6 +68,15 @@ pub enum Shown {
     /// The session wants its person, live: a question arrived, or a turn
     /// of its root agent ended.
     Wanted(crate::render::Wanted),
+    /// The model the session's route holds and the reasoning level its
+    /// turns prefer, read again as they may have changed, for the header
+    /// and the status bar.
+    Heading {
+        /// The route's model, by its configured name; none before a route.
+        model: Option<String>,
+        /// The level, in its word.
+        reasoning: Option<String>,
+    },
 }
 
 /// What one transcript message is, which decides how it is drawn.
@@ -765,6 +774,13 @@ pub struct ClientState {
     pub ended: Option<String>,
     /// Its folder.
     pub folder: Option<String>,
+    /// The person's home, so the header names a folder under it behind
+    /// `~`; given as the client opens, since the state reads nothing of the
+    /// host.
+    pub home: Option<String>,
+    /// The reasoning level the session's turns prefer, in its word, for the
+    /// header: from the snapshot, and again as it changes.
+    pub reasoning: Option<String>,
     /// What the settings let it do.
     pub look: Look,
     /// Ticks since the client opened.
@@ -827,6 +843,8 @@ impl ClientState {
             session: None,
             ended: None,
             folder: None,
+            home: None,
+            reasoning: None,
             look,
             ticks: 0,
             questions: crate::questions::Questions { items: Vec::new() },
@@ -853,6 +871,37 @@ impl ClientState {
     pub const fn with_bell(mut self, bell: bool) -> Self {
         self.status.bell = bell;
         self
+    }
+
+    /// The client told the folder it opens on, for the header until a
+    /// session's snapshot names it.
+    #[must_use]
+    pub fn with_folder(mut self, folder: Option<String>) -> Self {
+        self.folder = folder;
+        self
+    }
+
+    /// The client told the person's home, for the header's folder.
+    #[must_use]
+    pub fn with_home(mut self, home: Option<String>) -> Self {
+        self.home = home.filter(|home| !home.is_empty() && home != "/");
+        self
+    }
+
+    /// The header's folder: under the person's home behind `~`, and
+    /// revealed, so no control reaches the terminal.
+    #[must_use]
+    pub fn folder_shown(&self) -> Option<String> {
+        let folder = self.folder.as_deref()?;
+        let shown = match self.home.as_deref() {
+            Some(home) if folder == home => "~".to_owned(),
+            Some(home) => folder
+                .strip_prefix(home)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .map_or_else(|| folder.to_owned(), |rest| format!("~/{rest}")),
+            None => folder.to_owned(),
+        };
+        Some(oath_core::text::reveal(&shown).into_owned())
     }
 
     /// The client given the history the file held, and how many prompts
@@ -1068,6 +1117,10 @@ impl ClientState {
             }
             Shown::Snapshot { lines, snapshot } => {
                 self.status.snapshot(&snapshot);
+                self.reasoning = snapshot
+                    .reasoning
+                    .as_ref()
+                    .map(|reasoning| reasoning.level.word().to_owned());
                 self.session = Some(snapshot.session.session_id);
                 self.turn_running = snapshot.current_turn_id.is_some();
                 self.folder.clone_from(&snapshot.session.workspace);
@@ -1112,6 +1165,12 @@ impl ClientState {
                 });
             }
             Shown::Wanted(_) => {}
+            Shown::Heading { model, reasoning } => {
+                if model.is_some() {
+                    self.status.route = model;
+                }
+                self.reasoning = reasoning;
+            }
         }
     }
 

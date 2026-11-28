@@ -226,20 +226,22 @@ fn the_panel_stands_beside_the_transcript_at_one_hundred_and_twenty_by_forty() {
         "{lines:?}"
     );
     assert!(
-        !lines[0].contains('│'),
+        !lines[1].contains('│'),
         "the transcript has every column: {lines:?}"
     );
     assert_eq!(
         state.areas().transcript.height,
-        35,
+        34,
         "the line has a row of its own, hiding none of the transcript's"
     );
     assert!(lines[39].ends_with("2 waiting: Ctrl-Q"), "{lines:?}");
     ctrl(&mut state, 'q');
     assert_eq!(state.focus, Focus::Panel);
     let panel = panel_lines(&state);
+    // Below the header, the panel's first row is its title.
+    assert_eq!(panel[0], "");
     assert_eq!(
-        panel[..12],
+        panel[1..13],
         [
             "│ ▾ questions: 2 waiting; Esc folds",
             "│? process.exec: build the crate",
@@ -468,7 +470,8 @@ fn a_click_on_an_answer_gives_it() {
     let bar = state.panel_bar().expect("folded").0;
     assert!(sends(&click(&mut state, bar.y)).is_empty());
     assert!(state.panel_area().is_some(), "opened by a click");
-    assert!(sends(&click(&mut state, 0)).is_empty());
+    // Its title is the panel's first row, below the header.
+    assert!(sends(&click(&mut state, 1)).is_empty());
     assert!(
         state.panel_area().is_none(),
         "folded by a click on its title"
@@ -476,16 +479,16 @@ fn a_click_on_an_answer_gives_it() {
     ctrl(&mut state, 'q');
     // The panel's rows below its title: the question, then `deny` and
     // `once` after the question's second row.
-    assert!(sends(&click(&mut state, 1)).is_empty());
+    assert!(sends(&click(&mut state, 2)).is_empty());
     assert_eq!(state.focus, Focus::Panel);
     assert_eq!(
-        sends(&click(&mut state, 4)),
+        sends(&click(&mut state, 5)),
         vec![format!(":a {APPROVAL} o")]
     );
     let mut state = client((120, 40));
     asked(&mut state, Some(&EVERY));
     ctrl(&mut state, 'q');
-    assert!(sends(&click(&mut state, 10)).is_empty());
+    assert!(sends(&click(&mut state, 11)).is_empty());
     assert_eq!(state.panel.confirm, Some(APPROVAL.parse().unwrap()));
 }
 
@@ -692,14 +695,14 @@ fn an_approval_whole_and_a_commands_lines_open_an_overlay() {
     }));
     let shown = screen(&state);
     assert!(
-        shown[0].starts_with(" ╭ approval …a1b2c3d4; Esc closes, / searches"),
+        shown[1].starts_with(" ╭ approval …a1b2c3d4; Esc closes, / searches"),
         "{shown:?}"
     );
     // Over the transcript, within its margins.
-    assert_eq!(shown[1], format!(" │{:<76}│", "line 0"));
+    assert_eq!(shown[2], format!(" │{:<76}│", "line 0"));
     key(&mut state, KeyCode::PageDown);
     assert!(
-        screen(&state)[1].starts_with(" │line 1"),
+        screen(&state)[2].starts_with(" │line 1"),
         "{:?}",
         screen(&state)
     );

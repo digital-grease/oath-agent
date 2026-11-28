@@ -11,6 +11,10 @@
 pub enum Element {
     /// Every cell the client draws: the canvas.
     Base,
+    /// The header: the folder, the model and its reasoning level.
+    Header,
+    /// The header's name, `oath`.
+    HeaderName,
     /// The person's prompt in the transcript.
     Prompt,
     /// The mark before the person's prompt.
@@ -118,8 +122,10 @@ pub enum Element {
 
 impl Element {
     /// Every element, parents before children.
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 54] = [
         Self::Base,
+        Self::Header,
+        Self::HeaderName,
         Self::Prompt,
         Self::PromptMark,
         Self::Answer,
@@ -178,6 +184,8 @@ impl Element {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Base => "base",
+            Self::Header => "header",
+            Self::HeaderName => "header_name",
             Self::Prompt => "prompt",
             Self::PromptMark => "prompt_mark",
             Self::Answer => "answer",
@@ -245,6 +253,7 @@ impl Element {
         Some(match self {
             Self::Base | Self::Selection => return None,
             Self::PromptMark => Self::Prompt,
+            Self::HeaderName => Self::Header,
             Self::AnswerLabel
             | Self::Streaming
             | Self::Heading
@@ -271,7 +280,8 @@ impl Element {
             Self::PanelPicked => Self::Panel,
             Self::PopupPicked | Self::PopupMatch => Self::Popup,
             Self::Welcome => Self::Banner,
-            Self::Prompt
+            Self::Header
+            | Self::Prompt
             | Self::Answer
             | Self::Tool
             | Self::ToolOutput

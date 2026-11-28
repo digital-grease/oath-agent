@@ -357,6 +357,11 @@ impl Shell {
 
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(8);
         let (said_tx, mut said_rx) = tokio::sync::mpsc::channel::<Vec<String>>(8);
+        // The model the session's route holds and the level its turns
+        // prefer, read again quietly where they may have changed, for the
+        // full-screen client's header; and whether this turn's were read yet.
+        let (heading_tx, mut heading_rx) = tokio::sync::mpsc::channel::<Heading>(4);
+        let mut headed = false;
         // What `:show` printed: the lines, and the file and digest a person
         // was shown, when it showed content that is not yet accepted.
         let (shown_tx, mut shown_rx) =
@@ -482,6 +487,21 @@ impl Shell {
                         if mine && frame.event.as_str() == "turn.completed" {
                             turn_ended = Some(tokio::time::Instant::now());
                         }
+                        // The header's model and level, read again quietly
+                        // where they may have changed: a turn's first model
+                        // call has chosen its route, and its end may have
+                        // moved it. An attach that replays nothing, its
+                        // `session.caught_up` passed over.
+                        if mine && live && heading_due(&frame, &mut headed) {
+                            quiet_caught_up += 1;
+                            let client = Arc::clone(&self.client);
+                            let heading = heading_tx.clone();
+                            tokio::spawn(async move {
+                                if let Some(read) = heading_now(&client, session_id).await {
+                                    let _ = heading.send(read).await;
+                                }
+                            });
+                        }
                         if let Some(span) = &span
                             && span.left_out
                         {
@@ -522,6 +542,10 @@ impl Shell {
                     for line in said {
                         renderer.line(&line);
                     }
+                },
+
+                Some(read) = heading_rx.recv() => {
+                    renderer.heading(read.model.as_deref(), read.reasoning.as_deref());
                 },
 
                 Some(said) = undo_rx.recv() => match said {
@@ -789,9 +813,14 @@ impl Shell {
                                 );
                                 let client = Arc::clone(&self.client);
                                 let said = said_tx.clone();
+                                let heading = heading_tx.clone();
+                                quiet_caught_up += 1;
                                 tokio::spawn(async move {
                                     let lines = session_act(&client, request).await;
                                     let _ = said.send(lines).await;
+                                    if let Some(read) = heading_now(&client, session_id).await {
+                                        let _ = heading.send(read).await;
+                                    }
                                 });
                                 continue;
                             }
@@ -818,9 +847,14 @@ impl Shell {
                                 };
                                 let client = Arc::clone(&self.client);
                                 let said = said_tx.clone();
+                                let heading = heading_tx.clone();
+                                quiet_caught_up += 1;
                                 tokio::spawn(async move {
                                     let lines = session_act(&client, request).await;
                                     let _ = said.send(lines).await;
+                                    if let Some(read) = heading_now(&client, session_id).await {
+                                        let _ = heading.send(read).await;
+                                    }
                                 });
                                 continue;
                             }
@@ -2057,6 +2091,54 @@ async fn reasoning_now(client: &Client, session_id: SessionId) -> Vec<String> {
     }
 }
 
+/// The model the session's route holds and the reasoning level its turns
+/// prefer, as a snapshot says them.
+#[derive(Debug)]
+struct Heading {
+    model: Option<String>,
+    reasoning: Option<String>,
+}
+
+/// Whether `frame` is one after which the header's model and level are
+/// read again: a turn's first completed model call, which chose its
+/// route, and its end; `headed` says whether this turn's were read.
+fn heading_due(frame: &EventFrame, headed: &mut bool) -> bool {
+    match frame.event.as_str() {
+        "turn.started" => {
+            *headed = false;
+            false
+        }
+        "inference.invocation.completed" if !*headed => {
+            *headed = true;
+            true
+        }
+        "turn.completed" => true,
+        _ => false,
+    }
+}
+
+/// The session's model and level, read from a snapshot as `:status` reads
+/// it: an attach that replays nothing. `None` where the host does not
+/// answer, the header keeping what it had.
+async fn heading_now(client: &Client, session_id: SessionId) -> Option<Heading> {
+    match client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+    {
+        Ok(Response::SessionAttach(result)) => Some(Heading {
+            model: result.snapshot.route.map(|route| route.model),
+            reasoning: result
+                .snapshot
+                .reasoning
+                .map(|reasoning| reasoning.level.word().to_owned()),
+        }),
+        _ => None,
+    }
+}
+
 /// `:pause`, `:pin <model>`, `:unpin` and `:reasoning <level>`: the
 /// person's act on their session, and what came of it; the session's
 /// frames say the rest.
@@ -2455,6 +2537,27 @@ mod tests {
             recorded_at: None,
             data,
         }
+    }
+
+    // The header's model and level are read again after a turn's first
+    // completed model call, which chose its route, and at its end, which a
+    // fallback may have moved; never after a later call of the same turn.
+    #[test]
+    fn the_heading_is_read_again_after_a_turns_first_call_and_at_its_end() {
+        let at = |event: &str| span_frame(event, serde_json::json!({}));
+        let mut headed = false;
+        let read: Vec<bool> = [
+            "turn.started",
+            "inference.invocation.completed",
+            "inference.invocation.completed",
+            "turn.completed",
+            "turn.started",
+            "inference.invocation.completed",
+        ]
+        .into_iter()
+        .map(|event| heading_due(&at(event), &mut headed))
+        .collect();
+        assert_eq!(read, [false, true, false, true, false, true]);
     }
 
     // A recap shows the latest prompt and its root agent's answers alone, never
