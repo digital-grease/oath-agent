@@ -29,7 +29,7 @@ With the Rust toolchain `rust-toolchain.toml` names (rustup installs it
 when you build):
 
 ```sh
-git clone <the repository> oath-agent
+git clone https://github.com/digital-grease/oath-agent
 cd oath-agent
 just install
 ```
@@ -50,11 +50,13 @@ stops and how to fix it. It changes nothing.
 
 Each release on the repository's releases page holds
 `oath-<version>-x86_64-linux.tar.gz`, a `SHA256SUMS` file and a build
-provenance attestation.
+provenance attestation. A release made while the repository was private has
+no attestation, since GitHub attests only a public repository's builds on
+its plan: check one of those by its checksum alone.
 
 ```sh
 sha256sum --check SHA256SUMS
-gh attestation verify oath-<version>-x86_64-linux.tar.gz --repo <owner>/oath-agent
+gh attestation verify oath-<version>-x86_64-linux.tar.gz --repo digital-grease/oath-agent
 tar -xzf oath-<version>-x86_64-linux.tar.gz
 install -m 0755 oath-<version>-x86_64-linux/oath ~/.local/bin/oath
 oath doctor --environment

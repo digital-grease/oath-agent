@@ -5,9 +5,12 @@
 # `--release --locked` for x86_64 Linux on the oldest supported Ubuntu
 # runner, so its glibc reaches the most machines; the binary run once; and a
 # GitHub release holding the archive (the binary, the README, the licences
-# and the third-party notices), its SHA-256 and a build provenance
-# attestation. Linux only, since the sandbox is Linux's. Nothing updates an
-# installed oath: a person downloads a release, or builds from a clone.
+# and the third-party notices), its SHA-256 and, from a public repository, a
+# build provenance attestation: GitHub attests a private repository's
+# artifacts on an Enterprise Cloud plan alone, so a release made while the
+# repository is private is checked by its checksum. Linux only, since the
+# sandbox is Linux's. Nothing updates an installed oath: a person downloads a
+# release, or builds from a clone.
 
 name: Release
 
@@ -113,7 +116,10 @@ jobs:
           (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS)
           cat dist/SHA256SUMS
 
+      # Only a public repository's: on another plan than Enterprise Cloud,
+      # GitHub refuses to attest a private repository's artifacts.
       - name: Attest the build's provenance
+        if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/oath-${{ env.VERSION }}-x86_64-linux.tar.gz
@@ -122,9 +128,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
+          set -eu
+          if [ "$PRIVATE" = "true" ]; then
+            check="Check the archive against SHA256SUMS."
+          else
+            check="Check the archive against SHA256SUMS, and its provenance with \`gh attestation verify\`."
+          fi
           gh release create "$TAG" \
             "dist/oath-${VERSION}-x86_64-linux.tar.gz" \
             dist/SHA256SUMS \
             --title "oath ${VERSION}" \
-            --notes "oath ${VERSION} for x86_64 Linux. Check the archive against SHA256SUMS, and its provenance with \`gh attestation verify\`. See guide/install.md."
+            --notes "oath ${VERSION} for x86_64 Linux. ${check} See guide/install.md."
