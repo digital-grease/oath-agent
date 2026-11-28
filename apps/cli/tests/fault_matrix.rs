@@ -8263,6 +8263,66 @@ fn sandbox_marked(mark: &str) -> Option<PathBuf> {
         })
 }
 
+/// Where every process carrying `mark` is, its state and its cgroup, and
+/// what the hosts' slice holds: what a row that cannot find its sandbox
+/// says.
+fn where_marked(mark: &str) -> String {
+    let mut said = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.parse::<u32>().is_err() {
+            continue;
+        }
+        let Ok(line) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if !carries(&line, mark) {
+            continue;
+        }
+        let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+        let state = stat
+            .rfind(')')
+            .and_then(|at| stat[at + 1..].split_whitespace().next())
+            .unwrap_or("?")
+            .to_owned();
+        let cgroup = std::fs::read_to_string(entry.path().join("cgroup")).unwrap_or_default();
+        let program = String::from_utf8_lossy(line.split(|b| *b == 0).next().unwrap_or_default())
+            .into_owned();
+        said.push(format!(
+            "process {name} ({program}), state {state}, in {}",
+            cgroup.trim()
+        ));
+    }
+    if said.is_empty() {
+        said.push("no process carries the mark".to_owned());
+    }
+    match std::fs::read_dir(hosts_slice()) {
+        Ok(entries) => {
+            for scope in entries.flatten() {
+                let name = scope.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("oath-host-") {
+                    continue;
+                }
+                let sandboxes: Vec<String> = std::fs::read_dir(scope.path().join("sandboxes"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|cgroup| {
+                        let pids: Vec<u32> = processes_in(&cgroup.path())
+                            .into_iter()
+                            .map(|(pid, _)| pid)
+                            .collect();
+                        format!("{} {pids:?}", cgroup.file_name().to_string_lossy())
+                    })
+                    .collect();
+                said.push(format!("scope {name}: sandboxes {sandboxes:?}"));
+            }
+        }
+        Err(e) => said.push(format!("{}: {e}", hosts_slice().display())),
+    }
+    said.join("\n")
+}
+
 /// Whether any process on the machine carries `mark`.
 fn anything_carries(mark: &str) -> bool {
     std::fs::read_dir("/proc")
@@ -8319,8 +8379,20 @@ fn a_host_killed_while_its_sandbox_is_built_leaves_nothing_running_once_another_
     let exec = lab.operation("exec");
 
     // The sandbox outlives its host: its init, released by its gate's closing
-    // with the host, runs the command.
-    let cgroup = sandbox_marked(&mark).expect("the killed host's sandbox is in its scope");
+    // with the host, runs the command. Looked for as the run below is, for a
+    // while: once in CI it was not found at the first look, which said
+    // nothing of where it was; a failure now says.
+    let mut found = None;
+    within_twenty_seconds(|| {
+        found = sandbox_marked(&mark);
+        found.is_some()
+    });
+    let cgroup = found.unwrap_or_else(|| {
+        panic!(
+            "the killed host's sandbox is in no scope's sandboxes:\n{}",
+            where_marked(&mark)
+        )
+    });
     let runs = || {
         processes_in(&cgroup)
             .iter()
