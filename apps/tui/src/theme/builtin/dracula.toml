@@ -32,7 +32,8 @@ border = "muted"
 border_focused = { fg = "accent", bold = true }
 title = { fg = "done", bold = true }
 status = { fg = "text", bg = "bar", reverse = false }
-status_hint = "muted"
+# Its own muted colour, not dimmed again by the default's bar.
+status_hint = { fg = "muted", dim = false }
 status_warn = { fg = "warn", bold = true }
 status_alarm = { fg = "bad", bold = true, underline = true }
 questions = { fg = "ink", bg = "warn" }

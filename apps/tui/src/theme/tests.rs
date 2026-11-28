@@ -70,27 +70,46 @@ fn no_built_in_style_names_a_colour_itself() {
     }
 }
 
-// The default draws exactly what the client drew before themes.
+// After the client was found blocky: the default is quiet, in the sixteen
+// colours of the terminal's own palette. A prompt is bold behind an accented
+// mark; a call's line is a step down, what it acted on and its mark in full,
+// its mark green or red; the status bar is words a step down with the turn's
+// state and the fill's bar in full, never a reversed block; a border a step
+// down, the focused one in full; Markdown drawn in the answer's own colour but
+// code.
 #[test]
-fn the_default_is_the_clients_look_before_themes() {
+fn the_default_is_quiet_in_the_terminals_own_sixteen_colours() {
     let theme = built_in_theme(DEFAULT);
-    let drawn = |element| theme.look(element).drawn(Depth::Sixteen, element.layered());
+    let drawn = |element: Element| theme.look(element).drawn(Depth::Sixteen, false);
     use ratatui::style::Color;
+    let dim = Style::new().add_modifier(Modifier::DIM);
     assert_eq!(
         drawn(Element::Prompt),
+        Style::new().add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(
+        drawn(Element::PromptMark),
         Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
     );
     assert_eq!(drawn(Element::Answer), Style::new());
-    assert_eq!(drawn(Element::Tool), Style::new().fg(Color::Blue));
+    assert_eq!(
+        drawn(Element::Heading),
+        Style::new().add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(drawn(Element::Code), Style::new().fg(Color::Cyan));
+    assert_eq!(drawn(Element::CodeBlock), Style::new().fg(Color::Yellow));
+    assert_eq!(drawn(Element::Gutter), dim);
+    assert_eq!(drawn(Element::Tool), dim);
+    assert_eq!(drawn(Element::ToolTarget), Style::new());
+    assert_eq!(drawn(Element::ToolDone), Style::new().fg(Color::Green));
     assert_eq!(drawn(Element::ToolFailed), Style::new().fg(Color::Red));
     assert_eq!(
         drawn(Element::Failure),
         Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
     );
-    assert_eq!(
-        drawn(Element::Note),
-        Style::new().add_modifier(Modifier::DIM)
-    );
+    assert_eq!(drawn(Element::Turn), dim);
+    assert_eq!(drawn(Element::Note), dim);
+    assert_eq!(drawn(Element::Event), dim);
     assert_eq!(
         drawn(Element::Match),
         Style::new().fg(Color::Black).bg(Color::Yellow)
@@ -102,23 +121,29 @@ fn the_default_is_the_clients_look_before_themes() {
             .bg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
     );
-    assert_eq!(
-        drawn(Element::StatusWarn),
-        Style::new()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::REVERSED)
-    );
+    assert_eq!(drawn(Element::Border), dim);
+    assert_eq!(drawn(Element::BorderFocused), Style::new());
+    assert_eq!(drawn(Element::Status), dim);
+    assert_eq!(drawn(Element::StatusTurn), Style::new());
+    assert_eq!(drawn(Element::StatusFill), Style::new().fg(Color::Cyan));
+    assert_eq!(drawn(Element::StatusTrack), dim);
+    assert_eq!(drawn(Element::StatusWarn), Style::new().fg(Color::Yellow));
     assert_eq!(
         drawn(Element::StatusAlarm),
-        Style::new()
-            .fg(Color::Red)
-            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(
+        drawn(Element::Questions),
+        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     );
     assert_eq!(
         drawn(Element::Selection),
         Style::new().add_modifier(Modifier::REVERSED)
     );
     assert_eq!(theme.marks, Marks::default());
+    assert_eq!(theme.marks.prompt, "› ");
+    assert_eq!(theme.marks.answer, "");
+    assert_eq!(theme.marks.border, BorderKind::Rounded);
     assert_eq!(theme.status, StatusPart::ALL.to_vec());
     assert!(!theme.spinner.is_some());
     assert!(theme.banner.is_empty());
@@ -193,7 +218,7 @@ fn a_theme_inherits_what_it_does_not_set_and_its_palette_recolours_its_parents_s
         };
         assert_eq!(warmer.look(element), expected, "{element:?}");
     }
-    assert_eq!(warmer.look(Element::Prompt).fg, Some(warm));
+    assert_eq!(warmer.look(Element::PromptMark).fg, Some(warm));
     assert_eq!(warmer.look(Element::BorderFocused).fg, Some(warm));
 }
 
@@ -410,7 +435,7 @@ fn a_theme_that_draws_a_warning_as_an_alarm_or_a_pick_as_its_row_is_refused() {
         ),
         ("match_current = { bold = false }", Element::MatchCurrent),
         ("panel_picked = { reverse = false }", Element::PanelPicked),
-        ("border_focused = { bold = false }", Element::BorderFocused),
+        ("border_focused = { dim = true }", Element::BorderFocused),
     ] {
         let theme = catalog(vec![person("t", &format!("[style]\n{style}\n"))])
             .resolve("t")

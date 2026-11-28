@@ -353,7 +353,8 @@ fn moves_the_cursor(bytes: &[u8]) -> bool {
 fn answered(lab: &Lab, arguments: &[&str]) -> Terminal {
     let mut terminal = Terminal::open(lab.command(arguments, true), 80, 24);
     terminal.wait_for(ALTERNATE, 1);
-    terminal.wait_for(b"first", 1);
+    // The input box's title: drawn in the first frame, a session or none.
+    terminal.wait_for(b"prompt", 1);
     terminal.type_in(b"fix the build\r");
     terminal.wait_for(b"fixed", 1);
     terminal
@@ -397,7 +398,7 @@ fn quitting_gives_the_terminal_back_and_leaves_the_transcript_in_the_scrollback(
         })
         .unwrap_or_else(|| panic!("no header:\n{printed}"));
     assert!(header.starts_with("session …"), "{header}");
-    for line in ["> fix the build", "< the build is fixed"] {
+    for line in ["› fix the build", "\nthe build is fixed"] {
         assert!(printed.contains(line), "{line:?} not printed:\n{printed}");
     }
     let closing = printed.trim_end().lines().last().unwrap();
@@ -421,7 +422,7 @@ fn a_hangup_and_a_terminate_give_the_terminal_back() {
         let (_, after) = terminal.wait();
         terminal.given_back(&after, true);
         assert!(
-            terminal.printed_after().contains("< the build is fixed"),
+            terminal.printed_after().contains("\nthe build is fixed"),
             "{signal:?}: {}",
             terminal.printed_after()
         );
@@ -444,7 +445,7 @@ fn the_daemon_going_away_gives_the_terminal_back() {
         printed.contains("(the host closed the connection)"),
         "{printed}"
     );
-    assert!(!printed.contains("< the build is fixed"), "{printed}");
+    assert!(!printed.contains("the build is fixed"), "{printed}");
     assert!(
         printed.contains("for the rest: oath session show session_"),
         "{printed}"
@@ -497,7 +498,7 @@ fn a_panic_gives_the_terminal_back_before_its_message_then_prints_the_transcript
         );
         for line in [
             "what this run showed:",
-            "> fix the build",
+            "› fix the build",
             "the build is fixed",
             &format!("the client ended on a panic: {payload}"),
         ] {
@@ -566,7 +567,7 @@ fn a_resize_redraws_at_once_and_the_settings_are_followed() {
     assert!(status.success());
     terminal.given_back(&after, false);
     let printed = terminal.printed_after();
-    assert!(!printed.contains("< the build is fixed"), "{printed}");
+    assert!(!printed.contains("the build is fixed"), "{printed}");
     assert!(
         printed.contains("for the rest: oath session show session_"),
         "{printed}"

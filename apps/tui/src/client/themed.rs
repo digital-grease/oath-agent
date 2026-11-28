@@ -135,11 +135,11 @@ fn refusal_lines(errors: &[oath_core::config_error::ConfigError]) -> Vec<String>
     lines
 }
 
-/// `message`'s text behind `mark`: the session loop's words begin a
+/// `message`'s text without its mark: the session loop's words begin a
 /// prompt with `> ` and an answer with `< `, the line shell's marks, which
-/// the theme's replace; a message marked before has its old mark replaced.
-fn remark(message: &mut Message, shell: char, mark: &str) {
-    let rest: String = match message.mark {
+/// the theme's replace; a message marked before has its old mark taken off.
+fn unmarked(message: &Message, shell: char) -> String {
+    match message.mark {
         None => {
             let text = message.text.as_str();
             text.strip_prefix(shell)
@@ -147,10 +147,27 @@ fn remark(message: &mut Message, shell: char, mark: &str) {
                 .to_owned()
         }
         Some(old) => message.text.chars().skip(old).collect(),
-    };
+    }
+}
+
+/// `message`'s text behind `mark`, the mark drawn in the prompt's mark's
+/// element.
+fn remark(message: &mut Message, shell: char, mark: &str) {
+    let rest = unmarked(message, shell);
     let mark = super::state::drawable(mark);
-    message.mark = Some(mark.chars().count());
+    let width = mark.chars().count();
+    message.mark = Some(width);
     message.text = format!("{mark}{rest}");
+    message.spans = if width > 0 {
+        vec![crate::client::markdown::StyleSpan {
+            line: 0,
+            start: 0,
+            end: width,
+            element: crate::theme::Element::PromptMark,
+        }]
+    } else {
+        Vec::new()
+    };
 }
 
 /// `name` as a notice may say it: a theme's name, or nothing of what was
@@ -232,11 +249,20 @@ impl ClientState {
         let theme = self.theme.theme();
         match message.kind {
             Kind::Prompt => remark(message, '>', &theme.marks.prompt),
+            // An answer's Markdown drawn behind the theme's mark, and one
+            // still arriving drawn as far as it goes.
             Kind::Answer => {
-                remark(message, '<', &theme.marks.answer);
+                if message.source.is_none() {
+                    message.source = Some(unmarked(message, '<'));
+                }
+                message.render(&theme.marks.answer);
                 message.label.clone_from(&theme.labels.answer);
             }
             Kind::Streaming => {
+                if message.source.is_none() {
+                    message.source = Some(message.text.clone());
+                }
+                message.render("");
                 message.label.clone_from(&theme.labels.answer);
             }
             Kind::Tool => message.refold(&theme.marks),

@@ -518,10 +518,13 @@ pub fn span_closed_line(frame: &oath_protocol::envelope::EventFrame) -> Option<S
         .get("changed")
         .and_then(serde_json::Value::as_u64)
         .filter(|changed| *changed > 0)?;
-    Some(format!(
-        "  (this turn changed {changed} path(s) in the folder: `:undo` shows how it would put \
-         them back)"
-    ))
+    Some(if changed == 1 {
+        "  this turn changed 1 path in the folder: `:undo` shows how to put it back".to_owned()
+    } else {
+        format!(
+            "  this turn changed {changed} paths in the folder: `:undo` shows how to put them back"
+        )
+    })
 }
 
 /// A directory a folder's restore points leave out, as the shell names it

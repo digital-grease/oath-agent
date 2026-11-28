@@ -37,6 +37,22 @@ pub const LEAST: (u16, u16) = (40, 10);
 /// What the client says below [`LEAST`].
 pub const TOO_SMALL: &str = "the terminal is too small";
 
+/// The columns kept clear either side of the transcript and of the status
+/// bar's words in the full layout, so neither runs against the screen's
+/// edge.
+pub const MARGIN: u16 = 1;
+
+/// `area` with [`MARGIN`] columns kept clear either side.
+#[must_use]
+pub fn margined(area: Rect) -> Rect {
+    Rect::new(
+        area.x + MARGIN,
+        area.y,
+        area.width.saturating_sub(2 * MARGIN),
+        area.height,
+    )
+}
+
 /// Where each part stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Areas {
@@ -98,7 +114,7 @@ pub fn areas_with((columns, rows): (u16, u16), wanted: u16) -> Areas {
     let above = Rect::new(0, 0, columns, rows - 1 - input_rows);
     let (transcript, panel) = if full && columns >= PANEL_BESIDE_FROM {
         (
-            Rect::new(0, 0, columns - PANEL_WIDTH, above.height),
+            margined(Rect::new(0, 0, columns - PANEL_WIDTH, above.height)),
             Some(Rect::new(
                 columns - PANEL_WIDTH,
                 0,
@@ -106,6 +122,8 @@ pub fn areas_with((columns, rows): (u16, u16), wanted: u16) -> Areas {
                 above.height,
             )),
         )
+    } else if full {
+        (margined(above), None)
     } else {
         (above, None)
     };

@@ -86,6 +86,9 @@ pub const MARK_KEYS: &[&str] = &[
     "rail",
     "folded",
     "opened",
+    "call_done",
+    "call_failed",
+    "call_running",
     "newline",
     "border",
 ];
@@ -252,10 +255,16 @@ pub struct MarksSpec {
     pub input_short: Option<String>,
     /// Before each line a call returned; empty for none.
     pub rail: Option<String>,
-    /// A folded call.
+    /// The questions panel folded.
     pub folded: Option<String>,
-    /// An opened call.
+    /// The questions panel opened.
     pub opened: Option<String>,
+    /// Before a call that succeeded.
+    pub call_done: Option<String>,
+    /// Before a call that failed.
+    pub call_failed: Option<String>,
+    /// Before a call still running.
+    pub call_running: Option<String>,
     /// A newline in a one-line view.
     pub newline: Option<String>,
     /// The borders.
@@ -700,6 +709,9 @@ fn read_marks(reader: &mut Reader, value: &toml::Value, at: &KeyPath, marks: &mu
             }
             "folded" => marks.folded = reader.decoration(value, &here, 1, true),
             "opened" => marks.opened = reader.decoration(value, &here, 1, true),
+            "call_done" => marks.call_done = reader.decoration(value, &here, 1, true),
+            "call_failed" => marks.call_failed = reader.decoration(value, &here, 1, true),
+            "call_running" => marks.call_running = reader.decoration(value, &here, 1, true),
             "newline" => marks.newline = reader.decoration(value, &here, 1, true),
             "border" => {
                 if let Some(word) = reader.string(value, &here) {

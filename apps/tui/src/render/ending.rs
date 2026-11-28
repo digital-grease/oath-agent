@@ -56,6 +56,46 @@ pub fn turn_end_lines(
     lines
 }
 
+/// A turn's end on one line, for the full-screen client: `done`, or the
+/// outcome and why, and what the turn used, `·` between them, its context's
+/// fill left to the status bar. `None` for a frame whose outcome cannot be read.
+///
+/// ```text
+///   done · 10.3k in · 146 out
+///   turn failed: the provider failed on box …: connection refused · 1.2k in · 0 out
+/// ```
+#[must_use]
+pub fn turn_end_brief(frame: &EventFrame) -> Option<String> {
+    let outcome: TurnOutcome = serde_json::from_value(frame.data.get("outcome")?.clone()).ok()?;
+    let ending: Option<TurnEndingSummary> = frame
+        .data
+        .get("ending")
+        .and_then(|ending| serde_json::from_value(ending.clone()).ok());
+    let usage: Option<TurnUsageSummary> = frame
+        .data
+        .get("usage")
+        .and_then(|usage| serde_json::from_value(usage.clone()).ok());
+    let mut parts = vec![match outcome {
+        TurnOutcome::TurnComplete => "done".to_owned(),
+        TurnOutcome::TaskComplete => "done: the task is done".to_owned(),
+        other => outcome_line(other, ending.as_ref().map(|e| e.detail.as_str())),
+    }];
+    if let Some(usage) = usage.filter(|usage| usage.invocations > 0) {
+        let sent = usage
+            .input_tokens
+            .saturating_add(usage.cached_input_tokens.unwrap_or(0))
+            .saturating_add(usage.cache_write_tokens.unwrap_or(0));
+        parts.push(format!("{} in", tokens(sent)));
+        parts.push(format!("{} out", tokens(usage.output_tokens)));
+        match (usage.priced, usage.cost_micros) {
+            (Priced::Priced, Some(micros)) => parts.push(format!("cost {}", cost(micros))),
+            (Priced::Plan, _) => parts.push("plan".to_owned()),
+            _ => {}
+        }
+    }
+    Some(format!("  {}", parts.join(" · ")))
+}
+
 /// The outcome and why, in the person's words.
 #[must_use]
 pub fn outcome_line(outcome: TurnOutcome, detail: Option<&str>) -> String {
@@ -195,6 +235,53 @@ mod tests {
                 context_limit: 200_000,
             }),
         }
+    }
+
+    fn ended(outcome: &str, detail: Option<&str>, usage: &TurnUsageSummary) -> EventFrame {
+        let mut data = serde_json::json!({
+            "turn_id": "turn_x", "status": "COMPLETED", "outcome": outcome,
+            "usage": serde_json::to_value(usage).unwrap(),
+        });
+        if let Some(detail) = detail {
+            data["ending"] = serde_json::json!({ "detail": detail, "attempts": [] });
+        }
+        crate::render::tests::frame(oath_protocol::event_name::PublicEvent::TurnCompleted, data)
+    }
+
+    // The full-screen client says a turn's end on one line, `done` or the
+    // outcome and why, and what it used apart by dots, its cost where it has
+    // one and "plan" where a plan covered it, its context's fill left to the
+    // status bar.
+    #[test]
+    fn a_turns_end_reads_on_one_line_in_the_full_screen_client() {
+        assert_eq!(
+            turn_end_brief(&ended(
+                "TURN_COMPLETE",
+                None,
+                &usage(Priced::Unpriced, None)
+            )),
+            Some("  done · 12.3k in · 1.1k out".to_owned())
+        );
+        assert_eq!(
+            turn_end_brief(&ended(
+                "TURN_COMPLETE",
+                None,
+                &usage(Priced::Priced, Some(1_500_000))
+            )),
+            Some("  done · 12.3k in · 1.1k out · cost 1.50".to_owned())
+        );
+        assert_eq!(
+            turn_end_brief(&ended("TURN_COMPLETE", None, &usage(Priced::Plan, None))),
+            Some("  done · 12.3k in · 1.1k out · plan".to_owned())
+        );
+        assert_eq!(
+            turn_end_brief(&ended(
+                "FAILED",
+                Some("connection refused"),
+                &usage(Priced::Unpriced, None)
+            )),
+            Some("  turn failed: connection refused · 12.3k in · 1.1k out".to_owned())
+        );
     }
 
     // Own example, word for word.

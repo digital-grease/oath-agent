@@ -161,10 +161,17 @@ pub struct Marks {
     pub input_short: String,
     /// Before each line a call returned; empty for none.
     pub rail: String,
-    /// A folded call.
+    /// The questions panel folded.
     pub folded: String,
-    /// An opened call.
+    /// The questions panel opened.
     pub opened: String,
+    /// Before a call that succeeded.
+    pub call_done: String,
+    /// Before a call that failed, was cancelled or whose outcome is
+    /// unknown.
+    pub call_failed: String,
+    /// Before a call still running.
+    pub call_running: String,
     /// A newline in a one-line view.
     pub newline: String,
     /// The borders.
@@ -172,18 +179,23 @@ pub struct Marks {
 }
 
 impl Default for Marks {
-    /// Today's: what the client drew before themes.
+    /// The default theme's: a quiet mark before a prompt and none before an
+    /// answer, a call's state as a mark of its own, and rounded borders
+    /// (after the client was found blocky).
     fn default() -> Self {
         Self {
-            prompt: "> ".to_owned(),
-            answer: "< ".to_owned(),
+            prompt: "› ".to_owned(),
+            answer: String::new(),
             input: String::new(),
-            input_short: "> ".to_owned(),
+            input_short: "› ".to_owned(),
             rail: String::new(),
             folded: "▸".to_owned(),
             opened: "▾".to_owned(),
+            call_done: "✓".to_owned(),
+            call_failed: "✗".to_owned(),
+            call_running: "…".to_owned(),
             newline: "↵".to_owned(),
-            border: BorderKind::Plain,
+            border: BorderKind::Rounded,
         }
     }
 }
@@ -695,6 +707,9 @@ impl Catalog {
                 rail: m.rail.clone().or(marks.rail),
                 folded: m.folded.clone().or(marks.folded),
                 opened: m.opened.clone().or(marks.opened),
+                call_done: m.call_done.clone().or(marks.call_done),
+                call_failed: m.call_failed.clone().or(marks.call_failed),
+                call_running: m.call_running.clone().or(marks.call_running),
                 newline: m.newline.clone().or(marks.newline),
                 border: m.border.or(marks.border),
             };
@@ -758,6 +773,9 @@ impl Catalog {
                 rail: marks.rail.unwrap_or(defaults.rail),
                 folded: marks.folded.unwrap_or(defaults.folded),
                 opened: marks.opened.unwrap_or(defaults.opened),
+                call_done: marks.call_done.unwrap_or(defaults.call_done),
+                call_failed: marks.call_failed.unwrap_or(defaults.call_failed),
+                call_running: marks.call_running.unwrap_or(defaults.call_running),
                 newline: marks.newline.unwrap_or(defaults.newline),
                 border: marks.border.unwrap_or(defaults.border),
             },
@@ -945,6 +963,9 @@ impl Catalog {
             ("rail", &m.rail),
             ("folded", &m.folded),
             ("opened", &m.opened),
+            ("call_done", &m.call_done),
+            ("call_failed", &m.call_failed),
+            ("call_running", &m.call_running),
             ("newline", &m.newline),
         ] {
             let _ = writeln!(out, "{key} = {}", quoted(value));
@@ -1226,9 +1247,13 @@ impl Active {
             Some(depth) => (Arc::clone(&theme), depth),
             None => (built_in_theme(MONO), Depth::Sixteen),
         };
+        // Every element's style takes off what it sets false: a run of a
+        // line is drawn over the line's own style, a call's mark and what
+        // it acted on over its dim line among them, and must not keep what
+        // the line's style added.
         let styles = Element::ALL
             .into_iter()
-            .map(|element| source.look(element).drawn(drawn_at, element.layered()))
+            .map(|element| source.look(element).drawn(drawn_at, true))
             .collect();
         // A banner line's own look with colour; `banner`'s of `mono`
         // without.

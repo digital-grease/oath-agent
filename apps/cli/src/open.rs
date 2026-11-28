@@ -334,11 +334,9 @@ impl Opening {
                     renderer.line(&format!(
                         "session …{} in {}{}",
                         short_form(&session),
-                        oath_core::text::reveal(
-                            opened
-                                .and_then(|summary| summary.workspace.as_deref())
-                                .unwrap_or("no folder of this host")
-                        ),
+                        opened
+                            .and_then(|summary| summary.workspace.as_deref())
+                            .map_or_else(|| "no folder of this host".to_owned(), shown_folder),
                         if in_here.is_some() { more.as_str() } else { "" }
                     ));
                     let shell = oath_tui::Shell::new(Arc::clone(&client), session);
@@ -351,7 +349,7 @@ impl Opening {
                 None => {
                     renderer.line(&format!(
                         "no session opened in {}{more}; your first prompt starts one",
-                        oath_core::text::reveal(&folder)
+                        shown_folder(&folder)
                     ));
                     let Some(prompt) =
                         oath_tui::shell::first_prompt_from(&client, &folder, input, renderer)
@@ -380,7 +378,7 @@ impl Opening {
                     renderer.line(&format!(
                         "session …{} started in {}",
                         short_form(&session),
-                        oath_core::text::reveal(&folder)
+                        shown_folder(&folder)
                     ));
                     (
                         oath_tui::Shell::new(Arc::clone(&client), session)
@@ -409,6 +407,26 @@ impl Opening {
             named_elsewhere = None;
         }
     }
+}
+
+/// `folder` as a person reads it: under their home, behind `~`, and
+/// revealed, so no control reaches the terminal.
+fn shown_folder(folder: &str) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let shown = home
+        .as_deref()
+        .and_then(|home| std::path::Path::new(folder).strip_prefix(home).ok())
+        .map_or_else(
+            || folder.to_owned(),
+            |rest| {
+                if rest.as_os_str().is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~/{}", rest.display())
+                }
+            },
+        );
+    oath_core::text::reveal(&shown).into_owned()
 }
 
 #[cfg(test)]

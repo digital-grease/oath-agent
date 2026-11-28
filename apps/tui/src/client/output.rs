@@ -61,6 +61,21 @@ impl Renderer for ClientRenderer {
         panic_if_asked(frame);
     }
 
+    // The last exchange drawn as the client draws any prompt and answer,
+    // its Markdown among it, under the line saying what it is.
+    fn recap(&mut self, frames: &[EventFrame], root_agent: Option<oath_core::ids::AgentId>) {
+        let recapped = crate::shell::recap_frames(frames, root_agent);
+        if recapped.is_empty() {
+            return;
+        }
+        let _ = self
+            .shown
+            .send(Shown::Line("(the last exchange)".to_owned()));
+        for frame in recapped {
+            let _ = self.shown.send(Shown::Frame(Box::new(frame.clone())));
+        }
+    }
+
     fn wants_person(&mut self, why: crate::render::Wanted) {
         let _ = self.shown.send(Shown::Wanted(why));
     }

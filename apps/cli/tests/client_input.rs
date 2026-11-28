@@ -78,17 +78,17 @@ fn a_paste_and_added_lines_are_each_one_prompt() {
     terminal.wait_for(b"again", 1);
     quit(&mut terminal);
     let printed = terminal.printed_after();
-    assert!(printed.contains("> pasted line 1\r\n"), "{printed}");
+    assert!(printed.contains("› pasted line 1\r\n"), "{printed}");
     for line in &block[1..] {
         assert!(
             printed.contains(&format!("\n{line}\r")),
             "{line}: {printed}"
         );
-        assert!(!printed.contains(&format!("> {line}")), "{line}: {printed}");
+        assert!(!printed.contains(&format!("› {line}")), "{line}: {printed}");
     }
-    assert!(printed.contains("> first\r\nsecond\r\nthird"), "{printed}");
+    assert!(printed.contains("› first\r\nsecond\r\nthird"), "{printed}");
     // Two prompts, however many lines each held.
-    assert_eq!(printed.matches("\n> ").count(), 2, "{printed}");
+    assert_eq!(printed.matches("\n› ").count(), 2, "{printed}");
 }
 
 // `:edit` leaves the screen for the person's editor, `$VISUAL` here before
@@ -141,8 +141,14 @@ fn a_prompt_composed_in_the_editor_is_sent_once_and_an_empty_one_sends_nothing()
     assert!(left.is_empty(), "{left:?}");
     quit(&mut terminal);
     let printed = terminal.printed_after();
-    assert!(printed.contains("> composed in the editor"), "{printed}");
-    assert_eq!(printed.matches("\n< ").count(), 1, "{printed}");
+    assert!(printed.contains("› composed in the editor"), "{printed}");
+    // Sent once: one prompt, one answer.
+    assert_eq!(printed.matches("› ").count(), 1, "{printed}");
+    assert_eq!(
+        printed.matches("the build is fixed").count(),
+        1,
+        "{printed}"
+    );
 }
 
 // The history survives the client, kept in
@@ -313,7 +319,7 @@ fn ctrl_z_gives_the_screen_back_and_ctrl_d_leaves_with_the_output_kept() {
     assert!(status.success(), "{status}\n{}", terminal.text());
     terminal.given_back(&after, true);
     let printed = terminal.printed_after();
-    assert!(printed.contains("< the build is fixed"), "{printed}");
+    assert!(printed.contains("\nthe build is fixed"), "{printed}");
     assert!(
         printed.contains("for the rest: oath session show session_"),
         "{printed}"

@@ -170,13 +170,13 @@ fn ended(outcome: &str, usage: Option<serde_json::Value>) -> serde_json::Value {
 #[test]
 fn the_status_bar_says_the_turns_state_in_each_state() {
     let mut state = client((100, 24), false);
-    assert_eq!(status_line(&state), "…4f2a1c9b  /home/pat/project  idle");
+    assert_eq!(status_line(&state), " …4f2a1c9b · /home/pat/project · idle");
 
     said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
     ticks(&mut state, 50);
     assert_eq!(
         status_line(&state),
-        "…4f2a1c9b  /home/pat/project  running 12s on box"
+        " …4f2a1c9b · /home/pat/project · running 12s on box"
     );
 
     // A failed call while the turn runs: retrying, its class and attempt.
@@ -187,7 +187,7 @@ fn the_status_bar_says_the_turns_state_in_each_state() {
     );
     assert_eq!(
         status_line(&state),
-        "…4f2a1c9b  /home/pat/project  retrying (rate limit, attempt 2)"
+        " …4f2a1c9b · /home/pat/project · retrying (rate limit, attempt 2)"
     );
     // One that answers ends the retry, its usage counted.
     said(
@@ -197,7 +197,7 @@ fn the_status_bar_says_the_turns_state_in_each_state() {
     );
     assert_eq!(
         status_line(&state),
-        "…4f2a1c9b  /home/pat/project  running 12s on box  12.3k in 1.1k out  not priced"
+        " …4f2a1c9b · /home/pat/project · running 12s on box · 12.3k in 1.1k out · not priced"
     );
 
     // Cancelling, after Ctrl-C on an empty input box.
@@ -206,7 +206,7 @@ fn the_status_bar_says_the_turns_state_in_each_state() {
         KeyModifiers::CONTROL,
     ))));
     assert!(
-        status_line(&state).contains("  cancelling  "),
+        status_line(&state).contains(" · cancelling · "),
         "{}",
         status_line(&state)
     );
@@ -225,7 +225,7 @@ fn the_status_bar_says_the_turns_state_in_each_state() {
     // The cancel's notice gone, the right side shows the count.
     ticks(&mut state, super::state::NOTICE_TICKS);
     let waiting = status_line(&state);
-    assert!(waiting.contains("  waiting on you (1)  "), "{waiting}");
+    assert!(waiting.contains(" · waiting on you (1) · "), "{waiting}");
     assert!(waiting.ends_with("1 waiting: Ctrl-Q"), "{waiting}");
     said(
         &mut state,
@@ -244,7 +244,7 @@ fn the_status_bar_says_the_turns_state_in_each_state() {
         PublicEvent::SessionPaused,
         serde_json::json!({}),
     );
-    assert!(status_line(&state).ends_with("  paused  12.3k in 1.1k out  not priced"));
+    assert!(status_line(&state).ends_with(" · paused · 12.3k in 1.1k out · not priced"));
     said(
         &mut state,
         PublicEvent::SessionResumed,
@@ -262,7 +262,7 @@ fn the_status_bar_says_the_turns_state_in_each_state() {
         }),
     );
     assert!(
-        status_line(&state).contains("  held: "),
+        status_line(&state).contains(" · held: "),
         "{}",
         status_line(&state)
     );
@@ -288,7 +288,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
         Some(11),
     );
     assert!(
-        status_line(&state).ends_with("  idle"),
+        status_line(&state).ends_with(" · idle"),
         "{}",
         status_line(&state)
     );
@@ -298,7 +298,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
         invocation("STOP", None, used(100, 10, Some(0), "PLAN")),
         Some(11),
     );
-    assert!(status_line(&state).ends_with("idle  100 in 10 out  plan"));
+    assert!(status_line(&state).ends_with("idle · 100 in 10 out · plan"));
     // Replayed, at or before the snapshot's position: not counted twice.
     said_at(
         &mut state,
@@ -306,7 +306,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
         invocation("STOP", None, used(5_000, 10, None, "UNPRICED")),
         Some(9),
     );
-    assert!(status_line(&state).ends_with("idle  100 in 10 out  plan"));
+    assert!(status_line(&state).ends_with("idle · 100 in 10 out · plan"));
     // A priced call beside the plan's: priced, its cost; then one with no
     // price leaves the whole with none, never a partial sum.
     said_at(
@@ -316,7 +316,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
         Some(12),
     );
     assert!(
-        status_line(&state).ends_with("idle  200 in 20 out  1.50"),
+        status_line(&state).ends_with("idle · 200 in 20 out · 1.50"),
         "{}",
         status_line(&state)
     );
@@ -328,7 +328,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
     );
     let unpriced = status_line(&state);
     assert!(
-        unpriced.ends_with("idle  300 in 30 out  not priced"),
+        unpriced.ends_with("idle · 300 in 30 out · not priced"),
         "{unpriced}"
     );
     assert!(!unpriced.contains("0.00"), "{unpriced}");
@@ -367,7 +367,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
         lines: Vec::new(),
         snapshot: Box::new(snapshot),
     }));
-    assert!(status_line(&attached).ends_with("idle  1k in 100 out  not priced"));
+    assert!(status_line(&attached).ends_with("idle · 1k in 100 out · not priced"));
 }
 
 // Short of room the cost goes first, then the folder; below the full layout
@@ -380,15 +380,16 @@ fn short_of_room_the_bar_drops_the_cost_then_the_folder() {
         PublicEvent::InferenceInvocationCompleted,
         invocation("STOP", None, used(100, 10, None, "UNPRICED")),
     );
-    assert!(status_line(&state).ends_with("idle  100 in 10 out  not priced"));
+    assert!(status_line(&state).ends_with("idle · 100 in 10 out · not priced"));
     state.update(Input::Terminal(Event::Resize(60, 24)));
     assert_eq!(
         status_line(&state),
-        "…4f2a1c9b  /home/pat/project  idle  100 in 10 out"
+        " …4f2a1c9b · /home/pat/project · idle · 100 in 10 out"
     );
     // Below the full layout, neither.
     state.update(Input::Terminal(Event::Resize(50, 24)));
-    assert_eq!(status_line(&state), "…4f2a1c9b  idle  100 in 10 out");
+    // No margin below the full layout: every column is the bar's.
+    assert_eq!(status_line(&state), "…4f2a1c9b · idle · 100 in 10 out");
 }
 
 // The context's fill as a percentage and a bar, drawn as a warning from 80% and
@@ -455,11 +456,32 @@ fn the_fills_colour_changes_at_eighty_and_ninety_five_percent() {
             })),
         ),
     );
+    // A thin bar of ten cells, those the context filled drawn in full and
+    // the rest a step down, without colour as with it.
     assert!(
-        status_line(&state).ends_with("ctx 34% ███░░░░░"),
+        status_line(&state).ends_with("ctx 34% ━━━━━━━━━━"),
         "{}",
         status_line(&state)
     );
+    let buffer = drawn(&state);
+    let y = buffer.area.height - 1;
+    let line: String = (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol().to_owned())
+        .collect();
+    let bar = u16::try_from(
+        line.find('━')
+            .map(|byte| line[..byte].chars().count())
+            .unwrap(),
+    )
+    .unwrap();
+    for cell in 0..10 {
+        let drawn = &buffer[(bar + cell, y)];
+        assert_eq!(
+            drawn.modifier.contains(Modifier::DIM),
+            cell >= 4,
+            "cell {cell}"
+        );
+    }
 }
 
 // A change the daemon reports puts "restart to apply" at the bar's right until
@@ -482,7 +504,7 @@ fn a_change_the_daemon_reports_says_restart_to_apply_until_restarted() {
 
 // A call that failed is drawn as failed, with its class, never as a completion;
 // a call that answered is said by its answer; a failed turn's end is an error
-// block; no raw dotted name is drawn.
+// block, on one line with what it used; no raw dotted name is drawn.
 #[test]
 fn a_failed_call_is_drawn_failed_and_no_raw_name_is_drawn() {
     let mut state = client((100, 24), true);
@@ -530,7 +552,7 @@ fn a_failed_call_is_drawn_failed_and_no_raw_name_is_drawn() {
     assert_eq!(end.kind, Kind::Failure);
     assert_eq!(
         end.text,
-        "  turn failed: the provider failed on box (127.0.0.1): connection refused\n  10 in, 1 out, not priced"
+        "  turn failed: the provider failed on box (127.0.0.1): connection refused · 10 in · 1 out"
     );
     for line in screen(&state) {
         for name in [
@@ -625,7 +647,7 @@ fn a_typed_cancel_shows_cancelling_as_ctrl_c_does_until_the_turn_ends() {
         [Effect::Send(":cancel".to_owned())]
     );
     assert!(
-        status_line(&state).contains("  cancelling"),
+        status_line(&state).contains(" · cancelling"),
         "{}",
         status_line(&state)
     );
@@ -641,14 +663,14 @@ fn a_typed_cancel_shows_cancelling_as_ctrl_c_does_until_the_turn_ends() {
     // The cancel's notice gone, the bar's left side says the turn ended.
     ticks(&mut state, super::state::NOTICE_TICKS);
     assert!(
-        status_line(&state).ends_with("  idle"),
+        status_line(&state).ends_with(" · idle"),
         "{}",
         status_line(&state)
     );
     // The next turn is running, not cancelling.
     said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
     assert!(
-        status_line(&state).contains("  running"),
+        status_line(&state).contains(" · running"),
         "{}",
         status_line(&state)
     );

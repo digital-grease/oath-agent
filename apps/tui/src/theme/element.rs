@@ -13,15 +13,36 @@ pub enum Element {
     Base,
     /// The person's prompt in the transcript.
     Prompt,
+    /// The mark before the person's prompt.
+    PromptMark,
     /// The agent's answer.
     Answer,
     /// The label line above an answer.
     AnswerLabel,
     /// An answer while it arrives.
     Streaming,
-    /// A tool call's line.
+    /// A heading in an answer.
+    Heading,
+    /// Strong words in an answer: `**so**`.
+    Strong,
+    /// Emphasized words in an answer: `*so*`.
+    Emphasis,
+    /// Code within an answer's line: `` `so` ``.
+    Code,
+    /// A block of code in an answer.
+    CodeBlock,
+    /// The gutter beside a block of code or a quote in an answer, and a
+    /// rule.
+    Gutter,
+    /// A link's words in an answer.
+    Link,
+    /// A tool call's line: its verb and what it came to.
     Tool,
-    /// A failed call's line.
+    /// What a call acted on: the file, the command, the query.
+    ToolTarget,
+    /// The mark of a call that succeeded.
+    ToolDone,
+    /// A failed call's mark, and what it failed with.
     ToolFailed,
     /// What a call returned, opened.
     ToolOutput,
@@ -65,6 +86,8 @@ pub enum Element {
     StatusUsage,
     /// The context's fill.
     StatusFill,
+    /// The part of the fill's bar the context has not filled.
+    StatusTrack,
     /// The fill from a warning.
     StatusWarn,
     /// The fill from an alarm.
@@ -95,13 +118,23 @@ pub enum Element {
 
 impl Element {
     /// Every element, parents before children.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 52] = [
         Self::Base,
         Self::Prompt,
+        Self::PromptMark,
         Self::Answer,
         Self::AnswerLabel,
         Self::Streaming,
+        Self::Heading,
+        Self::Strong,
+        Self::Emphasis,
+        Self::Code,
+        Self::CodeBlock,
+        Self::Gutter,
+        Self::Link,
         Self::Tool,
+        Self::ToolTarget,
+        Self::ToolDone,
         Self::ToolFailed,
         Self::ToolOutput,
         Self::Rail,
@@ -124,6 +157,7 @@ impl Element {
         Self::Spinner,
         Self::StatusUsage,
         Self::StatusFill,
+        Self::StatusTrack,
         Self::StatusWarn,
         Self::StatusAlarm,
         Self::StatusHint,
@@ -145,10 +179,20 @@ impl Element {
         match self {
             Self::Base => "base",
             Self::Prompt => "prompt",
+            Self::PromptMark => "prompt_mark",
             Self::Answer => "answer",
             Self::AnswerLabel => "answer_label",
             Self::Streaming => "streaming",
+            Self::Heading => "heading",
+            Self::Strong => "strong",
+            Self::Emphasis => "emphasis",
+            Self::Code => "code",
+            Self::CodeBlock => "code_block",
+            Self::Gutter => "gutter",
+            Self::Link => "link",
             Self::Tool => "tool",
+            Self::ToolTarget => "tool_target",
+            Self::ToolDone => "tool_done",
             Self::ToolFailed => "tool_failed",
             Self::ToolOutput => "tool_output",
             Self::Rail => "rail",
@@ -171,6 +215,7 @@ impl Element {
             Self::Spinner => "spinner",
             Self::StatusUsage => "status_usage",
             Self::StatusFill => "status_fill",
+            Self::StatusTrack => "status_track",
             Self::StatusWarn => "status_warn",
             Self::StatusAlarm => "status_alarm",
             Self::StatusHint => "status_hint",
@@ -199,8 +244,17 @@ impl Element {
     pub const fn parent(self) -> Option<Self> {
         Some(match self {
             Self::Base | Self::Selection => return None,
-            Self::AnswerLabel | Self::Streaming => Self::Answer,
-            Self::ToolFailed => Self::Tool,
+            Self::PromptMark => Self::Prompt,
+            Self::AnswerLabel
+            | Self::Streaming
+            | Self::Heading
+            | Self::Strong
+            | Self::Emphasis
+            | Self::Code
+            | Self::CodeBlock
+            | Self::Gutter
+            | Self::Link => Self::Answer,
+            Self::ToolTarget | Self::ToolDone | Self::ToolFailed => Self::Tool,
             Self::Rail => Self::ToolOutput,
             Self::MatchCurrent => Self::Match,
             Self::BorderFocused | Self::Title => Self::Border,
@@ -210,6 +264,7 @@ impl Element {
             | Self::StatusTurn
             | Self::StatusUsage
             | Self::StatusFill
+            | Self::StatusTrack
             | Self::StatusHint => Self::Status,
             Self::Spinner => Self::StatusTurn,
             Self::StatusWarn | Self::StatusAlarm => Self::StatusFill,
@@ -252,8 +307,16 @@ impl Element {
             self,
             Self::Answer
                 | Self::Prompt
+                | Self::Heading
+                | Self::Strong
+                | Self::Emphasis
+                | Self::Code
+                | Self::CodeBlock
+                | Self::Link
                 | Self::Failure
                 | Self::Tool
+                | Self::ToolTarget
+                | Self::ToolDone
                 | Self::ToolFailed
                 | Self::Event
                 | Self::Note

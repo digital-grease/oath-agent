@@ -14,23 +14,49 @@ warn = "yellow"
 ink = "black"
 
 [style]
-prompt = { fg = "accent", bold = true }
+# What you said: a quiet mark, your words in bold.
+prompt = { bold = true }
+prompt_mark = { fg = "accent", bold = true }
 answer_label = { dim = true }
 streaming = { italic = true }
-tool = "call"
-tool_failed = "bad"
-turn = "done"
+
+# An answer's Markdown, drawn rather than shown.
+heading = { bold = true }
+strong = { bold = true }
+emphasis = { italic = true }
+code = "accent"
+code_block = "warn"
+gutter = { dim = true }
+link = { fg = "accent", underline = true }
+
+# A call's line: its mark coloured by how it ended, what it acted on in
+# the text's own colour, the rest a step down.
+tool = { dim = true }
+tool_target = { dim = false }
+tool_done = { fg = "done", dim = false }
+tool_failed = { fg = "bad", dim = false }
+
+turn = { dim = true }
 failure = { fg = "bad", bold = true }
-event = "event"
+event = { dim = true }
 note = { dim = true }
 selection = { reverse = true }
 match = { fg = "ink", bg = "warn" }
 match_current = { bold = true }
-border_focused = { bold = true }
-status = { reverse = true }
-status_warn = "warn"
-status_alarm = { fg = "bad", bold = true }
-questions = { fg = "ink", bg = "warn" }
+
+border = { dim = true }
+border_focused = { dim = false }
+
+# The status bar: plain words a step down, the turn's state and the fill's
+# bar in full.
+status = { dim = true }
+status_turn = { dim = false }
+status_fill = { fg = "accent", dim = false }
+status_track = { dim = true }
+status_warn = { fg = "warn", dim = false }
+status_alarm = { fg = "bad", bold = true, dim = false }
+
+questions = { fg = "warn", bold = true }
 panel_picked = { reverse = true }
 held = { reverse = true }
 marker = { reverse = true }

@@ -15,9 +15,12 @@ From the top:
 
 - **The transcript**: everything the client has shown since it opened, a
   recap of the session's last exchange first. Your prompts start with
-  `>`, the agent's answers with `<`, and an answer is drawn as it streams.
-  Each tool call is one line saying what it did and what it came to,
-  folded until you open it (see Reading the transcript below).
+  `›`, and the agent's answers are drawn as they stream, their Markdown
+  drawn rather than shown: headings, bold and italic words, `code`, lists
+  and blocks of code beside a gutter. Each tool call is one line saying
+  what it did and what it came to, folded until you open it (see Reading
+  the transcript below). A blank line sets each prompt, answer, turn's end
+  and run of calls apart.
 - **The questions panel**, folded to a line at the transcript's foot while
   a question waits, until you open it: then on the transcript's right when
   the terminal is at least 120 columns wide, and narrower, a box over the
@@ -29,8 +32,9 @@ From the top:
   paused, cancelling, or held (and why); the session's tokens so far and
   its cost, `not priced` for a model whose prices you did not declare
   (never a cost of zero) or `plan` for a ChatGPT plan; and the context's
-  fill as of the last turn's end, `ctx 34% ███░░░░░`, drawn as a warning from 80% and an alarm from
-  95%. At its right, what the client has to tell you: a search's count, a
+  fill as of the last turn's end, `ctx 34%` and a thin bar of ten cells,
+  drawn as a warning from 80% and an alarm from 95%. Its parts are apart by
+  a dot. At its right, what the client has to tell you: a search's count, a
   copy, `restart to apply` once the daemon's configuration or executable
   changed, or the keys of the pane you are in. Short of room it leaves out
   the cost, then the folder.
@@ -282,27 +286,30 @@ them.
 New output follows the end of the transcript only while you are at the end;
 otherwise a marker counts what arrived below, and End takes you to it.
 
-Each turn ends with two lines, why it ended and what it used:
+Each turn ends with a line saying how it ended and what it used, its
+context's fill left to the status bar:
 
 ```text
-  turn failed: the provider failed on box (127.0.0.1): connection refused; is the server running? oath model probe box
-  12.3k in, 1.1k out, not priced, context 34% of 200k
+  done · 12.3k in · 1.1k out
+  turn failed: the provider failed on box (127.0.0.1): connection refused; is the server running? oath model probe box · 12.3k in · 1.1k out
 ```
 
 A turn that failed, was blocked, ran out of budget or was interrupted is
 drawn as an error. A model call that failed says so, with why (`a model
 call failed: rate limit`), so a retry is never mistaken for an answer. The
 transcript shows only what it can say in words; `:verbose` shows every
-event raw as well. The line shell prints the same lines.
+event raw as well. The line shell prints each turn's end on two lines,
+the second with the context's fill.
 
-Each tool call is one line, folded: what it did, then what it came to,
-`running` until it ends, and how many lines it returned. One that failed
-is drawn as an error.
+Each tool call is one line, folded: a mark saying how it ended, `✓` or
+`✗`, and `…` while it runs; what it did, what it acted on drawn apart;
+and, after a dot, what it came to in a few words. A call that failed, and
+a command that exited other than 0, is marked `✗`.
 
 ```text
-  ▸ ran cargo test: cargo exited 101; 0 bytes stdout, 2104 bytes stderr (14 lines)
-  ▸ edited src/inventory.py:31: patched src/inventory.py (1 changed range(s)); new hash 3f9a0c…
-  ▸ searched for "def restock" in src: 2 hit(s) across 14 file(s) (3 lines)
+  ✗ ran cargo test · exit 101 · 14 lines
+  ✓ edited src/inventory.py:31 · 1 change
+  ✓ searched for "def restock" in src · 2 hits across 14 files · 3 lines
 ```
 
 Enter or Space on a selected call, or a click on its line, opens it to
@@ -325,8 +332,9 @@ panel's line or its title opens or folds the panel.
 
 ## Copying
 
-`y` and `Y` copy a message whole, as plain text, through the terminal's
-clipboard escape (OSC 52). Most terminals take it; inside `tmux` it needs
+`y` and `Y` copy a message whole through the terminal's clipboard escape
+(OSC 52): an answer as the Markdown the model wrote, anything else as
+plain text. Most terminals take it; inside `tmux` it needs
 `set -g set-clipboard on`. No terminal says whether it took the escape, so
 the status bar says only that a copy was sent. `:copy file` writes the same
 text, the selected message or else the latest answer, to a file only you
@@ -425,12 +433,15 @@ when it names none) and lists only what it changes:
   a table of `fg`, `bg`, `bold`, `dim`, `italic`, `underline` and
   `reverse`. Each element takes from its parent what it does not set:
   `base` is every cell, `status` the status bar and each of its parts,
-  `tool` a call's line and `tool_failed` a failed one's. `oath theme show`
-  lists them all.
+  `tool` a call's line, `tool_target` what it acted on and `tool_done` and
+  `tool_failed` its mark, and `heading`, `code`, `code_block` and the rest
+  an answer's Markdown. `oath theme show` lists them all.
 - `[marks]`: the marks before a prompt and an answer, before what you type,
-  beside what a call returned (`rail`), a folded and an opened call, and
-  the borders, `plain`, `rounded`, `double`, `thick`, `ascii` or `none`.
-  A copy takes what was said without them.
+  beside what a call returned (`rail`), before a call that succeeded,
+  failed or still runs (`call_done`, `call_failed`, `call_running`), the
+  questions panel folded and opened, and the borders, `plain`, `rounded`,
+  `double`, `thick`, `ascii` or `none`. A copy takes what was said without
+  them, and an answer's copy its Markdown as the model wrote it.
 - `[labels]`: a line above each answer, one under the banner, and one
   printed as the client leaves.
 - `[spinner]`: faces that turn beside "running" while a turn runs, faces

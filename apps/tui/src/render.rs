@@ -19,10 +19,12 @@ pub use answers::{
     model_lines, reach_lines, reach_words, reasoning_lines, reasoning_set_lines, reasoning_words,
     status_lines, usage_lines,
 };
-pub use calls::{CallOutcome, OUTCOME_HEAD, SUMMARY_VALUE, call_outcome, call_summary};
+pub use calls::{
+    CallBrief, CallOutcome, OUTCOME_HEAD, SUMMARY_VALUE, call_brief, call_outcome, call_summary,
+};
 pub use ending::{
-    class_words, cost, outcome_line, percent, price_words, tokens, turn_end_frame_lines,
-    turn_end_lines, usage_line,
+    class_words, cost, outcome_line, percent, price_words, tokens, turn_end_brief,
+    turn_end_frame_lines, turn_end_lines, usage_line,
 };
 pub use undo::{
     PUBLISH_WAITED, left_out_line, listing_lines, outcome_lines, plan_lines, published_lines,
@@ -56,6 +58,16 @@ pub trait Renderer: Send {
         let _ = title;
         for line in lines {
             self.line(line);
+        }
+    }
+
+    /// Show the session's last exchange as it is opened again: `frames`, its
+    /// latest prompt and the answers its root agent gave after it. The line
+    /// shell prints them bounded ([`crate::shell::recap_lines`]); the
+    /// full-screen client draws them as it draws any prompt and answer.
+    fn recap(&mut self, frames: &[EventFrame], root_agent: Option<oath_core::ids::AgentId>) {
+        for line in crate::shell::recap_lines(frames, root_agent) {
+            self.line(&line);
         }
     }
 

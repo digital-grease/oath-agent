@@ -447,9 +447,7 @@ impl Shell {
                         // then shown as its last exchange.
                         if mine && let Some(held) = recapping.as_mut() {
                             if frame.event.as_str() == "session.caught_up" {
-                                for line in recap_lines(held, root_agent) {
-                                    renderer.line(&line);
-                                }
+                                renderer.recap(held, root_agent);
                                 recapping = None;
                             } else if let Some(cursor) = frame.cursor
                                 && frame.session_id == Some(session_id)
@@ -1389,22 +1387,13 @@ impl Spans {
 /// gave after it, as the shell shows each, bounded to [`RECAP_LINES`], the
 /// prompt's first line kept and the end of the answers before the rest. Nothing
 /// for a session with no prompt.
-fn recap_lines(frames: &[EventFrame], root_agent: Option<oath_core::ids::AgentId>) -> Vec<String> {
-    let Some(start) = frames
-        .iter()
-        .rposition(|frame| frame.event.as_str() == "session.user_message.received")
-    else {
-        return Vec::new();
-    };
-    let mut lines: Vec<String> = frames[start..]
-        .iter()
-        .enumerate()
-        .filter(|(at, frame)| {
-            *at == 0
-                || (frame.event.as_str() == "session.assistant_message.completed"
-                    && frame.agent_id.is_none_or(|agent| Some(agent) == root_agent))
-        })
-        .flat_map(|(_, frame)| {
+pub(crate) fn recap_lines(
+    frames: &[EventFrame],
+    root_agent: Option<oath_core::ids::AgentId>,
+) -> Vec<String> {
+    let mut lines: Vec<String> = recap_frames(frames, root_agent)
+        .into_iter()
+        .flat_map(|frame| {
             crate::render::describe(frame)
                 .lines()
                 .map(str::to_owned)
@@ -1427,6 +1416,31 @@ fn recap_lines(frames: &[EventFrame], root_agent: Option<oath_core::ids::AgentId
         lines.insert(0, "(the last exchange)".to_owned());
     }
     lines
+}
+
+/// The frames of a session's last exchange among those replayed before it
+/// was caught up: its latest prompt, and the answers its root agent gave
+/// after it; none for a session with no prompt.
+pub(crate) fn recap_frames(
+    frames: &[EventFrame],
+    root_agent: Option<oath_core::ids::AgentId>,
+) -> Vec<&EventFrame> {
+    let Some(start) = frames
+        .iter()
+        .rposition(|frame| frame.event.as_str() == "session.user_message.received")
+    else {
+        return Vec::new();
+    };
+    frames[start..]
+        .iter()
+        .enumerate()
+        .filter(|(at, frame)| {
+            *at == 0
+                || (frame.event.as_str() == "session.assistant_message.completed"
+                    && frame.agent_id.is_none_or(|agent| Some(agent) == root_agent))
+        })
+        .map(|(_, frame)| frame)
+        .collect()
 }
 
 fn present<R: Renderer>(renderer: &mut R, frame: &EventFrame, span: Option<&Span>) {
@@ -2508,7 +2522,7 @@ mod tests {
         let turn = spans.of(&closed("a", 3)).unwrap();
         assert_eq!(turn.lines.len(), 1);
         assert!(
-            turn.lines[0].contains("changed 3 path(s)"),
+            turn.lines[0].contains("changed 3 paths"),
             "{:?}",
             turn.lines
         );

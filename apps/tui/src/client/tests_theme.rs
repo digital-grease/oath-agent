@@ -152,7 +152,7 @@ fn sentinel_theme() -> String {
     );
     for (at, element) in Element::ALL.iter().enumerate() {
         text.push_str(&format!(
-            "{} = {{ fg = \"ansi:{}\", bg = \"ansi:{}\" }}\n",
+            "{} = {{ fg = \"ansi:{}\", bg = \"ansi:{}\", dim = false }}\n",
             element.name(),
             16 + at,
             100 + at
@@ -209,8 +209,16 @@ fn every_colour_drawn_is_an_elements_and_every_element_is_drawn() {
     // The transcript's every kind, a running call, the spinner, a search
     // and a selection, the fill at a warning, and output below the view.
     let mut state = client_in((120, 40), &theme);
+    state.update(Input::Shown(Shown::Line(
+        "a note of the shell's".to_owned(),
+    )));
     prompt(&mut state, "fix the build");
-    answer(&mut state, "it is fixed");
+    // An answer's every kind of Markdown, so each of its elements is drawn.
+    answer(
+        &mut state,
+        "it is **fixed**, `lib.rs` *now*, see [the log](https://example.com)\n# What changed\n\
+         ```rust\nfn main() {}\n```",
+    );
     call(
         &mut state,
         "op-1",
@@ -320,7 +328,7 @@ fn a_prompt_is_drawn_behind_the_themes_mark_and_copied_without_it() {
     let mut state = client_in((80, 24), &theme);
     prompt(&mut state, "fix the build");
     assert!(
-        screen(&state).iter().any(|line| line == "◇ fix the build"),
+        screen(&state).iter().any(|line| line == " ◇ fix the build"),
         "{:?}",
         screen(&state)
     );
@@ -330,10 +338,10 @@ fn a_prompt_is_drawn_behind_the_themes_mark_and_copied_without_it() {
         key(&mut state, KeyCode::Char('y')),
         vec![Effect::Copy("fix the build".to_owned())]
     );
-    // A search for the prompt's words finds them; the default draws `> `.
+    // A search for the prompt's words finds them; the default draws `› `.
     let mut plain = client_in((80, 24), &ThemeSettings::built_in(true));
     prompt(&mut plain, "fix the build");
-    assert!(screen(&plain).iter().any(|line| line == "> fix the build"));
+    assert!(screen(&plain).iter().any(|line| line == " › fix the build"));
 }
 
 // An answer's label is a line above it, never selected apart, searched or
@@ -343,7 +351,7 @@ fn an_answers_label_stands_above_it_and_the_rail_beside_what_a_call_returned() {
     let theme = settings(
         vec![found(
             "slate",
-            "[labels]\nanswer = \" ◆ SLATE \"\n[marks]\nrail = \"┆\"\nfolded = \"›\"\nopened = \"⌄\"\n",
+            "[labels]\nanswer = \" ◆ SLATE \"\n[marks]\nrail = \"┆\"\ncall_done = \"+\"\n",
         )],
         "slate",
         Some(Depth::Sixteen),
@@ -359,13 +367,13 @@ fn an_answers_label_stands_above_it_and_the_rail_beside_what_a_call_returned() {
     let lines = screen(&state);
     let at = lines
         .iter()
-        .position(|line| line == " ◆ SLATE")
+        .position(|line| line == "  ◆ SLATE")
         .expect("the label");
-    assert_eq!(lines[at + 1], "< it is fixed");
+    assert_eq!(lines[at + 1], " it is fixed");
     assert!(
         lines
             .iter()
-            .any(|line| line.starts_with("  › ran cargo test")),
+            .any(|line| line.starts_with("   + ran cargo test")),
         "{lines:?}"
     );
     ctrl(&mut state, 'o');
@@ -373,11 +381,11 @@ fn an_answers_label_stands_above_it_and_the_rail_beside_what_a_call_returned() {
     assert!(
         lines
             .iter()
-            .any(|line| line.starts_with("  ⌄ ran cargo test")),
+            .any(|line| line.starts_with("   + ran cargo test")),
         "{lines:?}"
     );
     assert!(
-        lines.iter().any(|line| line == "    ┆ running 3 tests"),
+        lines.iter().any(|line| line == "     ┆ running 3 tests"),
         "{lines:?}"
     );
     // A search for the label's words finds nothing.
@@ -407,9 +415,9 @@ fn the_banner_opens_the_transcript_whole_or_not_at_all_and_is_never_printed() {
     let theme = settings(vec![found("slate", text)], "slate", Some(Depth::TrueColour));
     let mut state = client_in((80, 24), &theme);
     let lines = screen(&state);
-    assert_eq!(lines[0], "  LANTERN   ::   THE NIGHT SHIFT");
-    assert_eq!(lines[1], "  a second line, lower");
-    assert_eq!(lines[2], "good evening");
+    assert_eq!(lines[0], "   LANTERN   ::   THE NIGHT SHIFT");
+    assert_eq!(lines[1], "   a second line, lower");
+    assert_eq!(lines[2], " good evening");
     prompt(&mut state, "go");
     key(&mut state, KeyCode::Tab);
     for _ in 0..10 {
@@ -478,7 +486,7 @@ fn the_spinner_turns_only_while_a_turn_runs_and_nothing_waits() {
     let mut plain = client_in((120, 24), &ThemeSettings::built_in(true));
     said(&mut plain, PublicEvent::TurnStarted, serde_json::json!({}));
     assert!(
-        status(&plain).contains("…4f2a1c9b  /home/pat/project  running"),
+        status(&plain).contains("…4f2a1c9b · /home/pat/project · running"),
         "{}",
         status(&plain)
     );
@@ -495,7 +503,7 @@ fn a_layout_orders_the_bar_and_a_part_that_warns_comes_back() {
     used(&mut state);
     turn_end(&mut state, "TURN_COMPLETE", 10);
     let line = status(&state);
-    assert!(line.starts_with("1.2k in"), "{line}");
+    assert!(line.trim_start().starts_with("1.2k in"), "{line}");
     assert!(line.find("1.2k in") < line.find("…4f2a1c9b"), "{line}");
     assert!(!line.contains("idle") && !line.contains("ctx"), "{line}");
     turn_end(&mut state, "TURN_COMPLETE", 85);
@@ -572,7 +580,7 @@ fn theme_lists_switches_this_client_and_refuses_what_cannot_be_used() {
     key(&mut state, KeyCode::Enter);
     assert_eq!(state.theme.theme().name, "dusk");
     assert_eq!(state.themes.chosen, Chosen::Switched);
-    assert!(screen(&state).iter().any(|line| line == "◇ fix it"));
+    assert!(screen(&state).iter().any(|line| line == " ◇ fix it"));
     assert!(
         state.notice.as_ref().is_some_and(
             |(n, _)| n.contains("for this client") && n.contains("[shell] theme = \"dusk\"")
@@ -659,14 +667,22 @@ fn borders_of_none_keep_their_cells_and_the_focused_title_stands_out() {
         "{bare:?}"
     );
     assert_eq!(state.focus, Focus::Input);
+    // The default tells the focused pane by its title drawn in full, the
+    // others a step down.
     let buffer = drawn(&state);
     let y = u16::try_from(input_top).unwrap();
-    let x = u16::try_from(bare[input_top].find("prompt").unwrap()).unwrap();
-    assert!(
-        buffer[(x, y)]
-            .modifier
-            .contains(ratatui::style::Modifier::BOLD)
-    );
+    let x = u16::try_from(
+        bare[input_top][..bare[input_top].find("prompt").unwrap()]
+            .chars()
+            .count(),
+    )
+    .unwrap();
+    let dim = ratatui::style::Modifier::DIM;
+    assert!(!buffer[(x, y)].modifier.contains(dim), "focused");
+    let mut away = state;
+    key(&mut away, KeyCode::Tab);
+    assert_ne!(away.focus, Focus::Input);
+    assert!(drawn(&away)[(x, y)].modifier.contains(dim), "not focused");
 }
 
 // With no colour, `mono`'s styles, the theme's marks kept.
@@ -689,7 +705,7 @@ fn no_colour_draws_monos_styles_with_the_themes_marks() {
             .iter()
             .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
     );
-    assert!(screen(&state).iter().any(|line| line == "◇ fix the build"));
+    assert!(screen(&state).iter().any(|line| line == " ◇ fix the build"));
 }
 
 // A theme's `base` paints every cell the client draws, overlays among them.

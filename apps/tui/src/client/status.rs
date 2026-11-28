@@ -32,7 +32,24 @@ pub const FILL_WARN: u64 = 80;
 pub const FILL_ALARM: u64 = 95;
 
 /// How many cells the fill's bar has.
-const FILL_CELLS: u64 = 8;
+const FILL_CELLS: u64 = 10;
+
+/// A cell of the fill's bar: a thin line, filled and not told apart by
+/// their elements (after the block characters were found blocky).
+pub const FILL_CELL: char = '━';
+
+/// The context's fill as the status bar draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fill {
+    /// Its words: `ctx 34%`.
+    pub words: String,
+    /// The bar's cells the context has filled.
+    pub filled: String,
+    /// The bar's cells it has not.
+    pub track: String,
+    /// Its level.
+    pub level: FillLevel,
+}
 
 /// How full the window is, as the bar draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,7 +344,7 @@ impl Status {
             crate::render::tokens(tally.output_tokens)
         );
         if cost {
-            said.push_str("  ");
+            said.push_str(" · ");
             said.push_str(&match priced {
                 Priced::Priced => crate::render::cost(tally.cost_micros),
                 Priced::Unpriced => "not priced".to_owned(),
@@ -340,14 +357,19 @@ impl Status {
     /// The context's fill, as a percentage and a short bar, and its level;
     /// `None` before a turn's end said one.
     #[must_use]
-    pub fn fill_words(&self) -> Option<(String, FillLevel)> {
+    pub fn fill_words(&self) -> Option<Fill> {
         let (input, limit) = self.fill?;
         let percent = crate::render::percent(input, limit);
         let cells = (percent.min(100) * FILL_CELLS).div_ceil(100);
-        let bar: String = (0..FILL_CELLS)
-            .map(|cell| if cell < cells { '█' } else { '░' })
-            .collect();
-        Some((format!("ctx {percent}% {bar}"), FillLevel::of(percent)))
+        let cell = |n: u64| {
+            std::iter::repeat_n(FILL_CELL, usize::try_from(n).unwrap_or(0)).collect::<String>()
+        };
+        Some(Fill {
+            words: format!("ctx {percent}%"),
+            filled: cell(cells),
+            track: cell(FILL_CELLS - cells),
+            level: FillLevel::of(percent),
+        })
     }
 
     /// What the bar's right says when nothing else is shown: a change's

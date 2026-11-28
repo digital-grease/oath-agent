@@ -222,7 +222,7 @@ fn the_panel_stands_beside_the_transcript_at_one_hundred_and_twenty_by_forty() {
     assert!(state.panel_area().is_none(), "nor opens the panel");
     let lines = screen(&state);
     assert_eq!(
-        lines[35], " ▸ 2 questions waiting: Ctrl-Q or a click opens the questions",
+        lines[35], "  ▸ 2 questions waiting: Ctrl-Q or a click opens the questions",
         "{lines:?}"
     );
     assert!(
@@ -299,7 +299,7 @@ fn the_panel_is_an_overlay_at_eighty_by_twenty_four_that_opens_and_closes() {
     assert!(
         screen(&state)
             .iter()
-            .any(|line| line == " ▸ 1 question waiting: Ctrl-Q or a click opens the questions"),
+            .any(|line| line == "  ▸ 1 question waiting: Ctrl-Q or a click opens the questions"),
         "{:?}",
         screen(&state)
     );
@@ -307,19 +307,19 @@ fn the_panel_is_an_overlay_at_eighty_by_twenty_four_that_opens_and_closes() {
     let lines = screen(&state);
     let top = lines
         .iter()
-        .position(|line| line.starts_with("┌ ▾ questions: 1 waiting"))
+        .position(|line| line.starts_with(" ╭ ▾ questions: 1 waiting"))
         .expect("the overlay's border");
     assert_eq!(
         lines[top..top + 8],
         [
-            "┌ ▾ questions: 1 waiting; Esc folds ───────────────────────────────────────────┐",
-            "│? process.exec: build the crate (…a1b2c3d4)                                   │",
-            "│  d  deny                                                                     │",
-            "│  o  once     this call only: process.exec on workspace view                  │",
-            "│  t  task     process.exec on workspace view until this task ends             │",
-            "│  s  session  process.exec on workspace view until this session ends          │",
-            "│  p  policy   a standing rule for you: process.exec on workspace root, in     │",
-            "│every session, until you withdraw it                                          │",
+            " ╭ ▾ questions: 1 waiting; Esc folds ─────────────────────────────────────────╮",
+            " │? process.exec: build the crate (…a1b2c3d4)                                 │",
+            " │  d  deny                                                                   │",
+            " │  o  once     this call only: process.exec on workspace view                │",
+            " │  t  task     process.exec on workspace view until this task ends           │",
+            " │  s  session  process.exec on workspace view until this session ends        │",
+            " │  p  policy   a standing rule for you: process.exec on workspace root, in   │",
+            " │every session, until you withdraw it                                        │",
         ]
     );
     // Esc in it folds it; Ctrl-Q opens it again and moves to it.
@@ -692,16 +692,14 @@ fn an_approval_whole_and_a_commands_lines_open_an_overlay() {
     }));
     let shown = screen(&state);
     assert!(
-        shown[0].starts_with("┌ approval …a1b2c3d4; Esc closes, / searches"),
+        shown[0].starts_with(" ╭ approval …a1b2c3d4; Esc closes, / searches"),
         "{shown:?}"
     );
-    assert_eq!(
-        shown[1],
-        "│line 0                                                                        │"
-    );
+    // Over the transcript, within its margins.
+    assert_eq!(shown[1], format!(" │{:<76}│", "line 0"));
     key(&mut state, KeyCode::PageDown);
     assert!(
-        screen(&state)[1].starts_with("│line 1"),
+        screen(&state)[1].starts_with(" │line 1"),
         "{:?}",
         screen(&state)
     );
@@ -911,15 +909,15 @@ async fn pin_alone_draws_the_models_the_host_gives_a_pin_in_the_transcript() {
     let lines = screen(&state);
     let heading = lines
         .iter()
-        .position(|line| line == "Models a session can be pinned to:")
+        .position(|line| line == " Models a session can be pinned to:")
         .unwrap_or_else(|| panic!("{lines:#?}"));
     assert_eq!(
         lines[heading..heading + 4],
         [
-            "Models a session can be pinned to:",
-            "  box         llama 3.1",
-            "* local-qwen  qwen 3, pinned now",
-            "`:pin <name>` holds this session to it; `:unpin` lets routing choose again",
+            " Models a session can be pinned to:",
+            "   box         llama 3.1",
+            " * local-qwen  qwen 3, pinned now",
+            " `:pin <name>` holds this session to it; `:unpin` lets routing choose again",
         ],
         "{lines:#?}"
     );
@@ -935,7 +933,7 @@ async fn pin_alone_draws_that_the_host_lists_no_model_to_pin_to() {
     let lines = screen(&state);
     assert!(
         lines.iter().any(|line| line
-            == "(the host lists no model a session can be pinned to: `models.toml` declares the \
+            == " (the host lists no model a session can be pinned to: `models.toml` declares the \
                 models it routes to)"),
         "{lines:#?}"
     );

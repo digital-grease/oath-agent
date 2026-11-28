@@ -169,7 +169,9 @@ async fn the_shell_restores_only_the_plan_it_printed() {
 
     typing.write_all(b"make the file\n").await.unwrap();
     drawn.until("made it", 1).await;
-    drawn.until("this turn changed 1 path(s)", 1).await;
+    drawn
+        .until("this turn changed 1 path in the folder", 1)
+        .await;
     typing.write_all(b"and a second\n").await.unwrap();
     drawn.until("made the second", 1).await;
     let second = folder.join("second.txt");
@@ -184,7 +186,9 @@ async fn the_shell_restores_only_the_plan_it_printed() {
     // the folder changed: refused, never planned anew.
     typing.write_all(b":undo\n").await.unwrap();
     drawn.until(PRINTED, 1).await;
-    drawn.until("this turn changed 1 path(s)", 2).await;
+    drawn
+        .until("this turn changed 1 path in the folder", 2)
+        .await;
     assert!(drawn.text().contains("`:undo`"), "{}", drawn.text());
     assert!(drawn.text().contains("second.txt"), "{}", drawn.text());
     std::fs::write(&second, "the person's\n").unwrap();

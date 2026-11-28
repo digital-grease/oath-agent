@@ -51,6 +51,7 @@ pub mod history;
 pub mod input;
 pub mod keys;
 pub mod layout;
+pub mod markdown;
 mod output;
 pub mod panel;
 pub mod screen;
@@ -197,7 +198,7 @@ pub fn exit_lines(state: &ClientState, width: usize, print: bool) -> Vec<String>
         .rows(width.max(1))
         .into_iter()
         .filter(|row| state.messages[row.message].kind != state::Kind::Banner)
-        .map(|row| row.text.trim_end().to_owned())
+        .map(|row| format!("{}{}", row.pad, row.text).trim_end().to_owned())
         .collect();
     let kept = rows.len().min(EXIT_LINES);
     let mut lines = Vec::with_capacity(kept + 2);

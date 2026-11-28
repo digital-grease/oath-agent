@@ -8,6 +8,13 @@ description = "No colour: bold, dim, italic, underline and reverse alone."
 prompt = { bold = true }
 answer_label = { dim = true }
 streaming = { italic = true }
+heading = { bold = true }
+strong = { bold = true }
+emphasis = { italic = true }
+code = { bold = true }
+gutter = { dim = true }
+link = { underline = true }
+status_track = { dim = true }
 tool_failed = { bold = true }
 failure = { bold = true }
 note = { dim = true }

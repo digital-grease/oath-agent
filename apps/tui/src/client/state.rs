@@ -33,6 +33,8 @@ use unicode_width::UnicodeWidthChar as _;
 use super::input::InputBox;
 use super::keys::{Action, Chord, Dispatched, Place};
 use super::layout::{Areas, areas_with};
+use super::markdown::{Hang, StyleSpan};
+use crate::theme::Element;
 
 /// What the session loop showed: what the line shell would print, kept as
 /// what it is so the client can draw it as a block of its own.
@@ -119,6 +121,15 @@ pub struct Message {
     pub(crate) mark: Option<usize>,
     /// The theme's label drawn on a line above it: an answer's.
     pub(crate) label: Option<String>,
+    /// The runs of its lines drawn in an element of their own: an answer's
+    /// Markdown, a prompt's mark, a call's mark and what it acted on.
+    pub(crate) spans: Vec<StyleSpan>,
+    /// How its wrapped lines hang: a list's item and a block of code keep
+    /// beside their marker and gutter.
+    pub(crate) hangs: Vec<Hang>,
+    /// An answer's Markdown as the model wrote it, which its text draws and
+    /// a copy takes.
+    pub(crate) source: Option<String>,
     /// Its rows at the width they were last wrapped to.
     rows: RefCell<Option<(usize, Vec<Row>)>>,
 }
@@ -127,6 +138,24 @@ pub struct Message {
 /// search never matches it and a view kept on a row never mistakes it for
 /// the line beneath.
 pub const LABEL_LINE: usize = usize::MAX;
+
+/// The line the blank row before a message stands for, apart from its
+/// group's ([`gap`]): none of the message's own.
+pub const GAP_LINE: usize = usize::MAX - 1;
+
+/// Whether a blank row stands between a message of kind `before` and one
+/// of `kind`: before a prompt, an answer and a turn's end, and before the
+/// first of a run of calls, so an exchange reads as its parts; never
+/// before a note or an event, which belong to what they follow.
+#[must_use]
+pub const fn gap(before: Kind, kind: Kind) -> bool {
+    match kind {
+        Kind::Prompt | Kind::Answer | Kind::Streaming | Kind::Turn | Kind::Failure => true,
+        Kind::Tool => !matches!(before, Kind::Tool),
+        Kind::Snapshot => matches!(before, Kind::Banner),
+        Kind::Note | Kind::Event | Kind::Banner => false,
+    }
+}
 
 /// A tool call's block: its head, what the call does and what it came to,
 /// and beneath it, while open, the whole of what it returned.
@@ -138,6 +167,8 @@ pub const LABEL_LINE: usize = usize::MAX;
 pub struct Fold {
     /// The operation the call is, which its end names.
     pub operation: String,
+    /// The tool it calls, which says how its outcome reads.
+    pub tool: String,
     /// What it does ([`crate::render::call_summary`]).
     pub summary: String,
     /// What it came to, once it ended ([`crate::render::call_outcome`]).
@@ -147,38 +178,86 @@ pub struct Fold {
 }
 
 impl Fold {
-    /// Its text: the head, its arrow saying whether it is open, and
-    /// beneath it every line of what the call came to, indented, the
+    /// Its text: the head, the theme's mark saying how the call ended,
+    /// what it does and, after a dot, what it came to in a few words; and
+    /// beneath it while open every line of what it came to, indented, the
     /// theme's rail standing in the indent.
+    ///
+    /// ```text
+    ///   ✓ read src/calc.py · 6 lines
+    ///   ✗ ran cargo test · exit 101 · 14 lines
+    /// ```
     #[must_use]
     pub fn text(&self, marks: &crate::theme::Marks) -> String {
-        let arrow = if self.open {
-            &marks.opened
-        } else {
-            &marks.folded
-        };
-        let indent = if marks.rail.is_empty() {
-            "      ".to_owned()
-        } else {
-            format!("    {} ", marks.rail)
-        };
-        let mut text = format!("  {arrow} {}: ", self.summary);
-        match &self.outcome {
-            None => text.push_str("running"),
-            Some(outcome) => {
-                text.push_str(&outcome.head);
-                let lines = outcome.body.lines().count();
-                if lines > 1 {
-                    text.push_str(&format!(" ({lines} lines)"));
-                }
-                for line in outcome.body.lines() {
-                    text.push('\n');
-                    text.push_str(&indent);
-                    text.push_str(line);
-                }
+        let (head, _) = self.head(marks);
+        let mut text = head;
+        if let Some(outcome) = &self.outcome {
+            let indent = if marks.rail.is_empty() {
+                "      ".to_owned()
+            } else {
+                format!("    {} ", marks.rail)
+            };
+            for line in outcome.body.lines() {
+                text.push('\n');
+                text.push_str(&indent);
+                text.push_str(line);
             }
         }
         text
+    }
+
+    /// Its head, and the runs of it drawn in an element of their own: its
+    /// mark, what it acted on, and what it failed with.
+    fn head(&self, marks: &crate::theme::Marks) -> (String, Vec<StyleSpan>) {
+        let brief = self
+            .outcome
+            .as_ref()
+            .map(|outcome| crate::render::call_brief(&self.tool, outcome));
+        let failed = brief.as_ref().is_some_and(|brief| brief.failed);
+        let (mark, mark_element) = match &self.outcome {
+            None => (&marks.call_running, Element::Tool),
+            Some(_) if failed => (&marks.call_failed, Element::ToolFailed),
+            Some(_) => (&marks.call_done, Element::ToolDone),
+        };
+        let mut spans = Vec::new();
+        let mut text = String::from("  ");
+        let mut at = 2;
+        let mut run = |text: &mut String, piece: &str, element: Option<Element>| {
+            let start = at;
+            text.push_str(piece);
+            at += piece.chars().count();
+            if let Some(element) = element
+                && at > start
+            {
+                spans.push(StyleSpan {
+                    line: 0,
+                    start,
+                    end: at,
+                    element,
+                });
+            }
+        };
+        if !mark.is_empty() {
+            run(&mut text, mark, Some(mark_element));
+            run(&mut text, " ", None);
+        }
+        // What the call acted on, after the verb that says what it did and
+        // the word that joins them: `searched for`, `delegated to`.
+        match verb_and_target(&self.summary) {
+            Some((verb, target)) => {
+                run(&mut text, verb, None);
+                run(&mut text, " ", None);
+                run(&mut text, target, Some(Element::ToolTarget));
+            }
+            None => run(&mut text, &self.summary, None),
+        }
+        if let Some(brief) = brief {
+            for (words, failure) in brief.parts {
+                run(&mut text, " · ", None);
+                run(&mut text, &words, failure.then_some(Element::ToolFailed));
+            }
+        }
+        (text, spans)
     }
 
     /// What a copy of it takes: what it does and what it came to, then the
@@ -194,10 +273,13 @@ impl Fold {
         }
     }
 
-    /// Whether it ended failed, cancelled or with its outcome unknown.
+    /// Whether it ended failed, cancelled or with its outcome unknown, or
+    /// as a command that exited other than 0.
     #[must_use]
     pub fn failed(&self) -> bool {
-        self.outcome.as_ref().is_some_and(|outcome| outcome.failed)
+        self.outcome
+            .as_ref()
+            .is_some_and(|outcome| crate::render::call_brief(&self.tool, outcome).failed)
     }
 }
 
@@ -213,6 +295,9 @@ pub struct Row {
     pub start: usize,
     /// The row's text.
     pub text: String,
+    /// What it begins with before its text, where its line hangs: none of
+    /// the message's text, so a search and a copy never reach it.
+    pub pad: String,
 }
 
 impl Message {
@@ -225,15 +310,19 @@ impl Message {
             fold: None,
             mark: None,
             label: None,
+            spans: Vec::new(),
+            hangs: Vec::new(),
+            source: None,
             rows: RefCell::new(None),
         }
     }
 
-    /// A tool call's block, `open` or folded, its arrow `marks`'.
+    /// A tool call's block, `open` or folded, its marks `marks`'.
     fn call(fold: Fold, change: Option<Change>, marks: &crate::theme::Marks) -> Self {
-        let mut message = Self::new(Kind::Tool, &fold.text(marks));
+        let mut message = Self::new(Kind::Tool, "");
         message.fold = Some(fold);
         message.change = change;
+        message.refold(marks);
         message
     }
 
@@ -242,8 +331,55 @@ impl Message {
     pub(crate) fn refold(&mut self, marks: &crate::theme::Marks) {
         if let Some(fold) = &self.fold {
             self.text = drawable(&fold.text(marks));
+            self.spans = fold.head(marks).1;
         }
         self.unwrap_rows();
+    }
+
+    /// Its text drawn again from its Markdown, behind `mark`: an answer's,
+    /// or one still arriving.
+    pub(crate) fn render(&mut self, mark: &str) {
+        let source = self.source.clone().unwrap_or_default();
+        let drawn = super::markdown::render(&source);
+        let mark = drawable(mark);
+        let width = mark.chars().count();
+        self.text = format!("{mark}{}", drawn.text);
+        self.spans = drawn
+            .spans
+            .into_iter()
+            .map(|span| {
+                if span.line == 0 {
+                    StyleSpan {
+                        start: span.start + width,
+                        end: span.end + width,
+                        ..span
+                    }
+                } else {
+                    span
+                }
+            })
+            .collect();
+        self.hangs = drawn.hangs;
+        self.mark = Some(width);
+        self.unwrap_rows();
+    }
+
+    /// The element its character `at` of line `line` is drawn in, where a
+    /// run says one: the narrowest run holding it, so code within strong
+    /// words is drawn as code.
+    #[must_use]
+    pub fn element_at(&self, line: usize, at: usize) -> Option<Element> {
+        self.spans
+            .iter()
+            .filter(|span| span.line == line && span.start <= at && at < span.end)
+            .min_by_key(|span| span.end - span.start)
+            .map(|span| span.element)
+    }
+
+    /// What line `line`'s rows after its first begin with, and its element.
+    #[must_use]
+    pub fn hang(&self, line: usize) -> Option<&Hang> {
+        self.hangs.iter().find(|hang| hang.line == line)
     }
 
     /// Its rows to be wrapped again at the next draw.
@@ -255,6 +391,10 @@ impl Message {
     /// any other message's text.
     #[must_use]
     pub fn copied(&self) -> String {
+        if let Some(source) = &self.source {
+            // An answer as the model wrote it, its Markdown kept.
+            return source.clone();
+        }
         self.fold.as_ref().map_or_else(
             || self.text.chars().skip(self.mark.unwrap_or(0)).collect(),
             |fold| drawable(&fold.copied()),
@@ -288,6 +428,7 @@ impl Message {
                     line,
                     start: 0,
                     text: text.to_owned(),
+                    pad: String::new(),
                 }));
             }
             *kept = Some((width, rows.clone()));
@@ -303,18 +444,21 @@ impl Message {
                     .next()
                     .map(|(_, text)| text)
                     .unwrap_or_default(),
+                pad: String::new(),
             });
         }
         for (line, text) in self.text.split('\n').enumerate() {
             if folded && line > 0 {
                 break;
             }
-            for (start, piece) in wrap(text, width) {
+            let pad = self.hang(line).map(|hang| hang.pad.clone());
+            for (start, piece, pad) in wrap_hanging(text, width, pad.as_deref()) {
                 rows.push(Row {
                     message: index,
                     line,
                     start,
                     text: piece,
+                    pad,
                 });
             }
         }
@@ -368,6 +512,73 @@ pub fn wrap(line: &str, width: usize) -> Vec<(usize, String)> {
         }
         rows.push((start, chars[start..end].iter().collect()));
         start = end;
+    }
+    rows
+}
+
+/// A call's summary as the verb that says what it did, with the word that
+/// joins it to what it acted on, and what it acted on: `searched for` and
+/// `"def add"`; `None` for a summary of one word.
+fn verb_and_target(summary: &str) -> Option<(&str, &str)> {
+    let (verb, rest) = summary.split_once(' ')?;
+    let joined = ["for ", "to ", "on ", "in "]
+        .iter()
+        .find_map(|join| rest.strip_prefix(join).map(|target| (join.len(), target)));
+    Some(match joined {
+        Some((join, target)) if !target.is_empty() => {
+            (&summary[..verb.len() + 1 + join - 1], target)
+        }
+        _ => (verb, rest),
+    })
+}
+
+/// Whether a snapshot's `line` says what the client says elsewhere: the
+/// session's identity, its task's identity and objective, a status of
+/// active, the replay's cursor and the session's usage, which the status
+/// bar and the prompt above already say.
+fn said_elsewhere(line: &str) -> bool {
+    [
+        "session   ",
+        "task      ",
+        "objective ",
+        "cursor    ",
+        "usage     ",
+    ]
+    .iter()
+    .any(|lead| line.starts_with(lead))
+        || line == "status    Active"
+}
+
+/// `line` wrapped as [`wrap`] wraps it, its rows after the first behind
+/// `pad` and narrower by its width, so a wrapped item or line of code
+/// stays beside its marker or gutter; each row with the character it
+/// starts at and what it begins with.
+#[must_use]
+pub fn wrap_hanging(line: &str, width: usize, pad: Option<&str>) -> Vec<(usize, String, String)> {
+    let pad = pad.unwrap_or_default();
+    let pad_width = unicode_width::UnicodeWidthStr::width(pad);
+    let mut rows: Vec<(usize, String, String)> = Vec::new();
+    let mut pieces = wrap(line, width).into_iter();
+    let Some((_, first)) = pieces.next() else {
+        return rows;
+    };
+    let rest_from = first.chars().count();
+    rows.push((0, first, String::new()));
+    if pieces.next().is_none() {
+        return rows;
+    }
+    let rest: String = line.chars().skip(rest_from).collect();
+    let narrower = width.saturating_sub(pad_width).max(1);
+    for (start, piece) in wrap(&rest, if pad_width < width { narrower } else { width }) {
+        rows.push((
+            rest_from + start,
+            piece,
+            if pad_width < width {
+                pad.to_owned()
+            } else {
+                String::new()
+            },
+        ));
     }
     rows
 }
@@ -690,22 +901,46 @@ impl ClientState {
         usize::from(self.areas().transcript.width).max(1)
     }
 
+    /// Whether a blank row stands before the message at `index` ([`gap`]).
+    fn gap_before(&self, index: usize) -> bool {
+        index > 0
+            && self
+                .messages
+                .get(index)
+                .is_some_and(|message| gap(self.messages[index - 1].kind, message.kind))
+    }
+
+    /// The rows of the message at `index` at `width`, the blank row before
+    /// it among them.
+    fn message_rows(&self, index: usize, width: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if self.gap_before(index) {
+            rows.push(Row {
+                message: index,
+                line: GAP_LINE,
+                start: 0,
+                text: String::new(),
+                pad: String::new(),
+            });
+        }
+        rows.extend(self.messages[index].rows(index, width));
+        rows
+    }
+
     /// Every row of the transcript at `width`.
     #[must_use]
     pub fn rows(&self, width: usize) -> Vec<Row> {
-        self.messages
-            .iter()
-            .enumerate()
-            .flat_map(|(index, message)| message.rows(index, width))
+        (0..self.messages.len())
+            .flat_map(|index| self.message_rows(index, width))
             .collect()
     }
 
     fn total_rows(&self) -> usize {
         let width = self.width();
-        self.messages
-            .iter()
-            .enumerate()
-            .map(|(index, message)| message.rows(index, width).len())
+        (0..self.messages.len())
+            .map(|index| {
+                self.messages[index].rows(index, width).len() + usize::from(self.gap_before(index))
+            })
             .sum()
     }
 
@@ -720,13 +955,12 @@ impl ClientState {
             .saturating_sub(self.height() + self.offset)
     }
 
-    /// The first row of the message at `index`.
+    /// The first row of the message at `index`, the blank row before it
+    /// among its own.
     fn row_start(&self, index: usize) -> usize {
         let width = self.width();
-        self.messages[..index]
-            .iter()
-            .enumerate()
-            .map(|(at, message)| message.rows(at, width).len())
+        (0..index)
+            .map(|at| self.messages[at].rows(at, width).len() + usize::from(self.gap_before(at)))
             .sum()
     }
 
@@ -840,7 +1074,16 @@ impl ClientState {
                 self.questions.from_snapshot(&snapshot);
                 let waiting = !self.questions.items.is_empty();
                 self.questions_changed(waiting);
-                self.push(Message::new(Kind::Snapshot, &lines.join("\n")));
+                // What the session holds that asks for its person, never the
+                // line shell's listing of what the status bar already says.
+                let kept: Vec<&str> = lines
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|line| !said_elsewhere(line))
+                    .collect();
+                if !kept.is_empty() {
+                    self.push(Message::new(Kind::Snapshot, &kept.join("\n")));
+                }
             }
             Shown::Frame(frame) => {
                 let arrived = self.questions.frame(&frame);
@@ -894,8 +1137,11 @@ impl ClientState {
                     let below_top = self.offset > 0 && self.row_start(index) >= self.top();
                     let message = &mut self.messages[index];
                     let before = message.rows(index, width).len();
-                    message.text.push_str(&drawable(&text));
-                    *message.rows.borrow_mut() = None;
+                    message
+                        .source
+                        .get_or_insert_with(String::new)
+                        .push_str(&drawable(&text));
+                    message.render("");
                     let after = message.rows(index, width).len();
                     // Its rows grew within or beneath a view standing above
                     // the end, which stays on what it showed.
@@ -968,6 +1214,7 @@ impl ClientState {
         {
             let fold = Fold {
                 operation,
+                tool: field("tool_name").unwrap_or_default(),
                 summary,
                 outcome: None,
                 open: self.calls_open,
@@ -988,9 +1235,20 @@ impl ClientState {
             name if name.starts_with("turn.") => Kind::Turn,
             _ => Kind::Event,
         };
+        // The replay's end is the line shell's to say: the client's
+        // transcript reads on without it.
+        if frame.event.as_str() == "session.caught_up" {
+            return;
+        }
         // A frame no words describe is not shown: no raw dotted name
-        // reaches the transcript but by `:verbose`.
-        let Some(text) = crate::render::words(frame) else {
+        // reaches the transcript but by `:verbose`. A turn's end is said on one
+        // line, its context's fill left to the status bar.
+        let words = if frame.event == PublicEvent::TurnCompleted {
+            crate::render::turn_end_brief(frame).or_else(|| crate::render::words(frame))
+        } else {
+            crate::render::words(frame)
+        };
+        let Some(text) = words else {
             return;
         };
         // A turn that did not complete its work ends as an error block; a
@@ -1120,16 +1378,20 @@ impl ClientState {
     /// Remove the streaming blocks `which` names, keeping the selection
     /// and the search on the messages they named.
     fn remove_streaming(&mut self, which: impl Fn(&Message) -> bool) {
-        let width = self.width();
         let mut index = self.messages.len();
         while index > 0 {
             index -= 1;
             if self.messages[index].kind == Kind::Streaming && which(&self.messages[index]) {
-                let rows = self.messages[index].rows(index, width).len();
+                let before = self.total_rows();
                 let below_top = self.offset > 0 && self.row_start(index) >= self.top();
                 self.messages.remove(index);
+                for message in &self.messages[index..] {
+                    *message.rows.borrow_mut() = None;
+                }
                 // A view above the end stays on what it showed: rows gone
-                // from within or beneath it move its end, not its top.
+                // from within or beneath it, the blank rows between groups
+                // among them, move its end, not its top.
+                let rows = before.saturating_sub(self.total_rows());
                 if below_top {
                     self.offset = self.offset.saturating_sub(rows);
                 }
@@ -1138,9 +1400,6 @@ impl ClientState {
                     Some(selected) if selected > index => Some(selected - 1),
                     other => other,
                 };
-                for message in &self.messages[index..] {
-                    *message.rows.borrow_mut() = None;
-                }
             }
         }
         self.offset = self.offset.min(self.max_offset());
@@ -1151,9 +1410,9 @@ impl ClientState {
     /// end, and otherwise stays where it is, counting it.
     pub(super) fn push(&mut self, mut message: Message) {
         self.decorate(&mut message);
-        let width = self.width();
-        let rows = message.rows(self.messages.len(), width).len();
+        let before = self.total_rows();
         self.messages.push(message);
+        let rows = self.total_rows().saturating_sub(before);
         if self.offset > 0 {
             self.offset += rows;
             self.new_below += 1;
@@ -2006,10 +2265,9 @@ impl ClientState {
                     let height = self.height();
                     let top = rows.len().saturating_sub(height + self.offset);
                     let index = top + usize::from(mouse.row - areas.transcript.y);
-                    if let Some(row) = rows
-                        .get(index)
-                        .filter(|row| self.messages[row.message].kind != Kind::Banner)
-                    {
+                    if let Some(row) = rows.get(index).filter(|row| {
+                        self.messages[row.message].kind != Kind::Banner && row.line != GAP_LINE
+                    }) {
                         self.selected = Some(row.message);
                         // A call's head, its arrow among it, opens or
                         // folds it.

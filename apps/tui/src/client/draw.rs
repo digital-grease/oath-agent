@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use super::layout::TOO_SMALL;
-use super::state::{ClientState, Focus, Kind, LABEL_LINE, Row};
+use super::state::{ClientState, Focus, GAP_LINE, Kind, LABEL_LINE, Row};
 use crate::theme::{BorderKind, Element};
 
 /// The border lines `kind` draws: `none` the border's cells kept as
@@ -85,6 +85,18 @@ pub fn draw(frame: &mut Frame<'_>, state: &ClientState) {
     status(frame, state, areas.status, areas.full);
 }
 
+/// The style of a pane's title: the theme's title's, and over it the
+/// focused border's while the pane has the focus, so the focused pane's
+/// title stands out where its border is none.
+fn titled(state: &ClientState, pane: Focus) -> Style {
+    let title = state.theme.style(Element::Title);
+    if state.focus == pane {
+        title.patch(state.theme.style(Element::BorderFocused))
+    } else {
+        title
+    }
+}
+
 /// The style of a pane's border: the theme's focused one while it has the
 /// focus.
 fn focused(state: &ClientState, pane: Focus) -> Style {
@@ -115,10 +127,13 @@ fn kind_style(state: &ClientState, kind: Kind) -> Style {
 /// the call's output; `None` for a message that is no call.
 fn call_style(state: &ClientState, message: &super::state::Message, line: usize) -> Option<Style> {
     let fold = message.fold.as_ref()?;
-    Some(state.theme.style(match (line, fold.failed()) {
-        (0, true) => Element::ToolFailed,
-        (0, false) => Element::Tool,
-        _ => Element::ToolOutput,
+    // The head's mark, what it acted on and what it failed with are runs
+    // of their own (`Message::element_at`).
+    let _ = fold;
+    Some(state.theme.style(if line == 0 {
+        Element::Tool
+    } else {
+        Element::ToolOutput
     }))
 }
 
@@ -134,6 +149,9 @@ fn match_style(state: &ClientState, current: bool) -> Style {
 /// How a row is drawn before any match: a banner line in its own style, a
 /// label in the label's, any other its message's.
 fn row_style(state: &ClientState, row: &Row) -> Style {
+    if row.line == GAP_LINE {
+        return state.theme.style(Element::Base);
+    }
     let message = &state.messages[row.message];
     if message.kind == Kind::Banner {
         return state.theme.banner_style(row.line);
@@ -161,10 +179,17 @@ fn transcript(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
         .iter()
         .map(|row| {
             let message = &state.messages[row.message];
-            let mut base = row_style(state, row);
-            if state.selected == Some(row.message) && state.focus == Focus::Transcript {
-                base = base.patch(state.theme.style(Element::Selection));
-            }
+            let selected = state.selected == Some(row.message)
+                && state.focus == Focus::Transcript
+                && row.line != GAP_LINE;
+            let select = |style: Style| {
+                if selected {
+                    style.patch(state.theme.style(Element::Selection))
+                } else {
+                    style
+                }
+            };
+            let base = select(row_style(state, row));
             // The rail stands in the indent of each line a call returned,
             // at its fifth column.
             let rail = (message.fold.is_some()
@@ -174,8 +199,16 @@ fn transcript(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
                 && !state.theme.theme().marks.rail.is_empty())
             .then_some(4);
             let chars: Vec<char> = row.text.chars().collect();
-            // Each character's style: the message's, or a match's.
+            // Each character's style: a match's, the rail's, a run's of
+            // the message, or the message's own.
             let mut spans: Vec<Span<'_>> = Vec::new();
+            if !row.pad.is_empty() {
+                let style = message
+                    .hang(row.line)
+                    .and_then(|hang| hang.element)
+                    .map_or(base, |element| select(state.theme.style(element)));
+                spans.push(Span::styled(row.pad.clone(), style));
+            }
             let mut piece = String::new();
             let mut piece_style = base;
             for (offset, c) in chars.iter().enumerate() {
@@ -194,7 +227,9 @@ fn transcript(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
                             if rail == Some(offset) {
                                 base.patch(state.theme.style(Element::Rail))
                             } else {
-                                base
+                                message
+                                    .element_at(row.line, at)
+                                    .map_or(base, |element| select(state.theme.style(element)))
                             }
                         },
                         |m| match_style(state, Some(*m) == current),
@@ -244,6 +279,7 @@ fn panel(frame: &mut Frame<'_>, state: &ClientState, area: Rect, beside: bool) {
     );
     let block = block(state, if beside { Borders::LEFT } else { Borders::ALL })
         .title(title)
+        .title_style(titled(state, Focus::Panel))
         .border_style(focused(state, Focus::Panel));
     let inner = block.inner(area);
     let width = usize::from(inner.width).max(1);
@@ -356,11 +392,11 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
                 " your answer to: {}; Esc for a prompt ",
                 super::state::drawable(&asked.question).replace('\n', " ")
             ),
-            None if state.session.is_some() => " prompt ".to_owned(),
-            None => " your first prompt starts a session ".to_owned(),
+            None => " prompt ".to_owned(),
         };
         let block = block(state, Borders::ALL)
             .title(title)
+            .title_style(titled(state, Focus::Input))
             .border_style(focused(state, Focus::Input));
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -480,6 +516,14 @@ fn help(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
 /// focus's keys at its right. Short of room, the cost goes first, then the
 /// folder, and what still does not fit is cut at its end.
 fn status(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
+    // The bar's style over its whole row, a theme's background among it,
+    // and its words a column in from either edge, as the transcript keeps.
+    frame.render_widget(Block::new().style(state.theme.style(Element::Status)), area);
+    let area = if full {
+        super::layout::margined(area)
+    } else {
+        area
+    };
     let width = usize::from(area.width);
     let (left, right) = status_parts(state, full, width);
     let right_width = unicode_width::UnicodeWidthStr::width(right.as_str()).min(width);
@@ -594,13 +638,22 @@ pub fn status_parts(
         }
         parts
     });
-    let fill = state.status.fill_words().map(|(text, level)| {
-        let element = match level {
-            FillLevel::Ordinary => Element::StatusFill,
-            FillLevel::Warn => Element::StatusWarn,
-            FillLevel::Alarm => Element::StatusAlarm,
+    // The fill's words in the bar's own style and its bar in the fill's,
+    // both in the warning's or the alarm's from a warning.
+    let fill = state.status.fill_words().map(|fill| {
+        let (words, bar) = match fill.level {
+            FillLevel::Ordinary => (Element::Status, Element::StatusFill),
+            FillLevel::Warn => (Element::StatusWarn, Element::StatusWarn),
+            FillLevel::Alarm => (Element::StatusAlarm, Element::StatusAlarm),
         };
-        (element, text, level != FillLevel::Ordinary)
+        (
+            vec![
+                (words, format!("{} ", fill.words)),
+                (bar, fill.filled),
+                (Element::StatusTrack, fill.track),
+            ],
+            fill.level != FillLevel::Ordinary,
+        )
     });
     let mut order = theme.status.clone();
     if !order.contains(&StatusPart::Turn) && !state.questions.items.is_empty() {
@@ -609,7 +662,7 @@ pub fn status_parts(
             StatusPart::Turn,
         );
     }
-    if !order.contains(&StatusPart::Fill) && fill.as_ref().is_some_and(|(_, _, warns)| *warns) {
+    if !order.contains(&StatusPart::Fill) && fill.as_ref().is_some_and(|(_, warns)| *warns) {
         order.push(StatusPart::Fill);
     }
     let room = width.saturating_sub(unicode_width::UnicodeWidthStr::width(right.as_str()) + 1);
@@ -629,14 +682,15 @@ pub fn status_parts(
                     .unwrap_or_default(),
                 StatusPart::Fill => fill
                     .as_ref()
-                    .map(|(element, text, _)| vec![(*element, text.clone())])
+                    .map(|(pieces, _)| pieces.clone())
                     .unwrap_or_default(),
             };
             if pieces.is_empty() {
                 continue;
             }
+            // A quiet dot between the parts.
             if !left.is_empty() {
-                left.push((Element::Status, "  ".to_owned()));
+                left.push((Element::Status, " · ".to_owned()));
             }
             left.extend(pieces);
         }

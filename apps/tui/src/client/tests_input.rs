@@ -173,7 +173,7 @@ fn a_pasted_block_of_ten_lines_is_one_prompt_holding_all_ten() {
     // Forty rows: a box of a third of the screen holds eleven rows of text,
     // so all ten show.
     let lines = screen(&state);
-    assert_eq!(lines[27], format!("┌ prompt {}┐", "─".repeat(70)));
+    assert_eq!(lines[27], format!("╭ prompt {}╮", "─".repeat(70)));
     for (n, row) in (28..38).enumerate() {
         assert_eq!(lines[row], format!("│line {:<73}│", n + 1));
     }
@@ -195,7 +195,7 @@ fn alt_enter_and_ctrl_j_add_a_line_and_enter_sends_all_of_them() {
     assert!(key(&mut state, KeyCode::Enter).is_empty());
     typed(&mut state, "fourth");
     let lines = screen(&state);
-    assert_eq!(lines[17], format!("┌ prompt {}┐", "─".repeat(70)));
+    assert_eq!(lines[17], format!("╭ prompt {}╮", "─".repeat(70)));
     assert_eq!(lines[21], format!("│{:<78}│", "fourth"));
     assert_eq!(
         sends(&key(&mut state, KeyCode::Enter)),
@@ -294,7 +294,7 @@ fn the_input_box_grows_to_a_third_of_the_screen_and_folds_to_one_line() {
     }
     let lines = screen(&state);
     // A third of twenty-four rows: eight, its border's two among them.
-    assert_eq!(lines[15], format!("┌ prompt {}┐", "─".repeat(50)));
+    assert_eq!(lines[15], format!("╭ prompt {}╮", "─".repeat(50)));
     assert_eq!(lines[16], format!("│{:<58}│", "row 6"));
     assert_eq!(lines[21], format!("│{:<58}│", "row 11"));
     assert_eq!(cursor(&state), (7, 21));
@@ -313,7 +313,7 @@ fn the_input_box_grows_to_a_third_of_the_screen_and_folds_to_one_line() {
     typed(&mut folded, "one");
     ctrl(&mut folded, 'j');
     typed(&mut folded, "two");
-    assert_eq!(screen(&folded)[13], "> two");
+    assert_eq!(screen(&folded)[13], "› two");
     assert_eq!(cursor(&folded), (5, 13));
 }
 
@@ -337,7 +337,7 @@ fn a_frame_arriving_while_a_person_types_leaves_the_buffer_and_cursor_as_they_we
     assert!(
         screen(&state)
             .iter()
-            .any(|line| line == "< an answer meanwhile")
+            .any(|line| line == " an answer meanwhile")
     );
 }
 
@@ -401,11 +401,12 @@ fn ctrl_r_finds_a_prompt_sent_before_and_enter_takes_it_without_sending() {
     typed(&mut state, "build");
     let lines = screen(&state);
     assert!(
-        lines[12].starts_with("┌ history: build  1 of 2"),
+        lines[12].starts_with(" ╭ history: build  1 of 2"),
         "{lines:?}"
     );
-    assert_eq!(lines[13], format!("│{:<78}│", "explain Build.rs"));
-    assert_eq!(lines[14], format!("│{:<78}│", "fix the build"));
+    // Over the transcript, within its margins.
+    assert_eq!(lines[13], format!(" │{:<76}│", "explain Build.rs"));
+    assert_eq!(lines[14], format!(" │{:<76}│", "fix the build"));
     ctrl(&mut state, 'r');
     assert!(key(&mut state, KeyCode::Enter).is_empty());
     assert_eq!(state.input.text(), "fix the build");
@@ -419,7 +420,7 @@ fn ctrl_r_finds_a_prompt_sent_before_and_enter_takes_it_without_sending() {
     // An entry is drawn with nothing a person cannot see.
     let mut hidden = client((80, 24), 10).with_history(vec!["clear\u{1b}[2J".to_owned()], 10);
     ctrl(&mut hidden, 'r');
-    assert_eq!(screen(&hidden)[13], format!("│{:<78}│", "clear\\u{1B}[2J"));
+    assert_eq!(screen(&hidden)[13], format!(" │{:<76}│", "clear\\u{1B}[2J"));
 }
 
 // The history's file is the person's alone, `0600` in a directory `0700`; a
@@ -624,18 +625,18 @@ fn f1_question_mark_and_help_show_every_key_and_question_mark_types_in_the_box()
     assert!(state.help.is_none());
     key(&mut state, KeyCode::F(1));
     let lines = screen(&state);
-    assert!(lines[0].starts_with("┌ keys "), "{lines:?}");
+    assert!(lines[0].starts_with(" ╭ keys "), "{lines:?}");
     assert_eq!(
         lines[3],
         format!(
-            "│{:<118}│",
+            " │{:<116}│",
             "F1                 show the keys; Esc closes (everywhere)"
         )
     );
     assert_eq!(
         lines[4],
         format!(
-            "│{:<118}│",
+            " │{:<116}│",
             "?                  show the keys; in the input box it is a character of the prompt (the \
              transcript, the panel)"
         )
@@ -947,14 +948,15 @@ fn patched(state: &mut ClientState, operation: &str, path: &str, line: u64) {
 #[test]
 fn a_changed_file_is_named_at_its_first_line_and_opened_by_o_changes_and_open() {
     let mut state = client((80, 24), 0);
+    state.update(Input::Shown(Shown::Line(
+        "a note before the turn".to_owned(),
+    )));
     said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
     patched(&mut state, "op-1", "src/lib.rs", 12);
     patched(&mut state, "op-2", "README.md", 1);
     let lines = screen(&state);
     assert!(
-        lines
-            .iter()
-            .any(|line| line == "  ▸ edited src/lib.rs:12: patched src/lib.rs"),
+        lines.iter().any(|line| line == "   ✓ edited src/lib.rs:12"),
         "{lines:?}"
     );
     assert_eq!(
@@ -991,11 +993,11 @@ fn a_changed_file_is_named_at_its_first_line_and_opened_by_o_changes_and_open() 
     assert!(sends(&key(&mut state, KeyCode::Enter)).is_empty());
     let lines = screen(&state);
     assert!(
-        lines.iter().any(|line| line == "  1  src/lib.rs:12"),
+        lines.iter().any(|line| line == "   1  src/lib.rs:12"),
         "{lines:?}"
     );
     assert!(
-        lines.iter().any(|line| line == "  2  README.md:1"),
+        lines.iter().any(|line| line == "   2  README.md:1"),
         "{lines:?}"
     );
     for (typed_in, wanted) in [

@@ -155,41 +155,45 @@ fn exchange(state: &mut ClientState) {
 }
 
 // The full layout at 80 by 24, the transcript above the input box and the
-// status bar, the panel an overlay only.
+// status bar, the panel an overlay only: a column of margin either side of the
+// transcript and the bar's words, a blank row between a prompt and its answer,
+// the snapshot's listing of what the bar says left out, a quiet mark before a
+// prompt and none before an answer, rounded borders, and the bar's parts apart
+// by a dot.
 #[test]
 fn the_screen_at_eighty_by_twenty_four_is_the_transcript_the_input_and_the_status_bar() {
     let mut state = attached((80, 24));
     exchange(&mut state);
     let mut expected = vec![
-        "session …4f2a1c9b in /home/pat/project".to_owned(),
-        "status    Active".to_owned(),
-        "task      none".to_owned(),
-        "> fix the build".to_owned(),
-        "< the build is fixed: a missing import in lib.rs".to_owned(),
+        " session …4f2a1c9b in /home/pat/project".to_owned(),
+        String::new(),
+        " › fix the build".to_owned(),
+        String::new(),
+        " the build is fixed: a missing import in lib.rs".to_owned(),
     ];
     expected.resize(20, String::new());
-    expected.push(format!("┌ prompt {}┐", "─".repeat(70)));
+    expected.push(format!("╭ prompt {}╮", "─".repeat(70)));
     expected.push(format!("│{}│", " ".repeat(78)));
-    expected.push(format!("└{}┘", "─".repeat(78)));
-    expected.push("…4f2a1c9b  /home/pat/project  idle".to_owned());
+    expected.push(format!("╰{}╯", "─".repeat(78)));
+    expected.push(" …4f2a1c9b · /home/pat/project · idle".to_owned());
     assert_eq!(screen(&state), expected);
 }
 
 // The questions panel is folded until the person opens it, so at 120 columns
-// the transcript has every one; opened, the panel stands beside it, 40 columns
-// wide (`tests_panel`).
+// the transcript has every column but its margins; opened, the panel stands
+// beside it, 40 columns wide (`tests_panel`).
 #[test]
 fn the_screen_at_one_hundred_and_twenty_by_forty_gives_the_transcript_every_column() {
     let mut state = attached((120, 40));
     exchange(&mut state);
     let lines = screen(&state);
     assert_eq!(lines.len(), 40);
-    assert_eq!(lines[0], "session …4f2a1c9b in /home/pat/project");
-    assert_eq!(lines[4], "< the build is fixed: a missing import in lib.rs");
+    assert_eq!(lines[0], " session …4f2a1c9b in /home/pat/project");
+    assert_eq!(lines[4], " the build is fixed: a missing import in lib.rs");
     assert_eq!(lines[35], "");
-    assert_eq!(lines[36], format!("┌ prompt {}┐", "─".repeat(110)));
-    assert_eq!(lines[39], "…4f2a1c9b  /home/pat/project  idle");
-    assert_eq!(state.areas().transcript.width, 120);
+    assert_eq!(lines[36], format!("╭ prompt {}╮", "─".repeat(110)));
+    assert_eq!(lines[39], " …4f2a1c9b · /home/pat/project · idle");
+    assert_eq!(state.areas().transcript.width, 118);
     assert!(state.panel_area().is_none());
 }
 
@@ -200,16 +204,17 @@ fn the_layout_folds_below_its_least_full_size() {
     let mut state = attached(FULL_LAYOUT);
     exchange(&mut state);
     let lines = screen(&state);
-    assert_eq!(lines[12], format!("┌ prompt {}┐", "─".repeat(50)));
-    assert_eq!(lines[15], "…4f2a1c9b  /home/pat/project  idle");
+    assert_eq!(lines[12], format!("╭ prompt {}╮", "─".repeat(50)));
+    assert_eq!(lines[15], " …4f2a1c9b · /home/pat/project · idle");
 
     let mut folded = attached((FULL_LAYOUT.0 - 1, FULL_LAYOUT.1 - 1));
     exchange(&mut folded);
     let lines = screen(&folded);
     assert_eq!(lines.len(), 15);
-    assert_eq!(lines[3], "> fix the build");
-    assert_eq!(lines[13], ">");
-    assert_eq!(lines[14], "…4f2a1c9b  idle");
+    // No margin below the full layout: every column is the transcript's.
+    assert_eq!(lines[2], "› fix the build");
+    assert_eq!(lines[13], "›");
+    assert_eq!(lines[14], "…4f2a1c9b · idle");
     // Either side short of the full layout folds it.
     for size in [(FULL_LAYOUT.0 - 1, 24), (80, FULL_LAYOUT.1 - 1)] {
         let areas = super::layout::areas(size);
@@ -252,8 +257,8 @@ fn below_the_least_size_the_client_says_so_and_loses_no_frame() {
     exchange(&mut state);
     state.update(Input::Terminal(Event::Resize(80, 24)));
     let lines = screen(&state);
-    assert_eq!(lines[3], "> fix the build");
-    assert_eq!(lines[4], "< the build is fixed: a missing import in lib.rs");
+    assert_eq!(lines[2], " › fix the build");
+    assert_eq!(lines[4], " the build is fixed: a missing import in lib.rs");
 }
 
 // A long transcript scrolls by page, row and wheel; what arrives while the view
@@ -265,32 +270,32 @@ fn a_long_transcript_scrolls_and_counts_what_arrives_below() {
     for n in 0..100 {
         note(&mut state, &format!("line {n}"));
     }
-    assert_eq!(screen(&state)[19], "line 99");
+    assert_eq!(screen(&state)[19], " line 99");
     key(&mut state, KeyCode::PageUp);
     let lines = screen(&state);
-    assert_eq!(lines[19], "line 80");
+    assert_eq!(lines[19], " line 80");
     key_with(&mut state, KeyCode::Up, KeyModifiers::SHIFT);
-    assert_eq!(screen(&state)[19], "line 79");
+    assert_eq!(screen(&state)[19], " line 79");
     state.update(Input::Terminal(Event::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollUp,
         column: 10,
         row: 5,
         modifiers: KeyModifiers::NONE,
     })));
-    assert_eq!(screen(&state)[19].trim_end(), "line 76");
+    assert_eq!(screen(&state)[19].trim_end(), " line 76");
     note(&mut state, "line 100");
     note(&mut state, "line 101");
     let lines = screen(&state);
     assert_eq!(state.new_below, 2);
-    assert!(lines[19].starts_with("line 76"), "{lines:?}");
+    assert!(lines[19].starts_with(" line 76"), "{lines:?}");
     assert!(lines[19].ends_with(" 2 new below: End"), "{lines:?}");
     key(&mut state, KeyCode::Tab);
     key(&mut state, KeyCode::End);
     let lines = screen(&state);
-    assert_eq!(lines[19], "line 101");
+    assert_eq!(lines[19], " line 101");
     assert_eq!(state.new_below, 0);
     key(&mut state, KeyCode::Home);
-    assert_eq!(screen(&state)[0], "session …4f2a1c9b in /home/pat/project");
+    assert_eq!(screen(&state)[0], " session …4f2a1c9b in /home/pat/project");
 }
 
 // `/` searches the transcript as it is typed, ignoring case unless the search
@@ -321,9 +326,9 @@ fn a_search_finds_ignoring_case_unless_it_holds_a_capital_and_walks_its_matches(
     let buffer = drawn(&state);
     let row = screen(&state)
         .iter()
-        .position(|line| line == "The Build broke")
+        .position(|line| line == " The Build broke")
         .expect("the match is on screen");
-    let cell = &buffer[(4, u16::try_from(row).unwrap())];
+    let cell = &buffer[(5, u16::try_from(row).unwrap())];
     assert_eq!(cell.bg, Color::Yellow);
     assert!(cell.modifier.contains(Modifier::BOLD));
     // A capital searches exactly.
@@ -338,12 +343,12 @@ fn a_search_finds_ignoring_case_unless_it_holds_a_capital_and_walks_its_matches(
     assert!(state.search.as_ref().unwrap().matches.is_empty());
     key(&mut state, KeyCode::Backspace);
     let lines = screen(&state);
-    assert!(lines.iter().any(|line| line == "entry 3"), "{lines:?}");
+    assert!(lines.iter().any(|line| line == " entry 3"), "{lines:?}");
     key(&mut state, KeyCode::Esc);
     assert!(state.search.is_none());
     let status = &screen(&state)[23];
     assert!(
-        status.starts_with("…4f2a1c9b  /home/pat/project "),
+        status.starts_with(" …4f2a1c9b · /home/pat/project "),
         "{status}"
     );
     assert!(
@@ -373,9 +378,9 @@ fn a_selected_message_is_copied_whole_and_capital_y_copies_the_latest_answer() {
     );
     // The answer's mark is the theme's, and no part of what it said.
     assert!(screen(&state)[23].contains("copied 46 characters"));
-    // The selection is drawn reversed.
+    // The selection is drawn reversed, from the transcript's margin.
     let buffer = drawn(&state);
-    assert!(buffer[(0, 4)].modifier.contains(Modifier::REVERSED));
+    assert!(buffer[(1, 4)].modifier.contains(Modifier::REVERSED));
     key(&mut state, KeyCode::Down);
     assert_eq!(
         key(&mut state, KeyCode::Char('Y')),
@@ -391,11 +396,19 @@ fn a_selected_message_is_copied_whole_and_capital_y_copies_the_latest_answer() {
         key(&mut state, KeyCode::Enter),
         vec![Effect::CopyToFile("a note after the answer".to_owned())]
     );
-    // A click selects the message under it.
+    // A click selects the message under it; one on the blank row between
+    // two selects neither.
     state.update(Input::Terminal(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 3,
         row: 3,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert_eq!(state.messages[state.selected.unwrap()].kind, Kind::Note);
+    state.update(Input::Terminal(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 3,
+        row: 2,
         modifiers: KeyModifiers::NONE,
     })));
     assert_eq!(state.focus, Focus::Transcript);
@@ -486,9 +499,9 @@ fn no_colour_draws_no_colour() {
     }
     let matched = screen(&state)
         .iter()
-        .position(|line| line.starts_with("> fix the build"))
+        .position(|line| line.starts_with(" › fix the build"))
         .unwrap();
-    let cell = &buffer[(10, u16::try_from(matched).unwrap())];
+    let cell = &buffer[(11, u16::try_from(matched).unwrap())];
     assert_eq!(cell.symbol(), "b");
     assert!(
         cell.modifier
@@ -547,8 +560,8 @@ fn the_exit_print_keeps_the_latest_lines_within_its_bound_closed_by_session_show
     let lines = exit_lines(&state, 40, true);
     assert_eq!(lines[0], "session …4f2a1c9b, what this run showed:");
     assert_eq!(lines[1], "session …4f2a1c9b in /home/pat/project");
-    assert_eq!(lines[4], "word word word word word word word word");
-    assert_eq!(lines.len(), 8);
+    assert_eq!(lines[2], "word word word word word word word word");
+    assert_eq!(lines.len(), 6);
     let mut state = attached((80, 24));
     note(&mut state, "the build is fixed");
     state.update(Input::Shown(Shown::Ended(
@@ -604,11 +617,11 @@ fn a_frame_reaches_the_screen_with_its_controls_written_as_escapes() {
     }
     let lines = screen(&state);
     assert!(
-        lines.contains(&"< done\\u{1B}]52;c;aGk=\\u{7}\\u{1B}[2J\\u{202E}x".to_owned()),
+        lines.contains(&" done\\u{1B}]52;c;aGk=\\u{7}\\u{1B}[2J\\u{202E}x".to_owned()),
         "{lines:?}"
     );
     assert!(
-        lines.contains(&"a    tab\\u{1B}[31m".to_owned()),
+        lines.contains(&" a    tab\\u{1B}[31m".to_owned()),
         "{lines:?}"
     );
 }
@@ -666,6 +679,59 @@ fn the_transcript_draws_a_held_task_and_a_changed_configuration() {
     );
 }
 
+// An answer's Markdown is drawn, not shown: its marks taken off, code, strong
+// words and a heading in their elements, a list's item and a line of code
+// wrapping beside their marker and gutter; and a copy takes the answer as the
+// model wrote it.
+#[test]
+fn an_answers_markdown_is_drawn_and_a_copy_takes_it_as_written() {
+    let mut state = attached((60, 24));
+    let written = "# Fixed\nthe **build** in `lib.rs`\n\
+                   - an item long enough to wrap onto a second row of the transcript\n\
+                   ```\nlet a_line_of_code = long_enough(to, wrap, onto, a, second, row);\n```";
+    said(
+        &mut state,
+        PublicEvent::AssistantMessageCompleted,
+        serde_json::json!({ "content": { "text": written } }),
+    );
+    let lines = screen(&state);
+    let at = lines
+        .iter()
+        .position(|line| line == " Fixed")
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert_eq!(
+        lines[at..at + 7],
+        [
+            " Fixed",
+            " the build in lib.rs",
+            "   • an item long enough to wrap onto a second row of the",
+            "     transcript",
+            "   │ let a_line_of_code = long_enough(to, wrap, onto, a,",
+            "   │ second, row);",
+            "",
+        ],
+        "{lines:#?}"
+    );
+    let buffer = drawn(&state);
+    let y = |n: usize| u16::try_from(at + n).unwrap();
+    assert!(
+        buffer[(1, y(0))].modifier.contains(Modifier::BOLD),
+        "heading"
+    );
+    assert!(
+        buffer[(5, y(1))].modifier.contains(Modifier::BOLD),
+        "strong"
+    );
+    assert_eq!(buffer[(14, y(1))].fg, Color::Cyan, "code");
+    assert!(buffer[(3, y(5))].modifier.contains(Modifier::DIM), "gutter");
+    assert_eq!(buffer[(5, y(5))].fg, Color::Yellow, "a block of code");
+    key(&mut state, KeyCode::Tab);
+    assert_eq!(
+        key(&mut state, KeyCode::Char('Y')),
+        vec![Effect::Copy(written.to_owned())]
+    );
+}
+
 // The agent's answer is drawn as it streams, one block, replaced by the message
 // it made once that arrives.
 #[test]
@@ -685,14 +751,14 @@ fn a_streamed_answer_is_one_block_until_its_message_arrives() {
         .collect();
     assert_eq!(streaming.len(), 1);
     assert_eq!(streaming[0].text, "the build is fixed");
-    assert!(screen(&state).contains(&"the build is fixed".to_owned()));
+    assert!(screen(&state).contains(&" the build is fixed".to_owned()));
     said(
         &mut state,
         PublicEvent::AssistantMessageCompleted,
         serde_json::json!({ "content": { "text": "the build is fixed" } }),
     );
     assert!(state.messages.iter().all(|m| m.kind != Kind::Streaming));
-    assert!(screen(&state).contains(&"< the build is fixed".to_owned()));
+    assert!(screen(&state).contains(&" the build is fixed".to_owned()));
     // A view above the end stays on what it showed as a stream grows and
     // goes, and a selection stays on its message.
     for n in 0..40 {

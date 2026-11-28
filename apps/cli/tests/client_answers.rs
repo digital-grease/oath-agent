@@ -76,7 +76,7 @@ fn an_approval_answered_from_the_panel_lets_the_turn_go_on_and_the_held_prompt_f
     assert!(status.success(), "{}", terminal.text());
     terminal.given_back(&after, true);
     let printed = terminal.printed_after();
-    assert!(printed.contains("> and then the docs"), "{printed}");
+    assert!(printed.contains("› and then the docs"), "{printed}");
 }
 
 // `:a p` from the input box asks once more in the panel and sends nothing; the
@@ -114,14 +114,23 @@ fn a_policy_answer_is_made_only_after_its_second_yes() {
 #[test]
 fn a_turn_is_cancelled_from_the_client() {
     let lab = lab();
+    crate::client::printing_on_exit(&lab);
     let _daemon = lab.daemon();
     let mut terminal = waiting(&lab, 80, 24);
     terminal.type_in(b":cancel\r");
-    // The turn's end in words.
-    terminal.wait_for(b"turn cancelled", 1);
+    // The turn's end: its context's fill reaches the status bar.
+    terminal.wait_for(b"ctx", 1);
     terminal.type_in(b":quit\r");
-    let (status, _) = terminal.wait();
+    let (status, after) = terminal.wait();
     assert!(status.success(), "{}", terminal.text());
+    terminal.given_back(&after, true);
+    // The turn's end in words, read from the transcript printed as the client
+    // left, whole: a screen's bytes hold only the cells that changed.
+    let printed = terminal.printed_after();
+    assert!(
+        printed.contains("turn cancelled: it was cancelled before it finished"),
+        "{printed}"
+    );
 }
 
 // In the line shell an approval is shown with each answer's reach; `oath

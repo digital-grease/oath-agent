@@ -13,4 +13,6 @@ warn = "yellow"
 ink = "black"
 
 [style]
+# Code in the ink, beside its gutter: yellow does not read on white.
+code_block = "ink"
 status_warn = { fg = "ink", bg = "warn" }

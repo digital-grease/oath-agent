@@ -120,7 +120,8 @@ fn summary(tool: &str, arguments: Option<&Value>, changed: Option<(String, u32)>
                 quoted("query").map(|q| format!("searched for {q}")),
                 "searched",
             );
-            if let Some(root) = text("root") {
+            // The folder itself, `.`, goes without saying.
+            if let Some(root) = text("root").filter(|root| root != ".") {
                 said.push_str(&format!(" in {root}"));
             }
             if let Some(glob) = text("glob") {
@@ -298,10 +299,229 @@ pub fn call_outcome(frame: &EventFrame) -> Option<CallOutcome> {
     }
 }
 
+/// What a call came to in a few words, for the full-screen client's line:
+/// `6 lines` for a file read, `1 change` for a patch, `exit 101` and the
+/// lines a command printed, a failure's reason (after a call's line was found
+/// to show content hashes and "range(s)").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallBrief {
+    /// Its parts, each with whether it says what failed.
+    pub parts: Vec<(String, bool)>,
+    /// Whether the call failed: it ended failed, cancelled or with its
+    /// outcome unknown, or it ran a command that exited other than 0 or
+    /// was signalled.
+    pub failed: bool,
+}
+
+/// What a call to `tool` that came to `outcome` came to, in a few words.
+#[must_use]
+pub fn call_brief(tool: &str, outcome: &CallOutcome) -> CallBrief {
+    if outcome.failed {
+        return CallBrief {
+            parts: vec![(tidy(&outcome.head), true)],
+            failed: true,
+        };
+    }
+    // The lines beneath the head: what opening the call shows of it.
+    let lines = outcome
+        .body
+        .lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    let counted = |lines: usize| match lines {
+        1 => "1 line".to_owned(),
+        n => format!("{n} lines"),
+    };
+    let ok = |parts: Vec<String>| CallBrief {
+        parts: parts.into_iter().map(|part| (part, false)).collect(),
+        failed: false,
+    };
+    let head = outcome.head.as_str();
+    match tool {
+        "inspect.file" => {
+            if let Some(size) = within_parentheses(head).and_then(|inside| inside.split(',').next())
+            {
+                return ok(vec![size.trim().to_owned()]);
+            }
+        }
+        // A patch's line says the file and line it edited; its result adds
+        // how many changes, or nothing.
+        PATCH_TOOL => {
+            let count = within_parentheses(head)
+                .and_then(|inside| inside.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok());
+            return ok(match count {
+                Some(1) => vec!["1 change".to_owned()],
+                Some(count) => vec![format!("{count} changes")],
+                None => Vec::new(),
+            });
+        }
+        "exec" => {
+            let status = head.split(';').next().unwrap_or(head);
+            let mut parts = Vec::new();
+            let failed = if let Some((_, code)) = status.rsplit_once(" exited ") {
+                parts.push((format!("exit {}", code.trim()), true));
+                true
+            } else if status.ends_with(" was signalled") {
+                parts.push(("signalled".to_owned(), true));
+                true
+            } else {
+                false
+            };
+            if status.ends_with(" succeeded") || failed {
+                parts.push((
+                    if lines == 0 {
+                        "no output".to_owned()
+                    } else {
+                        counted(lines)
+                    },
+                    false,
+                ));
+                return CallBrief { parts, failed };
+            }
+        }
+        _ => {}
+    }
+    let mut parts = Vec::new();
+    let said = tidy(head);
+    if !said.is_empty() && said != "done" {
+        parts.push(said);
+    }
+    if lines > 0 {
+        parts.push(counted(lines + 1));
+    }
+    ok(parts)
+}
+
+/// What stands within the first parentheses of `text`.
+fn within_parentheses(text: &str) -> Option<&str> {
+    let open = text.find('(')?;
+    let close = open + text[open..].find(')').unwrap_or(text.len() - open);
+    Some(&text[open + 1..close])
+}
+
+/// `text` without what a person never reads in a call's line: a content
+/// hash, and a count's "(s)", said as one or many.
+fn tidy(text: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for part in text.split("; ") {
+        if part.trim_start().starts_with("new hash") || part.trim_start().starts_with("hash ") {
+            continue;
+        }
+        let part = match part.find(", hash ") {
+            Some(at) => {
+                let rest = &part[at..];
+                let close = rest.find(')').map_or("", |close| &rest[close..]);
+                format!("{}{close}", &part[..at])
+            }
+            None => part.to_owned(),
+        };
+        kept.push(part);
+    }
+    plurals(&kept.join("; "))
+}
+
+/// `text` with each count's "(s)" said as one or many: `1 file(s)` as
+/// `1 file`, `2 hit(s)` as `2 hits`.
+fn plurals(text: &str) -> String {
+    let words: Vec<&str> = text.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    for (at, word) in words.iter().enumerate() {
+        let Some(at_s) = word.find("(s)") else {
+            out.push((*word).to_owned());
+            continue;
+        };
+        let one = at > 0 && words[at - 1] == "1";
+        let (stem, rest) = (&word[..at_s], &word[at_s + 3..]);
+        out.push(format!("{stem}{}{rest}", if one { "" } else { "s" }));
+    }
+    out.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use oath_protocol::event_name::PublicEvent;
+
+    fn outcome(head: &str, body: &str, failed: bool) -> CallOutcome {
+        CallOutcome {
+            head: head.to_owned(),
+            body: body.to_owned(),
+            failed,
+        }
+    }
+
+    fn brief(tool: &str, outcome: &CallOutcome) -> (Vec<(String, bool)>, bool) {
+        let brief = call_brief(tool, outcome);
+        (brief.parts, brief.failed)
+    }
+
+    // A call's line says what it came to in a person's words, never a content
+    // hash or a count's "(s)", and a command that exited other than 0 is a
+    // failed call.
+    #[test]
+    fn a_calls_brief_says_what_it_came_to_in_a_persons_words() {
+        let read = outcome(
+            "src/calc.py (6 lines, hash blake3:71dd838f568b13c5ac90…",
+            "src/calc.py (6 lines, hash blake3:71dd)\n    1  def add(a, b):",
+            false,
+        );
+        assert_eq!(
+            brief("inspect.file", &read),
+            (vec![("6 lines".into(), false)], false)
+        );
+        let patched = outcome(
+            "patched src/calc.py (1 changed range(s)); new hash blake3:d68d0b37e0fce…",
+            "patched src/calc.py (1 changed range(s)); new hash blake3:d68d",
+            false,
+        );
+        assert_eq!(
+            brief(PATCH_TOOL, &patched),
+            (vec![("1 change".into(), false)], false)
+        );
+        let failing = outcome(
+            "sh exited 1; 40 bytes stdout, 0 bytes stderr",
+            "sh exited 1; 40 bytes stdout, 0 bytes stderr\nFAILED\npassed\n1 failed",
+            false,
+        );
+        assert_eq!(
+            brief("exec", &failing),
+            (
+                vec![("exit 1".into(), true), ("3 lines".into(), false)],
+                true
+            )
+        );
+        let quiet = outcome("true succeeded; 0 bytes stdout, 0 bytes stderr", "", false);
+        assert_eq!(
+            brief("exec", &quiet),
+            (vec![("no output".into(), false)], false)
+        );
+        let searched = outcome(
+            "2 hit(s) across 1 file(s)",
+            "2 hit(s) across 1 file(s)\nsrc/a.rs:3: add\nsrc/a.rs:9: add",
+            false,
+        );
+        assert_eq!(
+            brief("inspect.search", &searched),
+            (
+                vec![
+                    ("2 hits across 1 file".into(), false),
+                    ("3 lines".into(), false)
+                ],
+                false
+            )
+        );
+        let refused = outcome("failed: denied", "denied", true);
+        assert_eq!(
+            brief("exec", &refused),
+            (vec![("failed: denied".into(), true)], true)
+        );
+        assert_eq!(
+            brief("memory.note", &outcome("done", "", false)),
+            (vec![], false)
+        );
+    }
 
     fn requested(tool: &str, arguments: &Value) -> EventFrame {
         crate::render::tests::frame(
