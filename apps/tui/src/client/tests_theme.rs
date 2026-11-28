@@ -588,18 +588,48 @@ fn theme_lists_switches_this_client_and_refuses_what_cannot_be_used() {
     );
     let mut state = client_in((120, 40), &theme);
     prompt(&mut state, "fix it");
+    // `:theme` alone offers every theme to pick, the one in use marked, a
+    // person's own saying so, and a file refused said in the transcript, since
+    // the picker cannot offer it.
     typed(&mut state, ":theme");
     assert!(key(&mut state, KeyCode::Enter).is_empty());
-    let listing = &state.messages.last().unwrap().text;
-    assert!(listing.contains("* default  (built-in)"), "{listing}");
+    let picker = state.picker.clone().expect("a picker");
+    let named = |label: &str| {
+        picker
+            .choices
+            .items
+            .iter()
+            .find(|choice| choice.label == label)
+            .cloned()
+            .unwrap_or_else(|| panic!("{label}: {:?}", picker.choices))
+    };
+    assert!(named("default").current);
+    assert_eq!(named("dusk").detail, "evening  (yours)");
+    assert_eq!(named("dusk").line, ":theme dusk");
+    let refused = &state.messages.last().unwrap().text;
     assert!(
-        listing.contains("  dusk  (yours, /home/me/.config/oath/themes/dusk.toml)  evening"),
-        "{listing}"
+        refused.contains("Upper.toml") && refused.contains("named as no theme"),
+        "{refused}"
     );
-    assert!(
-        listing.contains("Upper.toml") && listing.contains("named as no theme"),
-        "{listing}"
-    );
+    // Moving through it shows each theme; Esc puts the one in use back.
+    key(&mut state, KeyCode::End);
+    let last = picker.choices.items.last().unwrap().label.clone();
+    assert_eq!(state.theme.theme().name, last);
+    key(&mut state, KeyCode::Esc);
+    assert!(state.picker.is_none());
+    assert_eq!(state.theme.theme().name, "default");
+    assert_eq!(state.themes.chosen, Chosen::Config, "as it was");
+    // Enter keeps the one picked, as `:theme <name>` does, and the choice is
+    // no prompt kept in the history.
+    typed(&mut state, ":theme");
+    key(&mut state, KeyCode::Enter);
+    typed(&mut state, "dusk");
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(state.theme.theme().name, "dusk");
+    assert_eq!(state.themes.chosen, Chosen::Switched);
+    assert!(!state.history.iter().any(|entry| entry == ":theme dusk"));
+    typed(&mut state, ":theme default");
+    key(&mut state, KeyCode::Enter);
     // Every name listed is one `:theme <name>` takes.
     typed(&mut state, ":theme dusk");
     key(&mut state, KeyCode::Enter);

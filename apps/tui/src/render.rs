@@ -16,8 +16,8 @@ mod ending;
 mod undo;
 pub use answers::{
     answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
-    model_lines, reach_lines, reach_words, reasoning_lines, reasoning_set_lines, reasoning_words,
-    status_lines, usage_lines,
+    model_choices, model_lines, reach_lines, reach_words, reasoning_lines, reasoning_set_lines,
+    reasoning_words, status_lines, usage_lines,
 };
 pub use calls::{
     CallBrief, CallOutcome, OUTCOME_HEAD, SUMMARY_VALUE, call_brief, call_outcome, call_summary,
@@ -38,7 +38,29 @@ pub use undo::{
 /// (`crate::client::ClientRenderer`), which hands every line, snapshot and
 /// frame to its screen. It deliberately has no notion of a cursor, a region, or
 /// a colour: a `Renderer` that did would make the shell's logic un-testable
-/// without a terminal.
+/// without a terminal. One option a command offers (a command that takes an
+/// option offers its options to pick from).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// What it shows.
+    pub label: String,
+    /// What it says beside, a step down.
+    pub detail: String,
+    /// The line handled as if typed when it is chosen: `:pin box`.
+    pub line: String,
+    /// Whether it is what is in effect now.
+    pub current: bool,
+}
+
+/// What a command offers to pick from, under a title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choices {
+    /// What they are: `models`.
+    pub title: String,
+    /// Each, in the order offered.
+    pub items: Vec<Choice>,
+}
+
 pub trait Renderer: Send {
     /// Show one line.
     fn line(&mut self, text: &str);
@@ -68,6 +90,16 @@ pub trait Renderer: Send {
     fn recap(&mut self, frames: &[EventFrame], root_agent: Option<oath_core::ids::AgentId>) {
         for line in crate::shell::recap_lines(frames, root_agent) {
             self.line(&line);
+        }
+    }
+
+    /// Offer `choices` to pick from: the full-screen client opens a picker,
+    /// whose choice it handles as the choice's line typed; the line shell
+    /// prints `lines`, which say the same.
+    fn choose(&mut self, choices: &Choices, lines: &[String]) {
+        let _ = choices;
+        for line in lines {
+            self.line(line);
         }
     }
 

@@ -1025,7 +1025,6 @@ fn a_changed_file_is_named_at_its_first_line_and_opened_by_o_changes_and_open() 
         (":open notes.md", Some(opened("notes.md", 1))),
         (":open notes.md:0", Some(opened("notes.md", 1))),
         (":open 3", None),
-        (":open", None),
     ] {
         typed(&mut state, typed_in);
         let effects = key(&mut state, KeyCode::Enter);
@@ -1036,6 +1035,26 @@ fn a_changed_file_is_named_at_its_first_line_and_opened_by_o_changes_and_open() 
             .collect();
         assert_eq!(opens.first().copied(), wanted.as_ref(), "{typed_in}");
     }
+    // `:open` alone offers the turn's changed files to pick, the choice opened
+    // as `:open <n>`.
+    typed(&mut state, ":open");
+    assert!(key(&mut state, KeyCode::Enter).is_empty());
+    let labels: Vec<&str> = state
+        .picker
+        .as_ref()
+        .expect("a picker")
+        .choices
+        .items
+        .iter()
+        .map(|choice| choice.label.as_str())
+        .collect();
+    assert_eq!(labels, ["src/lib.rs:12", "README.md:1"]);
+    key(&mut state, KeyCode::Down);
+    assert_eq!(
+        key(&mut state, KeyCode::Enter),
+        vec![opened("README.md", 1)]
+    );
+    assert!(state.picker.is_none());
     // A command that is not `:open` is sent.
     typed(&mut state, ":opening");
     assert_eq!(sends(&key(&mut state, KeyCode::Enter)), vec![":opening"]);
@@ -1123,4 +1142,68 @@ fn a_pasted_control_is_drawn_as_its_escape_and_sent_as_it_was() {
     );
     state.update(Input::Said("named\u{1b}]52;c;x\u{7}".to_owned()));
     assert!(screen(&state)[23].contains("named\\u{1B}]52;c;x\\u{7}"));
+}
+
+// `:reasoning` alone offers every level and the host's default to pick from,
+// the level now marked; what is typed narrows them; the one picked is sent as
+// `:reasoning <level>`, and a click on one picks it too; Esc closes it, sending
+// nothing.
+#[test]
+fn reasoning_alone_offers_each_level_to_pick_and_sends_the_one_picked() {
+    let mut state = client((100, 30), 10);
+    state.reasoning = Some("medium".to_owned());
+    typed(&mut state, ":reasoning");
+    assert!(sends(&key(&mut state, KeyCode::Enter)).is_empty());
+    let picker = state.picker.clone().expect("a picker");
+    let labels: Vec<&str> = picker
+        .choices
+        .items
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "off", "minimal", "low", "medium", "high", "xhigh", "max", "default"
+        ]
+    );
+    assert_eq!(picker.chosen().unwrap().label, "medium", "the level now");
+    assert!(screen(&state).iter().any(|line| line.contains("● medium")));
+    typed(&mut state, "hi");
+    assert_eq!(
+        key(&mut state, KeyCode::Enter),
+        vec![Effect::Send(":reasoning high".to_owned())]
+    );
+    assert!(state.picker.is_none());
+    // `:effort` is its other name; Esc sends nothing.
+    typed(&mut state, ":effort");
+    key(&mut state, KeyCode::Enter);
+    assert!(state.picker.is_some());
+    assert!(key(&mut state, KeyCode::Esc).is_empty());
+    assert!(state.picker.is_none());
+    // A click on an option picks it.
+    typed(&mut state, ":reasoning");
+    key(&mut state, KeyCode::Enter);
+    let area = state.picker_area().unwrap();
+    let max = u16::try_from(
+        state
+            .picker
+            .as_ref()
+            .unwrap()
+            .choices
+            .items
+            .iter()
+            .position(|choice| choice.label == "max")
+            .unwrap(),
+    )
+    .unwrap();
+    let clicked = state.update(Input::Terminal(crossterm::event::Event::Mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: area.x + 3,
+            row: area.y + 1 + max,
+            modifiers: KeyModifiers::NONE,
+        },
+    )));
+    assert_eq!(clicked, vec![Effect::Send(":reasoning max".to_owned())]);
 }

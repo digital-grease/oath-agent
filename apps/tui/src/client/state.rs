@@ -77,6 +77,9 @@ pub enum Shown {
         /// The level, in its word.
         reasoning: Option<String>,
     },
+    /// A command's options to pick from, the session loop's: `:pin`'s
+    /// models.
+    Choose(crate::render::Choices),
 }
 
 /// What one transcript message is, which decides how it is drawn.
@@ -741,6 +744,8 @@ pub struct ClientState {
     pub walk: Option<Walk>,
     /// A search of the history, open.
     pub recall: Option<Recall>,
+    /// A command's options open to pick.
+    pub picker: Option<super::picker::Picker>,
     /// The keys' overlay, open, and how far it is scrolled.
     pub help: Option<usize>,
     /// The first chord of a sequence the last key began (Ctrl-X).
@@ -831,6 +836,7 @@ impl ClientState {
             history_limit: 0,
             walk: None,
             recall: None,
+            picker: None,
             help: None,
             pending: None,
             turn_running: false,
@@ -1166,6 +1172,12 @@ impl ClientState {
                 });
             }
             Shown::Wanted(_) => {}
+            Shown::Choose(choices) => {
+                self.picker = Some(super::picker::Picker::new(
+                    choices,
+                    super::picker::Preview::None,
+                ));
+            }
             Shown::Heading { model, reasoning } => {
                 if model.is_some() {
                     self.status.route = model;
@@ -1560,6 +1572,10 @@ impl ClientState {
             self.recall_key(key);
             return Vec::new();
         }
+        // And a picker.
+        if self.picker.is_some() {
+            return self.picker_key(key);
+        }
         // A search being typed takes every key.
         if let Some(search) = &mut self.search
             && search.typing
@@ -1756,13 +1772,39 @@ impl ClientState {
     /// agent's question, a prompt held while a question waits, and
     /// whatever else handed to the session loop.
     fn submit(&mut self, line: String) -> Vec<Effect> {
+        self.submit_as(line, true)
+    }
+
+    /// `line` handled as typed; `remember`, kept in the history, which a
+    /// picker's choice is not.
+    fn submit_as(&mut self, line: String, remember: bool) -> Vec<Effect> {
         let said = line.trim();
         if said.is_empty() {
             return Vec::new();
         }
         let mut effects = Vec::new();
-        if said != ":history clear" {
+        if remember && said != ":history clear" {
             effects.extend(self.remember(&line));
+        }
+        // A command that takes an option, given none, offers them to pick; the
+        // session loop's `:pin` offers its own, from the host.
+        if said == ":reasoning" || said == ":effort" {
+            self.picker = Some(super::picker::Picker::new(
+                self.reasoning_choices(),
+                super::picker::Preview::None,
+            ));
+            return effects;
+        }
+        if said == ":open" {
+            if self.changes.is_empty() {
+                self.say("no file changed in the latest turn; `:open <path>` opens one".to_owned());
+            } else {
+                self.picker = Some(super::picker::Picker::new(
+                    self.change_choices(),
+                    super::picker::Preview::None,
+                ));
+            }
+            return effects;
         }
         // A typed `:cancel` shown as Ctrl-C's is, until the turn ends.
         if self.turn_running
@@ -1859,6 +1901,134 @@ impl ClientState {
         }
         effects.push(Effect::Send(line));
         effects
+    }
+
+    /// What `:reasoning` alone offers: each level, and the host's default,
+    /// the level the session's turns prefer now marked.
+    fn reasoning_choices(&self) -> crate::render::Choices {
+        let level = |label: &str, detail: &str| crate::render::Choice {
+            label: label.to_owned(),
+            detail: detail.to_owned(),
+            line: format!(":reasoning {label}"),
+            current: self.reasoning.as_deref() == Some(label),
+        };
+        crate::render::Choices {
+            title: "reasoning".to_owned(),
+            items: vec![
+                level("off", "no reasoning"),
+                level("minimal", "the least a model offers"),
+                level("low", ""),
+                level("medium", ""),
+                level("high", ""),
+                level("xhigh", ""),
+                level("max", "the most a model offers"),
+                crate::render::Choice {
+                    label: "default".to_owned(),
+                    detail: "the host's own level".to_owned(),
+                    line: ":reasoning default".to_owned(),
+                    current: false,
+                },
+            ],
+        }
+    }
+
+    /// What `:open` alone offers: the latest turn's changed files.
+    fn change_choices(&self) -> crate::render::Choices {
+        crate::render::Choices {
+            title: "changed in the latest turn".to_owned(),
+            items: self
+                .changes
+                .iter()
+                .enumerate()
+                .map(|(index, change)| crate::render::Choice {
+                    label: oath_core::text::reveal(&format!("{}:{}", change.path, change.line))
+                        .into_owned(),
+                    detail: String::new(),
+                    line: format!(":open {}", index + 1),
+                    current: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// A key while a picker is open: Up, Down, Page Up, Page Down, Home and
+    /// End move; what is typed narrows; Enter chooses, handling the
+    /// choice's line as typed; Esc closes, a theme previewed put back.
+    fn picker_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = isize::try_from(self.picker_rows()).unwrap_or(1).max(1);
+        let Some(picker) = &mut self.picker else {
+            return Vec::new();
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.close_picker();
+                return Vec::new();
+            }
+            KeyCode::Char('g' | 'c') if control => {
+                self.close_picker();
+                return Vec::new();
+            }
+            KeyCode::Enter => {
+                let line = picker.chosen().map(|choice| choice.line.clone());
+                return match line {
+                    Some(line) => {
+                        self.picker = None;
+                        self.submit_as(line, false)
+                    }
+                    None => Vec::new(),
+                };
+            }
+            KeyCode::Up => picker.moved(-1),
+            KeyCode::Down => picker.moved(1),
+            KeyCode::PageUp => picker.moved(-page),
+            KeyCode::PageDown => picker.moved(page),
+            KeyCode::Home => picker.moved(isize::MIN / 2),
+            KeyCode::End => picker.moved(isize::MAX / 2),
+            KeyCode::Backspace => picker.untyped(),
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.typed(c);
+            }
+            _ => return Vec::new(),
+        }
+        self.preview_picked();
+        Vec::new()
+    }
+
+    /// How many options the picker shows at once.
+    #[must_use]
+    pub fn picker_rows(&self) -> usize {
+        self.picker_area()
+            .map_or(1, |area| usize::from(area.height.saturating_sub(2)).max(1))
+    }
+
+    /// Where the picker stands: over the transcript's foot, as high as its
+    /// options and its border, a dozen at most, and never past the
+    /// transcript.
+    #[must_use]
+    pub fn picker_area(&self) -> Option<ratatui::layout::Rect> {
+        let picker = self.picker.as_ref()?;
+        let area = self.areas().transcript;
+        let wanted = u16::try_from(picker.choices.items.len().clamp(1, 12) + 2).unwrap_or(14);
+        let height = wanted.min(area.height);
+        (height > 2).then(|| {
+            ratatui::layout::Rect::new(area.x, area.y + area.height - height, area.width, height)
+        })
+    }
+
+    /// The picker's first option shown, by its place among those it shows:
+    /// enough that the picked one shows.
+    #[must_use]
+    pub fn picker_top(&self) -> usize {
+        self.picker.as_ref().map_or(0, |picker| {
+            picker
+                .picked
+                .saturating_sub(self.picker_rows().saturating_sub(1))
+        })
     }
 
     /// `:changes`' listing: the latest turn's changed files, numbered for
@@ -2294,6 +2464,31 @@ impl ClientState {
     fn mouse(&mut self, mouse: MouseEvent) -> Vec<Effect> {
         let areas = self.areas();
         let at = ratatui::layout::Position::new(mouse.column, mouse.row);
+        // A picker open: a click on an option chooses it, and one anywhere
+        // else closes it.
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+            && let Some(area) = self.picker_area()
+        {
+            if area.contains(at)
+                && let Some(row) = usize::from(mouse.row - area.y).checked_sub(1)
+                && row + 1 < usize::from(area.height)
+            {
+                let top = self.picker_top();
+                if let Some(picker) = &mut self.picker {
+                    picker.picked = top + row;
+                }
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.chosen().is_some())
+                {
+                    return self.picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+                return Vec::new();
+            }
+            self.close_picker();
+            return Vec::new();
+        }
         // The panel first: on a narrow terminal it stands over the
         // transcript's foot. Its first row is its border's.
         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind

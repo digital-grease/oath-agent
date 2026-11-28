@@ -246,7 +246,7 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         aliases: &[],
         arguments: "[<model>]",
         help: "hold the session's routing to a model `models.toml` declares; with none named, \
-               list the models it can be pinned to",
+               the models it can be pinned to, to pick from in the full-screen client",
         line_shell: SHELL,
         client: CLIENT,
         editor: Offered::No("the editor pins a model with its own model option"),
@@ -268,7 +268,8 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         arguments: "[<level>|default]",
         help: "how hard the session's turns think, from the next model call: off, minimal, \
                low, medium, high, xhigh or max, the nearest a model offers where it lacks it; \
-               `default` for the host's; with none named, the level now",
+               `default` for the host's; with none named, the level now, and in the \
+               full-screen client the levels to pick from",
         line_shell: SHELL,
         client: CLIENT,
         editor: Offered::No("`oath session reasoning` sets it for an editor's session"),
@@ -428,8 +429,9 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
     ClientCommand {
         name: ":open",
         aliases: &[],
-        arguments: "<path>[:<line>] | <n>",
-        help: "open a file of the folder in your editor at a line, or the nth of `:changes`",
+        arguments: "[<path>[:<line>] | <n>]",
+        help: "open a file of the folder in your editor at a line, or the nth of `:changes`; \
+               with none named, the files `:changes` lists to pick from",
         line_shell: CLIENTS_OWN,
         client: CLIENT,
         editor: Offered::No("the editor opens files itself"),
@@ -459,7 +461,8 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         name: ":theme",
         aliases: &[],
         arguments: "[<name>]",
-        help: "list the themes or switch this client to one; `:theme reload` reads them again",
+        help: "pick a theme from a list, each drawn as it is moved to, or switch this client \
+               to the one named; `:theme reload` reads them again",
         line_shell: Offered::No("the line shell writes for what is not a terminal, in no theme"),
         client: CLIENT,
         editor: Offered::No("the editor draws in its own theme"),

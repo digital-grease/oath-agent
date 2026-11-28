@@ -361,6 +361,9 @@ impl Shell {
         // prefer, read again quietly where they may have changed, for the
         // full-screen client's header; and whether this turn's were read yet.
         let (heading_tx, mut heading_rx) = tokio::sync::mpsc::channel::<Heading>(4);
+        // What `:pin` alone offers to pick from, and the lines that say it.
+        let (choices_tx, mut choices_rx) =
+            tokio::sync::mpsc::channel::<(crate::render::Choices, Vec<String>)>(4);
         let mut headed = false;
         // What `:show` printed: the lines, and the file and digest a person
         // was shown, when it showed content that is not yet accepted.
@@ -546,6 +549,10 @@ impl Shell {
 
                 Some(read) = heading_rx.recv() => {
                     renderer.heading(read.model.as_deref(), read.reasoning.as_deref());
+                },
+
+                Some((choices, lines)) = choices_rx.recv() => {
+                    renderer.choose(&choices, &lines);
                 },
 
                 Some(said) = undo_rx.recv() => match said {
@@ -774,10 +781,10 @@ impl Shell {
                                 // an attach that replays nothing.
                                 quiet_caught_up += 1;
                                 let client = Arc::clone(&self.client);
-                                let said = said_tx.clone();
+                                let offered = choices_tx.clone();
                                 tokio::spawn(async move {
-                                    let lines = pinnable_models(&client, session_id).await;
-                                    let _ = said.send(lines).await;
+                                    let read = pinnable_models(&client, session_id).await;
+                                    let _ = offered.send(read).await;
                                 });
                                 continue;
                             }
@@ -2031,7 +2038,10 @@ async fn context_lines(client: &Client, session_id: SessionId) -> Vec<String> {
 /// them, the one the session is pinned to now marked from a snapshot an
 /// attach gives with no cursor, as `:status`'s is. A snapshot that cannot
 /// be read marks none; a listing the host refuses says why.
-async fn pinnable_models(client: &Client, session_id: SessionId) -> Vec<String> {
+async fn pinnable_models(
+    client: &Client,
+    session_id: SessionId,
+) -> (crate::render::Choices, Vec<String>) {
     let (attached, listed) = tokio::join!(
         client.call(Request::SessionAttach(SessionAttachParams {
             session_id,
@@ -2045,12 +2055,23 @@ async fn pinnable_models(client: &Client, session_id: SessionId) -> Vec<String> 
         Ok(Response::SessionAttach(result)) => result.snapshot.route_pin.map(|pin| pin.target),
         _ => None,
     };
+    let none = || crate::render::Choices {
+        title: "models".to_owned(),
+        items: Vec::new(),
+    };
     match listed {
-        Ok(Response::ModelList(result)) => {
-            crate::render::model_lines(&result.models, pinned.as_ref())
-        }
-        Ok(_) => vec!["(the host answered something else)".to_owned()],
-        Err(error) => vec![format!("(not listed: {})", said_by_host(&error))],
+        Ok(Response::ModelList(result)) => (
+            crate::render::model_choices(&result.models, pinned.as_ref()),
+            crate::render::model_lines(&result.models, pinned.as_ref()),
+        ),
+        Ok(_) => (
+            none(),
+            vec!["(the host answered something else)".to_owned()],
+        ),
+        Err(error) => (
+            none(),
+            vec![format!("(not listed: {})", said_by_host(&error))],
+        ),
     }
 }
 

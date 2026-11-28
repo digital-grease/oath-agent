@@ -76,7 +76,8 @@ the line shell. The client's own are never sent as a prompt:
   the screen again and sends what you saved, once, and nothing if you saved
   nothing; the file is removed.
 - `:open <path>[:<line>]` opens a file of the session's folder in your
-  editor at a line, and `:open <n>` the `n`th that `:changes` lists.
+  editor at a line, and `:open <n>` the `n`th that `:changes` lists;
+  `:open` alone offers those files to pick from.
 - `:changes` lists the files the latest turn changed, each with its first
   changed line.
 - `:history clear` empties the history.
@@ -257,9 +258,9 @@ few it can as its `/` commands.
 | `:status` | both shells | the session's state, route, pending questions, processes, usage and context |
 | `:usage` | both shells | the session's tokens and calls so far |
 | `:context` | both shells | the latest context budget, as `oath context budget` shows it |
-| `:pin [<model>]` | both shells | hold the session's routing to a model `models.toml` declares; with none named, list the models it can be pinned to |
+| `:pin [<model>]` | both shells | hold the session's routing to a model `models.toml` declares; with none named, the models it can be pinned to, to pick from in the full-screen client |
 | `:unpin` | both shells | let the session's routing choose again |
-| `:reasoning [<level>\|default]` | both shells | how hard the session's turns think, from the next model call: off, minimal, low, medium, high, xhigh or max, the nearest a model offers where it lacks it; `default` for the host's; with none named, the level now |
+| `:reasoning [<level>\|default]` | both shells | how hard the session's turns think, from the next model call: off, minimal, low, medium, high, xhigh or max, the nearest a model offers where it lacks it; `default` for the host's; with none named, the level now, and in the full-screen client the levels to pick from |
 | `:sessions` | both shells | list this folder's sessions |
 | `:new` | both shells | leave this session, going on, for a new one in this folder that your next prompt starts |
 | `:verbose` | both shells | show each frame raw as well, on and off |
@@ -275,15 +276,21 @@ few it can as its `/` commands.
 | `:prompts` | both shells | list the prompts the MCP integrations offer |
 | `/mcp.<integration>.<prompt> [name=value ...] [-- words]` | both shells, the editor | invoke an MCP prompt, with your words after -- |
 | `:edit` | the full-screen client | compose a prompt in your editor, as Ctrl-X Ctrl-E does |
-| `:open <path>[:<line>] \| <n>` | the full-screen client | open a file of the folder in your editor at a line, or the nth of `:changes` |
+| `:open [<path>[:<line>] \| <n>]` | the full-screen client | open a file of the folder in your editor at a line, or the nth of `:changes`; with none named, the files `:changes` lists to pick from |
 | `:changes` | the full-screen client | list the files the latest turn changed, numbered for `:open <n>` |
 | `:copy file` | the full-screen client | write the selected message, else the latest answer, to a file only you can read |
-| `:theme [<name>]` | the full-screen client | list the themes or switch this client to one; `:theme reload` reads them again |
+| `:theme [<name>]` | the full-screen client | pick a theme from a list, each drawn as it is moved to, or switch this client to the one named; `:theme reload` reads them again |
 | `:history clear` | the full-screen client | empty the prompts kept across clients |
 
 `:status`, `:usage`, `:context` and `:show approval` open a box over the
 transcript in the full-screen client, closed by Esc; the line shell prints
 them.
+
+`:theme`, `:reasoning`, `:pin` and `:open` given nothing to name open a
+picker of their options in the full-screen client, the one in effect
+marked `●`: type to narrow them, Up and Down to move, Enter to choose, as
+if you had typed the command with it, and Esc to close, choosing nothing.
+A click on an option chooses it too.
 
 ## Reading the transcript
 
@@ -408,10 +415,11 @@ in besides the default: `mono` (no colour), `light` (for a light
 terminal), `high-contrast`, and `catppuccin`, `nord`, `tokyo-night` and
 `dracula`, each painting its own background in the cells the client draws.
 
-`oath theme list` lists every theme, `:theme` lists them in the client, and
-`:theme nord` switches this client to one at once, so you can see it before
-you keep it. The switch lasts until the client leaves: `[shell] theme =
-"nord"` in config.toml keeps it. `[shell.folder_themes]` gives a folder,
+`oath theme list` lists every theme. `:theme` in the client offers them to
+pick from, drawing each as you move to it, Esc putting back the one you
+had; `:theme nord` switches this client to one at once. The switch lasts
+until the client leaves: `[shell] theme = "nord"` in config.toml keeps
+it. `[shell.folder_themes]` gives a folder,
 and every folder in it, a theme of its own, the longest that holds a
 session's folder first, so sessions in different projects look apart:
 

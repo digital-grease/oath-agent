@@ -76,6 +76,18 @@ impl Renderer for ClientRenderer {
         }
     }
 
+    // A picker where there is something to pick; otherwise the lines that
+    // say there is nothing, in the transcript.
+    fn choose(&mut self, choices: &crate::render::Choices, lines: &[String]) {
+        if choices.items.is_empty() {
+            for line in lines {
+                let _ = self.shown.send(Shown::Line(line.clone()));
+            }
+        } else {
+            let _ = self.shown.send(Shown::Choose(choices.clone()));
+        }
+    }
+
     fn heading(&mut self, model: Option<&str>, reasoning: Option<&str>) {
         let _ = self.shown.send(Shown::Heading {
             model: model.map(str::to_owned),

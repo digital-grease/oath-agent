@@ -863,7 +863,8 @@ async fn client_shows(
     }
     loop {
         let shown = next().await;
-        let done = matches!(&shown, Shown::Line(text) if text.contains(until));
+        let done = matches!(&shown, Shown::Line(text) if text.contains(until))
+            || matches!(&shown, Shown::Choose(choices) if choices.title.contains(until));
         state.update(Input::Shown(shown));
         if done {
             break;
@@ -889,13 +890,13 @@ fn listed(models: Vec<oath_protocol::command::ModelEntry>) -> crate::test_host::
 }
 
 // The client hands `:pin` with no model named to the session loop, which asks
-// the host's `model.list`, and the models it lists are drawn in the transcript,
-// one a line with its family and version, the one the session's snapshot is
-// pinned to marked, and how to pin; never an overlay, which would take the keys
-// the next `:pin <name>` is typed with, and never past the screen.
+// the host's `model.list`, and the models it lists are offered to pick from,
+// each with its family and version, the one the session's snapshot is pinned to
+// marked, and letting routing choose again; the one picked is pinned as `:pin
+// <name>` pins it.
 #[tokio::test]
-async fn pin_alone_draws_the_models_the_host_gives_a_pin_in_the_transcript() {
-    let (state, handed) = client_shows(
+async fn pin_alone_offers_the_models_the_host_gives_to_pick_from() {
+    let (mut state, handed) = client_shows(
         ":pin",
         Some(oath_protocol::dto::RouteTarget::Model {
             name: "local-qwen".to_owned(),
@@ -904,26 +905,30 @@ async fn pin_alone_draws_the_models_the_host_gives_a_pin_in_the_transcript() {
             model("box", "llama", "3.1"),
             model("local-qwen", "qwen", "3"),
         ]),
-        "lets routing choose again",
+        "models",
     )
     .await;
     assert_eq!(handed, [":pin"]);
     assert!(state.overlay.is_none(), "{:?}", state.overlay);
     let lines = screen(&state);
-    let heading = lines
-        .iter()
-        .position(|line| line == " Models a session can be pinned to:")
-        .unwrap_or_else(|| panic!("{lines:#?}"));
+    for row in [
+        "  box         llama 3.1",
+        "● local-qwen  qwen 3",
+        "  unpin       let routing choose again",
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!(" │{row}"))),
+            "{row}: {lines:#?}"
+        );
+    }
+    key(&mut state, KeyCode::Up);
     assert_eq!(
-        lines[heading..heading + 4],
-        [
-            " Models a session can be pinned to:",
-            "   box         llama 3.1",
-            " * local-qwen  qwen 3, pinned now",
-            " `:pin <name>` holds this session to it; `:unpin` lets routing choose again",
-        ],
-        "{lines:#?}"
+        key(&mut state, KeyCode::Enter),
+        vec![Effect::Send(":pin box".to_owned())]
     );
+    assert!(state.picker.is_none());
 }
 
 // In the client, `:pin` alone against a host that lists no model says so

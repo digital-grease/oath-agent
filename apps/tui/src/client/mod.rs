@@ -54,6 +54,7 @@ pub mod layout;
 pub mod markdown;
 mod output;
 pub mod panel;
+pub mod picker;
 pub mod screen;
 pub mod state;
 pub mod status;

@@ -292,13 +292,85 @@ impl ClientState {
         self.research();
     }
 
-    /// `:theme`: list the themes; `:theme <name>`, switch this client to
-    /// one; `:theme reload`, read them all again.
+    /// The theme the picker's option names drawn, while a theme's picker is
+    /// open; a theme that cannot be used is passed over, the one drawn
+    /// staying.
+    pub(crate) fn preview_picked(&mut self) {
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        if !matches!(picker.preview, super::picker::Preview::Theme { .. }) {
+            return;
+        }
+        let Some(name) = picker.chosen().map(|choice| choice.label.clone()) else {
+            return;
+        };
+        if name != self.theme.theme().name
+            && let Ok(theme) = self.themes.catalog.usable(&name, self.themes.depth)
+        {
+            self.apply(Arc::new(theme));
+        }
+    }
+
+    /// The picker closed with nothing chosen: a theme it previewed put back
+    /// for the one in use when it opened.
+    pub(crate) fn close_picker(&mut self) {
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        if let super::picker::Preview::Theme { kept } = picker.preview
+            && kept != self.theme.theme().name
+            && let Ok(theme) = self.themes.catalog.usable(&kept, self.themes.depth)
+        {
+            self.apply(Arc::new(theme));
+        }
+    }
+
+    /// `:theme`: pick from the themes; `:theme <name>`, switch this client
+    /// to one; `:theme reload`, read them all again.
     pub(crate) fn theme_command(&mut self, rest: &str) -> Vec<Effect> {
         match rest {
+            // Every theme to pick from, each shown as it is moved.
             "" => {
-                let listing = self.theme_listing();
-                self.push(Message::new(Kind::Note, &listing));
+                let current = self.theme.theme().name.clone();
+                let items = self
+                    .themes
+                    .catalog
+                    .entries()
+                    .iter()
+                    .map(|entry| crate::render::Choice {
+                        label: entry.name.clone(),
+                        // Where a theme of the system's or the person's
+                        // comes from, after what it says it is.
+                        detail: match &entry.origin {
+                            crate::theme::Origin::BuiltIn => entry.description().to_owned(),
+                            origin => format!("{}  ({})", entry.description(), origin.word()),
+                        },
+                        line: format!(":theme {}", entry.name),
+                        current: entry.name == current,
+                    })
+                    .collect();
+                // A theme file the client refused is said in the
+                // transcript, since the picker cannot offer it.
+                let refused: Vec<String> = self
+                    .themes
+                    .catalog
+                    .unnamed()
+                    .iter()
+                    .map(|refused| format!("  refused: {refused}"))
+                    .collect();
+                if !refused.is_empty() {
+                    let mut lines = vec!["theme files not offered:".to_owned()];
+                    lines.extend(refused);
+                    self.push(Message::new(Kind::Note, &lines.join("\n")));
+                }
+                self.picker = Some(super::picker::Picker::new(
+                    crate::render::Choices {
+                        title: self.theme_picker_title(),
+                        items,
+                    },
+                    super::picker::Preview::Theme { kept: current },
+                ));
                 Vec::new()
             }
             "reload" => vec![Effect::ReloadThemes],
@@ -350,42 +422,17 @@ impl ClientState {
         }
     }
 
-    /// `:theme`'s listing: each theme, the one in use marked, where it
-    /// comes from and what it says it is, and each refused with why.
-    fn theme_listing(&self) -> String {
-        let current = &self.theme.theme().name;
-        let chosen = match &self.themes.chosen {
-            Chosen::Default => "no setting names one".to_owned(),
-            Chosen::Config => "`[shell] theme`".to_owned(),
+    /// The theme picker's title: what chose the theme in use, where
+    /// anything did.
+    fn theme_picker_title(&self) -> String {
+        match &self.themes.chosen {
+            Chosen::Default => "themes".to_owned(),
+            Chosen::Config => "themes, chosen by `[shell] theme`".to_owned(),
             Chosen::Folder(folder) => format!(
-                "`[shell.folder_themes]` for {}",
+                "themes, chosen by `[shell.folder_themes]` for {}",
                 oath_core::text::reveal(folder)
             ),
-            Chosen::Switched => "`:theme`, for this client".to_owned(),
-        };
-        let mut lines = vec![format!(
-            "themes; `:theme <name>` switches this client, `:theme reload` reads them again. In \
-             use: {current}, chosen by {chosen}"
-        )];
-        for entry in self.themes.catalog.entries() {
-            let marker = if &entry.name == current { "*" } else { " " };
-            let from = match &entry.origin {
-                crate::theme::Origin::BuiltIn => "built-in".to_owned(),
-                origin => format!(
-                    "{}, {}",
-                    origin.word(),
-                    oath_core::text::reveal(&origin.path(&entry.name).to_string_lossy())
-                ),
-            };
-            lines.push(format!(
-                "{marker} {}  ({from})  {}",
-                entry.name,
-                entry.description()
-            ));
+            Chosen::Switched => "themes, switched for this client".to_owned(),
         }
-        for refused in self.themes.catalog.unnamed() {
-            lines.push(format!("  refused: {refused}"));
-        }
-        lines.join("\n")
     }
 }

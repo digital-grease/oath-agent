@@ -82,6 +82,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &ClientState) {
         panel(frame, state, area, areas.panel.is_some());
     }
     recall(frame, state, areas.transcript);
+    picker(frame, state);
     help(frame, state, areas.transcript);
     overlay(frame, state, areas.transcript);
     input(frame, state, areas.input, areas.full);
@@ -513,6 +514,7 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
     if state.focus == Focus::Input
         && state.search.as_ref().is_none_or(|s| !s.typing)
         && state.recall.is_none()
+        && state.picker.is_none()
         && state.help.is_none()
         && state.overlay.is_none()
     {
@@ -562,6 +564,67 @@ fn recall(frame: &mut Frame<'_>, state: &ClientState, area: Rect) {
             Line::from(Span::styled(text, style))
         })
         .collect();
+    clear(frame, state, at);
+    frame.render_widget(Paragraph::new(lines).block(block), at);
+}
+
+/// A picker over the transcript's foot: what it offers, the one in effect
+/// marked, the picked one drawn as a popup's picked row, under a title saying
+/// what is typed to narrow them.
+fn picker(frame: &mut Frame<'_>, state: &ClientState) {
+    let (Some(picker), Some(at)) = (&state.picker, state.picker_area()) else {
+        return;
+    };
+    let shown = picker.shown();
+    let rows = state.picker_rows();
+    let top = state.picker_top();
+    let width = shown
+        .iter()
+        .map(|at| unicode_width::UnicodeWidthStr::width(picker.choices.items[*at].label.as_str()))
+        .max()
+        .unwrap_or(0)
+        .min(32);
+    let mut lines: Vec<Line<'_>> = shown
+        .iter()
+        .enumerate()
+        .skip(top)
+        .take(rows)
+        .map(|(index, item)| {
+            let choice = &picker.choices.items[*item];
+            let mark = if choice.current { "● " } else { "  " };
+            let pad =
+                width.saturating_sub(unicode_width::UnicodeWidthStr::width(choice.label.as_str()));
+            let text = format!(
+                "{mark}{}{}  {}",
+                choice.label,
+                " ".repeat(pad),
+                choice.detail
+            );
+            Line::from(Span::styled(
+                text,
+                state.theme.style(if index == picker.picked {
+                    Element::PopupPicked
+                } else {
+                    Element::Popup
+                }),
+            ))
+        })
+        .collect();
+    if shown.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  nothing matches",
+            state.theme.style(Element::Popup),
+        )));
+    }
+    let typed = if picker.filter.is_empty() {
+        "type to narrow".to_owned()
+    } else {
+        format!("/{}", oath_core::text::reveal(&picker.filter))
+    };
+    let block = block(state, Borders::ALL).title(format!(
+        " {}: {typed}; Enter chooses, Esc closes ",
+        picker.choices.title
+    ));
     clear(frame, state, at);
     frame.render_widget(Paragraph::new(lines).block(block), at);
 }

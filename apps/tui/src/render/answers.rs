@@ -337,6 +337,38 @@ pub fn reasoning_set_lines(
 /// a pin to a model the host does not list, or to a provider, said
 /// beneath; and how to pin one. `pinned` is the snapshot's pin, `None`
 /// where the session has none or the client could not read it. Every
+/// What `:pin` alone offers in the full-screen client: each model the host
+/// lists, its family and version beside, the one the session is pinned to
+/// marked; and, where it is pinned, letting routing choose again.
+#[must_use]
+pub fn model_choices(
+    models: &[oath_protocol::command::ModelEntry],
+    pinned: Option<&oath_protocol::dto::RouteTarget>,
+) -> crate::render::Choices {
+    use oath_protocol::dto::RouteTarget;
+    let mut items: Vec<crate::render::Choice> = models
+        .iter()
+        .map(|model| crate::render::Choice {
+            label: reveal(&model.name).into_owned(),
+            detail: format!("{} {}", reveal(&model.family), reveal(&model.version)),
+            line: format!(":pin {}", model.name),
+            current: matches!(pinned, Some(RouteTarget::Model { name }) if *name == model.name),
+        })
+        .collect();
+    if !items.is_empty() && pinned.is_some() {
+        items.push(crate::render::Choice {
+            label: "unpin".to_owned(),
+            detail: "let routing choose again".to_owned(),
+            line: ":unpin".to_owned(),
+            current: false,
+        });
+    }
+    crate::render::Choices {
+        title: "models".to_owned(),
+        items,
+    }
+}
+
 /// character no person can see is written as its escape.
 #[must_use]
 pub fn model_lines(
