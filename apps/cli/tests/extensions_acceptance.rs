@@ -228,8 +228,7 @@ fn mode(path: &std::path::Path) -> u32 {
 // what the host kept; the next call waits for a sign-in, and the command line
 // says which and how, never an approval that does not exist.
 #[test]
-fn a_person_signs_in_at_their_terminal_access_renews_without_them_and_signing_out_revokes()
- {
+fn a_person_signs_in_at_their_terminal_access_renews_without_them_and_signing_out_revokes() {
     let terminal = Terminal::new();
     terminal.fake.set(|k| k.expires_in = Some(60));
     let (shown, url) = terminal.login();

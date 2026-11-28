@@ -995,11 +995,7 @@ mod tests {
                 outcome
             );
         }
-        assert_eq!(
-            LoopOutcome::all().len(),
-            9,
-            "this list is closed"
-        );
+        assert_eq!(LoopOutcome::all().len(), 9, "this list is closed");
     }
 
     #[test]
@@ -1011,11 +1007,7 @@ mod tests {
                 status
             );
         }
-        assert_eq!(
-            SessionStatus::all().len(),
-            7,
-            "this list is closed"
-        );
+        assert_eq!(SessionStatus::all().len(), 7, "this list is closed");
     }
 
     #[test]
@@ -1070,11 +1062,7 @@ mod tests {
             serde_json::to_value(PersonQuestionStatus::Withdrawn).unwrap(),
             "WITHDRAWN"
         );
-        assert_eq!(
-            PersonQuestionStatus::all().len(),
-            3,
-            "this list is closed"
-        );
+        assert_eq!(PersonQuestionStatus::all().len(), 3, "this list is closed");
     }
 
     fn attempt() -> TurnAttempt {

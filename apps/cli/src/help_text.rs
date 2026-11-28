@@ -6,15 +6,7 @@ use clap::CommandFactory as _;
 
 /// What a citation of the design looks like.
 fn cites(text: &str) -> Option<&'static str> {
-    const WORDS: &[&str] = &[
-        "§",
-        "INV-",
-        "IMP-",
-        "ADR-",
-        "SEC-",
-        "EVT-",
-        "INF-",
-    ];
+    const WORDS: &[&str] = &["§", "INV-", "IMP-", "ADR-", "SEC-", "EVT-", "INF-"];
     if let Some(word) = WORDS.iter().find(|word| text.contains(**word)) {
         return Some(word);
     }

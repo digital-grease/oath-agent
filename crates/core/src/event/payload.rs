@@ -1603,10 +1603,7 @@ impl TurnCompleted {
     pub fn validate(&self) -> Result<(), crate::error::DomainError> {
         let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
         if self.status != self.outcome.turn_status() {
-            return malformed(
-                "TurnCompleted.status",
-                "a turn's status is its outcome's",
-            );
+            return malformed("TurnCompleted.status", "a turn's status is its outcome's");
         }
         if let Some(ending) = &self.ending {
             if matches!(

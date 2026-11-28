@@ -408,10 +408,7 @@ async fn an_export_is_found_selected_and_invoked_with_what_its_invocation_holds(
     assert_eq!(runs[0].status, ProcessStatus::Exited);
     let record = operation::get(&reader, invoked).unwrap().unwrap();
     assert_eq!(record.recovery_strategy, RecoveryStrategy::SafeRetry);
-    assert_eq!(
-        record.dispatched_at, None,
-        "a read is never marked"
-    );
+    assert_eq!(record.dispatched_at, None, "a read is never marked");
 }
 
 // Roadmap acceptance criterion: an executable skill cannot exceed its caller's

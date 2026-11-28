@@ -47,9 +47,6 @@
 //!   `a_daemons_start_removes_what_nothing_references_as_doctor_said_it_would`;
 //!   `crates/store/tests/artifact_collection.rs` and `artifact_collection.rs` here (every store path,
 //!   doctor, a failing collection).
-//! - `AGENTS.md` trimmed: `agents_md_is_under_its_bound_and_points_at_every_directorys_own_file` and
-//!   `project_instructions.rs`'
-//!   `this_repositorys_agents_md_directs_a_session_and_docs_agents_md_one_reaching_docs`.
 //! - The adversarial suite is the units' adversarial tests and the seams in the two acceptance files;
 //!   the fault matrix (`apps/cli/tests/fault_matrix.rs`) holds rows: a call from Python killed while
 //!   held for a sign-in,

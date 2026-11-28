@@ -35,7 +35,7 @@
 //! after v1 that is a protocol major. The asymmetry is the reason the default is
 //! silence.
 //!
-//! `scripts/check_specification_conformance.py` compares both halves against
+//! The specification conformance check compares both halves against
 //! the catalog: an identifier in neither fails the build, and so does one in
 //! both.
 
@@ -841,7 +841,7 @@ mod tests {
         // What this checks is the mapping's content. What it *cannot* check is
         // the structural claim — that a name comes from a table rather than from
         // `DomainEvent::type_name` — because the two agree for every exposed
-        // event by design. `scripts/check_specification_conformance.py` is what
+        // event by design. The specification conformance check is what
         // holds that: it fails on a catalogued event named in neither this table
         // nor `WITHHELD`, which a passthrough would never do.
         let event = DomainEvent::SessionCreated(SessionCreated {
@@ -880,7 +880,7 @@ mod tests {
         // wildcard is unavoidable because `DomainEvent` is `#[non_exhaustive]`.
         // What makes it a decision rather than an oversight is the `WITHHELD`
         // row, which no Rust code reads and which
-        // `scripts/check_specification_conformance.py` compares against the
+        // the specification conformance check compares against the
         // catalog. Both halves are asserted here for that reason.
         let event = DomainEvent::ContextDemandPlanned(ContextDemandPlanned {
             context_demand_id: ContextDemandId::generate(),

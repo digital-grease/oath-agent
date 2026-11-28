@@ -29,8 +29,8 @@ use oath_inference::contract::{InferenceOutputItem, InferenceResult, ToolCall};
 /// Tool names that carry harness semantics.
 ///
 /// **The design owns this table.** It is reproduced here as data rather than as
-/// a `match` arm so that `scripts/check_specification_conformance.py` can
-/// compare the two, and so that adding a sixth entry is visibly a change to a
+/// a `match` arm so that the specification conformance check
+/// can compare the two, and so that adding a sixth entry is visibly a change to a
 /// specification rather than a line of code someone slipped in.
 ///
 /// Every other tool name is an ordinary [`HarnessAction::DirectToolCall`]; so in

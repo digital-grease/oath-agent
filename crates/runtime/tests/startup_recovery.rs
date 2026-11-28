@@ -492,10 +492,7 @@ fn a_command_that_finds_nothing_records_nothing_and_a_daemon_records_every_start
         completed.causation_id,
         lab.recovery_started().last().copied()
     );
-    assert_eq!(
-        completed.principal_id, None,
-        "no principal at start"
-    );
+    assert_eq!(completed.principal_id, None, "no principal at start");
     match completed.payload {
         DomainEvent::RecoveryCompleted(done) => {
             assert_eq!(done.counts, oath_core::event::RecoveryCounts::default());
@@ -1329,10 +1326,7 @@ fn grants_past_their_time_or_bound_are_marked_at_start_and_an_interrupted_tasks_
         .pop()
         .unwrap();
     assert_eq!(marked.event_type.as_str(), "capability.grant.invalidated");
-    assert_eq!(
-        marked.principal_id, None,
-        "no principal at start"
-    );
+    assert_eq!(marked.principal_id, None, "no principal at start");
     assert_eq!(marked.causation_id, lab.recovery_started().last().copied());
     match marked.payload {
         DomainEvent::CapabilityGrantInvalidated(invalid) => {

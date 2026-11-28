@@ -233,9 +233,7 @@ just check                      # everything CI runs, the feature-gated suites a
 ```
 
 The sandbox's tests need bubblewrap and the Python tests need `uv`; without
-them those tests fail rather than skip. [`AGENTS.md`](AGENTS.md) says how
-to work in this repository: where each part lives, the rules every change
-keeps, and the commands.
+them those tests fail rather than skip.
 
 ## Licence
 

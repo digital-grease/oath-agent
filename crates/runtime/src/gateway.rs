@@ -2402,8 +2402,7 @@ async fn stop(entry: Entry) {
 /// An integration's OAuth session as its transport's credential supply:
 /// read only while the `IntegrationSession` holds `secrets.use`, renewed
 /// once when the server refuses it, and a refusal nothing cures surfaced as
-/// needing a sign-in. The design holds such a call; until then it fails
-/// definitively.
+/// needing a sign-in, for which the call is held until the person signs in.
 struct OAuthSupply {
     session: crate::mcp_sign_in::McpSession,
     db: Arc<Database>,

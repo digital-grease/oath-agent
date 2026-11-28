@@ -11,7 +11,7 @@
       "minimum": 0
     },
     "cursor": {
-      "description": "The client's new position, for durable events only.\n\nOmitted rather than sent as null: makes *presence* the way a client tells a\nreplayable frame from a live delta, and a key that is always there with a\nnull in it is not presence.",
+      "description": "The client's new position, for durable events only.\n\nOmitted rather than sent as null: makes *presence* the way a client\ntells a replayable frame from a live delta, and a key that is always\nthere with a null in it is not presence.",
       "anyOf": [
         {
           "$ref": "#/$defs/EventCursor"
@@ -22,11 +22,11 @@
       ]
     },
     "event": {
-      "description": "The public event name.\n\nA reviewed vocabulary, and an open one. Makes the exposed set a versioned\ncontract on the sending side, so the generated schema carries the names this\nbuild may emit as `x-known-event-names` metadata and narrowing that set is a\nprotocol major.\n\nIt is not a closed enumeration, because promotion is additive: a newer\nserver sends names an older client has never heard of. A name this build has\nnot been taught is kept rather than rejected, so an additive server change\ndoes not break an older client.",
+      "description": "The public event name.\n\nA reviewed vocabulary, and an open one. Makes the exposed set a versioned\ncontract on the sending side, so the generated schema carries the names\nthis build may emit as `x-known-event-names` metadata and narrowing that\nset is a protocol major.\n\nIt is not a closed enumeration, because promotion is additive: a newer\nserver sends names an older client has never heard of. A name this build\nhas not been taught is kept rather than rejected, so an additive server\nchange does not break an older client.",
       "$ref": "#/$defs/PublicEvent"
     },
     "session_id": {
-      "description": "Which session the event concerns, when it concerns one.\n\nOmitted rather than null, for the reason above and because is about a frame\nthat *carries no session*.",
+      "description": "Which session the event concerns, when it concerns one.\n\nOmitted rather than null, for the reason above and because is about a\nframe that *carries no session*.",
       "anyOf": [
         {
           "$ref": "#/$defs/SessionId"
@@ -37,7 +37,7 @@
       ]
     },
     "turn_id": {
-      "description": "Which turn it belongs to, when it belongs to one.\n\nLists UI grouping first among what turns are for, and a client cannot group\nby something it is not told.",
+      "description": "Which turn it belongs to, when it belongs to one.\n\nLists UI grouping first among what turns are for, and a client cannot\ngroup by something it is not told.",
       "anyOf": [
         {
           "$ref": "#/$defs/TurnId"
@@ -48,7 +48,7 @@
       ]
     },
     "agent_id": {
-      "description": "Which agent's work it records, when it records one's, so a client can tell\nthe agent its person talks to from the children it delegates. An agent's\nidentity is already on the wire in the bodies that name one.",
+      "description": "Which agent's work it records, when it records one's, so a client can\ntell the agent its person talks to from the children it delegates. An\nagent's identity is already on the wire in the bodies that name one.",
       "anyOf": [
         {
           "$ref": "#/$defs/AgentId"
@@ -59,7 +59,7 @@
       ]
     },
     "recorded_at": {
-      "description": "When the host committed the event.\n\nThe commit time rather than the source time (has both): what a client can\norder and display is when the host recorded it.",
+      "description": "When the host committed the event.\n\nThe commit time rather than the source time (has both): what a client\ncan order and display is when the host recorded it.",
       "anyOf": [
         {
           "$ref": "#/$defs/Timestamp"
@@ -85,7 +85,7 @@
       "pattern": "^[a-z0-9]+_.+$"
     },
     "PublicEvent": {
-      "description": "A public event name.\n\nThis vocabulary is OPEN. `x-known-event-names` lists the names this server\nbuild may emit. A newer build may emit a name that is not in that list,\nbecause promoting an event from withheld to exposed is an additive change. A\nclient MUST accept a name it does not recognise and MUST NOT treat one as a\nprotocol error. Narrowing the set is the breaking direction and is a\nprotocol major.",
+      "description": "A public event name.\n\nThis vocabulary is OPEN. `x-known-event-names` lists the names this server build may emit. A newer build may emit a name that is not in that list, because promoting an event from withheld to exposed is an additive change. A client MUST accept a name it does not recognise and MUST NOT treat one as a protocol error. Narrowing the set is the breaking direction and is a protocol major.",
       "type": "string",
       "x-known-event-names": [
         "session.created",

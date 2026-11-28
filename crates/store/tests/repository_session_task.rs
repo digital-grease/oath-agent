@@ -980,10 +980,7 @@ fn a_turn_round_trips_every_field() {
     );
     assert_eq!(stored.root_agent_id, b.agent_id);
     assert_eq!(stored.status, TurnStatus::Failed);
-    assert_eq!(
-        stored.trigger_event_id, trigger_event_id,
-        "what caused it"
-    );
+    assert_eq!(stored.trigger_event_id, trigger_event_id, "what caused it");
     assert_eq!(stored.started_at, started_at);
     assert_eq!(stored.completed_at, Some(completed_at));
     assert_ne!(

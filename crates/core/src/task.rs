@@ -1354,10 +1354,7 @@ mod tests {
             if bookkeeping.contains(&key.as_str()) {
                 continue;
             }
-            assert!(
-                named.contains(key),
-                "TaskState.{key} has no TaskStateField"
-            );
+            assert!(named.contains(key), "TaskState.{key} has no TaskStateField");
         }
         assert_eq!(TaskStateField::all().len(), 11);
     }
@@ -1368,10 +1365,6 @@ mod tests {
             let json = serde_json::to_string(status).unwrap();
             assert_eq!(&serde_json::from_str::<TaskStatus>(&json).unwrap(), status);
         }
-        assert_eq!(
-            TaskStatus::all().len(),
-            9,
-            "this list is closed"
-        );
+        assert_eq!(TaskStatus::all().len(), 9, "this list is closed");
     }
 }

@@ -1070,8 +1070,7 @@ fn manifests_of(
 // handed item, never a whole integration, the catalog or a network or secret of
 // its own; and it is compiled with its handed skill and no catalog.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_child_reaches_exactly_what_it_was_handed_and_never_a_mounting_server_or_a_launch()
- {
+async fn a_child_reaches_exactly_what_it_was_handed_and_never_a_mounting_server_or_a_launch() {
     use crate::extension_network::{
         Lab, NETWORKED, answering, asked_for, call, search, select, text,
     };

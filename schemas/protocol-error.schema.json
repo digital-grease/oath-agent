@@ -50,7 +50,7 @@
           "const": "CONFLICT"
         },
         {
-          "description": "The connecting client is not permitted.\n\nLocal sockets rely on OS user permissions and peer identity; this is what a\nfailure of that check looks like on the wire.",
+          "description": "The connecting client is not permitted.\n\nLocal sockets rely on OS user permissions and peer identity; this is\nwhat a failure of that check looks like on the wire.",
           "type": "string",
           "const": "UNAUTHORIZED_CLIENT"
         },

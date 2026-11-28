@@ -4,7 +4,7 @@
   "description": "Every command name the protocol defines.",
   "oneOf": [
     {
-      "description": "Negotiate versions and capabilities. Always first on a connection.\n\n**Provisional name.** The design requires that \"every connection negotiates\nprotocol major, protocol minor, client capabilities, server capabilities\",\nbut names no method for it; list begins at `session.create`.\n`connection.hello` was chosen to match `family.verb` shape. Because a rename\nis a breaking protocol change, this should be settled by amending rather\nthan left to drift.",
+      "description": "Negotiate versions and capabilities. Always first on a connection.\n\n**Provisional name.** The design requires that \"every connection\nnegotiates protocol major, protocol minor, client capabilities, server\ncapabilities\", but names no method for it; list begins at\n`session.create`. `connection.hello` was chosen to match `family.verb`\nshape. Because a rename is a breaking protocol change, this should be\nsettled by amending rather than left to drift.",
       "type": "string",
       "const": "connection.hello"
     },
@@ -49,7 +49,7 @@
       "const": "session.cancel"
     },
     {
-      "description": "Branch a session from its latest checkpoint: a new session whose history is\nthe parent's up to the cut and then its own.",
+      "description": "Branch a session from its latest checkpoint: a new session whose\nhistory is the parent's up to the cut and then its own.",
       "type": "string",
       "const": "session.fork"
     },
@@ -64,17 +64,17 @@
       "const": "session.unarchive"
     },
     {
-      "description": "Delete a session and everything it held, leaving a tombstone: the person's\nact, irreversible. Without `confirm` it is a preview, which removes nothing.",
+      "description": "Delete a session and everything it held, leaving a tombstone: the\nperson's act, irreversible. Without `confirm` it is a preview, which\nremoves nothing.",
       "type": "string",
       "const": "session.delete"
     },
     {
-      "description": "A session's history as undo sees it: its turns, its own and those it\ninherited, what each changed and whether undo still reaches it, its\nrestores, and the session that continues it when a restore archived it. A\nread, of an identified connection's. Declared and served from its eleventh.",
+      "description": "A session's history as undo sees it: its turns, its own and those it\ninherited, what each changed and whether undo still reaches it, its\nrestores, and the session that continues it when a restore archived\nit. A read, of an identified connection's. Declared and served from its\neleventh.",
       "type": "string",
       "const": "session.restore_points"
     },
     {
-      "description": "Undo a turn of a session, every turn since a chosen one, or an undo: without\na plan's digest a preview that changes nothing, with one the restore of that\nplan, the folder put back and the conversation continued in a fork. The\nperson's act on authority. Declared and served from its eleventh.",
+      "description": "Undo a turn of a session, every turn since a chosen one, or an undo:\nwithout a plan's digest a preview that changes nothing, with one the\nrestore of that plan, the folder put back and the conversation\ncontinued in a fork. The person's act on authority. Declared and served\nfrom its eleventh.",
       "type": "string",
       "const": "session.undo"
     },
@@ -94,7 +94,7 @@
       "const": "session.unpin_route"
     },
     {
-      "description": "Set the reasoning level a session's turns prefer, or return it to the host's\ndefault: the person's act.",
+      "description": "Set the reasoning level a session's turns prefer, or return it to\nthe host's default: the person's act.",
       "type": "string",
       "const": "session.set_reasoning"
     },
@@ -104,7 +104,7 @@
       "const": "approval.resolve"
     },
     {
-      "description": "Answer a question a session's root agent put to its person: the session's\nown principal's act, which grants nothing.",
+      "description": "Answer a question a session's root agent put to its person: the\nsession's own principal's act, which grants nothing.",
       "type": "string",
       "const": "question.answer"
     },
@@ -154,12 +154,12 @@
       "const": "extension.disable"
     },
     {
-      "description": "Read a remote agent's card again and record it: the person's act, so they\nsee the card before enabling it.",
+      "description": "Read a remote agent's card again and record it: the person's act, so\nthey see the card before enabling it.",
       "type": "string",
       "const": "extension.fetch_card"
     },
     {
-      "description": "Fetch an artifact's metadata and a bounded view of its content: one a\nsession the connection has attached names, any other answered as one the\nhost does not hold.",
+      "description": "Fetch an artifact's metadata and a bounded view of its content: one a\nsession the connection has attached names, any other answered as one\nthe host does not hold.",
       "type": "string",
       "const": "artifact.get"
     },
@@ -224,7 +224,7 @@
       "const": "policy.explain"
     },
     {
-      "description": "The person's standing rules, each with where it came from and whether it is\nwithdrawn. A read, of an identified connection's, a person seeing their own.\nDeclared, served from its eleventh.",
+      "description": "The person's standing rules, each with where it came from and\nwhether it is withdrawn. A read, of an identified connection's, a person\nseeing their own. Declared, served from its eleventh.",
       "type": "string",
       "const": "policy.rules"
     },
@@ -249,67 +249,67 @@
       "const": "grant.revoke"
     },
     {
-      "description": "The live grants, each with where it came from: an answer, a file or the\ndefault set. A read, of an identified connection's. Declared, served from\nits eleventh.",
+      "description": "The live grants, each with where it came from: an answer, a file or\nthe default set. A read, of an identified connection's. Declared, served\nfrom its eleventh.",
       "type": "string",
       "const": "grant.list"
     },
     {
-      "description": "Settle an operation whose outcome is `UNKNOWN` as having happened or not:\nthe person's act.",
+      "description": "Settle an operation whose outcome is `UNKNOWN` as having happened or\nnot: the person's act.",
       "type": "string",
       "const": "operation.resolve"
     },
     {
-      "description": "Say that this client put a pending approval in front of its person, which\nrecords `approval.presented` and changes nothing about the question.",
+      "description": "Say that this client put a pending approval in front of its person,\nwhich records `approval.presented` and changes nothing about the\nquestion.",
       "type": "string",
       "const": "approval.present"
     },
     {
-      "description": "Offer the MCP servers a person's editor configured for a session, in place\nof any it offered before.",
+      "description": "Offer the MCP servers a person's editor configured for a session, in\nplace of any it offered before.",
       "type": "string",
       "const": "session.offer_servers"
     },
     {
-      "description": "The models the host has recorded and routes to, by the names a pin names\nthem.",
+      "description": "The models the host has recorded and routes to, by the names a pin\nnames them.",
       "type": "string",
       "const": "model.list"
     },
     {
-      "description": "Restart a session's Python kernel, saving its namespace first, or setting it\naside when the person asks for a clean one: the session's person's act.\nDeclared, and served from its fourth.",
+      "description": "Restart a session's Python kernel, saving its namespace first, or\nsetting it aside when the person asks for a clean one: the session's\nperson's act. Declared, and served from its fourth.",
       "type": "string",
       "const": "kernel.restart"
     },
     {
-      "description": "Start the person's sign-in to a remote MCP server for a call that waits on\nit, or join the one in flight: the host listens on `127.0.0.1` for the one\ncallback and answers with the address the person opens and what consent\nshows; it opens nothing itself. The person's act.",
+      "description": "Start the person's sign-in to a remote MCP server for a call that\nwaits on it, or join the one in flight: the host listens on\n`127.0.0.1` for the one callback and answers with the address the\nperson opens and what consent shows; it opens nothing itself. The\nperson's act.",
       "type": "string",
       "const": "integration.sign_in"
     },
     {
-      "description": "Decline to sign in to a remote MCP server: each call waiting on it fails\ndefinitely, and its turn goes on. The person's act.",
+      "description": "Decline to sign in to a remote MCP server: each call waiting on it\nfails definitely, and its turn goes on. The person's act.",
       "type": "string",
       "const": "integration.sign_in.decline"
     },
     {
-      "description": "Accept a project instruction file an agent of this host may have changed, at\nthe digest of the content the person was shown, so it is followed again. One\nfile, its path and digest both required: a digest that is not the content\nshown, or not the file's content now, is refused. The person's act on\nauthority.",
+      "description": "Accept a project instruction file an agent of this host may have\nchanged, at the digest of the content the person was shown, so it is\nfollowed again. One file, its path and digest both required: a digest\nthat is not the content shown, or not the file's content now, is\nrefused. The person's act on authority.",
       "type": "string",
       "const": "instructions.accept"
     },
     {
-      "description": "Read one of a folder's instruction files as the host read it, before a\nperson accepts it: its content as read, the characters it holds no person\ncan see, and the content last accepted, to show the difference. A read, of\nan identified connection's.",
+      "description": "Read one of a folder's instruction files as the host read it, before\na person accepts it: its content as read, the characters it holds no\nperson can see, and the content last accepted, to show the difference. A\nread, of an identified connection's.",
       "type": "string",
       "const": "instructions.show"
     },
     {
-      "description": "Read one of the person's approvals whole: the question as the snapshot shows\nit, and everything its call sends, which a question bounds. A read.",
+      "description": "Read one of the person's approvals whole: the question as the\nsnapshot shows it, and everything its call sends, which a question\nbounds. A read.",
       "type": "string",
       "const": "approval.inspect"
     },
     {
-      "description": "Accept an MCP integration's held-back tools, changed or listed since a\nperson accepted its tools, at the digest the person was shown: one tool's\ndefinition's, or the digest of every one held back. Refused when what was\nshown changed since. The person's act on authority.",
+      "description": "Accept an MCP integration's held-back tools, changed or listed since\na person accepted its tools, at the digest the person was shown: one\ntool's definition's, or the digest of every one held back. Refused when\nwhat was shown changed since. The person's act on authority.",
       "type": "string",
       "const": "integration.tools.accept"
     },
     {
-      "description": "Stop the daemon: its running root turns interrupted at their next safe\nboundary, never cancelled, its kernels saved, no sandbox left; answered once\nthe wind-down has begun. An act on the host by the local user, sent only by\nan identified connection whose peer is the daemon's own user. Declared and\nserved from its fifth.",
+      "description": "Stop the daemon: its running root turns interrupted at their next\nsafe boundary, never cancelled, its kernels saved, no sandbox left;\nanswered once the wind-down has begun. An act on the host by the local\nuser, sent only by an identified connection whose peer is the daemon's\nown user. Declared and served from its fifth.",
       "type": "string",
       "const": "daemon.stop"
     }

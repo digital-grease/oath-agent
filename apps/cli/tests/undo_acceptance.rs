@@ -312,8 +312,7 @@ fn planned<'a>(stdout: &'a str, path: &str) -> &'a str {
 // to the archived original is refused naming it; and a redo from the fork puts
 // the turn's work back and brings the original back.
 #[test]
-fn at_the_terminal_a_turns_patch_and_command_are_undone_with_the_conversation_and_redone()
- {
+fn at_the_terminal_a_turns_patch_and_command_are_undone_with_the_conversation_and_redone() {
     let person = Person::new();
     let session = person.session(&[]);
     person.prompt(
@@ -583,8 +582,7 @@ fn through_the_daemon_an_undo_is_refused_while_a_turn_of_the_session_waits() {
 // the command's reach beyond the folder cannot be undone and that the archive
 // ends the background process; made, the archive ends it.
 #[test]
-fn through_the_daemon_what_cannot_be_undone_and_what_the_archive_ends_are_shown_first()
-{
+fn through_the_daemon_what_cannot_be_undone_and_what_the_archive_ends_are_shown_first() {
     let person = Person::new();
     let script = person.script(&[
         call(

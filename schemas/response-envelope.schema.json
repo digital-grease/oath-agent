@@ -18,7 +18,7 @@
       "description": "The result, when the command succeeded."
     },
     "error": {
-      "description": "The error, when it did not. Exactly one of `result` and `error` is set.\n\nOmitted rather than sent as null, because shows a response carrying one or\nthe other and the struct's own promise is that exactly one is set.",
+      "description": "The error, when it did not. Exactly one of `result` and `error` is set.\n\nOmitted rather than sent as null, because shows a response carrying one\nor the other and the struct's own promise is that exactly one is set.",
       "anyOf": [
         {
           "$ref": "#/$defs/ProtocolError"
@@ -84,7 +84,7 @@
           "const": "CONFLICT"
         },
         {
-          "description": "The connecting client is not permitted.\n\nLocal sockets rely on OS user permissions and peer identity; this is what a\nfailure of that check looks like on the wire.",
+          "description": "The connecting client is not permitted.\n\nLocal sockets rely on OS user permissions and peer identity; this is\nwhat a failure of that check looks like on the wire.",
           "type": "string",
           "const": "UNAUTHORIZED_CLIENT"
         },

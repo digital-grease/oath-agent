@@ -730,8 +730,7 @@ fn the_process(lab: &Lab, session_id: SessionId) -> ProcessId {
 // the pause's refusals and its children; this is the whole story, kernel
 // included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_paused_session_spends_nothing_keeps_running_what_it_runs_and_resumes_where_it_stopped()
- {
+async fn a_paused_session_spends_nothing_keeps_running_what_it_runs_and_resumes_where_it_stopped() {
     let lab = Lab::new();
     let first = lab.python_host(&[
         python("x = 41"),
@@ -843,7 +842,7 @@ async fn a_paused_session_spends_nothing_keeps_running_what_it_runs_and_resumes_
 // session's archive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_archived_session_holds_nothing_is_hidden_and_inspectable_and_unarchives_to_what_it_was()
- {
+{
     let lab = Lab::new();
     let first = lab.python_host(&[python("x = 7"), released_when(), text("started")]);
     let other = first.create_session("stays open").await.unwrap();

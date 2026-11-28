@@ -49,7 +49,7 @@
       "$ref": "#/$defs/UsageSummary"
     },
     "pending_approvals": {
-      "description": "The session's questions still waiting for an answer, oldest first: what a\nclient answers with `approval.resolve`.",
+      "description": "The session's questions still waiting for an answer, oldest first: what\na client answers with `approval.resolve`.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/PendingApproval"
@@ -57,7 +57,7 @@
       "default": []
     },
     "pending_memory_questions": {
-      "description": "The session's scope questions still waiting for the person, oldest first:\nwhat a client answers with `memory.answer_scope`.",
+      "description": "The session's scope questions still waiting for the person, oldest\nfirst: what a client answers with `memory.answer_scope`.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/PendingMemoryQuestion"
@@ -73,7 +73,7 @@
       "default": []
     },
     "changesets": {
-      "description": "The session's change sets that are `CREATED`, `REVIEWED` or `PUBLISHING`,\noldest first: what a client inspects, publishes or rejects.",
+      "description": "The session's change sets that are `CREATED`, `REVIEWED` or\n`PUBLISHING`, oldest first: what a client inspects, publishes or\nrejects.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/PendingChangeset"
@@ -81,7 +81,7 @@
       "default": []
     },
     "route": {
-      "description": "The route the root agent holds now, if it holds one: its lease's model and\nprovider, never its deployment.",
+      "description": "The route the root agent holds now, if it holds one: its lease's\nmodel and provider, never its deployment.",
       "anyOf": [
         {
           "$ref": "#/$defs/CurrentRoute"
@@ -105,7 +105,7 @@
       "default": null
     },
     "reasoning": {
-      "description": "The reasoning level the session's next route decision prefers and where it\ncomes; absent where the host has no default and the session no level, and\nfrom a snapshot of a build before it.",
+      "description": "The reasoning level the session's next route decision prefers and\nwhere it comes; absent where the host has no default and the session no\nlevel, and from a snapshot of a build before it.",
       "anyOf": [
         {
           "$ref": "#/$defs/ReasoningSummary"
@@ -116,7 +116,7 @@
       ]
     },
     "unknown_operations": {
-      "description": "The session's operations whose outcome is `UNKNOWN` and that no person has\nresolved, oldest first: what a client settles with `operation.resolve`.",
+      "description": "The session's operations whose outcome is `UNKNOWN` and that no person\nhas resolved, oldest first: what a client settles with\n`operation.resolve`.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/UnknownOperationSummary"
@@ -124,7 +124,7 @@
       "default": []
     },
     "processes": {
-      "description": "The session's processes that have not ended, oldest first: never a command\nline, an environment or a sandbox.",
+      "description": "The session's processes that have not ended, oldest first: never a\ncommand line, an environment or a sandbox.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/RunningProcess"
@@ -132,7 +132,7 @@
       "default": []
     },
     "pending_questions": {
-      "description": "The questions the session's root agent put to its person and that wait for\ntheir answer, oldest first: what a client answers with `question.answer`.",
+      "description": "The questions the session's root agent put to its person and that\nwait for their answer, oldest first: what a client answers with\n`question.answer`.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/PendingQuestion"
@@ -140,35 +140,35 @@
       "default": []
     },
     "pending_sign_ins": {
-      "description": "The calls in the session's waiting turns that wait for their person to sign\nin to a remote MCP server, or to consent to more, oldest first: what a\nclient starts with `integration.sign_in` or declines with\n`integration.sign_in.decline`. Never a token. Additive, and absent when\nnone.",
+      "description": "The calls in the session's waiting turns that wait for their person\nto sign in to a remote MCP server, or to consent to more, oldest\nfirst: what a client starts with `integration.sign_in` or declines\nwith `integration.sign_in.decline`. Never a token. Additive, and absent\nwhen none.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/PendingSignIn"
       }
     },
     "unaccepted_instructions": {
-      "description": "The project instruction files of the session's folder that changed while an\nagent of this host could have written them, and are not followed until a\nperson accepts each at its digest, by path: what a client accepts with\n`instructions.accept`. Only while the folder is trusted, since an untrusted\nfolder's files are not followed at all. Additive, and absent when none.",
+      "description": "The project instruction files of the session's folder that changed\nwhile an agent of this host could have written them, and are not\nfollowed until a person accepts each at its digest, by path: what a\nclient accepts with `instructions.accept`. Only while the folder is\ntrusted, since an untrusted folder's files are not followed at all.\nAdditive, and absent when none.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/UnacceptedInstruction"
       }
     },
     "untrusted_instructions": {
-      "description": "The project instruction files at the root of the session's folder, by name,\n`AGENTS.md` first, while no person trusts the folder: they are there and are\nnot followed, so a client tells its person, and how to trust the folder\n(`oath workspace trust <folder>`), rather than leaving only the model told.\nNever their text, which no untrusted folder's file is read for. Additive,\nand absent when none.",
+      "description": "The project instruction files at the root of the session's folder,\nby name, `AGENTS.md` first, while no person trusts the folder: they\nare there and are not followed, so a client tells its person, and\nhow to trust the folder (`oath workspace trust <folder>`), rather\nthan leaving only the model told. Never their text, which no untrusted\nfolder's file is read for. Additive, and absent when none.",
       "type": "array",
       "items": {
         "type": "string"
       }
     },
     "held_back_tools": {
-      "description": "The tools the session's agents selected that are held back, their server\nhaving changed them since a person accepted them, or listed them after:\noffered to no model and called by none until a person accepts each with\n`integration.tools.accept`. Additive, and absent when none.",
+      "description": "The tools the session's agents selected that are held back, their\nserver having changed them since a person accepted them, or listed\nthem after: offered to no model and called by none until a person\naccepts each with `integration.tools.accept`. Additive, and absent when\nnone.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/HeldBackTool"
       }
     },
     "continued_in": {
-      "description": "For a session a restore archived, the session that continues it: an undo's\nfork, or the original a redo brought back, followed through every completed\nrestore to the first session none archived. Additive, and absent for every\nsession no restore archived, and when a session on the way was deleted.",
+      "description": "For a session a restore archived, the session that continues it:\nan undo's fork, or the original a redo brought back, followed\nthrough every completed restore to the first session none archived.\nAdditive, and absent for every session no restore archived, and when a\nsession on the way was deleted.",
       "anyOf": [
         {
           "$ref": "#/$defs/SessionId"
@@ -219,7 +219,7 @@
           ]
         },
         "forked_at": {
-          "description": "Where in the parent's history it was forked, as a public cursor: its history\nholds the parent's events up to this one. Absent for a session forked from\nnothing.",
+          "description": "Where in the parent's history it was forked, as a public cursor: its\nhistory holds the parent's events up to this one. Absent for a session\nforked from nothing.",
           "anyOf": [
             {
               "$ref": "#/$defs/EventCursor"
@@ -245,21 +245,21 @@
           ]
         },
         "objective": {
-          "description": "What it is for, its objective, which is its title: the person's first prompt\ncut to 200 characters. Additive and absent until the milestone's fills it.",
+          "description": "What it is for, its objective, which is its title: the person's\nfirst prompt cut to 200 characters. Additive and absent until the\nmilestone's fills it.",
           "type": [
             "string",
             "null"
           ]
         },
         "unreadable": {
-          "description": "Why its records could not be read, for a session a listing names without\nstopping the rest. Additive and absent for every session whose records read,\nand on every listing until the milestone's.",
+          "description": "Why its records could not be read, for a session a listing names\nwithout stopping the rest. Additive and absent for every session whose\nrecords read, and on every listing until the milestone's.",
           "type": [
             "string",
             "null"
           ]
         },
         "held": {
-          "description": "The hold its task is under, when a daemon at its start did not continue its\ninterrupted task by itself and nothing has moved it since: why, and how long\nits host was down. The listing, the snapshot's session and `oath status`\nshow it; a person's `session.resume` continues the task. Additive, and\nabsent for every session not held.",
+          "description": "The hold its task is under, when a daemon at its start did not\ncontinue its interrupted task by itself and nothing has moved it\nsince: why, and how long its host was down. The listing, the snapshot's\nsession and `oath status` show it; a person's `session.resume` continues\nthe task. Additive, and absent for every session not held.",
           "anyOf": [
             {
               "$ref": "#/$defs/HeldTask"
@@ -370,7 +370,7 @@
           "minimum": 0
         },
         "backup_taken_at": {
-          "description": "When the backup the store was restored from was taken, for a task held\n`RESTORED`. Additive, and absent for every other hold.",
+          "description": "When the backup the store was restored from was taken, for a task\nheld `RESTORED`. Additive, and absent for every other hold.",
           "anyOf": [
             {
               "$ref": "#/$defs/Timestamp"
@@ -412,7 +412,7 @@
           "const": "INTERRUPTED_REPEATEDLY"
         },
         {
-          "description": "Its interrupted turn began before the store was restored from a backup.",
+          "description": "Its interrupted turn began before the store was restored from a\nbackup.",
           "type": "string",
           "const": "RESTORED"
         }
@@ -461,7 +461,7 @@
           "$ref": "#/$defs/Timestamp"
         },
         "taints": {
-          "description": "Its taints, by kind: it read private data, and each of its sends outward is\nasked about. Never cleared within its task. Additive, and absent when none.",
+          "description": "Its taints, by kind: it read private data, and each of its sends\noutward is asked about. Never cleared within its task. Additive, and\nabsent when none.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/TaskTaintSummary"
@@ -802,7 +802,7 @@
           "$ref": "#/$defs/ApprovalRequestId"
         },
         "operation_id": {
-          "description": "The operation it stalls, when it stalls one, as `approval.requested` names\nit, so a client that attaches after the question was raised can show it\nbeside the tool call it is about.",
+          "description": "The operation it stalls, when it stalls one, as `approval.requested`\nnames it, so a client that attaches after the question was raised can\nshow it beside the tool call it is about.",
           "anyOf": [
             {
               "$ref": "#/$defs/OperationId"
@@ -848,7 +848,7 @@
           ]
         },
         "extension": {
-          "description": "The integration or executable skill whose call asked, by its identity, so a\nperson sees what is asking and at which version. Absent for every other\nrequest.",
+          "description": "The integration or executable skill whose call asked, by its identity,\nso a person sees what is asking and at which version. Absent for every\nother request.",
           "anyOf": [
             {
               "$ref": "#/$defs/ApprovalExtension"
@@ -859,7 +859,7 @@
           ]
         },
         "taint": {
-          "description": "The taint it is asked for, when the built-in taint rule asked it: its task\nread private data, named here with its source, and it is answered once, for\nits task, or denied. Absent for every other request.",
+          "description": "The taint it is asked for, when the built-in taint rule asked it:\nits task read private data, named here with its source, and it is\nanswered once, for its task, or denied. Absent for every other request.",
           "anyOf": [
             {
               "$ref": "#/$defs/TaskTaintSummary"
@@ -870,7 +870,7 @@
           ]
         },
         "arguments": {
-          "description": "What the call it stalls sends: the arguments its `tool.call.requested`\nrecorded, joined by its operation, so a person answers what will actually be\nsent and not a tool's name alone. Joined wherever a snapshot or an\n`approval.requested` frame is projected ([`Self::with_arguments`],\n[`crate::event_body::join_arguments`]); absent for a request that stalls no\noperation, and for one whose call the ledger does not hold.",
+          "description": "What the call it stalls sends: the arguments its\n`tool.call.requested` recorded, joined by its operation, so a person\nanswers what will actually be sent and not a tool's name alone. Joined\nwherever a snapshot or an `approval.requested` frame is projected\n([`Self::with_arguments`], [`crate::event_body::join_arguments`]);\nabsent for a request that stalls no operation, and for one whose call\nthe ledger does not hold.",
           "anyOf": [
             {
               "$ref": "#/$defs/ApprovalArguments"
@@ -881,7 +881,7 @@
           ]
         },
         "reach": {
-          "description": "What each answer the host would take reaches, before it is chosen: the grant\nor the standing rule it would make, read from what the host would mint, one\nentry for each answer [`Self::offers`], in the order deny, once, task,\nsession, policy ([`Self::with_reach`]). Additive: empty, so absent, where\nthe host could not read what a standing rule would apply to, and from a\nhost. A client offers its person no answer whose reach it was not given,\n`deny` alone excepted, which makes nothing.",
+          "description": "What each answer the host would take reaches, before it is chosen:\nthe grant or the standing rule it would make, read from what the\nhost would mint, one entry for each answer [`Self::offers`], in the\norder deny, once, task, session, policy ([`Self::with_reach`]).\nAdditive: empty, so absent, where the host could not read what a\nstanding rule would apply to, and from a host. A client offers its\nperson no answer whose reach it was not given, `deny` alone excepted,\nwhich makes nothing.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ApprovalReach"
@@ -954,7 +954,7 @@
           "type": "string"
         },
         "version": {
-          "description": "Its version: for an executable skill, the installed one, which is what runs.",
+          "description": "Its version: for an executable skill, the installed one, which is what\nruns.",
           "type": "string"
         },
         "digest": {
@@ -997,7 +997,7 @@
       ]
     },
     "ApprovalArguments": {
-      "description": "A call's arguments as a question shows them: the text when the call recorded\nthem inline, and otherwise the artifact they are in with its bounded\npreview, as `tool.call.requested`'s frame carries them.",
+      "description": "A call's arguments as a question shows them: the text when the call\nrecorded them inline, and otherwise the artifact they are in with its\nbounded preview, as `tool.call.requested`'s frame carries them.",
       "anyOf": [
         {
           "description": "Recorded inline.",
@@ -1361,7 +1361,7 @@
       ]
     },
     "CurrentRoute": {
-      "description": "The route an agent holds, as a person is shown it: its model's configured\nname and its provider, with no deployment's identity.",
+      "description": "The route an agent holds, as a person is shown it: its model's\nconfigured name and its provider, with no deployment's identity.",
       "type": "object",
       "properties": {
         "model": {
@@ -1712,7 +1712,7 @@
       "pattern": "^question_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "PendingSignIn": {
-      "description": "A call waiting for its person to sign in to a remote MCP server, or to\nconsent to more there: the integration, where the host would act as them,\nthe authorization server where it is known before discovery, the scopes a\nsign-in would ask for, and the waiting call. Never a token. A client starts\nthe sign-in with `integration.sign_in` or declines it with\n`integration.sign_in.decline`.",
+      "description": "A call waiting for its person to sign in to a remote MCP server, or to\nconsent to more there: the integration, where the host would act as them, the\nauthorization server where it is known before discovery, the scopes a sign-in\nwould ask for, and the waiting call. Never a token. A client starts the\nsign-in with `integration.sign_in` or declines it with\n`integration.sign_in.decline`.",
       "type": "object",
       "properties": {
         "integration_id": {
@@ -1757,7 +1757,7 @@
           "$ref": "#/$defs/AgentId"
         },
         "turn_id": {
-          "description": "The turn that waits: what a client that learned of the wait from a snapshot,\nand not from its `turn.waiting`, withdraws its question by when that turn\ngoes on or ends.",
+          "description": "The turn that waits: what a client that learned of the wait from a\nsnapshot, and not from its `turn.waiting`, withdraws its question\nby when that turn goes on or ends.",
           "$ref": "#/$defs/TurnId"
         },
         "requested_at": {
@@ -1765,7 +1765,7 @@
           "$ref": "#/$defs/Timestamp"
         },
         "from_code": {
-          "description": "Whether the call came from an execution's code, which waits inside its\nexecution with its turn `RUNNING`, rather than from the model, whose turn\nwaits. A client says so as it presents the call. Additive: absent when\nfalse, and from an older host's snapshot.",
+          "description": "Whether the call came from an execution's code, which waits inside\nits execution with its turn `RUNNING`, rather than from the model,\nwhose turn waits. A client says so as it presents the call. Additive:\nabsent when false, and from an older host's snapshot.",
           "type": "boolean"
         }
       },
@@ -1780,7 +1780,7 @@
       ]
     },
     "UnacceptedInstruction": {
-      "description": "A project instruction file of the session's folder that changed while an\nagent of this host could have written it, and is compiled as evidence and\nnot followed until a person accepts it: what `instructions.accept` names.\nNever its text, which the person reads in their folder.",
+      "description": "A project instruction file of the session's folder that changed while\nan agent of this host could have written it, and is compiled as evidence\nand not followed until a person accepts it: what `instructions.accept`\nnames. Never its text, which the person reads in their folder.",
       "type": "object",
       "properties": {
         "folder": {
@@ -1800,7 +1800,7 @@
           "$ref": "#/$defs/Timestamp"
         },
         "invisible": {
-          "description": "The characters it holds that no person can see or that reorder what they\nsee, each once, as code points (`U+202E`), so a person reviewing it before\naccepting is told; absent when it holds none. They are shown escaped\nwherever it is shown, and never reach a model.",
+          "description": "The characters it holds that no person can see or that reorder what\nthey see, each once, as code points (`U+202E`), so a person reviewing\nit before accepting is told; absent when it holds none. They are shown\nescaped wherever it is shown, and never reach a model.",
           "type": "array",
           "items": {
             "type": "string"

@@ -66,6 +66,13 @@ jobs:
           python3 scripts/check_model_catalog.py --self-test
           python3 scripts/check_model_catalog.py
 
+      # Nothing tracked cites the design documents, which are kept outside
+      # the repository.
+      - name: Citations
+        run: |
+          python3 scripts/check_citations.py --self-test
+          python3 scripts/check_citations.py
+
       # The licence and notice texts of every crate compiled into `oath`,
       # which a release's archive carries as THIRD-PARTY-NOTICES.txt: a crate
       # whose texts cannot be found, or whose licence deny.toml does not
@@ -83,7 +90,7 @@ jobs:
       - name: Specification conformance
         run: |
           if [ -d docs ]; then
-            python3 scripts/check_specification_conformance.py
+            python3 docs/tools/check_specification_conformance.py
           else
             echo "docs/ is not in this checkout; skipping the conformance check"
           fi

@@ -443,10 +443,7 @@ async fn a_selected_tool_is_called_once_a_person_answers() {
         .unwrap()
         .unwrap();
     assert_eq!(record.recovery_strategy, RecoveryStrategy::SafeRetry);
-    assert_eq!(
-        record.dispatched_at, None,
-        "a read is never marked"
-    );
+    assert_eq!(record.dispatched_at, None, "a read is never marked");
     let reader = lab.db.reader().unwrap();
     let last = oath_store::repository::inference::latest_manifest_for_session(&reader, session_id)
         .unwrap()

@@ -604,11 +604,7 @@ fn a_file_past_the_file_bound_is_never_kept() {
             .contains(&manifest::hash_bytes(&[2u8; 1025]))
             .unwrap()
     );
-    assert_eq!(
-        scan.coverage,
-        RestoreCoverage::Whole,
-        "the exception"
-    );
+    assert_eq!(scan.coverage, RestoreCoverage::Whole, "the exception");
 }
 
 // A folder of more kept entries than the walk judges is partial at every scan,

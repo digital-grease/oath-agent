@@ -1108,7 +1108,7 @@
       "type": "object",
       "properties": {
         "principal_id": {
-          "description": "Whose authority the session exercises.\n\nOptional because a client connecting over a local socket has no principal id\nbefore it has one, makes local identity an OS question rather than something\na client asserts. Omitting it asks the host to mint one; naming one asks for\na principal that must already exist. A named principal is never created on\ndemand: a caller able to name a principal into existence could pick the\nsubject its work runs under, which is authority arriving from a request\nrather than from a grant.",
+          "description": "Whose authority the session exercises.\n\nOptional because a client connecting over a local socket has no\nprincipal id before it has one, makes local identity an OS question\nrather than something a client asserts. Omitting it asks the host to\nmint one; naming one asks for a principal that must already exist. A\nnamed principal is never created on demand: a caller able to name a\nprincipal into existence could pick the subject its work runs under,\nwhich is authority arriving from a request rather than from a grant.",
           "anyOf": [
             {
               "$ref": "#/$defs/PrincipalId"
@@ -1123,7 +1123,7 @@
           "type": "string"
         },
         "workspace": {
-          "description": "The folder the session works in, an absolute path; the host's own when\nabsent. Naming one is an act of the connection's identified principal, since\nthe session's agent is granted its files; a folder that holds the host's\ndata or configuration is refused.",
+          "description": "The folder the session works in, an absolute path; the host's own\nwhen absent. Naming one is an act of the connection's identified\nprincipal, since the session's agent is granted its files; a folder that\nholds the host's data or configuration is refused.",
           "type": [
             "string",
             "null"
@@ -1164,18 +1164,18 @@
           "minimum": 0
         },
         "workspace": {
-          "description": "Restrict to the sessions working in this folder, an absolute path. A folder\nno session has worked in lists none.",
+          "description": "Restrict to the sessions working in this folder, an absolute path. A\nfolder no session has worked in lists none.",
           "type": [
             "string",
             "null"
           ]
         },
         "open": {
-          "description": "Only the sessions that can still take a turn, chosen before the limit\napplies, as an editor lists them. Absent or false: every session, ended ones\nincluded.",
+          "description": "Only the sessions that can still take a turn, chosen before the limit\napplies, as an editor lists them. Absent or false: every session, ended\nones included.",
           "type": "boolean"
         },
         "archived": {
-          "description": "Archived sessions as well. Absent or false: a person's listing hides them.\nNever with `open`, since an archived session takes no turn.",
+          "description": "Archived sessions as well. Absent or false: a person's listing hides\nthem. Never with `open`, since an archived session takes no turn.",
           "type": "boolean"
         }
       }
@@ -1240,14 +1240,14 @@
           "type": "string"
         },
         "attachments": {
-          "description": "What the person's editor attached, each stored and named by the message's\nevent.",
+          "description": "What the person's editor attached, each stored and named by the\nmessage's event.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/PromptAttachment"
           }
         },
         "integration_prompt": {
-          "description": "The MCP prompt the person invokes with it, their words in `text` being none\nor a few of their own: the person's act, refused for a connection that is\nnot the session's person. The host gets the prompt before it records the\nmessage, and a refused one records nothing.",
+          "description": "The MCP prompt the person invokes with it, their words in `text`\nbeing none or a few of their own: the person's act, refused for a\nconnection that is not the session's person. The host gets the prompt\nbefore it records the message, and a refused one records nothing.",
           "anyOf": [
             {
               "$ref": "#/$defs/IntegrationPromptRequest"
@@ -1289,7 +1289,7 @@
       ]
     },
     "IntegrationPromptRequest": {
-      "description": "An MCP prompt a person invokes: the integration by its configured name, the\nprompt by its server's name for it, and the arguments the person gave, each\na string, at most sixteen of 4,000 characters.",
+      "description": "An MCP prompt a person invokes: the integration by its configured name, the\nprompt by its server's name for it, and the arguments the person gave, each a\nstring, at most sixteen of 4,000 characters.",
       "type": "object",
       "properties": {
         "integration": {
@@ -1373,7 +1373,7 @@
       ]
     },
     "SessionUnarchiveParams": {
-      "description": "Parameters for [`Method::SessionUnarchive`].\n\nThe person's act: the session returns to the status it was archived from,\nand nothing the archive ended is restarted.",
+      "description": "Parameters for [`Method::SessionUnarchive`].\n\nThe person's act: the session returns to the status it was archived\nfrom, and nothing the archive ended is restarted.",
       "type": "object",
       "properties": {
         "session_id": {
@@ -1399,7 +1399,7 @@
       ]
     },
     "SessionDeleteParams": {
-      "description": "Parameters for [`Method::SessionDelete`].\n\nThe person's act, irreversible: deletes the session's events, records,\nkernel saves, checkpoints, working memory and evaluation copies; an artifact\nonly it references is removed, and a memory it was all the evidence of is\nforgotten, its identity kept, while any other memory loses its evidence.\nWhat is left is a tombstone naming the session, who deleted it and when. Its\nfolder and any change it published are never touched. Refused while a turn\nof it runs or waits, a process of it runs, an effect of it is in flight, or\na session forked from it exists. Without `confirm`, nothing is removed and\nthe result says what would be.",
+      "description": "Parameters for [`Method::SessionDelete`].\n\nThe person's act, irreversible: deletes the session's events, records,\nkernel saves, checkpoints, working memory and evaluation copies; an\nartifact only it references is removed, and a memory it was all the\nevidence of is forgotten, its identity kept, while any other memory loses\nits evidence. What is left is a tombstone naming the session, who deleted it\nand when. Its folder and any change it published are never touched. Refused\nwhile a turn of it runs or waits, a process of it runs, an effect of it is\nin flight, or a session forked from it exists. Without `confirm`, nothing is\nremoved and the result says what would be.",
       "type": "object",
       "properties": {
         "session_id": {
@@ -1551,7 +1551,7 @@
       "pattern": "^task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "ArtifactGetParams": {
-      "description": "Parameters for [`Method::ArtifactGet`].\n\nNamed by its identity alone, and answered only while a session the\nconnection has attached names it: an event of the session's, through its\nlineage to each ancestor's cut, or a change set its agents made. Any other,\nand a working-memory note's words, are `NOT_FOUND`, as an artifact the host\ndoes not hold is.",
+      "description": "Parameters for [`Method::ArtifactGet`].\n\nNamed by its identity alone, and answered only while a session the\nconnection has attached names it: an event of the session's, through\nits lineage to each ancestor's cut, or a change set its agents made.\nAny other, and a working-memory note's words, are `NOT_FOUND`, as an\nartifact the host does not hold is.",
       "type": "object",
       "properties": {
         "artifact_id": {
@@ -1559,7 +1559,7 @@
           "$ref": "#/$defs/ArtifactId"
         },
         "line_range": {
-          "description": "A one-based inclusive line range, for text artifacts.\n\nBulk content is never returned whole by default; a client asks for the part\nit will show.",
+          "description": "A one-based inclusive line range, for text artifacts.\n\nBulk content is never returned whole by default; a client asks for the\npart it will show.",
           "type": [
             "array",
             "null"
@@ -1580,7 +1580,7 @@
           "maxItems": 2
         },
         "byte_range": {
-          "description": "A slice of the artifact's bytes, for any artifact, an image a display holds\namong them. Answered in [`ArtifactGetResult::bytes`], base64, at most\n[`ArtifactBytes::MAX_LENGTH`] bytes a call however long a slice is asked\nfor. Absent from what an older client sends, and asked for alone: a request\nnaming a line range too is refused.",
+          "description": "A slice of the artifact's bytes, for any artifact, an image a\ndisplay holds among them. Answered in [`ArtifactGetResult::bytes`],\nbase64, at most [`ArtifactBytes::MAX_LENGTH`] bytes a call however long\na slice is asked for. Absent from what an older client sends, and asked\nfor alone: a request naming a line range too is refused.",
           "anyOf": [
             {
               "$ref": "#/$defs/ByteRange"
@@ -1936,7 +1936,7 @@
       "pattern": "^operation_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "OperationResolution": {
-      "description": "A person's settlement of an operation whose outcome was unknown, as the wire\ndescribes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
+      "description": "A person's settlement of an operation whose outcome was unknown, as the\nwire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`].",
       "oneOf": [
         {
           "description": "The person says the effect happened.",
@@ -1985,7 +1985,7 @@
       ]
     },
     "EditorServer": {
-      "description": "An MCP server a person's editor configured, as ACP's `session/new` passes\nit.",
+      "description": "An MCP server a person's editor configured, as ACP's `session/new`\npasses it.",
       "oneOf": [
         {
           "description": "A local server, by its absolute program. It is given no environment,\nso one with any is refused.",
@@ -2082,7 +2082,7 @@
       "type": "object"
     },
     "ConfigInspectParams": {
-      "description": "Parameters for [`Method::ConfigInspect`]: none, so every client asks alike.",
+      "description": "Parameters for [`Method::ConfigInspect`]: none, so every client asks\nalike.",
       "type": "object"
     },
     "SessionCloseParams": {
@@ -2694,7 +2694,7 @@
           ]
         },
         "visibility": {
-          "description": "A runtime plugin's visibility of the trace, `METADATA` when absent; refused\nfor any other extension.",
+          "description": "A runtime plugin's visibility of the trace, `METADATA` when absent;\nrefused for any other extension.",
           "anyOf": [
             {
               "$ref": "#/$defs/TraceExport"
@@ -2810,7 +2810,7 @@
       ]
     },
     "InstructionsAcceptParams": {
-      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, the digest of the content `instructions.show` gave.\nRead again through no-follow handles, and refused when `digest` is not the\ncontent the host recorded, which is what was shown, or not the file's\ncontent now. **A breaking change ** (item 9): `path` and `digest` are both\nrequired, so a client can no longer accept every held-back file of a folder\nat once, nor one at a digest it never showed; the host's own clients alone\ncall it.",
+      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, the digest of the content `instructions.show` gave. Read\nagain through no-follow handles, and refused when `digest` is not the content the\nhost recorded, which is what was shown, or not the file's content now. **A\nbreaking change ** (item 9): `path` and `digest` are both required, so a client\ncan no longer accept every held-back file of a folder at once, nor one at a\ndigest it never showed; the host's own clients alone call it.",
       "type": "object",
       "properties": {
         "root": {
@@ -2889,7 +2889,7 @@
       ]
     },
     "DaemonStopParams": {
-      "description": "Parameters for [`Method::DaemonStop`]: none. Who asks is the connection's\nidentified principal, never a field.",
+      "description": "Parameters for [`Method::DaemonStop`]: none. Who asks is the\nconnection's identified principal, never a field.",
       "type": "object"
     }
   }

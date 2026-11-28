@@ -134,7 +134,7 @@ pub fn join_reach(
 /// nothing, which is a different claim from "this build has no projection for
 /// it". Returning `None` makes the missing arm something a caller has to handle
 /// and something the registry check in
-/// `scripts/check_specification_conformance.py` can see: an exposed event whose
+/// the specification conformance check can see: an exposed event whose
 /// body fell through would otherwise ship silently.
 #[must_use]
 pub fn body(event: &DomainEvent) -> Option<Value> {

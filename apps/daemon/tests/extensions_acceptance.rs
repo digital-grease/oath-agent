@@ -104,8 +104,7 @@ async fn signed_in_by_a_client(lab: &Lab, client: &Client, before: impl FnOnce()
 // is held again, the pending sign-in asking for that scope; once the person
 // consents through a client, it is sent once more, and only once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_call_needing_a_sign_in_or_more_consent_waits_and_a_clients_sign_in_sends_it_once()
- {
+async fn a_call_needing_a_sign_in_or_more_consent_waits_and_a_clients_sign_in_sends_it_once() {
     let lab = Lab::new().await;
     lab.sign_in_at_the_terminal().await;
     let (client, mut events) = lab.harness.client().await;

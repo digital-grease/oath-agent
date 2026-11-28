@@ -20,8 +20,6 @@
 //!   another does not.
 //! - A daemon's start removes what nothing references, as `oath doctor` said it
 //!   would, and keeps what is named or pinned.
-//! - `AGENTS.md` is under its bound, and every directory it names has the file
-//!   it points at.
 //!
 //! Every directory a test uses is its own: the person's configuration,
 //! state and runtime directories are set for each process, never the
@@ -955,58 +953,4 @@ fn a_daemons_start_removes_what_nothing_references_as_doctor_said_it_would() {
             .all(|f| f["subject"] != "artifacts past the grace"),
         "{printed}"
     );
-}
-
-// `AGENTS.md` is under 24 KiB, and what it no longer says is in the file it
-// points at: every directory of its "Where things live" table exists and holds
-// the file named beside it, each crate's and application's own documentation,
-// and every crate and application of the workspace is in the table, so none is
-// left without a pointer.
-#[test]
-fn agents_md_is_under_its_bound_and_points_at_every_directorys_own_file() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let agents = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
-    assert!(agents.len() < 24 * 1024, "{} bytes", agents.len());
-    let section = agents
-        .split("## 3. Where things live")
-        .nth(1)
-        .expect("the section");
-    let table = section
-        .split("```text\n")
-        .nth(1)
-        .and_then(|rest| rest.split("```").next())
-        .expect("its table");
-    let mut named = BTreeSet::new();
-    for row in table.lines().skip(1) {
-        let mut columns = row.split_whitespace();
-        let (Some(directory), Some(file)) = (columns.next(), columns.next()) else {
-            panic!("a row without its file: {row}");
-        };
-        let directory = directory.trim_end_matches('/');
-        let path = repo.join(directory).join(file);
-        let content = std::fs::read_to_string(&path)
-            .unwrap_or_else(|_| panic!("{directory}: {file} is not there"));
-        assert!(
-            content.len() > 200,
-            "{directory}: {file} says what it holds"
-        );
-        if file.ends_with(".rs") {
-            assert!(
-                content.starts_with("//!"),
-                "{directory}: {file} opens with its documentation"
-            );
-        }
-        named.insert(directory.to_owned());
-    }
-    for parent in ["crates", "apps"] {
-        for entry in std::fs::read_dir(repo.join(parent)).unwrap().flatten() {
-            if entry.path().join("Cargo.toml").exists() {
-                let directory = format!("{parent}/{}", entry.file_name().to_string_lossy());
-                assert!(
-                    named.contains(&directory),
-                    "{directory} is not in the table"
-                );
-            }
-        }
-    }
 }

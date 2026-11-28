@@ -201,7 +201,7 @@
       "$ref": "#/$defs/ToolEffect"
     },
     "restore_coverage": {
-      "description": "See [`RestoreCoverage`]: `session.restore_points` and the restore point\nevents.",
+      "description": "See [`RestoreCoverage`]: `session.restore_points` and the restore\npoint events.",
       "$ref": "#/$defs/RestoreCoverage"
     },
     "restore_writer": {
@@ -579,7 +579,7 @@
       ]
     },
     "TurnState": {
-      "description": "The lifecycle state a turn reached, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. The design\nkeeps this and [`TurnOutcome`] as two axes recorded beside each other: this\nanswers \"did it succeed\", that answers \"why did it stop\". A client is sent\nboth.",
+      "description": "The lifecycle state a turn reached, as the wire describes it.\n\nA deliberate copy, for the reason given on [`SessionState`]. The design keeps\nthis and [`TurnOutcome`] as two axes recorded beside each other: this answers\n\"did it succeed\", that answers \"why did it stop\". A client is sent both.",
       "oneOf": [
         {
           "description": "Working.",
@@ -647,7 +647,7 @@
           "const": "FAILED"
         },
         {
-          "description": "The model declined to answer.\n\nNot a failure and not an outage: the provider answered, and the answer was a\nrefusal. A client that rendered this as an error would be telling a person\nthe system broke when it worked.",
+          "description": "The model declined to answer.\n\nNot a failure and not an outage: the provider answered, and the answer\nwas a refusal. A client that rendered this as an error would be telling a\nperson the system broke when it worked.",
           "type": "string",
           "const": "REFUSED"
         },
@@ -729,7 +729,7 @@
       ]
     },
     "PublicEvent": {
-      "description": "A public event name.\n\nThis vocabulary is OPEN. `x-known-event-names` lists the names this server\nbuild may emit. A newer build may emit a name that is not in that list,\nbecause promoting an event from withheld to exposed is an additive change. A\nclient MUST accept a name it does not recognise and MUST NOT treat one as a\nprotocol error. Narrowing the set is the breaking direction and is a\nprotocol major.",
+      "description": "A public event name.\n\nThis vocabulary is OPEN. `x-known-event-names` lists the names this server build may emit. A newer build may emit a name that is not in that list, because promoting an event from withheld to exposed is an additive change. A client MUST accept a name it does not recognise and MUST NOT treat one as a protocol error. Narrowing the set is the breaking direction and is a protocol major.",
       "type": "string",
       "x-known-event-names": [
         "session.created",
@@ -1076,7 +1076,7 @@
       ]
     },
     "ContextFragmentKind": {
-      "description": "What a fragment is to the compiler, as the wire spells it. A deliberate\ncopy.",
+      "description": "What a fragment is to the compiler, as the wire spells it. A deliberate copy.",
       "oneOf": [
         {
           "description": "`Policy`.",
@@ -1181,7 +1181,7 @@
       ]
     },
     "ContextRole": {
-      "description": "A fragment's semantic role when rendered, `semantic_role`, as the wire\nspells it. A deliberate copy.",
+      "description": "A fragment's semantic role when rendered, `semantic_role`, as the wire spells it. A deliberate copy.",
       "oneOf": [
         {
           "description": "`SystemPolicy`.",
@@ -1294,7 +1294,7 @@
           "const": "TRUSTED_PROJECT_POLICY"
         },
         {
-          "description": "`UserConstraint`: the constraints the person set, above a trusted project's\ninstructions, additive `EXTERNAL_AGENT_ASSERTION` was.",
+          "description": "`UserConstraint`: the constraints the person set, above a trusted\nproject's instructions, additive `EXTERNAL_AGENT_ASSERTION` was.",
           "type": "string",
           "const": "USER_CONSTRAINT"
         },
@@ -1351,7 +1351,7 @@
       ]
     },
     "ContextFidelity": {
-      "description": "How much of a fragment was rendered, as the wire spells it. A deliberate\ncopy.",
+      "description": "How much of a fragment was rendered, as the wire spells it. A deliberate copy.",
       "oneOf": [
         {
           "description": "`Absent`.",
@@ -1386,7 +1386,7 @@
       ]
     },
     "ExclusionCoverage": {
-      "description": "Whether a manifest's excluded list is the whole of what was left out. A\ndeliberate copy.",
+      "description": "Whether a manifest's excluded list is the whole of what was left out. A deliberate copy.",
       "oneOf": [
         {
           "description": "`Complete`.",
@@ -1516,7 +1516,7 @@
       ]
     },
     "EvidenceStanding": {
-      "description": "Where a claim's support comes from, as the wire spells it. A deliberate\ncopy.",
+      "description": "Where a claim's support comes from, as the wire spells it. A deliberate copy.",
       "oneOf": [
         {
           "description": "`Speculation`.",

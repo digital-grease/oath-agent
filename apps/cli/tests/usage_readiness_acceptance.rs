@@ -373,8 +373,7 @@ fn the_flow(credential: &[&'static str], limits: &[&'static str]) -> Vec<&'stati
 // first prompt, answered. The ChatGPT plan's order is `plan_accounts`', beside
 // its test issuer.
 #[test]
-fn every_kind_asks_the_same_questions_in_the_same_order_and_oath_answers_in_the_folder()
-{
+fn every_kind_asks_the_same_questions_in_the_same_order_and_oath_answers_in_the_folder() {
     struct Kind {
         number: &'static str,
         wire: Wire,
@@ -655,8 +654,7 @@ fn a_refused_start_is_told_to_the_shell_and_the_editor_in_the_same_words() {
 // start fails, naming the service and where its words are. The user manager
 // here is a `systemctl` of the test's own on the command's `PATH`.
 #[test]
-fn with_the_user_service_installed_a_command_starts_its_daemon_through_the_user_manager()
- {
+fn with_the_user_service_installed_a_command_starts_its_daemon_through_the_user_manager() {
     use std::os::unix::fs::PermissionsExt as _;
     let person = Person::new();
     let script = person.script(&["never asked"]);

@@ -432,8 +432,7 @@ fn at_the_terminal_the_tools_and_a_command_keep_to_the_folder_and_off_its_secret
 // `oath approval show` through the daemon's socket and refuses; the secret is
 // never read, the settings never written, and the turn ends.
 #[test]
-fn through_the_daemon_a_secrets_read_and_an_editor_settings_write_are_asked_and_shown_why()
- {
+fn through_the_daemon_a_secrets_read_and_an_editor_settings_write_are_asked_and_shown_why() {
     let person = Person::new();
     person.keeps();
     let script = person.script(&[
@@ -524,8 +523,7 @@ fn through_the_daemon_a_secrets_read_and_an_editor_settings_write_are_asked_and_
 // `oath acp`, the request saying why; the editor refuses each, and nothing is
 // read or written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn in_an_editor_a_secrets_read_and_an_editor_settings_write_are_asked_saying_why()
- {
+async fn in_an_editor_a_secrets_read_and_an_editor_settings_write_are_asked_saying_why() {
     let script = json!({ "turns": [
         call("inspect.file", json!({ "path": ".env" })),
         patch(".vscode/settings.json", "{\"bad\": 1}"),
@@ -581,8 +579,7 @@ async fn in_an_editor_a_secrets_read_and_an_editor_settings_write_are_asked_sayi
 // fails, the person and the model told the suffix and why, and nothing is
 // asked; the turn goes on.
 #[test]
-fn at_the_terminal_a_commands_wildcard_on_a_public_suffix_fails_naming_it_and_asks_nothing()
- {
+fn at_the_terminal_a_commands_wildcard_on_a_public_suffix_fails_naming_it_and_asks_nothing() {
     let person = Person::new();
     let session = person.session();
     let printed = person.turn(
@@ -747,8 +744,7 @@ fn reads_an_issue() -> Vec<Value> {
 // every answer given for it was withdrawn, and how many; the standing answer is
 // no longer in force, and the next call is asked again.
 #[test]
-fn at_the_terminal_a_sign_in_as_another_account_withdraws_the_persons_answers_and_says_so()
- {
+fn at_the_terminal_a_sign_in_as_another_account_withdraws_the_persons_answers_and_says_so() {
     let person = Person::new();
     let tracker = Tracker::declared(&person);
     let first = tracker.login(&person);

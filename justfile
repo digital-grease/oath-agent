@@ -7,7 +7,7 @@
 default: check
 
 # Everything CI runs, in the order CI runs it.
-check: fmt-check lint deps public-suffix-check model-catalog notices conformance test schema-check doc
+check: fmt-check lint deps public-suffix-check model-catalog notices citations conformance test schema-check doc
 
 # Build every crate.
 build:
@@ -69,7 +69,7 @@ deps:
 
 # Check the code against the canonical specification.
 conformance:
-    python3 scripts/check_specification_conformance.py
+    python3 docs/tools/check_specification_conformance.py
 
 # Fail if the vendored public suffix list is not what its record says
 # (`crates/core/src/public_suffix/`). Offline.
@@ -90,6 +90,12 @@ model-catalog:
 notices:
     python3 scripts/third_party_notices.py --self-test
     python3 scripts/third_party_notices.py --check
+
+# Nothing tracked cites the design documents, which are kept outside the
+# repository.
+citations:
+    python3 scripts/check_citations.py --self-test
+    python3 scripts/check_citations.py
 
 # Fetch the public suffix list again and rewrite the vendored file and its
 # record, by hand: nothing fetches it at run time. Review the diff.

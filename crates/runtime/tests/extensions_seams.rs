@@ -33,8 +33,8 @@ use oath_store::EventStore as _;
 use oath_store::repository::approval;
 use serde_json::json;
 
-use crate::mcp_resources_prompts::{call, text};
 use crate::extensions_acceptance::{driven, signing_runtime};
+use crate::mcp_resources_prompts::{call, text};
 
 /// Rewrite `name`'s configuration in `lab` as an OAuth-bound remote server
 /// whose own lines are `lines`.

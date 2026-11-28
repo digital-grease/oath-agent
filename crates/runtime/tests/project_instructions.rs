@@ -812,65 +812,6 @@ async fn accepting_is_refused_for_an_untrusted_folder_and_a_file_never_read() {
     let _ = session;
 }
 
-// This repository's own `AGENTS.md` directs a session working here, compiled
-// whole within its bound, where the design suite is present, one whose work
-// reaches `docs/`.
-#[tokio::test]
-async fn this_repositorys_agents_md_directs_a_session_and_docs_agents_md_one_reaching_docs() {
-    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let lab = Lab::new();
-    let root = std::fs::read_to_string(repository.join("AGENTS.md")).unwrap();
-    assert!(
-        root.len() as u64 <= oath_cognition::context::instructions::MAX_INSTRUCTION_FILE_BYTES,
-        "this repository's AGENTS.md is {} bytes, past the {} one file is shown whole",
-        root.len(),
-        oath_cognition::context::instructions::MAX_INSTRUCTION_FILE_BYTES
-    );
-    // The file is held well under that bound, so do not reach it again.
-    // **Provisional**: 8 KiB of headroom below the 32 KiB bound.
-    const AGENTS_MD_HEADROOM_BOUND: usize = 24 * 1024;
-    assert!(
-        root.len() <= AGENTS_MD_HEADROOM_BOUND,
-        "this repository's AGENTS.md is {} bytes, past its {} byte bound: move the \
-         detail into the crate's `lib.rs` (`apps/cli`'s `main.rs`, `python/README.md`, \
-         `tests/README.md`) and leave a line pointing at it",
-        root.len(),
-        AGENTS_MD_HEADROOM_BOUND
-    );
-    lab.write("AGENTS.md", &root);
-    // The design suite is kept out of git, so a checkout may not have it.
-    let docs = std::fs::read_to_string(repository.join("docs/AGENTS.md")).ok();
-    if let Some(docs) = &docs {
-        lab.write("docs/AGENTS.md", docs);
-    }
-    lab.write("docs/README.md", "the design suite\n");
-    lab.trust();
-    let rt = lab.runtime(
-        &[
-            call("inspect.file", json!({ "path": "docs/README.md" })),
-            text("read it"),
-        ],
-        InstructionNames::agents_only(),
-    );
-    let session = rt.create_session("work here").await.unwrap();
-    say(&rt, session, "read the design suite").await;
-    let calls = lab.manifests(session, 0);
-    let first = find(&calls[0], "instruction:AGENTS.md").expect("AGENTS.md directs");
-    assert_eq!(
-        first.context_authority,
-        ContextAuthority::TrustedProjectPolicy
-    );
-    assert_eq!(first.fidelity, Fidelity::Full);
-    assert!(find(&calls[0], "instruction:docs/AGENTS.md").is_none());
-    if docs.is_some() {
-        let nested = find(&calls[1], "instruction:docs/AGENTS.md").expect("docs/AGENTS.md directs");
-        assert_eq!(
-            nested.context_authority,
-            ContextAuthority::TrustedProjectPolicy
-        );
-    }
-}
-
 // A patch refused before it started wrote nothing, so it holds no file back: a
 // person's edit after it is followed.
 #[tokio::test]
