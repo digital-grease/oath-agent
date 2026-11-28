@@ -150,7 +150,7 @@ impl Status {
     pub fn snapshot(&mut self, snapshot: &SessionSnapshot) {
         let usage = &snapshot.usage;
         self.tally = Tally {
-            input_tokens: usage.input_tokens,
+            input_tokens: usage.sent_tokens(),
             output_tokens: usage.output_tokens,
             cost_micros: usage.cost_micros.unwrap_or(0),
             priced: usage.priced.map(Into::into).or_else(|| {
@@ -253,7 +253,12 @@ impl Status {
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         };
-        let (input, output) = (count("input_tokens"), count("output_tokens"));
+        // Every input token sent, fresh, read from a cache and written to
+        // one, as a turn's line says it.
+        let input = count("input_tokens")
+            .saturating_add(count("cached_input_tokens"))
+            .saturating_add(count("cache_write_tokens"));
+        let output = count("output_tokens");
         let finish = finish.and_then(|finish| {
             serde_json::from_value::<oath_protocol::dto::FinishReason>(finish.clone()).ok()
         });

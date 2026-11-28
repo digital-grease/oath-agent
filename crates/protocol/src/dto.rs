@@ -881,7 +881,8 @@ impl TaskSummary {
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
 pub struct UsageSummary {
-    /// Total input tokens.
+    /// Total input tokens sent fresh: those a provider neither read from its
+    /// cache nor wrote to it, which it reports apart.
     pub input_tokens: u64,
     /// Total output tokens.
     pub output_tokens: u64,
@@ -904,6 +905,25 @@ pub struct UsageSummary {
     /// Absent when nothing contributed; additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priced: Option<Priced>,
+    /// Total input tokens read from a provider's cache, where reported;
+    /// additive.
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    /// Total input tokens written to a provider's cache, where reported;
+    /// additive.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+}
+
+impl UsageSummary {
+    /// Every input token sent: fresh, read from a cache and written to one,
+    /// as a turn's own usage is said.
+    #[must_use]
+    pub const fn sent_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cached_input_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
 }
 
 /// What a client receives when it attaches.

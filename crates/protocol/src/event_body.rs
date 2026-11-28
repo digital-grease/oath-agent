@@ -194,6 +194,11 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 "input_tokens": completed.usage.input_tokens,
                 "output_tokens": completed.usage.output_tokens,
                 "reasoning_tokens": completed.usage.reasoning_tokens,
+                // What a provider's cache read and wrote, apart from the
+                // fresh input, so a client sums every input token sent as a
+                // turn's usage says it; null where not reported.
+                "cached_input_tokens": completed.usage.cached_input_tokens,
+                "cache_write_tokens": completed.usage.cache_write_tokens,
                 "cost_micros": completed.usage.cost_micros,
                 "provider_reported": completed.usage.provider_reported,
                 // Whether the call has a price: a client sums a session's
@@ -835,6 +840,38 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(plan["usage"]["priced"], "PLAN");
+    }
+
+    // A call's frame carries what a provider's cache read and wrote beside its
+    // fresh input, so a client sums what was sent as a turn's usage says it;
+    // null where the provider reported none.
+    #[test]
+    fn a_calls_frame_carries_what_a_cache_read_and_wrote() {
+        let completed = |cached, written| {
+            DomainEvent::InferenceInvocationCompleted(
+                oath_core::event::InferenceInvocationCompleted {
+                    invocation_id: oath_core::ids::InvocationId::generate(),
+                    finish_reason: oath_core::inference::FinishReason::Stop,
+                    usage: oath_core::inference::Usage {
+                        input_tokens: 117,
+                        output_tokens: 4,
+                        cached_input_tokens: cached,
+                        cache_write_tokens: written,
+                        ..oath_core::inference::Usage::default()
+                    },
+                    structured_output_mechanism: None,
+                    error_class: None,
+                    reasoning_carried: None,
+                },
+            )
+        };
+        let frame = body(&completed(Some(9_800), Some(120))).unwrap();
+        assert_eq!(frame["usage"]["input_tokens"], 117);
+        assert_eq!(frame["usage"]["cached_input_tokens"], 9_800);
+        assert_eq!(frame["usage"]["cache_write_tokens"], 120);
+        let frame = body(&completed(None, None)).unwrap();
+        assert!(frame["usage"]["cached_input_tokens"].is_null(), "{frame}");
+        assert!(frame["usage"]["cache_write_tokens"].is_null(), "{frame}");
     }
 
     // A call's frame says how much of its turn's reasoning it carried and how

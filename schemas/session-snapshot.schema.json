@@ -703,7 +703,7 @@
       "type": "object",
       "properties": {
         "input_tokens": {
-          "description": "Total input tokens.",
+          "description": "Total input tokens sent fresh: those a provider neither read from its\ncache nor wrote to it, which it reports apart.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -749,6 +749,20 @@
               "type": "null"
             }
           ]
+        },
+        "cached_input_tokens": {
+          "description": "Total input tokens read from a provider's cache, where reported;\nadditive.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "cache_write_tokens": {
+          "description": "Total input tokens written to a provider's cache, where reported;\nadditive.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
         }
       },
       "required": [

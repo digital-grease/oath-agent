@@ -470,40 +470,7 @@ fn usage_for(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<Usa
         after = Some(last.global_seq);
         for envelope in batch {
             if let DomainEvent::InferenceInvocationCompleted(completed) = &envelope.payload {
-                // An invocation cancelled or failed before the provider answered
-                // carries no usage and contributed nothing: partial output is
-                // not final, and counting it would also drag `provider_reported`
-                // false for the whole session, because a completion nobody made
-                // cannot have been reported.
-                if !completed.usage.contributed(Some(completed.finish_reason)) {
-                    continue;
-                }
-                // Whether the total has a price, as a turn's is decided.
-                let this = oath_core::session::Priced::of(&completed.usage);
-                usage.priced = Some(
-                    usage
-                        .priced
-                        .map_or(this, |so_far| {
-                            oath_core::session::Priced::from(so_far).and(this)
-                        })
-                        .into(),
-                );
-                usage.input_tokens += completed.usage.input_tokens;
-                usage.output_tokens += completed.usage.output_tokens;
-                usage.reasoning_tokens += completed.usage.reasoning_tokens.unwrap_or(0);
-                // An optional figure means *not reported*, not zero, and
-                // `provider_reported` is what keeps a provider that reports
-                // nothing distinguishable from one that reports zero. Summing
-                // `unwrap_or(0)` into a plain total would erase both, so the
-                // total stays absent until something reports one, and the flag
-                // holds only if every contributing invocation reported.
-                if let Some(cost) = completed.usage.cost_micros {
-                    usage.cost_micros = Some(usage.cost_micros.unwrap_or(0) + cost);
-                }
-                usage.provider_reported = usage.invocations == 0
-                    && completed.usage.provider_reported
-                    || usage.provider_reported && completed.usage.provider_reported;
-                usage.invocations += 1;
+                add_completed(&mut usage, completed);
             }
         }
         if count < BATCH as usize {
@@ -511,6 +478,48 @@ fn usage_for(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<Usa
         }
     }
     Ok(usage)
+}
+
+/// One completed invocation's usage added to a session's total; nothing for
+/// one that contributed nothing.
+fn add_completed(
+    usage: &mut UsageSummary,
+    completed: &oath_core::event::InferenceInvocationCompleted,
+) {
+    // An invocation cancelled or failed before the provider answered
+    // carries no usage and contributed nothing: partial output is not final,
+    // and counting it would also drag `provider_reported` false for the whole
+    // session, because a completion nobody made cannot have been reported.
+    if !completed.usage.contributed(Some(completed.finish_reason)) {
+        return;
+    }
+    // Whether the total has a price, as a turn's is decided.
+    let this = oath_core::session::Priced::of(&completed.usage);
+    usage.priced = Some(
+        usage
+            .priced
+            .map_or(this, |so_far| {
+                oath_core::session::Priced::from(so_far).and(this)
+            })
+            .into(),
+    );
+    usage.input_tokens += completed.usage.input_tokens;
+    usage.cached_input_tokens += completed.usage.cached_input_tokens.unwrap_or(0);
+    usage.cache_write_tokens += completed.usage.cache_write_tokens.unwrap_or(0);
+    usage.output_tokens += completed.usage.output_tokens;
+    usage.reasoning_tokens += completed.usage.reasoning_tokens.unwrap_or(0);
+    // An optional figure means *not reported*, not zero, and
+    // `provider_reported` is what keeps a provider that reports nothing
+    // distinguishable from one that reports zero. Summing `unwrap_or(0)` into a
+    // plain total would erase both, so the total stays absent until something
+    // reports one, and the flag holds only if every contributing invocation
+    // reported.
+    if let Some(cost) = completed.usage.cost_micros {
+        usage.cost_micros = Some(usage.cost_micros.unwrap_or(0) + cost);
+    }
+    usage.provider_reported = usage.invocations == 0 && completed.usage.provider_reported
+        || usage.provider_reported && completed.usage.provider_reported;
+    usage.invocations += 1;
 }
 
 /// A task and its execution state, projected together.
@@ -554,4 +563,79 @@ pub fn task_summary(
         ));
     }
     Ok(TaskSummary::from_domain(task, state).with_taints(taints))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_core::inference::{FinishReason, Usage};
+
+    fn completed(
+        usage: Usage,
+        finish_reason: FinishReason,
+    ) -> oath_core::event::InferenceInvocationCompleted {
+        oath_core::event::InferenceInvocationCompleted {
+            invocation_id: oath_core::ids::InvocationId::generate(),
+            finish_reason,
+            usage,
+            structured_output_mechanism: None,
+            error_class: None,
+            reasoning_carried: None,
+        }
+    }
+
+    // A session's total keeps what a provider's cache read and wrote beside its
+    // fresh input, as a turn's own usage does, so a client attaching says what
+    // was sent; a figure not reported adds nothing, and a call that contributed
+    // nothing adds nothing at all.
+    #[test]
+    fn a_sessions_total_keeps_what_a_cache_read_and_wrote() {
+        let mut usage = UsageSummary::default();
+        add_completed(
+            &mut usage,
+            &completed(
+                Usage {
+                    input_tokens: 117,
+                    output_tokens: 4,
+                    cache_write_tokens: Some(9_800),
+                    provider_reported: true,
+                    ..Usage::default()
+                },
+                FinishReason::Stop,
+            ),
+        );
+        add_completed(
+            &mut usage,
+            &completed(
+                Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    cached_input_tokens: Some(9_800),
+                    provider_reported: true,
+                    ..Usage::default()
+                },
+                FinishReason::Stop,
+            ),
+        );
+        add_completed(
+            &mut usage,
+            &completed(
+                Usage {
+                    cached_input_tokens: Some(50),
+                    ..Usage::default()
+                },
+                FinishReason::Cancelled,
+            ),
+        );
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.cache_write_tokens,
+                usage.invocations,
+            ),
+            (127, 9_800, 9_800, 2)
+        );
+        assert_eq!(usage.sent_tokens(), 19_727);
+    }
 }

@@ -352,6 +352,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
         provider_reported: true,
         invocations: 2,
         priced: Some(oath_protocol::dto::Priced::Unpriced),
+        ..oath_protocol::dto::UsageSummary::default()
     };
     let mut attached = ClientState::new(
         (100, 24),
@@ -736,5 +737,69 @@ fn a_typed_cancel_shows_cancelling_as_ctrl_c_does_until_the_turn_ends() {
         status_line(&state).contains(" · running"),
         "{}",
         status_line(&state)
+    );
+}
+
+// On a provider that caches, the bar's input counts every token sent, fresh,
+// read from the cache and written to it, as the turn's own line does, so the
+// two never disagree; a snapshot's total the same, its cached figures being its
+// own.
+#[test]
+fn the_bars_input_counts_what_a_cache_read_and_wrote_as_the_turns_line_does() {
+    let mut state = client((100, 24), false);
+    let mut usage = used(117, 4, None, "UNPRICED");
+    usage["cached_input_tokens"] = 0.into();
+    usage["cache_write_tokens"] = 9_800.into();
+    said(
+        &mut state,
+        PublicEvent::InferenceInvocationCompleted,
+        invocation("STOP", None, usage),
+    );
+    assert!(
+        status_line(&state).ends_with("idle · 9.9k in 4 out · not priced"),
+        "{}",
+        status_line(&state)
+    );
+    let mut usage = used(10, 2, None, "UNPRICED");
+    usage["cached_input_tokens"] = 9_800.into();
+    usage["cache_write_tokens"] = serde_json::Value::Null;
+    said(
+        &mut state,
+        PublicEvent::InferenceInvocationCompleted,
+        invocation("STOP", None, usage),
+    );
+    assert!(
+        status_line(&state).ends_with("idle · 19.7k in 6 out · not priced"),
+        "{}",
+        status_line(&state)
+    );
+
+    let mut snapshot = snapshot();
+    snapshot.usage = oath_protocol::dto::UsageSummary {
+        input_tokens: 127,
+        output_tokens: 6,
+        cached_input_tokens: 9_800,
+        cache_write_tokens: 9_800,
+        invocations: 2,
+        provider_reported: true,
+        priced: Some(oath_protocol::dto::Priced::Unpriced),
+        ..oath_protocol::dto::UsageSummary::default()
+    };
+    assert_eq!(snapshot.usage.sent_tokens(), 19_727);
+    let mut attached = ClientState::new(
+        (100, 24),
+        Look {
+            color: false,
+            mouse: true,
+        },
+    );
+    attached.update(Input::Shown(Shown::Snapshot {
+        lines: Vec::new(),
+        snapshot: Box::new(snapshot),
+    }));
+    assert!(
+        status_line(&attached).ends_with("idle · 19.7k in 6 out · not priced"),
+        "{}",
+        status_line(&attached)
     );
 }

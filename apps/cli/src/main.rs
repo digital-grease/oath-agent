@@ -4535,7 +4535,7 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     }
     println!(
         "usage     {} in / {} out over {} invocation(s){}",
-        snapshot.usage.input_tokens,
+        snapshot.usage.sent_tokens(),
         snapshot.usage.output_tokens,
         snapshot.usage.invocations,
         match snapshot.usage.cost_micros {

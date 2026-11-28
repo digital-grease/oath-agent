@@ -170,7 +170,7 @@ pub trait Renderer: Send {
         if snapshot.usage.invocations > 0 {
             self.line(&format!(
                 "usage     {} in / {} out over {} invocation(s)",
-                snapshot.usage.input_tokens,
+                snapshot.usage.sent_tokens(),
                 snapshot.usage.output_tokens,
                 snapshot.usage.invocations
             ));

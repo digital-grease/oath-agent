@@ -181,9 +181,17 @@ pub fn usage_lines(usage: &oath_protocol::dto::UsageSummary) -> Vec<String> {
     if usage.invocations == 0 {
         return vec!["no model call yet".to_owned()];
     }
+    let cache = match (usage.cached_input_tokens, usage.cache_write_tokens) {
+        (0, 0) => String::new(),
+        (read, 0) => format!(", {read} of them read from the provider's cache"),
+        (0, written) => format!(", {written} of them written to the provider's cache"),
+        (read, written) => {
+            format!(", {read} of them read from the provider's cache and {written} written to it")
+        }
+    };
     vec![
         format!("calls      {}", usage.invocations),
-        format!("input      {} tokens", usage.input_tokens),
+        format!("input      {} tokens{cache}", usage.sent_tokens()),
         format!("output     {} tokens", usage.output_tokens),
         format!("reasoning  {} tokens", usage.reasoning_tokens),
         match usage.cost_micros {
@@ -556,5 +564,36 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(model_lines(&[], None).len(), 1);
+    }
+
+    // `:usage` says every input token sent, as a turn's line does, and how much
+    // of it a provider's cache read or wrote; a session with no cache figure
+    // says none.
+    #[test]
+    fn usage_says_every_input_token_sent_and_what_a_cache_read_and_wrote() {
+        let mut usage = oath_protocol::dto::UsageSummary {
+            input_tokens: 127,
+            output_tokens: 6,
+            invocations: 2,
+            provider_reported: true,
+            ..oath_protocol::dto::UsageSummary::default()
+        };
+        assert_eq!(usage_lines(&usage)[1], "input      127 tokens");
+        usage.cache_write_tokens = 9_800;
+        assert_eq!(
+            usage_lines(&usage)[1],
+            "input      9927 tokens, 9800 of them written to the provider's cache"
+        );
+        usage.cached_input_tokens = 9_800;
+        assert_eq!(
+            usage_lines(&usage)[1],
+            "input      19727 tokens, 9800 of them read from the provider's cache and 9800 \
+             written to it"
+        );
+        usage.cache_write_tokens = 0;
+        assert_eq!(
+            usage_lines(&usage)[1],
+            "input      9927 tokens, 9800 of them read from the provider's cache"
+        );
     }
 }
