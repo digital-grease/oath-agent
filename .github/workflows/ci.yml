@@ -13,6 +13,11 @@ on:
   # The release workflow runs this whole gate on its tag first.
   workflow_call:
 
+# Every job reads the repository and writes nothing with the token, whatever
+# the repository's default for it is.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings

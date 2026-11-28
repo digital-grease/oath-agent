@@ -18,6 +18,11 @@ on:
   push:
     tags: ["v*"]
 
+# Read-only, whatever the repository's default; the build and publish job
+# alone asks for more, to publish the release and attest its provenance.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
