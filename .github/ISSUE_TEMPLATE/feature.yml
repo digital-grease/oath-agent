@@ -1,0 +1,59 @@
+name: Feature request
+description: Something oath could do, or do differently.
+labels: ["type/feature", "status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a question about using oath, ask in [Discussions](https://github.com/digital-grease/oath-agent/discussions/categories/q-a) instead.
+
+        oath keeps a few guarantees, which the README lists under "How oath is different": a sandbox that always holds, authority that comes only from a grant, and a crash that never repeats an effect it cannot confirm, among them. A request that would weaken one should say why it is worth it.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: The work you are doing, and where oath gets in the way or falls short. The problem matters more than any one way of solving it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like oath to do
+    validations:
+      required: true
+
+  - type: textarea
+    id: now
+    attributes:
+      label: What you do now instead
+      description: A workaround, another tool, or nothing yet.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: The part of oath it touches
+      multiple: true
+      options:
+        - The sandbox and the commands it runs
+        - Providers, models and sign-in
+        - The shells
+        - The daemon and its client protocol
+        - Memory and the context a model is given
+        - Child agents and change sets
+        - Python, the kernel and skills
+        - Extensions, MCP servers and plugins
+        - Editors
+        - The store, backup, restore and undo
+        - Grants, approvals and policy
+        - Installing and setting up
+        - Not sure
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send it
+      options:
+        - label: I searched the open and closed issues for this one.
+          required: true

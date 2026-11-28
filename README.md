@@ -235,6 +235,10 @@ just check                      # everything CI runs, the feature-gated suites a
 The sandbox's tests need bubblewrap and the Python tests need `uv`; without
 them those tests fail rather than skip.
 
+Issues and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md)
+says how a change is made and tested, and the rules it keeps. A
+vulnerability is reported privately, as [SECURITY.md](SECURITY.md) says.
+
 ## Licence
 
 Licensed under either of

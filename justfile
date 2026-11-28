@@ -67,9 +67,16 @@ deps:
     python3 scripts/check_dependency_direction.py --self-test
     python3 scripts/check_dependency_direction.py
 
-# Check the code against the canonical specification.
+# Check the code against the canonical specification. The design suite in
+# docs/ is kept out of the repository, so, as in CI, the check runs wherever
+# it is present and is skipped where it is not.
 conformance:
-    python3 docs/tools/check_specification_conformance.py
+    #!/bin/sh
+    if [ -d docs ]; then
+        python3 docs/tools/check_specification_conformance.py
+    else
+        echo "docs/ is not in this checkout; skipping the conformance check"
+    fi
 
 # Fail if the vendored public suffix list is not what its record says
 # (`crates/core/src/public_suffix/`). Offline.

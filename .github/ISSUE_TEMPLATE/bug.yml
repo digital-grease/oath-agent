@@ -1,0 +1,128 @@
+name: Bug report
+description: oath does something other than what its guide or its help says.
+labels: ["type/bug", "status/needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting it. A vulnerability, a way around the sandbox, a grant or a credential's boundary, goes to a [private report](https://github.com/digital-grease/oath-agent/security/advisories/new) instead, never here.
+
+        Everything on this page is public once you send it. Leave out keys, tokens, account names, and anything from your files you would not publish.
+
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you did, and what oath did. Paste an error as text rather than a screenshot.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      description: The fewest steps you know of, from a new session if you can. If it happened once, say what you were doing when it did.
+      placeholder: |
+        1. `oath --new` in a folder holding ...
+        2. Ask it to ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: version
+    attributes:
+      label: oath version
+      description: The output of `oath version`.
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How oath was installed
+      options:
+        - A release archive from GitHub
+        - Built from a clone
+        - Another way, said below
+    validations:
+      required: true
+
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where it happened
+      multiple: true
+      options:
+        - The full-screen shell
+        - The line shell
+        - An oath command
+        - An editor, through oath acp
+        - Python code, the kernel or a skill
+        - The daemon or its user service
+        - Installing or setting up
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: provider
+    attributes:
+      label: The provider involved
+      multiple: true
+      options:
+        - Anthropic, with an API key
+        - OpenAI, with an API key
+        - OpenAI, with a ChatGPT plan
+        - A Chat Completions server on this machine or network
+        - A hosted Chat Completions service
+        - None, or not about a provider
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, kernel and bubblewrap
+      description: The distribution and its version, `uname -r`, and `bwrap --version`.
+      placeholder: Debian 13, 6.12.48-amd64, bubblewrap 0.11.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: oath doctor's report
+      description: The output of `oath doctor --json --redact`, which gives each folder as a short digest, your home as `~`, and no credential. Read it before you paste it.
+      render: json
+
+  - type: textarea
+    id: log
+    attributes:
+      label: The daemon's log
+      description: If the daemon was involved, the lines of `oath daemon log` from around when it happened. The log is not redacted, so take out paths, account names and anything else private first.
+      render: text
+
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: The configuration that matters (`oath config` says what is in effect and where each setting came from), what you have tried, or a screenshot of the shell.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send it
+      options:
+        - label: I searched the open and closed issues for this one.
+          required: true
+        - label: Nothing above holds a key, a token, or anything else I would not publish.
+          required: true
