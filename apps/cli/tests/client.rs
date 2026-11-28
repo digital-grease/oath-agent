@@ -213,10 +213,27 @@ impl Terminal {
         String::from_utf8_lossy(&self.seen()).into_owned()
     }
 
-    /// Wait until what `oath` wrote holds `needle` `times` times.
+    /// Wait until what `oath` wrote holds `needle` `times` times; or, for
+    /// text waited for once, until the screen those bytes draw shows it.
+    /// The client writes only the cells that changed, so a word whose
+    /// letters partly match what was there before, a session's hex id under
+    /// a notice among them, reaches the terminal in pieces with cursor moves
+    /// between and is never in the bytes whole, though the screen shows it.
+    /// An escape, a title ended by its bell and a count are matched in the
+    /// bytes alone.
     pub(crate) fn wait_for(&self, needle: &[u8], times: usize) {
         let deadline = Instant::now() + PATIENCE;
-        while count(&self.seen(), needle) < times {
+        let text = (times == 1)
+            .then(|| std::str::from_utf8(needle).ok())
+            .flatten()
+            .filter(|text| !text.chars().any(char::is_control));
+        loop {
+            let seen = self.seen();
+            if count(&seen, needle) >= times
+                || text.is_some_and(|text| drawn(&seen).iter().any(|row| row.contains(text)))
+            {
+                break;
+            }
             assert!(
                 Instant::now() < deadline,
                 "never drawn: {:?}\n{}",
@@ -328,6 +345,127 @@ fn size(slave: &OwnedFd, columns: u16, rows: u16) {
     .unwrap();
 }
 
+/// The rows of the screen `bytes` draw, as far as these tests need one:
+/// text written at the cursor, which a cursor's move (`ESC [ row ; column
+/// H`), a carriage return, a line feed or a backspace places; a line or the
+/// screen erased (`K`, `J`), and the screen emptied as the alternate one is
+/// taken or given back (`?1049h`, `?1049l`). Every other escape (colour,
+/// modes, a title) is passed over, and every character takes one cell.
+pub(crate) fn drawn(bytes: &[u8]) -> Vec<String> {
+    let mut rows: Vec<Vec<char>> = Vec::new();
+    let (mut row, mut column) = (0usize, 0usize);
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.chars().peekable();
+    let put = |rows: &mut Vec<Vec<char>>, row: usize, column: usize, c: char| {
+        if rows.len() <= row {
+            rows.resize(row + 1, Vec::new());
+        }
+        let line = &mut rows[row];
+        if line.len() <= column {
+            line.resize(column + 1, ' ');
+        }
+        line[column] = c;
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => {
+                    let mut parameters = String::new();
+                    let mut last = None;
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            last = Some(c);
+                            break;
+                        }
+                        parameters.push(c);
+                    }
+                    let numbers: Vec<usize> = parameters
+                        .trim_start_matches('?')
+                        .split(';')
+                        .map(|n| n.parse().unwrap_or(0))
+                        .collect();
+                    let first = numbers.first().copied().unwrap_or(0);
+                    match last {
+                        Some('H' | 'f') => {
+                            row = first.max(1) - 1;
+                            column = numbers.get(1).copied().unwrap_or(0).max(1) - 1;
+                        }
+                        Some('A') => row = row.saturating_sub(first.max(1)),
+                        Some('B') => row += first.max(1),
+                        Some('C') => column += first.max(1),
+                        Some('D') => column = column.saturating_sub(first.max(1)),
+                        Some('G') => column = first.max(1) - 1,
+                        Some('K') => {
+                            if let Some(line) = rows.get_mut(row) {
+                                match first {
+                                    0 => line.truncate(column),
+                                    1 => line.iter_mut().take(column + 1).for_each(|c| *c = ' '),
+                                    _ => line.clear(),
+                                }
+                            }
+                        }
+                        Some('J') => match first {
+                            0 => {
+                                if let Some(line) = rows.get_mut(row) {
+                                    line.truncate(column);
+                                }
+                                rows.truncate(row + 1);
+                            }
+                            _ => rows.clear(),
+                        },
+                        Some('h' | 'l') if parameters == "?1049" => rows.clear(),
+                        _ => {}
+                    }
+                }
+                // A title or another operating system command, to its bell
+                // or string terminator.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\r' => column = 0,
+            '\n' => row += 1,
+            '\x08' => column = column.saturating_sub(1),
+            c if c.is_control() => {}
+            c => {
+                put(&mut rows, row, column, c);
+                column += 1;
+            }
+        }
+    }
+    rows.into_iter()
+        .map(|line| line.into_iter().collect())
+        .collect()
+}
+
+// The harness's own screen, which `Terminal::wait_for` reads: a word the
+// client wrote in pieces, the cells it shared with what was there before
+// skipped, is on the screen though never in the bytes whole, as the
+// cleared notice over a session's hex id was in CI; a title is not drawn,
+// and taking the alternate screen empties it.
+#[test]
+fn the_harness_screen_shows_a_word_written_in_pieces() {
+    let bytes = b"\x1b[24;2H\xe2\x80\xa65079fece \xc2\xb7 idle\
+        \x1b]2;oath idle\x07\
+        \x1b[24;4H\x1b[2m clear\x1b[24;11Hd;\x1b[0m";
+    assert_eq!(count(bytes, b"cleared"), 0, "never whole in the bytes");
+    let rows = drawn(bytes);
+    assert_eq!(rows.len(), 24);
+    assert_eq!(rows[23], " \u{2026}5 cleared; idle");
+    assert!(!rows.iter().any(|row| row.contains("oath idle")));
+    let mut taken = bytes.to_vec();
+    taken.extend_from_slice(b"\x1b[?1049h\x1b[2;3Hfresh\r\nnext\x1b[1K");
+    assert_eq!(drawn(&taken), ["", "  fresh", "    "]);
+}
+
 pub(crate) fn count(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).filter(|w| *w == needle).count()
 }
@@ -357,6 +495,9 @@ fn answered(lab: &Lab, arguments: &[&str]) -> Terminal {
     terminal.wait_for(b"prompt", 1);
     terminal.type_in(b"fix the build\r");
     terminal.wait_for(b"fixed", 1);
+    // The turn's end, past which its answer is the latest answer rather
+    // than text still streaming, which a copy cannot take yet.
+    terminal.wait_for("done \u{b7}".as_bytes(), 1);
     terminal
 }
 
