@@ -23,6 +23,13 @@
       "description": "The workflows' actions and tools in one pull request.",
       "matchManagers": ["github-actions", "custom.regex"],
       "groupName": "CI actions and tools"
+    },
+    {
+      "description": "The release builds on the oldest supported Ubuntu, so its glibc reaches the most machines; moving it is a decision, not an update.",
+      "matchFileNames": [".github/workflows/release.yml"],
+      "matchDatasources": ["github-runners"],
+      "matchDepNames": ["ubuntu"],
+      "enabled": false
     }
   ],
   "customManagers": [
