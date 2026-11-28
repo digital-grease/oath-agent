@@ -1,0 +1,47 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Weekly, grouped, and never merged without review. The workflows' actions stay pinned to commits, with their versions beside them.",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver"
+  ],
+  "schedule": ["before 6am on monday"],
+  "labels": ["dependencies"],
+  "prConcurrentLimit": 5,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on the first day of the month"]
+  },
+  "packageRules": [
+    {
+      "description": "The Rust dependencies' minor and patch updates in one pull request; a major update has one of its own.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Rust dependencies"
+    },
+    {
+      "description": "The workflows' actions and tools in one pull request.",
+      "matchManagers": ["github-actions", "custom.regex"],
+      "groupName": "CI actions and tools"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "cargo-nextest, installed by taiki-e/install-action at the version the tests were last run with.",
+      "managerFilePatterns": ["/^\\.github/(workflows|actions)/.+\\.ya?ml$/"],
+      "matchStrings": ["tool: cargo-nextest@(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "cargo-nextest",
+      "datasourceTemplate": "crate"
+    },
+    {
+      "customType": "regex",
+      "description": "actionlint, which the workflows job downloads.",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": ["download-actionlint\\.bash\\) (?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "rhysd/actionlint",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    }
+  ]
+}
