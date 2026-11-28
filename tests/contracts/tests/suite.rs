@@ -396,7 +396,9 @@ async fn a_messages_model_that_turns_thinking_off_between_tools_is_found_with_of
 async fn a_reasoning_models_state_is_carried_back_before_its_call_on_a_key_and_a_plan() {
     for wire in [Wire::Responses, Wire::ResponsesPlan] {
         let server = Server::start(wire, Behaviour::Capable).await;
-        let report = probe::run(probing(wire, &server.url).as_ref(), false)
+        let adapter = probing(wire, &server.url);
+        let limit = adapter.constraints().output_limit;
+        let report = probe::run(adapter.as_ref(), false)
             .await
             .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
         let carried = report
@@ -418,6 +420,21 @@ async fn a_reasoning_models_state_is_carried_back_before_its_call_on_a_key_and_a
             2,
             "{wire:?}: the carried check's two calls alone"
         );
+        // Each with room for the reasoning its question asks for, and every
+        // other check within the checks' own bound, both within the model's
+        // output limit; the plan's route takes no bound, so none is sent there.
+        assert!(limit > probe::CHECK_OUTPUT_TOKENS, "{wire:?}: {limit}");
+        for (at, request) in requests.iter().enumerate() {
+            let bound = match wire {
+                Wire::ResponsesPlan => serde_json::Value::Null,
+                _ if asked.contains(&at) => probe::CARRIED_OUTPUT_TOKENS.min(limit).into(),
+                _ => probe::CHECK_OUTPUT_TOKENS.min(limit).into(),
+            };
+            assert_eq!(
+                request.body["max_output_tokens"], bound,
+                "{wire:?}: request {at}"
+            );
+        }
         let carrying = &requests[asked[1]].body;
         let input = carrying["input"].as_array().unwrap();
         let at = input
@@ -438,9 +455,9 @@ async fn a_reasoning_models_state_is_carried_back_before_its_call_on_a_key_and_a
         // prefix changed, under its beta, and the one that asked for it carries
         // none.
         let server = Server::start(Wire::Messages, Behaviour::Capable).await;
-        let report = probe::run(probing(Wire::Messages, &server.url).as_ref(), false)
-            .await
-            .unwrap();
+        let adapter = probing(Wire::Messages, &server.url);
+        let limit = adapter.constraints().output_limit;
+        let report = probe::run(adapter.as_ref(), false).await.unwrap();
         let carried = report
             .checks
             .iter()
@@ -462,6 +479,15 @@ async fn a_reasoning_models_state_is_carried_back_before_its_call_on_a_key_and_a
             })
             .collect();
         assert_eq!(requests.len(), 2, "the carried check's two calls");
+        // Room for the reasoning the question asks for, which at `low` a
+        // model took past the checks' own bound in the first release's live
+        // check, ending on its length before its call.
+        for request in &requests {
+            assert_eq!(
+                request.body["max_tokens"],
+                probe::CARRIED_OUTPUT_TOKENS.min(limit)
+            );
+        }
         let (asking, carrying) = (&requests[0], &requests[1]);
         assert!(!asking.beta(oath_inference::anthropic::THINKING_BINDING_BETA));
         assert_eq!(asking.body.pointer("/thinking/block_binding"), None);

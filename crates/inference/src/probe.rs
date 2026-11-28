@@ -116,6 +116,14 @@ pub const REASONING_REPEATS: usize = 2;
 /// spending much on a deployment that charges.
 pub const CHECK_OUTPUT_TOKENS: u64 = 1024;
 
+/// The most output the carried reasoning check asks for, each of its two
+/// calls. **Provisional**: its question is one a model reasons over before
+/// its call, so that there is reasoning to carry, and at `low` a model
+/// that reasoned past [`CHECK_OUTPUT_TOKENS`] ended on its length before
+/// calling (claude-sonnet-5-5); four times the rest, still bounded by the
+/// model's own output limit.
+pub const CARRIED_OUTPUT_TOKENS: u64 = 4096;
+
 /// The reasoning levels each adapter can carry: what a probe asks of a
 /// deployment, whatever it declares, since a probe is how a level not declared
 /// is found.
@@ -371,6 +379,7 @@ struct Run<'a> {
     adapter: &'a dyn ProviderAdapter,
     confined: bool,
     output_tokens: u64,
+    carried_output_tokens: u64,
     checks: Vec<CheckOutcome>,
 }
 
@@ -394,6 +403,18 @@ impl Run<'_> {
         )
         .within_this_network(self.confined);
         request.max_output_tokens = Some(self.output_tokens);
+        request
+    }
+
+    /// [`Self::request`] for the carried reasoning check, with room for the
+    /// reasoning its question asks for ([`CARRIED_OUTPUT_TOKENS`]).
+    fn reasoned_request(
+        &self,
+        messages: Vec<SemanticMessage>,
+        reasoning: ReasoningIntensity,
+    ) -> InferenceRequest {
+        let mut request = self.request(messages, reasoning);
+        request.max_output_tokens = Some(self.carried_output_tokens);
         request
     }
 
@@ -751,7 +772,7 @@ impl Run<'_> {
         for (at, &level) in levels.iter().enumerate() {
             let name = format!("tools.result.{}.carried", level_name(level));
             let request = self
-                .request(instruction(CARRIED_ASK), level)
+                .reasoned_request(instruction(CARRIED_ASK), level)
                 .with_tools(vec![echo_tool()])
                 .keeping_reasoning(true);
             let first = match self.call(&name, request).await? {
@@ -817,7 +838,7 @@ impl Run<'_> {
             .answering(probe_call("contract_echo", &arguments.to_string())),
         );
         let request = self
-            .request(messages, level)
+            .reasoned_request(messages, level)
             .with_tools(vec![echo_tool()])
             .keeping_reasoning(true)
             .carrying(CarriedReasoning::sent(0, state));
@@ -971,6 +992,7 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
         adapter,
         confined,
         output_tokens: CHECK_OUTPUT_TOKENS.min(constraints.output_limit.max(1)),
+        carried_output_tokens: CARRIED_OUTPUT_TOKENS.min(constraints.output_limit.max(1)),
         checks: Vec::new(),
     };
     run.basic().await?;
