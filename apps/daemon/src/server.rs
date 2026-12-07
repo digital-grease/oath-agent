@@ -3442,7 +3442,7 @@ fn frame_for(
     // An exposed event with no body projection is a defect, not a frame to send
     // with an empty object in it: `{}` would tell a client the event carried
     // nothing, which is a claim rather than an absence. The registry check in
-    // the specification conformance check makes this unreachable, and
+    // `scripts/check_public_conformance.py` makes this unreachable, and
     // it says so out loud rather than degrading quietly if it ever is not.
     let Some(mut data) = oath_protocol::event_envelope_body(envelope) else {
         tracing::error!(%event, "an exposed event has no wire body; dropping the frame");

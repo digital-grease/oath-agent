@@ -90,16 +90,22 @@ jobs:
           python3 scripts/third_party_notices.py --self-test
           python3 scripts/third_party_notices.py --check
 
-      # The design suite in docs/ is kept out of the repository, so the check
-      # runs wherever it is present. Without it the step says the check did
-      # not run, as a warning and in the job's summary, and ends green.
+      # The checks that need only the repository, check_public_conformance.py's,
+      # run here for real, each first shown by the self-test to fail on a
+      # broken copy of what it reads. The design suite in docs/ is kept out of
+      # the repository with the full check, which runs them again and then its
+      # own where docs/ is present; without it the step says those did not
+      # run, as a warning and in the job's summary, and ends green unless a
+      # public check failed.
       - name: Specification conformance
         run: |
+          python3 scripts/check_public_conformance.py --self-test
+          python3 scripts/check_public_conformance.py
           if [ -d docs ]; then
             python3 docs/tools/check_specification_conformance.py
           else
-            echo "::warning::specification conformance did not run: docs/ is absent from this checkout"
-            echo "Specification conformance: NOT RUN, docs/ is absent from this checkout." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::the checks against docs/ did not run: docs/ is absent from this checkout"
+            echo "Against docs/: NOT RUN, docs/ is absent from this checkout." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Lint

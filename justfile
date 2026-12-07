@@ -67,15 +67,20 @@ deps:
     python3 scripts/check_dependency_direction.py --self-test
     python3 scripts/check_dependency_direction.py
 
-# Check the code against the canonical specification. The design suite in
-# docs/ is kept out of the repository, so, as in CI, the check runs wherever
-# it is present and is skipped where it is not.
+# Check the code against the specification: the checks that need only the
+# repository, after their self-test; then, where the design suite in docs/ is
+# present, the full check, which runs them again and then its own. docs/ is
+# kept out of the repository, so without it only the public checks run, and
+# the recipe says the rest did not.
 conformance:
     #!/bin/sh
+    set -e
+    python3 scripts/check_public_conformance.py --self-test
     if [ -d docs ]; then
         python3 docs/tools/check_specification_conformance.py
     else
-        echo "docs/ is not in this checkout; skipping the conformance check"
+        python3 scripts/check_public_conformance.py
+        echo "docs/ is not in this checkout; the checks against it did not run"
     fi
 
 # Fail if the vendored public suffix list is not what its record says
