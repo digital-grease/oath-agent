@@ -1564,7 +1564,16 @@ impl AgentHost {
             max_input_tokens: less(limits.max_input_tokens, spent.input_tokens),
             max_output_tokens: less(limits.max_output_tokens, spent.output_tokens),
             max_cost_micros: less(limits.max_cost_micros, spent.cost_micros),
-            max_wall_time_ms: limits.max_wall_time_ms,
+            // What its turn has left of its running time, for a root turn; a
+            // child's own is its timer's.
+            max_wall_time_ms: match caller.lineage.parent_agent_id {
+                None => limits.max_wall_time_ms.map(|limit| {
+                    limit.saturating_sub(turn.map_or(0, |turn| {
+                        root_running_ms(all.iter(), turn, self.clock.now())
+                    }))
+                }),
+                Some(_) => limits.max_wall_time_ms,
+            },
             // A child of this milestone delegates nothing (depth one).
             max_children: Some(0),
             max_concurrency: Some(0),
@@ -1682,6 +1691,88 @@ pub fn running_ms<'a>(
         total += (now.unix_nanos() - start).max(0);
     }
     u64::try_from(total / 1_000_000).unwrap_or(u64::MAX)
+}
+
+/// How long the root turn `turn` has run, in milliseconds, by `now`: from each
+/// `turn.started` or `turn.resumed` to its next `turn.waiting` or
+/// `turn.completed`, as a child's [`running_ms`], except that a wait on nothing
+/// but the turn's own delegated work, its children, its remote tasks or a
+/// child's message, is running time too, since that work is its own and would
+/// otherwise run in sequence unbounded; and that a turn its host's death
+/// interrupted ran until its host was last alive, not until the next host
+/// recorded its end, so time the host was down is not counted
+/// (**provisional**). A wait on a person, a sign-in, a process or a pause is
+/// not running time.
+pub fn root_running_ms<'a>(
+    events: impl Iterator<Item = &'a EventEnvelope>,
+    turn: oath_core::ids::TurnId,
+    now: oath_core::time::Timestamp,
+) -> u64 {
+    let mut since: Option<i128> = None;
+    let mut total: i128 = 0;
+    let mut close = |since: &mut Option<i128>, at: i128| {
+        if let Some(start) = since.take() {
+            total += (at - start).max(0);
+        }
+    };
+    for event in events {
+        let at = event.recorded_at.unix_nanos();
+        match &event.payload {
+            DomainEvent::TurnStarted(started) if started.turn_id == turn => {
+                since.get_or_insert(at);
+            }
+            DomainEvent::TurnResumed(resumed) if resumed.turn_id == turn => {
+                since.get_or_insert(at);
+            }
+            DomainEvent::TurnWaiting(waiting) if waiting.turn_id == turn => {
+                let on_its_own_work = waiting.approval_ids.is_empty()
+                    && waiting.process_ids.is_empty()
+                    && waiting.question_id.is_none()
+                    && !waiting.paused
+                    && waiting.integration_id.is_none()
+                    && (!waiting.agent_ids.is_empty()
+                        || !waiting.remote_task_ids.is_empty()
+                        || waiting.message_id.is_some());
+                if !on_its_own_work {
+                    close(&mut since, at);
+                }
+            }
+            DomainEvent::TurnCompleted(completed) if completed.turn_id == turn => {
+                let alive = completed
+                    .ending
+                    .as_ref()
+                    .and_then(|ending| ending.host_last_alive_at)
+                    .map_or(at, |alive| alive.unix_nanos().min(at));
+                close(&mut since, alive);
+            }
+            _ => {}
+        }
+    }
+    close(&mut since, now.unix_nanos());
+    u64::try_from(total / 1_000_000).unwrap_or(u64::MAX)
+}
+
+/// What the root turn `turn` spent, its children's charges with it: what a
+/// continuation of it is carved from. A call its host's death left `UNKNOWN`
+/// counts as a call, and its unreported tokens are not charged.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn turn_spend(
+    db: &Database,
+    all: &[EventEnvelope],
+    root: AgentId,
+    turn: oath_core::ids::TurnId,
+) -> oath_store::StoreResult<TurnSpend> {
+    let mut spent = spend_of(all.iter().filter(|e| e.turn_id == Some(turn)));
+    let held = children_charge(db, all, root, Some(turn), None, false)?;
+    spent.model_calls = spent.model_calls.saturating_add(held.model_calls);
+    spent.tool_calls = spent.tool_calls.saturating_add(held.tool_calls);
+    spent.input_tokens = spent.input_tokens.saturating_add(held.input_tokens);
+    spent.output_tokens = spent.output_tokens.saturating_add(held.output_tokens);
+    spent.cost_micros = spent.cost_micros.saturating_add(held.cost_micros);
+    Ok(spent)
 }
 
 /// The turn whose call admitted `child`: its admission is caused by that call.
@@ -1872,9 +1963,10 @@ pub fn spend_of<'a>(events: impl Iterator<Item = &'a EventEnvelope>) -> TurnSpen
             }
             DomainEvent::InferenceInvocationStarted(_) => spend.model_calls += 1,
             DomainEvent::InferenceInvocationCompleted(completed) => {
+                // Every token sent.
                 spend.input_tokens = spend
                     .input_tokens
-                    .saturating_add(completed.usage.input_tokens);
+                    .saturating_add(completed.usage.sent_input_tokens());
                 spend.output_tokens = spend
                     .output_tokens
                     .saturating_add(completed.usage.output_tokens);

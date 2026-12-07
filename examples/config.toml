@@ -94,6 +94,8 @@ bell = false
 # A turn whose steps change nothing this many times in a row has stopped
 # getting anywhere, and is stopped.
 max_iterations_without_progress = 8
+# The most minutes one turn works, not counting the time it waits on you.
+# max_running_minutes = 120
 # How hard a turn asks its model to think: off, minimal, low, medium, high,
 # xhigh or max. A model without the level is asked for the nearest one it
 # has. `:reasoning` in the shell, or `oath session reasoning`, sets one
@@ -108,6 +110,7 @@ reasoning = "medium"
 max_model_calls = 16
 max_tool_calls = 64
 max_iterations_without_progress = 8
+max_running_minutes = 60
 
 [undo]
 # A restore point before each turn's work, so `oath session undo` can put a

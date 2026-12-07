@@ -177,6 +177,96 @@ impl Lab {
         turn_id
     }
 
+    /// A turn of `session` its host was running when it stopped, admitted
+    /// unattended with `calls` model calls of its own allocation, having
+    /// started `made` of them. Returns the turn and its budget.
+    fn running_unattended_turn(
+        &self,
+        session: &Session,
+        calls: u64,
+        made: u64,
+    ) -> (TurnId, oath_core::ids::BudgetId) {
+        let turn_id: TurnId = self.writer.ids().next();
+        let budget_id: oath_core::ids::BudgetId = self.writer.ids().next();
+        let intent = Some(oath_core::session::TurnIntent::Unattended);
+        self.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::turn(turn_id),
+                    self.clock.now(),
+                    DomainEvent::TurnStarted(TurnStarted {
+                        turn_id,
+                        trigger_event_id: session.last,
+                        intent,
+                        budget_id: Some(budget_id),
+                    }),
+                )
+                .principal(session.principal)
+                .session(session.id)
+                .turn(turn_id)
+                .task(session.task)
+                .agent(session.agent)
+                .build(),
+                vec![
+                    StateMutation::InsertBudget(Box::new(oath_core::budget::Budget {
+                        id: budget_id,
+                        owner: oath_core::budget::BudgetOwner::Turn(turn_id),
+                        parent_budget_id: None,
+                        limits: oath_core::budget::ResourceLimits {
+                            max_calls: Some(calls),
+                            max_tool_calls: Some(64),
+                            ..Default::default()
+                        },
+                        max_no_progress_iterations: Some(8),
+                        created_at: self.clock.now(),
+                    })),
+                    StateMutation::InsertTurn(Box::new(Turn {
+                        id: turn_id,
+                        session_id: session.id,
+                        task_id: Some(session.task),
+                        root_agent_id: session.agent,
+                        agent_id: Some(session.agent),
+                        status: TurnStatus::Running,
+                        started_at: self.clock.now(),
+                        completed_at: None,
+                        trigger_event_id: session.last,
+                        intent,
+                        budget_id: Some(budget_id),
+                    })),
+                ],
+            )
+            .unwrap();
+        // The calls it had started, as the ledger records each.
+        for _ in 0..made {
+            self.writer
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::turn(turn_id),
+                        self.clock.now(),
+                        DomainEvent::InferenceInvocationStarted(
+                            oath_core::event::InferenceInvocationStarted {
+                                invocation_id: self.writer.ids().next(),
+                                route_decision_id: self.writer.ids().next(),
+                                context_manifest_id: self.writer.ids().next(),
+                                attempt_index: 1,
+                                retry_of_invocation_id: None,
+                                retry_reason: None,
+                            },
+                        ),
+                    )
+                    .principal(session.principal)
+                    .session(session.id)
+                    .turn(turn_id)
+                    .task(session.task)
+                    .agent(session.agent)
+                    .build(),
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        (turn_id, budget_id)
+    }
+
     /// A call's arguments as a turn records them: inline, or held in an
     /// artifact when too large to be.
     fn arguments(&self, arguments: &serde_json::Value) -> ContentRef {
@@ -3061,4 +3151,81 @@ fn a_restored_turn_joined_on_a_child_whose_approval_lapsed_waits_for_its_person(
         "the child's question lapsed"
     );
     lab.assert_held_restored(&daemon, session_id, waited.turn_id, taken);
+}
+
+/// What a turn was admitted with: its intent and its own budget.
+fn allocation_of(
+    lab: &Lab,
+    turn: TurnId,
+) -> (
+    Option<oath_core::session::TurnIntent>,
+    oath_core::budget::Budget,
+) {
+    let reader = lab.db.reader().unwrap();
+    let turn = session::get_turn(&reader, turn).unwrap().unwrap();
+    let budget = oath_store::repository::budget::get(&reader, turn.budget_id.unwrap())
+        .unwrap()
+        .unwrap();
+    (turn.intent, budget)
+}
+
+// A task its host's death interrupted, continued by a host by itself, is
+// continued within what is left of the interrupted turn's allocation, not a new
+// one: a turn admitted unattended with sixteen model calls, interrupted after
+// ten, is continued with six, carved from it and unattended as it was, and
+// stops there.
+#[test]
+fn a_continuation_a_host_starts_has_what_is_left_of_its_predecessors_allocation() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let (interrupted, given) = lab.running_unattended_turn(&session, 16, 10);
+    let _ = lab.start(HostKind::Embedded);
+    let reads: Vec<serde_json::Value> = (0..20)
+        .map(|_| tool_call("inspect.file", serde_json::json!({ "path": "src/lib.rs" })))
+        .chain([text("done")])
+        .collect();
+    let runtime = lab.scripted(&reads);
+    let outcome = block_on(runtime.resume(session.id, Cancellation::new())).unwrap();
+    assert_ne!(outcome.turn_id, interrupted, "continued in a new turn");
+    let (intent, carved) = allocation_of(&lab, outcome.turn_id);
+    assert_eq!(intent, Some(oath_core::session::TurnIntent::Unattended));
+    assert_eq!(
+        carved.parent_budget_id,
+        Some(given),
+        "carved from its predecessor's"
+    );
+    assert_eq!(
+        carved.limits.max_calls,
+        Some(6),
+        "sixteen less the ten it made"
+    );
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    assert_eq!(outcome.model_calls, 6);
+}
+
+// Q4: a person's resume of a task its host's death interrupted is the
+// person's act, and admits a new allocation for the intent it declares.
+#[test]
+fn a_persons_resume_of_an_interrupted_task_admits_a_new_allocation() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let _ = lab.running_unattended_turn(&session, 16, 10);
+    let _ = lab.start(HostKind::Embedded);
+    let runtime = lab.scripted(&[text("done")]);
+    let outcome = block_on(runtime.resume_declaring(
+        Some(session.principal),
+        session.id,
+        Some(oath_core::session::TurnIntent::Unattended),
+        Cancellation::new(),
+    ))
+    .unwrap()
+    .expect("a turn went on");
+    let (intent, fresh) = allocation_of(&lab, outcome.turn_id);
+    assert_eq!(intent, Some(oath_core::session::TurnIntent::Unattended));
+    assert_eq!(fresh.parent_budget_id, None, "carved from nothing");
+    assert_eq!(
+        fresh.limits.max_calls,
+        oath_runtime::TurnLimits::unattended().resources.max_calls,
+        "the host's unattended limits, whole"
+    );
 }

@@ -1754,14 +1754,41 @@ impl InProcessSessionRuntime {
                 self.config.limits_for(intent.intent),
             ));
         }
-        let before = session_repo::get_turn(&self.db.reader()?, interruption.turn_id)?;
+        let reader = self.db.reader()?;
+        let before = session_repo::get_turn(&reader, interruption.turn_id)?;
+        let allocation = match before.as_ref().and_then(|turn| turn.budget_id) {
+            Some(id) => oath_store::repository::budget::get(&reader, id)?,
+            None => None,
+        };
+        drop(reader);
         let intent = before
+            .as_ref()
             .and_then(|turn| turn.intent)
             .unwrap_or(self.config.intent);
-        Ok(Admission::fresh(
-            Declared::said(intent),
-            self.config.limits_for(intent),
-        ))
+        // A predecessor recorded before allocations were is continued as
+        // before, within the host's limits now.
+        let (Some(before), Some(allocation)) = (before, allocation) else {
+            return Ok(Admission::fresh(
+                Declared::said(intent),
+                self.config.limits_for(intent),
+            ));
+        };
+        // What it and its children spent, and how long it ran until its host
+        // was last alive, come out of what it was given (Q4).
+        use oath_store::EventStore as _;
+        let all = self
+            .events
+            .read(&oath_store::EventQuery::for_session(before.session_id))?;
+        let spent = crate::agents::turn_spend(&self.db, &all, before.root_agent_id, before.id)?;
+        let ran = crate::agents::root_running_ms(all.iter(), before.id, self.clock.now());
+        Ok(Admission {
+            limits: crate::budget::TurnLimits::of_turn_budget(&allocation).left_after(&spent, ran),
+            admitting: crate::turn::Admitting {
+                intent,
+                declared: true,
+                parent_budget_id: Some(allocation.id),
+            },
+        })
     }
 
     /// A person's `session.resume`, as `by`: a paused session resumed first,
@@ -6471,7 +6498,8 @@ impl InProcessSessionRuntime {
                     for observation in &mut history.observations {
                         observation.image = None;
                     }
-                    history.spend.input_tokens += completed.usage.input_tokens;
+                    // Every token sent.
+                    history.spend.input_tokens += completed.usage.sent_input_tokens();
                     history.spend.output_tokens += completed.usage.output_tokens;
                     history.spend.cost_micros += completed.usage.cost_micros.unwrap_or(0);
                 }
@@ -6685,6 +6713,8 @@ impl InProcessSessionRuntime {
             }
             _ => String::new(),
         };
+        // How long it ran before, for a root turn's wall-time limit.
+        history.ran_ms = crate::agents::root_running_ms(all.iter(), turn.id, self.clock.now());
         Ok(crate::turn::Resumption {
             turn_id: turn.id,
             task,

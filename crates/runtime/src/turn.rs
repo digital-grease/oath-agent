@@ -714,6 +714,11 @@ impl TurnRunner<'_> {
             ));
         }
         let started = self.writer.commit_all(batch)?.remove(0);
+        // A root turn's wall-time limit is its running time from here; a
+        // child's is its timer's.
+        if handle.agent_id == handle.root_agent_id {
+            budget = budget.with_running(0, started.recorded_at);
+        }
         // The span's restore point, taken on a thread of its own beside the
         // turn's first compilation and model call, which write nothing.
         let span = self.open_span(
@@ -1744,6 +1749,10 @@ impl TurnRunner<'_> {
         }
         self.activate_recorded_constraints(handle, turn_id, &mut progress)?;
         let mut budget = TurnBudget::resumed(self.limits, history.spend);
+        // What it ran before, and from now.
+        if handle.agent_id == handle.root_agent_id {
+            budget = budget.with_running(history.ran_ms, self.clock.now());
+        }
         // The person's answers to its questions are the calls' results. They
         // are their words, and authorize nothing (invariant 10).
         for answer in person_answers {
@@ -2536,6 +2545,9 @@ impl TurnRunner<'_> {
                         .map_err(StopReason::Host)?,
                 );
             }
+            budget
+                .check_running(self.clock.now())
+                .map_err(StopReason::Budget)?;
             budget.charge_model_call().map_err(StopReason::Budget)?;
 
             let invocation_id: InvocationId = self.writer.ids().next();
@@ -3177,6 +3189,9 @@ impl TurnRunner<'_> {
                 // host joins them first, and the turn resumes with their
                 // results.
                 if let Some(running) = self.running_children(handle)? {
+                    budget
+                        .check_running(self.clock.now())
+                        .map_err(StopReason::Budget)?;
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
                     if self
                         .host_join(handle, turn_id, progress, budget, running)
@@ -3391,6 +3406,9 @@ impl TurnRunner<'_> {
                 // asks no capability and has no effect beyond the session's
                 // own records.
                 HarnessAction::DirectToolCall(call) if call.name == crate::questions::TOOL => {
+                    budget
+                        .check_running(self.clock.now())
+                        .map_err(StopReason::Budget)?;
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
                     let asked = self.ask_person(handle, turn_id, progress, call)?;
                     summary.every_action_refused = false;
@@ -3406,6 +3424,9 @@ impl TurnRunner<'_> {
                     // whatever host calls it makes. **Provisional**: its host
                     // calls are journaled as operations each, and a budget on
                     // them waits for the budgets later milestones.
+                    budget
+                        .check_running(self.clock.now())
+                        .map_err(StopReason::Budget)?;
                     budget.charge_tool_call().map_err(StopReason::Budget)?;
                     let Some(outcome) = self
                         .run_tool(handle, turn_id, progress, budget, call)
@@ -8837,6 +8858,8 @@ pub(crate) struct TurnHistory {
     pub(crate) observations: Vec<crate::observation::Observation>,
     /// What it had spent.
     pub(crate) spend: crate::budget::TurnSpend,
+    /// How long it had run, for a root turn's wall-time limit.
+    pub(crate) ran_ms: u64,
     /// Whether it recorded a deliverable.
     pub(crate) delivered: bool,
 }

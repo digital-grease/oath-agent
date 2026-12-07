@@ -26,11 +26,13 @@ run in the daemon. `oath session show <session>` says later how it went.
 
 A turn one of these commands starts is one nobody is known to watch, so it
 runs within `[turn.unattended]` as well as `[turn]`: by default sixteen
-model calls and sixty-four tool calls. Where it reaches one, it stops, the
+model calls, sixty-four tool calls and an hour of running time, the time it
+works and not the time it waits on you. Where it reaches one, it stops, the
 command ends with `9` naming the key that raises it, and another prompt
-goes on. A turn keeps the limits it started with, so attaching the shell
-to it, or restarting the daemon, changes neither; a prompt you type in the
-shell starts a turn you watch, which `[turn]` alone bounds
+goes on. A turn keeps the limits it started with, so attaching the shell to
+it, or restarting the daemon, changes neither, and a turn the next daemon
+continues after a restart has only what the stopped one left; a prompt you
+type in the shell starts a turn you watch, which `[turn]` alone bounds
 ([Configuration](configuration.md)).
 
 Ctrl-C cancels the turn the command follows, as it does with

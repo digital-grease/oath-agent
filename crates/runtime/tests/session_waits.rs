@@ -53,6 +53,11 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
+        Self::stepping(1_000_000)
+    }
+
+    /// A lab whose clock moves `step_nanos` on every read.
+    fn stepping(step_nanos: i64) -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
         std::fs::write(
@@ -62,7 +67,7 @@ impl Lab {
         .unwrap();
         let db =
             Arc::new(Database::open(DatabaseConfig::new(dir.path().join("state.db"))).unwrap());
-        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
+        let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, step_nanos));
         let writer = Arc::new(
             EventWriter::new(Arc::clone(&db), clock.clone(), 64)
                 .with_ids(Arc::new(SeededIds::new(SEED))),
@@ -744,6 +749,90 @@ async fn a_waiting_turn_resumed_by_a_restarted_host_keeps_the_allocation_it_was_
         next.limits.max_calls, None,
         "the host's limits, as they are now"
     );
+}
+
+/// A turn's limits of `seconds` of running time and nothing else.
+fn running_for(seconds: u64) -> oath_runtime::TurnLimits {
+    oath_runtime::TurnLimits {
+        resources: oath_core::budget::ResourceLimits {
+            max_wall_time_ms: Some(seconds * 1000),
+            ..Default::default()
+        },
+        ..oath_runtime::TurnLimits::default()
+    }
+}
+
+// A root turn's wall-time limit is its running time, checked before each call,
+// so a turn that keeps going on a clock that moves a second at every read is
+// stopped once it has run a minute, saying so, before the forty reads its model
+// would have made.
+#[tokio::test]
+async fn a_root_turn_stops_once_it_has_run_its_running_time() {
+    let lab = Lab::stepping(1_000_000_000);
+    let reads: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            call(
+                "fs.read",
+                serde_json::json!({ "path": format!("src/{i}.rs") }),
+            )
+        })
+        .chain([text("read them all")])
+        .collect();
+    for i in 0..40 {
+        std::fs::write(
+            lab.dir.path().join(format!("workspace/src/{i}.rs")),
+            "fn f() {}\n",
+        )
+        .unwrap();
+    }
+    let host = lab.host_within(&reads, Some(running_for(60)));
+    let session_id = host.create_session("read the files").await.unwrap();
+    let outcome = host
+        .prompt(session_id, "read every file", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    let failure = outcome.failure.expect("why it stopped");
+    assert!(
+        failure.contains("seconds of running time reached its limit of 60"),
+        "{failure}"
+    );
+    assert!(outcome.model_calls < 41, "stopped before its model's end");
+}
+
+// Time a root turn waits on its person is not running time. A turn with ten
+// minutes of it asks a question, two hours pass before the answer, and it goes
+// on to its end.
+#[tokio::test]
+async fn time_a_turn_waits_on_its_person_is_not_running_time() {
+    let lab = Lab::stepping(1_000_000_000);
+    let first = lab.host_within(
+        &[ask("Which branch should I base this on?", &["main", "dev"])],
+        Some(running_for(10 * 60)),
+    );
+    let session_id = first.create_session("look after the server").await.unwrap();
+    let waited = first
+        .prompt(session_id, "open the pull request", Cancellation::new())
+        .await
+        .unwrap();
+    let question_id = waited.waiting_on_question.expect("it waits on a question");
+    first.shutdown().await;
+    drop(first);
+    lab.clock
+        .advance(std::time::Duration::from_secs(2 * 60 * 60));
+    let restarted = lab.host(&[
+        call("fs.read", serde_json::json!({ "path": "src/lib.rs" })),
+        text("based on dev"),
+    ]);
+    restarted
+        .answer_question(lab.person(session_id), question_id, "dev")
+        .unwrap();
+    let resumed = restarted
+        .resume(session_id, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(resumed.turn_id, waited.turn_id);
+    assert_eq!(resumed.outcome, LoopOutcome::TurnComplete, "{resumed:?}");
 }
 
 // `person.ask` records the question pending and parks the root's turn durably,

@@ -1378,6 +1378,24 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Every input token the call sent: fresh, read from a provider's cache
+    /// and written to it, what an input-token ceiling counts, as a session's
+    /// usage says what was sent.
+    #[must_use]
+    pub const fn sent_input_tokens(&self) -> u64 {
+        let cached = match self.cached_input_tokens {
+            Some(n) => n,
+            None => 0,
+        };
+        let written = match self.cache_write_tokens {
+            Some(n) => n,
+            None => 0,
+        };
+        self.input_tokens
+            .saturating_add(cached)
+            .saturating_add(written)
+    }
+
     /// Whether an invocation that used `self` and stopped for `finish`
     /// contributed anything to a turn's or a session's totals: anything but
     /// zero tokens with an ending that says no answer came, a cancel, a

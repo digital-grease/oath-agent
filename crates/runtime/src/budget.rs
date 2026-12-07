@@ -65,6 +65,35 @@ pub const ROOT_MAX_RUNNING_CHILDREN: u32 = 3;
 pub const HOST_MODEL_SLOTS: usize = 4;
 
 impl TurnLimits {
+    /// What is left of these limits once `spent` and `ran_ms` of running
+    /// time are taken from them: the allocation a continuation its host
+    /// starts is admitted with, carved from its predecessor's. A dimension
+    /// spent is left at zero, which stops the continuation before its first
+    /// call; one unset stays unset. Its no-progress bound is its own, its count
+    /// beginning again.
+    #[must_use]
+    pub fn left_after(self, spent: &TurnSpend, ran_ms: u64) -> Self {
+        let less = |limit: Option<u64>, used: u64| limit.map(|l| l.saturating_sub(used));
+        let tool_calls = less(
+            self.resources.max_tool_calls.or(self.max_tool_calls),
+            spent.tool_calls,
+        );
+        Self {
+            resources: ResourceLimits {
+                max_cost_micros: less(self.resources.max_cost_micros, spent.cost_micros),
+                max_input_tokens: less(self.resources.max_input_tokens, spent.input_tokens),
+                max_output_tokens: less(self.resources.max_output_tokens, spent.output_tokens),
+                max_calls: less(self.resources.max_calls, spent.model_calls),
+                max_tool_calls: tool_calls,
+                max_wall_time_ms: less(self.resources.max_wall_time_ms, ran_ms),
+                max_external_calls: less(self.resources.max_external_calls, spent.external_calls),
+                ..self.resources
+            },
+            max_tool_calls: tool_calls,
+            max_no_progress_iterations: self.max_no_progress_iterations,
+        }
+    }
+
     /// The durable limits a root turn's own budget records, its allocation:
     /// these limits, tool calls among them, and no bound on children, which
     /// stay its root's record's. Its no-progress bound is
@@ -202,6 +231,9 @@ pub const TOOL_CALLS: &str = "tool calls";
 /// The bound on a turn's iterations without progress, as a stop names it.
 pub const NO_PROGRESS: &str = "iterations without progress";
 
+/// The bound on a root turn's running time, as a stop names it, in seconds.
+pub const RUNNING_TIME: &str = "seconds of running time";
+
 impl BudgetExhausted {
     /// The `[turn]` key that sets this bound, for one a person's
     /// `config.toml` sets ([`crate::settings::TURN_KEYS`]); `None` for one
@@ -212,6 +244,7 @@ impl BudgetExhausted {
             MODEL_CALLS => Some("max_model_calls"),
             TOOL_CALLS => Some("max_tool_calls"),
             NO_PROGRESS => Some("max_iterations_without_progress"),
+            RUNNING_TIME => Some("max_running_minutes"),
             _ => None,
         }
     }
@@ -251,6 +284,7 @@ impl BudgetExhausted {
             MODEL_CALLS => watched.resources.max_calls,
             TOOL_CALLS => watched.max_tool_calls,
             NO_PROGRESS => watched.max_no_progress_iterations.map(u64::from),
+            RUNNING_TIME => watched.resources.max_wall_time_ms.map(|ms| ms / 1000),
             _ => None,
         } == Some(self.limit);
         let table = if by_turn {
@@ -301,6 +335,17 @@ pub struct TurnBudget {
     /// and all of what each still running was given. It comes out of the
     /// turn's limits as the turn's own spend does.
     delegated: TurnSpend,
+    /// For a root turn, the running time its wall-time limit is held to
+    /// ([`TurnBudget::with_running`]); a child's is held by its timer.
+    running: Option<Running>,
+}
+
+/// A root turn's running time: what it ran before this run, and when this
+/// run began.
+#[derive(Debug, Clone, Copy)]
+struct Running {
+    before_ms: u64,
+    since: oath_core::time::Timestamp,
 }
 
 impl TurnBudget {
@@ -312,7 +357,44 @@ impl TurnBudget {
             limits,
             spend,
             delegated: NOTHING,
+            running: None,
         }
+    }
+
+    /// This budget, holding a root turn's wall-time limit to its running
+    /// time: `before_ms` it ran before this run, and from `since`, when this
+    /// run began.
+    #[must_use]
+    pub const fn with_running(mut self, before_ms: u64, since: oath_core::time::Timestamp) -> Self {
+        self.running = Some(Running { before_ms, since });
+        self
+    }
+
+    /// Whether a root turn may start another call at `now`: refused once its
+    /// running time reaches its wall-time limit. Checked before each model
+    /// call and each tool call, as its other limits are, never by cancelling
+    /// one in flight, so a turn overruns by at most the call it was in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetExhausted`] once the limit is reached.
+    pub fn check_running(&self, now: oath_core::time::Timestamp) -> Result<(), BudgetExhausted> {
+        let (Some(limit), Some(running)) = (self.limits.resources.max_wall_time_ms, self.running)
+        else {
+            return Ok(());
+        };
+        let this_run =
+            u64::try_from(((now.unix_nanos() - running.since.unix_nanos()) / 1_000_000).max(0))
+                .unwrap_or(u64::MAX);
+        let ran = running.before_ms.saturating_add(this_run);
+        if ran >= limit {
+            return Err(BudgetExhausted {
+                bound: RUNNING_TIME,
+                limit: limit / 1000,
+                spent: ran / 1000,
+            });
+        }
+        Ok(())
     }
 
     /// Account for what this turn's children hold of it, replacing what was
@@ -328,6 +410,7 @@ impl TurnBudget {
             limits,
             spend: NOTHING,
             delegated: NOTHING,
+            running: None,
         }
     }
 
@@ -428,7 +511,12 @@ impl TurnBudget {
         &mut self,
         usage: &oath_core::inference::Usage,
     ) -> Result<(), BudgetExhausted> {
-        self.spend.input_tokens = self.spend.input_tokens.saturating_add(usage.input_tokens);
+        // Every token sent, read from a cache and written to one as well as
+        // fresh, as admission estimates the whole prompt.
+        self.spend.input_tokens = self
+            .spend
+            .input_tokens
+            .saturating_add(usage.sent_input_tokens());
         self.spend.output_tokens = self.spend.output_tokens.saturating_add(usage.output_tokens);
         self.spend.cost_micros = self
             .spend
@@ -882,6 +970,97 @@ mod tests {
             tokens.for_person(),
             "input tokens reached its limit of 1 at 1: send another prompt to go on"
         );
+    }
+
+    // A root turn's wall-time limit holds its running time, what it ran before
+    // and since this run began, refusing the next call once it is reached, in
+    // seconds; a budget given no running time, a child's, is never stopped by
+    // it here.
+    #[test]
+    fn a_root_turns_running_time_refuses_the_next_call_once_it_reaches_its_limit() {
+        use oath_core::time::Timestamp;
+        let minute = TurnLimits {
+            resources: ResourceLimits {
+                max_wall_time_ms: Some(60_000),
+                ..ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        };
+        let at =
+            |seconds: i64| Timestamp::from_unix_nanos(i128::from(seconds) * 1_000_000_000).unwrap();
+        let budget = TurnBudget::new(minute).with_running(30_000, at(100));
+        assert!(budget.check_running(at(129)).is_ok(), "fifty-nine seconds");
+        let stopped = budget.check_running(at(130)).unwrap_err();
+        assert_eq!(stopped.bound, RUNNING_TIME);
+        assert_eq!((stopped.limit, stopped.spent), (60, 60));
+        assert_eq!(stopped.setting(), Some("max_running_minutes"));
+        assert!(
+            TurnBudget::new(minute).check_running(at(10_000)).is_ok(),
+            "a child's is its timer's"
+        );
+    }
+
+    // What is left of an allocation once a turn's spend and running time come
+    // out of it, each dimension apart, a spent one at zero and an unset one
+    // unset; the no-progress bound is the allocation's own.
+    #[test]
+    fn what_is_left_of_an_allocation_is_each_limit_less_what_was_spent() {
+        let given = TurnLimits {
+            resources: ResourceLimits {
+                max_calls: Some(16),
+                max_wall_time_ms: Some(60 * 60 * 1000),
+                max_output_tokens: Some(1000),
+                ..ResourceLimits::default()
+            },
+            max_tool_calls: Some(64),
+            max_no_progress_iterations: Some(8),
+        };
+        let spent = TurnSpend {
+            model_calls: 10,
+            tool_calls: 70,
+            output_tokens: 400,
+            input_tokens: 9_999,
+            ..TurnSpend::default()
+        };
+        let left = given.left_after(&spent, 25 * 60 * 1000);
+        assert_eq!(left.resources.max_calls, Some(6));
+        assert_eq!(left.max_tool_calls, Some(0), "spent past it, left at none");
+        assert_eq!(left.resources.max_tool_calls, Some(0));
+        assert_eq!(left.resources.max_wall_time_ms, Some(35 * 60 * 1000));
+        assert_eq!(left.resources.max_output_tokens, Some(600));
+        assert_eq!(left.resources.max_input_tokens, None, "unset stays unset");
+        assert_eq!(left.max_no_progress_iterations, Some(8));
+        // Nothing left of a dimension stops the next call at once.
+        let mut nothing = TurnBudget::new(given.left_after(
+            &TurnSpend {
+                model_calls: 16,
+                ..TurnSpend::default()
+            },
+            0,
+        ));
+        assert!(nothing.charge_model_call().is_err());
+    }
+
+    // An input-token ceiling counts every token sent, read from a cache and
+    // written to it as well as fresh.
+    #[test]
+    fn an_input_ceiling_counts_what_a_cache_read_and_wrote() {
+        let mut budget = TurnBudget::new(TurnLimits {
+            resources: ResourceLimits {
+                max_input_tokens: Some(100),
+                ..ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        });
+        let usage = oath_core::inference::Usage {
+            input_tokens: 10,
+            cached_input_tokens: Some(50),
+            cache_write_tokens: Some(30),
+            ..oath_core::inference::Usage::default()
+        };
+        budget.record_usage(&usage).unwrap();
+        assert_eq!(budget.spend().input_tokens, 90, "fresh, read and written");
+        assert!(budget.record_usage(&usage).is_err(), "180 is past 100");
     }
 
     // An unattended turn's stop names `[turn.unattended]`'s key, or `[turn]`'s
