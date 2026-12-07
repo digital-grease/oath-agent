@@ -4830,33 +4830,16 @@ fn runtime_config(
     // profiles they adopted, and the harness policy they promoted. And the
     // instruction files and undo its `config.toml` files give: every root turn
     // takes restore points unless `[undo] enabled = false`.
-    let mut config = RuntimeConfig::new(workspace, model)
+    let config = RuntimeConfig::new(workspace, model)
         .with_policy_directories(oath_runtime::policy_files::PolicyDirectories::host())
         .with_extension_directories(oath_runtime::extensions::ExtensionDirectories::host())
         .with_profile_directories(oath_runtime::profiles::ProfileDirectories::host())
         .with_harness(harness_in_effect())
-        .with_instruction_names(files.names.clone())
-        .with_undo(files.undo.clone())
-        .with_plan_issuer(accounts::plan_issuer());
-    // The one deployment that curates, `[memory] curator`, unless a
-    // curator's flag names one of its own.
-    if let Some(curator) = &files.settings.memory.curator {
-        config = config.with_curator_deployment(curator.clone());
-    }
-    // The person's toolchain in the sandbox, `[sandbox]`.
-    config = config.with_toolchain(toolchain_in_effect());
-    // The host's kernels' bounds, `[python]`.
-    config = config.with_kernel_bounds(files.settings.python.bounds());
-    // The bounds each turn runs within, `[turn]`: no call limit unless it
-    // names one; and those of a turn no person is known to watch,
-    // `[turn.unattended]` within `[turn]`.
-    config = config
-        .with_turn_settings(files.settings.turn.limits())
-        .with_unattended_turn_settings(files.settings.turn.unattended_limits())
-        // The level a session's turns prefer where it sets none.
-        .with_reasoning(files.settings.turn.reasoning);
-    // The person's notifier, `[notify]`, which a daemon runs.
-    config = config.with_notify(files.settings.notify.clone());
+        .with_plan_issuer(accounts::plan_issuer())
+        // The person's toolchain in the sandbox, `[sandbox]`.
+        .with_toolchain(toolchain_in_effect());
+    // And what the system's and the person's `config.toml` give.
+    let mut config = with_config_files(config, files);
     // The accounts a plan is used through are the host's, and no session
     // works where they are kept. The egress gateway's authority is kept there
     // too, for a process holding a stand-in.
@@ -4898,6 +4881,39 @@ fn runtime_config(
             .with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable));
     }
     config.granting(allow).map_err(CliError::Runtime)
+}
+
+/// `config` with what the system's and the person's `config.toml`, as
+/// `files` read them, give a host: every host this process builds, in
+/// process or the daemon, takes them here ([`runtime_config`]).
+fn with_config_files(
+    config: RuntimeConfig,
+    files: &oath_runtime::instructions::Loaded,
+) -> RuntimeConfig {
+    let mut config = config
+        .with_instruction_names(files.names.clone())
+        .with_undo(files.undo.clone());
+    // The one deployment that curates, `[memory] curator`, unless a
+    // curator's flag names one of its own.
+    if let Some(curator) = &files.settings.memory.curator {
+        config = config.with_curator_deployment(curator.clone());
+    }
+    // The host's kernels' bounds, `[python]`.
+    config = config.with_kernel_bounds(files.settings.python.bounds());
+    // The bounds each turn runs within, `[turn]`: no call limit unless it
+    // names one; and those of a turn no person is known to watch,
+    // `[turn.unattended]` within `[turn]`.
+    config = config
+        .with_turn_settings(files.settings.turn.limits())
+        .with_unattended_turn_settings(files.settings.turn.unattended_limits())
+        // The level a session's turns prefer where it sets none.
+        .with_reasoning(files.settings.turn.reasoning);
+    // The person's notifier, `[notify]`, which a daemon runs.
+    config = config.with_notify(files.settings.notify.clone());
+    // The checks a pass must have run, by folder, before a standing answer
+    // publishes it, `[verify]`: every broker, workspace service and publish
+    // question the host builds holds them.
+    config.with_required_checks(files.settings.verify.clone())
 }
 
 /// Where a host keeps the private copies of its own executable, under its
@@ -5375,7 +5391,10 @@ fn build_host(
     .with_undo(config.undo.clone())
     // And by what its policy files classify, a person's secret paths among
     // them.
-    .with_policy_directories(config.policy_directories.clone());
+    .with_policy_directories(config.policy_directories.clone())
+    // And every workspace service it builds holds the checks a person
+    // requires of a folder's pass, as the daemon's recovery's do.
+    .with_required_checks(config.required_checks.clone());
     recovery
         .before_runtime(&data_dir, &artifacts)
         .map_err(CliError::Runtime)?;
@@ -6951,9 +6970,16 @@ fn local_extensions(cli: &Cli) -> Result<oath_runtime::extensions::ExtensionHost
         what: "the current directory".to_owned(),
         source: e,
     })?;
-    let (host, notices) =
-        oath_runtime::extensions::host_for_directory(db, writer, clock, artifacts, data_dir, &cwd)
-            .map_err(CliError::Runtime)?;
+    let (host, notices) = oath_runtime::extensions::host_for_directory(
+        db,
+        writer,
+        clock,
+        artifacts,
+        data_dir,
+        &cwd,
+        &config_in_effect().settings.verify,
+    )
+    .map_err(CliError::Runtime)?;
     for notice in notices {
         eprintln!("{notice}");
     }
@@ -7577,6 +7603,46 @@ fn check_line(check: &oath_protocol::dto::CheckSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The person's `[verify]` reaches every host this binary builds, through
+    // the function `runtime_config` gives each host's configuration its
+    // `config.toml` with, so a host started on a file naming a folder's checks
+    // holds them.
+    #[test]
+    fn the_persons_required_checks_reach_the_host_this_binary_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "schema_version = 1\n[[verify.required]]\nfolder = \"{}\"\nchecks = [\"make check\"]\n",
+                folder.display()
+            ),
+        )
+        .unwrap();
+        let files = oath_runtime::instructions::load(&oath_runtime::instructions::ConfigFiles {
+            system: None,
+            user: Some(file),
+        });
+        assert!(files.refusal.is_none(), "{:?}", files.refusal);
+        let config = with_config_files(
+            RuntimeConfig::new(
+                &folder,
+                ModelSource::Scripted {
+                    script: "{\"turns\": []}".to_owned(),
+                },
+            ),
+            &files,
+        );
+        assert_eq!(
+            config
+                .required_checks
+                .for_folder(&std::fs::canonicalize(&folder).unwrap()),
+            ["make check"]
+        );
+    }
 
     // A check is printed with the host's words first and the verifier's quoted
     // on one line after them, so a detail cannot print a line of its own that

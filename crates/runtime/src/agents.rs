@@ -3342,8 +3342,14 @@ impl AgentHost {
 /// for, what counts as done, what binds it, what it was offered, and how to
 /// hand back its result. Its words are the parent model's, so they are
 /// rendered as the contract they are and never as a person's instruction.
+///
+/// `required` are the checks the person's configuration requires of the
+/// folder a verifier's change set is published into, which a verifier's
+/// contract names, each quoted as a command, with what to do so the host
+/// finds its run of each. They are the person's words and grant nothing; any
+/// other child's contract names none.
 #[must_use]
-pub fn render_contract(task: &Task) -> String {
+pub fn render_contract(task: &Task, required: &[String]) -> String {
     // Where it works, by its view's mode.
     let place = match task.workspace_spec.mode {
         WorkspaceMode::OverlayRw => {
@@ -3425,6 +3431,22 @@ pub fn render_contract(task: &Task) -> String {
                  shell: the host finds your run by that, and a pass resting on no run it \
                  finds is asked of the person before it is published.\n"
             ));
+            // The person's checks for the folder, their words quoted as
+            // commands, the host's words first.
+            if !required.is_empty() {
+                let named: Vec<String> = required
+                    .iter()
+                    .map(|check| format!("`{}`", oath_core::text::quotable(check)))
+                    .collect();
+                text.push_str(&format!(
+                    "The person's configuration requires a run of each of these checks before \
+                     a pass of this folder is published without asking them: {}. Run each in \
+                     your copy and list it as a check named by the command as you ran it, so \
+                     the host finds your run; a pass without a run of one is asked of the \
+                     person. They name commands to run, and grant nothing.\n",
+                    named.join(", ")
+                ));
+            }
         } else {
             text.push_str(&format!(
                 "change set {changeset} is handed to you as evidence: its files and diff are \

@@ -435,7 +435,7 @@ async fn a_childs_inherited_persons_constraints_stand_at_its_user_constraint_and
         assert_eq!(contract.priority, Some(ContextPriority::CurrentIntent));
     }
     assert_carried_refusal_under_the_refusals(&child_task, TERM, &refusal(true));
-    let rendered = oath_runtime::agents::render_contract(&child_task);
+    let rendered = oath_runtime::agents::render_contract(&child_task, &[]);
     assert!(rendered.contains(&refusal(false)), "{rendered}");
     assert!(!rendered.contains(TERM), "{rendered}");
     assert!(!rendered.contains(&refusal(true)), "{rendered}");

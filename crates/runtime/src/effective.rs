@@ -84,7 +84,7 @@ pub struct InspectedFile {
     pub reasons: Vec<ConfigError>,
     /// Whether what it holds refuses a host's start: a `models.toml` or a
     /// policy file that does not read, or a `config.toml` set aside that
-    /// names `[grants]` or `[turn]`.
+    /// names `[grants]`, `[turn]` or `[verify]`.
     pub refuses_start: bool,
     /// Its digest, of its bytes, where they could be read.
     pub digest: Option<String>,
@@ -235,7 +235,7 @@ pub fn inspect(
 }
 
 /// Each `config.toml`, its notices its warnings and a refusal of a file
-/// that names `[grants]` or `[turn]` its refusal of a start.
+/// that names `[grants]`, `[turn]` or `[verify]` its refusal of a start.
 fn config_files(loaded: &crate::instructions::Loaded) -> Vec<InspectedFile> {
     loaded
         .files
@@ -801,11 +801,20 @@ impl Watch {
 
 /// Every ordinary value of `config.toml`: its compiled default, each file's
 /// word on it in layer order and the flag's, the last in effect.
+/// `verify.required` is not ordinary: every file's entries apply, so what is in
+/// effect is all of them, the system's first.
 fn values(loaded: &crate::instructions::Loaded, overrides: &Overrides) -> Vec<InspectedValue> {
     let mut out: Vec<InspectedValue> = Vec::new();
     let mut set = |key: &str, source: ValueSource, value: serde_json::Value| {
         if let Some(entry) = out.iter_mut().find(|v| v.key == key) {
-            entry.effective = value.clone();
+            entry.effective = match (key, &entry.effective, &value) {
+                (
+                    "verify.required",
+                    serde_json::Value::Array(before),
+                    serde_json::Value::Array(more),
+                ) => serde_json::Value::Array(before.iter().chain(more).cloned().collect()),
+                _ => value.clone(),
+            };
             entry.layers.push((source, value));
         } else {
             out.push(InspectedValue {

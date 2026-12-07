@@ -28,7 +28,7 @@ use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, Semant
 use oath_core::event::{ContentRef, IntegrationPromptAnswer, UserMessageReceived};
 use oath_core::extension::{IntegrationPromptInvocation, MAX_PROMPT_ANSWER_BYTES};
 use oath_core::ids::ArtifactId;
-use oath_execution::{CapabilityContext, CapabilityError, PolicyBroker, SupportedCapabilities};
+use oath_execution::{CapabilityContext, CapabilityError};
 use oath_extensions::mcp::{ContentItem, PromptAnswer, PromptRole};
 use oath_store::artifact::{ArtifactStore, PutRequest};
 use oath_store::repository::extension as extension_repo;
@@ -136,12 +136,11 @@ impl ExtensionHost {
         // The person's act, under the root's `integration.mcp.read` over the
         // prompt: a `DENY` refuses before anything is sent, and the built-in
         // rule's question is the one the person's invocation answers.
-        let broker = PolicyBroker::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::clone(&self.clock),
-            Vec::new(),
-            SupportedCapabilities::this_build(),
+        let broker = crate::required_checks::policy_broker(
+            &self.db,
+            &self.writer,
+            &self.clock,
+            &self.required,
         );
         let capability: Capability = "integration.mcp.read"
             .parse()

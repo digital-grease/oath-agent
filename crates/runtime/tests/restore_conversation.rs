@@ -1018,6 +1018,7 @@ async fn a_fork_is_never_made_from_a_point_whose_folder_is_not_put_back() {
             &lab.db,
             lab.artifacts.as_ref(),
             &lab.state(),
+            &oath_runtime::required_checks::VerifySettings::none(),
             &mut findings,
         )
         .unwrap();

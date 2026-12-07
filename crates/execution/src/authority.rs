@@ -207,6 +207,10 @@ pub struct PolicyBroker {
     host_grants: Vec<CapabilityGrant>,
     supported: SupportedCapabilities,
     events: SqliteEventStore,
+    /// The checks a person's configuration requires of a pass before a
+    /// standing answer publishes it; `None` for a broker given none, which
+    /// reads none.
+    required: Option<Arc<dyn crate::publication::RequiredChecks>>,
 }
 
 /// One grant that might answer a request, and whether it is stored.
@@ -244,7 +248,23 @@ impl PolicyBroker {
             host_grants,
             supported,
             events,
+            required: None,
         }
+    }
+
+    /// The same broker, asking its person about an agent's publish of a pass
+    /// lacking a check `required` says the change set's folder requires,
+    /// whose latest run by the verifier is no entry of the pass's evidence
+    /// (the latest run the check names decides, as a check's subject's
+    /// does), as it asks about a pass without evidence. The runtime gives it to
+    /// every broker it builds.
+    #[must_use]
+    pub fn with_required_checks(
+        mut self,
+        required: Arc<dyn crate::publication::RequiredChecks>,
+    ) -> Self {
+        self.required = Some(required);
+        self
     }
 
     /// Evaluate the stored policy for `request`.
@@ -348,8 +368,11 @@ impl PolicyBroker {
         };
         // An agent's publish of a change set whose latest pass has no
         // evidence is asked of its person likewise: only an answer to a
-        // question asked for this publish answers it.
-        let unevidenced = crate::publication::unevidenced(&self.db, request)?;
+        // question asked for this publish answers it. So is one lacking a check
+        // the person's configuration requires of its folder, the latest run the
+        // check names deciding, as a check's subject's does.
+        let unevidenced =
+            crate::publication::unevidenced(&self.db, request, self.required.as_deref())?;
         if unevidenced {
             verdict = evidence_verdict(verdict);
         }
@@ -1142,7 +1165,8 @@ impl PolicyBroker {
         if tainted {
             evaluation.verdict = taint_verdict(evaluation.verdict);
         }
-        let unevidenced = crate::publication::unevidenced(&self.db, request)?;
+        let unevidenced =
+            crate::publication::unevidenced(&self.db, request, self.required.as_deref())?;
         if unevidenced {
             evaluation.verdict = evidence_verdict(evaluation.verdict);
         }
@@ -1204,7 +1228,8 @@ impl PolicyBroker {
         } else if tainted {
             evaluation.verdict = taint_verdict(evaluation.verdict);
         }
-        let unevidenced = crate::publication::unevidenced(&self.db, request)?;
+        let unevidenced =
+            crate::publication::unevidenced(&self.db, request, self.required.as_deref())?;
         if unevidenced {
             evaluation.verdict = evidence_verdict(evaluation.verdict);
         }

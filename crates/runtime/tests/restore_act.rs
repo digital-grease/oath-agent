@@ -856,6 +856,7 @@ async fn a_journal_whose_folder_is_gone_is_left_and_the_host_starts() {
         &lab.db,
         lab.artifacts.as_ref(),
         &lab.state(),
+        &oath_runtime::required_checks::VerifySettings::none(),
         &mut findings,
     )
     .unwrap();
@@ -914,6 +915,7 @@ async fn a_start_settles_a_restore_left_open_and_completes_it_with_its_fork() {
         &lab.db,
         lab.artifacts.as_ref(),
         &lab.state(),
+        &oath_runtime::required_checks::VerifySettings::none(),
         &mut findings,
     )
     .unwrap();

@@ -1008,6 +1008,7 @@ async fn a_restore_is_never_settled_while_a_dead_hosts_sandbox_may_write_its_fol
                         &crate::policy_files::PolicyDirectories::none(),
                         &cause,
                         every_sandbox_ended,
+                        &crate::required_checks::VerifySettings::none(),
                     )
                     .unwrap()
                 })

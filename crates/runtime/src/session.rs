@@ -40,10 +40,10 @@ use oath_core::session::{
 };
 use oath_core::task::{ConstraintOrigin, ContractConstraint, Task, TaskState, TaskStatus};
 use oath_core::time::Clock;
+use oath_execution::WorkspaceRoot;
 use oath_execution::capability::filesystem::LocalFilesystem;
 use oath_execution::capability::process::LocalProcess;
 use oath_execution::{BubblewrapBackend, ProcessSupervisor, SandboxBackend};
-use oath_execution::{PolicyBroker, SupportedCapabilities, WorkspaceRoot};
 use oath_inference::Router;
 use oath_inference::contract::ProviderAdapter;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator};
@@ -1910,12 +1910,11 @@ impl InProcessSessionRuntime {
     ) -> ToolCatalog {
         let ephemeral =
             view.is_some_and(|v| v.mode == oath_core::workspace::WorkspaceMode::Ephemeral);
-        let broker = Arc::new(PolicyBroker::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::clone(&self.clock),
-            Vec::new(),
-            SupportedCapabilities::this_build(),
+        let broker = Arc::new(crate::required_checks::policy_broker(
+            &self.db,
+            &self.writer,
+            &self.clock,
+            &self.config.required_checks,
         ));
         // The paths its root's policy files classify as protected, which its
         // file tools write only under `workspace.protected_path_write` and
@@ -2051,12 +2050,11 @@ impl InProcessSessionRuntime {
             Some(extensions) => catalog.with_extensions(
                 Arc::new(
                     oath_execution::capability::integration::BrokeredIntegration::new(Arc::new(
-                        PolicyBroker::new(
-                            Arc::clone(&self.db),
-                            Arc::clone(&self.writer),
-                            Arc::clone(&self.clock),
-                            Vec::new(),
-                            SupportedCapabilities::this_build(),
+                        crate::required_checks::policy_broker(
+                            &self.db,
+                            &self.writer,
+                            &self.clock,
+                            &self.config.required_checks,
                         ),
                     )),
                 ),
@@ -2193,7 +2191,7 @@ impl InProcessSessionRuntime {
             wall_time: limits
                 .max_wall_time_ms
                 .map(std::time::Duration::from_millis),
-            instruction: crate::agents::render_contract(&task),
+            instruction: crate::agents::render_contract(&task, &self.required_of_contract(&task)),
             task,
             state,
         })
@@ -3866,6 +3864,7 @@ impl InProcessSessionRuntime {
                     Arc::clone(&artifacts),
                     Arc::clone(&resolver),
                     http.clone(),
+                    &config.required_checks,
                 )
                 .with_sessions(Arc::clone(&sessions)),
             );
@@ -3877,7 +3876,10 @@ impl InProcessSessionRuntime {
             )
             .with_gateway(gateway)
             .with_mcp_sessions(sessions)
-            .with_tool_policy(config.harness.tools);
+            .with_tool_policy(config.harness.tools)
+            // Its brokers hold the checks a person requires of a folder's
+            // pass, as every broker the runtime builds does.
+            .with_required_checks(config.required_checks.clone());
             // A remote agent's card is read through the same client.
             if let Some(http) = http {
                 host = host.with_remote_agents(Arc::clone(&artifacts), http);
@@ -4010,12 +4012,15 @@ impl InProcessSessionRuntime {
             .state_dir
             .as_ref()
             .map(|dir| {
-                oath_execution::isolation::WorkspaceService::new(
-                    Arc::clone(&db),
-                    Arc::clone(&writer),
-                    Arc::clone(&artifacts),
-                    Arc::clone(&clock),
+                // Every publish's write holds the checks a person requires
+                // of its folder.
+                crate::required_checks::workspace_service(
+                    &db,
+                    &writer,
+                    &artifacts,
+                    &clock,
                     dir,
+                    &config.required_checks,
                 )
                 // No change set publishes a path its root classifies as
                 // protected.
@@ -4538,12 +4543,11 @@ impl InProcessSessionRuntime {
         // have to ask for is refused rather than asked here, where no turn
         // waits on the answer; the agent may read the file itself, asking.
         self.root_grants(identity)?;
-        let broker = Arc::new(PolicyBroker::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::clone(&self.clock),
-            Vec::new(),
-            SupportedCapabilities::this_build(),
+        let broker = Arc::new(crate::required_checks::policy_broker(
+            &self.db,
+            &self.writer,
+            &self.clock,
+            &self.config.required_checks,
         ));
         let context = oath_execution::CapabilityContext {
             principal_id: identity.principal_id,
@@ -4712,12 +4716,11 @@ impl InProcessSessionRuntime {
         let task_id = session_repo::get(&self.db.reader()?, session_id)?
             .and_then(|session| session.current_task_id)
             .ok_or(RuntimeError::SessionNotFound(session_id))?;
-        let broker = PolicyBroker::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::clone(&self.clock),
-            Vec::new(),
-            SupportedCapabilities::this_build(),
+        let broker = crate::required_checks::policy_broker(
+            &self.db,
+            &self.writer,
+            &self.clock,
+            &self.config.required_checks,
         );
         let capability: oath_core::capability::Capability = "workspace.publish"
             .parse()
@@ -4750,7 +4753,8 @@ impl InProcessSessionRuntime {
             Arc::clone(&self.writer),
             Arc::clone(&self.clock),
         )
-        .with_artifacts(Arc::clone(&self.artifacts));
+        .with_artifacts(Arc::clone(&self.artifacts))
+        .with_required_checks(self.config.required_checks.shared());
         let asked = desk
             .raise(
                 &request,
@@ -5059,12 +5063,11 @@ impl InProcessSessionRuntime {
             Some(extensions) => catalog.with_extensions(
                 Arc::new(
                     oath_execution::capability::integration::BrokeredIntegration::new(Arc::new(
-                        PolicyBroker::new(
-                            Arc::clone(&self.db),
-                            Arc::clone(&self.writer),
-                            Arc::clone(&self.clock),
-                            Vec::new(),
-                            SupportedCapabilities::this_build(),
+                        crate::required_checks::policy_broker(
+                            &self.db,
+                            &self.writer,
+                            &self.clock,
+                            &self.config.required_checks,
                         ),
                     ))
                     .with_launches(self.process_secrets(), Arc::clone(&self.supervisor)),
@@ -6062,14 +6065,51 @@ impl InProcessSessionRuntime {
         Ok(false)
     }
 
+    /// The checks the person's configuration requires of the folder a
+    /// verifier's change set is published into, which its contract names: none
+    /// for any other child. Where they cannot be read the contract names none
+    /// and the log says so; the publish still holds them, refusing where it
+    /// cannot read them.
+    fn required_of_contract(&self, task: &oath_core::task::Task) -> Vec<String> {
+        if task.workspace_spec.mode != oath_core::workspace::WorkspaceMode::Ephemeral {
+            return Vec::new();
+        }
+        let required = self.config.required_checks.shared();
+        let mut out: Vec<String> = Vec::new();
+        for changeset in task.context_spec.changesets() {
+            match oath_execution::publication::required_of(
+                &self.db,
+                changeset,
+                Some(required.as_ref()),
+            ) {
+                Ok(checks) => {
+                    for check in checks {
+                        if !out.contains(&check) {
+                            out.push(check);
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    %changeset,
+                    "the checks a folder requires could not be read for its verifier's contract"
+                ),
+            }
+        }
+        out
+    }
+
     pub(crate) fn approval_desk(&self) -> oath_execution::ApprovalDesk {
-        // A publish's question quotes the verifier's checks.
+        // A publish's question quotes the verifier's checks and names the
+        // checks the person requires of its folder, with what the host found of
+        // each.
         oath_execution::ApprovalDesk::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.clock),
         )
         .with_artifacts(Arc::clone(&self.artifacts))
+        .with_required_checks(self.config.required_checks.shared())
     }
 
     /// The session's latest turn, if it is waiting.
@@ -6723,7 +6763,7 @@ impl InProcessSessionRuntime {
                 .agent_id
                 .is_some_and(|agent| agent != turn.root_agent_id) =>
             {
-                crate::agents::render_contract(&task)
+                crate::agents::render_contract(&task, &self.required_of_contract(&task))
             }
             _ => String::new(),
         };

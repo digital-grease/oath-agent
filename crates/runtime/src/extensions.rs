@@ -102,6 +102,10 @@ pub struct ExtensionHost {
     /// a tool links it again, which fails closed (a **judgment**: no record of
     /// a link outlives the host).
     pub(crate) links: Links,
+    /// The checks a person requires of a folder's pass, which every broker
+    /// it builds holds, as every broker the runtime builds does; none for a
+    /// host given none.
+    pub(crate) required: crate::required_checks::VerifySettings,
 }
 
 /// The most selected tools offered at once under the built-in harness
@@ -600,7 +604,20 @@ impl ExtensionHost {
             tools: oath_core::harness::HarnessPolicy::BUILTIN.tools,
             sessions: crate::mcp_sign_in::slot(None),
             links: Arc::default(),
+            required: crate::required_checks::VerifySettings::none(),
         }
+    }
+
+    /// The same host, every broker it builds holding `required`, the checks
+    /// a person requires of a folder's pass before a standing answer
+    /// publishes it.
+    #[must_use]
+    pub fn with_required_checks(
+        mut self,
+        required: crate::required_checks::VerifySettings,
+    ) -> Self {
+        self.required = required;
+        self
     }
 
     /// The same host, keeping its integrations' MCP sessions in `sessions`.
@@ -2191,8 +2208,9 @@ pub const fn activatable(class: ExtensionClass) -> bool {
 /// The host's extensions as a host serving `dir` finds them, for a person's
 /// command run without one: the system's and the person's, and `dir`'s
 /// project when a person trusts it, with executable skills read from what is
-/// installed under `data_dir`. Nothing is run through it. Returns what
-/// finding them refused or warned about.
+/// installed under `data_dir`, its brokers holding `required`, the checks
+/// a person requires of a folder's pass. Nothing is run through it. Returns
+/// what finding them refused or warned about.
 ///
 /// # Errors
 ///
@@ -2205,6 +2223,7 @@ pub fn host_for_directory(
     artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
     data_dir: std::path::PathBuf,
     dir: &std::path::Path,
+    required: &crate::required_checks::VerifySettings,
 ) -> RuntimeResult<(ExtensionHost, Vec<String>)> {
     let root = oath_execution::isolation::open_root(&db, &writer, clock.as_ref(), dir, None)?;
     let project = project_root(&db, clock.as_ref(), &root)?;
@@ -2215,6 +2234,7 @@ pub fn host_for_directory(
         ExtensionDirectories::host(),
         project.as_ref(),
     )?;
+    let host = host.with_required_checks(required.clone());
     host.run_skills_with(crate::skills::SkillLauncher::new(
         Arc::new(oath_execution::ProcessSupervisor::new(
             Arc::new(oath_execution::BubblewrapBackend::locate()),

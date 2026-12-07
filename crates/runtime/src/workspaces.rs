@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use oath_core::time::Clock;
-use oath_execution::isolation::{RecoveryReport, WorkspaceService};
+use oath_execution::isolation::RecoveryReport;
 use oath_store::artifact::ArtifactStore;
 use oath_store::{Database, DeferredCause, EventWriter};
 
@@ -66,7 +66,8 @@ pub fn recover_processes(
 }
 
 /// Reconcile interrupted publishes, mark views whose directories are gone,
-/// and remove directories no live view owns, under `state_dir`.
+/// and remove directories no live view owns, under `state_dir`, through a
+/// service holding `required`, as every one the runtime builds does.
 ///
 /// # Errors
 ///
@@ -79,9 +80,12 @@ pub fn recover_workspaces(
     clock: Arc<dyn Clock>,
     state_dir: &Path,
     cause: &DeferredCause,
+    required: &crate::required_checks::VerifySettings,
 ) -> RuntimeResult<RecoveryReport> {
-    let service = WorkspaceService::new(db, writer, artifacts, clock, state_dir)
-        .map_err(oath_execution::isolation::WorkspaceError::from)?;
+    let service = crate::required_checks::workspace_service(
+        &db, &writer, &artifacts, &clock, state_dir, required,
+    )
+    .map_err(oath_execution::isolation::WorkspaceError::from)?;
     let report = service.recover(cause)?;
     if report != RecoveryReport::default() {
         tracing::info!(

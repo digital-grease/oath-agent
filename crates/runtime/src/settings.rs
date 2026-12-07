@@ -650,6 +650,9 @@ pub struct DailySettings {
     pub notify: NotifySettings,
     /// The bounds a turn of the person's runs within.
     pub turn: TurnSettings,
+    /// The checks a pass must have run, by folder, before a standing answer
+    /// publishes it.
+    pub verify: crate::required_checks::VerifySettings,
 }
 
 impl Default for DailySettings {
@@ -666,6 +669,7 @@ impl Default for DailySettings {
             python: PythonSettings::default(),
             notify: NotifySettings::default(),
             turn: TurnSettings::default(),
+            verify: crate::required_checks::VerifySettings::none(),
         }
     }
 }
@@ -836,6 +840,14 @@ impl DailySettings {
         if let Some(kernels) = python.max_kernels {
             self.python.max_kernels = kernels;
         }
+        self
+    }
+
+    /// These settings with `verify`'s entries joined to them: the system's
+    /// and the person's both apply, so neither takes away the other's.
+    #[must_use]
+    pub fn with_verify(mut self, verify: &crate::required_checks::VerifyKeys) -> Self {
+        self.verify = self.verify.with(verify);
         self
     }
 

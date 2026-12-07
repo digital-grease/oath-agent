@@ -147,6 +147,10 @@ pub struct ApprovalDesk {
     /// quote its checks; without it a question says the checks could not be
     /// read.
     artifacts: Option<Arc<dyn oath_store::artifact::ArtifactStore>>,
+    /// The checks a person's configuration requires of a pass in a folder,
+    /// which a publish question names with what the host found of each; without
+    /// it a question names none.
+    required: Option<Arc<dyn crate::publication::RequiredChecks>>,
 }
 
 impl ApprovalDesk {
@@ -160,7 +164,19 @@ impl ApprovalDesk {
             clock,
             events,
             artifacts: None,
+            required: None,
         }
+    }
+
+    /// This desk, naming in a publish question each check `required` says
+    /// the change set's folder requires, and what the host found of it.
+    #[must_use]
+    pub fn with_required_checks(
+        mut self,
+        required: Arc<dyn crate::publication::RequiredChecks>,
+    ) -> Self {
+        self.required = Some(required);
+        self
     }
 
     /// This desk, reading a verifier's result from `artifacts` for a
@@ -202,9 +218,27 @@ impl ApprovalDesk {
             )
             .ok()
         });
-        Ok(Some(crate::publication::describe(
+        // What the host found of the latest run each check's subject names,
+        // read as the evidence was: where the verifier's runs cannot be read,
+        // the question says only what the evidence holds.
+        let ran = checks.as_ref().and_then(|checks| {
+            let (view, runs) = crate::publication::runs_of(&self.db, &verdict).ok()?;
+            Some(
+                checks
+                    .iter()
+                    .map(|check| verdict.found(view, &runs, &check.subject))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        // And the person's own checks of the folder, with what the host
+        // found of each.
+        let required =
+            crate::publication::required_found(&self.db, &verdict, self.required.as_deref())?;
+        Ok(Some(crate::publication::describe_requiring(
             &verdict,
             checks.as_deref(),
+            ran.as_deref(),
+            &required,
         )))
     }
 

@@ -69,8 +69,7 @@ use oath_execution::background::ChannelControl;
 use oath_execution::sandbox::ExtensionMount;
 use oath_execution::supervisor::Launch;
 use oath_execution::{
-    CapabilityContext, CapabilityError, PolicyBroker, ProcessSupervisor, SupportedCapabilities,
-    WorkspaceAccess,
+    CapabilityContext, CapabilityError, PolicyBroker, ProcessSupervisor, WorkspaceAccess,
 };
 use oath_extensions::http::HttpClient;
 use oath_extensions::mcp::http::HttpTransport;
@@ -510,8 +509,9 @@ const RESERVED_TARGETS: &[&str] = &[
 
 impl McpGateway {
     /// A gateway reaching remote servers through `http`, when given one, and
-    /// resolving credentials with `resolver`. It starts no local server
-    /// until it is given a [`LocalLauncher`].
+    /// resolving credentials with `resolver`, its broker given `required`,
+    /// as every broker the runtime builds is. It starts no local server until
+    /// it is given a [`LocalLauncher`].
     #[must_use]
     pub fn new(
         db: Arc<Database>,
@@ -520,14 +520,9 @@ impl McpGateway {
         artifacts: Arc<dyn ArtifactStore>,
         resolver: Arc<dyn CredentialResolver>,
         http: Option<Arc<dyn HttpClient>>,
+        required: &crate::required_checks::VerifySettings,
     ) -> Self {
-        let broker = PolicyBroker::new(
-            Arc::clone(&db),
-            Arc::clone(&writer),
-            Arc::clone(&clock),
-            Vec::new(),
-            SupportedCapabilities::this_build(),
-        );
+        let broker = crate::required_checks::policy_broker(&db, &writer, &clock, required);
         Self {
             db,
             writer,

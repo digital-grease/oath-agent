@@ -21,6 +21,7 @@ use oath_runtime::instructions::{CONFIG_KEYS, UNDO_KEYS, parse_config_values};
 use oath_runtime::policy_files::{
     CONSTRAINT_KEYS, FILE_KEYS, PolicyDirectories, PolicyLoadReport, RULE_KEYS, load,
 };
+use oath_runtime::required_checks::{VERIFY_KEYS, VERIFY_REQUIRED_KEYS};
 use oath_runtime::settings::{
     GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SHELL_KEYS, TURN_KEYS,
     TURN_UNATTENDED_KEYS,
@@ -48,6 +49,9 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             // What a turn may spend before it is stopped; a file naming it that
             // is set aside refuses a start, as one naming `[grants]` does.
             ("turn", true),
+            // The checks a pass must have run before a standing answer
+            // publishes it; a file naming it that is set aside refuses a start.
+            ("verify", true),
             // The full-screen client's look, read by the command line with
             // the client's reader: it decides nothing a turn does.
             ("theme", false),
@@ -114,6 +118,11 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("max_iterations_without_progress", true),
             ("max_running_minutes", true),
         ],
+    ),
+    ("config.toml [verify]", &[("required", true)]),
+    (
+        "config.toml [[verify.required]]",
+        &[("folder", true), ("checks", true)],
     ),
     (
         "config.toml [shell]",
@@ -204,6 +213,8 @@ fn read_keys() -> Vec<(&'static str, &'static [&'static str])> {
         ("config.toml [notify]", NOTIFY_KEYS),
         ("config.toml [turn]", TURN_KEYS),
         ("config.toml [turn.unattended]", TURN_UNATTENDED_KEYS),
+        ("config.toml [verify]", VERIFY_KEYS),
+        ("config.toml [[verify.required]]", VERIFY_REQUIRED_KEYS),
         ("a policy file", FILE_KEYS),
         ("a policy file's [[rule]]", RULE_KEYS),
         ("a rule's constraints", CONSTRAINT_KEYS),
@@ -284,6 +295,28 @@ fn no_configuration_key_allows_more_empty_or_absent_than_today() {
     assert!(
         parse_config_values("schema_version = 1\n[notify]\ncommand = []\n").is_err(),
         "an empty command is refused"
+    );
+
+    // The checks a pass must have run before a standing answer publishes
+    // it: absent or empty, none is required, as today, which narrows nothing
+    // and widens nothing; an entry with an empty list of checks is refused
+    // rather than read as one requiring none.
+    for text in ["", "[verify]\n", "[verify]\nrequired = []\n"] {
+        assert!(
+            config(text)
+                .verify
+                .required
+                .as_ref()
+                .is_none_or(Vec::is_empty),
+            "{text:?}"
+        );
+    }
+    assert!(
+        parse_config_values(
+            "schema_version = 1\n[[verify.required]]\nfolder = \"/p\"\nchecks = []\n"
+        )
+        .is_err(),
+        "an empty list of checks is refused"
     );
 
     for text in ["", "[memory]\n"] {

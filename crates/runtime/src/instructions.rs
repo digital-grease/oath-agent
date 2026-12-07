@@ -85,6 +85,15 @@ pub const MAX_COMPATIBLE_NAMES: usize = 8;
 /// the harness file's bound, and keeps a stray large file from being read.
 pub const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 
+/// The most of a `config.toml` set aside that is read to tell whether it
+/// names a table that only narrows (`NARROWING_TABLES`): one larger than
+/// this cannot be told, and refuses every start.
+///
+/// **Provisional**: sixteen times the bound a file is read to, so a file
+/// set aside for its size is still scanned whole, and a stray file of any
+/// size is never read without end.
+pub const MAX_NARROWING_SCAN_BYTES: u64 = 16 * MAX_CONFIG_FILE_BYTES;
+
 /// The instruction file names a host reads: `AGENTS.md`, then the
 /// compatible names configured, in their order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -246,8 +255,11 @@ pub struct Loaded {
     /// report (unknown keys warn).
     pub notices: Vec<ConfigError>,
     /// Why no host may start on these files: a file set aside whole that
-    /// names `[grants]` or `[turn]`, whose narrowing or bounds setting it
-    /// aside would drop ([`crate::settings`]). `None` when a host may start.
+    /// names `[grants]`, `[turn]` or `[verify]`, whose narrowing, bounds or
+    /// required checks setting it aside would drop ([`crate::settings`],
+    /// [`crate::required_checks`]), however it is quoted or encoded; or a
+    /// file that is there and cannot be read, or is too large to tell, since
+    /// whether it names one cannot be known. `None` when a host may start.
     pub refusal: Option<ConfigError>,
 }
 
@@ -255,13 +267,15 @@ pub struct Loaded {
 /// else the system's, else `AGENTS.md` alone (an ordinary value the more
 /// specific layer gives); and `[undo]`, `[memory]`, `[grants]`, `[shell]`,
 /// `[sandbox]`, `[python]`, `[notify]` and `[turn]`, each of their keys the
-/// person's where their file gives it, else the system's, else its default. A
-/// project's `config.toml` is never read for any of them: a repository neither
-/// names the files that instruct an agent, narrows what a person's undo keeps,
-/// names a source memory is sent to or the grants a session starts with, bounds
-/// the host's kernels, nor bounds what a turn spends. A file set aside whole
-/// gives nothing, and one naming `[grants]` or `[turn]` refuses every start,
-/// since setting it aside would drop what it narrows.
+/// person's where their file gives it, else the system's, else its default; and
+/// `[verify]`, the system's entries and the person's both applying. A project's
+/// `config.toml` is never read for any of them: a repository neither names the
+/// files that instruct an agent, narrows what a person's undo keeps, names a
+/// source memory is sent to or the grants a session starts with, bounds the
+/// host's kernels, bounds what a turn spends, nor names the checks its own pass
+/// must run. A file set aside whole gives nothing, and one naming `[grants]`,
+/// `[turn]` or `[verify]` refuses every start, since setting it aside would
+/// drop what it narrows.
 #[must_use]
 pub fn load(files: &ConfigFiles) -> Loaded {
     let mut out = Loaded::default();
@@ -280,21 +294,33 @@ pub fn load(files: &ConfigFiles) -> Loaded {
                     .with_sandbox(&values.sandbox)
                     .with_python(&values.python)
                     .with_notify(&values.notify)
-                    .with_turn(&values.turn);
+                    .with_turn(&values.turn)
+                    .with_verify(&values.verify);
             }
             FileState::SetAside { error, .. } => {
                 out.notices.push(error.clone());
-                if out.refusal.is_none()
-                    && let Some((table, held)) = names_narrowing(path)
-                {
-                    out.refusal = Some(ConfigError {
-                        message: format!(
-                            "{}; it names [{table}], so no host starts until it is fixed, \
-                             since setting it aside would drop the {held} it holds",
-                            error.message
-                        ),
-                        ..error.clone()
-                    });
+                if out.refusal.is_none() {
+                    out.refusal = match names_narrowing(path) {
+                        Narrowing::Names(table, held) => Some(ConfigError {
+                            message: format!(
+                                "{}; it names [{table}], so no host starts until it is fixed, \
+                                 since setting it aside would drop the {held} it holds",
+                                error.message
+                            ),
+                            ..error.clone()
+                        }),
+                        // Fail closed: a file that may narrow what a host
+                        // does, and cannot be read, is never set aside.
+                        Narrowing::Untold => Some(ConfigError {
+                            message: format!(
+                                "{}; the host cannot tell whether it names [grants], [turn] \
+                                 or [verify], so no host starts until it can be read",
+                                error.message
+                            ),
+                            ..error.clone()
+                        }),
+                        Narrowing::None => None,
+                    };
                 }
             }
             FileState::Absent => {}
@@ -310,24 +336,64 @@ pub fn load(files: &ConfigFiles) -> Loaded {
 
 /// The tables a file set aside cannot be ignored for, since what each holds
 /// only narrows, and what it narrows: `[grants]`'s narrowing of what a
-/// session is granted, and `[turn]`'s bounds on what a turn spends, which
-/// no limit replaces where it is set aside.
-const NARROWING_TABLES: [(&str, &str); 2] = [("grants", "narrowing"), ("turn", "bounds")];
+/// session is granted, `[turn]`'s bounds on what a turn spends, which no
+/// limit replaces where it is set aside, and `[verify]`'s checks a pass
+/// must have run before a standing answer publishes it, which nothing
+/// requires where it is set aside.
+const NARROWING_TABLES: [(&str, &str); 3] = [
+    ("grants", "narrowing"),
+    ("turn", "bounds"),
+    ("verify", "required checks"),
+];
+
+/// What a `config.toml` set aside says of the tables that only narrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Narrowing {
+    /// It names this table, which holds this.
+    Names(&'static str, &'static str),
+    /// It cannot be read, or is past [`MAX_NARROWING_SCAN_BYTES`], so what
+    /// it names cannot be told.
+    Untold,
+    /// It names none.
+    None,
+}
 
 /// Which narrowing table the file at `path`, set aside, names, and what it
-/// holds: its table's key, or for a text that is not TOML, a line that
-/// begins with one; the first, in [`NARROWING_TABLES`]'s order, of those it
-/// names.
-fn names_narrowing(path: &Path) -> Option<(&'static str, &'static str)> {
-    let text = read_bounded(path).ok()?;
+/// holds: the first, in [`NARROWING_TABLES`]'s order, of those it names.
+/// Read whatever its bytes are: past [`MAX_CONFIG_FILE_BYTES`] up to
+/// [`MAX_NARROWING_SCAN_BYTES`], and as UTF-8 with what is not replaced,
+/// so a file set aside for its size or its encoding is still read for
+/// them. Where its text is TOML, a table's key names it; else a line that
+/// begins with one, past any brackets, spaces and a quote, so a table's or
+/// an array of tables' header names it however it is quoted
+/// (`[[verify.required]]`, `["verify".required]`, `['turn']`). A file that
+/// cannot be read at all, or is longer than the scan reads, cannot be told
+/// ([`Narrowing::Untold`]).
+fn names_narrowing(path: &Path) -> Narrowing {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| {
+        file.take(MAX_NARROWING_SCAN_BYTES + 1)
+            .read_to_end(&mut bytes)
+    });
+    if read.is_err() || bytes.len() as u64 > MAX_NARROWING_SCAN_BYTES {
+        return Narrowing::Untold;
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let table = toml::from_str::<toml::Table>(&text).ok();
-    NARROWING_TABLES.into_iter().find(|(name, _)| match &table {
-        Some(table) => table.contains_key(*name),
-        None => text.lines().any(|line| {
-            let line = line.trim_start();
-            line.starts_with(&format!("[{name}")) || line.starts_with(name)
-        }),
-    })
+    NARROWING_TABLES
+        .into_iter()
+        .find(|(name, _)| match &table {
+            Some(table) => table.contains_key(*name),
+            None => text.lines().any(|line| {
+                line.trim_start_matches(['[', ' ', '\t'])
+                    .trim_start_matches(['"', '\''])
+                    .starts_with(name)
+            }),
+        })
+        .map_or(Narrowing::None, |(table, held)| {
+            Narrowing::Names(table, held)
+        })
 }
 
 /// What one `config.toml` gives: its `[instructions] compatible`, its
@@ -352,6 +418,8 @@ pub struct ConfigValues {
     pub notify: crate::settings::NotifyKeys,
     /// `[turn]`'s keys.
     pub turn: crate::settings::TurnKeys,
+    /// `[verify]`'s entries.
+    pub verify: crate::required_checks::VerifyKeys,
 }
 
 impl ConfigValues {
@@ -391,6 +459,7 @@ impl ConfigValues {
         out.extend(crate::settings::python_entries(&self.python));
         out.extend(crate::settings::notify_entries(&self.notify));
         out.extend(crate::settings::turn_entries(&self.turn));
+        out.extend(crate::required_checks::verify_entries(&self.verify));
         out
     }
 }
@@ -429,6 +498,9 @@ pub const CONFIG_KEYS: &[&str] = &[
     "python",
     "notify",
     "turn",
+    // The checks a pass must have run before a standing answer publishes
+    // it.
+    "verify",
     // The full-screen client's table, which the command line reads with
     // the client's own reader.
     "theme",
@@ -465,8 +537,31 @@ fn read_bounded(path: &Path) -> Result<String, (ConfigErrorKind, String)> {
 /// notice for each key this build does not read.
 #[must_use]
 pub fn read_config_file(path: &Path, layer: ConfigLayer) -> (FileState, Vec<ConfigError>) {
-    if !path.exists() {
-        return (FileState::Absent, Vec::new());
+    // Absent only where the file is known not to be there: one whose
+    // presence cannot be told, as under a folder that cannot be searched,
+    // is set aside as unreadable, which refuses a start
+    // ([`Loaded::refusal`]).
+    match path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return (FileState::Absent, Vec::new()),
+        // A folder on its way that is a file holds nothing.
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            return (FileState::Absent, Vec::new());
+        }
+        Err(error) => {
+            return (
+                FileState::SetAside {
+                    error: ConfigError::of_file(
+                        path,
+                        Some(layer),
+                        ConfigErrorKind::Syntax,
+                        format!("cannot be read: {error}"),
+                    ),
+                    digest: None,
+                },
+                Vec::new(),
+            );
+        }
     }
     let text = match read_bounded(path) {
         Ok(text) => text,
@@ -516,9 +611,10 @@ pub fn parse_config(
 }
 
 /// Read a `config.toml`'s text: `[instructions]`, `[undo]`, `[memory]`,
-/// `[grants]`, `[shell]`, `[sandbox]`, `[python]`, `[notify]` and `[turn]`,
-/// a notice for each key this build does not read, each naming its nearest
-/// known key.
+/// `[grants]`, `[shell]`, `[sandbox]`, `[python]`, `[notify]`, `[turn]` and
+/// `[verify]`, a notice for each key this build does not read, each naming
+/// its nearest known key, but in `[verify]`, where an unknown key sets the file
+/// aside ([`crate::required_checks`]).
 ///
 /// # Errors
 ///
@@ -572,6 +668,9 @@ pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<ConfigFault>
     }
     if let Some(turn) = table.get("turn") {
         values.turn = crate::settings::parse_turn(turn, &mut notices)?;
+    }
+    if let Some(verify) = table.get("verify") {
+        values.verify = crate::required_checks::parse_verify(verify)?;
     }
     if let Some(instructions) = table.get("instructions") {
         values.names = parse_instructions(instructions, &mut notices)?;

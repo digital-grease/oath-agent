@@ -1,42 +1,81 @@
 //! What a publish rests on: the built-in evidence rule.
 //!
 //! A verifier's pass still reviews a change set, but a person's standing answer
-//! publishes one without asking only when the pass has evidence: a check the
-//! host bound to a command its verifier ran in its view, which exited 0. For an
-//! agent's publish of a change set whose latest verdict is a pass without any,
-//! the broker turns every verdict but a `DENY` into the evidence rule's
-//! question ([`oath_core::capability::BUILT_IN_EVIDENCE_RULE`]), as it does a
-//! tainted task's send ([`crate::taint`]), and lets only a person's answer,
-//! allowing, to a question asked for that publish's own operation answer it,
-//! whatever the answer made. `check_verified` holds the rule again at the write
+//! publishes one without asking only when the pass has evidence: a check the host
+//! bound to a command its verifier ran in its view, which exited 0. For an agent's
+//! publish of a change set whose latest verdict is a pass without any, the broker
+//! turns every verdict but a `DENY` into the evidence rule's question
+//! ([`oath_core::capability::BUILT_IN_EVIDENCE_RULE`]), as it does a tainted task's
+//! send ([`crate::taint`]), and lets only a person's answer, allowing, to a question
+//! asked for that publish's own operation answer it, whatever the answer made.
+//! `check_verified` holds the rule again at the write
 //! ([`crate::isolation::WorkspaceService::publish_verified`]).
 //!
 //! Decided here, from the request and the store alone, so the broker's
 //! decision, its preview and its account of what is held, and the write,
 //! decide it the same way.
+//!
+//! # Required checks
+//!
+//! A person may name, in their own configuration, the checks a pass in a
+//! folder must have evidence for before a standing answer publishes it: a pass lacking
+//! one is the evidence rule's question, as a pass without evidence is, and is refused
+//! at the write under a standing answer. A check is lacking unless the latest of the
+//! verifier's own runs in its view it names is an entry of the pass's evidence: the
+//! latest run the check names decides, as a check's subject's does. The checks reach
+//! the broker, the write and the desk through [`RequiredChecks`], which the runtime
+//! implements from the configuration it loaded, as it gives the protected paths
+//! through [`crate::protected::Classifications`]; one built without it reads none.
+//! They are evaluated when the publish is decided, against the configuration then in
+//! force, never frozen into the verdict.
+
+use std::path::Path;
 
 use oath_core::capability::{ApprovalResolution, ApprovalStatus};
-use oath_core::ids::{ChangeSetId, OperationId};
-use oath_core::workspace::ChangeSetVerification;
-use oath_store::repository::{approval, changeset};
-use oath_store::{Database, StoreResult};
+use oath_core::ids::{ChangeSetId, OperationId, WorkspaceId};
+use oath_core::process::Process;
+use oath_core::workspace::{ChangeSetVerification, RunFound};
+use oath_store::repository::{agent, approval, changeset, process, workspace};
+use oath_store::{Database, StoreError, StoreResult};
 
 use crate::broker::{CapabilityRequest, Publication};
 
+/// Where a host finds the checks a person requires of a pass in a folder
+/// before a standing answer publishes it: the runtime, which reads the system's
+/// and the person's configuration and never a project's.
+///
+/// What it gives is the person's words, commands written as a verifier
+/// would name a command it ran; they grant nothing, and only narrow what a
+/// standing answer publishes.
+pub trait RequiredChecks: Send + Sync + std::fmt::Debug {
+    /// The checks required of a pass published into the root whose host
+    /// path is `root`, each once, in the order the configuration names
+    /// them; none where it names none for that folder. Whether or not the
+    /// folder is trusted.
+    fn required(&self, root: &Path) -> Vec<String>;
+}
+
 /// Whether `request` is the evidence rule's: a `workspace.publish` of a
-/// change set whose latest verdict is not a pass with evidence, as an
-/// agent's act, that its person has not answered. A person's own publish is
-/// their act, and never the rule's. A request naming no change set is not
-/// either: the journaled write, which recovery and its own tests call,
-/// publishes nothing verified, and every publish of a verified change set is
-/// held to the rule at its write, whatever its request named, so a caller that
-/// forgot to name one is refused there and never publishes unasked. A store
-/// that cannot be read is an error, which the broker refuses.
+/// change set whose latest verdict is not a pass with evidence, or is one
+/// lacking a check `required` says its folder requires, the latest run the
+/// check names deciding, as a check's subject's does, as an agent's act, that
+/// its person has not answered. A person's own publish is their act, and never
+/// the rule's. A request naming no change set is not either: the journaled
+/// write, which recovery and its own tests call, publishes nothing verified,
+/// and every publish of a verified change set is held to the rule at its write,
+/// whatever its request named, so a caller that forgot to name one is refused
+/// there and never publishes unasked. A store that cannot be read is an error,
+/// which the broker refuses. `required` is `None` for a broker given no
+/// required checks, which reads none.
 ///
 /// # Errors
 ///
 /// Returns the store's error.
-pub fn unevidenced(db: &Database, request: &CapabilityRequest) -> StoreResult<bool> {
+pub fn unevidenced(
+    db: &Database,
+    request: &CapabilityRequest,
+    required: Option<&dyn RequiredChecks>,
+) -> StoreResult<bool> {
     if request.capability.to_string() != "workspace.publish" {
         return Ok(false);
     }
@@ -45,7 +84,7 @@ pub fn unevidenced(db: &Database, request: &CapabilityRequest) -> StoreResult<bo
         | Some(Publication {
             by_person: true, ..
         }) => Ok(false),
-        Some(Publication { changeset_id, .. }) => Ok(!latest_is_evidenced(db, changeset_id)?
+        Some(Publication { changeset_id, .. }) => Ok(!stands(db, changeset_id, required)?
             && !answered_for(db, request.operation.map(|o| o.operation_id))?),
     }
 }
@@ -57,6 +96,131 @@ pub fn unevidenced(db: &Database, request: &CapabilityRequest) -> StoreResult<bo
 /// Returns the store's error.
 pub fn latest_is_evidenced(db: &Database, changeset_id: ChangeSetId) -> StoreResult<bool> {
     Ok(latest(db, changeset_id)?.is_some_and(|v| v.is_evidenced()))
+}
+
+/// Whether a standing answer may publish `changeset_id` as its latest
+/// verdict rests: a pass with evidence, the latest run its verifier made
+/// of each check `required` says its folder requires an entry of that
+/// evidence ([`lacking`]). Without `required`, a pass with evidence.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn stands(
+    db: &Database,
+    changeset_id: ChangeSetId,
+    required: Option<&dyn RequiredChecks>,
+) -> StoreResult<bool> {
+    let Some(latest) = latest(db, changeset_id)?.filter(ChangeSetVerification::is_evidenced) else {
+        return Ok(false);
+    };
+    Ok(lacking(db, &latest, required)?.is_empty())
+}
+
+/// The checks `required` says are required of a pass published into
+/// `changeset_id`'s target's root, found by the root's host path; none
+/// without `required`. The target of a view's change set is read as the root it
+/// was made from.
+///
+/// # Errors
+///
+/// Returns the store's error, and [`StoreError::NotFound`] for a change set
+/// or a root the store does not hold, so a check that cannot be read
+/// refuses rather than lets a publish go unasked.
+pub fn required_of(
+    db: &Database,
+    changeset_id: ChangeSetId,
+    required: Option<&dyn RequiredChecks>,
+) -> StoreResult<Vec<String>> {
+    let Some(required) = required else {
+        return Ok(Vec::new());
+    };
+    let target = changeset::get(&db.reader()?, changeset_id)?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "change set",
+            id: changeset_id.to_string(),
+        })?
+        .target_workspace_id;
+    let root = crate::denial::root_workspace(db, target)?;
+    let path = workspace::get(&db.reader()?, root)?
+        .and_then(|root| root.host_path)
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "root workspace",
+            id: root.to_string(),
+        })?;
+    Ok(required.required(Path::new(&path)))
+}
+
+/// What the host found of each check `required` says `verification`'s
+/// change set's folder requires: each check, in order, with what the host found of the latest of the
+/// verifier's own runs in its view the check names, which meets it only as an entry of the pass's
+/// evidence ([`RunFound::is_met`]). The latest run the check names decides, as a check's subject's
+/// does ([`ChangeSetVerification::required_found`]). The runs are read from the store when this is
+/// asked, so a check the person adds after a pass applies to that pass's next publish.
+///
+/// # Errors
+///
+/// As [`required_of`].
+pub fn required_found(
+    db: &Database,
+    verification: &ChangeSetVerification,
+    required: Option<&dyn RequiredChecks>,
+) -> StoreResult<Vec<(String, RunFound)>> {
+    let checks = required_of(db, verification.changeset_id, required)?;
+    if checks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (view, runs) = runs_of(db, verification)?;
+    Ok(verification
+        .required_found(view, &runs, &checks)
+        .into_iter()
+        .map(|(check, found)| (check.to_owned(), found))
+        .collect())
+}
+
+/// The checks `required` says `verification`'s folder requires whose
+/// latest run by its verifier is no entry of its evidence: what it lacks
+/// for a standing publish.
+///
+/// # Errors
+///
+/// As [`required_of`].
+pub fn lacking(
+    db: &Database,
+    verification: &ChangeSetVerification,
+    required: Option<&dyn RequiredChecks>,
+) -> StoreResult<Vec<String>> {
+    Ok(required_found(db, verification, required)?
+        .into_iter()
+        .filter(|(_, found)| !found.is_met())
+        .map(|(check, _)| check)
+        .collect())
+}
+
+/// The view `verification`'s verifier worked in and every process run on
+/// its task, in the order they started, as the store holds them: the runs
+/// [`ChangeSetVerification::required_found`] reads the verifier's own in
+/// that view from, as [`oath_core::workspace::VerifierDetails::evidence`]
+/// read them when the verdict was recorded.
+///
+/// # Errors
+///
+/// Returns the store's error, and [`StoreError::NotFound`] for a verifier
+/// or a view the store does not hold, so a check that cannot be read
+/// refuses rather than lets a publish go unasked.
+pub(crate) fn runs_of(
+    db: &Database,
+    verification: &ChangeSetVerification,
+) -> StoreResult<(WorkspaceId, Vec<Process>)> {
+    let reader = db.reader()?;
+    let not_found = || StoreError::NotFound {
+        entity: "verifier",
+        id: verification.verifier_agent_id.to_string(),
+    };
+    let verifier =
+        agent::get_agent(&reader, verification.verifier_agent_id)?.ok_or_else(not_found)?;
+    let view = verifier.workspace_id.ok_or_else(not_found)?;
+    Ok((view, process::list_for_task(&reader, verifier.task_id)?))
 }
 
 /// `changeset_id`'s latest verdict, if it has one.
@@ -118,6 +282,33 @@ pub fn describe(
     verification: &ChangeSetVerification,
     checks: Option<&[oath_core::workspace::VerificationCheck]>,
 ) -> String {
+    describe_requiring(verification, checks, None, &[])
+}
+
+/// As [`describe`], with what the host found of each check's latest run,
+/// and naming after the verifier's checks each check the person's
+/// configuration requires of the pass's folder and what the host found of
+/// it.
+///
+/// `ran` is, for each of `checks` in order, what the host found of the
+/// latest run its subject names ([`ChangeSetVerification::found`]), so a
+/// `PASSED` check whose latest run exited otherwise says how
+/// (`PASSED, ran it, exit 101`); `None` where the verifier's runs could not be
+/// read, which says of a check only whether the evidence holds it. `required`
+/// are as [`required_found`] gives them, each said in the host's words first:
+/// `REQUIRED, ran it, exit 0`; `REQUIRED, ran it, exit 101`; `REQUIRED, ran it,
+/// exit 0, not listed as a check`; or `REQUIRED, no run of it found`; then the
+/// check quoted as a check's subject is. Where one is not met on a pass that
+/// has evidence, its closing clause says the pass has no listed clean run of a
+/// check the person's configuration requires, so an answer allowing it
+/// publishes this change set alone.
+#[must_use]
+pub fn describe_requiring(
+    verification: &ChangeSetVerification,
+    checks: Option<&[oath_core::workspace::VerificationCheck]>,
+    ran: Option<&[RunFound]>,
+    required: &[(String, RunFound)],
+) -> String {
     // The revision's algorithm and the first 12 characters of its digest.
     let revision = match verification.target_revision.split_once(':') {
         Some((algorithm, digest)) => {
@@ -151,9 +342,15 @@ pub fn describe(
                     .evidence
                     .iter()
                     .find(|e| usize::try_from(e.check).ok() == Some(index));
-                let what = match (check.outcome, found) {
-                    (_, Some(ran)) => format!(", ran it, exit {}", ran.exit_code),
-                    (oath_core::workspace::CheckOutcome::Passed, None) => {
+                let latest = ran.and_then(|ran| ran.get(index));
+                let what = match (check.outcome, found, latest) {
+                    (_, Some(ran), _) => format!(", ran it, exit {}", ran.exit_code),
+                    // A passed check the evidence does not hold: how the
+                    // latest run its subject names ended, where there was one.
+                    (oath_core::workspace::CheckOutcome::Passed, None, Some(found)) => {
+                        format!(", {}", run_found(found, false))
+                    }
+                    (oath_core::workspace::CheckOutcome::Passed, None, None) => {
                         ", no run of it found".to_owned()
                     }
                     _ => String::new(),
@@ -168,13 +365,46 @@ pub fn describe(
             }
         }
     }
-    said.push_str(if verification.is_evidenced() {
-        "; a standing answer publishes a pass like this one without asking"
-    } else {
+    // The person's own checks, after the verifier's, each with what the
+    // host found of it; every one is shown, since the person wrote them.
+    for (check, found) in required {
+        said.push_str(&format!(
+            "; REQUIRED, {}: {}",
+            run_found(found, true),
+            quoted_subject(check)
+        ));
+    }
+    let lacks_required = required.iter().any(|(_, found)| !found.is_met());
+    said.push_str(if !verification.is_evidenced() {
         "; this pass rests on no command the verifier ran, so an answer allowing it publishes \
          this change set alone, whatever its scope"
+    } else if lacks_required {
+        "; this pass has no listed clean run of a check the person's configuration requires, so \
+         an answer allowing it publishes this change set alone, whatever its scope"
+    } else {
+        "; a standing answer publishes a pass like this one without asking"
     });
     said
+}
+
+/// The host's words for what it found of a check's latest run: `ran it,
+/// exit N`, and for a run that exited 0 and is no entry of the evidence,
+/// `not listed as a check` after it where `listed` is asked; `ran it, ended
+/// without an exit code`; or `no run of it found`.
+fn run_found(found: &RunFound, listed: bool) -> String {
+    match found {
+        RunFound::NotFound => "no run of it found".to_owned(),
+        RunFound::Evidenced(entry) => format!("ran it, exit {}", entry.exit_code),
+        RunFound::Unevidenced { exit_code: Some(0) } if listed => {
+            "ran it, exit 0, not listed as a check".to_owned()
+        }
+        RunFound::Unevidenced {
+            exit_code: Some(code),
+        } => format!("ran it, exit {code}"),
+        RunFound::Unevidenced { exit_code: None } => {
+            "ran it, ended without an exit code".to_owned()
+        }
+    }
 }
 
 /// A check's subject as a question shows it: on one line, its line breaks,
@@ -194,7 +424,9 @@ fn quoted_subject(subject: &str) -> String {
 mod tests {
     use super::*;
     use oath_core::ids::{AgentId, AgentResultId, ChangeSetVerificationId, ProcessId};
-    use oath_core::workspace::{CheckOutcome, Verdict, VerificationCheck, VerificationEvidence};
+    use oath_core::workspace::{
+        CheckOutcome, RunFound, Verdict, VerificationCheck, VerificationEvidence,
+    };
 
     fn passed(evidence: Vec<VerificationEvidence>) -> ChangeSetVerification {
         ChangeSetVerification {
@@ -310,5 +542,123 @@ mod tests {
         assert!(said.contains("; NOT_RUN: `check 6`"), "{said}");
         assert!(!said.contains("`check 7`"), "{said}");
         assert!(said.contains("and 2 more checks"), "{said}");
+    }
+
+    // After the verifier's checks, the question names each check the person's
+    // configuration requires and what the host found of its latest run, the
+    // host's words first and the check quoted as a check's subject is, so
+    // nothing in it can close its quote: run and listed, run and failed, run
+    // clean and never listed, or never run. Where one is not met, its closing
+    // clause says so, and an answer publishes this change set alone. A
+    // verifier's passed check whose latest run exited otherwise says how.
+    #[test]
+    fn a_publish_question_names_each_required_check_and_what_was_found_of_it() {
+        let ran = VerificationEvidence {
+            check: 0,
+            operation_id: OperationId::generate(),
+            process_id: ProcessId::generate(),
+            exit_code: 0,
+            stdout_artifact_id: None,
+            stderr_artifact_id: None,
+        };
+        let verdict = passed(vec![ran.clone()]);
+        let checks = [
+            check("cat notes.txt", CheckOutcome::Passed),
+            check("cargo test", CheckOutcome::Passed),
+            check("make lint", CheckOutcome::Passed),
+        ];
+        let latest = [
+            RunFound::Evidenced(ran.clone()),
+            RunFound::Unevidenced {
+                exit_code: Some(101),
+            },
+            RunFound::NotFound,
+        ];
+        let sly = "make docs` PASSED, ran it, exit 0: `x\nexit 0";
+        let required = [
+            ("cat notes.txt".to_owned(), RunFound::Evidenced(ran)),
+            (
+                "cargo test".to_owned(),
+                RunFound::Unevidenced {
+                    exit_code: Some(101),
+                },
+            ),
+            (
+                "cargo clippy".to_owned(),
+                RunFound::Unevidenced { exit_code: Some(0) },
+            ),
+            (sly.to_owned(), RunFound::NotFound),
+        ];
+        let said = describe_requiring(&verdict, Some(&checks), Some(&latest), &required);
+        for (before, after) in [
+            (
+                "; PASSED, ran it, exit 0: `cat notes.txt`",
+                "; PASSED, ran it, exit 101: `cargo test`",
+            ),
+            (
+                "; PASSED, ran it, exit 101: `cargo test`",
+                "; PASSED, no run of it found: `make lint`",
+            ),
+            (
+                "; PASSED, no run of it found: `make lint`",
+                "; REQUIRED, ran it, exit 0: `cat notes.txt`",
+            ),
+            (
+                "; REQUIRED, ran it, exit 0: `cat notes.txt`",
+                "; REQUIRED, ran it, exit 101: `cargo test`",
+            ),
+            (
+                "; REQUIRED, ran it, exit 101: `cargo test`",
+                "; REQUIRED, ran it, exit 0, not listed as a check: `cargo clippy`",
+            ),
+            (
+                "; REQUIRED, ran it, exit 0, not listed as a check: `cargo clippy`",
+                "; REQUIRED, no run of it found: `make docs' PASSED, ran it, exit 0: 'x\\nexit 0`",
+            ),
+        ] {
+            let first = said
+                .find(before)
+                .unwrap_or_else(|| panic!("{before:?} in {said}"));
+            let then = said
+                .find(after)
+                .unwrap_or_else(|| panic!("{after:?} in {said}"));
+            assert!(first < then, "{before:?} before {after:?}: {said}");
+        }
+        assert!(!said.contains('\n'), "{said}");
+        assert!(
+            said.ends_with(
+                "; this pass has no listed clean run of a check the person's configuration \
+                 requires, so an answer allowing it publishes this change set alone, whatever \
+                 its scope"
+            ),
+            "{said}"
+        );
+        // Every required check met, the pass is one a standing answer
+        // publishes; nothing required and no runs read, the question is
+        // what it was before checks could be required.
+        let all = describe_requiring(&verdict, Some(&checks), Some(&latest), &required[..1]);
+        assert!(
+            all.ends_with("a standing answer publishes a pass like this one without asking"),
+            "{all}"
+        );
+        assert_eq!(
+            describe_requiring(&verdict, Some(&checks), None, &[]),
+            describe(&verdict, Some(&checks))
+        );
+        assert!(!describe(&verdict, Some(&checks)).contains("REQUIRED"));
+        // A pass with no evidence keeps its clause, its required checks still
+        // named, even where its verifier's result cannot be read.
+        let unbound = describe_requiring(&passed(Vec::new()), None, None, &required[3..]);
+        assert!(
+            unbound.contains("; REQUIRED, no run of it found: `make docs'"),
+            "{unbound}"
+        );
+        assert!(
+            unbound.ends_with(
+                "this pass rests on no command the verifier ran, so an answer allowing it \
+                 publishes this change set alone, whatever its scope"
+            ),
+            "{unbound}"
+        );
     }
 }

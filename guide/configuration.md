@@ -45,8 +45,10 @@ warning, and the rest of the file is read; a value of the wrong type sets
 the whole file aside with a warning. Where ignoring something could widen
 what an agent may do, the file is refused instead: a `models.toml` or a
 `credentials.toml` with a key oath does not read, a policy file that cannot
-be read, and a `config.toml` naming `[grants]` or `[turn]` that would be
-set aside. The same words reach the shell and your editor when a daemon
+be read, and a `config.toml` naming `[grants]`, `[turn]` or `[verify]` that
+would be set aside, however it is quoted, encoded or sized. A `config.toml`
+that is there but cannot be read at all is refused too, since oath cannot
+tell what it holds. The same words reach the shell and your editor when a daemon
 cannot start.
 
 ```sh
@@ -97,9 +99,10 @@ Yours and the system's, never a project's. Every key is optional.
 | `[undo] keep_turns`, `keep_days` | `50`, `30` | how many turns, and how many days, of restore points each session keeps |
 | `[undo] keep_bytes`, `keep_present_bytes` | `"2GiB"`, `"4GiB"` | how much of a folder's past versions, and of its present content, restore points keep |
 | `[undo] include`, `exclude` | none | globs of what Git ignores to keep anyway, and of what to leave out |
+| `[[verify.required]] folder`, `checks` | none | for a folder, by its absolute path, and every folder within it, the commands a verifier must have run, and listed, before a `policy` answer publishes its pass without asking you; one to 64, each as the verifier would run it ([below](#required-checks)) |
 
 A daemon applies a change to `[sandbox]`, `[python]`, `[memory]`,
-`[notify]` and `[turn]` at `oath daemon restart`. A turn keeps the `[turn]`
+`[notify]`, `[turn]` and `[verify]` at `oath daemon restart`. A turn keeps the `[turn]`
 limits it started with to its end, through a wait and a restart; a change
 bounds the turns that start after it.
 
@@ -163,6 +166,43 @@ says why: the answer held no reasoning (and how much its provider counted;
 reasoning counted but not given back is the provider keeping it), its
 reasoning came without its encrypted form, it was not right before the
 call, or the server refused it.
+
+### Required checks
+
+A child agent's changes reach your folder once a verifier has passed them
+and they are published. A `policy` answer publishes later passes without
+asking you, but only those that rest on a command the verifier ran
+([The sandbox](sandbox.md#asking-you-first)). `[[verify.required]]` names,
+for a folder you work in, the commands such a pass must have run:
+
+```toml
+[[verify.required]]
+folder = "/home/me/src/project"
+checks = ["cargo test --workspace", "cargo clippy --workspace -- -D warnings"]
+```
+
+- `folder` is a folder you work in, by its absolute path. Its checks are
+  required of a session working in it or in any folder within it, such as
+  `oath` started in `project/crates/core` for an entry naming `project`,
+  since a required check only adds to what is asked. It is compared with
+  the session's folder as the system reads the path, links and `..`
+  included; a folder that does not exist yet is compared as written.
+- Each of `checks` is a command written as the verifier would run it: its
+  program and arguments separated by spaces, or the script it gives a shell.
+  A pass has run one only where the verifier's latest run of it, in its
+  copy of your folder, exited 0, and the verifier listed it as a check by
+  that command. A pass missing one is published only by an answer given
+  for it, as a pass resting on nothing oath saw is.
+- The verifier is told the folder's required checks, and to run and list
+  each. Naming a check gives it nothing it was not granted.
+- Your entries and the system's both apply: for one folder their checks are
+  joined, and neither file can take away the other's. They apply whether or
+  not you trust the folder, and a project's own files can never name them.
+- A key `[verify]` does not read is refused, not ignored: a misspelt
+  `checks` would drop every check it lists. A file naming `[verify]` that
+  cannot be read, or with an entry that is not valid (a relative `folder`,
+  an empty `checks`, a blank check), stops every start, since setting it
+  aside would publish what you said must not be.
 
 ## `models.toml`
 

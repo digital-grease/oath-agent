@@ -47,8 +47,8 @@ use oath_execution::python::skill_env::{
 use oath_execution::sandbox::ExtensionMount;
 use oath_execution::supervisor::Launch;
 use oath_execution::{
-    CapabilityBroker, CapabilityError, CapabilityRequest, CapabilityResult, PolicyBroker,
-    ProcessSupervisor, SupportedCapabilities, WorkspaceAccess,
+    CapabilityBroker, CapabilityError, CapabilityRequest, CapabilityResult, ProcessSupervisor,
+    SupportedCapabilities, WorkspaceAccess,
 };
 use oath_extensions::skill::{Export, Skill};
 use oath_store::repository::{extension as extension_repo, grant as grant_repo};
@@ -749,12 +749,11 @@ impl ExtensionHost {
         operation_id: OperationId,
         export: &Export,
     ) -> CapabilityResult<Intersection> {
-        let broker = PolicyBroker::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.writer),
-            Arc::clone(&self.clock),
-            Vec::new(),
-            SupportedCapabilities::this_build(),
+        let broker = crate::required_checks::policy_broker(
+            &self.db,
+            &self.writer,
+            &self.clock,
+            &self.required,
         );
         let workspace = ResourceScope::Workspace {
             workspace_id: context.workspace_id,

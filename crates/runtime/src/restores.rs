@@ -866,6 +866,7 @@ pub(crate) fn settle_folders(
     policy: &crate::policy_files::PolicyDirectories,
     cause: &DeferredCause,
     every_sandbox_ended: bool,
+    required: &crate::required_checks::VerifySettings,
 ) -> RuntimeResult<usize> {
     let unsettled = rows::unsettled_journals(&db.reader()?)?;
     let waiting: Vec<RestoreJournal> = unsettled
@@ -908,12 +909,8 @@ pub(crate) fn settle_folders(
         Arc::clone(clock),
     )?);
     let workspaces = Arc::new(
-        WorkspaceService::new(
-            Arc::clone(db),
-            Arc::clone(writer),
-            Arc::clone(artifacts),
-            Arc::clone(clock),
-            state_dir,
+        crate::required_checks::workspace_service(
+            db, writer, artifacts, clock, state_dir, required,
         )
         .map_err(WorkspaceError::from)?
         .with_classifications(Arc::new(classified))

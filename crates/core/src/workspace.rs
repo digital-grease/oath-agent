@@ -611,15 +611,7 @@ impl VerifierDetails {
         if self.verdict != Verdict::Pass {
             return Vec::new();
         }
-        let own: Vec<(&Process, OperationId)> = runs
-            .iter()
-            .filter(|run| {
-                run.owner_agent_id == Some(verifier)
-                    && run.workspace_id == Some(view)
-                    && run.status.is_terminal()
-            })
-            .filter_map(|run| run.operation_id.map(|operation| (run, operation)))
-            .collect();
+        let own = own_runs(verifier, view, runs);
         let mut found = Vec::new();
         for (index, check) in self.checks.iter().enumerate() {
             if check.outcome != CheckOutcome::Passed {
@@ -627,11 +619,7 @@ impl VerifierDetails {
             }
             // The last of those it names, since `runs` is in the order they
             // started: a command run again after a failure decides.
-            let Some((run, operation_id)) = own
-                .iter()
-                .rev()
-                .find(|(run, _)| run.command.is_named_by(&check.subject))
-            else {
+            let Some((run, operation_id)) = latest_named(&own, &check.subject) else {
                 continue;
             };
             if run.status != ProcessStatus::Exited || run.exit_code != Some(0) {
@@ -642,7 +630,7 @@ impl VerifierDetails {
             };
             found.push(VerificationEvidence {
                 check,
-                operation_id: *operation_id,
+                operation_id,
                 process_id: run.id,
                 exit_code: 0,
                 stdout_artifact_id: run.stdout_artifact_id,
@@ -728,6 +716,152 @@ impl ChangeSetVerification {
     pub fn is_evidenced(&self) -> bool {
         self.verdict == Verdict::Pass && !self.evidence.is_empty()
     }
+
+    /// What the host found of the latest run `subject` names among `runs`,
+    /// the processes run on the verifier's task in the order they started,
+    /// read as [`VerifierDetails::evidence`] reads a check's subject
+    /// ([`latest_run`]): none; one that is an entry of this pass's evidence;
+    /// or one that is not, with how it ended. For a publish question to say
+    /// what the host found of a check and of a required one.
+    #[must_use]
+    pub fn found(&self, view: WorkspaceId, runs: &[Process], subject: &str) -> RunFound {
+        let Some(run) = latest_run(self.verifier_agent_id, view, runs, subject) else {
+            return RunFound::NotFound;
+        };
+        let entry = (self.verdict == Verdict::Pass)
+            .then(|| {
+                self.evidence
+                    .iter()
+                    .find(|entry| entry.process_id == run.id)
+            })
+            .flatten();
+        match entry {
+            Some(entry) => RunFound::Evidenced(entry.clone()),
+            None => RunFound::Unevidenced {
+                exit_code: run.exit_code,
+            },
+        }
+    }
+
+    /// What the host found of each of `required`, the checks a person's
+    /// configuration requires of a pass in this change set's folder before
+    /// a standing answer publishes it: for each, in order, what [`Self::found`]
+    /// finds of it, which meets it only when its latest run is an entry of the
+    /// evidence ([`RunFound::is_met`]).
+    ///
+    /// The latest run the check names decides, as a check's subject's does
+    /// ([`VerifierDetails::evidence`]): of `runs`, the processes run on the
+    /// verifier's task in the order they started, the verifier's own, in
+    /// its view `view`, run by an operation and ended, the latest the check
+    /// names ([`crate::process::CommandLine::is_named_by`], the same forms
+    /// and the same line-break rule). The check is met only when that run
+    /// is the process of an entry of this pass's evidence, so it was listed
+    /// as a `PASSED` check and exited 0. A latest run that failed, or that
+    /// the verifier never listed, leaves it lacking, whatever an earlier
+    /// run of it showed, and so does a check it never ran. A `FAIL` has no
+    /// evidence and meets none.
+    #[must_use]
+    pub fn required_found<'r>(
+        &self,
+        view: WorkspaceId,
+        runs: &[Process],
+        required: &'r [String],
+    ) -> Vec<(&'r str, RunFound)> {
+        required
+            .iter()
+            .map(|check| (check.as_str(), self.found(view, runs, check)))
+            .collect()
+    }
+
+    /// The checks of `required` this pass's evidence has no latest run of:
+    /// what it lacks before a standing answer may publish it, as
+    /// [`Self::required_found`] finds them. Empty where nothing is required.
+    #[must_use]
+    pub fn lacking<'r>(
+        &self,
+        view: WorkspaceId,
+        runs: &[Process],
+        required: &'r [String],
+    ) -> Vec<&'r str> {
+        self.required_found(view, runs, required)
+            .into_iter()
+            .filter(|(_, found)| !found.is_met())
+            .map(|(check, _)| check)
+            .collect()
+    }
+}
+
+/// What the host found of the latest run a check names
+/// ([`ChangeSetVerification::found`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunFound {
+    /// No run of the verifier's own in its view that the check names.
+    NotFound,
+    /// Its latest run, an entry of the pass's evidence: listed as a
+    /// `PASSED` check, and exited 0.
+    Evidenced(VerificationEvidence),
+    /// Its latest run, no entry of the evidence: it exited otherwise than
+    /// 0, ended without exiting, or exited 0 and was not listed as a
+    /// `PASSED` check by a subject naming it.
+    Unevidenced {
+        /// How it exited, where it did.
+        exit_code: Option<i32>,
+    },
+}
+
+impl RunFound {
+    /// Whether it meets a check required of the pass: its latest run is an
+    /// entry of the evidence.
+    #[must_use]
+    pub const fn is_met(&self) -> bool {
+        matches!(self, Self::Evidenced(_))
+    }
+}
+
+/// The latest of `runs`, the processes run on a verifier's task in the
+/// order they started, that `subject` names
+/// ([`crate::process::CommandLine::is_named_by`]) and that is `verifier`'s
+/// own, in its view `view`, run by an operation and ended: the run a
+/// check's subject is read against ([`VerifierDetails::evidence`]), and a
+/// required check. The latest run the subject names decides.
+#[must_use]
+pub fn latest_run<'p>(
+    verifier: AgentId,
+    view: WorkspaceId,
+    runs: &'p [Process],
+    subject: &str,
+) -> Option<&'p Process> {
+    latest_named(&own_runs(verifier, view, runs), subject).map(|(run, _)| run)
+}
+
+/// The last of `own`, in start order, that `subject` names.
+fn latest_named<'p>(
+    own: &[(&'p Process, OperationId)],
+    subject: &str,
+) -> Option<(&'p Process, OperationId)> {
+    own.iter()
+        .rev()
+        .find(|(run, _)| run.command.is_named_by(subject))
+        .copied()
+}
+
+/// Of `runs`, the processes run on a verifier's task in the order they
+/// started, those that are `verifier`'s own, in its view `view`, run by an
+/// operation and ended, each with its operation, in the same order: the
+/// runs a check's subject, or a required check, is read against.
+fn own_runs(
+    verifier: AgentId,
+    view: WorkspaceId,
+    runs: &[Process],
+) -> Vec<(&Process, OperationId)> {
+    runs.iter()
+        .filter(|run| {
+            run.owner_agent_id == Some(verifier)
+                && run.workspace_id == Some(view)
+                && run.status.is_terminal()
+        })
+        .filter_map(|run| run.operation_id.map(|operation| (run, operation)))
+        .collect()
 }
 
 /// The target's content before a publish overwrote one path.
@@ -1308,6 +1442,177 @@ mod tests {
         });
         let read: ChangeSetVerification = serde_json::from_value(legacy).unwrap();
         assert!(read.evidence.is_empty() && !read.is_evidenced());
+    }
+
+    /// `details`' verdict over `runs`, its evidence the host's.
+    fn recorded(
+        details: &VerifierDetails,
+        verifier: AgentId,
+        view: WorkspaceId,
+        runs: &[Process],
+    ) -> ChangeSetVerification {
+        ChangeSetVerification {
+            id: ChangeSetVerificationId::generate(),
+            changeset_id: ChangeSetId::generate(),
+            verifier_agent_id: verifier,
+            result_id: AgentResultId::generate(),
+            verdict: details.verdict,
+            target_revision: "blake3:00".to_owned(),
+            evidence: details.evidence(verifier, view, runs),
+            created_at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    // A required check is met only when the latest of the verifier's own runs
+    // it names, in any of `is_named_by`'s forms, is an entry of the pass's
+    // evidence: the latest run the check names decides, as a check's subject's
+    // does. One whose latest run exited non-zero, one the verifier ran and
+    // never listed, one never run, and any of a fail's, are not met; nor one
+    // whose clean listed run a later run it names, in another form and never
+    // listed, followed, clean or failing; a failing run first and the listed
+    // clean run last is.
+    #[test]
+    fn a_required_check_is_evidenced_only_by_a_listed_clean_latest_run_it_names() {
+        use crate::process::ProcessStatus::Exited;
+        let (verifier, view) = (AgentId::generate(), WorkspaceId::generate());
+        let required = [
+            "cargo test --workspace".to_owned(),
+            "cargo clippy".to_owned(),
+            "cargo fmt --check".to_owned(),
+            "make docs".to_owned(),
+        ];
+        let runs = [
+            // Run through a shell, listed by its program and arguments.
+            run(
+                verifier,
+                view,
+                &["/bin/sh", "-c", "cargo test --workspace"],
+                Exited,
+                Some(0),
+            ),
+            // Ran clean, and never listed.
+            run(verifier, view, &["cargo", "clippy"], Exited, Some(0)),
+            // Listed, its latest run failing after a clean one.
+            run(
+                verifier,
+                view,
+                &["cargo", "fmt", "--check"],
+                Exited,
+                Some(0),
+            ),
+            run(
+                verifier,
+                view,
+                &["cargo", "fmt", "--check"],
+                Exited,
+                Some(1),
+            ),
+            // Another agent's, and another view's, decide nothing.
+            run(
+                AgentId::generate(),
+                view,
+                &["cargo", "test", "--workspace"],
+                Exited,
+                Some(1),
+            ),
+            run(
+                verifier,
+                WorkspaceId::generate(),
+                &["cargo", "test", "--workspace"],
+                Exited,
+                Some(1),
+            ),
+        ];
+        let details = checked(
+            Verdict::Pass,
+            &[
+                ("cargo test --workspace", CheckOutcome::Passed),
+                ("cargo fmt --check", CheckOutcome::Passed),
+                ("make docs", CheckOutcome::NotRun),
+            ],
+        );
+        let verdict = recorded(&details, verifier, view, &runs);
+        assert!(verdict.is_evidenced(), "{:?}", verdict.evidence);
+        let found = verdict.required_found(view, &runs, &required);
+        assert_eq!(found[0].0, "cargo test --workspace");
+        assert!(
+            matches!(&found[0].1, RunFound::Evidenced(e) if e.process_id == runs[0].id),
+            "its listed clean run: {:?}",
+            found[0].1
+        );
+        // What was found of the rest: a clean run never listed, a latest run
+        // that failed, and none.
+        assert_eq!(found[1].1, RunFound::Unevidenced { exit_code: Some(0) });
+        assert_eq!(found[2].1, RunFound::Unevidenced { exit_code: Some(1) });
+        assert_eq!(found[3].1, RunFound::NotFound);
+        assert_eq!(
+            verdict.lacking(view, &runs, &required),
+            ["cargo clippy", "cargo fmt --check", "make docs"],
+            "never listed, its latest run failing, never run"
+        );
+        // A run the store no longer holds is none of its runs.
+        assert_eq!(
+            verdict.lacking(view, &[], &required[..1]),
+            ["cargo test --workspace"]
+        );
+        // Nothing required, nothing lacking.
+        assert!(verdict.lacking(view, &runs, &[]).is_empty());
+        // A fail lacks every check, whatever it ran.
+        let failed = checked(
+            Verdict::Fail,
+            &[("cargo test --workspace", CheckOutcome::Passed)],
+        );
+        let verdict = recorded(&failed, verifier, view, &runs);
+        assert_eq!(
+            verdict.lacking(view, &runs, &required[..1]),
+            ["cargo test --workspace"]
+        );
+
+        // The latest run the required check names decides, in whatever form
+        // the verifier listed an earlier one.
+        let required = ["cargo test".to_owned()];
+        let listed = checked(
+            Verdict::Pass,
+            &[("/usr/bin/cargo test", CheckOutcome::Passed)],
+        );
+        let clean_listed = || run(verifier, view, &["/usr/bin/cargo", "test"], Exited, Some(0));
+        for (later, why) in [
+            (Some(101), "a later unlisted run that failed"),
+            (Some(0), "a later unlisted run, clean"),
+        ] {
+            let runs = [
+                clean_listed(),
+                run(verifier, view, &["cargo", "test"], Exited, later),
+            ];
+            let verdict = recorded(&listed, verifier, view, &runs);
+            assert_eq!(
+                verdict
+                    .evidence
+                    .iter()
+                    .map(|e| e.process_id)
+                    .collect::<Vec<_>>(),
+                [runs[0].id],
+                "{why}: the listed run is evidence"
+            );
+            assert_eq!(
+                verdict.lacking(view, &runs, &required),
+                ["cargo test"],
+                "{why}"
+            );
+        }
+        // A failing run first, the listed clean run last: met by it.
+        let runs = [
+            run(verifier, view, &["cargo", "test"], Exited, Some(101)),
+            clean_listed(),
+        ];
+        let verdict = recorded(&listed, verifier, view, &runs);
+        let found = verdict.required_found(view, &runs, &required);
+        assert!(
+            matches!(&found[0].1, RunFound::Evidenced(e) if e.process_id == runs[1].id),
+            "the latest run, listed and clean: {:?}",
+            found[0].1
+        );
+        assert!(verdict.lacking(view, &runs, &required).is_empty());
     }
 
     #[test]

@@ -776,6 +776,49 @@ def needs(block):
 
 
 
+# Each acceptance criterion of the checks a person requires of a folder's pass,
+# the tests that hold it, and what each test's body must hold.
+REQUIRED_CRITERIA = {
+    1: [(WIC, 'a_pass_lacking_a_run_of_a_required_check_is_asked_and_published_once_allowed',
+         ['BUILT_IN_EVIDENCE_RULE', 'ChangeSetStatus::Published'])],
+    2: [(WIC, 'a_pass_with_a_run_of_each_required_check_publishes_under_a_standing_answer',
+         ['evidence.len(), 2'])],
+    3: [(WIC, 'a_required_check_never_run_run_unlisted_or_failing_last_is_not_evidenced',
+         ['verdict.is_evidenced()']),
+        ('crates/core/src/workspace.rs',
+         'a_required_check_is_evidenced_only_by_a_listed_clean_latest_run_it_names',
+         ['"cargo test --workspace"', '/usr/bin/cargo'])],
+    4: [(WIC, 'the_write_refuses_a_standing_publish_lacking_a_run_of_a_required_check_naming_it',
+         ['check_standing'])],
+    5: [(WIC, 'a_root_no_required_check_names_publishes_as_before',
+         ['!asked.reason.contains("REQUIRED")'])],
+    6: [('crates/runtime/tests/config_errors.rs',
+         'required_checks_join_across_both_files_and_an_entry_not_valid_stops_the_host',
+         ['loaded.refusal']),
+        ('crates/runtime/src/required_checks.rs',
+         'a_required_check_is_read_for_the_root_its_folder_names_however_written', [])],
+    7: [('crates/execution/src/publication.rs',
+         'a_publish_question_names_each_required_check_and_what_was_found_of_it',
+         ['REQUIRED, ran it, exit 101', 'not listed as a check', "!said.contains('\\n')"])],
+    8: [(WIC, 'a_verifiers_contract_names_its_folders_required_checks',
+         ['assert_eq!(required, checks)'])],
+    9: [(WIC, 'the_runtime_gives_the_required_checks_to_every_broker_and_workspace_service_it_builds',
+         ['in the funnel'])],
+}
+
+
+@check('required checks',
+       (WIC, 'fn a_root_no_required_check_names_publishes_as_before()',
+        'fn a_root_without_required_checks_publishes()'),
+       (WIC, '"{constructor} once, in the funnel"', '"{constructor} once"'))
+def required_checks(t, problems, ok):
+    before = len(problems)
+    held_criteria(t, problems, 'required checks', REQUIRED_CRITERIA, 9)
+    if len(problems) == before:
+        ok(f"{'required checks':18} each of its nine criteria held by its "
+           f"{sum(len(v) for v in REQUIRED_CRITERIA.values())} tests")
+
+
 # Each acceptance criterion of the evaluator's command oracle, the tests that
 # hold it, and what each test's body must hold.
 EVC = 'crates/runtime/tests/eval_cases.rs'

@@ -110,5 +110,23 @@ before, and a "no" refuses publishing there for the rest of that task, as
 any "no" does. `oath changeset show <session> <change set>` shows the
 same for every verdict.
 
+A folder's required checks, `[[verify.required]]` in your `config.toml`
+([Required checks](configuration.md#required-checks)), ask more of a pass
+before a `policy` answer publishes it: a run of each check the folder
+requires, by the command the verifier ran in its copy of your folder,
+which exited 0 and which the verifier listed as a check. The question
+names each one after the verifier's checks, oath's words first:
+"REQUIRED, ran it, exit 0" or "REQUIRED, no run of it found", then the
+check in backticks; for a check whose latest run failed, or ran clean
+and was never listed, it says so: "REQUIRED, ran it, exit 101" or
+"REQUIRED, ran it, exit 0, not listed as a check". The latest run of a
+check decides, as it does for the verifier's own: a passed check whose
+latest run failed is shown "PASSED, ran it, exit 101". A pass without a
+listed clean latest run of a required check is published only by an
+answer given for it, never by one given before, as a pass resting on
+nothing oath saw is. A required check applies to its folder and every
+folder within it, whether or not you trust the folder, and the verifier
+is told which ones the folder requires.
+
 Approval never turns the sandbox off: an allowed call runs in the same
 sandbox, with what it was allowed.

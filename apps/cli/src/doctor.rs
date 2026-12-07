@@ -472,7 +472,14 @@ fn examine(
     let artifacts = LocalCasArtifactStore::open_existing(&root, Arc::clone(db), clock.clone());
     let mut findings = Findings::default();
     oath_store::doctor::examine(db, &root, depth, &mut findings)?;
-    oath_runtime::doctor::examine(db, &artifacts, data_dir, clock.now(), &mut findings)?;
+    oath_runtime::doctor::examine(
+        db,
+        &artifacts,
+        data_dir,
+        clock.now(),
+        &crate::config_in_effect().settings.verify,
+        &mut findings,
+    )?;
     // The restore store's, measured against the person's `[undo]`.
     let undo = crate::config_in_effect().undo.clone();
     oath_store::doctor::restore_store(

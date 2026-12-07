@@ -566,6 +566,7 @@ pub mod recall;
 pub mod recovery;
 pub mod remote_agents;
 pub mod remote_tasks;
+pub mod required_checks;
 pub mod resources;
 pub mod restore_points;
 pub mod restores;

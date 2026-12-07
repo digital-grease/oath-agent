@@ -961,3 +961,271 @@ fn the_shells_theme_keys_are_read_and_a_value_they_cannot_take_sets_the_file_asi
         );
     }
 }
+
+// The system's and the person's `[[verify.required]]` entries both apply, and
+// for one folder their checks are joined, since a required check only narrows;
+// the inspection shows all of them in effect. A file naming `[verify]` that
+// cannot be read, or naming an entry that is not valid (a relative folder, an
+// empty `checks`, a blank check, an unknown key, a missing key), stops the host
+// from starting, since setting it aside would publish what the person said must
+// not be, and no refusal quotes a value.
+#[test]
+fn required_checks_join_across_both_files_and_an_entry_not_valid_stops_the_host() {
+    let lab = Lab::new();
+    let files = sources(&lab).config;
+    let folder = lab.dir.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let entry = |checks: &str| {
+        format!(
+            "schema_version = 1\n[[verify.required]]\nfolder = \"{}\"\nchecks = {checks}\n",
+            folder.display()
+        )
+    };
+    lab.write("system/config.toml", &entry("[\"cargo test --workspace\"]"));
+    lab.write(
+        "person/config.toml",
+        &entry("[\"cargo clippy -- -D warnings\", \"cargo test --workspace\"]"),
+    );
+    let loaded = oath_runtime::instructions::load(&files);
+    assert!(loaded.refusal.is_none(), "{:?}", loaded.refusal);
+    let root = std::fs::canonicalize(&folder).unwrap();
+    assert_eq!(
+        loaded.settings.verify.for_folder(&root),
+        ["cargo test --workspace", "cargo clippy -- -D warnings"],
+        "the system's and the person's, each once"
+    );
+    assert!(
+        loaded
+            .settings
+            .verify
+            .for_folder(&lab.dir.path().join("elsewhere"))
+            .is_empty()
+    );
+    let inspection = inspect(
+        &sources(&lab),
+        &Overrides::default(),
+        HostDirectories::default(),
+    );
+    let shown = inspection
+        .values
+        .iter()
+        .find(|v| v.key == "verify.required")
+        .expect("the inspection shows them");
+    assert_eq!(
+        shown.layers.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        [ValueSource::System, ValueSource::Person]
+    );
+    assert_eq!(
+        shown.effective.as_array().map(Vec::len),
+        Some(2),
+        "both in effect: {:?}",
+        shown.effective
+    );
+    // A file naming no `[verify]` takes nothing away.
+    lab.write(
+        "person/config.toml",
+        "schema_version = 1\n[shell]\nmouse = false\n",
+    );
+    assert_eq!(
+        oath_runtime::instructions::load(&files)
+            .settings
+            .verify
+            .for_folder(&root),
+        ["cargo test --workspace"]
+    );
+    let canary_folder = format!("{CANARY}/project");
+    for (refused, why) in [
+        (
+            format!(
+                "schema_version = 1\n[[verify.required]]\nfolder = \"{canary_folder}\"\nchecks = [\"make\"]\n"
+            ),
+            "a relative folder",
+        ),
+        (entry("[]"), "an empty checks"),
+        (entry("[\"   \"]"), "a blank check"),
+        (entry("[\"make\", 3]"), "a check that is not text"),
+        (entry("\"make\""), "checks that are not a list"),
+        (
+            format!("{}chekcs = [\"make\"]\n", entry("[\"make\"]")),
+            "an unknown key in an entry",
+        ),
+        (
+            format!(
+                "schema_version = 1\n[[verify.requried]]\nfolder = \"{}\"\nchecks = [\"make\"]\n",
+                folder.display()
+            ),
+            "an unknown key in [verify]",
+        ),
+        (
+            "schema_version = 1\n[[verify.required]]\nchecks = [\"make\"]\n".to_owned(),
+            "an entry naming no folder",
+        ),
+        (
+            format!(
+                "schema_version = 1\n[[verify.required]]\nfolder = \"{}\"\n",
+                folder.display()
+            ),
+            "an entry naming no checks",
+        ),
+        (
+            "schema_version = 1\n[verify]\nrequired = \"make\"\n".to_owned(),
+            "a required that is no list of entries",
+        ),
+        (
+            format!("{}[shell]\nmouse = 3\n", entry("[\"make\"]")),
+            "a fault elsewhere in a file naming [verify]",
+        ),
+        (
+            format!(
+                "schema_version = 1\n[[verify.required]\nfolder = \"{}\"\n",
+                folder.display()
+            ),
+            "a file naming [verify] that is not TOML",
+        ),
+    ] {
+        lab.write("person/config.toml", &refused);
+        let loaded = oath_runtime::instructions::load(&files);
+        let refusal = loaded
+            .refusal
+            .as_ref()
+            .unwrap_or_else(|| panic!("{why}: {refused:?} is refused"));
+        assert!(
+            refusal.message.contains("it names [verify]")
+                && refusal
+                    .message
+                    .contains("would drop the required checks it holds"),
+            "{why}: {}",
+            refusal.message
+        );
+        assert!(!refusal.to_string().contains(CANARY), "{why}: {refusal}");
+        let inspection = inspect(
+            &sources(&lab),
+            &Overrides::default(),
+            HostDirectories::default(),
+        );
+        assert!(inspection.refuses_start(), "{why}");
+    }
+    // An unknown key names the nearest one it may mean.
+    lab.write(
+        "person/config.toml",
+        &format!("{}chekcs = [\"make\"]\n", entry("[\"make\"]")),
+    );
+    let refusal = oath_runtime::instructions::load(&files).refusal.unwrap();
+    assert_eq!(refusal.nearest.as_deref(), Some("checks"), "{refusal}");
+}
+
+// Failing closed: a file naming a table that only narrows, `[grants]`, `[turn]`
+// or `[verify]`, never drops it for how it fails to read. One that is not
+// UTF-8, one past the read bound, and one whose broken header is quoted each
+// refuse a start naming the table; one that is there and cannot be read at all,
+// or whose folder cannot be searched, refuses whatever it holds, since what it
+// names cannot be told. A file past the bound that names none is still set
+// aside alone.
+#[test]
+fn a_narrowing_file_that_cannot_be_read_as_written_still_refuses_a_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = Lab::new();
+    let files = sources(&lab).config;
+    let person = lab.dir.path().join("person/config.toml");
+    let folder = lab.dir.path().join("project");
+    let refusal_of = |bytes: &[u8]| {
+        std::fs::create_dir_all(person.parent().unwrap()).unwrap();
+        std::fs::write(&person, bytes).unwrap();
+        oath_runtime::instructions::load(&files).refusal
+    };
+    let bound = usize::try_from(oath_runtime::instructions::MAX_CONFIG_FILE_BYTES).unwrap();
+    for (table, body, quoted) in [
+        (
+            "grants",
+            "[grants]\ndefault = [\"filesystem.read\"]\n".to_owned(),
+            "[\"grants\".x]\nbroken =\n",
+        ),
+        (
+            "turn",
+            "[turn]\nmax_model_calls = 5\n".to_owned(),
+            "['turn']\nbroken =\n",
+        ),
+        (
+            "verify",
+            format!(
+                "[[verify.required]]\nfolder = \"{}\"\nchecks = [\"make\"]\n",
+                folder.display()
+            ),
+            "[\"verify\".required]\nbroken =\n",
+        ),
+    ] {
+        let valid = format!("schema_version = 1\n{body}");
+        let names = format!("it names [{table}]");
+        let mut latin = valid.clone().into_bytes();
+        latin.extend(b"# caf\xe9\n");
+        let big = format!("{valid}# {}\n", "x".repeat(bound));
+        let quoted = format!("schema_version = 1\n{quoted}");
+        for (why, bytes) in [
+            ("not UTF-8", latin),
+            ("past the read bound", big.into_bytes()),
+            (
+                "a quoted header in a file that is not TOML",
+                quoted.into_bytes(),
+            ),
+        ] {
+            let refusal = refusal_of(&bytes).unwrap_or_else(|| panic!("{table}, {why}: refused"));
+            assert!(
+                refusal.message.contains(&names),
+                "{table}, {why}: {}",
+                refusal.message
+            );
+        }
+        // There, and unreadable: whatever it holds cannot be told.
+        refusal_of(valid.as_bytes());
+        std::fs::set_permissions(&person, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&person).is_err() {
+            let refusal = oath_runtime::instructions::load(&files)
+                .refusal
+                .unwrap_or_else(|| panic!("{table}, unreadable: refused"));
+            assert!(
+                refusal
+                    .message
+                    .contains("cannot tell whether it names [grants], [turn] or [verify]"),
+                "{table}, unreadable: {}",
+                refusal.message
+            );
+            assert!(
+                inspect(
+                    &sources(&lab),
+                    &Overrides::default(),
+                    HostDirectories::default()
+                )
+                .refuses_start(),
+                "{table}, unreadable"
+            );
+        }
+        std::fs::set_permissions(&person, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    // A folder that cannot be searched hides whether the file is there.
+    let dir = person.parent().unwrap().to_owned();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::metadata(&person).is_err() {
+        let refusal = oath_runtime::instructions::load(&files).refusal;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            refusal.is_some_and(|r| r.message.contains("cannot tell whether it names")),
+            "an unsearchable folder refuses"
+        );
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Past the bound and naming none: set aside alone, as before.
+    let plain = format!(
+        "schema_version = 1\n[shell]\nmouse = false\n# {}\n",
+        "x".repeat(bound)
+    );
+    assert!(refusal_of(plain.as_bytes()).is_none());
+    // Past what the scan reads: what it names cannot be told.
+    let huge = format!(
+        "schema_version = 1\n# {}\n",
+        "x".repeat(usize::try_from(oath_runtime::instructions::MAX_NARROWING_SCAN_BYTES).unwrap())
+    );
+    assert!(
+        refusal_of(huge.as_bytes()).is_some_and(|r| r.message.contains("cannot tell")),
+        "a file too large to scan refuses"
+    );
+}

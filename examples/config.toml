@@ -120,3 +120,11 @@ keep_turns = 50
 keep_days = 30
 keep_bytes = "2GiB"
 keep_present_bytes = "4GiB"
+
+# The checks a verifier must have run, and listed, in its copy of a folder
+# before a `policy` answer publishes its pass without asking you. One entry
+# per folder, by its absolute path; yours and the system's both apply. They
+# apply whether or not you trust the folder, and no project can name them.
+# [[verify.required]]
+# folder = "/home/me/src/project"
+# checks = ["cargo test --workspace", "cargo clippy --workspace -- -D warnings"]

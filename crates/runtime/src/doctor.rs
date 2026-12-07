@@ -60,7 +60,9 @@ use oath_store::repository::{changeset as changeset_repo, workspace as workspace
 
 use crate::error::RuntimeResult;
 
-/// Add what recovery would change to `findings`, judged at `now`.
+/// Add what recovery would change to `findings`, judged at `now`, every
+/// workspace service it builds holding `required`, as every one the runtime
+/// builds does.
 ///
 /// # Errors
 ///
@@ -70,6 +72,7 @@ pub fn examine(
     artifacts: &dyn ArtifactStore,
     state_dir: &Path,
     now: Timestamp,
+    required: &crate::required_checks::VerifySettings,
     findings: &mut Findings,
 ) -> RuntimeResult<()> {
     publish_temporaries(db, state_dir, findings)?;
@@ -84,7 +87,7 @@ pub fn examine(
     if let Ok(state) = oath_execution::account::StateDirectory::host() {
         mcp_sessions(db, &state, findings)?;
     }
-    restore_open(db, artifacts, state_dir, findings)?;
+    restore_open(db, artifacts, state_dir, required, findings)?;
     Ok(())
 }
 
@@ -104,12 +107,13 @@ pub fn restore_open(
     db: &Arc<Database>,
     artifacts: &dyn ArtifactStore,
     state_dir: &Path,
+    required: &crate::required_checks::VerifySettings,
     findings: &mut Findings,
 ) -> RuntimeResult<()> {
     let unsettled = oath_store::repository::restore::unsettled_journals(&db.reader()?)?;
     for journal in unsettled {
         let paths = oath_store::repository::restore::journal_paths(&db.reader()?, journal.id)?;
-        let read = match judge_restore(db, artifacts, state_dir, &journal) {
+        let read = match judge_restore(db, artifacts, state_dir, &journal, required) {
             Ok((written, held)) => {
                 let mut read = format!(
                     "{written} of its {} paths stand written as read from the folder",
@@ -162,6 +166,7 @@ fn judge_restore(
     artifacts: &dyn ArtifactStore,
     state_dir: &Path,
     journal: &oath_core::restore::RestoreJournal,
+    required: &crate::required_checks::VerifySettings,
 ) -> RuntimeResult<(
     usize,
     Vec<oath_execution::isolation::restore::engine::HeldTemporary>,
@@ -185,12 +190,8 @@ fn judge_restore(
         Arc::clone(&clock),
         1,
     ));
-    let service = oath_execution::isolation::WorkspaceService::new(
-        Arc::clone(db),
-        writer,
-        catalog,
-        clock,
-        state_dir,
+    let service = crate::required_checks::workspace_service(
+        db, &writer, &catalog, &clock, state_dir, required,
     )
     .map_err(oath_execution::isolation::WorkspaceError::from)?
     .with_restore_store(store);

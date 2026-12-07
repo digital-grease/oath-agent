@@ -242,6 +242,10 @@ pub struct WorkspaceService {
     /// Where the host keeps its cache of what each file of a folder was: never
     /// authoritative.
     restore_cache: PathBuf,
+    /// The checks a person's configuration requires of a pass before a
+    /// standing answer publishes it, which the write holds; `None` for a
+    /// service given none, which reads none.
+    required: Option<Arc<dyn crate::publication::RequiredChecks>>,
 }
 
 impl WorkspaceService {
@@ -274,7 +278,22 @@ impl WorkspaceService {
             bounds: walk::Bounds::HOST,
             restore: None,
             restore_cache: state_dir.join("restore-cache"),
+            required: None,
         })
+    }
+
+    /// The same service, refusing at the write a standing publish of a pass
+    /// lacking a check `required` says the change set's folder requires,
+    /// the latest run the check names deciding, as a check's subject's does, as
+    /// [`Self::with_classifications`] gives it the protected paths. The runtime
+    /// gives it to every service it builds.
+    #[must_use]
+    pub fn with_required_checks(
+        mut self,
+        required: Arc<dyn crate::publication::RequiredChecks>,
+    ) -> Self {
+        self.required = Some(required);
+        self
     }
 
     /// The same service, storing a restore point's scan of a folder in
@@ -1437,15 +1456,20 @@ impl WorkspaceService {
     /// for a person's own publish, their act; for an agent's, when its person
     /// answered, allowing, a question asked for this publish's own operation
     /// ([`crate::publication::answered_for`]), or when the change set's latest
-    /// verdict is a pass with evidence and every artifact the evidence names
-    /// verifies ([`ArtifactStore::verify`], not `get`). The broker's evidence
-    /// question makes this refusal unreachable in ordinary use; it stands
-    /// against a verdict that lands between the authorization and the write,
-    /// and evidence purged or changed since.
+    /// verdict is a pass with evidence, the latest run its verifier made of
+    /// each check the person's configuration requires of its folder an entry of
+    /// that evidence, as a check's subject's latest run decides (read as
+    /// [`Self::with_required_checks`] gives them, whatever the request named),
+    /// and every artifact the evidence names verifies
+    /// ([`ArtifactStore::verify`], not `get`). The broker's evidence question
+    /// makes this refusal unreachable in ordinary use; it stands against a
+    /// verdict that lands between the authorization and the write, and evidence
+    /// purged or changed since.
     ///
     /// # Errors
     ///
-    /// Returns [`WorkspaceError::Refused`] saying what is missing.
+    /// Returns [`WorkspaceError::Refused`] saying what is missing, naming
+    /// each required check no run was found of.
     pub fn check_standing(
         &self,
         authorization: &Authorization,
@@ -1459,13 +1483,51 @@ impl WorkspaceService {
             return Ok(());
         }
         let latest = crate::publication::latest(&self.db, publication.changeset_id)?;
+        // Each check the person's configuration requires of the folder,
+        // read now, so a check added after the pass applies to it, each the
+        // person's words quoted after the host's.
+        let named = |checks: &[String]| -> String {
+            checks
+                .iter()
+                .map(|check| format!("`{}`", oath_core::text::quotable(check)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let Some(latest) = latest.filter(oath_core::workspace::ChangeSetVerification::is_evidenced)
         else {
-            return Err(refused(
+            // Refused whatever the folder requires; where it requires any,
+            // the refusal names them, all lacking a run.
+            let required = crate::publication::required_of(
+                &self.db,
+                publication.changeset_id,
+                self.required.as_deref(),
+            )
+            .unwrap_or_default();
+            return Err(refused(&if required.is_empty() {
                 "the change set's pass rests on no command its verifier ran, and no person \
-                 answered for this publish: ask the person, or verify it again",
-            ));
+                 answered for this publish: ask the person, or verify it again"
+                    .to_owned()
+            } else {
+                format!(
+                    "the change set's pass rests on no command its verifier ran, and no person \
+                     answered for this publish: ask the person, or verify it again, running \
+                     and listing each check the person's configuration requires of this \
+                     folder: {}",
+                    named(&required)
+                )
+            }));
         };
+        // One no entry of the evidence names refuses.
+        let lacking = crate::publication::lacking(&self.db, &latest, self.required.as_deref())?;
+        if !lacking.is_empty() {
+            return Err(refused(&format!(
+                "the change set's pass has no listed clean run of a check the person's configuration \
+                 requires of this folder: {}; no person answered for this publish: ask the \
+                 person, or verify it again, running and listing each one as a check by the \
+                 command run",
+                named(&lacking)
+            )));
+        }
         for artifact_id in latest
             .evidence
             .iter()

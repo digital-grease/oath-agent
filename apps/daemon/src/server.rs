@@ -385,7 +385,10 @@ impl Daemon {
         .with_undo(config.runtime.undo.clone())
         // And by what its policy files classify, a person's secret paths
         // among them.
-        .with_policy_directories(config.runtime.policy_directories.clone());
+        .with_policy_directories(config.runtime.policy_directories.clone())
+        // And every workspace service it builds holds the checks a person
+        // requires of a folder's pass, as the runtime's do.
+        .with_required_checks(config.runtime.required_checks.clone());
         recovery.before_runtime(&config.data_dir, &artifacts)?;
         // Its own socket is no session's folder, nor within one: a sandbox
         // given the folder that holds it could connect to it as the person.

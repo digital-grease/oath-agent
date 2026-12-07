@@ -230,9 +230,10 @@ change between versions. What it does not do yet:
 - Routing and retrieval do not learn from use yet, and an agent's profile
   changes only when you adopt a new version of it.
 - A verifier's pass is publishable under a standing answer only when it
-  rests on a command the verifier ran that succeeded; whether that command
-  tests enough is still the verifier's judgment, and a project cannot yet
-  name the checks it requires.
+  rests on a command the verifier ran that succeeded, and on a run of each
+  check you require of its folder in your own `config.toml`; beyond those,
+  whether what it ran tests enough is still the verifier's judgment. Only
+  your configuration names required checks, never a project's own files.
 - The evaluation corpus is small, twenty search cases, and holds no
   held-out case: those are kept outside the repository, in a corpus of
   your own that `eval.toml` names.

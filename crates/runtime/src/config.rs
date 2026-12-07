@@ -230,6 +230,11 @@ pub struct RuntimeConfig {
     /// The person's bell and notifier, `[notify]`'s: a daemon runs the notifier
     /// ([`crate::notify`]). None by default.
     pub notify: crate::settings::NotifySettings,
+    /// The checks a pass must have run, by folder, before a person's
+    /// standing answer publishes it, `[verify]`'s: given to every broker,
+    /// workspace service and publish question the runtime builds, and named in
+    /// a verifier's contract. None by default.
+    pub required_checks: crate::required_checks::VerifySettings,
     /// Where workspace views are made, the host's state directory. `None` for a
     /// runtime that makes none: an agent then cannot delegate, since a child
     /// works in a snapshot view.
@@ -393,6 +398,7 @@ impl RuntimeConfig {
             python_data_dir: None,
             kernels: crate::kernels::KernelBounds::default(),
             notify: crate::settings::NotifySettings::default(),
+            required_checks: crate::required_checks::VerifySettings::none(),
             state_dir: None,
             reserved_paths: Vec::new(),
             accounts: None,
@@ -696,6 +702,17 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_notify(mut self, notify: crate::settings::NotifySettings) -> Self {
         self.notify = notify;
+        self
+    }
+
+    /// Require of a pass the checks `required` names for its folder before
+    /// a standing answer publishes it, `[verify]`'s.
+    #[must_use]
+    pub fn with_required_checks(
+        mut self,
+        required: crate::required_checks::VerifySettings,
+    ) -> Self {
+        self.required_checks = required;
         self
     }
 

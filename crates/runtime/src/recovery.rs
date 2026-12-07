@@ -158,6 +158,10 @@ pub struct HostRecovery {
     /// secret is secret there as in the host's own scans; none where the host
     /// gives none, as a runtime's are.
     policy: crate::policy_files::PolicyDirectories,
+    /// The checks a person requires of a folder's pass, which every
+    /// workspace service recovery builds holds, as every one the runtime
+    /// builds does; none where the host gives none.
+    required: crate::required_checks::VerifySettings,
     /// The waiting turns of a restored store this recovery ended at step
     /// 12, whose calls step 9's settling then words as ended with them.
     restored_waits: Vec<oath_core::ids::TurnId>,
@@ -266,6 +270,7 @@ impl HostRecovery {
             artifact_root: None,
             undo: crate::restore_points::UndoSettings::host(),
             policy: crate::policy_files::PolicyDirectories::none(),
+            required: crate::required_checks::VerifySettings::none(),
             restored_waits: Vec::new(),
         })
     }
@@ -279,6 +284,17 @@ impl HostRecovery {
         policy: crate::policy_files::PolicyDirectories,
     ) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// The same recovery, every workspace service it builds holding
+    /// `required`, the runtime's own (`RuntimeConfig::required_checks`).
+    #[must_use]
+    pub fn with_required_checks(
+        mut self,
+        required: crate::required_checks::VerifySettings,
+    ) -> Self {
+        self.required = required;
         self
     }
 
@@ -315,6 +331,7 @@ impl HostRecovery {
             Arc::clone(&self.clock),
             state_dir,
             &self.cause,
+            &self.required,
         )?;
         self.counts.journals_completed = count(report.completed.len());
         self.counts.journals_rolled_back = count(report.rolled_back.len());
@@ -391,6 +408,7 @@ impl HostRecovery {
             &self.policy,
             &self.cause,
             every_sandbox_ended,
+            &self.required,
         )?;
         // 5. Route leases.
         self.counts.leases_ended = count(crate::leases::recover_leases(
