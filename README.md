@@ -43,11 +43,16 @@ the reasoning. A good deal follows from that.
   only in overlays of their own, and their work reaches your folder as a
   change set that a verifier agent passed and you approved. The agent's own
   edits are undone together with the conversation that made them.
-- **It learns only what you accept.** What an agent infers about you or a
-  project stays a proposal until it is curated, and each memory keeps where
-  it came from. A change oath proposes to how it runs, to a profile or the
-  harness policy, is measured against a corpus of cases and waits for you to
-  adopt it.
+- **It keeps what you tell it, and marks everything else.** What you ask
+  it to remember is kept as yours. What an agent infers about you or a
+  project stays an unverified proposal: without a curator model it is never
+  promoted, and it is recalled unprompted only within the task that made it.
+  A curator you configure may promote it, still marked as the agent's
+  inference unless your own words said it. oath also keeps an unverified
+  record of each session's work. Every memory keeps where it came from, and
+  you can correct, pin or forget it. A change oath proposes to how it runs,
+  to a profile or the harness policy, is measured against a corpus of cases
+  and waits for you to adopt it.
 
 ## Quick start
 
@@ -105,8 +110,10 @@ show the model a plot it drew. Only you add packages to it, with
 **Remembers what you tell it.** Say "remember" in chat, or use
 `oath memory`, to keep something for yourself, a project, a task or a
 session, and correct, pin or forget it later. What the agent concludes on
-its own stays a proposal until it is accepted. Recall by meaning is
-optional, from a local model or an embedding endpoint.
+its own stays an unverified proposal unless a curator model you configure
+promotes it, and is then still marked as the agent's inference unless you
+said it yourself. Recall by meaning is optional, from a local model or an
+embedding endpoint.
 
 **Stays within its context.** Each call's context is compiled to a budget,
 and a long session is condensed into checkpoints built from its own
