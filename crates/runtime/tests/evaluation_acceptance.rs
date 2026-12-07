@@ -483,11 +483,13 @@ fn recurring_failures_in_the_persons_sessions_become_drafts_they_review() {
 fn experiments_are_searchable_proposals_pass_the_same_gates_and_a_profile_is_adopted() {
     let cases = corpus();
     let search: Vec<EvalCase> = vec![named(&cases, "coding/fix-add")];
-    let held_out: Vec<EvalCase> = cases
-        .iter()
-        .filter(|c| c.set == CaseSet::HeldOut)
-        .cloned()
-        .collect();
+    // The project keeps no held-out case: a held-out set is the person's, so
+    // this seals a copy of a search case under an id of its own, as their
+    // private corpus holds one.
+    let mut sealed = named(&cases, "coding/fix-mul");
+    sealed.id = "coding/fix-mul-sealed".into();
+    sealed.set = CaseSet::HeldOut;
+    let held_out: Vec<EvalCase> = vec![sealed];
     let dir = crate::scratch::tempdir().unwrap();
     let config = crate::scratch::tempdir().unwrap();
     let experiments = Experiments::new(exports(dir.path()), Timing::Synthetic);

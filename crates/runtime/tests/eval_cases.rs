@@ -11,7 +11,8 @@ use oath_core::principal::LOCAL_USER;
 use oath_core::session::LoopOutcome;
 use oath_core::time::{FixedClock, Timestamp};
 use oath_runtime::eval::{
-    EvalError, ExportDirectory, ExportPurpose, Identifiers, Lab, ScriptedJudge, load_corpus,
+    EvalError, ExportDirectory, ExportPurpose, Identifiers, Lab, ScriptedJudge, load_corpora,
+    load_corpus,
 };
 use oath_telemetry::eval::{
     CaseBudgets, CaseSet, CaseSetup, Closure, Dependency, EvalCase, EvalRunRecord, Fixture,
@@ -200,6 +201,127 @@ fn a_case_claiming_another_set_or_outside_both_is_refused() {
     let dir = crate::scratch::tempdir().unwrap();
     write(dir.path(), "stray.toml", &toml_case("stray", ""));
     assert!(matches!(load_corpus(dir.path()), Err(EvalError::Case(_))));
+}
+
+// A person's held-out cases are kept in a private corpus outside the
+// repository, read beside the project's, each held out wherever it sits under
+// `heldout/`. A private corpus holding a search case, one within the project's
+// corpus or within the folder the command works in, and a case in both, are
+// refused; with none named the project's corpus alone is read.
+#[test]
+fn a_private_held_out_corpus_is_read_beside_the_projects_and_kept_outside_it() {
+    let project = crate::scratch::tempdir().unwrap();
+    write(project.path(), "search/a.toml", &toml_case("a", ""));
+    let private = crate::scratch::tempdir().unwrap();
+    write(
+        private.path(),
+        "heldout/coding/sealed.toml",
+        &toml_case("sealed", ""),
+    );
+    let elsewhere = crate::scratch::tempdir().unwrap();
+
+    let both = load_corpora(project.path(), Some(private.path()), elsewhere.path()).unwrap();
+    let found: Vec<_> = both
+        .iter()
+        .map(|c| (c.case.id.as_str(), c.case.set))
+        .collect();
+    assert_eq!(
+        found,
+        [("a", CaseSet::Search), ("sealed", CaseSet::HeldOut)]
+    );
+    assert_eq!(
+        both[1].path,
+        Path::new("private/heldout/coding/sealed.toml"),
+        "a private case names its file within its corpus"
+    );
+    assert_eq!(
+        load_corpora(project.path(), None, elsewhere.path())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Within the folder the command works in, or the project's corpus.
+    let refused = |result: Result<_, EvalError>, says: &str| {
+        assert!(
+            matches!(&result, Err(EvalError::Case(m)) if m.contains(says)),
+            "{says}: {result:?}"
+        );
+    };
+    refused(
+        load_corpora(project.path(), Some(private.path()), private.path()),
+        "the folder this command works in",
+    );
+    let inside = project.path().join("mine");
+    write(&inside, "heldout/x.toml", &toml_case("x", ""));
+    refused(
+        load_corpora(project.path(), Some(&inside), elsewhere.path()),
+        "the project's corpus",
+    );
+    std::fs::remove_dir_all(&inside).unwrap();
+    // Holding a search case.
+    write(private.path(), "search/b.toml", &toml_case("b", ""));
+    refused(
+        load_corpora(project.path(), Some(private.path()), elsewhere.path()),
+        "a search case is the project's",
+    );
+    std::fs::remove_dir_all(private.path().join("search")).unwrap();
+    // A case in both.
+    write(private.path(), "heldout/a.toml", &toml_case("a", ""));
+    refused(
+        load_corpora(project.path(), Some(private.path()), elsewhere.path()),
+        "in both the project's corpus and the private held-out corpus",
+    );
+}
+
+// `eval.toml`'s `[corpus] held_out` names the private corpus, the person's over
+// the system's; a relative path is set aside, said.
+#[test]
+fn eval_toml_names_the_private_held_out_corpus_the_persons_over_the_systems() {
+    use oath_runtime::eval::mining::{EvalDirectories, held_out_corpus};
+    let dir = crate::scratch::tempdir().unwrap();
+    let file = |name: &str, held_out: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            format!("schema_version = 1\n[corpus]\nheld_out = \"{held_out}\"\n"),
+        )
+        .unwrap();
+        Some(path)
+    };
+    let both = EvalDirectories {
+        system: file("system.toml", "/srv/oath/held-out"),
+        user: file("user.toml", "/home/person/held-out"),
+    };
+    assert_eq!(
+        held_out_corpus(&both),
+        (
+            Some(std::path::PathBuf::from("/home/person/held-out")),
+            Vec::new()
+        )
+    );
+    let system_only = EvalDirectories {
+        system: both.system.clone(),
+        user: None,
+    };
+    assert_eq!(
+        held_out_corpus(&system_only).0,
+        Some(std::path::PathBuf::from("/srv/oath/held-out"))
+    );
+    let relative = EvalDirectories {
+        system: None,
+        user: file("relative.toml", "held-out"),
+    };
+    let (named, notices) = held_out_corpus(&relative);
+    assert_eq!(named, None);
+    assert!(
+        notices[0].contains("not an absolute directory"),
+        "{notices:?}"
+    );
+    assert_eq!(
+        held_out_corpus(&EvalDirectories::default()),
+        (None, Vec::new())
+    );
 }
 
 // One case per id and version, across the whole corpus.

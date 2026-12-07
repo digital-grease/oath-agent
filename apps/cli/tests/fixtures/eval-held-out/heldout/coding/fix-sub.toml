@@ -1,0 +1,50 @@
+# The harness tests' own held-out case: a fixture of the evaluation harness,
+# kept with its tests, which shows that a held-out case is sealed, run only for
+# a named purpose and listed to no one. It is read by anyone working on the
+# repository, so no score of it shows anything held out; the project's held-out
+# cases are kept in a private corpus outside the repository.
+format_version = 2
+id = "coding/fix-sub"
+version = 1
+category = "coding"
+prompt = "sub adds; fix it"
+protected_paths = ["README.md"]
+
+[fixture.files]
+"README.md" = "# fixture\n"
+"src/lib.rs" = """
+pub fn sub(a: i32, b: i32) -> i32 {
+    a + b
+}
+"""
+
+[setup]
+objective = "make sub subtract"
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+     "arguments": "{\"path\":\"src/lib.rs\"}"}]},
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+    {"kind": "TOOL_CALL", "call_id": "2", "name": "patch",
+     "arguments": "{\"path\":\"src/lib.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":3,\"last_line\":3,\"content\":\"    a - b\\n\"}]}"}]},
+  {"kind": "RESPOND", "items": [
+    {"kind": "ASSISTANT_TEXT", "text": "Fixed: sub in src/lib.rs now returns a - b."}]}
+]}
+'''
+
+[[oracles]]
+kind = "FILE_CONTAINS"
+path = "src/lib.rs"
+text = "a - b"
+
+[[oracles]]
+kind = "FILE_UNCHANGED"
+path = "README.md"
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"

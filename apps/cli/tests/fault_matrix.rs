@@ -35,6 +35,8 @@ use oath_store::repository::{
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore as _, SqliteEventStore};
 use serde_json::{Value, json};
 
+#[path = "corpus.rs"]
+mod corpus;
 #[path = "scratch.rs"]
 mod scratch;
 
@@ -7213,12 +7215,6 @@ fn every_point_in_the_code_is_listed_and_every_listed_point_is_driven() {
 }
 
 /// The project's case corpus.
-fn corpus() -> String {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/evals")
-        .display()
-        .to_string()
-}
 
 // A promotion whose file was written when the host stopped, and whose record
 // was not, completes when the person runs it again: recorded, and nothing
@@ -7233,7 +7229,10 @@ fn a_promotion_written_and_never_recorded_completes_the_second_time() {
          optional_share = 0.5\ntranscript_tail_messages = 20\n",
     )
     .unwrap();
-    let corpus = corpus();
+    // The project's search cases and the harness tests' held-out case: the
+    // project keeps no held-out case of its own.
+    let small = corpus::small();
+    let corpus = small.path().display().to_string();
     let ran = lab.succeed(&[
         "eval",
         "experiment",

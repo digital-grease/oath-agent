@@ -240,7 +240,12 @@ together: a `version` above the one beneath it, and any of `[ranking]`,
 and a file that cannot be read is set aside with a warning. `oath eval
 policy` shows what is in effect. `eval.toml` holds `[budget]`:
 `monthly_micros`, what evaluation's own agents may spend in a month, and
-`deployment`, the one they run on.
+`deployment`, the one they run on; and `[corpus] held_out`, an absolute
+directory holding your own held-out cases under `heldout/`, which `oath
+eval` reads beside the corpus it is given. Keep it outside any folder an
+agent works in, so nothing it evaluates can read it: one within the
+corpus, or within the folder the command runs in, is refused, and so is
+one holding `search/`.
 
 ## Policy files
 

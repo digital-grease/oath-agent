@@ -24,9 +24,15 @@ file, reviewed like code. A case under `search/` may be read by anyone working
 on the harness, a proposer included; one under `heldout/` is sealed, run only
 when `oath eval run --held-out <purpose>` names why, and never shown to what it
 evaluates. The set is where the file is, and a case that says otherwise is
-refused. `oath eval cases` lists them, `oath eval run` runs them in a lab of
-its own under the data directory, and `apps/cli/tests/eval_commands.rs` runs
-the search set through the installed binary, so every search case must pass.
+refused. A case in this repository is readable by anyone working on it, an
+agent improving the harness among them, so the project keeps its held-out cases
+elsewhere, in a private corpus outside the repository that `eval.toml`'s
+`[corpus] held_out` names, read beside this one; `evals/` holds search cases,
+and the harness's own tests keep the held-out case they need as a fixture,
+`apps/cli/tests/fixtures/eval-held-out/`. `oath eval cases` lists them, `oath
+eval run` runs them in a lab of its own under the data directory, and
+`apps/cli/tests/eval_commands.rs` runs the search set through the installed
+binary, so every search case must pass.
 
 `adversarial/` is still empty. The sandbox's adversarial tests live beside
 it, in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several

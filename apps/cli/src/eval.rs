@@ -562,7 +562,7 @@ const fn no_surface() -> VariantSurface {
 pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
     match command {
         EvalCommand::Cases { corpus } => {
-            for found in load_corpus(corpus)? {
+            for found in corpora(corpus)? {
                 println!(
                     "{}@{}  {}  {}  {}",
                     found.case.id,
@@ -954,7 +954,7 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
     let corpus = if plan.mined {
         mined_cases(cli)?
     } else {
-        load_corpus(plan.corpus)?
+        corpora(plan.corpus)?
     };
     let wanted: BTreeSet<&str> = plan.cases.iter().map(String::as_str).collect();
     for name in &wanted {
@@ -1107,7 +1107,7 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             judge_script,
             live,
         } => {
-            let corpus = load_corpus(corpus)?;
+            let corpus = corpora(corpus)?;
             let wanted: BTreeSet<&str> = cases.iter().map(String::as_str).collect();
             for name in &wanted {
                 if !corpus
@@ -1209,7 +1209,7 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             judge_deployment,
         } => {
             let id = experiment_id(experiment)?;
-            let held_out: Vec<_> = load_corpus(corpus)?
+            let held_out: Vec<_> = corpora(corpus)?
                 .into_iter()
                 .filter(|c| c.case.set == CaseSet::HeldOut)
                 .map(|c| c.case)
@@ -1329,7 +1329,7 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             let id = experiment_id(experiment)?;
             let mut access = reader(*level);
             if let Some(purpose) = held_out {
-                let cases: Vec<(String, u32)> = load_corpus(corpus)?
+                let cases: Vec<(String, u32)> = corpora(corpus)?
                     .into_iter()
                     .filter(|c| c.case.set == CaseSet::HeldOut)
                     .map(|c| (c.case.id, c.case.version))
@@ -1725,6 +1725,29 @@ fn proposals(cli: &Cli, command: &ProposalsCommand) -> Result<(), CliError> {
             Ok(())
         }
     }
+}
+
+/// The cases of the project's corpus at `project` and of the person's
+/// private held-out corpus, if their `eval.toml` names one
+/// (`oath_runtime::eval::load_corpora`). A file set aside is said on standard
+/// error, as every configuration notice is.
+fn corpora(project: &std::path::Path) -> Result<Vec<oath_runtime::eval::CorpusCase>, CliError> {
+    let (held_out, notices) = oath_runtime::eval::mining::held_out_corpus(
+        &oath_runtime::eval::mining::EvalDirectories::host(),
+    );
+    for notice in notices {
+        eprintln!("oath: {notice}");
+    }
+    let here = std::env::current_dir().map_err(|e| {
+        CliError::Eval(EvalError::Case(format!(
+            "the folder this command works in cannot be read: {e}"
+        )))
+    })?;
+    Ok(oath_runtime::eval::load_corpora(
+        project,
+        held_out.as_deref(),
+        &here,
+    )?)
 }
 
 /// What mining reads of the person's configuration.

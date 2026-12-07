@@ -40,7 +40,7 @@ pub mod proposer;
 pub mod runner;
 pub mod source;
 
-pub use corpus::{CorpusCase, load_corpus};
+pub use corpus::{CorpusCase, load_corpora, load_corpus};
 pub use experiment::{ExperimentPlan, Experiments};
 pub use export::{ContentError, ExportDirectory, ExportPurpose, OpenedComparison, Placement};
 pub use judge::{Judge, LiveJudge, ScriptedJudge};

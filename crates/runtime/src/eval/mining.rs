@@ -1003,6 +1003,58 @@ struct EvalFile {
     schema_version: u32,
     #[serde(default)]
     budget: Option<BudgetTable>,
+    #[serde(default)]
+    corpus: Option<CorpusTable>,
+}
+
+/// `[corpus]`: where the person keeps their private held-out cases.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusTable {
+    #[serde(default)]
+    held_out: Option<PathBuf>,
+}
+
+/// The private held-out corpus `directories` name, `[corpus] held_out`:
+/// the person's over the system's, each an absolute directory kept outside
+/// any repository an agent works in, so no agent improving the harness can
+/// read what evaluates it ([`super::corpus::load_corpora`]). Read at the user
+/// and system layers only, as the budget is: a project's files name no corpus.
+/// A file that cannot be read is set aside, said in the notices; a relative
+/// path is refused there too.
+#[must_use]
+pub fn held_out_corpus(directories: &EvalDirectories) -> (Option<PathBuf>, Vec<String>) {
+    let mut notices = Vec::new();
+    let mut read = |path: &Option<PathBuf>, layer| -> Option<PathBuf> {
+        let path = path.as_ref().filter(|p| p.exists())?;
+        match read_eval_file(path, layer) {
+            Ok(file) => {
+                let named = file.corpus.and_then(|c| c.held_out)?;
+                if named.is_absolute() {
+                    Some(named)
+                } else {
+                    notices.push(format!(
+                        "{}: [corpus] held_out is not an absolute directory, so it is set aside",
+                        path.display()
+                    ));
+                    None
+                }
+            }
+            Err(error) => {
+                notices.push(error.to_string());
+                None
+            }
+        }
+    };
+    let system = read(
+        &directories.system,
+        oath_core::config_error::ConfigLayer::System,
+    );
+    let user = read(
+        &directories.user,
+        oath_core::config_error::ConfigLayer::Person,
+    );
+    (user.or(system), notices)
 }
 
 #[derive(Debug, Deserialize)]

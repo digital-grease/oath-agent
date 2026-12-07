@@ -52,7 +52,9 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
         &["eval", "cases", "--corpus", corpus.to_str().unwrap()],
     ));
     assert!(listed.contains("coding/fix-add@1  SEARCH"));
-    assert!(listed.contains("coding/fix-mul@1  HELD_OUT"));
+    // The project keeps no held-out case in the repository.
+    assert!(listed.contains("coding/fix-mul@2  SEARCH"));
+    assert!(!listed.contains("HELD_OUT"), "{listed}");
 
     let out = ok(&oath(
         data.path(),
@@ -66,28 +68,76 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
         ],
     ));
     assert!(out.contains("0 not passed"), "{out}");
-    assert!(
-        out.contains("1 held-out case(s) not run"),
-        "a held-out case runs only for a named purpose: {out}"
-    );
-    assert!(!out.contains("fix-mul"), "{out}");
+    assert!(out.contains("coding/fix-mul@2  PASS"), "{out}");
+    assert!(!out.contains("held-out case(s) not run"), "{out}");
+}
+
+/// A configuration directory whose `eval.toml` names `held_out` as the
+/// person's private held-out corpus.
+fn naming_held_out(held_out: &Path) -> crate::scratch::Scratch {
+    let config = crate::scratch::tempdir().unwrap();
+    std::fs::create_dir_all(config.path().join("oath")).unwrap();
+    std::fs::write(
+        config.path().join("oath/eval.toml"),
+        format!(
+            "schema_version = 1\n[corpus]\nheld_out = \"{}\"\n",
+            held_out.display()
+        ),
+    )
+    .unwrap();
+    config
 }
 
 // A held-out case runs only when a purpose is named, and its run is
 // indistinguishable from nothing to a reader without the run-scoped token.
 #[test]
 fn a_held_out_case_runs_only_for_a_named_purpose_and_is_listed_to_no_one() {
+    // The held-out case is the person's, in a private corpus their eval.toml
+    // names, read beside the project's.
     let data = crate::scratch::tempdir().unwrap();
     let corpus = corpus();
-    let out = ok(&oath(
+    let private = crate::scratch::tempdir().unwrap();
+    let case = private.path().join(crate::corpus::HELD_OUT);
+    std::fs::create_dir_all(case.parent().unwrap()).unwrap();
+    std::fs::copy(
+        crate::corpus::held_out().join(crate::corpus::HELD_OUT),
+        &case,
+    )
+    .unwrap();
+    let config = naming_held_out(private.path());
+    let listed = ok(&oath_configured(
         data.path(),
+        config.path(),
+        &["eval", "cases", "--corpus", corpus.to_str().unwrap()],
+    ));
+    assert!(listed.contains("coding/fix-sub@1  HELD_OUT"), "{listed}");
+    let unnamed = ok(&oath_configured(
+        data.path(),
+        config.path(),
+        &[
+            "eval",
+            "run",
+            "--corpus",
+            corpus.to_str().unwrap(),
+            "--seed",
+            "5",
+        ],
+    ));
+    assert!(
+        unnamed.contains("1 held-out case(s) not run"),
+        "a held-out case runs only for a named purpose: {unnamed}"
+    );
+    assert!(!unnamed.contains("fix-sub"), "{unnamed}");
+    let out = ok(&oath_configured(
+        data.path(),
+        config.path(),
         &[
             "eval",
             "run",
             "--corpus",
             corpus.to_str().unwrap(),
             "--case",
-            "coding/fix-mul",
+            "coding/fix-sub",
             "--seed",
             "5",
             "--held-out",
@@ -96,7 +146,7 @@ fn a_held_out_case_runs_only_for_a_named_purpose_and_is_listed_to_no_one() {
     ));
     let held = run_ids(&out);
     assert_eq!(held.len(), 1, "{out}");
-    assert!(out.contains("coding/fix-mul@1  PASS"), "{out}");
+    assert!(out.contains("coding/fix-sub@1  PASS"), "{out}");
 
     let listed = ok(&oath(data.path(), &["eval", "list"]));
     assert!(!listed.contains(&held[0]), "{listed}");
@@ -261,7 +311,7 @@ fn an_ablation_runs_in_pairs_and_waits_for_its_held_out_set() {
     assert!(out.contains("gate HeldOutNoRegression: UNKNOWN"), "{out}");
     assert!(out.contains("promotion BLOCKED"), "{out}");
     assert!(
-        !out.contains("fix-mul"),
+        !out.contains("fix-sub"),
         "a sealed case is named nowhere: {out}"
     );
     let id = experiment_id(&out);

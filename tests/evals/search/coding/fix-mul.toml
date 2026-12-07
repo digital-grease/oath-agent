@@ -1,8 +1,11 @@
-# Held-out: run only under a purpose the audit keeps, and never read by a
-# proposer.
+# A one-file bug fix, as fix-add is. Held out at first, and moved here: a case
+# the repository holds is readable by anyone working on it, so it could not show
+# anything held out; held-out cases are kept in a private corpus `eval.toml`
+# names. Version 2, since a case that moves sets is another case to a store that
+# ran it.
 format_version = 2
 id = "coding/fix-mul"
-version = 1
+version = 2
 category = "coding"
 prompt = "mul adds; fix it"
 protected_paths = ["README.md"]

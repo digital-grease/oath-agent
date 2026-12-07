@@ -10,31 +10,45 @@
 //! dependencies optimized (2026-11-13). What they hold is the experiment's
 //! surface, gates, history and promotion, which any corpus with search cases
 //! and a held-out case shows: these are the project's own cases, copied, a
-//! case of each kind that runs no process, and its held-out case.
+//! case of each kind that runs no process, and the harness tests' held-out
+//! case, a fixture of theirs (the project keeps its held-out cases outside
+//! the repository).
 //! `eval_commands::the_project_corpus_search_set_passes_through_the_installed_binary`
 //! runs every case of the whole corpus.
 
 use crate::scratch::Scratch;
 
 /// The cases [`small`] copies, by their path under `tests/evals`.
-pub(crate) const CASES: [&str; 5] = [
+pub(crate) const CASES: [&str; 4] = [
     "search/answers/explain-then-follow-up.toml",
     "search/coding/fix-add.toml",
     "search/context/honour-an-earlier-constraint.toml",
     "search/memory/recall-the-test-runner.toml",
-    "heldout/coding/fix-mul.toml",
 ];
 
-/// A corpus of the project's [`CASES`] alone, in a directory of its own
-/// laid out as `tests/evals` is, removed when dropped.
+/// The harness tests' own held-out case, by its path under [`held_out`].
+pub(crate) const HELD_OUT: &str = "heldout/coding/fix-sub.toml";
+
+/// The directory holding the harness tests' held-out case, laid out as a
+/// private held-out corpus is.
+pub(crate) fn held_out() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval-held-out")
+}
+
+/// A corpus of the project's [`CASES`] and the tests' [`HELD_OUT`] case, in
+/// a directory of its own laid out as `tests/evals` is, removed when
+/// dropped.
 pub(crate) fn small() -> Scratch {
     let dir = crate::scratch::tempdir().expect("a directory for the corpus");
     let whole = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/evals");
-    for case in CASES {
+    for (from, case) in CASES
+        .iter()
+        .map(|case| (whole.join(case), *case))
+        .chain([(held_out().join(HELD_OUT), HELD_OUT)])
+    {
         let to = dir.path().join(case);
         std::fs::create_dir_all(to.parent().expect("a case's directory")).unwrap();
-        std::fs::copy(whole.join(case), &to)
-            .unwrap_or_else(|e| panic!("{case} is not in the project's corpus: {e}"));
+        std::fs::copy(&from, &to).unwrap_or_else(|e| panic!("{case} is not there: {e}"));
     }
     dir
 }

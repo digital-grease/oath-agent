@@ -19,6 +19,18 @@
 //! evaluation runner's, which holds that authority; what it returns for a
 //! held-out case goes nowhere but a lab run under the run-scoped token, and a
 //! listing names a held-out case's id and nothing of its content.
+//!
+//! # A private held-out corpus
+//!
+//! A case in the repository is readable by anyone working on it, an agent
+//! improving the harness included, so a held-out score from one shows
+//! nothing about cases the harness was never tuned against. The person keeps
+//! their held-out cases in a directory of their own, outside the repository,
+//! which `eval.toml`'s `[corpus] held_out` names
+//! ([`super::mining::held_out_corpus`]), laid out as a corpus with only
+//! `heldout/`: [`load_corpora`] reads it beside the project's. The project's
+//! corpus holds search cases; its own `heldout/` still reads, for a corpus that
+//! keeps one, and the harness's tests keep theirs as fixtures.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -83,6 +95,69 @@ pub fn load_corpus(root: &Path) -> Result<Vec<CorpusCase>, EvalError> {
     }
     out.sort_by(|a, b| (&a.case.id, a.case.version).cmp(&(&b.case.id, b.case.version)));
     Ok(out)
+}
+
+/// The cases of the project's corpus at `project` and of the private
+/// held-out corpus at `held_out`, if one is named (module documentation):
+/// the project's as [`load_corpus`] reads them, and the private one's, each
+/// under its `heldout/`. A private corpus that holds a `search/` is
+/// refused, since a search case is the project's, reviewed like code; so is
+/// one inside the project's corpus or inside `working_in`, the folder the
+/// command works in, which an agent working there could read; and so is a
+/// case of the same id and version in both.
+///
+/// # Errors
+///
+/// [`EvalError::Case`] naming why, and as [`load_corpus`].
+pub fn load_corpora(
+    project: &Path,
+    held_out: Option<&Path>,
+    working_in: &Path,
+) -> Result<Vec<CorpusCase>, EvalError> {
+    let Some(held_out) = held_out else {
+        return load_corpus(project);
+    };
+    // Where it is, before anything is read of either.
+    let canonical = |p: &Path| std::fs::canonicalize(p).map_err(|e| io(p, e));
+    let root = canonical(held_out)?;
+    for (inside, what) in [
+        (canonical(project)?, "the project's corpus"),
+        (canonical(working_in)?, "the folder this command works in"),
+    ] {
+        if root.starts_with(&inside) || inside.starts_with(&root) {
+            return Err(EvalError::Case(format!(
+                "the private held-out corpus {} is within {what}, where an agent working there \
+                 could read it; keep it outside",
+                held_out.display()
+            )));
+        }
+    }
+    if held_out.join("search").exists() {
+        return Err(EvalError::Case(format!(
+            "the private held-out corpus {} holds search/: a search case is the project's, \
+             reviewed like code",
+            held_out.display()
+        )));
+    }
+    let mut cases = load_corpus(project)?;
+    let private = load_corpus(held_out)?;
+    for found in private {
+        if cases
+            .iter()
+            .any(|c| c.case.id == found.case.id && c.case.version == found.case.version)
+        {
+            return Err(EvalError::Case(format!(
+                "case {}@{} is in both the project's corpus and the private held-out corpus",
+                found.case.id, found.case.version
+            )));
+        }
+        cases.push(CorpusCase {
+            path: Path::new("private").join(&found.path),
+            case: found.case,
+        });
+    }
+    cases.sort_by(|a, b| (&a.case.id, a.case.version).cmp(&(&b.case.id, b.case.version)));
+    Ok(cases)
 }
 
 fn read_case(path: &Path, relative: &Path, set: CaseSet) -> Result<EvalCase, EvalError> {
