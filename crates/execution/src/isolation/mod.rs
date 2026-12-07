@@ -2671,6 +2671,46 @@ fn make_writable(dir: &Path) {
     }
 }
 
+/// Copy the folder at `from` into `to`, a directory this makes and which
+/// must not exist yet, as a copy view is made of its parent (`copy`), within
+/// the host's bounds ([`walk::Bounds::HOST`]): for a command the host runs
+/// for itself over a copy of a folder a process could write, an evaluation's
+/// command-exit oracle.
+///
+/// What is copied is what a view receives. Directories, and regular files
+/// with their modes, each file opened from its directory's handle without
+/// following a link and without blocking, judged a regular file on that
+/// handle, and copied at most to its size when opened. A link is copied as a
+/// link to the same target, never followed, so a link pointing out of the
+/// folder copies nothing of the host's, and inside a sandbox it points at
+/// whatever the sandbox shows there. A FIFO, a socket or a device is not
+/// copied, and is neither opened nor waited on, so one swapped in while the
+/// copy runs is passed by. Anything named `.git` or `.oath`, at any depth, is
+/// left out, as a view has none, and a secret path of the built-in list is
+/// carried as an empty file, as a sandbox masks one for an agent's process.
+///
+/// # Errors
+///
+/// [`walk::TooLarge`] as an I/O error ([`walk::TooLarge::of`]) past the
+/// host's bounds, and otherwise the I/O error that stopped the copy, naming
+/// the entry: a directory or file the host cannot open, among them. A
+/// partial copy is left for the caller to remove.
+pub fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy_folder_within(from, to, walk::Bounds::HOST)
+}
+
+/// [`copy_folder`] within `bounds`.
+fn copy_folder_within(from: &Path, to: &Path, bounds: walk::Bounds) -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    copy::copy_within(
+        from,
+        to,
+        None,
+        bounds,
+        &Arc::new(crate::secret_paths::SecretRules::built_in()),
+    )
+}
+
 /// Give every directory under `dir`, and `dir`, back its owner's bits, so
 /// the tree can be removed: a view's removal does this first, and so does
 /// a test's fixture before its temporary directory is removed, since a
@@ -3101,5 +3141,112 @@ mod tests {
         assert!(!vacated(&tree, "alias", &removed, host).unwrap());
         std::os::unix::fs::symlink(outside.path(), root.join("gone/link")).unwrap();
         assert!(!vacated(&tree, "gone", &removed, host).unwrap());
+    }
+
+    fn fifo(at: &Path) {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            at,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o644),
+            0,
+        )
+        .unwrap();
+    }
+
+    // The copy an evaluator's command runs over copies a link pointing out of
+    // the folder as a link, never what it points at, and passes a FIFO by
+    // without opening it, so it neither holds a host file nor hangs.
+    #[test]
+    fn a_command_s_copy_takes_nothing_of_the_host_through_a_link_and_never_waits_on_a_fifo() {
+        let from = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("host-secret"), "the host's").unwrap();
+        std::fs::write(from.path().join("lib.rs"), "pub fn one() {}").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("host-secret"),
+            from.path().join("absolute"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../../../host-secret", from.path().join("relative")).unwrap();
+        fifo(&from.path().join("pipe"));
+        let copy = to.path().join("copy");
+        let (from_path, copy_path) = (from.path().to_path_buf(), copy.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(copy_folder(&from_path, &copy_path).map_err(|e| e.to_string()));
+        });
+        let copied = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the copy never waits on a FIFO");
+        copied.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(copy.join("lib.rs")).unwrap(),
+            "pub fn one() {}"
+        );
+        for (name, target) in [
+            ("absolute", outside.path().join("host-secret")),
+            ("relative", PathBuf::from("../../../host-secret")),
+        ] {
+            let link = copy.join(name);
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{name} is copied as a link"
+            );
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        }
+        assert!(std::fs::symlink_metadata(copy.join("pipe")).is_err());
+        let mut held = Vec::new();
+        for entry in std::fs::read_dir(&copy).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                held.push(std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+        assert!(!held.iter().any(|text| text.contains("the host's")));
+    }
+
+    // A folder whose entry the host cannot read, or one past the copy's bounds,
+    // is refused rather than copied in part, the bound said as one
+    // (`walk::TooLarge`), so its caller can tell the folder's own state from a
+    // failure of its sandbox.
+    #[test]
+    fn a_command_s_copy_is_refused_past_its_bounds_or_at_an_unreadable_entry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("a"), "four").unwrap();
+        std::fs::write(from.path().join("b"), "five!").unwrap();
+        let tight = walk::Bounds {
+            bytes: 6,
+            ..walk::Bounds::HOST
+        };
+        let past = copy_folder_within(from.path(), &to.path().join("past"), tight).unwrap_err();
+        assert!(walk::TooLarge::of(&past).is_some(), "{past}");
+
+        std::fs::create_dir(from.path().join("locked")).unwrap();
+        std::fs::set_permissions(
+            from.path().join("locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let unreadable = copy_folder(from.path(), &to.path().join("locked")).unwrap_err();
+        std::fs::set_permissions(
+            from.path().join("locked"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(walk::TooLarge::of(&unreadable).is_none(), "{unreadable}");
+        assert_eq!(
+            unreadable.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{unreadable}"
+        );
+        // A copy is made only into a directory that is not there yet.
+        assert!(copy_folder(from.path(), to.path()).is_err());
     }
 }

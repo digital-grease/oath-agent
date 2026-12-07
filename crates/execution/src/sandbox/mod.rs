@@ -43,6 +43,9 @@ pub mod secret_environment;
 pub mod syscall_filter;
 // The person's toolchain folders and build cache.
 pub mod toolchain;
+// A command the host runs for itself, recording nothing: an evaluation's
+// command-exit oracle.
+pub mod unrecorded;
 
 use std::path::{Path, PathBuf};
 

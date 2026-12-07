@@ -2169,10 +2169,16 @@ fn print_run(record: &EvalRunRecord) {
     );
     for (i, result) in record.oracle_results.iter().enumerate() {
         println!(
-            "  oracle {i} {:?} {}: {}",
+            "  oracle {i} {:?} {}: {}{}",
             result.strength,
             serde_json::to_string(&result.oracle).unwrap_or_default(),
-            verdict_word(result.verdict)
+            verdict_word(result.verdict),
+            // How a command-exit oracle's command ended, which every
+            // reader is shown.
+            result.ending.map_or_else(String::new, |ending| format!(
+                " ({})",
+                serde_json::to_string(&ending).unwrap_or_default()
+            ))
         );
     }
     for attribution in &record.failure_attribution {

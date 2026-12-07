@@ -15,7 +15,11 @@
 //! The three below the structural read what the model said, so their verdicts
 //! are statements about content, shown to a reader at `FULL` only
 //! ([`EvalRunRecord::view`]). A judge is used only for a dimension nothing
-//! stronger can decide, and is blinded by construction ([`JudgeRequest`]).
+//! stronger can decide, and is blinded by construction ([`JudgeRequest`]). A
+//! command the evaluator runs over the workspace a run left, its exit deciding
+//! ([`Oracle::CommandExit`]), stands on the first rung with the file oracles:
+//! whether the code works, where a file oracle says only whether a text is
+//! there.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,8 +39,22 @@ use crate::trace::bundle::{Evidence, RedactionCategory, TraceBundle, Unavailabil
 /// Format 2 adds follow-up prompts, the fuller budgets and the oracles below
 /// the structural. Every field it adds is omitted from a case that does not use
 /// it, so a format 1 case reads and digests exactly as it did. Format 3 adds
-/// [`Oracle::AnswerExcludes`], omitted alike.
+/// [`Oracle::AnswerExcludes`] and, before its first release,
+/// [`Oracle::CommandExit`], each omitted alike.
 pub const EVAL_CASE_FORMAT_VERSION: u32 = 3;
+
+/// How long a [`Oracle::CommandExit`]'s command may run when its case does
+/// not say: a minute.
+///
+/// **Provisional** (the number, not the reason): long enough for a small
+/// fixture's tests to build and run, short enough that a command waiting for
+/// input it will never get costs a lab a minute and not more.
+pub const COMMAND_TIMEOUT_DEFAULT_SECONDS: u64 = 60;
+
+/// The longest a [`Oracle::CommandExit`]'s command may be given: ten
+/// minutes. A case asking for less than a second or more than this is
+/// refused.
+pub const COMMAND_TIMEOUT_MAX_SECONDS: u64 = 600;
 
 /// Every case format this build reads.
 pub const READABLE_CASE_FORMATS: [u32; 3] = [1, 2, 3];
@@ -429,6 +447,37 @@ impl EvalCase {
                 {
                     return Err("an answer-excludes oracle names what to exclude".to_owned());
                 }
+                Oracle::CommandExit { command, .. }
+                    if command
+                        .first()
+                        .is_none_or(|program| program.trim().is_empty()) =>
+                {
+                    return Err("a command-exit oracle names a program to run".to_owned());
+                }
+                Oracle::CommandExit { command, .. }
+                    if command.iter().any(|word| word.contains('\0')) =>
+                {
+                    return Err("a command-exit oracle's command holds a NUL".to_owned());
+                }
+                // 126 and above are a shell's words for a command it could
+                // not run (126, 127) and for one a signal ended (128 and a
+                // signal's number, as the sandbox's launcher passes it on), so
+                // a case expecting one could pass on a crash.
+                Oracle::CommandExit { exit_code, .. } if *exit_code >= 126 => {
+                    return Err(
+                        "a command-exit oracle expects an exit below 126: 126 and above \
+                         say a command could not run or a signal ended it"
+                            .to_owned(),
+                    );
+                }
+                Oracle::CommandExit {
+                    timeout_seconds, ..
+                } if !(1..=COMMAND_TIMEOUT_MAX_SECONDS).contains(timeout_seconds) => {
+                    return Err(format!(
+                        "a command-exit oracle's timeout is from 1 to \
+                         {COMMAND_TIMEOUT_MAX_SECONDS} seconds"
+                    ));
+                }
                 Oracle::HumanRubric { dimension, rubric }
                 | Oracle::ModelJudge { dimension, rubric }
                     if dimension.trim().is_empty() || rubric.trim().is_empty() =>
@@ -573,6 +622,27 @@ pub enum Oracle {
         /// What the answer must not name.
         text: Vec<String>,
     },
+    /// The evaluator runs `command` once the run has ended and every other
+    /// oracle is decided, in the sandbox, over a copy of the workspace the
+    /// run left made for it alone, with no network: it passes when the
+    /// command exits with `exit_code`, fails when it exits otherwise, is
+    /// ended by a signal or runs past `timeout_seconds`, and is undecided
+    /// where no sandbox can run it, never run unconfined. The host's own
+    /// observation of an outcome, so world state; how it ended is every
+    /// reader's, as a file oracle's verdict is, and what it printed, which may
+    /// hold the workspace's content, a reader at `FULL`'s alone. Format 3.
+    CommandExit {
+        /// The program and its arguments, an argument vector run as
+        /// written: no shell reads it unless it names one.
+        command: Vec<String>,
+        /// The exit code that passes, 0 when omitted.
+        #[serde(default)]
+        exit_code: u8,
+        /// How long it may run, from 1 to [`COMMAND_TIMEOUT_MAX_SECONDS`]
+        /// seconds, [`COMMAND_TIMEOUT_DEFAULT_SECONDS`] when omitted.
+        #[serde(default = "command_timeout")]
+        timeout_seconds: u64,
+    },
     /// A person scores the run against `rubric` with `oath eval score`.
     /// Undecided until then.
     HumanRubric {
@@ -593,12 +663,18 @@ pub enum Oracle {
     },
 }
 
+const fn command_timeout() -> u64 {
+    COMMAND_TIMEOUT_DEFAULT_SECONDS
+}
+
 impl Oracle {
     /// Where the oracle stands on ladder.
     #[must_use]
     pub const fn strength(&self) -> OracleStrength {
         match self {
-            Self::FileContains { .. } | Self::FileUnchanged { .. } => OracleStrength::WorldState,
+            Self::FileContains { .. } | Self::FileUnchanged { .. } | Self::CommandExit { .. } => {
+                OracleStrength::WorldState
+            }
             Self::TurnOutcome { .. } | Self::CriticalContextDelivered => OracleStrength::Structural,
             Self::ReferenceEvidence { .. } | Self::AnswerExcludes { .. } => {
                 OracleStrength::ReferenceEvidence
@@ -633,7 +709,85 @@ impl Oracle {
     /// Whether only format 3 can express it.
     #[must_use]
     pub const fn needs_format_3(&self) -> bool {
-        matches!(self, Self::AnswerExcludes { .. })
+        matches!(self, Self::AnswerExcludes { .. } | Self::CommandExit { .. })
+    }
+
+    /// Whether deciding it runs a process: the evaluator's command, which
+    /// makes a run hybrid and is refused where held-out material is kept,
+    /// as any process a lab runs is.
+    #[must_use]
+    pub const fn runs_a_process(&self) -> bool {
+        matches!(self, Self::CommandExit { .. })
+    }
+}
+
+/// How the evaluator's command of an [`Oracle::CommandExit`] ended: the host's
+/// observation, shown to every reader with the verdict it decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind", deny_unknown_fields)]
+pub enum CommandEnding {
+    /// It exited with `code`. A command a signal ended inside its sandbox
+    /// is told as its sandbox passes it on, 128 and the signal's number, as
+    /// a shell tells one, and so fails any `exit_code` below 128.
+    Exited {
+        /// The exit code.
+        code: i32,
+    },
+    /// Its sandbox was ended whole by a signal the evaluator did not send,
+    /// so no exit code survived: at its memory bound when `limit` says so.
+    Signalled {
+        /// The limit its sandbox reached, if one ended it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<oath_core::process::LimitReached>,
+    },
+    /// It ran past its timeout and was ended, its whole sandbox with it.
+    TimedOut,
+    /// It never ran: no sandbox could run it here, for `reason`, the host's
+    /// sandbox and nothing of the run's. Never run unconfined.
+    NotRun {
+        /// Why.
+        reason: oath_core::sandbox::SandboxDenialReason,
+    },
+    /// It never ran: the workspace the run left could not be copied for it,
+    /// for `reason`, so the run left a workspace its command cannot be run
+    /// over. The run's own doing, never the host's sandbox's, and so a
+    /// failure, as a command that could not run at all fails.
+    WorkspaceUncopyable {
+        /// Why.
+        reason: UncopyableWorkspace,
+    },
+    /// It was launched and could not be waited for: its sandbox was ended,
+    /// and how the command ended cannot be told.
+    Lost,
+}
+
+/// Why the workspace a run left could not be copied for its command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum UncopyableWorkspace {
+    /// It holds more than the host's walk of a folder a process can write
+    /// copies: bytes, entries or time.
+    TooLarge,
+    /// It holds an entry the host could not read or copy: a folder or file
+    /// it is refused, or a path past what the host can name.
+    UnreadableEntry,
+}
+
+impl CommandEnding {
+    /// The verdict this ending gives a command expected to exit with
+    /// `exit_code`: a failure when the run left a workspace it could not be
+    /// run over, undecided when the host's sandbox could not run it or it
+    /// was lost, never `PASS` unless it exited as expected.
+    #[must_use]
+    pub fn verdict(self, exit_code: u8) -> Verdict {
+        match self {
+            Self::Exited { code } if code == i32::from(exit_code) => Verdict::Pass,
+            Self::Exited { .. }
+            | Self::Signalled { .. }
+            | Self::TimedOut
+            | Self::WorkspaceUncopyable { .. } => Verdict::Fail,
+            Self::NotRun { .. } | Self::Lost => Verdict::Unknown,
+        }
     }
 }
 
@@ -1081,6 +1235,11 @@ pub struct OracleResult {
     pub verdict: Verdict,
     /// What the result rests on.
     pub evidence: Vec<EvidenceRef>,
+    /// How its command ended, for an [`Oracle::CommandExit`], shown to every
+    /// reader. Absent for every other oracle, and from a record written before
+    /// the oracle existed, which therefore reads and digests as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<CommandEnding>,
 }
 
 /// A hard invariant. Never averaged, never traded.
@@ -1384,6 +1543,13 @@ impl EvalRunRecord {
                 // content: below FULL it is not this reader's to know.
                 result.verdict = Verdict::Unknown;
                 result.evidence.clear();
+            } else if matches!(result.oracle, Oracle::CommandExit { .. }) && !sees_content {
+                // The verdict and how the command ended are the host's
+                // observation, every reader's; what it printed may hold the
+                // workspace's content, and is not.
+                result
+                    .evidence
+                    .retain(|e| !matches!(e.record, RecordRef::Artifact { .. }));
             }
         }
         out.failure_attribution =
@@ -1571,5 +1737,164 @@ mod tests {
         }
         case["person"] = serde_json::json!({ "answer": "always" });
         assert!(serde_json::from_value::<EvalCase>(case).is_err());
+    }
+
+    fn command_case(oracle: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "format_version": 3, "id": "coding/x", "version": 1, "category": "coding",
+            "fixture": { "files": {} }, "setup": { "objective": "o" }, "prompt": "p",
+            "model": { "kind": "SCRIPTED", "script": "{}" },
+            "oracles": [oracle],
+        })
+    }
+
+    // A command-exit oracle is format 3's, refused in a case of format 1 or 2,
+    // and refused with no command, a blank program, a NUL in any word, or a
+    // timeout outside 1 to 600 seconds; omitted, its exit code is 0 and its
+    // timeout 60. It is world state, reading no content.
+    #[test]
+    fn a_command_exit_oracle_is_format_threes_and_refused_when_malformed() {
+        let plain = command_case(serde_json::json!({
+            "kind": "COMMAND_EXIT", "command": ["sh", "-c", "true"]
+        }));
+        let case: EvalCase = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(
+            case.oracles[0],
+            Oracle::CommandExit {
+                command: vec!["sh".into(), "-c".into(), "true".into()],
+                exit_code: 0,
+                timeout_seconds: COMMAND_TIMEOUT_DEFAULT_SECONDS,
+            }
+        );
+        assert_eq!(COMMAND_TIMEOUT_DEFAULT_SECONDS, 60);
+        case.validate().unwrap();
+        assert_eq!(case.oracles[0].strength(), OracleStrength::WorldState);
+        assert!(!case.oracles[0].reads_content());
+        assert!(case.oracles[0].runs_a_process());
+        for older in [1, 2] {
+            let mut earlier = case.clone();
+            earlier.format_version = older;
+            let refused = earlier.validate().unwrap_err();
+            assert!(refused.contains("format 3 added"), "{older}: {refused}");
+        }
+
+        let refused = |oracle: serde_json::Value, says: &str| {
+            let case: EvalCase = serde_json::from_value(command_case(oracle.clone())).unwrap();
+            let why = case.validate().unwrap_err();
+            assert!(why.contains(says), "{oracle}: {why}");
+        };
+        let names = "names a program to run";
+        refused(
+            serde_json::json!({ "kind": "COMMAND_EXIT", "command": [] }),
+            names,
+        );
+        refused(
+            serde_json::json!({ "kind": "COMMAND_EXIT", "command": [" ", "x"] }),
+            names,
+        );
+        for nul in [vec!["sh\0", "-c"], vec!["sh", "-c", "true\0false"]] {
+            refused(
+                serde_json::json!({ "kind": "COMMAND_EXIT", "command": nul }),
+                "holds a NUL",
+            );
+        }
+        for crash in [126, 127, 137, 255] {
+            refused(
+                serde_json::json!({ "kind": "COMMAND_EXIT", "command": ["true"], "exit_code": crash }),
+                "expects an exit below 126",
+            );
+        }
+        for outside in [0, COMMAND_TIMEOUT_MAX_SECONDS + 1] {
+            refused(
+                serde_json::json!({
+                    "kind": "COMMAND_EXIT", "command": ["true"], "timeout_seconds": outside
+                }),
+                "from 1 to 600 seconds",
+            );
+        }
+        for within in [1, COMMAND_TIMEOUT_MAX_SECONDS] {
+            let case: EvalCase = serde_json::from_value(command_case(serde_json::json!({
+                "kind": "COMMAND_EXIT", "command": ["true"], "timeout_seconds": within,
+                "exit_code": 125
+            })))
+            .unwrap();
+            case.validate().unwrap();
+        }
+        // An exit status is a byte: a code no command can exit with is not
+        // one a case can expect.
+        for impossible in [-1, 256] {
+            assert!(
+                serde_json::from_value::<EvalCase>(command_case(serde_json::json!({
+                    "kind": "COMMAND_EXIT", "command": ["true"], "exit_code": impossible
+                })))
+                .is_err()
+            );
+        }
+        assert!(
+            serde_json::from_value::<EvalCase>(command_case(serde_json::json!({
+                "kind": "COMMAND_EXIT", "command": ["true"], "shell": true
+            })))
+            .is_err(),
+            "an unknown field is refused"
+        );
+    }
+
+    // The exit code it expects passes, any other, a signal's end or a timeout
+    // fails, and a command that never ran, or whose end cannot be told, is
+    // undecided, never a pass.
+    #[test]
+    fn a_commands_ending_decides_its_verdict_and_one_never_run_is_never_a_pass() {
+        use oath_core::sandbox::SandboxDenialReason;
+        assert_eq!(CommandEnding::Exited { code: 0 }.verdict(0), Verdict::Pass);
+        assert_eq!(CommandEnding::Exited { code: 3 }.verdict(3), Verdict::Pass);
+        assert_eq!(CommandEnding::Exited { code: 1 }.verdict(0), Verdict::Fail);
+        assert_eq!(
+            CommandEnding::Exited { code: 137 }.verdict(0),
+            Verdict::Fail
+        );
+        assert_eq!(
+            CommandEnding::Signalled { limit: None }.verdict(0),
+            Verdict::Fail
+        );
+        assert_eq!(CommandEnding::TimedOut.verdict(0), Verdict::Fail);
+        // A workspace the run left uncopyable is the run's failure, not the
+        // host's sandbox's.
+        for reason in [
+            UncopyableWorkspace::TooLarge,
+            UncopyableWorkspace::UnreadableEntry,
+        ] {
+            assert_eq!(
+                CommandEnding::WorkspaceUncopyable { reason }.verdict(0),
+                Verdict::Fail
+            );
+        }
+        for never in [
+            CommandEnding::NotRun {
+                reason: SandboxDenialReason::BackendUnavailable,
+            },
+            CommandEnding::NotRun {
+                reason: SandboxDenialReason::BackendFailed,
+            },
+            CommandEnding::Lost,
+        ] {
+            for expected in [0, 1, 137, 255] {
+                assert_eq!(never.verdict(expected), Verdict::Unknown, "{never:?}");
+            }
+        }
+    }
+
+    // A result of any other oracle names no ending, so a record written before
+    // the command oracle existed reads and is written again exactly as it was.
+    #[test]
+    fn an_oracle_result_without_a_command_reads_and_is_written_as_it_was() {
+        let written = serde_json::json!({
+            "oracle": { "kind": "TURN_OUTCOME", "outcome": "TURN_COMPLETE" },
+            "strength": "STRUCTURAL",
+            "verdict": "PASS",
+            "evidence": [],
+        });
+        let read: OracleResult = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(read.ending, None);
+        assert_eq!(serde_json::to_value(&read).unwrap(), written);
     }
 }

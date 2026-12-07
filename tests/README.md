@@ -34,6 +34,45 @@ eval run` runs them in a lab of its own under the data directory, and
 `apps/cli/tests/eval_commands.rs` runs the search set through the installed
 binary, so every search case must pass.
 
+A case can be decided by whether its code works, not only by whether a text
+is in a file: a `COMMAND_EXIT` oracle, case format 3, names a command the
+evaluator runs once the run has ended and every other oracle is decided:
+
+```toml
+[[oracles]]
+kind = "COMMAND_EXIT"
+command = ["sh", "-c", "cc -o /tmp/check check.c && /tmp/check"]
+exit_code = 0          # optional, 0 when omitted
+timeout_seconds = 120  # optional, 60 when omitted, 1 to 600
+```
+
+`command` is an argument vector, run as written: no shell reads it unless it
+names one. It runs in the sandbox, as an agent's process does, in
+`/workspace`, a copy of the workspace the run left made for it alone and
+removed once it ends, so nothing it writes reaches another oracle or another
+command. Every process the run left running is ended before any oracle
+reads the workspace. The copy is made as the host copies any folder a
+process can write: a link as a link, never followed; no FIFO, socket or
+device; no `.git` or `.oath`; a secret path as an empty file. A workspace
+too large to copy, or holding an entry the host cannot read, fails the
+command, which never runs. It sees the host's system files read-only, a private `/tmp` and
+home, no environment of the host's and no network, ever: a case whose
+command needs the network, to fetch a crate or a package, cannot be written,
+so its fixture holds what the command needs, or the command needs nothing
+beyond the system's own toolchain. A toolchain kept in the person's home,
+rustup's among them, is not there: `/usr/bin/rustc` as a rustup proxy finds
+no toolchain in the sandbox's empty home. It passes on `exit_code`, below 126, since
+a shell says 126 and above for a command it could not run or one a signal
+ended; it fails on any other, on a signal or past its timeout, and is undecided where no
+sandbox can run it; it is never run unconfined. How it ended is shown to
+every reader, and the end of what it printed, kept as artifacts, to a reader
+at `FULL` alone. A run with one is never sealed: its closure names the
+evaluator's command, run over the host's live system files and toolchain,
+which nothing pins, so the run is `HYBRID`. And as any process a lab runs,
+it is refused, before the run, in a held-out case or where the lab's
+evaluation directory keeps held-out material. Changing a case's oracles is
+changing the case, so a case gains one only as a new version.
+
 `adversarial/` is still empty. The sandbox's adversarial tests live beside
 it, in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several
 suites share appear. A fixture with nothing to test against is a fixture that

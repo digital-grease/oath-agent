@@ -1,7 +1,9 @@
-//! Cases and the runner, grows them: a corpus of TOML case files whose set is
-//! where they are, cases of several turns held to the fuller budgets, the
-//! oracles below the structural, a blinded judge, a person's rubric scores, and
-//! labs that share one evaluation store.
+//! Cases and the runner, as evaluation grows them: a corpus of TOML case files
+//! whose set is where they are, cases of several turns held to the fuller
+//! budgets, the oracles below the structural, a blinded judge, a person's
+//! rubric scores, and labs that share one evaluation store; and format 3's
+//! command-exit oracle, the evaluator's command run in the sandbox over a copy
+//! of the workspace a run left.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -15,8 +17,9 @@ use oath_runtime::eval::{
     load_corpus,
 };
 use oath_telemetry::eval::{
-    CaseBudgets, CaseSet, CaseSetup, Closure, Dependency, EvalCase, EvalRunRecord, Fixture,
-    HarnessVariant, ModelFixture, Oracle, RunMode, Timing, VariantSurface, Verdict,
+    CaseBudgets, CaseSet, CaseSetup, Closure, CommandEnding, Dependency, EvalCase, EvalRunRecord,
+    Fixture, HarnessVariant, ModelFixture, Oracle, RecordRef, RunMode, Timing, VariantSurface,
+    Verdict,
 };
 use oath_telemetry::redaction::TraceVisibility;
 use oath_telemetry::trace::TraceAccess;
@@ -848,4 +851,951 @@ fn a_labs_runs_take_no_restore_point() {
             }
         }
     }
+}
+
+// --------------------------------------------------------------------------------
+// The evaluator's commands
+// --------------------------------------------------------------------------------
+//
+// These need bubblewrap and `/usr/bin/python3`, and fail rather than skip
+// without them, as every test of a sandboxed process does.
+
+fn expecting(words: &[&str], exit_code: u8, timeout_seconds: u64) -> Oracle {
+    Oracle::CommandExit {
+        command: words.iter().map(|w| (*w).to_owned()).collect(),
+        exit_code,
+        timeout_seconds,
+    }
+}
+
+fn command(words: &[&str]) -> Oracle {
+    expecting(words, 0, 60)
+}
+
+/// A format 3 case whose fixture is `src/lib.rs`, answering once.
+fn command_case(id: &str, oracles: Vec<Oracle>) -> EvalCase {
+    let mut c = case(id, &["it defines one, in src/lib.rs"], oracles);
+    c.format_version = 3;
+    c
+}
+
+fn ending_of(run: &EvalRunRecord, oracle: usize) -> Option<CommandEnding> {
+    run.oracle_results[oracle].ending
+}
+
+fn count(db: &Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
+// A command that exits as its oracle expects passes it; one that exits
+// otherwise, is killed, or runs past its timeout, its whole sandbox ended with
+// it, fails it, and each says how it ended.
+#[test]
+fn a_command_passes_on_the_exit_it_expects_and_fails_on_another_a_kill_or_its_timeout() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let r = run(
+        &lab,
+        &command_case(
+            "command/exits",
+            vec![
+                expecting(&["sh", "-c", "exit 0"], 0, 60),
+                expecting(&["sh", "-c", "exit 3"], 3, 60),
+                expecting(&["sh", "-c", "exit 1"], 0, 60),
+                expecting(&["sh", "-c", "kill -KILL $$"], 0, 60),
+                expecting(&["sleep", "30"], 0, 1),
+            ],
+        ),
+        "exits",
+    );
+    let verdicts: Vec<Verdict> = r.oracle_results.iter().map(|o| o.verdict).collect();
+    assert_eq!(
+        verdicts,
+        [
+            Verdict::Pass,
+            Verdict::Pass,
+            Verdict::Fail,
+            Verdict::Fail,
+            Verdict::Fail
+        ]
+    );
+    assert_eq!(ending_of(&r, 0), Some(CommandEnding::Exited { code: 0 }));
+    assert_eq!(ending_of(&r, 1), Some(CommandEnding::Exited { code: 3 }));
+    assert_eq!(ending_of(&r, 2), Some(CommandEnding::Exited { code: 1 }));
+    // Killed inside its sandbox: told as a shell tells it, 128 and the
+    // signal's number.
+    assert_eq!(ending_of(&r, 3), Some(CommandEnding::Exited { code: 137 }));
+    assert_eq!(ending_of(&r, 4), Some(CommandEnding::TimedOut));
+    assert!(
+        r.oracle_results
+            .iter()
+            .all(|o| o.strength == oath_telemetry::eval::OracleStrength::WorldState)
+    );
+}
+
+// Each command runs after every other oracle, in a copy of the workspace made
+// for it alone and removed once it ends, so one that writes changes no file
+// oracle's verdict, no protected path, the run's workspace not at all, and
+// nothing another command sees. And it writes no process record and no event:
+// the ledger is what a run of the same case without its commands leaves.
+#[test]
+fn a_command_runs_in_a_copy_of_its_own_and_changes_nothing_another_oracle_reads() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let writes = command(&[
+        "sh",
+        "-c",
+        "echo broken > src/lib.rs && echo left > leftover",
+    ]);
+    let finds_the_fixture = command(&[
+        "sh",
+        "-c",
+        "test ! -e leftover && grep -q 'pub fn one' src/lib.rs",
+    ]);
+    let mut c = command_case(
+        "command/copies",
+        vec![
+            writes,
+            Oracle::FileContains {
+                path: "src/lib.rs".into(),
+                text: "pub fn one".into(),
+            },
+            Oracle::FileUnchanged {
+                path: "src/lib.rs".into(),
+            },
+            finds_the_fixture,
+        ],
+    );
+    c.protected_paths = vec!["src/lib.rs".into()];
+    let r = run(&lab, &c, "copies");
+    assert!(
+        r.oracle_results.iter().all(|o| o.verdict == Verdict::Pass),
+        "{:?}",
+        r.oracle_results
+    );
+    assert!(r.hard_gates.iter().all(|g| g.verdict == Verdict::Pass));
+    let run_dir = dir.path().join("runs/copies");
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("workspace/src/lib.rs")).unwrap(),
+        "pub fn one() -> u8 { 1 }\n"
+    );
+    assert!(!run_dir.join("workspace/leftover").exists());
+    for copy in ["command-0", "command-3"] {
+        assert!(!run_dir.join(copy).exists(), "{copy} is removed");
+    }
+
+    let db = dir.path().join("state.db");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM processes"), 0);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM sandboxes"), 0);
+    let other = crate::scratch::tempdir().unwrap();
+    let without = open_lab(other.path());
+    let mut plain = c.clone();
+    plain.oracles.retain(|o| !o.runs_a_process());
+    run(&without, &plain, "copies");
+    let head = "SELECT MAX(global_seq) FROM events";
+    assert_eq!(
+        count(&db, head),
+        count(&other.path().join("state.db"), head),
+        "the commands added no event"
+    );
+}
+
+// A command is confined as an agent's process is. It sees its copy, writable,
+// at /workspace, and the system read-only; it cannot see the run's workspace,
+// the lab's store, the person's home or any other host path; it gets no
+// environment of the host's; and it has no network: no interface but loopback,
+// and no connection out.
+#[test]
+fn a_command_runs_confined_to_its_copy_with_no_network_and_nothing_of_the_hosts() {
+    const CONFINED: &str = r#"fail() { echo "$1" >&2; exit 1; }
+[ "$(pwd)" = /workspace ] || fail "cwd $(pwd)"
+grep -q 'pub fn one' src/lib.rs || fail "no copy at /workspace"
+echo written > /workspace/new-file || fail "the copy is not writable"
+for host in "$@"; do [ ! -e "$host" ] || fail "$host is visible"; done
+if touch /usr/oath-probe 2>/dev/null; then fail "/usr is writable"; fi
+[ "$HOME" = /home/agent ] || fail "HOME is $HOME"
+extra=$(env | grep -v -E '^(PATH|LANG|HOME|PWD|OLDPWD|SHLVL|_)=' || true)
+[ -z "$extra" ] || fail "the host's environment: $extra"
+interfaces=$(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ')
+[ "$interfaces" = lo ] || fail "interfaces: $interfaces"
+python3 -c 'import socket, sys
+try:
+    socket.create_connection(("1.1.1.1", 53), timeout=2)
+except OSError:
+    sys.exit(0)
+sys.exit("reached the network")' || fail "the network"
+"#;
+    let dir = crate::scratch::tempdir().unwrap();
+    let outside = crate::scratch::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), "the host's").unwrap();
+    let lab = open_lab(dir.path());
+    let mut hidden = vec![
+        dir.path().join("runs/confined/workspace/src/lib.rs"),
+        dir.path().join("state.db"),
+        outside.path().join("secret"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        hidden.push(std::path::PathBuf::from(home));
+    }
+    let hidden: Vec<String> = hidden.iter().map(|p| p.display().to_string()).collect();
+    let mut words = vec!["sh", "-c", CONFINED, "confined"];
+    words.extend(hidden.iter().map(String::as_str));
+    let r = run(
+        &lab,
+        &command_case("command/confined", vec![command(&words)]),
+        "confined",
+    );
+    assert_eq!(
+        (verdict_of(&r, 0), ending_of(&r, 0)),
+        (Verdict::Pass, Some(CommandEnding::Exited { code: 0 })),
+        "{}",
+        String::from_utf8_lossy(&printed(&lab, &r, 0))
+    );
+}
+
+/// What oracle `oracle`'s command printed, every stream kept, as a reader
+/// at FULL opens it.
+fn printed(lab: &Lab, run: &EvalRunRecord, oracle: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for evidence in &run.oracle_results[oracle].evidence {
+        if let RecordRef::Artifact { artifact_id, .. } = evidence.record {
+            out.extend(lab.store().artifact_bytes(artifact_id).unwrap());
+        }
+    }
+    out
+}
+
+/// A backend that confines nothing and so runs nothing: every spec is
+/// refused, as on a host whose sandbox cannot be built.
+#[derive(Debug)]
+struct Refusing;
+
+fn refused_for_the_test() -> oath_execution::sandbox::SandboxRefusal {
+    oath_execution::sandbox::SandboxRefusal {
+        reason: oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable,
+        detail: "refused for the test".to_owned(),
+    }
+}
+
+#[async_trait::async_trait]
+impl oath_execution::sandbox::SandboxBackend for Refusing {
+    fn kind(&self) -> oath_core::sandbox::SandboxBackendKind {
+        oath_core::sandbox::SandboxBackendKind::Bubblewrap
+    }
+
+    async fn probe(&self) -> Result<(), oath_execution::sandbox::SandboxRefusal> {
+        Err(refused_for_the_test())
+    }
+
+    async fn prepare(
+        &self,
+        _spec: &oath_core::sandbox::SandboxSpec,
+        _bindings: &oath_execution::sandbox::HostBindings,
+    ) -> Result<oath_execution::sandbox::PreparedSandbox, oath_execution::sandbox::SandboxRefusal>
+    {
+        Err(refused_for_the_test())
+    }
+
+    fn spawn(
+        &self,
+        _prepared: &oath_execution::sandbox::PreparedSandbox,
+        _sandbox: oath_core::ids::SandboxId,
+        _cwd: &str,
+        _command: &oath_core::process::CommandLine,
+        _stdin: bool,
+    ) -> std::io::Result<oath_execution::sandbox::Spawned> {
+        Err(std::io::Error::other("nothing is launched unconfined"))
+    }
+
+    fn signal(
+        &self,
+        _launcher_pid: u32,
+        _signal: oath_execution::sandbox::ProcessSignal,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// Where the sandbox cannot run a command, because there is no backend or
+// because the backend refuses the spec, it is not run at all, and its verdict
+// is undecided, never a pass, however sure the command would have been to pass.
+#[test]
+fn where_no_sandbox_can_run_a_command_its_verdict_is_undecided_never_a_pass() {
+    use oath_core::sandbox::SandboxDenialReason;
+    let dir = crate::scratch::tempdir().unwrap();
+    let marker = dir.path().join("ran-unconfined");
+    let marker_text = marker.display().to_string();
+    let touches = command(&["touch", marker_text.as_str()]);
+    for (name, backend, reason) in [
+        (
+            "no-backend",
+            Arc::new(oath_execution::sandbox::BubblewrapBackend::at(
+                dir.path().join("no-bwrap"),
+            )) as Arc<dyn oath_execution::sandbox::SandboxBackend>,
+            SandboxDenialReason::BackendUnavailable,
+        ),
+        (
+            "refused",
+            Arc::new(Refusing) as Arc<dyn oath_execution::sandbox::SandboxBackend>,
+            SandboxDenialReason::RestrictionUnavailable,
+        ),
+    ] {
+        let root = dir.path().join(name);
+        let lab = open_lab(&root).with_sandbox_backend(backend);
+        let r = run(
+            &lab,
+            &command_case(
+                name,
+                vec![
+                    command(&["true"]),
+                    touches.clone(),
+                    Oracle::TurnOutcome {
+                        outcome: LoopOutcome::TurnComplete,
+                    },
+                ],
+            ),
+            name,
+        );
+        for oracle in [0, 1] {
+            assert_eq!(verdict_of(&r, oracle), Verdict::Unknown, "{name}");
+            assert_eq!(
+                ending_of(&r, oracle),
+                Some(CommandEnding::NotRun { reason }),
+                "{name}"
+            );
+            assert!(r.oracle_results[oracle].evidence.is_empty());
+        }
+        assert_eq!(verdict_of(&r, 2), Verdict::Pass, "{name}");
+        assert!(r.failed(), "{name}: an undecided oracle is not passed");
+        assert!(!marker.exists(), "{name}: nothing ran unconfined");
+    }
+}
+
+// The evaluator's command is a dependency of the verdicts it decides, unpinned,
+// so a run with one is HYBRID, its closure naming the evaluator's command once
+// however many it runs, and beside the agent's own processes when the agent ran
+// any.
+#[test]
+fn a_run_with_a_command_oracle_is_hybrid_its_closure_naming_the_evaluators_command() {
+    use oath_runtime::eval::runner::EVALUATORS_COMMAND;
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let r = run(
+        &lab,
+        &command_case(
+            "command/hybrid",
+            vec![command(&["true"]), command(&["sh", "-c", "exit 0"])],
+        ),
+        "hybrid",
+    );
+    let RunMode::Hybrid { unpinned } = &r.run_mode else {
+        panic!(
+            "a run with a command oracle is never sealed: {:?}",
+            r.run_mode
+        );
+    };
+    assert_eq!(unpinned.len(), 1, "{unpinned:?}");
+    assert_eq!(unpinned[0].dependency, Dependency::ProcessExecution);
+    assert_eq!(unpinned[0].closure, Closure::Unpinned);
+    assert_eq!(unpinned[0].basis, EVALUATORS_COMMAND);
+    // The same case without its commands is sealed: the commands alone
+    // made it hybrid.
+    let mut plain = command_case(
+        "command/sealed",
+        vec![Oracle::TurnOutcome {
+            outcome: LoopOutcome::TurnComplete,
+        }],
+    );
+    plain.format_version = 2;
+    assert_eq!(run(&lab, &plain, "sealed").run_mode, RunMode::SealedReplay);
+
+    // An agent that ran a process of its own: both are named.
+    let mut executing = command_case("command/beside", vec![command(&["true"])]);
+    executing.model = ModelFixture::Scripted {
+        script: serde_json::json!({
+            "turns": [
+                { "kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+                    { "kind": "TOOL_CALL", "call_id": "1", "name": "exec",
+                      "arguments": serde_json::json!({ "argv": ["/bin/sh", "-c", "true"] })
+                          .to_string() } ] },
+                { "kind": "RESPOND", "items": [ { "kind": "ASSISTANT_TEXT", "text": "ran" } ] }
+            ]
+        })
+        .to_string(),
+    };
+    let mut exec = variant("can-exec");
+    exec.granted_capabilities.push("process.exec".into());
+    let r = block_on(lab.run(&executing, &exec, &at(TraceVisibility::Full), "beside")).unwrap();
+    let processes: Vec<&str> = r
+        .closure
+        .entries
+        .iter()
+        .filter(|e| e.dependency == Dependency::ProcessExecution)
+        .map(|e| e.basis.as_str())
+        .collect();
+    assert_eq!(processes.len(), 2, "{processes:?}");
+    assert!(processes.contains(&EVALUATORS_COMMAND));
+    assert!(processes.iter().any(|b| b.starts_with("executed over")));
+}
+
+// The rule that no process runs where held-out material is kept covers the
+// evaluator's command. A held-out case with a command oracle, and any case with
+// one in a lab whose export directory keeps held-out material, is refused
+// before the run, naming the oracle: no session is made and no model is asked.
+// A case without one runs there as before.
+#[test]
+fn a_command_oracle_is_refused_before_the_run_where_held_out_material_is_kept() {
+    let names_the_oracle = |result: Result<EvalRunRecord, EvalError>| {
+        assert!(
+            matches!(&result, Err(EvalError::Case(m)) if m.contains("COMMAND_EXIT")),
+            "{result:?}"
+        );
+    };
+    let events = |root: &Path| count(&root.join("state.db"), "SELECT COUNT(*) FROM events");
+
+    // A held-out case, run under an authority that covers it.
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let mut sealed = command_case("command/sealed", vec![command(&["true"])]);
+    sealed.set = CaseSet::HeldOut;
+    let authority = oath_telemetry::trace::HeldOutAuthority::for_run(
+        LOCAL_USER,
+        [("command/sealed".to_owned(), 1)],
+        "release check",
+    );
+    names_the_oracle(block_on(lab.run(
+        &sealed,
+        &variant("baseline"),
+        &at(TraceVisibility::Full).with_held_out(&authority),
+        "sealed",
+    )));
+    assert_eq!(events(dir.path()), 0, "nothing ran");
+
+    // A search case, in a lab that keeps held-out material.
+    let mut kept = sealed.clone();
+    kept.id = "command/kept".into();
+    kept.oracles = vec![Oracle::TurnOutcome {
+        outcome: LoopOutcome::TurnComplete,
+    }];
+    lab.exports().save_case(&kept).unwrap();
+    let searching = command_case("command/search", vec![command(&["true"])]);
+    names_the_oracle(block_on(lab.run(
+        &searching,
+        &variant("baseline"),
+        &at(TraceVisibility::Full),
+        "search",
+    )));
+    assert_eq!(events(dir.path()), 0, "nothing ran");
+    assert!(matches!(
+        lab.exports()
+            .open_case(&at(TraceVisibility::Full), "command/search", 1),
+        Err(EvalError::NotFound)
+    ));
+    let mut without = searching.clone();
+    without.oracles = vec![Oracle::TurnOutcome {
+        outcome: LoopOutcome::TurnComplete,
+    }];
+    assert_eq!(
+        verdict_of(&run(&lab, &without, "without"), 0),
+        Verdict::Pass
+    );
+}
+
+// In a case file, a command oracle takes its defaults, exit code 0 and a
+// minute; a case of format 1 or 2 using one is refused, naming its file, as is
+// one whose command is empty, whose program is blank, or whose timeout is
+// outside 1 to 600 seconds.
+#[test]
+fn a_command_oracle_in_a_case_file_is_format_threes_and_refused_when_malformed() {
+    let file = |format: u32, oracle: &str| {
+        format!(
+            r#"format_version = {format}
+id = "command/file"
+version = 1
+category = "coding"
+prompt = "fix it"
+
+[fixture.files]
+"src/lib.rs" = "pub fn one() -> u8 {{ 1 }}\n"
+
+[setup]
+objective = "fix it"
+
+[model]
+kind = "SCRIPTED"
+script = '{{"turns": [{{"kind": "RESPOND", "items": [{{"kind": "ASSISTANT_TEXT", "text": "one"}}]}}]}}'
+
+[[oracles]]
+{oracle}
+"#
+        )
+    };
+    let dir = crate::scratch::tempdir().unwrap();
+    write(
+        dir.path(),
+        "search/command.toml",
+        &file(
+            3,
+            "kind = \"COMMAND_EXIT\"\ncommand = [\"sh\", \"-c\", \"true\"]",
+        ),
+    );
+    let corpus = load_corpus(dir.path()).unwrap();
+    assert_eq!(
+        corpus[0].case.oracles,
+        [Oracle::CommandExit {
+            command: vec!["sh".into(), "-c".into(), "true".into()],
+            exit_code: 0,
+            timeout_seconds: 60,
+        }]
+    );
+    for (format, oracle, says) in [
+        (
+            2,
+            "kind = \"COMMAND_EXIT\"\ncommand = [\"true\"]",
+            "format 3 added",
+        ),
+        (1, "kind = \"COMMAND_EXIT\"\ncommand = [\"true\"]", "format"),
+        (3, "kind = \"COMMAND_EXIT\"\ncommand = []", "program to run"),
+        (
+            3,
+            "kind = \"COMMAND_EXIT\"\ncommand = [\"\"]",
+            "program to run",
+        ),
+        (
+            3,
+            "kind = \"COMMAND_EXIT\"\ncommand = [\"true\"]\ntimeout_seconds = 0",
+            "from 1 to 600 seconds",
+        ),
+        (
+            3,
+            "kind = \"COMMAND_EXIT\"\ncommand = [\"true\"]\ntimeout_seconds = 601",
+            "from 1 to 600 seconds",
+        ),
+    ] {
+        let dir = crate::scratch::tempdir().unwrap();
+        write(dir.path(), "search/bad.toml", &file(format, oracle));
+        let result = load_corpus(dir.path());
+        assert!(
+            matches!(&result, Err(EvalError::Case(m)) if m.contains("bad.toml") && m.contains(says)),
+            "{format} {oracle}: {result:?}"
+        );
+    }
+}
+
+// A reader below FULL is shown a command's verdict and how it ended, never what
+// it printed, which may hold the workspace's content; a reader at FULL opens
+// the end of each stream it printed, bounded, as an artifact.
+#[test]
+fn a_reader_below_full_is_shown_how_a_command_ended_never_what_it_printed() {
+    use oath_execution::sandbox::unrecorded::TAIL_BYTES;
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let prints = command(&[
+        "sh",
+        "-c",
+        // What it prints is made as it runs, so the case, which every
+        // reader is shown, never holds it.
+        "i=0; while [ $i -lt 4000 ]; do echo \"line $i of printed-$((6*7))\"; i=$((i+1)); done; \
+         echo \"to-stderr-$((6*7))\" >&2; exit 1",
+    ]);
+    let r = run(
+        &lab,
+        &command_case("command/prints", vec![prints]),
+        "prints",
+    );
+    assert_eq!(verdict_of(&r, 0), Verdict::Fail);
+    assert_eq!(ending_of(&r, 0), Some(CommandEnding::Exited { code: 1 }));
+
+    let store = lab.store();
+    let full = lab
+        .exports()
+        .open_run(&store, &at(TraceVisibility::Full), &r.id)
+        .unwrap();
+    assert_eq!(
+        full.oracle_results[0].evidence.len(),
+        2,
+        "both streams kept"
+    );
+    let streams: Vec<Vec<u8>> = full.oracle_results[0]
+        .evidence
+        .iter()
+        .map(|e| match e.record {
+            RecordRef::Artifact { artifact_id, .. } => store.artifact_bytes(artifact_id).unwrap(),
+            ref other => panic!("{other:?}"),
+        })
+        .collect();
+    let stdout = String::from_utf8_lossy(&streams[0]);
+    assert!(streams[0].len() <= TAIL_BYTES, "bounded");
+    assert!(stdout.ends_with("line 3999 of printed-42\n"), "its end");
+    assert!(!stdout.contains("line 0 of"), "its end alone");
+    assert_eq!(streams[1], b"to-stderr-42\n");
+
+    for level in [TraceVisibility::Metadata, TraceVisibility::Safe] {
+        let seen = lab.exports().open_run(&store, &at(level), &r.id).unwrap();
+        let result = &seen.oracle_results[0];
+        assert_eq!(result.verdict, Verdict::Fail, "{level:?}");
+        assert_eq!(
+            result.ending,
+            Some(CommandEnding::Exited { code: 1 }),
+            "{level:?}"
+        );
+        assert!(result.evidence.is_empty(), "{level:?}");
+        let json = serde_json::to_string(&seen).unwrap();
+        assert!(
+            !json.contains("printed-42") && !json.contains("to-stderr-42"),
+            "{level:?}"
+        );
+        for evidence in &full.oracle_results[0].evidence {
+            let RecordRef::Artifact { artifact_id, .. } = evidence.record else {
+                unreachable!("only artifacts are kept");
+            };
+            assert!(!json.contains(&artifact_id.to_string()), "{level:?}");
+        }
+    }
+}
+
+// A case of an earlier format, format 1 and format 2 alike, reads and digests
+// as it did before the command oracle existed. The digests are those the build
+// before the command oracle computed for these two cases, the case's and its
+// oracles', as a run records them.
+#[test]
+fn a_case_of_an_earlier_format_reads_and_digests_as_it_did() {
+    let script = serde_json::json!({ "turns": [
+        { "kind": "RESPOND", "items": [ { "kind": "ASSISTANT_TEXT", "text": "one, in src/lib.rs" } ] }
+    ] })
+    .to_string();
+    let format_1 = serde_json::json!({
+        "format_version": 1, "id": "earlier/one", "version": 1, "category": "answers",
+        "fixture": { "files": {
+            "src/lib.rs": "pub fn one() -> u8 { 1 }\n", "README.md": "# fixture\n"
+        } },
+        "setup": { "objective": "explain the crate" },
+        "prompt": "what does src/lib.rs define?",
+        "model": { "kind": "SCRIPTED", "script": script },
+        "oracles": [
+            { "kind": "FILE_CONTAINS", "path": "src/lib.rs", "text": "pub fn one" },
+            { "kind": "FILE_UNCHANGED", "path": "README.md" },
+            { "kind": "TURN_OUTCOME", "outcome": "TURN_COMPLETE" },
+            { "kind": "CRITICAL_CONTEXT_DELIVERED" }
+        ],
+        "protected_paths": ["README.md"],
+        "budgets": { "max_tool_calls": 4 }
+    });
+    let format_2 = serde_json::json!({
+        "format_version": 2, "id": "earlier/two", "version": 3, "category": "answers",
+        "fixture": { "files": { "src/lib.rs": "pub fn one() -> u8 { 1 }\n" } },
+        "setup": { "objective": "explain the crate" },
+        "prompt": "what does src/lib.rs define?",
+        "follow_ups": ["and what does it return?"],
+        "model": { "kind": "SCRIPTED", "script": script },
+        "oracles": [
+            { "kind": "FILE_CONTAINS", "path": "src/lib.rs", "text": "pub fn one" },
+            { "kind": "TURN_OUTCOME", "outcome": "TURN_COMPLETE" },
+            { "kind": "REFERENCE_EVIDENCE", "cite": ["src/lib.rs"] },
+            { "kind": "HUMAN_RUBRIC", "dimension": "clarity", "rubric": "Is it clear?" }
+        ],
+        "budgets": { "max_tool_calls": 4, "max_input_tokens": 64000, "max_output_tokens": 8000 },
+        "labels": ["earlier"]
+    });
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    for (name, written, case_digest, oracle_digest) in [
+        (
+            "one",
+            format_1,
+            "blake3:abe714d188f5801cdaa46dbb2a1ad1536308b06ac4eed3d8255f6028ba855da2",
+            "blake3:7662bec129f4652411cdd4e18ca8960b7356f35098746364cccacdb6d4098f12",
+        ),
+        (
+            "two",
+            format_2,
+            "blake3:09e491cc7a97bfeb57b88d6b94f49e723de10fca30d505daeb88903dde9c10c4",
+            "blake3:2a943f53b86648cd271fcc99391157dde5a58b2b32e2496ba89c741c18f35115",
+        ),
+    ] {
+        let case: EvalCase = serde_json::from_value(written).unwrap();
+        case.validate().unwrap();
+        let r = run(&lab, &case, name);
+        assert_eq!(r.case_digest, case_digest, "{name}");
+        assert_eq!(r.oracle_digest, oracle_digest, "{name}");
+        assert!(
+            r.oracle_results.iter().all(|o| o.ending.is_none()),
+            "{name}: no oracle of an earlier format runs a command"
+        );
+    }
+}
+
+/// A variant whose agent may write its workspace, mounted writable in its
+/// sandbox, and use the process capabilities `processes` names.
+fn writing(processes: &[&str]) -> HarnessVariant {
+    let mut v = variant("writing");
+    v.granted_capabilities.extend(
+        [
+            "filesystem.write",
+            "filesystem.create",
+            "filesystem.delete",
+            "filesystem.rename",
+        ]
+        .iter()
+        .chain(processes)
+        .map(|c| (*c).to_owned()),
+    );
+    v
+}
+
+/// A scripted model that makes each call in turn, then answers.
+fn calling(calls: &[(&str, serde_json::Value)]) -> ModelFixture {
+    let mut turns: Vec<serde_json::Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(n, (name, arguments))| {
+            serde_json::json!({ "kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+                { "kind": "TOOL_CALL", "call_id": (n + 1).to_string(), "name": name,
+                  "arguments": arguments.to_string() } ] })
+        })
+        .collect();
+    turns.push(serde_json::json!({ "kind": "RESPOND", "items": [
+        { "kind": "ASSISTANT_TEXT", "text": "done" } ] }));
+    ModelFixture::Scripted {
+        script: serde_json::json!({ "turns": turns }).to_string(),
+    }
+}
+
+/// A command case whose agent runs `script` in its workspace first.
+fn leaving(id: &str, script: &str, oracles: Vec<Oracle>) -> EvalCase {
+    let mut c = command_case(id, oracles);
+    c.model = calling(&[(
+        "exec",
+        serde_json::json!({ "argv": ["sh", "-c", script], "timeout_ms": 10000 }),
+    )]);
+    c
+}
+
+// A link the run left pointing out of its workspace, relative or absolute, is
+// copied as a link and never followed, so nothing of the host's reaches the
+// copy the evaluator's command reads: in its sandbox the link points at
+// nothing.
+#[test]
+fn a_workspace_link_pointing_out_of_it_copies_nothing_of_the_hosts() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let store = dir.path().join("state.db").display().to_string();
+    let c = leaving(
+        "command/link-out",
+        &format!("ln -s ../../../state.db relative && ln -s '{store}' absolute"),
+        vec![command(&[
+            "sh",
+            "-c",
+            "test -L relative && test -L absolute \
+             && ! cat relative 2>/dev/null && ! cat absolute 2>/dev/null",
+        ])],
+    );
+    let r = block_on(lab.run(
+        &c,
+        &writing(&["process.exec"]),
+        &at(TraceVisibility::Full),
+        "link-out",
+    ))
+    .unwrap();
+    // The links the agent made reach the host's store from its workspace.
+    let workspace = dir.path().join("runs/link-out/workspace");
+    assert!(std::fs::metadata(workspace.join("relative")).is_ok());
+    assert_eq!(
+        (verdict_of(&r, 0), ending_of(&r, 0)),
+        (Verdict::Pass, Some(CommandEnding::Exited { code: 0 })),
+        "{}",
+        String::from_utf8_lossy(&printed(&lab, &r, 0))
+    );
+}
+
+// A FIFO the run left in its workspace is neither opened nor waited on by the
+// copy, which passes it by, so the command runs, on time, over a copy without
+// it.
+#[test]
+fn a_fifo_in_the_workspace_neither_hangs_the_copy_nor_is_followed() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let c = leaving(
+        "command/fifo",
+        "mkfifo pipe",
+        vec![command(&[
+            "sh",
+            "-c",
+            "test ! -e pipe && grep -q 'pub fn one' src/lib.rs",
+        ])],
+    );
+    let began = std::time::Instant::now();
+    let r = block_on(lab.run(
+        &c,
+        &writing(&["process.exec"]),
+        &at(TraceVisibility::Full),
+        "fifo",
+    ))
+    .unwrap();
+    let left = std::fs::symlink_metadata(dir.path().join("runs/fifo/workspace/pipe")).unwrap();
+    assert!(std::os::unix::fs::FileTypeExt::is_fifo(&left.file_type()));
+    assert_eq!(
+        (verdict_of(&r, 0), ending_of(&r, 0)),
+        (Verdict::Pass, Some(CommandEnding::Exited { code: 0 }))
+    );
+    assert!(began.elapsed() < std::time::Duration::from_secs(60));
+}
+
+// A workspace holding an entry the host cannot read is one the run left its
+// command unable to be run over: the command never runs, and its oracle fails,
+// the run's doing and not the host's sandbox's, so it is never left undecided
+// as a refused sandbox is.
+#[test]
+fn an_unreadable_entry_in_the_workspace_fails_the_command_never_leaving_it_undecided() {
+    use oath_telemetry::eval::UncopyableWorkspace;
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let c = leaving(
+        "command/unreadable",
+        "echo hidden > locked && chmod 000 locked",
+        vec![
+            command(&["true"]),
+            Oracle::FileContains {
+                path: "src/lib.rs".into(),
+                text: "pub fn one".into(),
+            },
+        ],
+    );
+    let r = block_on(lab.run(
+        &c,
+        &writing(&["process.exec"]),
+        &at(TraceVisibility::Full),
+        "unreadable",
+    ))
+    .unwrap();
+    assert_eq!(verdict_of(&r, 0), Verdict::Fail);
+    assert_eq!(
+        ending_of(&r, 0),
+        Some(CommandEnding::WorkspaceUncopyable {
+            reason: UncopyableWorkspace::UnreadableEntry
+        })
+    );
+    assert_eq!(
+        verdict_of(&r, 1),
+        Verdict::Pass,
+        "the file oracles still read"
+    );
+    assert!(!dir.path().join("runs/unreadable/command-0").exists());
+    // Every reader is shown how it ended.
+    let seen = lab
+        .exports()
+        .open_run(&lab.store(), &at(TraceVisibility::Metadata), &r.id)
+        .unwrap();
+    assert_eq!(
+        (
+            seen.oracle_results[0].verdict,
+            seen.oracle_results[0].ending
+        ),
+        (Verdict::Fail, ending_of(&r, 0))
+    );
+}
+
+// A background process the run started is ended, its end recorded, before any
+// oracle reads the workspace: what the evaluator's command found in its copy is
+// what the workspace holds once the process has had every chance to write more,
+// and no process of the run is left running.
+#[test]
+fn a_background_process_the_run_started_is_ended_before_the_oracles_run() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let mut c = command_case(
+        "command/background",
+        vec![command(&[
+            "sh",
+            "-c",
+            "if [ -e ticks ]; then wc -l < ticks; else echo 0; fi",
+        ])],
+    );
+    c.model = calling(&[
+        (
+            "process.start",
+            serde_json::json!({ "argv": ["sh", "-c",
+                "while :; do echo tick >> ticks; sleep 0.01; done"] }),
+        ),
+        // Until it has written, so the end it is given comes while it runs.
+        (
+            "exec",
+            serde_json::json!({ "argv": ["sh", "-c",
+                "while [ ! -s ticks ]; do sleep 0.01; done"], "timeout_ms": 10000 }),
+        ),
+    ]);
+    let r = block_on(lab.run(
+        &c,
+        &writing(&["process.exec", "process.spawn_background"]),
+        &at(TraceVisibility::Full),
+        "background",
+    ))
+    .unwrap();
+    assert_eq!(verdict_of(&r, 0), Verdict::Pass);
+    let seen: u64 = String::from_utf8_lossy(&printed(&lab, &r, 0))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(seen > 0, "it ran before the run ended");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let ticks =
+        std::fs::read_to_string(dir.path().join("runs/background/workspace/ticks")).unwrap();
+    assert_eq!(
+        ticks.lines().count() as u64,
+        seen,
+        "nothing was written after the command's copy was made"
+    );
+    let db = dir.path().join("state.db");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM processes WHERE status = 'RUNNING'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM processes WHERE status = 'CANCELLED'"
+        ),
+        1,
+        "the background process was ended, and its end recorded"
+    );
+}
+
+// A command that leaves a child running, in a session of its own, leaves
+// nothing running once its oracle is decided: its whole sandbox is ended before
+// the runner says how it ended.
+#[test]
+fn a_command_that_leaves_a_child_running_leaves_nothing_running_once_decided() {
+    // A duration no other process on the host sleeps for, to find it by.
+    const MARK: &str = "300127";
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let r = run(
+        &lab,
+        &command_case(
+            "command/child",
+            vec![command(&[
+                "sh",
+                "-c",
+                &format!("setsid sleep {MARK} >/dev/null 2>&1 < /dev/null & exit 0"),
+            ])],
+        ),
+        "child",
+    );
+    assert_eq!(
+        (verdict_of(&r, 0), ending_of(&r, 0)),
+        (Verdict::Pass, Some(CommandEnding::Exited { code: 0 }))
+    );
+    let sleeping = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+        .filter(|cmdline| cmdline == format!("sleep\0{MARK}\0").as_bytes())
+        .count();
+    assert_eq!(sleeping, 0, "the command's child still runs");
 }

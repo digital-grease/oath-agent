@@ -775,6 +775,48 @@ def needs(block):
     return [n.strip() for n in v.strip('[]').split(',') if n.strip()]
 
 
+
+# Each acceptance criterion of the evaluator's command oracle, the tests that
+# hold it, and what each test's body must hold.
+EVC = 'crates/runtime/tests/eval_cases.rs'
+TEV = 'crates/telemetry/src/eval.rs'
+ORACLE_CRITERIA = {
+    1: [(EVC, 'a_command_passes_on_the_exit_it_expects_and_fails_on_another_a_kill_or_its_timeout',
+         ['CommandEnding::Exited { code: 3 }']),
+        (TEV, 'a_commands_ending_decides_its_verdict_and_one_never_run_is_never_a_pass',
+         ['.verdict(0), Verdict::Fail'])],
+    2: [(EVC, 'a_command_runs_in_a_copy_of_its_own_and_changes_nothing_another_oracle_reads',
+         ['hard_gates'])],
+    3: [(EVC, 'a_command_runs_confined_to_its_copy_with_no_network_and_nothing_of_the_hosts', [])],
+    4: [(EVC, 'where_no_sandbox_can_run_a_command_its_verdict_is_undecided_never_a_pass',
+         ['Verdict::Unknown'])],
+    5: [(EVC, 'a_run_with_a_command_oracle_is_hybrid_its_closure_naming_the_evaluators_command',
+         ['Dependency::ProcessExecution', 'Closure::Unpinned'])],
+    6: [(EVC, 'a_command_oracle_is_refused_before_the_run_where_held_out_material_is_kept',
+         ['"nothing ran"'])],
+    7: [(TEV, 'a_command_exit_oracle_is_format_threes_and_refused_when_malformed',
+         ['format 3 added', 'expects an exit below 126']),
+        (EVC, 'a_command_oracle_in_a_case_file_is_format_threes_and_refused_when_malformed', [])],
+    8: [(EVC, 'a_reader_below_full_is_shown_how_a_command_ended_never_what_it_printed',
+         ['CommandEnding::Exited { code: 1 }'])],
+    9: [(EVC, 'a_case_of_an_earlier_format_reads_and_digests_as_it_did',
+         ['r.case_digest, case_digest']),
+        (TEV, 'an_oracle_result_without_a_command_reads_and_is_written_as_it_was',
+         ['read.ending, None'])],
+}
+
+
+@check('command oracle',
+       (EVC, 'fn a_command_oracle_is_refused_before_the_run_where_held_out_material_is_kept()',
+        'fn a_command_oracle_runs_where_held_out_material_is_kept()'),
+       (TEV, '"expects an exit below 126"', '"expects an exit"'))
+def command_oracle(t, problems, ok):
+    before = len(problems)
+    held_criteria(t, problems, 'command oracle', ORACLE_CRITERIA, 9)
+    if len(problems) == before:
+        ok(f"{'command oracle':18} each of its nine criteria held by its "
+           f"{sum(len(v) for v in ORACLE_CRITERIA.values())} tests")
+
 # A release runs the whole CI gate on its tag before anything is built or
 # published, and the gate runs these checks for real, so a failing check stops
 # a release. Every job of the release but the tag's own check and the gate

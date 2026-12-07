@@ -1341,6 +1341,7 @@ fn compare_outcome(
                         candidate: OracleResult {
                             verdict: Verdict::Unknown,
                             evidence: Vec::new(),
+                            ending: None,
                             ..br.clone()
                         },
                     },
@@ -1782,6 +1783,7 @@ mod tests {
                     strength: OracleStrength::Structural,
                     verdict: if failed { Verdict::Fail } else { Verdict::Pass },
                     evidence: Vec::new(),
+                    ending: None,
                 }],
                 critical_context: vec![CriticalContextKey {
                     declared: CriticalContext::Source {

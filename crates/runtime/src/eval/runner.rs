@@ -17,6 +17,21 @@
 //! Runs share the lab's ledger, as sessions share a host's, so an access check
 //! between them is a real check; nothing in a lab is ever pointed at a user's
 //! store.
+//!
+//! # The evaluator's commands
+//!
+//! A case's `COMMAND_EXIT` oracles are decided last, once every other oracle
+//! is, each in a copy of the workspace the run left, made for it alone and
+//! removed once it ends, under the sandbox as an agent's process is: nothing a
+//! command writes reaches another oracle or another command, and nothing of it
+//! reaches the ledger, whose records of the run were exported before it ran.
+//! Every process the run left running is ended before any oracle reads the
+//! workspace, so none changes it as it is read or copied. A copy is made by the
+//! host's walk of a folder a process can write
+//! (`oath_execution::isolation::copy_folder`), and a workspace that walk
+//! refuses, too large or holding an entry it cannot read, fails the command.
+//! Where no sandbox can run one its verdict is undecided; nothing is run
+//! unconfined.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -27,15 +42,16 @@ use oath_core::event::ContentRef;
 use oath_core::event::DomainEvent;
 use oath_core::ids::{IdSource, SeededIds, SystemIds};
 use oath_core::time::Clock;
+use oath_execution::sandbox::SandboxBackend;
 use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore, content_digest};
 use oath_store::{Database, DatabaseConfig, EventStore, EventWriter, SqliteEventStore};
 use oath_telemetry::compare::{attribute, critical_context_verdict, tool_result_key};
 use oath_telemetry::eval::{
-    CaseSet, Closure, CriticalContext, CriticalContextKey, Dependency, DependencyClosure,
-    DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId, EvalRunRecord, EvidenceRef,
-    Fixture, HELD_OUT_READ_CAPABILITY, HardGate, HardGateResult, HarnessVariant, JudgeRequest,
-    ModelFixture, ModelIdentity, Oracle, OracleResult, RecordRef, RunIntent, RunMode, Subsystem,
-    SubsystemReport, SubsystemState, Timing, Verdict,
+    CaseSet, Closure, CommandEnding, CriticalContext, CriticalContextKey, Dependency,
+    DependencyClosure, DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId,
+    EvalRunRecord, EvidenceRef, Fixture, HELD_OUT_READ_CAPABILITY, HardGate, HardGateResult,
+    HarnessVariant, JudgeRequest, ModelFixture, ModelIdentity, Oracle, OracleResult, RecordRef,
+    RunIntent, RunMode, Subsystem, SubsystemReport, SubsystemState, Timing, Verdict,
 };
 use oath_telemetry::trace::{
     Evidence, SourceRecords, TraceAccess, TraceBundle, Unavailability, project,
@@ -63,6 +79,12 @@ pub const SCRIPTED_PERSON: &str = "oath eval: scripted person";
 /// than any case in the corpus asks, and a case past it fails its question
 /// budget rather than hanging.
 pub const PERSON_ROUNDS: usize = 64;
+
+/// What a run's closure says of the evaluator's command.
+pub const EVALUATORS_COMMAND: &str = concat!(
+    "the evaluator's command, run over the host's live system files and toolchain, ",
+    "which nothing pins"
+);
 
 /// How processes a lab runs are isolated.
 ///
@@ -136,6 +158,10 @@ pub struct Lab {
     /// What resolves a live deployment's credential: the host's keyring and
     /// environment unless a caller says otherwise.
     resolver: Option<Arc<dyn oath_inference::credential::CredentialResolver>>,
+    /// The confinement its runs' processes and its evaluator's commands run
+    /// under: bubblewrap, found in a system directory, unless a caller says
+    /// otherwise.
+    sandbox: Option<Arc<dyn SandboxBackend>>,
 }
 
 impl Lab {
@@ -244,7 +270,19 @@ impl Lab {
             embedding: None,
             live: None,
             resolver: None,
+            sandbox: None,
         })
+    }
+
+    /// The same lab, confining its runs' processes and its evaluator's
+    /// commands with `backend`, for a host with another confinement
+    /// mechanism and for tests that need to see what happens where the
+    /// sandbox cannot be built. One backend serves both, so the evaluator's
+    /// command is confined as the agent's processes are.
+    #[must_use]
+    pub fn with_sandbox_backend(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
+        self.sandbox = Some(backend);
+        self
     }
 
     /// The same lab, running live against `models` rather than replaying a
@@ -450,6 +488,19 @@ impl Lab {
                     .to_owned(),
             ));
         }
+        // The rule is about any process a lab runs there, the evaluator's
+        // command among them, so a case whose oracle runs one is refused the
+        // same way, before the run, and no model call is spent on a verdict
+        // that could not be decided.
+        if case.oracles.iter().any(Oracle::runs_a_process)
+            && (case.set == CaseSet::HeldOut || self.exports.holds_held_out()?)
+        {
+            return Err(EvalError::Case(
+                "a COMMAND_EXIT oracle runs the evaluator's command, a process, and no process \
+                 may run where held-out material is kept until a sandbox confines it"
+                    .to_owned(),
+            ));
+        }
         // A run is kept with the case it ran, which the evaluation store
         // indexes; another case under the same id and version is refused
         // here, before anything runs.
@@ -516,7 +567,7 @@ impl Lab {
         let resolver = self.resolver.clone().unwrap_or_else(|| {
             Arc::new(oath_execution::credential::HostCredentialResolver::system())
         });
-        let runtime = InProcessSessionRuntime::with_credential_resolver(
+        let mut runtime = InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.artifacts),
@@ -524,6 +575,9 @@ impl Lab {
             config,
             resolver,
         )?;
+        if let Some(backend) = &self.sandbox {
+            runtime = runtime.with_sandbox_backend(Arc::clone(backend));
+        }
 
         let started_at = self.clock.now();
         // The case's constraints are the initial task's contract terms, agreed
@@ -564,6 +618,14 @@ impl Lab {
             }
         }
         let outcome = outcome.expect("a case has a first prompt");
+        // The run is over: what it left running ends now, each end
+        // recorded, before its records are exported and before any oracle
+        // reads the workspace, so nothing the run started changes what an
+        // oracle reads, or what a command's copy is made from, as it is
+        // read: its background processes, a child's among them, its kernels
+        // and anything else the run's supervisor holds. The runtime is the
+        // run's alone, so this is its host stopping.
+        runtime.shutdown().await;
         let task_id = runtime
             .snapshot(session_id)
             .await?
@@ -874,6 +936,19 @@ impl Lab {
                 },
             });
         }
+        // The evaluator's command is a dependency of the verdicts it decides,
+        // as a judge asked is: named once, from the case, whether it ran or
+        // not, beside the agent's own processes if it ran any. Unpinned until a
+        // pinned backend exists, so a case with one is never sealed.
+        if case.oracles.iter().any(Oracle::runs_a_process) {
+            entries.push(match self.process_isolation {
+                ProcessIsolation::Host => DependencyEntry {
+                    dependency: Dependency::ProcessExecution,
+                    closure: Closure::Unpinned,
+                    basis: EVALUATORS_COMMAND.to_owned(),
+                },
+            });
+        }
         // A judge asked is a dependency of the verdict, pinned or not as the
         // judge is.
         if let Some(judge) = &self.judge
@@ -1046,15 +1121,159 @@ impl Lab {
                     ),
                     _ => (Verdict::Unknown, Vec::new()),
                 },
+                // Decided below, once every other oracle is.
+                Oracle::CommandExit { .. } => (Verdict::Unknown, Vec::new()),
             };
             out.push(OracleResult {
                 oracle: oracle.clone(),
                 strength: oracle.strength(),
                 verdict,
                 evidence,
+                ending: None,
             });
         }
+        // Each command last, in order, in a copy of its own: what one writes
+        // reaches no other oracle and no other command.
+        for (index, result) in out.iter_mut().enumerate() {
+            let Oracle::CommandExit {
+                command,
+                exit_code,
+                timeout_seconds,
+            } = &result.oracle
+            else {
+                continue;
+            };
+            let (ending, evidence) = self
+                .command_exit(workspace, index, command, *timeout_seconds)
+                .await?;
+            result.verdict = ending.verdict(*exit_code);
+            result.evidence = evidence;
+            result.ending = Some(ending);
+        }
         Ok(out)
+    }
+
+    /// Run the evaluator's `command` over a copy of `workspace` made for it
+    /// alone, beside it, under this lab's sandbox, and say how it ended,
+    /// with the end of what it printed kept as artifacts a reader at `FULL`
+    /// can open. The copy is removed once the command has ended. Where the copy
+    /// cannot be made nothing runs, and the run fails it ([`uncopyable`]);
+    /// where no sandbox can be built over it nothing runs, and the verdict is
+    /// undecided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Store`] when what it printed cannot be kept, and
+    /// [`EvalError::Io`] when the host's storage refuses the copy.
+    async fn command_exit(
+        &self,
+        workspace: &Path,
+        index: usize,
+        command: &[String],
+        timeout_seconds: u64,
+    ) -> Result<(CommandEnding, Vec<EvidenceRef>), EvalError> {
+        use oath_execution::sandbox::unrecorded::{
+            self, Unrecorded, UnrecordedEnd, UnrecordedError,
+        };
+        // Refused by the case's validation before anything ran.
+        let Some((program, args)) = command.split_first() else {
+            return Err(EvalError::Case(
+                "a command-exit oracle names a program to run".to_owned(),
+            ));
+        };
+        let line = oath_core::process::CommandLine {
+            program: program.clone(),
+            args: args.to_vec(),
+        };
+        let copy = workspace.with_file_name(format!("command-{index}"));
+        if copy.exists() {
+            return Err(EvalError::Case(format!(
+                "{} is there already, and a command's copy is made for it alone",
+                copy.display()
+            )));
+        }
+        // The host's walk of a folder a process can write, through handles,
+        // never following a link and never waiting on a FIFO, within the
+        // host's bounds: what it copies is
+        // `oath_execution::isolation::copy_folder`'s.
+        if let Err(error) = oath_execution::isolation::copy_folder(workspace, &copy) {
+            remove_copy(&copy);
+            return uncopyable(&copy, error).map(|ending| (ending, Vec::new()));
+        }
+        let backend = self.sandbox.clone().unwrap_or_else(|| {
+            Arc::new(oath_execution::sandbox::BubblewrapBackend::locate())
+                as Arc<dyn SandboxBackend>
+        });
+        // What the lab's runtime's supervisor is told of Landlock: what the
+        // kernel offers, and no step to apply it with.
+        let landlock = oath_execution::sandbox::landlock::Landlock::new(
+            oath_execution::sandbox::landlock::probe(),
+            None,
+        );
+        let ran = unrecorded::run(
+            &backend,
+            Unrecorded {
+                folder: &copy,
+                command: &line,
+                timeout: std::time::Duration::from_secs(timeout_seconds),
+                landlock: &landlock,
+            },
+        )
+        .await;
+        remove_copy(&copy);
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(UnrecordedError::Refused(refusal)) => {
+                tracing::warn!(detail = %refusal.detail, "the evaluator's command was not run");
+                return Ok((
+                    CommandEnding::NotRun {
+                        reason: refusal.reason,
+                    },
+                    Vec::new(),
+                ));
+            }
+            Err(UnrecordedError::Lost(detail)) => {
+                tracing::warn!(%detail, "the evaluator's command's end could not be told");
+                return Ok((CommandEnding::Lost, Vec::new()));
+            }
+        };
+        let ending = match ran.end {
+            UnrecordedEnd::Exited(code) => CommandEnding::Exited { code },
+            UnrecordedEnd::Signalled => CommandEnding::Signalled {
+                limit: ran.limit_reached,
+            },
+            UnrecordedEnd::TimedOut => CommandEnding::TimedOut,
+        };
+        let mut evidence = Vec::new();
+        for (tail, kind) in [
+            (
+                &ran.stdout,
+                oath_core::artifact::ArtifactKind::ProcessStdout,
+            ),
+            (
+                &ran.stderr,
+                oath_core::artifact::ArtifactKind::ProcessStderr,
+            ),
+        ] {
+            if tail.produced == 0 {
+                continue;
+            }
+            // Pinned: the run's record is what names it, and nothing in the
+            // ledger does, so nothing collects it while the lab is kept.
+            let kept = self.artifacts.put(
+                &tail.bytes,
+                oath_store::artifact::PutRequest::new(kind, "text/plain")
+                    .retention(oath_core::sensitivity::RetentionClass::Pinned),
+            )?;
+            evidence.push(EvidenceRef {
+                event_id: None,
+                record: RecordRef::Artifact {
+                    artifact_id: kept.id,
+                    digest: Some(kept.digest.to_string()),
+                },
+            });
+        }
+        Ok((ending, evidence))
     }
 
     /// Evaluated from the unfiltered records and the workspace, never from a
@@ -1362,6 +1581,56 @@ fn is_plain_relative(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// How a command ends whose workspace copy `error` refused: past the host's
+/// bounds, or at an entry the host could not read or copy, the run left a
+/// workspace its command cannot be run over, a failure of the run's; the host's
+/// own storage refusing the copy, full or read-only, is the host's failure, and
+/// no verdict at all.
+///
+/// # Errors
+///
+/// Returns [`EvalError::Io`] for the host's storage.
+fn uncopyable(copy: &Path, error: std::io::Error) -> Result<CommandEnding, EvalError> {
+    use oath_telemetry::eval::UncopyableWorkspace;
+    if oath_execution::isolation::walk::TooLarge::of(&error).is_some() {
+        return Ok(CommandEnding::WorkspaceUncopyable {
+            reason: UncopyableWorkspace::TooLarge,
+        });
+    }
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::QuotaExceeded
+            | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return Err(EvalError::Io {
+            path: copy.display().to_string(),
+            source: error,
+        });
+    }
+    tracing::info!(%error, "a run's workspace could not be copied for its command");
+    Ok(CommandEnding::WorkspaceUncopyable {
+        reason: UncopyableWorkspace::UnreadableEntry,
+    })
+}
+
+/// Remove a command's copy once it has ended, a tree the command made
+/// read-only included, made writable through the host's own handle walk,
+/// which follows no link out of it. A copy that cannot be removed is left,
+/// said: it is the lab's, and nothing reads it again.
+fn remove_copy(copy: &Path) {
+    if copy.exists() {
+        let _ = oath_execution::isolation::make_removable(copy);
+    }
+    match std::fs::remove_dir_all(copy) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(%error, "a command's copy of a run's workspace could not be removed");
+        }
+    }
+}
+
 fn read_workspace(workspace: &Path, relative: &str) -> Result<Option<String>, EvalError> {
     if !is_plain_relative(Path::new(relative)) {
         return Err(EvalError::Case(format!(
@@ -1376,5 +1645,54 @@ fn read_workspace(workspace: &Path, relative: &str) -> Result<Option<String>, Ev
             path: path.display().to_string(),
             source: e,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oath_execution::isolation::walk::{Partial, TooLarge};
+    use oath_telemetry::eval::UncopyableWorkspace;
+
+    // A workspace copy refused past the host's bounds, or at an entry the host
+    // cannot read, is the run's failure, decided `FAIL`, never the host's
+    // sandbox's undecided; the host's own storage refusing it is the host's
+    // failure, and no verdict at all.
+    #[test]
+    fn a_copy_refused_for_the_workspaces_content_fails_its_command_and_the_hosts_storage_is_no_verdict()
+     {
+        let copy = Path::new("command-0");
+        for (refused, reason) in [
+            (
+                TooLarge(Partial::Bytes(4 << 30)).into_io(),
+                UncopyableWorkspace::TooLarge,
+            ),
+            (
+                TooLarge(Partial::Entries(200_000)).into_io(),
+                UncopyableWorkspace::TooLarge,
+            ),
+            (
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked: denied"),
+                UncopyableWorkspace::UnreadableEntry,
+            ),
+            (
+                std::io::Error::from(std::io::ErrorKind::InvalidFilename),
+                UncopyableWorkspace::UnreadableEntry,
+            ),
+        ] {
+            let ending = uncopyable(copy, refused).unwrap();
+            assert_eq!(ending, CommandEnding::WorkspaceUncopyable { reason });
+            assert_eq!(ending.verdict(0), Verdict::Fail);
+        }
+        for host in [
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::QuotaExceeded,
+            std::io::ErrorKind::ReadOnlyFilesystem,
+        ] {
+            assert!(matches!(
+                uncopyable(copy, std::io::Error::from(host)),
+                Err(EvalError::Io { .. })
+            ));
+        }
     }
 }

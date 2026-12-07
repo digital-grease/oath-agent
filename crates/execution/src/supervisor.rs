@@ -2032,7 +2032,7 @@ fn take_captured(capture: &SharedCapture) -> (Vec<u8>, u64) {
 /// for at most `bound` ([`STOPPED_DRAIN`]): until both reach their ends, which
 /// they do at once once nothing in the sandbox is left to write, or the bound
 /// passes, whichever is first. What was read either way is in the captures.
-async fn drain_stopped(
+pub(crate) async fn drain_stopped(
     reading: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     bound: Duration,
 ) {

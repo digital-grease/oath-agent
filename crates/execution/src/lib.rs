@@ -55,7 +55,9 @@
 //!   MiB of `memory.min`, every sandboxed process's `oom_score_adj` raised to [`sandbox::OOM_SCORE_ADJ`] by the trampoline,
 //!   recovery's walk reading the shared child; the filter's program and a process's secrets mapped onto the launcher's
 //!   descriptors 3 and 4 by `command-fds`, since a non-dumpable host's `/proc` is closed to its children; and every launch
-//!   forked from one long-lived thread, so `--die-with-parent` never ends a sandbox with the thread that asked for it;
+//!   forked from one long-lived thread, so `--die-with-parent` never ends a sandbox with the thread that asked for it; and
+//!   since the command oracle [`sandbox::unrecorded`] runs a command the host runs for itself, an evaluation's check over a
+//!   copy of a run's workspace, confined as an agent's command is and recording nothing;
 //! * [`secret_paths`]: secret paths, a protected class for reading, the built-in list, what policy files add and exempt, the
 //!   matcher in any case and in an 8.3 short form, the judge a walk applies, and a `.git/config`'s credentials found and
 //!   removed, any repository's configuration holding one a secret path to the file tools; `workspace.secret_path_read` is
