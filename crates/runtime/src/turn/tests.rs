@@ -1,6 +1,10 @@
 //! `turn`'s own unit tests, moved from its file whole (a mechanical move, no
 //! test changed).
 
+use super::python_result::{
+    JOINED_BYTES, JOINED_MORE_BYTES, PYTHON_FAILED_CALL_LINE_BYTES, PYTHON_FAILED_CALLS_BYTES,
+    PYTHON_RESULT_BYTES,
+};
 use super::*;
 
 // A file read's observation is the largest a tool records, as large as
