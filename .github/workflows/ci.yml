@@ -91,13 +91,15 @@ jobs:
           python3 scripts/third_party_notices.py --check
 
       # The design suite in docs/ is kept out of the repository, so the check
-      # runs wherever it is present and is skipped here when it is not.
+      # runs wherever it is present. Without it the step says the check did
+      # not run, as a warning and in the job's summary, and ends green.
       - name: Specification conformance
         run: |
           if [ -d docs ]; then
             python3 docs/tools/check_specification_conformance.py
           else
-            echo "docs/ is not in this checkout; skipping the conformance check"
+            echo "::warning::specification conformance did not run: docs/ is absent from this checkout"
+            echo "Specification conformance: NOT RUN, docs/ is absent from this checkout." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Lint
