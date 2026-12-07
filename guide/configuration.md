@@ -87,7 +87,7 @@ Yours and the system's, never a project's. Every key is optional.
 | `[notify] bell` | `false` | ring the terminal's bell when a question arrives and when the session's main turn ends, never a child agent's ([The shell](shell.md)) |
 | `[notify] command` | none | a program the daemon runs for each question and each end of a turn of the session's main agent, given `waiting` or `finished`, the session's short id and one line |
 | `[turn] max_model_calls`, `max_tool_calls` | none | the most model calls, and tool calls, one turn makes before it stops, 1 to 1,000,000; without them a turn has no limit on either. A child agent's share is carved from what is left |
-| `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000 |
+| `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000. Halfway there, oath tells the model so, once, so it can change course before it is stopped |
 | `[turn] max_running_minutes` | none | the most minutes one turn runs before it stops, 1 to 10,080: time it works, never time it waits on you, a sign-in, a process or a pause. Checked before each call, so a turn ends the call it is in |
 | `[turn.unattended] max_running_minutes` | `60` | as `[turn]`'s, for a turn nobody is known to watch; a lower `[turn]` value bounds it too |
 | `[turn.unattended] max_model_calls`, `max_tool_calls` | `16`, `64` | the most model calls, and tool calls, a turn nobody is known to watch makes before it stops: one `oath session prompt` or `oath session resume` starts. A lower `[turn]` limit bounds it too |

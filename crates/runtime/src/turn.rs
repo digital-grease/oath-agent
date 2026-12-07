@@ -508,6 +508,10 @@ struct TurnProgress {
     /// What the turn's answers that could not be taken came to, cut off or
     /// empty.
     answers: Answers,
+    /// The host's note that the turn has gone half its no-progress bound
+    /// without progress, for the next call alone: appended after everything
+    /// else, as an answer's note is, and taken when shown.
+    reassess: Option<Box<FragmentSource>>,
     /// This span's restore point, being taken or taken, for a root turn of
     /// a host that takes them: the gate every operation of the span waits on,
     /// and what the span's end closes.
@@ -531,6 +535,19 @@ pub const CUT_OFF_OBSERVATION: &str = "Your last answer was cut off at the outpu
 /// The host's words to a model whose last answer was empty exactly.
 pub const EMPTY_OBSERVATION: &str = "Your last answer was empty: no text and no tool calls. \
      Answer the person, or say why you cannot.";
+
+/// The host's words to a model whose turn has gone `stalled` iterations
+/// without progress, half its bound of `limit`: what progress is here, where
+/// the turn stops, and the ways on. Never "try harder" or "a different model":
+/// a stuck agent is not rerouted.
+#[must_use]
+pub fn reassess_observation(stalled: u32, limit: u32) -> String {
+    format!(
+        "No progress for {stalled} iterations: no call returned anything new and the task \
+         state has not changed. At {limit} the turn stops. Reassess before going on: say \
+         what is in the way, try another approach, or end the turn and say why."
+    )
+}
 
 /// A turn's answers that could not be taken.
 #[derive(Debug, Default)]
@@ -794,6 +811,7 @@ impl TurnRunner<'_> {
             reasoning: Vec::new(),
             instructions: None,
             answers: Answers::default(),
+            reassess: None,
             span,
         };
         progress.output_contract = self.output_contract(handle, &progress.task)?;
@@ -1759,6 +1777,7 @@ impl TurnRunner<'_> {
             reasoning: Vec::new(),
             instructions: None,
             answers: Answers::default(),
+            reassess: None,
             span,
         };
         progress.output_contract = self.output_contract(handle, &progress.task)?;
@@ -2231,6 +2250,11 @@ impl TurnRunner<'_> {
             // everything else gathered, so the cached prefix is kept.
             if let Some(note) = &progress.answers.note {
                 observations.push(FragmentSource::clone(note));
+            }
+            // Halfway to the no-progress bound, the host's note, after the
+            // rest for the same reason, once.
+            if let Some(note) = progress.reassess.take() {
+                observations.push(*note);
             }
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
@@ -3261,6 +3285,20 @@ impl TurnRunner<'_> {
             budget
                 .record_progress(acted.made_progress)
                 .map_err(StopReason::Budget)?;
+            // Half the no-progress bound gone without progress: the next
+            // call is told so, once, so the model reassesses before the
+            // bound stops the turn.
+            if !acted.made_progress && budget.reassess_due() {
+                let stalled = budget.spend().no_progress_iterations;
+                let limit = budget
+                    .limits()
+                    .max_no_progress_iterations
+                    .unwrap_or(stalled);
+                progress.reassess = Some(Box::new(situation::answer_note(
+                    "host.no_progress",
+                    &reassess_observation(stalled, limit),
+                )));
+            }
         }
     }
 

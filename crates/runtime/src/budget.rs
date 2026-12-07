@@ -665,12 +665,67 @@ impl TurnBudget {
         }
         Ok(())
     }
+
+    /// Whether the iteration just recorded without progress is the one at
+    /// half the no-progress bound, where the host tells the model to
+    /// reassess before the bound stops the turn. True once in a run of
+    /// iterations without progress, since progress starts the count again;
+    /// never for a bound of one, which leaves no half to say it at, nor for a
+    /// turn with no bound.
+    ///
+    /// **Provisional**: half the bound leaves the model the other half to
+    /// change course in; the bound itself stays eight until live runs show
+    /// where it stops too early or too late.
+    #[must_use]
+    pub fn reassess_due(&self) -> bool {
+        let Some(limit) = self.limits.max_no_progress_iterations else {
+            return false;
+        };
+        let half = limit / 2;
+        half >= 1 && self.spend.no_progress_iterations == half
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use oath_core::inference::Usage;
+
+    // The host's note comes once, at half the no-progress bound, for a watched
+    // turn and an unattended one alike, evaluation's among them; progress
+    // starts the count, and the note with it, again.
+    #[test]
+    fn a_turn_is_told_to_reassess_once_at_half_its_no_progress_bound() {
+        for limits in [TurnLimits::default(), TurnLimits::unattended()] {
+            let mut budget = TurnBudget::new(limits);
+            let mut due = Vec::new();
+            for iteration in 1..NO_PROGRESS_ITERATIONS {
+                budget.record_progress(false).unwrap();
+                if budget.reassess_due() {
+                    due.push(iteration);
+                }
+            }
+            assert_eq!(due, vec![NO_PROGRESS_ITERATIONS / 2]);
+            budget.record_progress(true).unwrap();
+            assert!(!budget.reassess_due(), "progress is not a stall");
+            for _ in 0..NO_PROGRESS_ITERATIONS / 2 {
+                budget.record_progress(false).unwrap();
+            }
+            assert!(budget.reassess_due(), "a new run of stalls is told again");
+        }
+        let bounded = |limit| {
+            let mut budget = TurnBudget::new(TurnLimits {
+                max_no_progress_iterations: limit,
+                ..TurnLimits::default()
+            });
+            (0..4)
+                .filter(|_| budget.record_progress(false).is_ok() && budget.reassess_due())
+                .count()
+        };
+        assert_eq!(bounded(Some(1)), 0, "a bound of one has no half");
+        assert_eq!(bounded(Some(2)), 1);
+        assert_eq!(bounded(None), 0, "a turn with no bound is never told");
+    }
 
     #[test]
     fn a_model_call_limit_stops_the_next_call_not_the_last_one() {

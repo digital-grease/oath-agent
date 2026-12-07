@@ -1783,6 +1783,53 @@ fn repeating_the_same_call_without_progress_stops() {
     );
 }
 
+// Halfway to the no-progress bound the host tells the model so, in the next
+// call and that call alone, before the bound stops the turn; progress starts
+// the count, and the note with it, again.
+#[test]
+fn a_turn_without_progress_is_told_to_reassess_once_at_half_its_bound() {
+    let search = |i: usize, query: &str| {
+        tool(
+            &i.to_string(),
+            "inspect.search",
+            serde_json::json!({ "query": query }),
+        )
+    };
+    // Six searches for one thing, the first new and five not; then another
+    // thing, new, and the same search again until the bound stops it.
+    let mut turns: Vec<serde_json::Value> = (0..6).map(|i| search(i, "add")).collect();
+    turns.extend((6..30).map(|i| search(i, "sub")));
+    let h = Harness::configured(
+        &script(&turns),
+        vec!["filesystem.read"],
+        TurnLimits::default(),
+    );
+    let session = open(&h, "spin");
+    let outcome = run(&h, session, "search repeatedly");
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted);
+
+    // The first search is progress and so is the seventh; the fourth that
+    // changed nothing after each is half the bound of eight, so the sixth
+    // call and the twelfth carry the note, and no other; the fifteenth, the
+    // eighth search in a row that changed nothing, is the last.
+    let half = oath_runtime::budget::NO_PROGRESS_ITERATIONS / 2;
+    assert_eq!(half, 4);
+    assert_eq!(outcome.model_calls, 15);
+    let noted: Vec<usize> = compiled_sources(&h, outcome.turn_id)
+        .iter()
+        .enumerate()
+        .filter(|(_, sources)| sources.iter().any(|s| s == "host.no_progress"))
+        .map(|(call, _)| call + 1)
+        .collect();
+    assert_eq!(noted, vec![6, 12]);
+    assert!(
+        oath_runtime::turn::reassess_observation(4, 8)
+            .starts_with("No progress for 4 iterations: no call returned anything new"),
+        "the note says what progress is here"
+    );
+    assert!(oath_runtime::turn::reassess_observation(4, 8).contains("At 8 the turn stops"));
+}
+
 #[test]
 fn a_task_update_that_changes_nothing_is_not_progress() {
     // "No task-state delta across N iterations": a proposal the host validates
