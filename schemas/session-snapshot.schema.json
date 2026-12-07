@@ -44,6 +44,17 @@
         }
       ]
     },
+    "turn_allocation": {
+      "description": "The allocation the session's latest root turn was admitted with, and\nwhat it has spent of it; absent for a turn recorded before allocations\nwere, and from a snapshot of a build before them.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TurnAllocationSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "usage": {
       "description": "Token and cost totals.",
       "$ref": "#/$defs/UsageSummary"
@@ -695,6 +706,92 @@
           "description": "The host can no longer confirm what it is doing. Not the same as failed:\nnothing is known, so nothing may be assumed.",
           "type": "string",
           "const": "LOST"
+        }
+      ]
+    },
+    "TurnAllocationSummary": {
+      "description": "A root turn's allocation and what it has spent of it, as a snapshot says\nit: each limit absent where the allocation sets none.",
+      "type": "object",
+      "properties": {
+        "turn_id": {
+          "description": "The turn.",
+          "$ref": "#/$defs/TurnId"
+        },
+        "intent": {
+          "description": "Whether a person watches it, as it was admitted.",
+          "$ref": "#/$defs/TurnIntent"
+        },
+        "current": {
+          "description": "Whether it is the session's current turn, running or waiting.",
+          "type": "boolean"
+        },
+        "max_model_calls": {
+          "description": "The most model calls it may make.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model_calls": {
+          "description": "The model calls it and its children have made.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_tool_calls": {
+          "description": "The most tool calls it may make.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tool_calls": {
+          "description": "The tool calls it and its children have made.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_running_seconds": {
+          "description": "The most seconds it may run, waiting not counted.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "running_seconds": {
+          "description": "The seconds it has run.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "turn_id",
+        "intent",
+        "current",
+        "model_calls",
+        "tool_calls",
+        "running_seconds"
+      ]
+    },
+    "TurnIntent": {
+      "description": "Whether a person watches the turn a request starts, as the wire\ndescribes it: turn intents, a deliberate copy, for the reason given on\n[`SessionState`].",
+      "oneOf": [
+        {
+          "description": "A person watches it from the client that sent the request.",
+          "type": "string",
+          "const": "INTERACTIVE"
+        },
+        {
+          "description": "No person is known to watch it.",
+          "type": "string",
+          "const": "UNATTENDED"
         }
       ]
     },

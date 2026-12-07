@@ -136,6 +136,7 @@ pub fn build(
         active_tasks,
         agents,
         current_turn_id,
+        turn_allocation: turn_allocation(db, events, &session, current_turn_id)?,
         usage: usage_for(events, session_id)?,
         pending_approvals: oath_store::repository::approval::list_pending_for_session(
             &reader, session_id,
@@ -455,7 +456,54 @@ const BATCH: u32 = 512;
 /// Read from the ledger rather than from `inference_invocations`, because the
 /// ledger is what makes authoritative and because an invocation row is reached
 /// from a session only through its context manifest. The numbers are the ones
-/// the provider reported or the host estimated; this only adds them up.
+/// the provider reported or the host estimated; this only adds them up. The
+/// allocation the session's latest root turn was admitted with, and what it and
+/// its children have spent of it; none for a turn recorded before allocations
+/// were.
+fn turn_allocation(
+    db: &Arc<Database>,
+    events: &dyn EventStore,
+    session: &oath_core::session::Session,
+    current: Option<oath_core::ids::TurnId>,
+) -> DaemonResult<Option<oath_protocol::dto::TurnAllocationSummary>> {
+    let Some(root) = session.root_agent_id else {
+        return Ok(None);
+    };
+    let reader = db.reader()?;
+    let Some(turn) = session_repo::list_turns(&reader, session.id)?
+        .into_iter()
+        .rev()
+        .find(|turn| turn.agent_id.is_none_or(|agent| agent == root))
+    else {
+        return Ok(None);
+    };
+    let (Some(intent), Some(budget_id)) = (turn.intent, turn.budget_id) else {
+        return Ok(None);
+    };
+    let Some(allocation) = oath_store::repository::budget::get(&reader, budget_id)? else {
+        return Ok(None);
+    };
+    drop(reader);
+    let all = events.read(&EventQuery::for_session(session.id))?;
+    let spent = oath_runtime::agents::turn_spend(db, &all, root, turn.id)?;
+    let ran = oath_runtime::agents::root_running_ms(
+        all.iter(),
+        turn.id,
+        oath_core::time::Clock::now(&oath_core::time::SystemClock),
+    );
+    Ok(Some(oath_protocol::dto::TurnAllocationSummary {
+        turn_id: turn.id,
+        intent: intent.into(),
+        current: current == Some(turn.id),
+        max_model_calls: allocation.limits.max_calls,
+        model_calls: spent.model_calls,
+        max_tool_calls: allocation.limits.max_tool_calls,
+        tool_calls: spent.tool_calls,
+        max_running_seconds: allocation.limits.max_wall_time_ms.map(|ms| ms / 1000),
+        running_seconds: ran / 1000,
+    }))
+}
+
 fn usage_for(events: &dyn EventStore, session_id: SessionId) -> DaemonResult<UsageSummary> {
     let mut usage = UsageSummary::default();
     let mut after: Option<GlobalSeq> = None;

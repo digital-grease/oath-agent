@@ -1333,9 +1333,39 @@ async fn a_prompt_declaring_nothing_is_unattended_and_an_interactive_one_is_not(
         }))
     };
     send(None).await.expect("the unattended prompt");
+    // The snapshot says what the turn was admitted with and spent.
+    let unattended = attach(&client, session_id, None)
+        .await
+        .snapshot
+        .turn_allocation
+        .expect("its allocation");
+    assert_eq!(
+        unattended.intent,
+        oath_protocol::dto::TurnIntent::Unattended
+    );
+    assert_eq!(
+        (unattended.model_calls, unattended.max_model_calls),
+        (16, Some(16))
+    );
+    assert_eq!(unattended.max_tool_calls, Some(64));
+    assert!(!unattended.current, "it has ended");
     send(Some(oath_protocol::dto::TurnIntent::Interactive))
         .await
         .expect("the interactive prompt");
+    let interactive = attach(&client, session_id, None)
+        .await
+        .snapshot
+        .turn_allocation
+        .expect("its allocation");
+    assert_eq!(
+        interactive.intent,
+        oath_protocol::dto::TurnIntent::Interactive
+    );
+    assert_eq!(
+        interactive.max_model_calls, None,
+        "a watched turn's, no call limit"
+    );
+    assert!(interactive.model_calls > 16);
 
     let db = common::database(&harness);
     let turns =

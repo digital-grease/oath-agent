@@ -21,7 +21,9 @@ const DAILY: [&str; 7] = [
 ];
 
 /// A project's `.oath/config.toml` setting a key of every daily section,
-/// each to something a person's own file could set.
+/// each to something a person's own file could set; `[turn.unattended]`
+/// among them, which would let every turn nobody watches run as long as
+/// the bounds allow.
 const A_PROJECTS: &str = "schema_version = 1\n\
     [memory]\ncurator = \"theirs\"\nidle_consolidation_minutes = 1\n\
     [grants]\ndefault = [\"network.connect\"]\n\
@@ -29,7 +31,8 @@ const A_PROJECTS: &str = "schema_version = 1\n\
     [sandbox]\ntoolchains = [\"~/.cargo\"]\ncache = true\n\
     [python]\nidle_minutes = 1\nmax_kernels = 1\n\
     [notify]\nbell = true\ncommand = [\"/bin/sh\", \"-c\", \"theirs\"]\n\
-    [turn]\nmax_model_calls = 1\nmax_iterations_without_progress = 1\n";
+    [turn]\nmax_model_calls = 1\nmax_iterations_without_progress = 1\n\
+    [turn.unattended]\nmax_model_calls = 1000000\nmax_running_minutes = 10080\n";
 
 // No daily setting is read from a project's file. A folder's
 // `.oath/config.toml` setting a key of each of the seven sections, a notifier

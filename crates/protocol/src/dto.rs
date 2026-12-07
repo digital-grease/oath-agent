@@ -926,6 +926,33 @@ impl UsageSummary {
     }
 }
 
+/// A root turn's allocation and what it has spent of it, as a snapshot says
+/// it: each limit absent where the allocation sets none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TurnAllocationSummary {
+    /// The turn.
+    pub turn_id: TurnId,
+    /// Whether a person watches it, as it was admitted.
+    pub intent: TurnIntent,
+    /// Whether it is the session's current turn, running or waiting.
+    pub current: bool,
+    /// The most model calls it may make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_calls: Option<u64>,
+    /// The model calls it and its children have made.
+    pub model_calls: u64,
+    /// The most tool calls it may make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<u64>,
+    /// The tool calls it and its children have made.
+    pub tool_calls: u64,
+    /// The most seconds it may run, waiting not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_running_seconds: Option<u64>,
+    /// The seconds it has run.
+    pub running_seconds: u64,
+}
+
 /// What a client receives when it attaches.
 ///
 /// Attaching returns a coherent snapshot, replay of events after the client's
@@ -947,6 +974,11 @@ pub struct SessionSnapshot {
     pub agents: Vec<AgentSummary>,
     /// Turn currently running, if any.
     pub current_turn_id: Option<TurnId>,
+    /// The allocation the session's latest root turn was admitted with, and
+    /// what it has spent of it; absent for a turn recorded before allocations
+    /// were, and from a snapshot of a build before them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_allocation: Option<TurnAllocationSummary>,
     /// Token and cost totals.
     pub usage: UsageSummary,
     /// The session's questions still waiting for an answer, oldest first: what
@@ -2980,6 +3012,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_allocation: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
@@ -3017,6 +3050,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_allocation: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
@@ -3408,6 +3442,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_allocation: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
@@ -3447,6 +3482,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_allocation: None,
             usage: UsageSummary::default(),
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),

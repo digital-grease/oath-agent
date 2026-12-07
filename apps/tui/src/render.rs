@@ -1425,6 +1425,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_allocation: None,
             usage: oath_protocol::dto::UsageSummary::default(),
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
@@ -1694,6 +1695,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_allocation: None,
             usage: oath_protocol::dto::UsageSummary::default(),
             pending_approvals: vec![oath_protocol::dto::PendingApproval {
                 approval_id: oath_core::ids::ApprovalRequestId::generate(),
@@ -2405,6 +2407,7 @@ mod tests {
             active_tasks: Vec::new(),
             agents: Vec::new(),
             current_turn_id: None,
+            turn_allocation: None,
             usage: oath_protocol::dto::UsageSummary::default(),
             pending_approvals: pending,
             pending_memory_questions: Vec::new(),

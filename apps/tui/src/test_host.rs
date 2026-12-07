@@ -38,6 +38,7 @@ pub(crate) fn snapshot() -> SessionSnapshot {
         active_tasks: Vec::new(),
         agents: Vec::new(),
         current_turn_id: None,
+        turn_allocation: None,
         usage: oath_protocol::dto::UsageSummary::default(),
         pending_approvals: Vec::new(),
         pending_memory_questions: Vec::new(),

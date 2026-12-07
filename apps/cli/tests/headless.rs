@@ -1073,6 +1073,16 @@ fn a_detached_prompt_through_a_daemon_runs_within_turn_unattended() {
         "{}",
         ending.detail
     );
+    // `oath session show` says what it was admitted with and spent.
+    let shown = lab.oath(Some(&socket), &["session", "show", &session]);
+    assert!(shown.status.success(), "{}", said(&shown));
+    assert!(
+        said(&shown).contains(
+            "limits    unattended latest turn, 16 of 16 model calls, 16 of 64 tool calls"
+        ),
+        "{}",
+        said(&shown)
+    );
 }
 
 // The same, `oath session prompt` waiting for its turn through a daemon:

@@ -38,6 +38,7 @@ pub(super) fn snapshot(running: bool) -> oath_protocol::dto::SessionSnapshot {
         active_tasks: Vec::new(),
         agents: Vec::new(),
         current_turn_id: running.then(oath_core::ids::TurnId::generate),
+        turn_allocation: None,
         usage: oath_protocol::dto::UsageSummary::default(),
         pending_approvals: Vec::new(),
         pending_memory_questions: Vec::new(),

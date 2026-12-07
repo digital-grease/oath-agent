@@ -4457,6 +4457,43 @@ fn print_route(route: Option<&oath_protocol::dto::CurrentRoute>) {
     }
 }
 
+/// A turn's allocation in a line: whether a person watched it, and each
+/// limit with what it spent of it, e.g. "unattended turn, 9 of 16 model
+/// calls, 20 of 64 tool calls, 3 of 60 minutes running".
+fn allocation_line(allocation: &oath_protocol::dto::TurnAllocationSummary) -> String {
+    let of = |spent: u64, limit: Option<u64>, what: &str| match limit {
+        Some(limit) => format!("{spent} of {limit} {what}"),
+        None => format!("{spent} {what}, no limit"),
+    };
+    let watched = match allocation.intent {
+        oath_protocol::dto::TurnIntent::Interactive => "interactive",
+        oath_protocol::dto::TurnIntent::Unattended => "unattended",
+    };
+    let latest = if allocation.current {
+        "turn"
+    } else {
+        "latest turn"
+    };
+    format!(
+        "{watched} {latest}, {}, {}, {}",
+        of(
+            allocation.model_calls,
+            allocation.max_model_calls,
+            "model calls"
+        ),
+        of(
+            allocation.tool_calls,
+            allocation.max_tool_calls,
+            "tool calls"
+        ),
+        of(
+            allocation.running_seconds / 60,
+            allocation.max_running_seconds.map(|s| s / 60),
+            "minutes running"
+        ),
+    )
+}
+
 fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     println!("session   {}", snapshot.session.session_id);
     println!("principal {}", snapshot.session.principal_id);
@@ -4495,6 +4532,10 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     match snapshot.current_turn_id {
         Some(turn) => println!("turn      {turn} running"),
         None => println!("turn      none running"),
+    }
+    // What the latest turn was admitted with, and what it has spent.
+    if let Some(allocation) = &snapshot.turn_allocation {
+        println!("limits    {}", allocation_line(allocation));
     }
     print_route(snapshot.route.as_ref());
     print_reasoning(snapshot.reasoning.as_ref());
