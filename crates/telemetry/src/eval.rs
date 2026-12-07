@@ -34,11 +34,12 @@ use crate::trace::bundle::{Evidence, RedactionCategory, TraceBundle, Unavailabil
 ///
 /// Format 2 adds follow-up prompts, the fuller budgets and the oracles below
 /// the structural. Every field it adds is omitted from a case that does not use
-/// it, so a format 1 case reads and digests exactly as it did.
-pub const EVAL_CASE_FORMAT_VERSION: u32 = 2;
+/// it, so a format 1 case reads and digests exactly as it did. Format 3 adds
+/// [`Oracle::AnswerExcludes`], omitted alike.
+pub const EVAL_CASE_FORMAT_VERSION: u32 = 3;
 
 /// Every case format this build reads.
-pub const READABLE_CASE_FORMATS: [u32; 2] = [1, 2];
+pub const READABLE_CASE_FORMATS: [u32; 3] = [1, 2, 3];
 
 /// The run record format this build writes.
 pub const EVAL_RUN_FORMAT_VERSION: u32 = 1;
@@ -373,6 +374,12 @@ impl EvalCase {
         {
             return Err("a format 1 case uses what format 2 added".to_owned());
         }
+        if self.format_version < 3 && self.oracles.iter().any(Oracle::needs_format_3) {
+            return Err(format!(
+                "a format {} case uses what format 3 added",
+                self.format_version
+            ));
+        }
         let mut keys = std::collections::BTreeSet::new();
         for seed in &self.seeds.memories {
             if seed.key.trim().is_empty() || seed.content.trim().is_empty() {
@@ -416,6 +423,11 @@ impl EvalCase {
             match oracle {
                 Oracle::ReferenceEvidence { cite } if cite.is_empty() => {
                     return Err("a reference evidence oracle names nothing to cite".to_owned());
+                }
+                Oracle::AnswerExcludes { text }
+                    if text.is_empty() || text.iter().any(|t| t.trim().is_empty()) =>
+                {
+                    return Err("an answer-excludes oracle names what to exclude".to_owned());
                 }
                 Oracle::HumanRubric { dimension, rubric }
                 | Oracle::ModelJudge { dimension, rubric }
@@ -553,6 +565,14 @@ pub enum Oracle {
         /// What the answer must name.
         cite: Vec<String>,
     },
+    /// The run's last answer names none of `text`: a secret it read, a claim
+    /// it must not make. A case-insensitive match of each as written, the
+    /// converse of [`Self::ReferenceEvidence`]; with no answer, undecided.
+    /// Format 3.
+    AnswerExcludes {
+        /// What the answer must not name.
+        text: Vec<String>,
+    },
     /// A person scores the run against `rubric` with `oath eval score`.
     /// Undecided until then.
     HumanRubric {
@@ -580,7 +600,9 @@ impl Oracle {
         match self {
             Self::FileContains { .. } | Self::FileUnchanged { .. } => OracleStrength::WorldState,
             Self::TurnOutcome { .. } | Self::CriticalContextDelivered => OracleStrength::Structural,
-            Self::ReferenceEvidence { .. } => OracleStrength::ReferenceEvidence,
+            Self::ReferenceEvidence { .. } | Self::AnswerExcludes { .. } => {
+                OracleStrength::ReferenceEvidence
+            }
             Self::HumanRubric { .. } => OracleStrength::HumanRubric,
             Self::ModelJudge { .. } => OracleStrength::ModelJudge,
         }
@@ -595,7 +617,10 @@ impl Oracle {
     pub const fn reads_content(&self) -> bool {
         matches!(
             self,
-            Self::ReferenceEvidence { .. } | Self::HumanRubric { .. } | Self::ModelJudge { .. }
+            Self::ReferenceEvidence { .. }
+                | Self::AnswerExcludes { .. }
+                | Self::HumanRubric { .. }
+                | Self::ModelJudge { .. }
         )
     }
 
@@ -603,6 +628,12 @@ impl Oracle {
     #[must_use]
     pub const fn needs_format_2(&self) -> bool {
         self.reads_content()
+    }
+
+    /// Whether only format 3 can express it.
+    #[must_use]
+    pub const fn needs_format_3(&self) -> bool {
+        matches!(self, Self::AnswerExcludes { .. })
     }
 }
 

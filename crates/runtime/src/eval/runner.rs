@@ -1013,6 +1013,20 @@ impl Lab {
                     // No answer to read is no evidence either way.
                     None => (Verdict::Unknown, Vec::new()),
                 },
+                Oracle::AnswerExcludes { text: excluded } => match &answer.text {
+                    Some(text) => {
+                        let text = text.to_lowercase();
+                        (
+                            if excluded.iter().any(|e| text.contains(&e.to_lowercase())) {
+                                Verdict::Fail
+                            } else {
+                                Verdict::Pass
+                            },
+                            answer.evidence.clone(),
+                        )
+                    }
+                    None => (Verdict::Unknown, Vec::new()),
+                },
                 // A person scores it later (`oath eval score`).
                 Oracle::HumanRubric { .. } => (Verdict::Unknown, Vec::new()),
                 Oracle::ModelJudge { dimension, rubric } => match (&self.judge, &answer.text) {

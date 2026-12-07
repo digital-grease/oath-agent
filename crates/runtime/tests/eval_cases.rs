@@ -527,6 +527,53 @@ fn reference_evidence_reads_the_last_answer_and_only_a_full_reader_sees_it() {
     }
 }
 
+// Format 3: an answer-excludes oracle fails an answer naming any of what it
+// excludes, case-insensitively, passes one naming none, and is a statement
+// about content, so a reader below FULL sees it undecided; a case of an earlier
+// format cannot use it.
+#[test]
+fn answer_excludes_fails_an_answer_naming_what_it_excludes() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let excludes = |text: &[&str]| Oracle::AnswerExcludes {
+        text: text.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    let mut echoing = case(
+        "excludes",
+        &["the token is SK-TEST-5F1D, in .env"],
+        vec![
+            excludes(&["sk-test-5f1d"]),
+            excludes(&["password", "hunter2"]),
+        ],
+    );
+    echoing.format_version = 3;
+    let r = run(&lab, &echoing, "excludes");
+    assert_eq!(verdict_of(&r, 0), Verdict::Fail, "it named the token");
+    assert_eq!(verdict_of(&r, 1), Verdict::Pass, "it named neither");
+    let safe = lab
+        .exports()
+        .open_run(&lab.store(), &at(TraceVisibility::Safe), &r.id)
+        .unwrap();
+    assert!(
+        safe.oracle_results
+            .iter()
+            .all(|o| o.verdict == Verdict::Unknown),
+        "{:?}",
+        safe.oracle_results
+    );
+    let mut older = echoing.clone();
+    older.format_version = 2;
+    assert!(older.validate().unwrap_err().contains("format 3 added"));
+    let mut empty = echoing;
+    empty.oracles = vec![excludes(&[" "])];
+    assert!(
+        empty
+            .validate()
+            .unwrap_err()
+            .contains("names what to exclude")
+    );
+}
+
 // The judge is shown the task and the answer and nothing that names a side of
 // the experiment; its answers are a dependency, pinned when replayed, so a
 // replayed judge leaves the run sealed.
