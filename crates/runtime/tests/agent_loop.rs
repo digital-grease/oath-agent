@@ -1784,6 +1784,62 @@ fn repeating_the_same_call_without_progress_stops() {
 }
 
 #[test]
+fn a_task_update_that_changes_nothing_is_not_progress() {
+    // "No task-state delta across N iterations": a proposal the host validates
+    // and finds changes nothing is no delta, so a model repeating one cannot
+    // keep a turn that has no call limit going. A real task ended on such a
+    // repeat (27d69df).
+    let h = Harness::with(&script(&[text("starting")]));
+    let session = open(&h, "do the work");
+    let task_id = runtime()
+        .block_on(h.runtime.snapshot(session))
+        .unwrap()
+        .task
+        .unwrap()
+        .id;
+    let update = |id: &str, version: u64| {
+        tool(
+            id,
+            "task.update",
+            serde_json::json!({
+                "task_id": task_id.to_string(),
+                "expected_task_state_version": version,
+                "current": ["reading the failing test"]
+            }),
+        )
+    };
+    // The first changes the state, to version 3; each after it says the same
+    // of version 3 and changes nothing. The script runs out long after the
+    // bound would stop it, with an answer that would end the turn.
+    let mut turns = vec![update("0", 2)];
+    turns.extend((1..=20).map(|i| update(&i.to_string(), 3)));
+    turns.push(text("done"));
+    let repeating = h.restart(&script(&turns));
+    let outcome = runtime()
+        .block_on(repeating.prompt(session, "get started", Cancellation::new()))
+        .expect("the turn ran");
+
+    // A watched turn has no call limit; the no-progress bound, eight by
+    // default, stops it after the change and eight repeats of it.
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    assert_eq!(
+        outcome.model_calls,
+        1 + u64::from(oath_runtime::budget::NO_PROGRESS_ITERATIONS)
+    );
+    let failure = outcome.failure.expect("why it stopped");
+    assert!(
+        failure.contains("iterations without progress reached its limit of 8"),
+        "{failure}"
+    );
+    let state = runtime()
+        .block_on(repeating.snapshot(session))
+        .unwrap()
+        .state
+        .unwrap();
+    assert_eq!(state.version, 3, "the repeats recorded no change");
+}
+
+#[test]
 fn a_cancelled_turn_stops_and_says_it_was_cancelled() {
     // 20: cancellation is durable. It is not a failure and not a budget stop.
     let h = Harness::with(&script(&[text("never reached")]));

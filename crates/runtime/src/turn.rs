@@ -3341,9 +3341,12 @@ impl TurnRunner<'_> {
             progress.calling = position;
             match action {
                 HarnessAction::TaskStateProposal(call) => {
-                    let refused = self.apply_proposal(handle, turn_id, progress, call)?;
+                    let effect = self.apply_proposal(handle, turn_id, progress, call)?;
                     summary.every_action_refused = false;
-                    summary.made_progress |= !refused;
+                    // "no task-state delta across N iterations": a proposal
+                    // refused, or one that changed nothing, is no delta, so a
+                    // model repeating one makes no progress.
+                    summary.made_progress |= effect == ProposalEffect::Changed;
                 }
                 // Carried out by the loop, as a task-state proposal is: it
                 // asks no capability and has no effect beyond the session's
@@ -5508,16 +5511,16 @@ impl TurnRunner<'_> {
 
     /// Validate and apply a model's task-state proposal.
     ///
-    /// Returns whether the proposal was refused. A rejection is fed back as an
-    /// observation rather than raised: makes rejection a validation outcome,
-    /// and a model that gets told why can supply a correct version.
+    /// Returns what the proposal did to the task's state. A rejection is fed
+    /// back as an observation rather than raised: makes rejection a validation
+    /// outcome, and a model that gets told why can supply a correct version.
     fn apply_proposal(
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
-    ) -> Result<bool, StopReason> {
+    ) -> Result<ProposalEffect, StopReason> {
         let caused_by = progress.last_event;
         // One result for the call, sent with it as their pair, however many
         // things it says.
@@ -5535,7 +5538,7 @@ impl TurnRunner<'_> {
                     &[format!("the task-state proposal was rejected: {reason}")],
                     true,
                 );
-                Ok(true)
+                Ok(ProposalEffect::Refused)
             }
             Proposed::Unchanged => {
                 said(
@@ -5543,7 +5546,7 @@ impl TurnRunner<'_> {
                     &["the proposal changed nothing".to_owned()],
                     false,
                 );
-                Ok(false)
+                Ok(ProposalEffect::Unchanged)
             }
             Proposed::Applied { changed, changeset } => {
                 let mut lines = Vec::new();
@@ -5569,7 +5572,7 @@ impl TurnRunner<'_> {
                     changed.len()
                 ));
                 said(progress, &lines, false);
-                Ok(false)
+                Ok(ProposalEffect::Changed)
             }
         }
     }
@@ -7409,6 +7412,18 @@ fn bounded(text: &str, limit: usize) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+
+/// What a model's task-state proposal did to its turn's state, for the
+/// iteration's summary: only a change is progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProposalEffect {
+    /// Refused, and told why.
+    Refused,
+    /// Valid, and it changed nothing.
+    Unchanged,
+    /// Committed, changing at least one field.
+    Changed,
 }
 
 /// What a task-state proposal came.
