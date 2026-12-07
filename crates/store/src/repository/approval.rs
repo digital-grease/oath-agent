@@ -269,6 +269,22 @@ pub fn list_for_task(
     collect(statement.query([task_id.to_string()])?)
 }
 
+/// Every request raised for `operation_id`, in any status, oldest first:
+/// the questions a call's person was asked about it.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_for_operation(
+    connection: &Connection,
+    operation_id: oath_core::ids::OperationId,
+) -> StoreResult<Vec<ApprovalRequest>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM approval_requests WHERE operation_id = ?1 ORDER BY created_at, id"
+    ))?;
+    collect(statement.query([operation_id.to_string()])?)
+}
+
 fn collect(mut rows: rusqlite::Rows<'_>) -> StoreResult<Vec<ApprovalRequest>> {
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

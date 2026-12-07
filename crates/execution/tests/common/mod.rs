@@ -406,6 +406,7 @@ impl World {
             operation: None,
             process: None,
             launching: None,
+            publishing: None,
         }
     }
 

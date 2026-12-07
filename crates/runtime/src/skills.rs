@@ -779,6 +779,7 @@ impl ExtensionHost {
                 operation: None,
                 process: None,
                 launching: None,
+                publishing: None,
             });
             let parent = caller.iter().find(|g| {
                 g.capability == *capability

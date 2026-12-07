@@ -68,9 +68,10 @@ use std::sync::Arc;
 
 use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
-    ApprovalResolution, ApprovalStatus, BUILT_IN_REVEAL_RULE, BUILT_IN_TAINT_RULE, Capability,
-    CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus,
-    GrantSubject, PolicySubject, PolicyTarget, authority_chain_is_live, is_process_only, is_reveal,
+    ApprovalResolution, ApprovalStatus, BUILT_IN_EVIDENCE_RULE, BUILT_IN_REVEAL_RULE,
+    BUILT_IN_TAINT_RULE, Capability, CapabilityGrant, DelegationPolicy, GrantConstraints,
+    GrantIssuer, GrantLifetime, GrantStatus, GrantSubject, PolicySubject, PolicyTarget,
+    authority_chain_is_live, is_process_only, is_reveal,
 };
 use oath_core::event::{
     CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantHeld,
@@ -338,13 +339,20 @@ impl PolicyBroker {
         // send is asked likewise: only an answer to the taint's own question,
         // once or for the task, answers it.
         let tainted = crate::taint::constraining(&self.db, request)?.is_some();
-        let verdict = if is_reveal(&request.capability) {
+        let mut verdict = if is_reveal(&request.capability) {
             reveal_verdict(evaluation.verdict)
         } else if tainted {
             taint_verdict(evaluation.verdict)
         } else {
             evaluation.verdict
         };
+        // An agent's publish of a change set whose latest pass has no
+        // evidence is asked of its person likewise: only an answer to a
+        // question asked for this publish answers it.
+        let unevidenced = crate::publication::unevidenced(&self.db, request)?;
+        if unevidenced {
+            verdict = evidence_verdict(verdict);
+        }
         let evaluation = crate::policy::PolicyEvaluation {
             verdict,
             ..evaluation
@@ -366,6 +374,11 @@ impl PolicyBroker {
                 eligible(c.grant, &evaluation.verdict)
                     && answers_reveal(c, request)
                     && (!tainted || self.answers_taint(c, request))
+                    // The rule's question is open only while nobody answered
+                    // it for this publish ([`crate::publication::unevidenced`]),
+                    // so no grant held answers it: a standing one, a task's or
+                    // a session's from an earlier question, or a host's.
+                    && !unevidenced
             })
             .collect();
         // Spend nothing that need not be spent: a standing grant answers
@@ -834,6 +847,23 @@ fn taint_verdict(verdict: PolicyVerdict) -> PolicyVerdict {
     }
 }
 
+/// `verdict` for an agent's publish of a change set whose latest pass has
+/// no evidence: the built-in evidence rule's question wherever a rule would
+/// have allowed or asked, so neither a person's standing answer nor a policy
+/// file's `ALLOW` waives it; a `DENY` stands. No applicable rule stays a
+/// refusal: nothing covers it.
+fn evidence_verdict(verdict: PolicyVerdict) -> PolicyVerdict {
+    match verdict {
+        PolicyVerdict::Deny { rule_id } => PolicyVerdict::Deny { rule_id },
+        PolicyVerdict::Allow { .. } | PolicyVerdict::RequireApproval { .. } => {
+            PolicyVerdict::RequireApproval {
+                rule_id: BUILT_IN_EVIDENCE_RULE,
+            }
+        }
+        PolicyVerdict::NoApplicableRule => PolicyVerdict::NoApplicableRule,
+    }
+}
+
 impl PolicyBroker {
     /// Whether `candidate` may answer a tainted task's open-world send: only a
     /// stored grant a person's answer to a question the taint rule asked
@@ -1112,6 +1142,10 @@ impl PolicyBroker {
         if tainted {
             evaluation.verdict = taint_verdict(evaluation.verdict);
         }
+        let unevidenced = crate::publication::unevidenced(&self.db, request)?;
+        if unevidenced {
+            evaluation.verdict = evidence_verdict(evaluation.verdict);
+        }
         let reader = self.db.reader()?;
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
             return Ok(false);
@@ -1127,6 +1161,7 @@ impl PolicyBroker {
             };
             if !eligible(grant, &evaluation.verdict)
                 || (tainted && !self.answers_taint(&candidate, request))
+                || unevidenced
                 || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
             {
                 continue;
@@ -1169,6 +1204,10 @@ impl PolicyBroker {
         } else if tainted {
             evaluation.verdict = taint_verdict(evaluation.verdict);
         }
+        let unevidenced = crate::publication::unevidenced(&self.db, request)?;
+        if unevidenced {
+            evaluation.verdict = evidence_verdict(evaluation.verdict);
+        }
         let reader = self.db.reader()?;
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
             return Ok(false);
@@ -1185,6 +1224,7 @@ impl PolicyBroker {
             if !eligible(grant, &evaluation.verdict)
                 || !answers_reveal(&candidate, request)
                 || (tainted && !self.answers_taint(&candidate, request))
+                || unevidenced
                 || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
             {
                 continue;
@@ -1265,6 +1305,36 @@ impl CapabilityBroker for PolicyBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Whatever a rule says, an agent's publish of a pass without evidence is
+    // the evidence rule's question; a denial stands, and nothing applying stays
+    // nothing.
+    #[test]
+    fn an_unevidenced_publish_that_would_be_allowed_or_asked_is_the_evidence_rules_question() {
+        let rule_id = PolicyRuleId::generate();
+        let asked = PolicyVerdict::RequireApproval {
+            rule_id: BUILT_IN_EVIDENCE_RULE,
+        };
+        assert_eq!(
+            evidence_verdict(PolicyVerdict::Allow {
+                rule_id,
+                constraints: GrantConstraints::default(),
+            }),
+            asked
+        );
+        assert_eq!(
+            evidence_verdict(PolicyVerdict::RequireApproval { rule_id }),
+            asked
+        );
+        assert_eq!(
+            evidence_verdict(PolicyVerdict::Deny { rule_id }),
+            PolicyVerdict::Deny { rule_id }
+        );
+        assert_eq!(
+            evidence_verdict(PolicyVerdict::NoApplicableRule),
+            PolicyVerdict::NoApplicableRule
+        );
+    }
 
     // Whatever a rule says, a reveal that would have been allowed is a
     // question; a denial stands.

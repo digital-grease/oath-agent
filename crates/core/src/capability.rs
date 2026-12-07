@@ -700,6 +700,25 @@ pub const BUILT_IN_TAINT_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid
     0x6f61_7468_0000_4000_8000_7461_696e_0001,
 ));
 
+/// The host's built-in rule that an agent's publish of a change set whose
+/// latest verdict is a pass without evidence is asked of its person: a pass the
+/// host bound to no command its verifier ran
+/// ([`crate::workspace::ChangeSetVerification::is_evidenced`]).
+///
+/// Held at the profile layer, as [`BUILT_IN_PUBLISH_RULE`] is, and not a
+/// stored rule: the broker evaluates it where a `workspace.publish` request
+/// names such a change set as an agent's to publish, turning every verdict
+/// but a `DENY` into this question, as [`BUILT_IN_TAINT_RULE`] does. A
+/// person's standing answer, a task's or a session's answer to an earlier
+/// question and a policy file's `ALLOW` do not waive it, and a `DENY` still
+/// denies; only an answer to a question asked for the publish's own
+/// operation answers it, whatever its scope, which applies afterwards only
+/// to a pass with evidence. A person's own publish from a client is their
+/// act and answers it.
+pub const BUILT_IN_EVIDENCE_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_6576_6964_0001,
+));
+
 /// The capabilities a process holds of its own and no agent does: what an
 /// `exec`'s or a `process.start`'s `grants` and `env_refs` ask for, held by
 /// the [`GrantSubject::Process`] subject for one operation
@@ -1928,6 +1947,32 @@ mod tests {
                 .all(|r| r.id != BUILT_IN_TAINT_RULE),
             "the taint rule is the broker's, never a stored or listed one"
         );
+    }
+
+    // The evidence rule is the broker's, as the taint rule is, never stored or
+    // listed among the rules a capability carries, and its identity is no other
+    // built-in rule's.
+    #[test]
+    fn the_evidence_rule_is_the_brokers_and_its_own() {
+        let ids = [
+            BUILT_IN_PUBLISH_RULE,
+            BUILT_IN_INTEGRATION_RULE,
+            BUILT_IN_REMOTE_DELEGATION_RULE,
+            BUILT_IN_CREDENTIAL_RULE,
+            BUILT_IN_PROTECTED_PATH_RULE,
+            BUILT_IN_SECRET_PATH_RULE,
+            BUILT_IN_PROCESS_ELEVATION_RULE,
+            BUILT_IN_REVEAL_RULE,
+            BUILT_IN_TAINT_RULE,
+            BUILT_IN_EVIDENCE_RULE,
+            HOST_CONFIGURATION_RULE,
+        ];
+        let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len());
+        let publish: Capability = "workspace.publish".parse().unwrap();
+        let rules = built_in_rules(&publish);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, BUILT_IN_PUBLISH_RULE);
     }
 
     // A derived grant is live only while every ancestor is ACTIVE and

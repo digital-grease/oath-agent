@@ -160,6 +160,7 @@ impl ExtensionHost {
             operation: None,
             process: None,
             launching: None,
+            publishing: None,
         };
         if let oath_execution::PolicyVerdict::Deny { rule_id } = broker.policy_verdict(&asked)? {
             return Err(refused(format!(

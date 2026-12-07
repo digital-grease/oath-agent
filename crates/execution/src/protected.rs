@@ -500,6 +500,7 @@ impl Rules {
             operation: None,
             process: None,
             launching: None,
+            publishing: None,
         })
     }
 }

@@ -214,7 +214,7 @@ pub struct RecoveryReport {
 pub const MAX_REASON_BYTES: usize = 1024;
 
 /// The capability publishing needs.
-fn publish_capability() -> Capability {
+pub(crate) fn publish_capability() -> Capability {
     "workspace.publish"
         .parse()
         .expect("workspace.publish is a valid capability")
@@ -1357,6 +1357,22 @@ impl WorkspaceService {
         context.authorize_all(broker, &[publish_capability()])
     }
 
+    /// As [`Self::authorize_publish`], for a publish of a verified change
+    /// set, naming it and whose act the publish is, so the built-in evidence
+    /// rule can ask its person about a pass without evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns the broker's refusal.
+    pub fn authorize_publication(
+        &self,
+        broker: &dyn CapabilityBroker,
+        context: &CapabilityContext,
+        publication: crate::broker::Publication,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_publication(broker, publication)
+    }
+
     /// Publish a change set into its target, all or nothing (module
     /// documentation).
     ///
@@ -1389,6 +1405,9 @@ impl WorkspaceService {
     /// before the journal is written: the change set is `REVIEWED`, its
     /// latest verdict is a pass, and the target's judged revision is the one
     /// that pass pinned, so what is published is exactly what was verified.
+    /// And, for an agent's publish, what authorized it answers for what the
+    /// pass rests on: a person answered for this very publish, or the pass has
+    /// evidence whose artifacts still verify ([`Self::check_standing`]).
     ///
     /// # Errors
     ///
@@ -1399,12 +1418,67 @@ impl WorkspaceService {
         authorization: Authorization,
         changeset_id: ChangeSetId,
         caused_by: EventId,
+        publication: crate::broker::Publication,
     ) -> WorkspaceResult<PublishOutcome> {
         // Held from the check to the last write, so nothing publishes into
         // the target between them.
         let _lock = self.lock_changeset_target(changeset_id)?;
         self.check_verified(changeset_id)?;
+        if publication.changeset_id != changeset_id {
+            return Err(refused(
+                "the publish names another change set than the one it was authorized for",
+            ));
+        }
+        self.check_standing(&authorization, publication)?;
         self.publish_inner(authorization, changeset_id, caused_by, None, None)
+    }
+
+    /// Whether `authorization` may publish `publication` as it rests: always
+    /// for a person's own publish, their act; for an agent's, when its person
+    /// answered, allowing, a question asked for this publish's own operation
+    /// ([`crate::publication::answered_for`]), or when the change set's latest
+    /// verdict is a pass with evidence and every artifact the evidence names
+    /// verifies ([`ArtifactStore::verify`], not `get`). The broker's evidence
+    /// question makes this refusal unreachable in ordinary use; it stands
+    /// against a verdict that lands between the authorization and the write,
+    /// and evidence purged or changed since.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Refused`] saying what is missing.
+    pub fn check_standing(
+        &self,
+        authorization: &Authorization,
+        publication: crate::broker::Publication,
+    ) -> WorkspaceResult<()> {
+        if publication.by_person {
+            return Ok(());
+        }
+        let operation = authorization.context().operation.map(|o| o.operation_id);
+        if crate::publication::answered_for(&self.db, operation)? {
+            return Ok(());
+        }
+        let latest = crate::publication::latest(&self.db, publication.changeset_id)?;
+        let Some(latest) = latest.filter(oath_core::workspace::ChangeSetVerification::is_evidenced)
+        else {
+            return Err(refused(
+                "the change set's pass rests on no command its verifier ran, and no person \
+                 answered for this publish: ask the person, or verify it again",
+            ));
+        };
+        for artifact_id in latest
+            .evidence
+            .iter()
+            .flat_map(oath_core::workspace::VerificationEvidence::artifacts)
+        {
+            if self.artifacts.verify(artifact_id).is_err() {
+                return Err(refused(
+                    "the output the change set's pass rests on no longer verifies: verify it \
+                     again, or ask the person",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Why `changeset_id` may not be published as verified, if it may not.

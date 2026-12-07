@@ -3335,3 +3335,342 @@ async fn a_session_whose_pass_has_evidence_is_deleted_whole() {
     assert_eq!(count("changeset_verification_evidence"), 0);
     assert_eq!(count("changeset_verifications"), 0);
 }
+
+/// The rule the broker asked a session's root's first publish question
+/// under, from its `capability.approval_required`.
+fn asked_under(lab: &Lab, session_id: SessionId) -> oath_core::ids::PolicyRuleId {
+    let root = lab.root(session_id);
+    lab.events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::CapabilityApprovalRequired(asked)
+                if asked.agent_id == root
+                    && asked.capability.to_string() == "workspace.publish" =>
+            {
+                Some(asked.rule_id)
+            }
+            _ => None,
+        })
+        .expect("the publish was asked")
+}
+
+/// The session's root's one publish question, answered `resolution` by its
+/// person.
+fn answer_the_publish(
+    lab: &Lab,
+    session_id: SessionId,
+    resolution: oath_core::capability::ApprovalResolution,
+) -> oath_core::capability::ApprovalRequest {
+    let reader = lab.db.reader().unwrap();
+    let root_task = session::get(&reader, session_id)
+        .unwrap()
+        .unwrap()
+        .current_task_id
+        .unwrap();
+    let mut asked = oath_store::repository::approval::list_for_task(&reader, root_task).unwrap();
+    drop(reader);
+    assert_eq!(asked.len(), 1, "the person is asked once");
+    let asked = asked.remove(0);
+    desk(lab)
+        .resolve(asked.id, resolution, oath_core::principal::LOCAL_USER)
+        .unwrap();
+    asked
+}
+
+/// A publish the session's root would make next, of `changeset`, for an
+/// operation of its own, as the broker is asked it.
+fn next_publish(
+    lab: &Lab,
+    session_id: SessionId,
+    asked: &oath_core::capability::ApprovalRequest,
+    changeset: oath_core::ids::ChangeSetId,
+) -> oath_execution::CapabilityRequest {
+    let requested_by = lab.events(session_id).last().unwrap().id;
+    oath_execution::CapabilityRequest {
+        principal_id: asked.principal_id,
+        agent_id: asked.requesting_agent_id,
+        task_id: asked.task_id,
+        session_id: Some(session_id),
+        workspace_id: None,
+        capability: asked.capability.clone(),
+        resource_scope: asked.resource_scope.clone(),
+        operation: Some(oath_execution::OperationBinding {
+            operation_id: oath_core::ids::OperationId::generate(),
+            requested_by,
+        }),
+        process: None,
+        launching: None,
+        publishing: Some(oath_execution::Publication::by_agent(changeset)),
+    }
+}
+
+fn broker(lab: &Lab) -> oath_execution::PolicyBroker {
+    oath_execution::PolicyBroker::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone() as Arc<dyn oath_core::time::Clock>,
+        Vec::new(),
+        oath_execution::SupportedCapabilities::this_build(),
+    )
+}
+
+/// `scripted`'s verification, then the root's publish of its change set
+/// and its last words.
+fn then_publish(
+    scripted: impl Fn(Named) -> Vec<serde_json::Value>,
+) -> impl Fn(Named) -> Vec<serde_json::Value> {
+    move |named: Named| {
+        let mut turns = scripted(named);
+        turns.pop();
+        turns.push(publish(named.changeset));
+        turns.push(answer("published"));
+        turns
+    }
+}
+
+// A verifier that ran nothing passes over a check it invented, which still
+// reviews the change set. Its publish is the evidence rule's question, and the
+// person's answer to it, even "from now on", publishes that change set alone:
+// under the standing answer it made, the next publish of a pass without
+// evidence is asked again, though policy alone would allow it.
+#[tokio::test]
+async fn a_standing_answer_never_publishes_a_pass_without_evidence() {
+    let (lab, session_id, named, host) = run_naming_host(
+        |_| {},
+        then_publish(verify_claiming(false, None, "cargo test --workspace")),
+    )
+    .await;
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Reviewed
+    );
+    assert_eq!(
+        asked_under(&lab, session_id),
+        oath_core::capability::BUILT_IN_EVIDENCE_RULE
+    );
+    let asked = answer_the_publish(
+        &lab,
+        session_id,
+        oath_core::capability::ApprovalResolution::AllowedPolicy,
+    );
+    let resumed = host.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(resumed.assistant_message.as_deref(), Some("published"));
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Published,
+        "the person's answer for this publish publishes it"
+    );
+    let next = next_publish(&lab, session_id, &asked, named.changeset);
+    let broker = broker(&lab);
+    assert!(
+        matches!(
+            broker.policy_verdict(&next).unwrap(),
+            oath_execution::PolicyVerdict::Allow { .. }
+        ),
+        "policy alone would publish it under the standing answer"
+    );
+    assert_eq!(
+        oath_execution::CapabilityBroker::authorize(&broker, &next),
+        oath_execution::AuthorizationDecision::ApprovalRequired,
+        "a pass without evidence is asked again"
+    );
+}
+
+// A pass whose check names the verifier's own clean run is asked under the
+// publish rule as before, and once its person answers "from now on", the next
+// publish of a pass with evidence is authorized by that standing answer with
+// nobody asked.
+#[tokio::test]
+async fn a_standing_answer_publishes_a_pass_with_evidence_without_asking() {
+    let (lab, session_id, named, host) =
+        run_naming_host(|_| {}, then_publish(implement_then_verify("PASS"))).await;
+    assert_eq!(
+        asked_under(&lab, session_id),
+        oath_core::capability::BUILT_IN_PUBLISH_RULE
+    );
+    let asked = answer_the_publish(
+        &lab,
+        session_id,
+        oath_core::capability::ApprovalResolution::AllowedPolicy,
+    );
+    host.resume(session_id, Cancellation::new()).await.unwrap();
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Published
+    );
+    let next = next_publish(&lab, session_id, &asked, named.changeset);
+    let oath_execution::AuthorizationDecision::Authorized { grant_id } =
+        oath_execution::CapabilityBroker::authorize(&broker(&lab), &next)
+    else {
+        panic!("a pass with evidence publishes under the standing answer");
+    };
+    let minted = grant::get(&lab.db.reader().unwrap(), grant_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            minted.issued_by,
+            oath_core::capability::GrantIssuer::Policy { .. }
+        ),
+        "by the standing rule: {:?}",
+        minted.issued_by
+    );
+}
+
+/// A workspace service over `lab`'s store, as the host's is.
+fn service(lab: &Lab) -> oath_execution::isolation::WorkspaceService {
+    oath_execution::isolation::WorkspaceService::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        Arc::clone(&lab.artifacts),
+        lab.clock.clone(),
+        &lab.dir.path().join("state"),
+    )
+    .unwrap()
+}
+
+/// An authorization for the session's root to publish into its workspace
+/// as a standing answer gives it: through the journaled write's request, which
+/// names no change set, so nothing at the broker asks.
+fn standing_authorization(
+    lab: &Lab,
+    session_id: SessionId,
+    service: &oath_execution::isolation::WorkspaceService,
+    asked: &oath_core::capability::ApprovalRequest,
+) -> (oath_execution::Authorization, oath_core::ids::EventId) {
+    let next = next_publish(lab, session_id, asked, named_nothing());
+    let workspace_id = match next.resource_scope {
+        ResourceScope::Workspace { workspace_id } => workspace_id,
+        ref other => panic!("a publish is over its workspace: {other:?}"),
+    };
+    let context = oath_execution::CapabilityContext {
+        principal_id: next.principal_id,
+        agent_id: next.agent_id,
+        task_id: next.task_id,
+        session_id,
+        workspace_id,
+        operation: next.operation,
+    };
+    let authorization = service
+        .authorize_publish(&broker(lab), &context)
+        .expect("the standing answer authorizes it");
+    (authorization, next.operation.unwrap().requested_by)
+}
+
+fn named_nothing() -> oath_core::ids::ChangeSetId {
+    oath_core::ids::ChangeSetId::generate()
+}
+
+// At the write (`check_verified`), a publish a standing answer authorized is
+// refused for a pass without evidence, whatever its request named, so a caller
+// that named no change set at the broker still publishes nothing unasked; and a
+// person's own publish is their act.
+#[tokio::test]
+async fn the_write_refuses_a_standing_publish_of_a_pass_without_evidence() {
+    let (lab, session_id, named, _host) = run_naming_host(
+        |_| {},
+        then_publish(verify_claiming(false, None, "cargo test --workspace")),
+    )
+    .await;
+    let asked = answer_the_publish(
+        &lab,
+        session_id,
+        oath_core::capability::ApprovalResolution::AllowedPolicy,
+    );
+    let service = service(&lab);
+    let (authorization, caused_by) = standing_authorization(&lab, session_id, &service, &asked);
+    let refused = service
+        .publish_verified(
+            authorization,
+            named.changeset,
+            caused_by,
+            oath_execution::Publication::by_agent(named.changeset),
+        )
+        .expect_err("refused at the write");
+    assert!(
+        refused
+            .to_string()
+            .contains("rests on no command its verifier ran"),
+        "{refused}"
+    );
+    assert_eq!(
+        changeset(&lab, named.changeset).status,
+        oath_core::workspace::ChangeSetStatus::Reviewed,
+        "nothing was written"
+    );
+    assert!(!lab.workspace_path("notes.txt").exists());
+    // The check alone, for the person's act: theirs to make.
+    let (authorization, _) = standing_authorization(&lab, session_id, &service, &asked);
+    service
+        .check_standing(
+            &authorization,
+            oath_execution::Publication::by_person(named.changeset),
+        )
+        .unwrap();
+}
+
+// Evidence is checked at use. A pass resting on a run whose output was stored
+// as an artifact publishes under a standing answer while that output verifies,
+// and is refused at the write once it no longer does.
+#[tokio::test]
+async fn the_write_refuses_a_standing_publish_whose_evidence_no_longer_verifies() {
+    // Past the inline bound, so the run stores its output as an artifact.
+    const LOUD: &str = "head -c 300000 /dev/zero | tr '\\000' x";
+    let (lab, session_id, named, _host) = run_naming_host(
+        |_| {},
+        then_publish(verify_claiming(false, Some(LOUD), LOUD)),
+    )
+    .await;
+    let verdicts = oath_store::repository::changeset::verifications(
+        &lab.db.reader().unwrap(),
+        named.changeset,
+    )
+    .unwrap();
+    let stored = verdicts[0].evidence[0]
+        .stdout_artifact_id
+        .expect("the run's output was stored as an artifact");
+    let asked = answer_the_publish(
+        &lab,
+        session_id,
+        oath_core::capability::ApprovalResolution::AllowedPolicy,
+    );
+    let service = service(&lab);
+    let (authorization, _) = standing_authorization(&lab, session_id, &service, &asked);
+    service
+        .check_standing(
+            &authorization,
+            oath_execution::Publication::by_agent(named.changeset),
+        )
+        .expect("its evidence verifies");
+    // The output's bytes change under its record.
+    let record = oath_store::artifact::ArtifactCatalog::get(
+        &oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&lab.db)),
+        stored,
+    )
+    .unwrap()
+    .unwrap();
+    let blob = lab
+        .dir
+        .path()
+        .join("artifacts/blobs")
+        .join(&record.storage_key);
+    let mut permissions = std::fs::metadata(&blob).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&blob, permissions).unwrap();
+    std::fs::write(&blob, b"not what the run wrote").unwrap();
+    let (authorization, caused_by) = standing_authorization(&lab, session_id, &service, &asked);
+    let refused = service
+        .publish_verified(
+            authorization,
+            named.changeset,
+            caused_by,
+            oath_execution::Publication::by_agent(named.changeset),
+        )
+        .expect_err("refused at the write");
+    assert!(
+        refused.to_string().contains("no longer verifies"),
+        "{refused}"
+    );
+    assert!(!lab.workspace_path("notes.txt").exists());
+}

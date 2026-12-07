@@ -66,6 +66,7 @@ impl Store {
             operation: None,
             process: None,
             launching: None,
+            publishing: None,
         };
         ApprovalDesk::new(
             Arc::clone(&self.db),

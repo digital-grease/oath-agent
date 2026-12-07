@@ -4819,6 +4819,8 @@ impl TurnRunner<'_> {
             operation: None,
             process: None,
             launching: None,
+            // A publish's question says what the pass rests on.
+            publishing: crate::tools::publication_of(call),
         };
         // The question names the extension whose tool it is, for an MCP
         // tool's or a skill's, and the remote agent a delegation or an answer

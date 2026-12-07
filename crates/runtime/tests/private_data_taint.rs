@@ -980,6 +980,7 @@ fn standing(
         operation: None,
         process: None,
         launching: None,
+        publishing: None,
     };
     let asked = desk
         .raise(&request, None, "a standing answer", ApprovalRisk::Unknown)

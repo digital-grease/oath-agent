@@ -291,6 +291,7 @@ impl CapabilityContext {
             operation: self.operation,
             process: None,
             launching: None,
+            publishing: None,
         }
     }
 
@@ -320,6 +321,23 @@ impl CapabilityContext {
         let requests: Vec<CapabilityRequest> =
             capabilities.iter().map(|c| self.request_for(c)).collect();
         self.authorize_requests(broker, &requests)
+    }
+
+    /// Ask `broker` for `workspace.publish` over this context's workspace,
+    /// naming what is published and whose act it is, so the built-in evidence
+    /// rule can ask its person about a pass without evidence.
+    ///
+    /// # Errors
+    ///
+    /// As [`CapabilityContext::authorize`].
+    pub fn authorize_publication(
+        &self,
+        broker: &dyn CapabilityBroker,
+        publication: crate::broker::Publication,
+    ) -> CapabilityResult<Authorization> {
+        let mut request = self.request_for(&crate::isolation::publish_capability());
+        request.publishing = Some(publication);
+        self.authorize_requests(broker, &[request])
     }
 
     /// Ask `broker` for every one of `requests`, each this context's, in the

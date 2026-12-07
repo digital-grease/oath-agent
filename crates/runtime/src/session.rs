@@ -4735,6 +4735,8 @@ impl InProcessSessionRuntime {
             operation: None,
             process: None,
             launching: None,
+            // The person's own act, which answers the evidence rule itself.
+            publishing: Some(oath_execution::Publication::by_person(changeset_id)),
         };
         if let oath_execution::PolicyVerdict::Deny { rule_id } = broker.policy_verdict(&request)? {
             return Err(RuntimeError::Refused(format!(
@@ -4791,7 +4793,11 @@ impl InProcessSessionRuntime {
             workspace_id: target,
             operation: Some(binding),
         };
-        let authorization = match workspaces.authorize_publish(&broker, &context) {
+        let authorization = match workspaces.authorize_publication(
+            &broker,
+            &context,
+            oath_execution::Publication::by_person(changeset_id),
+        ) {
             Ok(authorization) => authorization,
             Err(error) => {
                 self.revoke_unspent(&grant, &request)?;
@@ -4895,7 +4901,12 @@ impl InProcessSessionRuntime {
             },
         )?
         .id;
-        let outcome = workspaces.publish_verified(authorization, changeset_id, dispatched);
+        let outcome = workspaces.publish_verified(
+            authorization,
+            changeset_id,
+            dispatched,
+            oath_execution::Publication::by_person(changeset_id),
+        );
         let (ended, publication) = match outcome {
             Ok(PublishOutcome::Published) => (
                 DomainEvent::OperationCompleted(oath_core::event::OperationCompleted {

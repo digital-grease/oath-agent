@@ -1314,6 +1314,7 @@ fn a_grant_lifetime_this_build_cannot_enforce_is_refused() {
             operation: None,
             process: None,
             launching: None,
+            publishing: None,
         });
         assert!(!decision.is_allowed(), "{lifetime:?} must not authorize");
     }

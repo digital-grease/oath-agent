@@ -49,14 +49,20 @@ pub trait AgentsCapability: Send + Sync + std::fmt::Debug {
     /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
     fn authorize_cancel(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
 
-    /// Authorize `changeset.publish` for `context`: `workspace.publish` over
-    /// the workspace it names, which a change set's target must be. By default
-    /// the host's built-in rule asks the person first.
+    /// Authorize `changeset.publish` of `changeset_id` for `context`:
+    /// `workspace.publish` over the workspace it names, which a change set's
+    /// target must be. By default the host's built-in rule asks the person
+    /// first, and a person's standing answer waives that only for a change set
+    /// whose latest pass has evidence.
     ///
     /// # Errors
     ///
     /// The broker's refusal, or that an approval is required.
-    fn authorize_publish(&self, context: &CapabilityContext) -> CapabilityResult<Authorization>;
+    fn authorize_publish(
+        &self,
+        context: &CapabilityContext,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> CapabilityResult<Authorization>;
 
     /// Authorize `agents.message` for `context`: a message between a parent
     /// and one of its own children, the recipient checked by the host.
@@ -130,12 +136,14 @@ impl AgentsCapability for BrokeredAgents {
         context.authorize_all(self.broker.as_ref(), &[message_capability()])
     }
 
-    fn authorize_publish(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
-        context.authorize_all(
+    fn authorize_publish(
+        &self,
+        context: &CapabilityContext,
+        changeset_id: oath_core::ids::ChangeSetId,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_publication(
             self.broker.as_ref(),
-            &["workspace.publish"
-                .parse()
-                .expect("workspace.publish is a valid capability")],
+            crate::broker::Publication::by_agent(changeset_id),
         )
     }
 }

@@ -191,6 +191,7 @@ pub mod package;
 pub mod policy;
 pub mod process_secrets;
 pub mod protected;
+pub mod publication;
 pub mod python;
 pub mod reserved;
 pub mod sandbox;
@@ -205,7 +206,7 @@ pub use approval::{APPROVAL_LIFETIME, ApprovalDesk, ApprovalError, ApprovalOutco
 pub use authority::{PolicyBroker, SupportedCapabilities};
 pub use broker::{
     AuthorizationDecision, CapabilityBroker, CapabilityRequest, DenialReason, DenyAllBroker,
-    OperationBinding,
+    OperationBinding, Publication,
 };
 pub use capability::dispatch::{DispatchMark, Unjournaled};
 pub use capability::filesystem::{FilesystemCapability, LocalFilesystem};

@@ -10,7 +10,8 @@
 
 use oath_core::capability::{Capability, ResourceScope};
 use oath_core::ids::{
-    AgentId, EventId, GrantId, OperationId, PrincipalId, SessionId, TaskId, WorkspaceId,
+    AgentId, ChangeSetId, EventId, GrantId, OperationId, PrincipalId, SessionId, TaskId,
+    WorkspaceId,
 };
 
 /// A request to exercise authority.
@@ -59,6 +60,47 @@ pub struct CapabilityRequest {
     /// ([`crate::taint::OpenWorldSend::ExtensionNetwork`]). `None` for every
     /// other request, an `exec`'s and a `process.start`'s included.
     pub launching: Option<oath_core::ids::ExtensionId>,
+    /// The change set a `workspace.publish` request publishes, and whose act
+    /// it is: what the built-in evidence rule reads
+    /// ([`oath_core::capability::BUILT_IN_EVIDENCE_RULE`],
+    /// [`crate::publication`]). Set by the runtime from the call it validated,
+    /// never from a model's words but the change set's identity. `None` for
+    /// every other request, and for a journaled write, which publishes nothing
+    /// verified; a verified publish is held to the rule at its write whatever
+    /// this says.
+    pub publishing: Option<Publication>,
+}
+
+/// What a `workspace.publish` request publishes, and whose act it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Publication {
+    /// The change set.
+    pub changeset_id: ChangeSetId,
+    /// Whether the publish is a person's own act from a client, which
+    /// answers the evidence rule's question itself, since the person is
+    /// who would be asked. Otherwise it is an agent's, a model's call or code's
+    /// alike.
+    pub by_person: bool,
+}
+
+impl Publication {
+    /// An agent's publish of `changeset_id`.
+    #[must_use]
+    pub const fn by_agent(changeset_id: ChangeSetId) -> Self {
+        Self {
+            changeset_id,
+            by_person: false,
+        }
+    }
+
+    /// A person's publish of `changeset_id` from a client.
+    #[must_use]
+    pub const fn by_person(changeset_id: ChangeSetId) -> Self {
+        Self {
+            changeset_id,
+            by_person: true,
+        }
+    }
 }
 
 /// The operation an authority check is made for.
@@ -195,6 +237,7 @@ mod tests {
             operation: None,
             process: None,
             launching: None,
+            publishing: None,
         }
     }
 

@@ -1537,7 +1537,7 @@ impl ToolCatalog {
                         // The change set is checked first, so a request for
                         // one the caller may not publish asks no one.
                         let target = host.publish_target(context, request.changeset_id)?;
-                        let authorization = capability.authorize_publish(context)?;
+                        let authorization = capability.authorize_publish(context, target)?;
                         Ok((authorization, PreparedRequest::Publish(target)))
                     })
                 }
@@ -3007,6 +3007,17 @@ struct WaitRequest {
 #[serde(deny_unknown_fields)]
 struct PublishRequest {
     changeset_id: oath_core::ids::ChangeSetId,
+}
+
+/// What a `changeset.publish` call publishes, as an agent's act, for the
+/// question its approval asks; `None` for any other call, or one whose
+/// arguments do not parse, which the call's own dispatch has refused before
+/// anything was asked.
+pub(crate) fn publication_of(call: &ToolCall) -> Option<oath_execution::Publication> {
+    (call.name == "changeset.publish")
+        .then(|| parse::<PublishRequest>(&call.arguments).ok())
+        .flatten()
+        .map(|request| oath_execution::Publication::by_agent(request.changeset_id))
 }
 
 /// The outcome of a call that could not complete.

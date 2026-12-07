@@ -217,6 +217,7 @@ async fn a_taint_is_shown_on_its_task_its_agent_and_its_question() {
             operation: None,
             process: None,
             launching: None,
+            publishing: None,
         },
         None,
         "close an issue",

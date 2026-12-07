@@ -38,12 +38,12 @@
 //! from showing authority no rule stands behind.
 
 use oath_core::capability::{
-    ApprovalResolution, BUILT_IN_CREDENTIAL_RULE, BUILT_IN_INTEGRATION_RULE,
-    BUILT_IN_PROCESS_ELEVATION_RULE, BUILT_IN_PROTECTED_PATH_RULE, BUILT_IN_PUBLISH_RULE,
-    BUILT_IN_REMOTE_DELEGATION_RULE, BUILT_IN_REVEAL_RULE, BUILT_IN_SECRET_PATH_RULE,
-    BUILT_IN_TAINT_RULE, CapabilityGrant, GrantIssuer, GrantLifetime, GrantStatus,
-    HOST_CONFIGURATION_RULE, PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch, ResourceScope,
-    authority_chain_is_live,
+    ApprovalResolution, BUILT_IN_CREDENTIAL_RULE, BUILT_IN_EVIDENCE_RULE,
+    BUILT_IN_INTEGRATION_RULE, BUILT_IN_PROCESS_ELEVATION_RULE, BUILT_IN_PROTECTED_PATH_RULE,
+    BUILT_IN_PUBLISH_RULE, BUILT_IN_REMOTE_DELEGATION_RULE, BUILT_IN_REVEAL_RULE,
+    BUILT_IN_SECRET_PATH_RULE, BUILT_IN_TAINT_RULE, CapabilityGrant, GrantIssuer, GrantLifetime,
+    GrantStatus, HOST_CONFIGURATION_RULE, PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch,
+    ResourceScope, authority_chain_is_live,
 };
 use oath_core::event::{
     CapabilityGrantRevoked, DomainEvent, NewEvent, PolicyRuleRevoked, StreamRef,
@@ -482,6 +482,7 @@ fn built_in(rule_id: PolicyRuleId) -> bool {
         BUILT_IN_PROCESS_ELEVATION_RULE,
         BUILT_IN_REVEAL_RULE,
         BUILT_IN_TAINT_RULE,
+        BUILT_IN_EVIDENCE_RULE,
     ]
     .contains(&rule_id)
 }

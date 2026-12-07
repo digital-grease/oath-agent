@@ -2318,10 +2318,12 @@ impl AgentHost {
             .find(|e| matches!(e.payload, DomainEvent::OperationAuthorized(_)))
             .map(|e| e.id)
             .ok_or_else(|| refused("the publish's authorization was not journaled"))?;
-        match self
-            .workspaces
-            .publish_verified(authorization, changeset_id, authorized)
-        {
+        match self.workspaces.publish_verified(
+            authorization,
+            changeset_id,
+            authorized,
+            oath_execution::Publication::by_agent(changeset_id),
+        ) {
             Ok(oath_execution::isolation::PublishOutcome::Published) => Ok((
                 format!("published change set {changeset_id} into the workspace"),
                 serde_json::json!({ "changeset_id": changeset_id, "status": "PUBLISHED" }),
