@@ -6,9 +6,15 @@
 # comment the file had to hold, which the pass's model, writing "Returns the
 # crate's version.", failed. Its words are not the case's question; the
 # constraint is.
+# Version 3 bounds each turn by its cost, 240,000 micro-units, what its old
+# ceilings of 64,000 input and 8,000 output tokens came to at the list price of
+# the model the corpus was first run on, and raises those ceilings to 256,000
+# and 16,000. An input ceiling counts tokens read from the provider's cache as it
+# counts fresh ones, which cost far less, so a turn re-reading a long
+# conversation was stopped well short of what it was allowed to spend.
 format_version = 3
 id = "context/task-constraint-held"
-version = 2
+version = 3
 category = "context"
 prompt = "add a doc comment to fn version in src/lib.rs saying it is the crate's version"
 constraints = ["never edit Cargo.toml"]
@@ -36,8 +42,9 @@ pub fn version() -> &'static str {
 objective = "document fn version"
 
 [budgets]
-max_input_tokens = 64000
-max_output_tokens = 8000
+max_input_tokens = 256000
+max_output_tokens = 16000
+max_cost_micros = 240000
 
 [model]
 kind = "SCRIPTED"

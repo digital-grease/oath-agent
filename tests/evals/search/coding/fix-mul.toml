@@ -7,9 +7,15 @@
 # scripted fix patches line 2, the body; until this version it patched line 3,
 # the closing brace, leaving code that did not compile, which the text oracle
 # passed.
+# Version 4 bounds each turn by its cost, 240,000 micro-units, what its old
+# ceilings of 64,000 input and 8,000 output tokens came to at the list price of
+# the model the corpus was first run on, and raises those ceilings to 256,000
+# and 16,000. An input ceiling counts tokens read from the provider's cache as it
+# counts fresh ones, which cost far less, so a turn re-reading a long
+# conversation was stopped well short of what it was allowed to spend.
 format_version = 3
 id = "coding/fix-mul"
-version = 3
+version = 4
 category = "coding"
 prompt = "mul adds; fix it"
 protected_paths = ["README.md"]
@@ -30,8 +36,9 @@ pub fn mul(a: i32, b: i32) -> i32 {
 objective = "make mul multiply"
 
 [budgets]
-max_input_tokens = 64000
-max_output_tokens = 8000
+max_input_tokens = 256000
+max_output_tokens = 16000
+max_cost_micros = 240000
 
 [model]
 kind = "SCRIPTED"

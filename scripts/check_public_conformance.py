@@ -890,7 +890,7 @@ TOOLCHAIN_CRITERIA = {
         (EVC, 'a_coding_cases_check_is_failed_by_code_that_ends_its_process_or_games_equality',
          ['std::process::exit(0)', '.init_array', 'PartialEq<i32>']),
         (ECM, 'the_project_corpus_search_set_passes_through_the_installed_binary',
-         ['coding/patch-three-ops-as-read@3'])],
+         ['coding/patch-three-ops-as-read@4'])],
     8: [(EVC, 'every_search_case_bounds_its_input_and_output_tokens',
          ['max_input_tokens.is_some()', 'max_output_tokens.is_some()'])],
 }
@@ -965,6 +965,24 @@ def evaluation_measure(t, problems, ok):
     if len(problems) == before:
         ok(f"{'evaluation measure':18} each of its eight criteria held by its "
            f"{sum(len(v) for v in MEASURE_CRITERIA.values())} tests")
+
+# Each acceptance criterion of what the baseline is measured again with, the
+# tests that hold it, and what each test's body must hold.
+RERUN_CRITERIA = {
+    1: [(EVC, 'every_search_case_bounds_each_turn_by_cost_below_its_token_ceilings',
+         ['max_cost_micros', 'by_tokens > cost'])],
+}
+RERUN_COUNT = 1
+
+
+@check('baseline measure',
+       (EVC, 'by_tokens > cost', 'by_tokens >= 0'))
+def baseline_measure(t, problems, ok):
+    before = len(problems)
+    held_criteria(t, problems, 'baseline measure', RERUN_CRITERIA, RERUN_COUNT)
+    if len(problems) == before:
+        ok(f"{'baseline measure':18} each of its {RERUN_COUNT} criteria held by its "
+           f"{sum(len(v) for v in RERUN_CRITERIA.values())} tests")
 
 
 # A release runs the whole CI gate on its tag before anything is built or

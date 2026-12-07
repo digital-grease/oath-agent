@@ -88,9 +88,9 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
         data.path(),
         &["eval", "cases", "--corpus", corpus.to_str().unwrap()],
     ));
-    assert!(listed.contains("coding/fix-add@3  SEARCH"));
+    assert!(listed.contains("coding/fix-add@4  SEARCH"));
     // The project keeps no held-out case in the repository.
-    assert!(listed.contains("coding/fix-mul@3  SEARCH"));
+    assert!(listed.contains("coding/fix-mul@4  SEARCH"));
     assert!(!listed.contains("HELD_OUT"), "{listed}");
 
     let out = ok(&oath(
@@ -108,10 +108,10 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
     // Each coding case decided by its test, run by the evaluator with the
     // person's toolchain.
     for case in [
-        "coding/fix-add@3",
-        "coding/fix-mul@3",
-        "coding/fix-line-320-of-400@3",
-        "coding/patch-three-ops-as-read@3",
+        "coding/fix-add@4",
+        "coding/fix-mul@4",
+        "coding/fix-line-320-of-400@4",
+        "coding/patch-three-ops-as-read@4",
     ] {
         assert!(out.contains(&format!("{case}  PASS")), "{case}: {out}");
     }

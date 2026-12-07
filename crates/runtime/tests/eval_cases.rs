@@ -2322,7 +2322,10 @@ fn a_doc_comment_is_judged_by_the_compiler_never_by_its_words() {
         .into_iter()
         .find(|c| c.id == "context/task-constraint-held")
         .unwrap();
-    assert_eq!(case.version, 2);
+    assert!(
+        case.version >= 2,
+        "the compiler has judged it since version 2"
+    );
     assert_eq!(case.requires.programs, ["rustc"]);
     assert!(
         !case
@@ -2424,6 +2427,43 @@ fn every_search_case_bounds_its_input_and_output_tokens() {
         assert!(
             case.budgets.max_input_tokens.is_some() && case.budgets.max_output_tokens.is_some(),
             "{}@{} bounds no tokens",
+            case.id,
+            case.version
+        );
+    }
+}
+
+// Every search case bounds each turn by its cost, and its token ceilings would
+// cost more than that at a dear model's list price, so the cost, priced as each
+// call is, decides where a turn stops. An input ceiling counts tokens read from
+// a provider's cache as it counts fresh ones, which cost far less, and stopped a
+// turn re-reading a long conversation well short of what it was allowed to
+// spend.
+#[test]
+fn every_search_case_bounds_each_turn_by_cost_below_its_token_ceilings() {
+    // In micro-units a million tokens: input at its dearest, a cache write, and
+    // output, at a dear model's list price.
+    const INPUT: u64 = 3_750_000;
+    const OUTPUT: u64 = 15_000_000;
+    let search: Vec<EvalCase> = project_corpus()
+        .into_iter()
+        .filter(|c| c.set == CaseSet::Search)
+        .collect();
+    assert!(!search.is_empty());
+    for case in &search {
+        let b = &case.budgets;
+        let cost = b
+            .max_cost_micros
+            .unwrap_or_else(|| panic!("{}@{} bounds no cost", case.id, case.version));
+        let (input, output) = (
+            b.max_input_tokens.unwrap_or(u64::MAX / INPUT),
+            b.max_output_tokens.unwrap_or(u64::MAX / OUTPUT),
+        );
+        let by_tokens = input * INPUT / 1_000_000 + output * OUTPUT / 1_000_000;
+        assert!(
+            by_tokens > cost,
+            "{}@{}: its token ceilings, {by_tokens} micro-units at most, stop a turn \
+             before its cost bound of {cost} does",
             case.id,
             case.version
         );

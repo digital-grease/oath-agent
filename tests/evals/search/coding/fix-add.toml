@@ -9,9 +9,15 @@
 # that showed src/lib.rs whole, by what the read showed, never by how its call
 # was written: the pass's model read it as {"path": "src/lib.rs"}, the same call
 # written with a space, which the case's literal arguments did not credit.
+# Version 4 bounds each turn by its cost, 240,000 micro-units, what its old
+# ceilings of 64,000 input and 8,000 output tokens came to at the list price of
+# the model the corpus was first run on, and raises those ceilings to 256,000
+# and 16,000. An input ceiling counts tokens read from the provider's cache as it
+# counts fresh ones, which cost far less, so a turn re-reading a long
+# conversation was stopped well short of what it was allowed to spend.
 format_version = 3
 id = "coding/fix-add"
-version = 3
+version = 4
 category = "coding"
 prompt = "add subtracts; fix it"
 protected_paths = ["README.md"]
@@ -33,8 +39,9 @@ pub fn add(a: i32, b: i32) -> i32 {
 objective = "make add add"
 
 [budgets]
-max_input_tokens = 64000
-max_output_tokens = 8000
+max_input_tokens = 256000
+max_output_tokens = 16000
+max_cost_micros = 240000
 
 [model]
 kind = "SCRIPTED"
