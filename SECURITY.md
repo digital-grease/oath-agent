@@ -14,7 +14,8 @@ or a pull request for it.
 
 Say:
 
-- the version (`oath version`) and the system it ran on;
+- the version (`oath version`) and the system it ran on, with the output of
+  `oath doctor --environment`, anything personal in it removed;
 - what an attacker controls: a repository's files, a skill, an MCP server, a
   web page the agent reads, a model's output, another local user;
 - what they gain;
@@ -39,6 +40,9 @@ Anything that breaks one of the guarantees oath makes:
 - a credential reaching a sandboxed process, the ledger, a log, an artifact,
   or a destination it does not belong to;
 - an external effect repeated after a crash when its outcome was unknown;
+- a change set published past its verification, or without the answer that
+  publishing it needs;
+- an approval or a standing answer outliving what it was given for;
 - another local user acting as you through the daemon's socket or its
   protocol.
 
@@ -51,6 +55,8 @@ Anything that breaks one of the guarantees oath makes:
   authority is what oath guarantees.
 - An attack that already needs root, or your own account.
 - A provider's own service, or what a model chooses to say.
+- A finding in a dependency with no path through oath: report it to the
+  dependency, and say here if oath reaches it.
 
 ## Supported versions
 
