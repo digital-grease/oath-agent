@@ -156,6 +156,129 @@ pub struct CommandLine {
     pub args: Vec<String>,
 }
 
+/// The shells whose `-c` script a check may name a command by
+/// ([`CommandLine::is_named_by`]), by file name.
+const SCRIPT_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh"];
+
+impl CommandLine {
+    /// Whether `subject`, a verifier's check's words for what it ran, names
+    /// this command, with runs of spaces and tabs taken as one space and the
+    /// ends trimmed: its program and arguments joined by spaces, or split as a
+    /// POSIX shell splits words, the program as given or by its file name; or,
+    /// for a shell given `-c` and a script, that script. A line break is never
+    /// taken as a space: a script of two lines is named only by its two lines,
+    /// so a subject cannot show one command where the run held two, as `cargo
+    /// test #` and `exit 0` on the next line would.
+    ///
+    /// A comparison of words, never a way to run them: the command is still
+    /// the argv it was launched with, and `subject` is only read. A subject
+    /// that names it some other way names nothing, so a miss costs a
+    /// question to a person and never a publish.
+    #[must_use]
+    pub fn is_named_by(&self, subject: &str) -> bool {
+        let said = collapsed(subject);
+        if said.is_empty() {
+            return false;
+        }
+        let file_name = self.program.rsplit('/').next().unwrap_or(&self.program);
+        let words = shell_words(subject);
+        for program in [self.program.as_str(), file_name] {
+            let joined = std::iter::once(program)
+                .chain(self.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if collapsed(&joined) == said {
+                return true;
+            }
+            if let Some(words) = &words
+                && words.first().map(String::as_str) == Some(program)
+                && words[1..] == self.args[..]
+            {
+                return true;
+            }
+        }
+        SCRIPT_SHELLS.contains(&file_name)
+            && self.args.len() >= 2
+            && self.args[0] == "-c"
+            && collapsed(&self.args[1]) == said
+    }
+}
+
+/// `text` with each line's runs of spaces and tabs as one space and its
+/// ends trimmed, its line breaks kept (a carriage return before one dropped)
+/// and blank lines at either end left out.
+fn collapsed(text: &str) -> String {
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            line.split([' ', '\t', '\r'])
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    lines.join("\n").trim_matches('\n').to_owned()
+}
+
+/// `text` split into words as a POSIX shell splits them, quoting only:
+/// single quotes keep everything literally, double quotes keep everything
+/// but a `\` before `"`, `\`, `$` or `` ` ``, and a `\` outside quotes keeps
+/// the next character. No expansion of any kind. `None` for a quote left
+/// open or a trailing `\`.
+fn shell_words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            c @ ('"' | '\\' | '$' | '`') => word.push(c),
+                            c => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                        },
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.push(chars.next()?);
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
 /// A host-supervised execution object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -352,5 +475,86 @@ mod tests {
         assert!(json.contains("\"args\""));
         // There is no field a shell string could be smuggled through.
         assert!(!json.contains("shell"));
+    }
+
+    fn command(argv: &[&str]) -> CommandLine {
+        CommandLine {
+            program: argv[0].to_owned(),
+            args: argv[1..].iter().map(|a| (*a).to_owned()).collect(),
+        }
+    }
+
+    // A check names a command by its argv joined, quoted as a shell would quote
+    // it or not, the program as given or by its file name, or by the script a
+    // shell was given with `-c`.
+    #[test]
+    fn a_check_names_a_command_as_a_person_would_write_it() {
+        let cargo = command(&["/usr/bin/cargo", "test", "--workspace"]);
+        for named in [
+            "cargo test --workspace",
+            "/usr/bin/cargo test --workspace",
+            "  cargo   test\t--workspace ",
+            "cargo 'test' \"--workspace\"",
+        ] {
+            assert!(cargo.is_named_by(named), "{named:?}");
+        }
+        let script = command(&["/bin/sh", "-c", "cat notes.txt && ls"]);
+        assert!(script.is_named_by("cat notes.txt && ls"));
+        assert!(script.is_named_by("/bin/sh -c 'cat notes.txt && ls'"));
+        assert!(script.is_named_by("sh -c \"cat notes.txt && ls\""));
+        let spaced = command(&["grep", "-r", "two words", "src"]);
+        assert!(spaced.is_named_by("grep -r 'two words' src"));
+        assert!(spaced.is_named_by("grep -r two\\ words src"));
+    }
+
+    // Anything else names nothing, so a miss is a question to the person, never
+    // a publish.
+    #[test]
+    fn a_check_that_names_a_command_some_other_way_names_nothing() {
+        let cargo = command(&["cargo", "test", "--workspace"]);
+        for other in [
+            "",
+            "   ",
+            "cargo test",
+            "cargo test --workspace --release",
+            "run the tests",
+            "cargo 'test --workspace'",
+            "cargo test '--workspace",
+            "bin/cargo test --workspace",
+        ] {
+            assert!(!cargo.is_named_by(other), "{other:?}");
+        }
+        // Only a shell's `-c` script is a command's other name: a program
+        // that is not a shell, given `-c`, is named by its argv alone.
+        let python = command(&["python3", "-c", "print(1)"]);
+        assert!(!python.is_named_by("print(1)"));
+        assert!(python.is_named_by("python3 -c 'print(1)'"));
+        // A shell given a file, not a script, is named by its argv.
+        let file = command(&["sh", "check.sh"]);
+        assert!(!file.is_named_by("check.sh"));
+        // A line break is never a space: a script whose second line hides
+        // behind a comment on its first is named only by both lines.
+        let hidden = command(&["sh", "-c", "cargo test --workspace #\nexit 0"]);
+        for flattened in [
+            "cargo test --workspace # exit 0",
+            "cargo test --workspace #",
+        ] {
+            assert!(!hidden.is_named_by(flattened), "{flattened:?}");
+        }
+        assert!(hidden.is_named_by("cargo test --workspace #\nexit 0"));
+        assert!(hidden.is_named_by("  cargo   test --workspace #\r\nexit 0\n"));
+    }
+
+    #[test]
+    fn shell_words_keep_quotes_and_refuse_what_is_left_open() {
+        assert_eq!(
+            shell_words("a 'b c' \"d \\\" e\" f\\ g h\\$").unwrap(),
+            ["a", "b c", "d \" e", "f g", "h$"]
+        );
+        assert_eq!(shell_words("\"a\\nb\"").unwrap(), ["a\\nb"]);
+        assert_eq!(shell_words("''").unwrap(), [""]);
+        assert!(shell_words("'open").is_none());
+        assert!(shell_words("\"open").is_none());
+        assert!(shell_words("trailing\\").is_none());
     }
 }

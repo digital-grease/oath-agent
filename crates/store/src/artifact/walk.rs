@@ -142,6 +142,10 @@ impl Place {
 /// the backstop: a keyed reference the walk missed fails the commit.
 pub const KEYED: &[(&str, &str)] = &[
     ("agent_results", "artifact_id"),
+    // A verdict's evidence, its command's output (migration 0049), which a
+    // publish on it verifies.
+    ("changeset_verification_evidence", "stderr_artifact_id"),
+    ("changeset_verification_evidence", "stdout_artifact_id"),
     ("context_checkpoints", "body_artifact_id"),
     ("event_artifact_refs", "artifact_id"),
     // An instruction file's content as accepted and as read (migration

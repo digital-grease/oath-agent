@@ -5112,6 +5112,17 @@
             "string",
             "null"
           ]
+        },
+        "evidence": {
+          "description": "The run the host bound it to: a `PASSED` check whose subject names a\ncommand the verifier ran in its view, which exited 0. Additive: absent\nfor every other check, and for every verdict recorded before evidence\nwas.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -5137,6 +5148,25 @@
           "type": "string",
           "const": "NOT_RUN"
         }
+      ]
+    },
+    "CheckEvidence": {
+      "description": "The run a verifier's check was bound to, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "description": "The operation that ran the command.",
+          "$ref": "#/$defs/OperationId"
+        },
+        "exit_code": {
+          "description": "How it exited.",
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "required": [
+        "operation_id",
+        "exit_code"
       ]
     },
     "ChangesetPublishResult": {

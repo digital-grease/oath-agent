@@ -481,6 +481,11 @@ pub struct ChangeSetVerified {
     pub verdict: crate::workspace::Verdict,
     /// The target's revision its view was made from.
     pub target_revision: String,
+    /// What the host found of its checks: each `PASSED` check it bound to a
+    /// command the verifier ran in its view that exited 0. Additive: absent
+    /// when there is none, and from every verdict recorded before evidence was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<crate::workspace::VerificationEvidence>,
 }
 
 impl From<&crate::workspace::ChangeSetVerification> for ChangeSetVerified {
@@ -492,6 +497,7 @@ impl From<&crate::workspace::ChangeSetVerification> for ChangeSetVerified {
             result_id: verification.result_id,
             verdict: verification.verdict,
             target_revision: verification.target_revision.clone(),
+            evidence: verification.evidence.clone(),
         }
     }
 }
@@ -4545,6 +4551,14 @@ impl DomainEvent {
                     .chain(e.stderr_artifact_id)
                     .collect();
             }
+            // A verdict's evidence names its runs' output, as their ends do.
+            Self::ChangeSetVerified(e) => {
+                return e
+                    .evidence
+                    .iter()
+                    .flat_map(crate::workspace::VerificationEvidence::artifacts)
+                    .collect();
+            }
             Self::TaskDeliverableProduced(e) => return vec![e.deliverable_ref],
             Self::InferenceOutputRejected(e) => return e.raw_value_ref.into_iter().collect(),
             Self::WorkspaceCreated(e) => return e.base_manifest_artifact_id.into_iter().collect(),
@@ -5177,6 +5191,14 @@ mod tests {
                 result_id: crate::ids::AgentResultId::generate(),
                 verdict: crate::workspace::Verdict::Pass,
                 target_revision: digest().to_string(),
+                evidence: vec![crate::workspace::VerificationEvidence {
+                    check: 0,
+                    operation_id: crate::ids::OperationId::generate(),
+                    process_id: crate::ids::ProcessId::generate(),
+                    exit_code: 0,
+                    stdout_artifact_id: Some(ArtifactId::generate()),
+                    stderr_artifact_id: None,
+                }],
             }),
             DomainEvent::AgentMessageSent(AgentMessageSent {
                 message_id: crate::ids::AgentMessageId::generate(),

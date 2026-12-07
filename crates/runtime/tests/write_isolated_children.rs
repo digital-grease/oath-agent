@@ -3187,3 +3187,151 @@ async fn a_persons_publish_during_a_span_is_never_the_agents() {
         Some(oath_core::restore::ChangeWriter::PersonPublish)
     );
 }
+
+/// An implementer that adds notes, running `cat notes.txt` itself when
+/// `implementer_runs`, then a verifier that runs `verifier_runs` with a
+/// shell, if anything, and passes over one check, `subject`, `PASSED`.
+fn verify_claiming(
+    implementer_runs: bool,
+    verifier_runs: Option<&'static str>,
+    subject: &'static str,
+) -> impl Fn(Named) -> Vec<serde_json::Value> {
+    move |named: Named| {
+        let mut turns = vec![delegate("implementer"), join(), create_notes()];
+        if implementer_runs {
+            turns.push(shell("cat notes.txt"));
+        }
+        turns.extend([
+            complete(named.implementer, 2),
+            answer("done"),
+            delegate_verifier(named.changeset),
+            join(),
+        ]);
+        if let Some(script) = verifier_runs {
+            turns.push(shell(script));
+        }
+        turns.extend([
+            verdict_over(
+                named.verifier,
+                "PASS",
+                &serde_json::json!([{ "subject": subject, "outcome": "PASSED" }]),
+            ),
+            answer("checked"),
+            answer("the change set was verified"),
+        ]);
+        turns
+    }
+}
+
+// A verifier's passed check naming, as the script it gave a shell, a command it
+// ran in its view that exited 0 is recorded with its verdict as evidence: the
+// run's operation and process, its exit and its output, each the host's own
+// record, read back from the store, and carried by `changeset.verified`.
+#[tokio::test]
+async fn a_passed_check_naming_the_verifiers_own_clean_run_is_its_evidence() {
+    let (lab, session_id, named) = run_naming(|_| {}, implement_then_verify("PASS")).await;
+    let verifier = the_child(&lab, session_id, "verifier");
+    let reader = lab.db.reader().unwrap();
+    let verdicts =
+        oath_store::repository::changeset::verifications(&reader, named.changeset).unwrap();
+    assert_eq!(verdicts.len(), 1);
+    let evidence = &verdicts[0].evidence;
+    assert_eq!(evidence.len(), 1, "{evidence:?}");
+    assert_eq!((evidence[0].check, evidence[0].exit_code), (0, 0));
+    let ran = oath_store::repository::process::get(&reader, evidence[0].process_id)
+        .unwrap()
+        .expect("the run it names");
+    assert_eq!(ran.owner_agent_id, Some(verifier.id));
+    assert_eq!(ran.workspace_id, verifier.workspace_id);
+    assert_eq!(ran.operation_id, Some(evidence[0].operation_id));
+    assert_eq!(ran.command.args, ["-c", "cat notes.txt"]);
+    assert_eq!(ran.exit_code, Some(0));
+    // Its output's artifacts are the run's: none for output this small,
+    // which the run's result carries inline.
+    assert_eq!(evidence[0].stdout_artifact_id, ran.stdout_artifact_id);
+    assert_eq!(evidence[0].stderr_artifact_id, ran.stderr_artifact_id);
+    assert!(verdicts[0].is_evidenced());
+    let verified = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|e| match e.payload {
+            DomainEvent::ChangeSetVerified(verified) => Some(verified),
+            _ => None,
+        })
+        .expect("changeset.verified");
+    assert_eq!(
+        &verified.evidence, evidence,
+        "the event says what the record says"
+    );
+}
+
+// A pass whose check names no clean run of the verifier's own still reviews its
+// change set, and has no evidence: not a verifier that ran nothing, not one
+// whose check names the implementer's run of the same command, in another view,
+// and not one whose own run of what it names exited non-zero.
+#[tokio::test]
+async fn a_pass_naming_no_clean_run_of_the_verifiers_own_reviews_with_no_evidence() {
+    for (implementer_runs, verifier_runs, subject) in [
+        (false, None, "cargo test --workspace"),
+        (true, None, "cat notes.txt"),
+        (
+            false,
+            Some("cat notes.txt; exit 3"),
+            "cat notes.txt; exit 3",
+        ),
+    ] {
+        let (lab, _session_id, named) = run_naming(
+            |_| {},
+            verify_claiming(implementer_runs, verifier_runs, subject),
+        )
+        .await;
+        let made = changeset(&lab, named.changeset);
+        assert_eq!(
+            made.status,
+            oath_core::workspace::ChangeSetStatus::Reviewed,
+            "{subject}: a pass still reviews"
+        );
+        let verdicts = oath_store::repository::changeset::verifications(
+            &lab.db.reader().unwrap(),
+            named.changeset,
+        )
+        .unwrap();
+        assert_eq!(verdicts.len(), 1, "{subject}");
+        assert!(
+            verdicts[0].evidence.is_empty() && !verdicts[0].is_evidenced(),
+            "{subject}: {:?}",
+            verdicts[0].evidence
+        );
+    }
+}
+
+// A session whose verifier's pass recorded evidence is deleted whole: its
+// evidence first, before the verdict, the operation and the process the
+// evidence names, so the deletion's foreign keys hold and nothing of the
+// verdict is left.
+#[tokio::test]
+async fn a_session_whose_pass_has_evidence_is_deleted_whole() {
+    let (lab, session_id, _named, host) =
+        run_naming_host(|_| {}, implement_then_verify("PASS")).await;
+    let count = |table: &str| -> i64 {
+        lab.db
+            .reader()
+            .unwrap()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count("changeset_verification_evidence"), 1);
+    assert_eq!(count("changeset_verifications"), 1);
+    host.delete(
+        oath_core::principal::LOCAL_USER,
+        session_id,
+        true,
+        Cancellation::new(),
+    )
+    .await
+    .expect("the session is deleted");
+    assert_eq!(count("changeset_verification_evidence"), 0);
+    assert_eq!(count("changeset_verifications"), 0);
+}

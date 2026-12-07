@@ -356,6 +356,12 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "turn_allocations",
         sql: include_str!("migrations/0048_turn_allocations.sql"),
         rebuilds_tables: true,
+    }, // What the host found of a verifier's checks, a table of its own
+    Migration {
+        version: 49,
+        name: "verification_evidence",
+        sql: include_str!("migrations/0049_verification_evidence.sql"),
+        rebuilds_tables: false,
     },
 ];
 
@@ -3048,6 +3054,61 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    // Migration 0049 adds the evidence table, empty, and keeps every other
+    // table's every column and row; no table is rebuilt, so every verdict
+    // before it is kept with no evidence, never upgraded. A row names a check
+    // once.
+    #[test]
+    fn migration_0049_adds_the_evidence_table_and_keeps_every_verdict() {
+        let connection = store_before(Schema::Operational, 49);
+        plant_everywhere(&connection);
+        let before = every_row(&connection);
+        let migration = MIGRATIONS.iter().find(|m| m.version == 49).unwrap();
+        assert!(!migration.rebuilds_tables, "no table is rebuilt");
+        migrate_between(&connection, Schema::Operational, 49, 50);
+        let after = every_row(&connection);
+        assert_eq!(after.len(), before.len() + 1, "one table is added");
+        let mut kept = before.iter();
+        for (table, columns, rows) in &after {
+            if table == "changeset_verification_evidence" {
+                assert!(rows.is_empty(), "no verdict before it has evidence");
+                continue;
+            }
+            let (before_table, columns_before, rows_before) = kept.next().unwrap();
+            assert_eq!(table, before_table);
+            assert_eq!(columns, columns_before, "{table} kept every column");
+            assert_eq!(rows, rows_before, "{table} kept every row as it was");
+        }
+        assert!(
+            before
+                .iter()
+                .any(|(table, _, rows)| table == "changeset_verifications" && !rows.is_empty()),
+            "a verdict was planted"
+        );
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        let row = "INSERT INTO changeset_verification_evidence
+                       (verification_id, check_index, operation_id, process_id, exit_code)
+                   VALUES ('verification_1', 0, 'operation_1', 'process_1', 0)";
+        connection.execute(row, []).unwrap();
+        assert!(
+            connection.execute(row, []).is_err(),
+            "a verdict's check has one record"
+        );
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO changeset_verification_evidence
+                         (verification_id, check_index, operation_id, process_id, exit_code)
+                     VALUES ('verification_1', -1, 'operation_1', 'process_1', 0)",
+                    [],
+                )
+                .is_err(),
+            "a check's position counts from 0"
+        );
     }
 
     // Migration 0044 adds its eight tables and keeps every other table's every

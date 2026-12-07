@@ -1511,13 +1511,19 @@ impl AgentHost {
         let Some(changeset) = oath_store::repository::changeset::get(reader, changeset_id)? else {
             return Ok(None);
         };
-        let Some(target_revision) = child
-            .workspace_id
-            .and_then(|id| workspace_repo::get(reader, id).ok().flatten())
-            .and_then(|view| view.base_ref)
-        else {
+        let Some((view, target_revision)) = child.workspace_id.and_then(|id| {
+            workspace_repo::get(reader, id)
+                .ok()
+                .flatten()
+                .and_then(|view| view.base_ref.map(|revision| (id, revision)))
+        }) else {
             return Ok(None);
         };
+        // What the host finds of its checks among the processes it ran on
+        // its task, as they are at this commit: its own runs, in its view,
+        // that exited 0.
+        let runs = oath_store::repository::process::list_for_task(reader, child.task_id)?;
+        let evidence = details.evidence(child.id, view, &runs);
         Ok(Some((
             oath_core::workspace::ChangeSetVerification {
                 id: self.writer.ids().next(),
@@ -1526,6 +1532,7 @@ impl AgentHost {
                 result_id,
                 verdict,
                 target_revision,
+                evidence,
                 created_at: now,
             },
             changeset.source_workspace_id,
@@ -3411,7 +3418,10 @@ pub fn render_contract(task: &Task) -> String {
                  your result's details give a verdict, PASS or FAIL, and each check you made: \
                  what you ran or read, whether it PASSED, FAILED or was NOT_RUN, and what it \
                  showed. A PASS rests on at least one check that PASSED and none that \
-                 FAILED.\n"
+                 FAILED. A check of a command you ran names it as its subject as you ran it, \
+                 its program and arguments separated by spaces, or the script you gave a \
+                 shell: the host finds your run by that, and a pass resting on no run it \
+                 finds is asked of the person before it is published.\n"
             ));
         } else {
             text.push_str(&format!(

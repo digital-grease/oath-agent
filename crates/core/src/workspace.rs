@@ -13,8 +13,9 @@ use crate::artifact::ContentDigest;
 use crate::error::DomainError;
 use crate::ids::{
     AgentId, AgentResultId, ArtifactId, ChangeSetId, ChangeSetVerificationId, OperationId,
-    PrincipalId, PublishJournalId, WorkspaceId, WorkspaceTrustId,
+    PrincipalId, ProcessId, PublishJournalId, WorkspaceId, WorkspaceTrustId,
 };
+use crate::process::{Process, ProcessStatus};
 use crate::time::Timestamp;
 
 /// How a workspace view relates to the underlying files.
@@ -588,6 +589,105 @@ impl VerifierDetails {
             }
         }
     }
+
+    /// The evidence the host finds for this verdict's checks among `runs`,
+    /// the processes run on the verifier's task, in the order they started.
+    ///
+    /// A `PASSED` check is evidenced by the latest of `runs` its subject
+    /// names ([`crate::process::CommandLine::is_named_by`]) that is the
+    /// verifier's own, in its view `view`, run by an operation and ended:
+    /// when that one exited 0. A run by another agent or in another view,
+    /// still running, or ended otherwise than by exiting 0 is not evidence,
+    /// and neither is a check that `FAILED` or was `NOT_RUN`. A `FAIL` has
+    /// none, since it publishes nothing. Only the subjects are the
+    /// verifier's words; everything recorded is the host's.
+    #[must_use]
+    pub fn evidence(
+        &self,
+        verifier: AgentId,
+        view: WorkspaceId,
+        runs: &[Process],
+    ) -> Vec<VerificationEvidence> {
+        if self.verdict != Verdict::Pass {
+            return Vec::new();
+        }
+        let own: Vec<(&Process, OperationId)> = runs
+            .iter()
+            .filter(|run| {
+                run.owner_agent_id == Some(verifier)
+                    && run.workspace_id == Some(view)
+                    && run.status.is_terminal()
+            })
+            .filter_map(|run| run.operation_id.map(|operation| (run, operation)))
+            .collect();
+        let mut found = Vec::new();
+        for (index, check) in self.checks.iter().enumerate() {
+            if check.outcome != CheckOutcome::Passed {
+                continue;
+            }
+            // The last of those it names, since `runs` is in the order they
+            // started: a command run again after a failure decides.
+            let Some((run, operation_id)) = own
+                .iter()
+                .rev()
+                .find(|(run, _)| run.command.is_named_by(&check.subject))
+            else {
+                continue;
+            };
+            if run.status != ProcessStatus::Exited || run.exit_code != Some(0) {
+                continue;
+            }
+            let Ok(check) = u32::try_from(index) else {
+                break;
+            };
+            found.push(VerificationEvidence {
+                check,
+                operation_id: *operation_id,
+                process_id: run.id,
+                exit_code: 0,
+                stdout_artifact_id: run.stdout_artifact_id,
+                stderr_artifact_id: run.stderr_artifact_id,
+            });
+        }
+        found
+    }
+}
+
+/// What the host found of one of a verifier's checks: a `PASSED` check whose
+/// subject names a command the verifier ran in its view, which exited 0.
+///
+/// Computed by the host in the commit that records the verdict, from the
+/// verifier's processes as they were then ([`VerifierDetails::evidence`]).
+/// A person's standing answer publishes only a pass with some.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct VerificationEvidence {
+    /// The check's position in the verifier's `checks[]`, from 0.
+    pub check: u32,
+    /// The operation that ran the command.
+    pub operation_id: OperationId,
+    /// The process it ran as.
+    pub process_id: ProcessId,
+    /// How it exited: 0 for every record while only an exit of 0 is
+    /// evidence, kept so the record says what the host saw.
+    pub exit_code: i32,
+    /// What it wrote to stdout, when the run stored it as an artifact, as it
+    /// stores output past the inline bound; output smaller than that is carried
+    /// inline by the run's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_artifact_id: Option<ArtifactId>,
+    /// What it wrote to stderr, stored as its stdout is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_artifact_id: Option<ArtifactId>,
+}
+
+impl VerificationEvidence {
+    /// The artifacts the evidence names, which a publish on it verifies.
+    pub fn artifacts(&self) -> impl Iterator<Item = ArtifactId> + '_ {
+        self.stdout_artifact_id
+            .into_iter()
+            .chain(self.stderr_artifact_id)
+    }
 }
 
 /// One verifier's verdict on one change set.
@@ -610,8 +710,24 @@ pub struct ChangeSetVerification {
     pub verdict: Verdict,
     /// The target's revision its view was made from.
     pub target_revision: String,
+    /// What the host found of its checks: for each `PASSED` check whose
+    /// subject names a command the verifier ran in its view that exited 0,
+    /// that run. Empty for a `FAIL`, for a pass no check of which the host
+    /// could bind, and for every verdict recorded before evidence was, which is
+    /// never upgraded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<VerificationEvidence>,
     /// When it was recorded.
     pub created_at: Timestamp,
+}
+
+impl ChangeSetVerification {
+    /// Whether a person's standing answer may publish on this verdict: a pass
+    /// the host bound to at least one command its verifier ran.
+    #[must_use]
+    pub fn is_evidenced(&self) -> bool {
+        self.verdict == Verdict::Pass && !self.evidence.is_empty()
+    }
 }
 
 /// The target's content before a publish overwrote one path.
@@ -1013,6 +1129,185 @@ mod tests {
                 "FAIL over {outcomes:?}"
             );
         }
+    }
+
+    /// One of a verifier's ended runs, for [`VerifierDetails::evidence`].
+    fn run(
+        verifier: AgentId,
+        view: WorkspaceId,
+        argv: &[&str],
+        status: crate::process::ProcessStatus,
+        exit_code: Option<i32>,
+    ) -> Process {
+        Process {
+            id: ProcessId::generate(),
+            owner_agent_id: Some(verifier),
+            task_id: Some(crate::ids::TaskId::generate()),
+            workspace_id: Some(view),
+            plugin_instance_id: None,
+            sandbox_id: crate::ids::SandboxId::generate(),
+            operation_id: Some(OperationId::generate()),
+            command: crate::process::CommandLine {
+                program: argv[0].to_owned(),
+                args: argv[1..].iter().map(|a| (*a).to_owned()).collect(),
+            },
+            lifecycle_class: crate::process::ProcessLifecycleClass::Attached,
+            supervisor_backend: None,
+            supervisor_identity: None,
+            status,
+            started_at: Timestamp::UNIX_EPOCH,
+            ended_at: Some(Timestamp::UNIX_EPOCH),
+            stdout_artifact_id: Some(ArtifactId::generate()),
+            stderr_artifact_id: None,
+            exit_code,
+            limit_reached: None,
+            applied_syscall_filter: None,
+        }
+    }
+
+    fn checked(verdict: Verdict, checks: &[(&str, CheckOutcome)]) -> VerifierDetails {
+        VerifierDetails {
+            verdict,
+            checks: checks
+                .iter()
+                .map(|(subject, outcome)| VerificationCheck {
+                    subject: (*subject).to_owned(),
+                    outcome: *outcome,
+                    detail: None,
+                })
+                .collect(),
+        }
+    }
+
+    // A passed check is evidenced by the verifier's own run of the command it
+    // names, in its view, ended with exit 0; the record is the host's: the
+    // run's operation, process, exit and output.
+    #[test]
+    fn a_passed_check_is_evidenced_by_the_verifiers_own_run_that_exited_zero() {
+        use crate::process::ProcessStatus::Exited;
+        let (verifier, view) = (AgentId::generate(), WorkspaceId::generate());
+        let ran = run(
+            verifier,
+            view,
+            &["/bin/sh", "-c", "cargo test"],
+            Exited,
+            Some(0),
+        );
+        let details = checked(
+            Verdict::Pass,
+            &[
+                ("README.md", CheckOutcome::Passed),
+                ("cargo test", CheckOutcome::Passed),
+                ("cargo clippy", CheckOutcome::NotRun),
+            ],
+        );
+        let evidence = details.evidence(verifier, view, std::slice::from_ref(&ran));
+        assert_eq!(
+            evidence,
+            [VerificationEvidence {
+                check: 1,
+                operation_id: ran.operation_id.unwrap(),
+                process_id: ran.id,
+                exit_code: 0,
+                stdout_artifact_id: ran.stdout_artifact_id,
+                stderr_artifact_id: None,
+            }]
+        );
+        assert_eq!(
+            evidence[0].artifacts().collect::<Vec<_>>(),
+            [ran.stdout_artifact_id.unwrap()]
+        );
+        // A fail has none: it publishes nothing.
+        let failed = checked(Verdict::Fail, &[("cargo test", CheckOutcome::Passed)]);
+        assert!(failed.evidence(verifier, view, &[ran]).is_empty());
+    }
+
+    // A run by another agent or in another view, one not run by an operation,
+    // one still running, one that failed or exited otherwise, evidences
+    // nothing; nor does a check that failed or was not run; and of a command
+    // run twice, the later run decides.
+    #[test]
+    fn nothing_but_the_verifiers_own_last_clean_run_is_evidence() {
+        use crate::process::ProcessStatus::{Cancelled, Exited, Failed, Running};
+        let (verifier, view) = (AgentId::generate(), WorkspaceId::generate());
+        let passed = checked(Verdict::Pass, &[("make check", CheckOutcome::Passed)]);
+        let argv = ["make", "check"];
+        let mut not_an_operation = run(verifier, view, &argv, Exited, Some(0));
+        not_an_operation.operation_id = None;
+        for runs in [
+            vec![run(AgentId::generate(), view, &argv, Exited, Some(0))],
+            vec![run(
+                verifier,
+                WorkspaceId::generate(),
+                &argv,
+                Exited,
+                Some(0),
+            )],
+            vec![not_an_operation],
+            vec![run(verifier, view, &argv, Running, None)],
+            vec![run(verifier, view, &argv, Exited, Some(2))],
+            vec![run(verifier, view, &argv, Failed, None)],
+            vec![run(verifier, view, &argv, Cancelled, None)],
+            vec![run(verifier, view, &["make", "test"], Exited, Some(0))],
+            vec![
+                run(verifier, view, &argv, Exited, Some(0)),
+                run(verifier, view, &argv, Exited, Some(1)),
+            ],
+        ] {
+            assert!(
+                passed.evidence(verifier, view, &runs).is_empty(),
+                "{runs:?}"
+            );
+        }
+        let again = [
+            run(verifier, view, &argv, Exited, Some(1)),
+            run(verifier, view, &argv, Exited, Some(0)),
+        ];
+        let evidence = passed.evidence(verifier, view, &again);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].process_id, again[1].id);
+        for outcome in [CheckOutcome::Failed, CheckOutcome::NotRun] {
+            let unclaimed = checked(Verdict::Pass, &[("make check", outcome)]);
+            assert!(unclaimed.evidence(verifier, view, &again).is_empty());
+        }
+    }
+
+    // A standing answer publishes a pass with evidence, and nothing else: not a
+    // fail, and not a pass without any.
+    #[test]
+    fn only_a_pass_with_evidence_is_evidenced() {
+        let mut verdict = ChangeSetVerification {
+            id: ChangeSetVerificationId::generate(),
+            changeset_id: ChangeSetId::generate(),
+            verifier_agent_id: AgentId::generate(),
+            result_id: AgentResultId::generate(),
+            verdict: Verdict::Pass,
+            target_revision: "blake3:00".to_owned(),
+            evidence: Vec::new(),
+            created_at: Timestamp::UNIX_EPOCH,
+        };
+        assert!(!verdict.is_evidenced());
+        verdict.evidence.push(VerificationEvidence {
+            check: 0,
+            operation_id: OperationId::generate(),
+            process_id: ProcessId::generate(),
+            exit_code: 0,
+            stdout_artifact_id: None,
+            stderr_artifact_id: None,
+        });
+        assert!(verdict.is_evidenced());
+        verdict.verdict = Verdict::Fail;
+        assert!(!verdict.is_evidenced());
+        // A verdict recorded before evidence was reads with none, and is never
+        // upgraded.
+        let legacy = serde_json::json!({
+            "id": verdict.id, "changeset_id": verdict.changeset_id,
+            "verifier_agent_id": verdict.verifier_agent_id, "result_id": verdict.result_id,
+            "verdict": "PASS", "target_revision": "blake3:00",
+            "created_at": verdict.created_at,
+        });
+        let read: ChangeSetVerification = serde_json::from_value(legacy).unwrap();
+        assert!(read.evidence.is_empty() && !read.is_evidenced());
     }
 
     #[test]

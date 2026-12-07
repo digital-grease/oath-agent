@@ -448,6 +448,21 @@ pub struct CheckSummary {
     pub check: CheckResult,
     /// What it showed, briefly.
     pub detail: Option<String>,
+    /// The run the host bound it to: a `PASSED` check whose subject names a
+    /// command the verifier ran in its view, which exited 0. Additive: absent
+    /// for every other check, and for every verdict recorded before evidence
+    /// was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CheckEvidence>,
+}
+
+/// The run a verifier's check was bound to, as a client is shown it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CheckEvidence {
+    /// The operation that ran the command.
+    pub operation_id: oath_core::ids::OperationId,
+    /// How it exited.
+    pub exit_code: i32,
 }
 
 /// One verifier's verdict on a change set, as a client is shown it.

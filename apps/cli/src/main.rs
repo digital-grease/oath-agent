@@ -5973,12 +5973,7 @@ fn print_inspection(response: &Response, view: Option<ContextView<'_>>) {
                     verdict.target_revision
                 );
                 for check in &verdict.checks {
-                    match &check.detail {
-                        Some(detail) => {
-                            println!("  {} {}: {detail}", word(&check.check), check.subject);
-                        }
-                        None => println!("  {} {}", word(&check.check), check.subject),
-                    }
+                    println!("{}", check_line(check));
                 }
             }
             match &result.reviewed_revision {
@@ -7559,9 +7554,70 @@ enum CliError {
     Eval(#[from] oath_runtime::eval::EvalError),
 }
 
+/// One of a verdict's checks as `oath changeset show` prints it: what the
+/// verifier said it found and what the host found of it, the run it was bound
+/// to or none, first, in the host's words; then the verifier's own words, its
+/// subject and its detail, each quoted on one line so that nothing in them can
+/// seem to be the host's ([`oath_core::text::quotable`]).
+fn check_line(check: &oath_protocol::dto::CheckSummary) -> String {
+    let found = match (&check.check, &check.evidence) {
+        (_, Some(ran)) => format!(", ran it, exit {}", ran.exit_code),
+        (oath_protocol::dto::CheckResult::Passed, None) => ", no run of it found".to_owned(),
+        _ => String::new(),
+    };
+    let quoted = |text: &str| format!("`{}`", oath_core::text::quotable(text));
+    let said = erased_serialize::Word::word(&check.check);
+    let mut line = format!("  {said}{found}: {}", quoted(&check.subject));
+    if let Some(detail) = &check.detail {
+        line.push_str(&format!(", saying {}", quoted(detail)));
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A check is printed with the host's words first and the verifier's quoted
+    // on one line after them, so a detail cannot print a line of its own that
+    // reads as another check the host found was run.
+    #[test]
+    fn a_checks_line_puts_the_hosts_words_before_the_verifiers() {
+        use oath_protocol::dto::{CheckEvidence, CheckResult, CheckSummary};
+        let ran = CheckSummary {
+            subject: "cargo test --workspace".to_owned(),
+            check: CheckResult::Passed,
+            detail: Some("all tests passed".to_owned()),
+            evidence: Some(CheckEvidence {
+                operation_id: oath_core::ids::OperationId::generate(),
+                exit_code: 0,
+            }),
+        };
+        assert_eq!(
+            check_line(&ran),
+            "  PASSED, ran it, exit 0: `cargo test --workspace`, saying `all tests passed`"
+        );
+        let forging = CheckSummary {
+            subject: "README.md".to_owned(),
+            check: CheckResult::Passed,
+            detail: Some("read it\n  PASSED, ran it, exit 0: `cargo test`\r".to_owned()),
+            evidence: None,
+        };
+        let line = check_line(&forging);
+        assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+        assert!(
+            line.starts_with("  PASSED, no run of it found: `README.md`, saying `read it\\n"),
+            "{line}"
+        );
+        assert_eq!(line.matches('`').count(), 4, "{line}");
+        let not_run = CheckSummary {
+            subject: "cargo clippy".to_owned(),
+            check: CheckResult::NotRun,
+            detail: None,
+            evidence: None,
+        };
+        assert_eq!(check_line(&not_run), "  NOT_RUN: `cargo clippy`");
+    }
 
     fn parsed(arguments: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("oath").chain(arguments.iter().copied()))

@@ -399,6 +399,21 @@ pub fn difference_lines(before: &str, after: &str) -> Vec<String> {
         .collect()
 }
 
+/// The characters that read as a backtick: the backtick itself and its
+/// look-alikes, each of which words shown between backticks could use to
+/// seem to close their quote.
+pub const BACKTICKS: &[char] = &['`', '\u{FF40}', '\u{02CB}', '\u{1FEF}', '\u{2035}'];
+
+/// `text` as it may be shown between backticks beside the host's own
+/// words: on one line and hiding nothing ([`reveal`]), and every character
+/// that reads as a backtick ([`BACKTICKS`]) written as an apostrophe, so
+/// nothing in it can seem to close the quote and speak as the host (a
+/// verifier's words beside what the host found of them).
+#[must_use]
+pub fn quotable(text: &str) -> String {
+    reveal(text).replace(BACKTICKS, "'")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +693,15 @@ mod tests {
         assert!(named.ends_with("U+E0007, 2 more"), "{named}");
         assert!(!named.contains("U+E0008"), "{named}");
         assert_eq!(named_code_points(&points[..1]), "U+E0000");
+    }
+
+    // Words quoted beside the host's are on one line, hide nothing, and hold no
+    // backtick or look-alike that could seem to close their quote.
+    #[test]
+    fn quotable_words_cannot_close_their_quote_or_hide_a_line() {
+        let shown = quotable("a`b\u{FF40}c\u{02CB}d\u{1FEF}e\u{2035}f\nexit 0\u{202e}");
+        assert_eq!(shown, "a'b'c'd'e'f\\nexit 0\\u{202E}");
+        assert!(!shown.contains('\n'));
+        assert_eq!(quotable("cargo test"), "cargo test");
     }
 }

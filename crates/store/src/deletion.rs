@@ -1192,7 +1192,25 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
         &plan.kernels,
     )?;
     // Children's results, messages, and the views and change sets they
-    // worked in.
+    // worked in. A verdict's evidence first, which names it, its operation
+    // and its process.
+    tx.execute(
+        "DELETE FROM changeset_verification_evidence
+         WHERE verification_id IN (
+                   SELECT id FROM changeset_verifications
+                   WHERE changeset_id IN (SELECT value FROM json_each(?1))
+                      OR result_id IN (SELECT value FROM json_each(?2))
+                      OR verifier_agent_id IN (SELECT value FROM json_each(?3)))
+            OR process_id IN (SELECT value FROM json_each(?4))
+            OR operation_id IN (SELECT value FROM json_each(?5))",
+        params![
+            j(&plan.changesets),
+            j(&plan.results),
+            j(&plan.agents),
+            j(&plan.processes),
+            j(&plan.operations)
+        ],
+    )?;
     tx.execute(
         "DELETE FROM changeset_verifications
          WHERE changeset_id IN (SELECT value FROM json_each(?1))

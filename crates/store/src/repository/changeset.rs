@@ -18,11 +18,11 @@ use oath_core::Timestamp;
 use oath_core::artifact::ContentDigest;
 use oath_core::ids::{
     AgentId, AgentResultId, ArtifactId, ChangeSetId, ChangeSetVerificationId, OperationId,
-    PublishJournalId, WorkspaceId,
+    ProcessId, PublishJournalId, WorkspaceId,
 };
 use oath_core::workspace::{
     ChangeSetStatus, ChangeSetVerification, FileChange, PublishBackup, PublishJournal,
-    PublishJournalStatus, Verdict, WorkspaceChangeSet,
+    PublishJournalStatus, Verdict, VerificationEvidence, WorkspaceChangeSet,
 };
 
 use super::{
@@ -320,7 +320,26 @@ pub(crate) fn record_verification(
             verification.created_at.to_rfc3339(),
         ],
     )
-    .map_err(|e| classify_insert_error("change-set verification", id, e))?;
+    .map_err(|e| classify_insert_error("change-set verification", id.clone(), e))?;
+    // What the host found of its checks, in the same commit.
+    for evidence in &verification.evidence {
+        tx.execute(
+            "INSERT INTO changeset_verification_evidence
+                 (verification_id, check_index, operation_id, process_id, exit_code,
+                  stdout_artifact_id, stderr_artifact_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &id,
+                evidence.check,
+                evidence.operation_id.to_string(),
+                evidence.process_id.to_string(),
+                evidence.exit_code,
+                evidence.stdout_artifact_id.map(|a| a.to_string()),
+                evidence.stderr_artifact_id.map(|a| a.to_string()),
+            ],
+        )
+        .map_err(|e| classify_insert_error("verification evidence", id.clone(), e))?;
+    }
     let status: ChangeSetStatus = enum_from_sql(TABLE, "status", &status)?;
     if verification.verdict == Verdict::Pass
         && matches!(status, ChangeSetStatus::Created | ChangeSetStatus::Reviewed)
@@ -375,10 +394,59 @@ pub fn verifications(
             )?,
             verdict: enum_from_sql(VERIFICATIONS, "verdict", &column::<String>(row, 4)?)?,
             target_revision: column(row, 5)?,
+            evidence: Vec::new(),
             created_at: timestamp_from_sql(
                 VERIFICATIONS,
                 "created_at",
                 &column::<String>(row, 6)?,
+            )?,
+        });
+    }
+    for verification in &mut out {
+        verification.evidence = evidence(connection, verification.id)?;
+    }
+    Ok(out)
+}
+
+const EVIDENCE: &str = "changeset_verification_evidence";
+
+/// What the host found of one verdict's checks, in the order of its checks.
+/// Empty for a verdict with none, which every verdict before migration 0049 is.
+fn evidence(
+    connection: &Connection,
+    verification_id: ChangeSetVerificationId,
+) -> StoreResult<Vec<VerificationEvidence>> {
+    let mut statement = connection.prepare(
+        "SELECT check_index, operation_id, process_id, exit_code, stdout_artifact_id,
+                stderr_artifact_id
+         FROM changeset_verification_evidence WHERE verification_id = ?1
+         ORDER BY check_index",
+    )?;
+    let mut rows = statement.query([verification_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(VerificationEvidence {
+            check: column(row, 0)?,
+            operation_id: id_from_sql::<OperationId>(
+                EVIDENCE,
+                "operation_id",
+                &column::<String>(row, 1)?,
+            )?,
+            process_id: id_from_sql::<ProcessId>(
+                EVIDENCE,
+                "process_id",
+                &column::<String>(row, 2)?,
+            )?,
+            exit_code: column(row, 3)?,
+            stdout_artifact_id: opt_id_from_sql::<ArtifactId>(
+                EVIDENCE,
+                "stdout_artifact_id",
+                column(row, 4)?,
+            )?,
+            stderr_artifact_id: opt_id_from_sql::<ArtifactId>(
+                EVIDENCE,
+                "stderr_artifact_id",
+                column(row, 5)?,
             )?,
         });
     }

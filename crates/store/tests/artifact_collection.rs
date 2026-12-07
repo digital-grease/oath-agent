@@ -328,6 +328,8 @@ fn every_place() -> Vec<Place> {
     };
     vec![
         column("agent_results", "artifact_id"),
+        column("changeset_verification_evidence", "stderr_artifact_id"),
+        column("changeset_verification_evidence", "stdout_artifact_id"),
         column("context_checkpoints", "body_artifact_id"),
         column("event_artifact_refs", "artifact_id"),
         column("integrations", "card_artifact_id"),

@@ -476,7 +476,7 @@ fn unmapped(error: UnmappedValue) -> DaemonError {
 pub(crate) fn changeset_result(
     found: &oath_runtime::inspect::ChangesetInspection,
 ) -> oath_protocol::command::ChangesetInspectResult {
-    use oath_protocol::dto::{CheckSummary, FileChangeSummary, VerdictSummary};
+    use oath_protocol::dto::{CheckEvidence, CheckSummary, FileChangeSummary, VerdictSummary};
     let changeset = &found.changeset;
     oath_protocol::command::ChangesetInspectResult {
         changeset_id: changeset.id,
@@ -507,10 +507,20 @@ pub(crate) fn changeset_result(
                 checks: verdict
                     .checks
                     .iter()
-                    .map(|check| CheckSummary {
+                    .enumerate()
+                    .map(|(index, check)| CheckSummary {
                         subject: check.subject.clone(),
                         check: check.outcome.into(),
                         detail: check.detail.clone(),
+                        evidence: verdict
+                            .verification
+                            .evidence
+                            .iter()
+                            .find(|found| usize::try_from(found.check).ok() == Some(index))
+                            .map(|found| CheckEvidence {
+                                operation_id: found.operation_id,
+                                exit_code: found.exit_code,
+                            }),
                     })
                     .collect(),
             })
@@ -541,5 +551,68 @@ mod tests {
         assert_eq!(cut.omitted, (long.len() - cut.text.len()) as u64);
         assert!(cut.omitted > 0);
         assert!(!cut.text.contains('\u{FFFD}'), "cut on a boundary");
+    }
+
+    // Each check `changeset.inspect` shows carries the run the host bound it
+    // to, its operation and exit, and a check it bound to nothing carries none.
+    #[test]
+    fn a_change_sets_checks_say_what_the_host_found_of_each() {
+        use oath_core::ids::{
+            AgentId, AgentResultId, ArtifactId, ChangeSetId, ChangeSetVerificationId, OperationId,
+            ProcessId, WorkspaceId,
+        };
+        use oath_core::workspace::{
+            ChangeSetStatus, ChangeSetVerification, CheckOutcome, Verdict, VerificationCheck,
+            VerificationEvidence, WorkspaceChangeSet,
+        };
+        let changeset_id = ChangeSetId::generate();
+        let operation_id = OperationId::generate();
+        let check = |subject: &str| VerificationCheck {
+            subject: subject.to_owned(),
+            outcome: CheckOutcome::Passed,
+            detail: None,
+        };
+        let found = oath_runtime::inspect::ChangesetInspection {
+            changeset: WorkspaceChangeSet {
+                id: changeset_id,
+                source_workspace_id: WorkspaceId::generate(),
+                target_workspace_id: WorkspaceId::generate(),
+                base_ref: "blake3:00".to_owned(),
+                file_changes: Vec::new(),
+                diff_artifact_id: ArtifactId::generate(),
+                test_artifact_ids: Vec::new(),
+                status: ChangeSetStatus::Reviewed,
+                reviewed_revision: Some("blake3:00".to_owned()),
+                excluded_paths: Vec::new(),
+                created_at: oath_core::Timestamp::UNIX_EPOCH,
+            },
+            maker: Some(AgentId::generate()),
+            sizes: Vec::new(),
+            verdicts: vec![oath_runtime::inspect::VerdictInspection {
+                verification: ChangeSetVerification {
+                    id: ChangeSetVerificationId::generate(),
+                    changeset_id,
+                    verifier_agent_id: AgentId::generate(),
+                    result_id: AgentResultId::generate(),
+                    verdict: Verdict::Pass,
+                    target_revision: "blake3:00".to_owned(),
+                    evidence: vec![VerificationEvidence {
+                        check: 1,
+                        operation_id,
+                        process_id: ProcessId::generate(),
+                        exit_code: 0,
+                        stdout_artifact_id: None,
+                        stderr_artifact_id: None,
+                    }],
+                    created_at: oath_core::Timestamp::UNIX_EPOCH,
+                },
+                checks: vec![check("README.md"), check("cargo test")],
+            }],
+        };
+        let shown = changeset_result(&found);
+        let checks = &shown.verdicts[0].checks;
+        assert_eq!(checks[0].evidence, None, "bound to nothing");
+        let ran = checks[1].evidence.expect("bound to its run");
+        assert_eq!((ran.operation_id, ran.exit_code), (operation_id, 0));
     }
 }

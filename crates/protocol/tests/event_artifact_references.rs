@@ -20,6 +20,8 @@ const REFERENCING: &[&str] = &[
     "agent.message.sent",
     "agent.result.recorded",
     "changeset.created",
+    // A verdict's evidence, its runs' output.
+    "changeset.verified",
     "context.checkpoint.created",
     "inference.output.rejected",
     "integration.card.recorded",

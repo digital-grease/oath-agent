@@ -133,6 +133,7 @@ fn samples() -> Vec<DomainEvent> {
             result_id: oath_core::ids::AgentResultId::generate(),
             verdict: oath_core::workspace::Verdict::Fail,
             target_revision: "blake3:00".into(),
+            evidence: Vec::new(),
         }),
         DomainEvent::AgentMessageSent(oath_core::event::AgentMessageSent {
             message_id: oath_core::ids::AgentMessageId::generate(),

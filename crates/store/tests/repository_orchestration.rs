@@ -181,6 +181,7 @@ fn verify(
         result_id: result.id,
         verdict,
         target_revision: revision.into(),
+        evidence: Vec::new(),
         created_at: h.now(),
     };
     commit(
