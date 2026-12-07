@@ -96,5 +96,19 @@ of yours). An answer covers the resource it was asked for and no other.
 - `oath approval show <approval>` prints everything a waiting call would
   send.
 
+A child agent's changes reach your folder only once a verifier child
+has passed them and they are published, by you or by the agent with your
+answer. That question names the verifier, the revision of your folder it
+checked, and each of its checks, oath's words of it first: "ran it,
+exit 0" for a command the verifier ran in its copy of your folder that
+succeeded, "no run of it found" for a check it only says it made, then
+the verifier's own words in backticks, on one line, its line breaks
+shown as `\n`. A `policy` answer stops later publishes asking only when
+the pass rests on a command the verifier ran: a pass resting on nothing
+oath saw is published only by an answer given for it, never by one given
+before, and a "no" refuses publishing there for the rest of that task, as
+any "no" does. `oath changeset show <session> <change set>` shows the
+same for every verdict.
+
 Approval never turns the sandbox off: an allowed call runs in the same
 sandbox, with what it was allowed.

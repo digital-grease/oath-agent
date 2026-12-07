@@ -4749,7 +4749,8 @@ impl InProcessSessionRuntime {
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.clock),
-        );
+        )
+        .with_artifacts(Arc::clone(&self.artifacts));
         let asked = desk
             .raise(
                 &request,
@@ -6062,11 +6063,13 @@ impl InProcessSessionRuntime {
     }
 
     pub(crate) fn approval_desk(&self) -> oath_execution::ApprovalDesk {
+        // A publish's question quotes the verifier's checks.
         oath_execution::ApprovalDesk::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.clock),
         )
+        .with_artifacts(Arc::clone(&self.artifacts))
     }
 
     /// The session's latest turn, if it is waiting.

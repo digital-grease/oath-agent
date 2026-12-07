@@ -3453,6 +3453,20 @@ async fn a_standing_answer_never_publishes_a_pass_without_evidence() {
         session_id,
         oath_core::capability::ApprovalResolution::AllowedPolicy,
     );
+    // What the person was shown: the pass, its check with what the host found
+    // of it, and that it is asked each time.
+    for said in [
+        "changeset.publish",
+        "passed by verifier",
+        "PASSED, no run of it found: `cargo test --workspace`",
+        "so an answer allowing it publishes this change set alone, whatever its scope",
+    ] {
+        assert!(
+            asked.reason.contains(said),
+            "{said:?} in {:?}",
+            asked.reason
+        );
+    }
     let resumed = host.resume(session_id, Cancellation::new()).await.unwrap();
     assert_eq!(resumed.assistant_message.as_deref(), Some("published"));
     assert_eq!(
@@ -3493,6 +3507,16 @@ async fn a_standing_answer_publishes_a_pass_with_evidence_without_asking() {
         session_id,
         oath_core::capability::ApprovalResolution::AllowedPolicy,
     );
+    for said in [
+        "PASSED, ran it, exit 0: `cat notes.txt`",
+        "a standing answer publishes a pass like this one without asking",
+    ] {
+        assert!(
+            asked.reason.contains(said),
+            "{said:?} in {:?}",
+            asked.reason
+        );
+    }
     host.resume(session_id, Cancellation::new()).await.unwrap();
     assert_eq!(
         changeset(&lab, named.changeset).status,

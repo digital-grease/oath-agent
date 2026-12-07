@@ -342,6 +342,76 @@ def turn_allocation(t, problems, ok):
            f"{sum(len(v) for v in ALLOCATION_CRITERIA.values())} tests")
 
 
+# Each acceptance criterion of a verifier's evidence, the tests that hold it,
+# and what each test's body must hold, held as the allocation's are.
+WIC = 'crates/runtime/tests/write_isolated_children.rs'
+EVIDENCE_CRITERIA = {
+    1: [(WIC, 'a_passed_check_naming_the_verifiers_own_clean_run_is_its_evidence',
+         ['is_evidenced()', '["-c", "cat notes.txt"]', 'verified.evidence']),
+        ('crates/core/src/workspace.rs',
+         'a_passed_check_is_evidenced_by_the_verifiers_own_run_that_exited_zero',
+         ['check: 1', 'ran.operation_id.unwrap()'])],
+    2: [('crates/core/src/process.rs', 'a_check_names_a_command_as_a_person_would_write_it',
+         ['"cat notes.txt && ls"', '"grep -r \'two words\' src"']),
+        ('crates/core/src/process.rs', 'a_check_that_names_a_command_some_other_way_names_nothing',
+         ['"cargo test --workspace --release"', '"print(1)"']),
+        ('crates/core/src/workspace.rs', 'nothing_but_the_verifiers_own_last_clean_run_is_evidence',
+         ['AgentId::generate(), view', 'Exited, Some(1)']),
+        (WIC, 'a_pass_naming_no_clean_run_of_the_verifiers_own_reviews_with_no_evidence',
+         ['"cat notes.txt; exit 3"', 'ChangeSetStatus::Reviewed'])],
+    3: [(WIC, 'a_standing_answer_never_publishes_a_pass_without_evidence',
+         ['BUILT_IN_EVIDENCE_RULE', 'ApprovalResolution::AllowedPolicy',
+          'AuthorizationDecision::ApprovalRequired', 'ChangeSetStatus::Published'])],
+    4: [(WIC, 'a_standing_answer_publishes_a_pass_with_evidence_without_asking',
+         ['BUILT_IN_PUBLISH_RULE', 'GrantIssuer::Policy'])],
+    5: [(WIC, 'the_write_refuses_a_standing_publish_of_a_pass_without_evidence',
+         ['rests on no command its verifier ran', 'Publication::by_person']),
+        (WIC, 'the_write_refuses_a_standing_publish_whose_evidence_no_longer_verifies',
+         ['no longer verifies', 'set_permissions'])],
+    6: [('crates/core/src/workspace.rs', 'only_a_pass_with_evidence_is_evidenced',
+         ['legacy', '!read.is_evidenced()']),
+        ('crates/store/src/migration.rs',
+         'migration_0049_adds_the_evidence_table_and_keeps_every_verdict',
+         ['"changeset_verification_evidence"', 'kept every row'])],
+    7: [('crates/execution/src/publication.rs', 'a_publish_question_says_what_its_pass_rests_on',
+         ['ran it, exit 0', 'no run of it found', 'whatever its scope']),
+        ('crates/core/src/text.rs', 'quotable_words_cannot_close_their_quote_or_hide_a_line',
+         ['b\\u{FF40}c', '\\u{02CB}d']),
+        ('crates/core/src/process.rs', 'a_check_that_names_a_command_some_other_way_names_nothing',
+         ['#\\nexit 0']),
+        ('crates/execution/src/publication.rs',
+         'a_publish_question_quotes_a_verifiers_words_and_bounds_them',
+         ["'\\u{202e}'", 'and 2 more checks']),
+        (WIC, 'a_standing_answer_never_publishes_a_pass_without_evidence',
+         ['asked.reason', 'no run of it found'])],
+    8: [('apps/daemon/src/inspect.rs',
+         'a_change_sets_checks_say_what_the_host_found_of_each', ['.evidence', 'exit_code']),
+        ('apps/cli/src/main.rs', 'a_checks_line_puts_the_hosts_words_before_the_verifiers',
+         ['PASSED, ran it, exit 0: `cargo test --workspace`'])],
+    9: [(WIC, 'a_session_whose_pass_has_evidence_is_deleted_whole',
+         ['"changeset_verification_evidence"', '.delete('])],
+    10: [(WIC, 'a_passed_check_naming_the_verifiers_own_clean_run_is_its_evidence',
+          ['verifications(&reader'])],
+    11: [(WIC, 'a_verifier_is_never_offered_its_implementers_conclusions',
+          ['offer_verifier(named.changeset, named.result_record)', 'named.deliverable']),
+         (WIC, 'a_verifiers_pass_reviews_the_change_set_pinned_to_what_it_verified',
+          ['SiblingReasoning::Hidden'])],
+}
+
+
+@check('verifier evidence',
+       ('crates/runtime/tests/write_isolated_children.rs', 'BUILT_IN_EVIDENCE_RULE', 'BUILT_IN_PUBLISH_RULE'),
+       ('crates/core/src/process.rs',
+        'fn a_check_names_a_command_as_a_person_would_write_it()',
+        'fn a_check_names_a_command()'))
+def verifier_evidence(t, problems, ok):
+    before = len(problems)
+    held_criteria(t, problems, 'verifier evidence', EVIDENCE_CRITERIA, 11)
+    if len(problems) == before:
+        ok(f"{'verifier evidence':18} each of its eleven criteria held by its "
+           f"{sum(len(v) for v in EVIDENCE_CRITERIA.values())} tests")
+
+
 # The panel's place, the full layout's least size, the too-small screen and the
 # exit print's bound, each provisional number where the code sets it and where
 # the guide tells a person. (How the panel's place was decided is the full

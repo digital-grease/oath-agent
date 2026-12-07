@@ -143,6 +143,10 @@ pub struct ApprovalDesk {
     writer: Arc<EventWriter>,
     clock: Arc<dyn Clock>,
     events: SqliteEventStore,
+    /// Where a verifier's result is read from, so a publish question can
+    /// quote its checks; without it a question says the checks could not be
+    /// read.
+    artifacts: Option<Arc<dyn oath_store::artifact::ArtifactStore>>,
 }
 
 impl ApprovalDesk {
@@ -155,7 +159,53 @@ impl ApprovalDesk {
             writer,
             clock,
             events,
+            artifacts: None,
         }
+    }
+
+    /// This desk, reading a verifier's result from `artifacts` for a
+    /// publish question's checks.
+    #[must_use]
+    pub fn with_artifacts(
+        mut self,
+        artifacts: Arc<dyn oath_store::artifact::ArtifactStore>,
+    ) -> Self {
+        self.artifacts = Some(artifacts);
+        self
+    }
+
+    /// What a publish question says of the pass it would publish on, for a
+    /// `workspace.publish` that names its change set; `None` for any other
+    /// request, or a change set with no verdict, which the publish's own checks
+    /// refuse before anything is asked.
+    fn publication(&self, request: &CapabilityRequest) -> Result<Option<String>, ApprovalError> {
+        let Some(publishing) = request.publishing else {
+            return Ok(None);
+        };
+        if request.capability.to_string() != "workspace.publish" {
+            return Ok(None);
+        }
+        let Some(verdict) = crate::publication::latest(&self.db, publishing.changeset_id)? else {
+            return Ok(None);
+        };
+        // The checks are the verifier's own words, in its result's details.
+        let checks = self.artifacts.as_ref().and_then(|artifacts| {
+            let result = oath_store::repository::agent::result_for_agent(
+                &self.db.reader().ok()?,
+                verdict.verifier_agent_id,
+            )
+            .ok()??;
+            let whole: serde_json::Value =
+                serde_json::from_slice(&artifacts.get(result.artifact_id).ok()?).ok()?;
+            serde_json::from_value::<Vec<oath_core::workspace::VerificationCheck>>(
+                whole.pointer("/details/checks")?.clone(),
+            )
+            .ok()
+        });
+        Ok(Some(crate::publication::describe(
+            &verdict,
+            checks.as_deref(),
+        )))
     }
 
     /// Ask the request's principal about `request`.
@@ -201,6 +251,11 @@ impl ApprovalDesk {
         let mut reason = reason.into();
         if let Some(taint) = &taint {
             reason = format!("{reason}; {}", crate::taint::describe(&self.db, taint)?);
+        }
+        // A publish's question says what the pass it would publish on rests
+        // on, read here, as the taint is, so no caller raises one without it.
+        if let Some(pass) = self.publication(request)? {
+            reason = format!("{reason}; {pass}");
         }
         let raised = ApprovalRequest {
             id: self.writer.ids().next(),
