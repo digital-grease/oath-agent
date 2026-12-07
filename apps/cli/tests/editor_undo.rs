@@ -524,6 +524,7 @@ async fn an_editor_follows_its_session_again_for_each_prompt_and_when_it_connect
             text: "from elsewhere".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("the fork takes a prompt");

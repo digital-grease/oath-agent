@@ -559,6 +559,96 @@ fn a_turns_bounds_are_never_dropped_and_are_the_persons_over_the_systems() {
     );
 }
 
+// A turn no person is known to watch runs within `[turn.unattended]`, sixteen
+// model calls, sixty-four tool calls, eight iterations without progress and an
+// hour of running time unless it says otherwise, and within `[turn]` too, the
+// tighter of each winning; its keys are the person's over the system's, key by
+// key; and a file naming it that is set aside refuses a start, as one naming
+// `[turn]` does.
+#[test]
+fn an_unattended_turns_bounds_are_turn_unattended_within_turn_and_never_dropped() {
+    let lab = Lab::new();
+    let files = sources(&lab).config;
+    let loaded = oath_runtime::instructions::load(&files);
+    let limits = loaded.settings.turn.unattended_limits();
+    assert_eq!(limits.resources.max_calls, Some(16));
+    assert_eq!(limits.max_tool_calls, Some(64));
+    assert_eq!(limits.max_no_progress_iterations, Some(8));
+    assert_eq!(limits.resources.max_wall_time_ms, Some(60 * 60 * 1000));
+    assert_eq!(
+        loaded.settings.turn.limits(),
+        oath_runtime::budget::TurnLimits::default(),
+        "a watched turn's are unchanged"
+    );
+    lab.write(
+        "system/config.toml",
+        "schema_version = 1\n[turn.unattended]\nmax_model_calls = 40\nmax_running_minutes = 90\n",
+    );
+    lab.write(
+        "person/config.toml",
+        "schema_version = 1\n[turn]\nmax_tool_calls = 20\nmax_running_minutes = 30\n\
+         [turn.unattended]\nmax_model_calls = 100\nmax_iterations_without_progress = 12\n",
+    );
+    let loaded = oath_runtime::instructions::load(&files);
+    assert!(loaded.refusal.is_none(), "{:?}", loaded.refusal);
+    let limits = loaded.settings.turn.unattended_limits();
+    assert_eq!(limits.resources.max_calls, Some(100), "the person's");
+    assert_eq!(
+        limits.max_tool_calls,
+        Some(20),
+        "[turn]'s twenty within the table's 64"
+    );
+    assert_eq!(limits.max_no_progress_iterations, Some(12));
+    assert_eq!(
+        limits.resources.max_wall_time_ms,
+        Some(30 * 60 * 1000),
+        "[turn]'s thirty minutes within the system's ninety"
+    );
+    let watched = loaded.settings.turn.limits();
+    assert_eq!(watched.resources.max_wall_time_ms, Some(30 * 60 * 1000));
+    assert_eq!(
+        watched.resources.max_calls, None,
+        "the table bounds no watched turn"
+    );
+    // `[turn]`'s no-progress bound is eight by default, which bounds no
+    // unattended turn; one a file names does.
+    lab.write(
+        "person/config.toml",
+        "schema_version = 1\n[turn]\nmax_iterations_without_progress = 4\n\
+         [turn.unattended]\nmax_iterations_without_progress = 12\n",
+    );
+    let loaded = oath_runtime::instructions::load(&files);
+    assert_eq!(
+        loaded
+            .settings
+            .turn
+            .unattended_limits()
+            .max_no_progress_iterations,
+        Some(4),
+        "the person's [turn] bounds every turn of theirs"
+    );
+    std::fs::remove_file(lab.dir.path().join("system/config.toml")).unwrap();
+    for refused in [
+        "schema_version = 1\n[turn.unattended]\nmax_model_calls = 0\n",
+        "schema_version = 1\n[turn.unattended]\nmax_running_minutes = 10081\n",
+        "schema_version = 1\n[turn]\nmax_running_minutes = 0\n",
+        "schema_version = 1\n[turn]\nunattended = 3\n",
+        "schema_version = 1\n[turn.unattended\nmax_model_calls = 50\n",
+    ] {
+        lab.write("person/config.toml", refused);
+        let loaded = oath_runtime::instructions::load(&files);
+        let refusal = loaded
+            .refusal
+            .as_ref()
+            .unwrap_or_else(|| panic!("{refused:?}"));
+        assert!(
+            refusal.message.contains("it names [turn]"),
+            "{refused:?}: {}",
+            refusal.message
+        );
+    }
+}
+
 // A turn prefers `MEDIUM` unless `[turn] reasoning` names another level, by its
 // word in either case, the person's over the system's; a word naming no level
 // sets the file aside, as `[turn]`'s other faults do.

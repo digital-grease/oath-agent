@@ -100,6 +100,15 @@ max_iterations_without_progress = 8
 # session's own over it.
 reasoning = "medium"
 
+[turn.unattended]
+# The limits of a turn nobody is known to watch: one `oath session prompt`
+# or `oath session resume` starts, from a script or a scheduler, with or
+# without --detach. The shell and your editor start turns you watch, which
+# `[turn]` alone bounds. A limit `[turn]` sets bounds these turns too.
+max_model_calls = 16
+max_tool_calls = 64
+max_iterations_without_progress = 8
+
 [undo]
 # A restore point before each turn's work, so `oath session undo` can put a
 # folder back.

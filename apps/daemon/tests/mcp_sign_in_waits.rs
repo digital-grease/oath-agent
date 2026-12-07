@@ -243,6 +243,7 @@ pub(crate) async fn prompt(client: &Client, session_id: SessionId, text: &str) {
             text: text.into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("prompt");

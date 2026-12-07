@@ -755,6 +755,7 @@ async fn an_answered_approval_resumes_the_waiting_turn_on_its_own() {
                 text: "read notes.txt".into(),
                 attachments: Vec::new(),
                 integration_prompt: None,
+                intent: None,
             },
         ))
         .await
@@ -880,6 +881,7 @@ async fn prompt_to_read(client: &Client, session_id: SessionId) {
                 text: "read notes.txt".into(),
                 attachments: Vec::new(),
                 integration_prompt: None,
+                intent: None,
             },
         ))
         .await
@@ -958,7 +960,10 @@ async fn session_resume_is_served_and_refused_while_a_question_is_pending() {
 
     let refused = client
         .call(Request::SessionResume(
-            oath_protocol::command::SessionResumeParams { session_id },
+            oath_protocol::command::SessionResumeParams {
+                session_id,
+                intent: None,
+            },
         ))
         .await
         .unwrap_err();

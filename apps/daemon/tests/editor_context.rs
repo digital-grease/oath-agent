@@ -85,6 +85,7 @@ async fn prompt(
             text: "what does this file do?".into(),
             attachments,
             integration_prompt: None,
+            intent: None,
         }))
         .await
 }

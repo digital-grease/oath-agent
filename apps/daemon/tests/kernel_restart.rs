@@ -89,6 +89,7 @@ async fn a_restart_with_no_kernel_running_answers_that_none_is() {
             text: "hello".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("the session goes on");
@@ -115,6 +116,7 @@ async fn a_restart_of_an_unknown_archived_or_deleted_session_is_refused() {
             text: "hello".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("a turn, so it can be archived");

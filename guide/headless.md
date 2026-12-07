@@ -24,6 +24,15 @@ oath session prompt last "run the tests and fix what fails"
 `--detach` returns as soon as the prompt is recorded and leaves the turn to
 run in the daemon. `oath session show <session>` says later how it went.
 
+A turn one of these commands starts is one nobody is known to watch, so it
+runs within `[turn.unattended]` as well as `[turn]`: by default sixteen
+model calls and sixty-four tool calls. Where it reaches one, it stops, the
+command ends with `9` naming the key that raises it, and another prompt
+goes on. A turn keeps the limits it started with, so attaching the shell
+to it, or restarting the daemon, changes neither; a prompt you type in the
+shell starts a turn you watch, which `[turn]` alone bounds
+([Configuration](configuration.md)).
+
 Ctrl-C cancels the turn the command follows, as it does with
 `--in-process`: a question the turn waits on is withdrawn, and the command
 ends with `130` once the turn has stopped. A second Ctrl-C ends the command

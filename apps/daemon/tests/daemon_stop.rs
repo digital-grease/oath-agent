@@ -116,6 +116,7 @@ async fn a_stop_interrupts_a_running_turn_and_the_next_daemon_continues_it() {
                 text: "sleep".into(),
                 attachments: Vec::new(),
                 integration_prompt: None,
+                intent: None,
             }))
             .await
     });

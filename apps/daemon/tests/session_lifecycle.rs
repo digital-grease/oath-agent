@@ -74,6 +74,7 @@ async fn prompt(client: &Client, session_id: SessionId) -> Result<Response, Clie
             text: "hello".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
 }
@@ -137,7 +138,10 @@ async fn a_pause_holds_the_session_across_a_restart_until_the_persons_resume() {
     );
 
     let Response::SessionResume = client
-        .call(Request::SessionResume(SessionResumeParams { session_id }))
+        .call(Request::SessionResume(SessionResumeParams {
+            session_id,
+            intent: None,
+        }))
         .await
         .expect("resume")
     else {

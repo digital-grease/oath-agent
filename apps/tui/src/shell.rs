@@ -1203,6 +1203,8 @@ fn send_prompt(
                 text,
                 attachments: Vec::new(),
                 integration_prompt,
+                // The person watches it here, and can stop it.
+                intent: Some(oath_protocol::dto::TurnIntent::Interactive),
             }))
             .await;
         let _ = sent
@@ -1718,7 +1720,11 @@ async fn publish(client: &Client, session_id: SessionId, changeset: ChangeSetId)
 /// refused says why.
 async fn resume(client: &Client, session_id: SessionId) -> Vec<String> {
     match client
-        .call(Request::SessionResume(SessionResumeParams { session_id }))
+        .call(Request::SessionResume(SessionResumeParams {
+            session_id,
+            // `:resume`, the person at the shell.
+            intent: Some(oath_protocol::dto::TurnIntent::Interactive),
+        }))
         .await
     {
         Ok(Response::SessionResume) => Vec::new(),

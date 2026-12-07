@@ -23,6 +23,7 @@ use oath_runtime::policy_files::{
 };
 use oath_runtime::settings::{
     GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SHELL_KEYS, TURN_KEYS,
+    TURN_UNATTENDED_KEYS,
 };
 use oath_store::repository::policy;
 use oath_store::{Database, DatabaseConfig, EventWriter};
@@ -96,9 +97,22 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("max_model_calls", true),
             ("max_tool_calls", true),
             ("max_iterations_without_progress", true),
+            // A turn's running time, and the bounds of a turn no person is
+            // known to watch.
+            ("max_running_minutes", true),
+            ("unattended", true),
             // How hard a deployment is asked to think, never what a call may
             // do or where content goes.
             ("reasoning", false),
+        ],
+    ),
+    (
+        "config.toml [turn.unattended]",
+        &[
+            ("max_model_calls", true),
+            ("max_tool_calls", true),
+            ("max_iterations_without_progress", true),
+            ("max_running_minutes", true),
         ],
     ),
     (
@@ -189,6 +203,7 @@ fn read_keys() -> Vec<(&'static str, &'static [&'static str])> {
         ("config.toml [shell]", SHELL_KEYS),
         ("config.toml [notify]", NOTIFY_KEYS),
         ("config.toml [turn]", TURN_KEYS),
+        ("config.toml [turn.unattended]", TURN_UNATTENDED_KEYS),
         ("a policy file", FILE_KEYS),
         ("a policy file's [[rule]]", RULE_KEYS),
         ("a rule's constraints", CONSTRAINT_KEYS),
@@ -306,6 +321,32 @@ fn no_configuration_key_allows_more_empty_or_absent_than_today() {
         assert!(
             parse_config_values(&format!("schema_version = 1\n[turn]\n{key} = 0\n")).is_err(),
             "{key} = 0 is refused"
+        );
+    }
+    // An unattended turn's: absent or empty, sixteen model calls, sixty-four
+    // tool calls, eight steps without progress and an hour of running time,
+    // never less bounded; a zero is refused.
+    for text in ["", "[turn.unattended]\n"] {
+        let limits = oath_runtime::settings::DailySettings::default()
+            .with_turn(&config(text).turn)
+            .turn
+            .unattended_limits();
+        assert_eq!(limits.resources.max_calls, Some(16), "{text:?}");
+        assert_eq!(limits.max_tool_calls, Some(64), "{text:?}");
+        assert_eq!(limits.max_no_progress_iterations, Some(8), "{text:?}");
+        assert_eq!(
+            limits.resources.max_wall_time_ms,
+            Some(60 * 60 * 1000),
+            "{text:?}"
+        );
+    }
+    for key in TURN_UNATTENDED_KEYS {
+        assert!(
+            parse_config_values(&format!(
+                "schema_version = 1\n[turn.unattended]\n{key} = 0\n"
+            ))
+            .is_err(),
+            "[turn.unattended] {key} = 0 is refused"
         );
     }
 

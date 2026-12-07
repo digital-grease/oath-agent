@@ -2728,7 +2728,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // does.
             required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
-            let runtime = build_runtime(cli, run)?;
+            // A headless command's turn is one no person is known to watch.
+            let runtime =
+                build_runtime(cli, run)?.admitting_as(oath_core::session::TurnIntent::Unattended);
             let db = open_database(cli)?;
             let asked = oath_store::repository::person_question::get(
                 &db.reader().map_err(CliError::Store)?,
@@ -3548,6 +3550,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     text,
                     attachments: Vec::new(),
                     integration_prompt: invoked,
+                    // No person is known to watch a headless command's turn.
+                    intent: Some(oath_protocol::dto::TurnIntent::Unattended),
                 }),
                 output: *output,
                 detach: *detach,
@@ -3612,7 +3616,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // and it must not be the second host writing the same state.
             required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
-            let runtime = build_runtime(cli, run)?;
+            // A headless command's turn is one no person is known to watch.
+            let runtime =
+                build_runtime(cli, run)?.admitting_as(oath_core::session::TurnIntent::Unattended);
 
             // Printed before anything runs. Authorization auditable, and the
             // person who typed the command is the audience; under `--json` on
@@ -3678,6 +3684,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 session: session_id,
                 request: Request::SessionResume(oath_protocol::command::SessionResumeParams {
                     session_id,
+                    // As a headless prompt's.
+                    intent: Some(oath_protocol::dto::TurnIntent::Unattended),
                 }),
                 output: *output,
                 detach: false,
@@ -3752,7 +3760,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }) => {
             required_model(run)?;
             refuse_if_a_daemon_is_serving(cli)?;
-            let runtime = build_runtime(cli, run)?;
+            // A headless command's turn is one no person is known to watch.
+            let runtime =
+                build_runtime(cli, run)?.admitting_as(oath_core::session::TurnIntent::Unattended);
             // As the person: a paused session is resumed first.
             let outcome = run_turn_telling(cli, &runtime, |cancellation| {
                 runtime.resume_as(oath_core::principal::LOCAL_USER, session.id(), cancellation)
@@ -4797,9 +4807,11 @@ fn runtime_config(
     // The host's kernels' bounds, `[python]`.
     config = config.with_kernel_bounds(files.settings.python.bounds());
     // The bounds each turn runs within, `[turn]`: no call limit unless it
-    // names one.
+    // names one; and those of a turn no person is known to watch,
+    // `[turn.unattended]` within `[turn]`.
     config = config
         .with_turn_settings(files.settings.turn.limits())
+        .with_unattended_turn_settings(files.settings.turn.unattended_limits())
         // The level a session's turns prefer where it sets none.
         .with_reasoning(files.settings.turn.reasoning);
     // The person's notifier, `[notify]`, which a daemon runs.

@@ -38,6 +38,7 @@ async fn a_daemon_continues_a_task_its_predecessors_death_interrupted() {
             text: "start the work".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .unwrap();
@@ -171,6 +172,7 @@ async fn a_task_held_for_its_person_is_shown_held_and_continued_by_their_resume(
             text: "start the work".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .unwrap();
@@ -289,7 +291,10 @@ async fn a_task_held_for_its_person_is_shown_held_and_continued_by_their_resume(
     // The person's resume continues it.
     let resumed = client
         .call(Request::SessionResume(
-            oath_protocol::command::SessionResumeParams { session_id },
+            oath_protocol::command::SessionResumeParams {
+                session_id,
+                intent: None,
+            },
         ))
         .await;
     assert!(

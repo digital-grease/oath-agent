@@ -990,3 +990,138 @@ fn a_service_that_refused_its_configuration_ends_a_turns_command_with_three() {
         "no daemon was started from the binary"
     );
 }
+
+/// A script of forty reads of distinct files, then an answer: a turn that
+/// makes progress at every step, so only a call bound stops it before the
+/// answer.
+fn forty_reads(lab: &Lab) -> String {
+    for i in 0..40 {
+        std::fs::write(
+            lab.path(&format!("repo/f{i}.txt")),
+            format!("content {i}\n"),
+        )
+        .unwrap();
+    }
+    let mut turns: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            serde_json::json!({
+                "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+                "items": [{ "kind": "TOOL_CALL", "call_id": i.to_string(), "name": "inspect.file",
+                            "arguments": serde_json::json!({ "path": format!("f{i}.txt") })
+                                .to_string() }]
+            })
+        })
+        .collect();
+    turns.push(answer("read them all"));
+    lab.script("reads.json", &turns)
+}
+
+/// How many model calls the store records.
+fn model_calls(lab: &Lab) -> usize {
+    lab.events()
+        .into_iter()
+        .filter(|e| matches!(e, DomainEvent::InferenceInvocationStarted(_)))
+        .count()
+}
+
+// A detached prompt's turn, which no person is known to watch, is admitted
+// unattended and stops at `[turn.unattended]`'s sixteen model calls, its ending
+// naming the key, where one ran forty-one to completion before.
+#[test]
+fn a_detached_prompt_through_a_daemon_runs_within_turn_unattended() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let script = forty_reads(&lab);
+    let (_daemon, socket) = lab.daemon(&script);
+    let detached = lab.oath(
+        Some(&socket),
+        &["session", "prompt", &session, "read every file", "--detach"],
+    );
+    assert!(detached.status.success(), "{}", said(&detached));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while lab.outcomes().is_empty() {
+        assert!(Instant::now() < deadline, "the turn never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(lab.outcomes(), [LoopOutcome::BudgetExhausted]);
+    assert_eq!(model_calls(&lab), 16, "[turn.unattended]'s sixteen");
+    let events = lab.events();
+    let started = events
+        .iter()
+        .find_map(|e| match e {
+            DomainEvent::TurnStarted(started) => Some(started.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        started.intent,
+        Some(oath_core::session::TurnIntent::Unattended),
+        "recorded as the request declared it"
+    );
+    let ending = events
+        .iter()
+        .find_map(|e| match e {
+            DomainEvent::TurnCompleted(done) => done.ending.clone(),
+            _ => None,
+        })
+        .expect("why it stopped");
+    assert!(
+        ending.detail.contains("this turn ran unattended")
+            && ending
+                .detail
+                .contains("`[turn.unattended] max_model_calls`"),
+        "{}",
+        ending.detail
+    );
+}
+
+// The same, `oath session prompt` waiting for its turn through a daemon:
+// every headless form is unattended, and the command ends with `9`, a budget
+// ran out, saying which key raises it.
+#[test]
+fn a_prompt_that_waits_through_a_daemon_is_unattended_and_ends_with_nine() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let script = forty_reads(&lab);
+    let (_daemon, socket) = lab.daemon(&script);
+    let waited = lab.oath(
+        Some(&socket),
+        &["session", "prompt", &session, "read every file"],
+    );
+    assert_eq!(waited.status.code(), Some(9), "{}", said(&waited));
+    assert!(
+        said(&waited).contains("`[turn.unattended] max_model_calls`"),
+        "{}",
+        said(&waited)
+    );
+    assert_eq!(model_calls(&lab), 16);
+}
+
+// And in process, a headless command being its own host.
+#[test]
+fn a_prompt_in_process_is_unattended_and_ends_with_nine() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let script = forty_reads(&lab);
+    let repo = lab.repo();
+    let ran = lab.oath(
+        None,
+        &[
+            "session",
+            "prompt",
+            &session,
+            "read every file",
+            "--workspace",
+            &repo,
+            "--model-script",
+            &script,
+        ],
+    );
+    assert_eq!(ran.status.code(), Some(9), "{}", said(&ran));
+    assert!(
+        said(&ran).contains("`[turn.unattended] max_model_calls`"),
+        "{}",
+        said(&ran)
+    );
+    assert_eq!(model_calls(&lab), 16);
+}

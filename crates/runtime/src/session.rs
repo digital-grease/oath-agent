@@ -329,8 +329,10 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     /// As [`SessionRuntime::prompt_from`], or as
     /// [`SessionRuntime::prompt_invoking`] where `invoked` is given,
     /// admitting the turn it starts as `intent` declares: a client's request
-    /// says whether a person watches the turn. A prompt that answers a waiting
-    /// question continues that turn, and its intent is not read.
+    /// says whether a person watches the turn, and one that says nothing,
+    /// `None`, is admitted unattended, a stop at one of its limits saying its
+    /// request did not say. A prompt that answers a waiting question continues
+    /// that turn, and its intent is not read.
     ///
     /// # Errors
     ///
@@ -343,14 +345,15 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         instruction: &str,
         attachments: Vec<crate::editor::Attachment>,
         invoked: Option<crate::integration_prompts::PromptRequest>,
-        intent: TurnIntent,
+        intent: Option<TurnIntent>,
         cancellation: Cancellation,
         sender: Option<PrincipalId>,
     ) -> RuntimeResult<TurnOutcome>;
 
     /// A request's `session.resume`: as [`SessionRuntime::resume_as`] for
     /// `by`, its identified person, where a turn it starts is admitted as
-    /// `intent` declares and with a new allocation, the person's act; as
+    /// `intent` declares, unattended where it declares none, and with a new
+    /// allocation, the person's act; as
     /// [`SessionRuntime::resume`] where the request has no person, a turn it
     /// starts continuing its predecessor's intent, as the host's own
     /// continuations do. Resuming a turn that waited starts none, and its
@@ -363,7 +366,7 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         &self,
         by: Option<PrincipalId>,
         session_id: SessionId,
-        intent: TurnIntent,
+        intent: Option<TurnIntent>,
         cancellation: Cancellation,
     ) -> RuntimeResult<Option<TurnOutcome>>;
 
@@ -1091,7 +1094,7 @@ impl InProcessSessionRuntime {
         cancellation: Cancellation,
         from_person: bool,
         invoked: Option<crate::integration_prompts::PromptRequest>,
-        intent: TurnIntent,
+        intent: Declared,
     ) -> RuntimeResult<TurnOutcome> {
         // An MCP prompt is the person's to invoke, refused before anything is
         // read or recorded for anyone else.
@@ -1332,7 +1335,7 @@ impl InProcessSessionRuntime {
             trigger.id,
             checkpoint,
             cancellation,
-            Admission::fresh(intent, self.config.limits_for(intent)),
+            Admission::fresh(intent, self.config.limits_for(intent.intent)),
         )
         .await
     }
@@ -1387,6 +1390,8 @@ impl InProcessSessionRuntime {
             limits: admission.limits,
             limits_from_settings: self.config.limits_from_settings,
             admitting: Some(admission.admitting),
+            intent: Some(admission.admitting.intent),
+            watched: self.config.limits,
             default_reasoning: self.config.reasoning,
             cancellation,
             approvals: &approvals,
@@ -1703,7 +1708,7 @@ impl InProcessSessionRuntime {
         session_id: SessionId,
         interruption: Interruption,
         cancellation: Cancellation,
-        by_person: Option<TurnIntent>,
+        by_person: Option<Declared>,
     ) -> RuntimeResult<TurnOutcome> {
         let identity = self.identity(session_id)?;
         // As a prompt is refused.
@@ -1741,16 +1746,22 @@ impl InProcessSessionRuntime {
     fn continuing(
         &self,
         interruption: &Interruption,
-        by_person: Option<TurnIntent>,
+        by_person: Option<Declared>,
     ) -> RuntimeResult<Admission> {
         if let Some(intent) = by_person {
-            return Ok(Admission::fresh(intent, self.config.limits_for(intent)));
+            return Ok(Admission::fresh(
+                intent,
+                self.config.limits_for(intent.intent),
+            ));
         }
         let before = session_repo::get_turn(&self.db.reader()?, interruption.turn_id)?;
         let intent = before
             .and_then(|turn| turn.intent)
             .unwrap_or(self.config.intent);
-        Ok(Admission::fresh(intent, self.config.limits_for(intent)))
+        Ok(Admission::fresh(
+            Declared::said(intent),
+            self.config.limits_for(intent),
+        ))
     }
 
     /// A person's `session.resume`, as `by`: a paused session resumed first,
@@ -1761,7 +1772,7 @@ impl InProcessSessionRuntime {
         &self,
         by: PrincipalId,
         session_id: SessionId,
-        intent: TurnIntent,
+        intent: Declared,
         cancellation: Cancellation,
     ) -> RuntimeResult<Option<TurnOutcome>> {
         let unpaused = self.resume_paused(by, session_id)?;
@@ -1783,7 +1794,7 @@ impl InProcessSessionRuntime {
         &self,
         session_id: SessionId,
         cancellation: Cancellation,
-        by_person: Option<TurnIntent>,
+        by_person: Option<Declared>,
     ) -> RuntimeResult<TurnOutcome> {
         // A paused session is resumed by its person, through
         // [`SessionRuntime::resume_as`], never by a host's own resumes, at
@@ -2690,6 +2701,8 @@ impl InProcessSessionRuntime {
             limits: scope.limits,
             limits_from_settings: false,
             admitting: None,
+            intent: None,
+            watched: self.config.limits,
             default_reasoning: self.config.reasoning,
             cancellation,
             approvals: &approvals,
@@ -3097,6 +3110,8 @@ impl InProcessSessionRuntime {
                 limits: self.turn_limits(turn)?,
                 limits_from_settings: self.config.limits_from_settings,
                 admitting: None,
+                intent: turn.intent,
+                watched: self.config.limits,
                 default_reasoning: self.config.reasoning,
                 cancellation: cancellation.clone(),
                 approvals: &approvals,
@@ -3149,6 +3164,8 @@ impl InProcessSessionRuntime {
             limits: scope.limits,
             limits_from_settings: false,
             admitting: None,
+            intent: None,
+            watched: self.config.limits,
             default_reasoning: self.config.reasoning,
             cancellation: child_cancel,
             approvals: &approvals,
@@ -3479,14 +3496,46 @@ struct Admission {
 }
 
 impl Admission {
-    /// A new allocation of `limits`, carved from nothing, for `intent`: a
-    /// person's act admits one.
-    const fn fresh(intent: TurnIntent, limits: crate::budget::TurnLimits) -> Self {
+    /// A new allocation of `limits`, carved from nothing, for what `intent`
+    /// declared: a person's act admits one.
+    const fn fresh(intent: Declared, limits: crate::budget::TurnLimits) -> Self {
         Self {
             limits,
             admitting: crate::turn::Admitting {
-                intent,
+                intent: intent.intent,
+                declared: intent.declared,
                 parent_budget_id: None,
+            },
+        }
+    }
+}
+
+/// What the act admitting a root turn declared of whether a person watches
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Declared {
+    intent: TurnIntent,
+    /// False for a request that said nothing, admitted unattended: a stop at
+    /// one of its limits says so.
+    declared: bool,
+}
+
+impl Declared {
+    /// What an act said.
+    const fn said(intent: TurnIntent) -> Self {
+        Self {
+            intent,
+            declared: true,
+        }
+    }
+
+    /// What a request said, unattended where it said nothing.
+    const fn of(intent: Option<TurnIntent>) -> Self {
+        match intent {
+            Some(intent) => Self::said(intent),
+            None => Self {
+                intent: TurnIntent::Unattended,
+                declared: false,
             },
         }
     }
@@ -4290,6 +4339,15 @@ impl InProcessSessionRuntime {
 
     /// This runtime, launching processes through `backend` instead.
     ///
+    /// This runtime, admitting the turns its own `prompt` and `resume`
+    /// start as `intent` declares: a headless command, which no person is known
+    /// to watch, says [`TurnIntent::Unattended`].
+    #[must_use]
+    pub fn admitting_as(mut self, intent: TurnIntent) -> Self {
+        self.config.intent = intent;
+        self
+    }
+
     /// For a host with a different confinement mechanism, and for tests that
     /// need to see what happens when the sandbox cannot be built.
     #[must_use]
@@ -5045,7 +5103,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             true,
             None,
-            self.config.intent,
+            Declared::said(self.config.intent),
         )
         .await
     }
@@ -5069,7 +5127,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             from_person,
             None,
-            self.config.intent,
+            Declared::said(self.config.intent),
         )
         .await
     }
@@ -5093,7 +5151,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             from_person,
             Some(invoked),
-            self.config.intent,
+            Declared::said(self.config.intent),
         )
         .await
     }
@@ -5104,7 +5162,7 @@ impl SessionRuntime for InProcessSessionRuntime {
         instruction: &str,
         attachments: Vec<crate::editor::Attachment>,
         invoked: Option<crate::integration_prompts::PromptRequest>,
-        intent: TurnIntent,
+        intent: Option<TurnIntent>,
         cancellation: Cancellation,
         sender: Option<PrincipalId>,
     ) -> RuntimeResult<TurnOutcome> {
@@ -5124,7 +5182,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             from_person,
             invoked,
-            intent,
+            Declared::of(intent),
         )
         .await
     }
@@ -5133,11 +5191,14 @@ impl SessionRuntime for InProcessSessionRuntime {
         &self,
         by: Option<PrincipalId>,
         session_id: SessionId,
-        intent: TurnIntent,
+        intent: Option<TurnIntent>,
         cancellation: Cancellation,
     ) -> RuntimeResult<Option<TurnOutcome>> {
         match by {
-            Some(by) => self.resume_by(by, session_id, intent, cancellation).await,
+            Some(by) => {
+                self.resume_by(by, session_id, Declared::of(intent), cancellation)
+                    .await
+            }
             None => self
                 .resume_with(session_id, cancellation, None)
                 .await
@@ -5159,8 +5220,13 @@ impl SessionRuntime for InProcessSessionRuntime {
         session_id: SessionId,
         cancellation: Cancellation,
     ) -> RuntimeResult<Option<TurnOutcome>> {
-        self.resume_by(by, session_id, self.config.intent, cancellation)
-            .await
+        self.resume_by(
+            by,
+            session_id,
+            Declared::said(self.config.intent),
+            cancellation,
+        )
+        .await
     }
 
     fn pause(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<()> {

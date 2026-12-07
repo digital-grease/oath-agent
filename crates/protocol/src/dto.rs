@@ -4457,6 +4457,37 @@ impl From<oath_core::inference::RetryReason> for ProviderErrorClass {
     }
 }
 
+/// Whether a person watches the turn a request starts, as the wire
+/// describes it: turn intents, a deliberate copy, for the reason given on
+/// [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TurnIntent {
+    /// A person watches it from the client that sent the request.
+    Interactive,
+    /// No person is known to watch it.
+    Unattended,
+}
+
+impl From<oath_core::session::TurnIntent> for TurnIntent {
+    fn from(intent: oath_core::session::TurnIntent) -> Self {
+        use oath_core::session::TurnIntent as I;
+        match intent {
+            I::Interactive => Self::Interactive,
+            I::Unattended => Self::Unattended,
+        }
+    }
+}
+
+impl From<TurnIntent> for oath_core::session::TurnIntent {
+    fn from(intent: TurnIntent) -> Self {
+        match intent {
+            TurnIntent::Interactive => Self::Interactive,
+            TurnIntent::Unattended => Self::Unattended,
+        }
+    }
+}
+
 /// Why a task was not continued by itself, as the wire describes it. A
 /// deliberate copy, for the reason given on [`SessionState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]

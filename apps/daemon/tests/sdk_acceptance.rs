@@ -92,6 +92,7 @@ async fn prompt(client: &Client, session_id: SessionId, words: &str) {
             text: words.into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("prompt");

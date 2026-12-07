@@ -1256,6 +1256,17 @@
               "type": "null"
             }
           ]
+        },
+        "intent": {
+          "description": "Whether a person watches the turn it starts: the full-screen client, the\nline shell and the editor adapter say `INTERACTIVE`, `oath session\nprompt` `UNATTENDED`. Absent, the turn is unattended. Not read for a\nprompt that answers a waiting question, which starts no turn.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnIntent"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1313,6 +1324,21 @@
         "prompt"
       ]
     },
+    "TurnIntent": {
+      "description": "Whether a person watches the turn a request starts, as the wire\ndescribes it: turn intents, a deliberate copy, for the reason given on\n[`SessionState`].",
+      "oneOf": [
+        {
+          "description": "A person watches it from the client that sent the request.",
+          "type": "string",
+          "const": "INTERACTIVE"
+        },
+        {
+          "description": "No person is known to watch it.",
+          "type": "string",
+          "const": "UNATTENDED"
+        }
+      ]
+    },
     "SessionCancelParams": {
       "description": "Parameters for [`Method::SessionCancel`].",
       "type": "object",
@@ -1340,6 +1366,17 @@
         "session_id": {
           "description": "Which session.",
           "$ref": "#/$defs/SessionId"
+        },
+        "intent": {
+          "description": "Whether a person watches a turn it starts, continuing a task its\nhost's death interrupted, as on [`SessionPromptParams`]; absent,\nunattended. Not read for a turn that waited, which keeps its own.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnIntent"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

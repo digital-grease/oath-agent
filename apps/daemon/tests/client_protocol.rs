@@ -75,6 +75,7 @@ async fn prompt(
             text: text.to_owned(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("prompt")
@@ -308,6 +309,7 @@ async fn a_host_that_is_winding_down_starts_no_new_work() {
                 text: "one more thing".to_owned(),
                 attachments: Vec::new(),
                 integration_prompt: None,
+                intent: None,
             },
         ))
         .await
@@ -1145,6 +1147,7 @@ async fn a_session_that_does_not_exist_starts_no_worker() {
                 text: "who am I talking to".to_owned(),
                 attachments: Vec::new(),
                 integration_prompt: None,
+                intent: None,
             },
         ))
         .await
@@ -1286,5 +1289,105 @@ async fn a_second_prompt_waits_for_the_first_rather_than_racing_it() {
     let (a, b) = tokio::join!(first, second);
     let (a, b) = (a.expect("first prompt"), b.expect("second prompt"));
     assert_ne!(a, b, "each prompt recorded its own message");
+    harness.stop().await;
+}
+
+// A request that declares no intent starts an unattended turn, within the
+// host's unattended limits, sixteen model calls by default; one that declares
+// `INTERACTIVE`, as the shell and the editor do, runs within the host's watched
+// limits, which bound no call. Each turn records the intent it was admitted
+// with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_declaring_nothing_is_unattended_and_an_interactive_one_is_not() {
+    let reads: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            serde_json::json!({
+                "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+                "items": [{ "kind": "TOOL_CALL", "call_id": i.to_string(), "name": "inspect.file",
+                            "arguments": serde_json::json!({ "path": format!("f{i}.txt") })
+                                .to_string() }]
+            })
+        })
+        .chain([
+            serde_json::json!({ "kind": "RESPOND", "finish_reason": "STOP",
+            "items": [{ "kind": "ASSISTANT_TEXT", "text": "read them all" }] }),
+        ])
+        .collect();
+    let harness = Harness::start_with(&serde_json::json!({ "turns": reads }).to_string()).await;
+    for i in 0..40 {
+        std::fs::write(
+            harness.workspace().join(format!("f{i}.txt")),
+            format!("content {i}\n"),
+        )
+        .unwrap();
+    }
+    let (client, _events) = harness.client().await;
+    let session_id = create(&client, "read every file").await;
+    let send = |intent: Option<oath_protocol::dto::TurnIntent>| {
+        client.call(Request::SessionPrompt(SessionPromptParams {
+            session_id,
+            text: "read every file".to_owned(),
+            attachments: Vec::new(),
+            integration_prompt: None,
+            intent,
+        }))
+    };
+    send(None).await.expect("the unattended prompt");
+    send(Some(oath_protocol::dto::TurnIntent::Interactive))
+        .await
+        .expect("the interactive prompt");
+
+    let db = common::database(&harness);
+    let turns =
+        oath_store::repository::session::list_turns(&db.reader().unwrap(), session_id).unwrap();
+    assert_eq!(
+        turns.iter().map(|t| t.intent).collect::<Vec<_>>(),
+        [
+            Some(oath_core::session::TurnIntent::Unattended),
+            Some(oath_core::session::TurnIntent::Interactive)
+        ],
+        "each as its request declared, nothing declared being unattended"
+    );
+    let events = oath_store::SqliteEventStore::new(
+        Arc::clone(&db),
+        Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    );
+    let all =
+        oath_store::EventStore::read(&events, &oath_store::EventQuery::for_session(session_id))
+            .unwrap();
+    let calls_of = |turn: oath_core::ids::TurnId| {
+        all.iter()
+            .filter(|e| {
+                e.turn_id == Some(turn)
+                    && matches!(
+                        e.payload,
+                        oath_core::event::DomainEvent::InferenceInvocationStarted(_)
+                    )
+            })
+            .count()
+    };
+    let outcome_of = |turn: oath_core::ids::TurnId| {
+        all.iter()
+            .find_map(|e| match &e.payload {
+                oath_core::event::DomainEvent::TurnCompleted(done) if done.turn_id == turn => {
+                    Some(done.outcome)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(calls_of(turns[0].id), 16, "the host's unattended sixteen");
+    assert_eq!(
+        outcome_of(turns[0].id),
+        oath_core::session::LoopOutcome::BudgetExhausted
+    );
+    assert!(
+        calls_of(turns[1].id) > 16,
+        "no call bound on a watched turn"
+    );
+    assert_eq!(
+        outcome_of(turns[1].id),
+        oath_core::session::LoopOutcome::TurnComplete
+    );
     harness.stop().await;
 }

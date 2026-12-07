@@ -192,6 +192,7 @@ async fn a_display_reaches_a_client_without_its_kernel_and_its_image_is_fetched(
             text: "draw".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .unwrap();

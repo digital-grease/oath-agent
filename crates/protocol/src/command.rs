@@ -637,6 +637,12 @@ pub struct SessionPromptParams {
     /// before it records the message, and a refused one records nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_prompt: Option<IntegrationPromptRequest>,
+    /// Whether a person watches the turn it starts: the full-screen client, the
+    /// line shell and the editor adapter say `INTERACTIVE`, `oath session
+    /// prompt` `UNATTENDED`. Absent, the turn is unattended. Not read for a
+    /// prompt that answers a waiting question, which starts no turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<crate::dto::TurnIntent>,
 }
 
 /// An MCP prompt a person invokes: the integration by its configured name, the
@@ -694,6 +700,11 @@ pub struct SessionCancelParams {
 pub struct SessionResumeParams {
     /// Which session.
     pub session_id: SessionId,
+    /// Whether a person watches a turn it starts, continuing a task its
+    /// host's death interrupted, as on [`SessionPromptParams`]; absent,
+    /// unattended. Not read for a turn that waited, which keeps its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<crate::dto::TurnIntent>,
 }
 
 /// Parameters for [`Method::SessionPause`].
@@ -3441,6 +3452,7 @@ mod tests {
             }),
             Request::SessionResume(SessionResumeParams {
                 session_id: SessionId::generate(),
+                intent: None,
             }),
             Request::SessionPause(SessionPauseParams {
                 session_id: SessionId::generate(),

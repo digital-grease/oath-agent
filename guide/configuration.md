@@ -88,6 +88,8 @@ Yours and the system's, never a project's. Every key is optional.
 | `[notify] command` | none | a program the daemon runs for each question and each end of a turn of the session's main agent, given `waiting` or `finished`, the session's short id and one line |
 | `[turn] max_model_calls`, `max_tool_calls` | none | the most model calls, and tool calls, one turn makes before it stops, 1 to 1,000,000; without them a turn has no limit on either. A child agent's share is carved from what is left |
 | `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000 |
+| `[turn.unattended] max_model_calls`, `max_tool_calls` | `16`, `64` | the most model calls, and tool calls, a turn nobody is known to watch makes before it stops: one `oath session prompt` or `oath session resume` starts. A lower `[turn]` limit bounds it too |
+| `[turn.unattended] max_iterations_without_progress` | `8` | as `[turn]`'s, for a turn nobody is known to watch; a value `[turn]` names bounds it too |
 | `[turn] reasoning` | `"medium"` | how hard a turn asks its model to think, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; a model without the level is asked for the nearest one it has. A session's own level, set with `:reasoning` or `oath session reasoning`, is used over it |
 | `[undo] enabled` | `true` | a restore point before each turn's work |
 | `[undo] keep_turns`, `keep_days` | `50`, `30` | how many turns, and how many days, of restore points each session keeps |
@@ -99,8 +101,11 @@ A daemon applies a change to `[sandbox]`, `[python]`, `[memory]`,
 limits it started with to its end, through a wait and a restart; a change
 bounds the turns that start after it.
 
-A turn stopped at a `[turn]` limit says which one, and its next prompt
-starts a turn of its own. Since a turn has no limit on its calls unless you
+A turn stopped at a `[turn]` or `[turn.unattended]` limit says which one,
+and its next prompt starts a turn of its own. The shell and your editor
+start turns you watch; a headless command's turn is one nobody is known to
+watch, so it has `[turn.unattended]`'s limits as well
+([Headless use](headless.md)). Since a turn has no limit on its calls unless you
 set one, it stops on its own only once its steps keep changing nothing;
 otherwise Ctrl-C on an empty prompt, `:cancel`, or `oath session cancel`
 stops it. Like `[grants]`, a file

@@ -55,6 +55,7 @@ async fn prompt(client: &Client, events: &mut EventStream, session_id: SessionId
             text: "work".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("prompt");

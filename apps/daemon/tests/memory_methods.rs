@@ -42,6 +42,7 @@ async fn prompt(client: &Client, session_id: SessionId, text: &str) {
             text: text.into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .unwrap();
@@ -270,6 +271,7 @@ async fn closing_over_the_socket_consolidates_and_ends_the_session() {
             text: "more".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await;
     assert!(again.is_err(), "a closed session takes no turn");

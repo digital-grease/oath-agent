@@ -286,6 +286,7 @@ async fn run_over_a_socket() -> Record {
                 text: prompt.to_owned(),
                 attachments: Vec::new(),
                 integration_prompt: None,
+                intent: None,
             }))
             .await
             .expect("prompt");

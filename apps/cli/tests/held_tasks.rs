@@ -179,6 +179,7 @@ async fn the_shell_says_why_a_task_waits_and_resume_continues_it() {
             text: "start".to_owned(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("prompt");

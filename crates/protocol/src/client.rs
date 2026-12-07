@@ -224,7 +224,11 @@ impl Client {
             client_name: client_name.to_owned(),
             capabilities,
         };
-        let negotiated = match client.call(Request::ConnectionHello(hello)).await? {
+        let negotiated = match client
+            .call(Request::ConnectionHello(hello))
+            .await
+            .map_err(older_host)?
+        {
             Response::ConnectionHello(result) => result,
             other => {
                 return Err(ClientError::Mismatched {
@@ -353,6 +357,25 @@ impl From<serde_json::Error> for ClientError {
     }
 }
 
+/// A refusal of this client's version, said with what to do: a server that
+/// refuses a client of its own major is older than the client, a daemon
+/// still serving from before an upgrade.
+fn older_host(error: ClientError) -> ClientError {
+    match error {
+        ClientError::Server(mut refused)
+            if refused.code == crate::error::ProtocolErrorCode::ProtocolMismatch =>
+        {
+            refused.message = format!(
+                "{}; a host older than this client serves it: restart the daemon \
+                 (`oath daemon restart`)",
+                refused.message
+            );
+            ClientError::Server(refused)
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +422,52 @@ mod tests {
             {}
             task.abort();
         })
+    }
+
+    // A host older than this client refuses its version at `connection.hello`,
+    // and the client says to restart the daemon, so a newer command line's
+    // intent is never ignored by a host that does not read it.
+    #[tokio::test]
+    async fn a_host_older_than_the_client_is_named_with_how_to_restart_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let listener = listen(&Endpoint::unix(socket.clone())).expect("bind");
+        let server = tokio::spawn(async move {
+            let (mut reader, mut writer) = listener.accept().await.expect("accept");
+            let hello: CommandEnvelope = reader
+                .read()
+                .await
+                .expect("read the hello")
+                .expect("a hello arrived");
+            let refused = serde_json::json!({
+                "protocol": ProtocolVersion::CURRENT.major,
+                "id": hello.id,
+                "result": null,
+                "error": {
+                    "code": "PROTOCOL_MISMATCH",
+                    "message": "this server speaks protocol 1.0, the client speaks 1.1",
+                    "data": null,
+                },
+            });
+            writer.write(&refused).await.expect("refuse the hello");
+            while reader
+                .read::<serde_json::Value>()
+                .await
+                .transpose()
+                .is_some()
+            {}
+        });
+        let Err(refused) = Client::connect(&Endpoint::unix(socket), "probe", Vec::new()).await
+        else {
+            panic!("an older host's refusal was taken for a connection");
+        };
+        let said = refused.to_string();
+        assert!(said.contains("speaks protocol 1.0"), "{said}");
+        assert!(
+            said.contains("restart the daemon (`oath daemon restart`)"),
+            "{said}"
+        );
+        server.abort();
     }
 
     #[tokio::test]

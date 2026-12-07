@@ -36,7 +36,11 @@ pub struct ProtocolVersion {
 
 impl ProtocolVersion {
     /// The version this build speaks.
-    pub const CURRENT: Self = Self { major: 1, minor: 0 };
+    ///
+    /// Minor 1: `session.prompt` and `session.resume` carry `intent?`, so a
+    /// daemon at minor 0, which would ignore it, refuses this client at
+    /// `connection.hello` rather than run its unattended turn unbounded.
+    pub const CURRENT: Self = Self { major: 1, minor: 1 };
 
     /// Whether a server at `self` can serve a client at `client`.
     #[must_use]

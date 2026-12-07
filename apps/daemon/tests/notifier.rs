@@ -218,6 +218,7 @@ async fn a_notifier_runs_once_per_question_and_once_per_turns_end_and_answers_no
             text: "open the pull request".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("prompt");
@@ -318,6 +319,7 @@ async fn a_notifier_past_its_bound_is_ended_and_not_retried() {
             text: "open the pull request".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .expect("prompt");

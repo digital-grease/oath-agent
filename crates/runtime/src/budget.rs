@@ -229,6 +229,47 @@ impl BudgetExhausted {
         }
     }
 
+    /// As [`BudgetExhausted::for_person`], for a root turn admitted as
+    /// `intent`: an unattended one's bound is `[turn.unattended]`'s, or
+    /// `[turn]`'s where `watched`, the person's `[turn]`, set the tighter
+    /// value; `declared` false for a turn whose request said nothing of whether
+    /// a person watches it, as a client older than its host says nothing.
+    #[must_use]
+    pub fn for_person_as(
+        &self,
+        intent: oath_core::session::TurnIntent,
+        watched: &TurnLimits,
+        declared: bool,
+    ) -> String {
+        if intent == oath_core::session::TurnIntent::Interactive {
+            return self.for_person();
+        }
+        let Some(key) = self.setting() else {
+            return format!("{self}: this turn ran unattended; send another prompt to go on");
+        };
+        let by_turn = match self.bound {
+            MODEL_CALLS => watched.resources.max_calls,
+            TOOL_CALLS => watched.max_tool_calls,
+            NO_PROGRESS => watched.max_no_progress_iterations.map(u64::from),
+            _ => None,
+        } == Some(self.limit);
+        let table = if by_turn {
+            "[turn]"
+        } else {
+            "[turn.unattended]"
+        };
+        let why = if declared {
+            "this turn ran unattended"
+        } else {
+            "this turn ran unattended, since its request did not say a person watches it (a \
+             client older than its host says nothing: restart it)"
+        };
+        format!(
+            "{self}: {why}; send another prompt to go on, from the shell to run it watched, or \
+             raise `{table} {key}` in your config.toml"
+        )
+    }
+
     /// The loop outcome this produces.
     ///
     /// Always [`LoopOutcome::BudgetExhausted`], never
@@ -841,6 +882,62 @@ mod tests {
             tokens.for_person(),
             "input tokens reached its limit of 1 at 1: send another prompt to go on"
         );
+    }
+
+    // An unattended turn's stop names `[turn.unattended]`'s key, or `[turn]`'s
+    // where the person's `[turn]` set the tighter value; says it ran
+    // unattended, and, for a request that declared nothing, why; an interactive
+    // turn's is as before.
+    #[test]
+    fn an_unattended_turns_stop_names_the_table_whose_bound_it_reached() {
+        use oath_core::session::TurnIntent;
+        let sixteen = BudgetExhausted {
+            bound: MODEL_CALLS,
+            limit: 16,
+            spent: 16,
+        };
+        let watched = TurnLimits::default();
+        let said = sixteen.for_person_as(TurnIntent::Unattended, &watched, true);
+        assert!(said.starts_with(&sixteen.to_string()), "{said}");
+        assert!(said.contains("this turn ran unattended"), "{said}");
+        assert!(
+            said.contains("`[turn.unattended] max_model_calls`"),
+            "{said}"
+        );
+        assert!(!said.contains("request did not say"), "{said}");
+        // A person's `[turn]` of ten bound it, not the table's sixteen.
+        let ten = BudgetExhausted {
+            limit: 10,
+            spent: 10,
+            ..sixteen
+        };
+        let watched_ten = TurnLimits {
+            resources: ResourceLimits {
+                max_calls: Some(10),
+                ..ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        };
+        let said = ten.for_person_as(TurnIntent::Unattended, &watched_ten, true);
+        assert!(said.contains("`[turn] max_model_calls`"), "{said}");
+        // A request that said nothing is told why it ran unattended.
+        let said = sixteen.for_person_as(TurnIntent::Unattended, &watched, false);
+        assert!(
+            said.contains("its request did not say a person watches it"),
+            "{said}"
+        );
+        assert!(said.contains("restart it"), "{said}");
+        // An interactive turn's stop is as it was.
+        assert_eq!(
+            sixteen.for_person_as(TurnIntent::Interactive, &watched, false),
+            sixteen.for_person()
+        );
+        for key in crate::settings::TURN_UNATTENDED_KEYS {
+            assert!(
+                crate::settings::TURN_KEYS.contains(key),
+                "{key} is a key of [turn] too, so the tighter can be named"
+            );
+        }
     }
 
     #[test]

@@ -147,6 +147,7 @@ async fn a_taint_is_shown_on_its_task_its_agent_and_its_question() {
             text: "hello".into(),
             attachments: Vec::new(),
             integration_prompt: None,
+            intent: None,
         }))
         .await
         .unwrap();

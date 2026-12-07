@@ -1594,6 +1594,7 @@ impl Daemon {
                 text,
                 attachments,
                 integration_prompt,
+                intent,
             }) => {
                 // Checked before a worker exists. `worker_for` starts one on
                 // demand, so without this a client could grow the registry by
@@ -1625,39 +1626,26 @@ impl Daemon {
                     .run_turn(Cancellation::new(), |cancellation| async move {
                         let before = events.head();
                         // An MCP prompt the person invokes, which carries
-                        // no attachment.
-                        let outcome = match integration_prompt {
-                            Some(invoked) if attachments.is_empty() => {
-                                runtime
-                                    .prompt_invoking(
-                                        session_id,
-                                        &text,
-                                        oath_runtime::integration_prompts::PromptRequest {
-                                            integration: invoked.integration,
-                                            prompt: invoked.prompt,
-                                            arguments: invoked.arguments,
-                                        },
-                                        cancellation,
-                                        principal,
-                                    )
-                                    .await
-                            }
-                            Some(_) => Err(oath_runtime::RuntimeError::Refused(
-                                "a prompt that invokes an MCP prompt carries no attachment"
-                                    .to_owned(),
-                            )),
-                            None => {
-                                runtime
-                                    .prompt_from(
-                                        session_id,
-                                        &text,
-                                        attachments,
-                                        cancellation,
-                                        principal,
-                                    )
-                                    .await
-                            }
-                        };
+                        // no attachment; the turn it starts admitted as the
+                        // request declares, and unattended where it declares
+                        // nothing.
+                        let outcome = runtime
+                            .prompt_declaring(
+                                session_id,
+                                &text,
+                                attachments,
+                                integration_prompt.map(|invoked| {
+                                    oath_runtime::integration_prompts::PromptRequest {
+                                        integration: invoked.integration,
+                                        prompt: invoked.prompt,
+                                        arguments: invoked.arguments,
+                                    }
+                                }),
+                                intent.map(Into::into),
+                                cancellation,
+                                principal,
+                            )
+                            .await;
                         (before, outcome)
                     })
                     .await;
@@ -1833,7 +1821,7 @@ impl Daemon {
                 Ok((Response::SessionCancel, None))
             }
 
-            Request::SessionResume(SessionResumeParams { session_id }) => {
+            Request::SessionResume(SessionResumeParams { session_id, intent }) => {
                 if session_repo::get(&self.db.reader()?, session_id)?.is_none() {
                     return Err(DaemonError::SessionNotFound(session_id));
                 }
@@ -1847,15 +1835,17 @@ impl Daemon {
                 let worker = self.registry.worker_for(session_id);
                 let runtime = Arc::clone(&self.runtime);
                 let principal = connection.principal;
+                // A turn it starts, continuing an interrupted task, is
+                // admitted as the request declares, unattended where it
+                // declares nothing; a connection with no person continues
+                // its predecessor's.
+                let intent = intent.map(Into::into);
                 let resumed = worker
                     .run_turn(Cancellation::new(), |cancellation| async move {
-                        match principal {
-                            Some(by) => runtime
-                                .resume_as(by, session_id, cancellation)
-                                .await
-                                .map(|_| ()),
-                            None => runtime.resume(session_id, cancellation).await.map(|_| ()),
-                        }
+                        runtime
+                            .resume_declaring(principal, session_id, intent, cancellation)
+                            .await
+                            .map(|_| ())
                     })
                     .await;
                 self.registry.release(session_id);

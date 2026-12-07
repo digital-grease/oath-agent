@@ -834,6 +834,9 @@ impl Adapter {
                     text,
                     attachments,
                     integration_prompt,
+                    // The person watches it in their editor, which can
+                    // cancel it.
+                    intent: Some(oath_protocol::dto::TurnIntent::Interactive),
                 }))
                 .await;
             let mut state = me.state();

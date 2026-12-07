@@ -776,6 +776,16 @@ impl RuntimeConfig {
         self
     }
 
+    /// Replace the limits of a turn no person is known to watch with a
+    /// person's `[turn.unattended]` and `[turn]` both
+    /// ([`crate::settings::TurnSettings::unattended_limits`]), after
+    /// [`RuntimeConfig::with_turn_settings`].
+    #[must_use]
+    pub const fn with_unattended_turn_settings(mut self, limits: TurnLimits) -> Self {
+        self.unattended_limits = limits;
+        self
+    }
+
     /// Admit the turns this runtime's own `prompt` and `resume` start as
     /// `intent` declares.
     #[must_use]

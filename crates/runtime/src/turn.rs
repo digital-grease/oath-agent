@@ -276,6 +276,13 @@ pub(crate) struct TurnRunner<'a> {
     /// turn, which runs within its agent's budget, and for a resume, whose turn
     /// has its allocation already.
     pub(crate) admitting: Option<Admitting>,
+    /// Whether a person watches the root turn this runner runs or resumes,
+    /// as it was admitted, for what a stop at a limit tells them; `None`
+    /// for a child's turn and a turn recorded before intents were.
+    pub(crate) intent: Option<oath_core::session::TurnIntent>,
+    /// The person's `[turn]` limits in force, for naming which table set the
+    /// bound an unattended turn stopped at ([`BudgetExhausted::for_person_as`]).
+    pub(crate) watched: TurnLimits,
     /// The level the host prefers its sessions' turns to reason at where a
     /// session sets none, `[turn] reasoning`; none asks a deployment for the
     /// least it offers, as a host built with no default does.
@@ -889,7 +896,12 @@ impl TurnRunner<'_> {
                 exhausted.outcome(),
                 Some(
                     if self.limits_from_settings && handle.agent_id == handle.root_agent_id {
-                        exhausted.for_person()
+                        exhausted.for_person_as(
+                            self.intent
+                                .unwrap_or(oath_core::session::TurnIntent::Interactive),
+                            &self.watched,
+                            self.admitting.is_none_or(|admitting| admitting.declared),
+                        )
                     } else {
                         exhausted.to_string()
                     },
@@ -7446,6 +7458,9 @@ fn bounded(text: &str, limit: usize) -> String {
 pub(crate) struct Admitting {
     /// Whether a person watches it, as the act that admitted it declared.
     pub(crate) intent: oath_core::session::TurnIntent,
+    /// False where the request admitting it declared nothing and it was
+    /// admitted unattended for that.
+    pub(crate) declared: bool,
     /// The allocation it is carved from: none for a turn a person's act
     /// admits, its predecessor's for a continuation its host starts.
     pub(crate) parent_budget_id: Option<oath_core::ids::BudgetId>,

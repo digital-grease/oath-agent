@@ -75,8 +75,10 @@
 //! nothing bounds where no key does, and how many iterations in a row may change nothing before it is stopped. A child's budget is carved
 //! from it. Read from the system's and the person's file alone, never a project's: a repository could otherwise let a turn spend without
 //! end, or stop every turn at its first call. Like `[grants]`, it fails closed: a file naming `[turn]` that is set aside would drop a
-//! bound the person set, so it refuses the host's start instead ([`crate::instructions::Loaded::refusal`]). Evaluation's turns, which no
-//! person watches, are bounded by their own ([`crate::budget::TurnLimits::unattended`]), never by this.
+//! bound the person set, so it refuses the host's start instead ([`crate::instructions::Loaded::refusal`]). A turn no person is known to
+//! watch, a headless command's or one a request declared nothing for, runs within `[turn.unattended]` and `[turn]` both, sixteen model
+//! calls, sixty-four tool calls and an hour of running time unless the table says otherwise. Evaluation's turns are bounded by their own
+//! ([`crate::budget::TurnLimits::unattended`]), never by this.
 
 use oath_core::config_error::{ConfigFault, KeyPath, unknown_keys};
 use serde::Serialize;
@@ -192,13 +194,40 @@ pub const MAX_KERNELS_BOUND: u32 = 64;
 /// The keys `[notify]` reads.
 pub const NOTIFY_KEYS: &[&str] = &["bell", "command"];
 
-/// The keys `[turn]` reads (s of 2026-11-13 and, for `reasoning`, 2026-11-18).
+/// The keys `[turn]` reads.
 pub const TURN_KEYS: &[&str] = &[
     "max_model_calls",
     "max_tool_calls",
     "max_iterations_without_progress",
+    "max_running_minutes",
     "reasoning",
+    "unattended",
 ];
+
+/// The keys `[turn.unattended]` reads: the bounds of a turn no person is
+/// known to watch.
+pub const TURN_UNATTENDED_KEYS: &[&str] = &[
+    "max_model_calls",
+    "max_tool_calls",
+    "max_iterations_without_progress",
+    "max_running_minutes",
+];
+
+/// The most minutes of running time `[turn]` or `[turn.unattended]` may let
+/// one turn have.
+///
+/// **Provisional**: a week, far past any turn, so it refuses only a number
+/// no turn could mean.
+pub const MAX_TURN_RUNNING_MINUTES: u64 = 10_080;
+
+/// The minutes of running time an unattended turn has unless
+/// `[turn.unattended] max_running_minutes` says otherwise: time it runs, not
+/// time it waits on a person, a sign-in, a process or a pause.
+///
+/// **Provisional**: sixteen model calls of a slow model with tool calls between
+/// fit well inside an hour, while the sixty-four tool calls the call bounds
+/// alone allow, at a process's ten minutes each, would run for more than ten.
+pub const UNATTENDED_RUNNING_MINUTES: u64 = 60;
 
 /// The level a turn prefers to reason at where neither `[turn] reasoning`
 /// nor its session sets one: so that a host's turns think before they act
@@ -231,6 +260,54 @@ pub struct TurnKeys {
     pub max_iterations_without_progress: Option<u32>,
     /// `reasoning`.
     pub reasoning: Option<oath_core::inference::ReasoningIntensity>,
+    /// `max_running_minutes`.
+    pub max_running_minutes: Option<u64>,
+    /// `[turn.unattended]`'s.
+    pub unattended: UnattendedTurnKeys,
+}
+
+/// `[turn.unattended]`'s keys, each absent where a file gives none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnattendedTurnKeys {
+    /// `max_model_calls`.
+    pub max_model_calls: Option<u64>,
+    /// `max_tool_calls`.
+    pub max_tool_calls: Option<u64>,
+    /// `max_iterations_without_progress`.
+    pub max_iterations_without_progress: Option<u32>,
+    /// `max_running_minutes`.
+    pub max_running_minutes: Option<u64>,
+}
+
+/// `[turn.unattended]` in effect: the bounds of a turn no person is known
+/// to watch, each set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnattendedTurnSettings {
+    /// The most model calls one such turn makes.
+    pub max_model_calls: u64,
+    /// The most tool calls one such turn makes.
+    pub max_tool_calls: u64,
+    /// How many iterations in a row may change nothing before it is
+    /// stopped.
+    pub max_iterations_without_progress: u32,
+    /// The minutes of running time it has.
+    pub max_running_minutes: u64,
+}
+
+impl Default for UnattendedTurnSettings {
+    /// [`crate::budget::TurnLimits::unattended`]'s numbers, evaluation's,
+    /// and [`UNATTENDED_RUNNING_MINUTES`].
+    fn default() -> Self {
+        let limits = crate::budget::TurnLimits::unattended();
+        Self {
+            max_model_calls: limits.resources.max_calls.unwrap_or(16),
+            max_tool_calls: limits.max_tool_calls.unwrap_or(64),
+            max_iterations_without_progress: limits
+                .max_no_progress_iterations
+                .unwrap_or(crate::budget::NO_PROGRESS_ITERATIONS),
+            max_running_minutes: UNATTENDED_RUNNING_MINUTES,
+        }
+    }
 }
 
 /// `[turn]` in effect: the bounds a turn of the person's runs within, and
@@ -246,9 +323,19 @@ pub struct TurnSettings {
     /// How many iterations in a row may change nothing before the turn is
     /// stopped.
     pub max_iterations_without_progress: u32,
+    /// Whether a file named `max_iterations_without_progress`, so that it
+    /// bounds an unattended turn too; its default does not, or
+    /// `[turn.unattended]` could never raise its own above it.
+    pub max_iterations_without_progress_named: bool,
     /// The level a turn prefers to reason at where its session sets none;
     /// [`DEFAULT_REASONING`] unless a file sets another.
     pub reasoning: oath_core::inference::ReasoningIntensity,
+    /// The minutes of running time one turn has; `None`, by default, for no
+    /// limit.
+    pub max_running_minutes: Option<u64>,
+    /// `[turn.unattended]`: the bounds of a turn no person is known to
+    /// watch, within these as well.
+    pub unattended: UnattendedTurnSettings,
 }
 
 impl Default for TurnSettings {
@@ -260,23 +347,65 @@ impl Default for TurnSettings {
             max_iterations_without_progress: limits
                 .max_no_progress_iterations
                 .unwrap_or(crate::budget::NO_PROGRESS_ITERATIONS),
+            max_iterations_without_progress_named: false,
             reasoning: DEFAULT_REASONING,
+            max_running_minutes: None,
+            unattended: UnattendedTurnSettings::default(),
         }
     }
 }
 
+/// A turn's running time in minutes, as a budget's milliseconds.
+const fn running_ms(minutes: u64) -> u64 {
+    minutes.saturating_mul(60 * 1000)
+}
+
 impl TurnSettings {
-    /// The limits a host holds each turn to ([`crate::budget::TurnLimits`]).
+    /// The limits a host holds each interactive turn to
+    /// ([`crate::budget::TurnLimits`]).
     #[must_use]
     pub fn limits(&self) -> crate::budget::TurnLimits {
         let defaults = crate::budget::TurnLimits::default();
         crate::budget::TurnLimits {
             resources: oath_core::budget::ResourceLimits {
                 max_calls: self.max_model_calls,
+                max_wall_time_ms: self.max_running_minutes.map(running_ms),
                 ..defaults.resources
             },
             max_tool_calls: self.max_tool_calls,
             max_no_progress_iterations: Some(self.max_iterations_without_progress),
+        }
+    }
+
+    /// The limits a host holds each unattended turn to: `[turn.unattended]`
+    /// and `[turn]` both, the tighter of each limit `[turn]` sets winning, so
+    /// the person's `[turn]` bounds every turn of theirs. Its no-progress
+    /// bound, which `[turn]` always has, eight by default, bounds an unattended
+    /// turn only where a file names it.
+    #[must_use]
+    pub fn unattended_limits(&self) -> crate::budget::TurnLimits {
+        let u = &self.unattended;
+        let watched = self.limits();
+        let tighter = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        crate::budget::TurnLimits {
+            resources: oath_core::budget::ResourceLimits {
+                max_calls: Some(u.max_model_calls),
+                max_wall_time_ms: Some(running_ms(u.max_running_minutes)),
+                ..oath_core::budget::ResourceLimits::default()
+            }
+            .intersect(watched.resources),
+            max_tool_calls: tighter(Some(u.max_tool_calls), watched.max_tool_calls),
+            max_no_progress_iterations: tighter(
+                Some(u64::from(u.max_iterations_without_progress)),
+                watched
+                    .max_no_progress_iterations
+                    .filter(|_| self.max_iterations_without_progress_named)
+                    .map(u64::from),
+            )
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         }
     }
 }
@@ -724,6 +853,23 @@ impl DailySettings {
         }
         if let Some(iterations) = turn.max_iterations_without_progress {
             self.turn.max_iterations_without_progress = iterations;
+            self.turn.max_iterations_without_progress_named = true;
+        }
+        if let Some(minutes) = turn.max_running_minutes {
+            self.turn.max_running_minutes = Some(minutes);
+        }
+        let (keys, unattended) = (&turn.unattended, &mut self.turn.unattended);
+        if let Some(calls) = keys.max_model_calls {
+            unattended.max_model_calls = calls;
+        }
+        if let Some(calls) = keys.max_tool_calls {
+            unattended.max_tool_calls = calls;
+        }
+        if let Some(iterations) = keys.max_iterations_without_progress {
+            unattended.max_iterations_without_progress = iterations;
+        }
+        if let Some(minutes) = keys.max_running_minutes {
+            unattended.max_running_minutes = minutes;
         }
         self
     }
@@ -1230,6 +1376,10 @@ pub fn parse_turn(
         }
         Ok(Some(n))
     };
+    let unattended = match section.get("unattended") {
+        Some(value) => parse_turn_unattended(value, notices)?,
+        None => UnattendedTurnKeys::default(),
+    };
     Ok(TurnKeys {
         max_model_calls: from_one("max_model_calls", MAX_TURN_CALLS)?,
         max_tool_calls: from_one("max_tool_calls", MAX_TURN_CALLS)?,
@@ -1238,6 +1388,8 @@ pub fn parse_turn(
             u64::from(MAX_TURN_NO_PROGRESS),
         )?
         .map(|n| u32::try_from(n).expect("bounded by MAX_TURN_NO_PROGRESS")),
+        max_running_minutes: from_one("max_running_minutes", MAX_TURN_RUNNING_MINUTES)?,
+        unattended,
         reasoning: section
             .get("reasoning")
             .map(|value| {
@@ -1252,6 +1404,47 @@ pub fn parse_turn(
                 })
             })
             .transpose()?,
+    })
+}
+
+/// `[turn.unattended]`, its unknown keys added to `notices`.
+///
+/// # Errors
+///
+/// As [`parse_turn`]'s, for its four keys, `max_running_minutes` from 1 to
+/// [`MAX_TURN_RUNNING_MINUTES`]; and a value that is not a table.
+fn parse_turn_unattended(
+    value: &toml::Value,
+    notices: &mut Vec<ConfigFault>,
+) -> Result<UnattendedTurnKeys, ConfigFault> {
+    let at = KeyPath::of(&["turn", "unattended"]);
+    let section = table(value, &at)?;
+    notices.extend(unknown_keys(section, &at, TURN_UNATTENDED_KEYS));
+    // From one, as `[turn]`'s: a person who means a larger bound raises it,
+    // and an unattended turn always has one.
+    let from_one = |key: &str, max: u64| -> Result<Option<u64>, ConfigFault> {
+        let Some(value) = section.get(key) else {
+            return Ok(None);
+        };
+        let here = at.clone().key(key);
+        let n = whole(value, here.clone(), max)?;
+        if n == 0 {
+            return Err(ConfigFault::invalid(
+                here,
+                format!("is a whole number from 1 to {max}"),
+            ));
+        }
+        Ok(Some(n))
+    };
+    Ok(UnattendedTurnKeys {
+        max_model_calls: from_one("max_model_calls", MAX_TURN_CALLS)?,
+        max_tool_calls: from_one("max_tool_calls", MAX_TURN_CALLS)?,
+        max_iterations_without_progress: from_one(
+            "max_iterations_without_progress",
+            u64::from(MAX_TURN_NO_PROGRESS),
+        )?
+        .map(|n| u32::try_from(n).expect("bounded by MAX_TURN_NO_PROGRESS")),
+        max_running_minutes: from_one("max_running_minutes", MAX_TURN_RUNNING_MINUTES)?,
     })
 }
 
@@ -1318,6 +1511,25 @@ pub fn turn_entries(turn: &TurnKeys) -> Vec<(&'static str, serde_json::Value)> {
     }
     if let Some(iterations) = turn.max_iterations_without_progress {
         out.push(("turn.max_iterations_without_progress", iterations.into()));
+    }
+    if let Some(minutes) = turn.max_running_minutes {
+        out.push(("turn.max_running_minutes", minutes.into()));
+    }
+    let unattended = &turn.unattended;
+    if let Some(calls) = unattended.max_model_calls {
+        out.push(("turn.unattended.max_model_calls", calls.into()));
+    }
+    if let Some(calls) = unattended.max_tool_calls {
+        out.push(("turn.unattended.max_tool_calls", calls.into()));
+    }
+    if let Some(iterations) = unattended.max_iterations_without_progress {
+        out.push((
+            "turn.unattended.max_iterations_without_progress",
+            iterations.into(),
+        ));
+    }
+    if let Some(minutes) = unattended.max_running_minutes {
+        out.push(("turn.unattended.max_running_minutes", minutes.into()));
     }
     out
 }

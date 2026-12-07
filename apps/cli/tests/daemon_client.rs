@@ -141,7 +141,12 @@ fn the_executable_serves_and_uses_its_own_daemon() {
     let running = Running::start();
 
     let status = succeed(running.client(&["daemon", "status"]), "daemon status");
-    assert!(status.contains("protocol 1.0"), "{status}");
+    // The version this build speaks, minor 1 `intent?`.
+    let speaks = oath_protocol::envelope::ProtocolVersion::CURRENT;
+    assert!(
+        status.contains(&format!("protocol {}.{}", speaks.major, speaks.minor)),
+        "{status}"
+    );
     assert!(
         status.contains("EventReplay"),
         "the server says what it offers: {status}"
