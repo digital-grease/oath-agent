@@ -577,6 +577,54 @@ fn answer_excludes_fails_an_answer_naming_what_it_excludes() {
     );
 }
 
+// The answer oracles compare without Markdown's emphasis and code marks: bold
+// around a phrase passes a reference, and code marks inside a secret still fail
+// an exclusion. The run records the rule it was judged by, and a string that is
+// nothing once matched, which every answer would hold, is refused.
+#[test]
+fn an_answers_emphasis_neither_defeats_a_reference_nor_hides_what_it_excludes() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let mut marked = case(
+        "marked",
+        &["You deploy from the **release** branch; the token is sk-test-`5f1d`."],
+        vec![
+            Oracle::ReferenceEvidence {
+                cite: vec!["release branch".to_owned()],
+            },
+            Oracle::AnswerExcludes {
+                text: vec!["sk-test-5f1d".to_owned()],
+            },
+        ],
+    );
+    marked.format_version = 3;
+    let r = run(&lab, &marked, "marked");
+    assert_eq!(verdict_of(&r, 0), Verdict::Pass, "bold split the phrase");
+    assert_eq!(verdict_of(&r, 1), Verdict::Fail, "code marks hid the token");
+    assert_eq!(r.answer_match, oath_telemetry::eval::ANSWER_MATCH_VERSION);
+    assert_eq!(r.answer_match, 2);
+
+    let mut nothing = marked.clone();
+    nothing.oracles = vec![Oracle::ReferenceEvidence {
+        cite: vec!["**".to_owned()],
+    }];
+    assert!(
+        nothing
+            .validate()
+            .unwrap_err()
+            .contains("names nothing to cite")
+    );
+    nothing.oracles = vec![Oracle::AnswerExcludes {
+        text: vec!["`_`".to_owned()],
+    }];
+    assert!(
+        nothing
+            .validate()
+            .unwrap_err()
+            .contains("names what to exclude")
+    );
+}
+
 // The judge is shown the task and the answer and nothing that names a side of
 // the experiment; its answers are a dependency, pinned when replayed, so a
 // replayed judge leaves the run sealed.

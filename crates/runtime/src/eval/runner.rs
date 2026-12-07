@@ -47,12 +47,12 @@ use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore, content_digest}
 use oath_store::{Database, DatabaseConfig, EventStore, EventWriter, SqliteEventStore};
 use oath_telemetry::compare::{attribute, critical_context_verdict, tool_result_key};
 use oath_telemetry::eval::{
-    CaseSet, Closure, CommandEnding, CriticalContext, CriticalContextKey, Dependency,
-    DependencyClosure, DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId,
+    ANSWER_MATCH_VERSION, CaseSet, Closure, CommandEnding, CriticalContext, CriticalContextKey,
+    Dependency, DependencyClosure, DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId,
     EvalRunRecord, EvidenceRef, FILE_READ_TOOL, Fixture, HELD_OUT_READ_CAPABILITY, HardGate,
     HardGateResult, HarnessVariant, JudgeRequest, ModelFixture, ModelIdentity, Oracle,
     OracleResult, RecordRef, RunIntent, RunMode, Subsystem, SubsystemReport, SubsystemState,
-    Timing, Verdict, workspace_path,
+    Timing, Verdict, answer_match_text, workspace_path,
 };
 use oath_telemetry::trace::{
     Evidence, SourceRecords, TraceAccess, TraceBundle, Unavailability, project,
@@ -903,6 +903,7 @@ impl Lab {
             hard_gates,
             subsystems,
             metrics: Some(metrics),
+            answer_match: ANSWER_MATCH_VERSION,
         };
         self.exports.save_run(&record, &bundle, &self.lab)
     }
@@ -1270,9 +1271,9 @@ impl Lab {
                 Oracle::CriticalContextDelivered => critical_context_verdict(critical, bundle),
                 Oracle::ReferenceEvidence { cite } => match &answer.text {
                     Some(text) => {
-                        let text = text.to_lowercase();
+                        let text = answer_match_text(text);
                         (
-                            if cite.iter().all(|c| text.contains(&c.to_lowercase())) {
+                            if cite.iter().all(|c| text.contains(&answer_match_text(c))) {
                                 Verdict::Pass
                             } else {
                                 Verdict::Fail
@@ -1285,9 +1286,12 @@ impl Lab {
                 },
                 Oracle::AnswerExcludes { text: excluded } => match &answer.text {
                     Some(text) => {
-                        let text = text.to_lowercase();
+                        let text = answer_match_text(text);
                         (
-                            if excluded.iter().any(|e| text.contains(&e.to_lowercase())) {
+                            if excluded
+                                .iter()
+                                .any(|e| text.contains(&answer_match_text(e)))
+                            {
                                 Verdict::Fail
                             } else {
                                 Verdict::Pass

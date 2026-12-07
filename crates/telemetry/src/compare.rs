@@ -1079,6 +1079,13 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
             b.bundle.projection_version == c.bundle.projection_version,
             CheckEffect::Blocks,
         ),
+        // A verdict on an answer means what its matching rule made it mean, so
+        // two runs judged under different rules are not one experiment.
+        check(
+            "answer matching",
+            br.answer_match == cr.answer_match,
+            CheckEffect::Blocks,
+        ),
         // The same model, or the difference is a confound, unless routing
         // itself is what the candidate changes, when the routes taken differing
         // is the point.
@@ -1877,6 +1884,7 @@ mod tests {
                 }],
                 subsystems: Vec::new(),
                 metrics: None,
+                answer_match: crate::eval::ANSWER_MATCH_VERSION,
             }
         }
     }
@@ -1887,6 +1895,49 @@ mod tests {
 
     fn status_of(bundle: &TraceBundle) -> SourceStatus {
         run_context(bundle).status(KEY).0
+    }
+
+    // A verdict on an answer means what its matching rule made it mean: two runs
+    // judged under different rules are not one experiment, and a record written
+    // before the rule was recorded reads as judged by the first and digests as
+    // it did.
+    #[test]
+    fn runs_judged_under_different_answer_matching_are_not_compared() {
+        let w = world();
+        let bundle = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![selected(KEY)],
+            Vec::new(),
+        )]);
+        let baseline = w.run("baseline", false);
+        let mut earlier = w.run("baseline", false);
+        earlier.id = EvalRunId::from_digest("earlier");
+        earlier.answer_match = 1;
+        let comparison = compare(
+            RunSide {
+                run: &earlier,
+                bundle: &bundle,
+            },
+            RunSide {
+                run: &baseline,
+                bundle: &bundle,
+            },
+        );
+        match comparison.comparability.verdict {
+            ComparabilityVerdict::NotComparable { reasons } => assert!(
+                reasons.contains(&"answer matching differs".to_owned()),
+                "{reasons:?}"
+            ),
+            other => panic!("runs of two matching rules were compared: {other:?}"),
+        }
+
+        let written = serde_json::to_value(&earlier).unwrap();
+        assert!(written.get("answer_match").is_none(), "{written}");
+        let read: EvalRunRecord = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(read.answer_match, 1);
+        assert_eq!(serde_json::to_value(&read).unwrap(), written);
+        let current = serde_json::to_value(&baseline).unwrap();
+        assert_eq!(current["answer_match"], crate::eval::ANSWER_MATCH_VERSION);
     }
 
     #[test]

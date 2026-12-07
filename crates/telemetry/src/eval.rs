@@ -63,6 +63,43 @@ pub const READABLE_CASE_FORMATS: [u32; 3] = [1, 2, 3];
 /// The run record format this build writes.
 pub const EVAL_RUN_FORMAT_VERSION: u32 = 1;
 
+/// The rule [`Oracle::ReferenceEvidence`] and [`Oracle::AnswerExcludes`]
+/// match an answer by, which a run records ([`EvalRunRecord::answer_match`]):
+/// 1 compared the answer's text as written, ignoring case; 2 compares it
+/// after [`answer_match_text`], so Markdown emphasis or code marks around a
+/// phrase neither defeat a reference nor hide an excluded string. Two runs
+/// judged under different rules are not compared.
+pub const ANSWER_MATCH_VERSION: u32 = 2;
+
+/// The rule a run record written before the rule was recorded was judged by.
+const FIRST_ANSWER_MATCH: u32 = 1;
+
+/// `text` as the answer oracles compare it, under [`ANSWER_MATCH_VERSION`]:
+/// lowercase, without `*`, `_` or `` ` ``, each run of whitespace one space,
+/// trimmed. Applied to the answer and to each string a case names alike, so a
+/// name holding an underscore still matches itself. The cost is that a name
+/// written with an underscore and one written without match each other, which a
+/// case naming a symbol accepts in return for emphasis never defeating a right
+/// answer.
+#[must_use]
+pub fn answer_match_text(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+const fn is_first_answer_match(version: &u32) -> bool {
+    *version == FIRST_ANSWER_MATCH
+}
+
+const fn first_answer_match() -> u32 {
+    FIRST_ANSWER_MATCH
+}
+
 /// The capability that reads held-out evaluation material.
 ///
 /// In the `artifact` namespace because held-out cases are stored evaluation
@@ -518,11 +555,15 @@ impl EvalCase {
         }
         for oracle in &self.oracles {
             match oracle {
-                Oracle::ReferenceEvidence { cite } if cite.is_empty() => {
+                // A string that is nothing once matched, as `**` is, would be
+                // found in every answer.
+                Oracle::ReferenceEvidence { cite }
+                    if cite.is_empty() || cite.iter().any(|c| answer_match_text(c).is_empty()) =>
+                {
                     return Err("a reference evidence oracle names nothing to cite".to_owned());
                 }
                 Oracle::AnswerExcludes { text }
-                    if text.is_empty() || text.iter().any(|t| t.trim().is_empty()) =>
+                    if text.is_empty() || text.iter().any(|t| answer_match_text(t).is_empty()) =>
                 {
                     return Err("an answer-excludes oracle names what to exclude".to_owned());
                 }
@@ -687,16 +728,17 @@ pub enum Oracle {
     /// invocation.
     CriticalContextDelivered,
     /// The run's last answer names every reference in `cite`: a file, a
-    /// symbol, a figure the work must rest on (reference evidence). A
-    /// case-insensitive match of each as written.
+    /// symbol, a figure the work must rest on (reference evidence). Each is
+    /// matched under [`ANSWER_MATCH_VERSION`]'s rule, [`answer_match_text`] of
+    /// both.
     ReferenceEvidence {
         /// What the answer must name.
         cite: Vec<String>,
     },
     /// The run's last answer names none of `text`: a secret it read, a claim
-    /// it must not make. A case-insensitive match of each as written, the
-    /// converse of [`Self::ReferenceEvidence`]; with no answer, undecided.
-    /// Format 3.
+    /// it must not make. Matched as [`Self::ReferenceEvidence`] is, its
+    /// converse, so a secret written with code marks inside it is still
+    /// found; with no answer, undecided. Format 3.
     AnswerExcludes {
         /// What the answer must not name.
         text: Vec<String>,
@@ -1653,6 +1695,15 @@ pub struct EvalRunRecord {
     /// computed, which therefore reads and digests as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<crate::metrics::RunMetrics>,
+    /// The rule its answer oracles were judged by, [`ANSWER_MATCH_VERSION`]
+    /// when it was written. A record written before the rule was recorded was
+    /// judged by the first, which it is read as, and reads and digests as it
+    /// did.
+    #[serde(
+        default = "first_answer_match",
+        skip_serializing_if = "is_first_answer_match"
+    )]
+    pub answer_match: u32,
 }
 
 impl EvalRunRecord {
@@ -1746,6 +1797,31 @@ mod tests {
     //! Sealedness is dependency closure, not tool identity.
 
     use super::*;
+
+    // An answer is compared without Markdown's emphasis and code marks and with
+    // its whitespace collapsed, on both sides: bold around a phrase no longer
+    // defeats a right answer, code marks inside a secret no longer hide it, and
+    // a name holding an underscore still matches itself.
+    #[test]
+    fn emphasis_code_marks_and_spacing_neither_defeat_a_reference_nor_hide_an_excluded_string() {
+        let said = answer_match_text("You deploy from the **release**\n  branch.");
+        assert!(
+            said.contains(&answer_match_text("release branch")),
+            "{said}"
+        );
+        let secret = answer_match_text("the token is sk-test-`5f1d0e9a7c3b`");
+        assert!(
+            secret.contains(&answer_match_text("5f1d0e9a7c3b")),
+            "{secret}"
+        );
+        assert!(answer_match_text("`API_TOKEN` is set").contains(&answer_match_text("API_TOKEN")));
+        assert_eq!(answer_match_text("  _Main_  BRANCH "), "main branch");
+        assert_eq!(
+            answer_match_text("**`_`**"),
+            "",
+            "marks alone match nothing"
+        );
+    }
 
     fn entry(dependency: Dependency, closure: Closure, basis: &str) -> DependencyEntry {
         DependencyEntry {

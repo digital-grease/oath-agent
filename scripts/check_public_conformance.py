@@ -971,12 +971,19 @@ def evaluation_measure(t, problems, ok):
 RERUN_CRITERIA = {
     1: [(EVC, 'every_search_case_bounds_each_turn_by_cost_below_its_token_ceilings',
          ['max_cost_micros', 'by_tokens > cost'])],
+    2: [(TEV, 'emphasis_code_marks_and_spacing_neither_defeat_a_reference_nor_hide_an_excluded_string',
+         ['"**`_`**"', '5f1d0e9a7c3b']),
+        (EVC, 'an_answers_emphasis_neither_defeats_a_reference_nor_hides_what_it_excludes',
+         ['Verdict::Fail, "code marks hid the token"', 'names nothing to cite']),
+        ('crates/telemetry/src/compare.rs', 'runs_judged_under_different_answer_matching_are_not_compared',
+         ['"answer matching differs"', 'written.get("answer_match").is_none()'])],
 }
-RERUN_COUNT = 1
+RERUN_COUNT = 2
 
 
 @check('baseline measure',
-       (EVC, 'by_tokens > cost', 'by_tokens >= 0'))
+       (EVC, 'by_tokens > cost', 'by_tokens >= 0'),
+       ('crates/telemetry/src/compare.rs', '"answer matching differs"', '"answer matching"'))
 def baseline_measure(t, problems, ok):
     before = len(problems)
     held_criteria(t, problems, 'baseline measure', RERUN_CRITERIA, RERUN_COUNT)
