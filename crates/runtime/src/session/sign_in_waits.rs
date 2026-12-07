@@ -1210,6 +1210,8 @@ mod tests {
                 started_at: Timestamp::UNIX_EPOCH,
                 completed_at: None,
                 trigger_event_id: self.next(),
+                intent: None,
+                budget_id: None,
             }
         }
 

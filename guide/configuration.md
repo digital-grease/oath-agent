@@ -95,7 +95,9 @@ Yours and the system's, never a project's. Every key is optional.
 | `[undo] include`, `exclude` | none | globs of what Git ignores to keep anyway, and of what to leave out |
 
 A daemon applies a change to `[sandbox]`, `[python]`, `[memory]`,
-`[notify]` and `[turn]` at `oath daemon restart`.
+`[notify]` and `[turn]` at `oath daemon restart`. A turn keeps the `[turn]`
+limits it started with to its end, through a wait and a restart; a change
+bounds the turns that start after it.
 
 A turn stopped at a `[turn]` limit says which one, and its next prompt
 starts a turn of its own. Since a turn has no limit on its calls unless you

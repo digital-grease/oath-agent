@@ -265,6 +265,51 @@ async fn a_delegation_without_a_budget_is_given_a_share_of_what_is_left() {
     assert_eq!(given.limits.max_calls, Some(3));
 }
 
+// A root turn's children are carved from the allocation the turn was admitted
+// with, not from the host's limits now. A turn admitted with eleven model calls
+// asks its person, and a restarted host that bounds no call takes the answer;
+// the turn then delegates naming no budget, and its child is given a third of
+// what the turn has left, eleven less its two calls, not a share of no limit.
+#[tokio::test]
+async fn a_resumed_turns_child_is_carved_from_the_turns_own_allocation() {
+    let lab = Lab::new();
+    let ask = call(
+        "person.ask",
+        serde_json::json!({ "question": "Which branch?", "choices": ["main", "dev"] }),
+    );
+    let first = lab.host(&[ask], |limits| limits.resources.max_calls = Some(11));
+    let session_id = first.create_session("carve").await.unwrap();
+    let waited = first
+        .prompt(session_id, "delegate", Cancellation::new())
+        .await
+        .unwrap();
+    let question_id = waited.waiting_on_question.expect("it waits on its person");
+    drop(first);
+
+    let mut turns = vec![delegate(None), join()];
+    turns.extend(wait_a_moment());
+    turns.push(answer("done"));
+    let restarted = lab.host(&turns, |_| {});
+    let person = session::get(&lab.db.reader().unwrap(), session_id)
+        .unwrap()
+        .unwrap()
+        .principal_id;
+    restarted
+        .answer_question(person, question_id, "dev")
+        .unwrap();
+    restarted
+        .resume(session_id, Cancellation::new())
+        .await
+        .unwrap();
+    let child = &lab.children(session_id)[0];
+    let given = budget::get(&lab.db.reader().unwrap(), child.budget_id.unwrap())
+        .unwrap()
+        .unwrap();
+    // Eleven, less the question's call and the delegating one: nine left,
+    // a third of it.
+    assert_eq!(given.limits.max_calls, Some(3));
+}
+
 // A root's children are carved from the limits its own turn runs within, the
 // host's now, never those stored with its session. A session begun on a host
 // that bounded a turn to two model calls delegates, on a host that bounds none,

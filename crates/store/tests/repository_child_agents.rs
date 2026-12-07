@@ -79,6 +79,7 @@ fn a_budget_keeps_every_limit_its_owner_and_its_parent() {
             max_concurrency: Some(2),
             max_external_calls: Some(1),
         },
+        max_no_progress_iterations: None,
         created_at: h.now(),
     };
     let child_budget = Budget {
@@ -89,6 +90,7 @@ fn a_budget_keeps_every_limit_its_owner_and_its_parent() {
             max_calls: Some(2),
             ..ResourceLimits::default()
         },
+        max_no_progress_iterations: None,
         created_at: h.now(),
     };
     commit(
@@ -354,6 +356,8 @@ fn a_turn_names_its_agent() {
         started_at: h.now(),
         completed_at: None,
         trigger_event_id: h.world.next_id(),
+        intent: None,
+        budget_id: None,
     };
     commit(
         &h,
@@ -376,6 +380,7 @@ fn a_batch_commits_all_of_its_events_or_none() {
         owner: BudgetOwner::Agent(b.agent_id),
         parent_budget_id: None,
         limits: ResourceLimits::default(),
+        max_no_progress_iterations: None,
         created_at: h.now(),
     };
     let before = oath_store::SqliteEventStore::from_writer(&h.writer)

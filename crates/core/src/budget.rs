@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AgentId, BudgetId, SessionId, TaskId};
+use crate::ids::{AgentId, BudgetId, SessionId, TaskId, TurnId};
 use crate::time::Timestamp;
 
 /// What a budget is attached to.
@@ -20,6 +20,8 @@ pub enum BudgetOwner {
     Task(TaskId),
     /// One agent instance.
     Agent(AgentId),
+    /// One root turn: the allocation it was admitted with.
+    Turn(TurnId),
 }
 
 /// A single resource ceiling. `None` means "not constrained at this level".
@@ -104,6 +106,11 @@ pub struct Budget {
     pub parent_budget_id: Option<BudgetId>,
     /// The ceilings.
     pub limits: ResourceLimits,
+    /// How many iterations in a row may change nothing before the turn is
+    /// stopped, for a root turn's allocation; absent on every other budget,
+    /// whose agent runs within its host's bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_no_progress_iterations: Option<u32>,
     /// When the budget was allocated.
     pub created_at: Timestamp,
 }

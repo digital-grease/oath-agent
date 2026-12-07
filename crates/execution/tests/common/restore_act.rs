@@ -160,6 +160,8 @@ fn turn(lab: &Lab) -> TurnId {
         root_agent_id: lab.world.agent_id,
         status: TurnStatus::Running,
         trigger_event_id: lab.world.ids.next_id(),
+        intent: None,
+        budget_id: None,
         started_at: lab.world.now(),
         completed_at: None,
     };
@@ -172,6 +174,8 @@ fn turn(lab: &Lab) -> TurnId {
                 DomainEvent::TurnStarted(TurnStarted {
                     turn_id: turn.id,
                     trigger_event_id: turn.trigger_event_id,
+                    intent: None,
+                    budget_id: None,
                 }),
             )
             .id(lab.world.ids.next_id())

@@ -269,6 +269,8 @@ mod tests {
                 &DomainEvent::TurnStarted(oath_core::event::TurnStarted {
                     turn_id: root,
                     trigger_event_id: oath_core::ids::EventId::generate(),
+                    intent: None,
+                    budget_id: None,
                 }),
                 |_| true
             ),

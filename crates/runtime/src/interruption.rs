@@ -714,6 +714,8 @@ mod tests {
             payload: DomainEvent::TurnStarted(TurnStarted {
                 turn_id: turn,
                 trigger_event_id: EventId::generate(),
+                intent: None,
+                budget_id: None,
             }),
             artifact_refs: Vec::new(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,

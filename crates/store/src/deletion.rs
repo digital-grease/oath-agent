@@ -764,11 +764,13 @@ fn plan(tx: &Connection, session_id: SessionId) -> StoreResult<Plan> {
         tx,
         rows(
             tx,
+            // A root turn's own allocation goes with its turn.
             "SELECT id FROM budgets
              WHERE (owner_kind = 'SESSION' AND owner_id = ?1)
                 OR (owner_kind = 'TASK' AND owner_id IN (SELECT value FROM json_each(?2)))
-                OR (owner_kind = 'AGENT' AND owner_id IN (SELECT value FROM json_each(?3)))",
-            &[&plan.session, &t, &a],
+                OR (owner_kind = 'AGENT' AND owner_id IN (SELECT value FROM json_each(?3)))
+                OR (owner_kind = 'TURN' AND owner_id IN (SELECT value FROM json_each(?4)))",
+            &[&plan.session, &t, &a, &json(&plan.turns)],
         )?,
         "SELECT id FROM budgets WHERE parent_budget_id IN (SELECT value FROM json_each(?1))",
     )?;
@@ -1251,15 +1253,11 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
             params![j(&plan.agents), j(&plan.tasks), j(&plan.extensions)],
         )?;
     }
-    // Grants and budgets; approvals go with the rules they made unlinked
-    // ([`unlink_rules`]).
+    // Grants; approvals go with the rules they made unlinked
+    // ([`unlink_rules`]). Budgets go after the turns, which name theirs.
     removed.grants = delete(
         "DELETE FROM capability_grants WHERE id IN (SELECT value FROM json_each(?1))",
         &plan.grants,
-    )?;
-    removed.budgets = delete(
-        "DELETE FROM budgets WHERE id IN (SELECT value FROM json_each(?1))",
-        &plan.budgets,
     )?;
     // Processes, their sandboxes, the views they ran in.
     removed.processes = delete(
@@ -1317,6 +1315,10 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
         &plan.tasks,
     )?;
     removed.turns = by_session("DELETE FROM turns WHERE session_id = ?1")?;
+    removed.budgets = delete(
+        "DELETE FROM budgets WHERE id IN (SELECT value FROM json_each(?1))",
+        &plan.budgets,
+    )?;
     // Policy rules scoped to the session, one of its tasks, or one of its
     // children's views.
     removed.policy_rules = count_changed(tx.execute(

@@ -10,7 +10,7 @@ use oath_core::Timestamp;
 use oath_core::checkpoint::LedgerCursor;
 use oath_core::event::GlobalSeq;
 use oath_core::ids::{
-    AgentId, EventId, PrincipalId, SessionId, TaskId, TurnId, WorkerId, WorkspaceId,
+    AgentId, BudgetId, EventId, PrincipalId, SessionId, TaskId, TurnId, WorkerId, WorkspaceId,
 };
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnStatus};
 
@@ -587,7 +587,7 @@ const TURN_TABLE: &str = "turns";
 const TURN_ENTITY: &str = "turn";
 
 const TURN_COLUMNS: &str = "id, session_id, task_id, root_agent_id, status, trigger_event_id, \
-                            started_at, completed_at, agent_id";
+                            started_at, completed_at, agent_id, intent, budget_id";
 
 /// Insert a new turn.
 ///
@@ -597,8 +597,8 @@ const TURN_COLUMNS: &str = "id, session_id, task_id, root_agent_id, status, trig
 pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: &Turn) -> StoreResult<()> {
     let result = tx.execute(
         "INSERT INTO turns (id, session_id, task_id, root_agent_id, status, trigger_event_id,
-                            started_at, completed_at, agent_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                            started_at, completed_at, agent_id, intent, budget_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             turn.id.to_string(),
             turn.session_id.to_string(),
@@ -609,6 +609,8 @@ pub(crate) fn insert_turn(tx: &Transaction<'_>, turn: &Turn) -> StoreResult<()> 
             turn.started_at.to_rfc3339(),
             turn.completed_at.map(|t| t.to_rfc3339()),
             turn.agent_id.map(|id| id.to_string()),
+            turn.intent.as_ref().map(enum_to_sql).transpose()?,
+            turn.budget_id.map(|id| id.to_string()),
         ],
     );
     match result {
@@ -814,6 +816,10 @@ fn turn_from_row(row: &rusqlite::Row<'_>) -> StoreResult<Turn> {
         )?,
         started_at: timestamp_from_sql(TURN_TABLE, "started_at", &column::<String>(row, 6)?)?,
         completed_at: opt_timestamp_from_sql(TURN_TABLE, "completed_at", opt_text(row, 7)?)?,
+        intent: opt_text(row, 9)?
+            .map(|raw| enum_from_sql(TURN_TABLE, "intent", &raw))
+            .transpose()?,
+        budget_id: opt_id_from_sql::<BudgetId>(TURN_TABLE, "budget_id", opt_text(row, 10)?)?,
     })
 }
 

@@ -108,6 +108,8 @@ fn interrupted_two_hours_ago(database: &std::path::Path, session_id: oath_core::
             event(DomainEvent::TurnStarted(TurnStarted {
                 turn_id,
                 trigger_event_id: last,
+                intent: None,
+                budget_id: None,
             })),
             vec![StateMutation::InsertTurn(Box::new(Turn {
                 id: turn_id,
@@ -119,6 +121,8 @@ fn interrupted_two_hours_ago(database: &std::path::Path, session_id: oath_core::
                 started_at: now,
                 completed_at: None,
                 trigger_event_id: last,
+                intent: None,
+                budget_id: None,
             }))],
         )
         .unwrap();

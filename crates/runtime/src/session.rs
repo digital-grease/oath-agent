@@ -35,7 +35,9 @@ use oath_core::ids::{
 use oath_core::inference::WorkloadClass;
 use oath_core::operation::OperationStatus;
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
-use oath_core::session::{LoopOutcome, Session, SessionLifecycle, SessionStatus, TurnStatus};
+use oath_core::session::{
+    LoopOutcome, Session, SessionLifecycle, SessionStatus, TurnIntent, TurnStatus,
+};
 use oath_core::task::{ConstraintOrigin, ContractConstraint, Task, TaskState, TaskStatus};
 use oath_core::time::Clock;
 use oath_execution::capability::filesystem::LocalFilesystem;
@@ -323,6 +325,47 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
             "this runtime invokes no MCP prompt".to_owned(),
         ))
     }
+
+    /// As [`SessionRuntime::prompt_from`], or as
+    /// [`SessionRuntime::prompt_invoking`] where `invoked` is given,
+    /// admitting the turn it starts as `intent` declares: a client's request
+    /// says whether a person watches the turn. A prompt that answers a waiting
+    /// question continues that turn, and its intent is not read.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionRuntime::prompt_from`] and
+    /// [`SessionRuntime::prompt_invoking`].
+    #[allow(clippy::too_many_arguments)]
+    async fn prompt_declaring(
+        &self,
+        session_id: SessionId,
+        instruction: &str,
+        attachments: Vec<crate::editor::Attachment>,
+        invoked: Option<crate::integration_prompts::PromptRequest>,
+        intent: TurnIntent,
+        cancellation: Cancellation,
+        sender: Option<PrincipalId>,
+    ) -> RuntimeResult<TurnOutcome>;
+
+    /// A request's `session.resume`: as [`SessionRuntime::resume_as`] for
+    /// `by`, its identified person, where a turn it starts is admitted as
+    /// `intent` declares and with a new allocation, the person's act; as
+    /// [`SessionRuntime::resume`] where the request has no person, a turn it
+    /// starts continuing its predecessor's intent, as the host's own
+    /// continuations do. Resuming a turn that waited starts none, and its
+    /// intent is not read.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionRuntime::resume_as`] and [`SessionRuntime::resume`].
+    async fn resume_declaring(
+        &self,
+        by: Option<PrincipalId>,
+        session_id: SessionId,
+        intent: TurnIntent,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Option<TurnOutcome>>;
 
     /// Take the MCP servers `session_id`'s editor offers, as `by`, the
     /// session's person, in place of any it offered before: each recorded for
@@ -1039,6 +1082,7 @@ impl Drop for RunningChild {
 impl InProcessSessionRuntime {
     /// A prompt, with what the person's editor attached to it, reading it
     /// for "remember" only when `from_person`.
+    #[allow(clippy::too_many_arguments)]
     async fn prompt_reading(
         &self,
         session_id: SessionId,
@@ -1047,6 +1091,7 @@ impl InProcessSessionRuntime {
         cancellation: Cancellation,
         from_person: bool,
         invoked: Option<crate::integration_prompts::PromptRequest>,
+        intent: TurnIntent,
     ) -> RuntimeResult<TurnOutcome> {
         // An MCP prompt is the person's to invoke, refused before anything is
         // read or recorded for anyone else.
@@ -1277,6 +1322,8 @@ impl InProcessSessionRuntime {
             instruction,
             invoked.as_ref().map(|(_, invoked)| &invoked.invocation),
         );
+        // A person's message admits a new allocation, for the intent its
+        // request declared.
         self.run_root_turn(
             &identity,
             task,
@@ -1285,6 +1332,7 @@ impl InProcessSessionRuntime {
             trigger.id,
             checkpoint,
             cancellation,
+            Admission::fresh(intent, self.config.limits_for(intent)),
         )
         .await
     }
@@ -1304,6 +1352,7 @@ impl InProcessSessionRuntime {
         trigger: oath_core::ids::EventId,
         checkpoint: Option<oath_core::ids::CheckpointId>,
         cancellation: Cancellation,
+        admission: Admission,
     ) -> RuntimeResult<TurnOutcome> {
         let session_id = identity.session_id;
         let handle = SessionHandle {
@@ -1335,8 +1384,9 @@ impl InProcessSessionRuntime {
             clock: self.clock.as_ref(),
             estimator: &estimator,
             system_policy: &self.config.system_policy,
-            limits: self.config.limits,
+            limits: admission.limits,
             limits_from_settings: self.config.limits_from_settings,
+            admitting: Some(admission.admitting),
             default_reasoning: self.config.reasoning,
             cancellation,
             approvals: &approvals,
@@ -1653,6 +1703,7 @@ impl InProcessSessionRuntime {
         session_id: SessionId,
         interruption: Interruption,
         cancellation: Cancellation,
+        by_person: Option<TurnIntent>,
     ) -> RuntimeResult<TurnOutcome> {
         let identity = self.identity(session_id)?;
         // As a prompt is refused.
@@ -1669,6 +1720,7 @@ impl InProcessSessionRuntime {
         drop(reader);
         // Before the continuation, as before a person's message.
         let checkpoint = self.checkpoint_before_turn(session_id);
+        let admission = self.continuing(&interruption, by_person)?;
         self.run_root_turn(
             &identity,
             task,
@@ -1677,8 +1729,122 @@ impl InProcessSessionRuntime {
             interruption.trigger,
             checkpoint,
             cancellation,
+            admission,
         )
         .await
+    }
+
+    /// What the turn continuing `interruption`'s task is admitted with: a
+    /// person's resume admits a new allocation for the intent it declared; the
+    /// host's own continuation keeps its predecessor's intent, or the runtime's
+    /// for a predecessor recorded before intents were.
+    fn continuing(
+        &self,
+        interruption: &Interruption,
+        by_person: Option<TurnIntent>,
+    ) -> RuntimeResult<Admission> {
+        if let Some(intent) = by_person {
+            return Ok(Admission::fresh(intent, self.config.limits_for(intent)));
+        }
+        let before = session_repo::get_turn(&self.db.reader()?, interruption.turn_id)?;
+        let intent = before
+            .and_then(|turn| turn.intent)
+            .unwrap_or(self.config.intent);
+        Ok(Admission::fresh(intent, self.config.limits_for(intent)))
+    }
+
+    /// A person's `session.resume`, as `by`: a paused session resumed first,
+    /// as their act, and a task its host's death interrupted continued in a
+    /// turn admitted as `intent` declares, with a new allocation. `None` when
+    /// it resumed a paused session and nothing then waited to go on.
+    async fn resume_by(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        intent: TurnIntent,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Option<TurnOutcome>> {
+        let unpaused = self.resume_paused(by, session_id)?;
+        match self
+            .resume_with(session_id, cancellation, Some(intent))
+            .await
+        {
+            // Resumed with nothing waiting: the resume was the whole act.
+            Err(RuntimeError::Refused(_)) if unpaused => Ok(None),
+            resumed => resumed.map(Some),
+        }
+    }
+
+    /// Resume the session's waiting turn, or continue a task its host's
+    /// death interrupted: in a turn admitted as `by_person` declares, a
+    /// person's resume, or, the host's own, continuing its predecessor's
+    /// intent.
+    async fn resume_with(
+        &self,
+        session_id: SessionId,
+        cancellation: Cancellation,
+        by_person: Option<TurnIntent>,
+    ) -> RuntimeResult<TurnOutcome> {
+        // A paused session is resumed by its person, through
+        // [`SessionRuntime::resume_as`], never by a host's own resumes, at
+        // start or after an answer; an archived one by nobody until it is
+        // unarchived.
+        self.refuse_unless_scheduled(session_id, "is not resumed by its host")?;
+        // No turn of a folder being restored, or whose restore awaits
+        // settling, is resumed.
+        self.refuse_while_restoring(session_id)?;
+        // A question past its time is expired before a turn is judged
+        // resumable: an expiry is an end, and resumes the turn.
+        self.expire_lapsed_approvals()?;
+        let after = cancellation.clone();
+        // Every agent's waiting turn whose wait is over moves, children
+        // before the parent that waits on them.
+        let (outcome, refusal) = self.advance(session_id, cancellation.clone()).await?;
+        if outcome.is_none()
+            && let Some(interruption) = self.interruption(session_id)?
+        {
+            // A task its host's death interrupted continues in a new turn,
+            // at a person's asking however often it was interrupted.
+            return self
+                .continue_interrupted(session_id, interruption, cancellation, by_person)
+                .await;
+        }
+        self.curate_after_turn(session_id, &after).await;
+        match outcome {
+            Some(outcome) => {
+                // Its processes' protected paths, at the root turn's end.
+                self.check_protected_paths(session_id).await;
+                // The root's turn moved and stopped again: a quiescent point
+                // once nothing of the session runs.
+                self.checkpoint_quiescent(session_id);
+                Ok(outcome)
+            }
+            None => {
+                Err(RuntimeError::Refused(refusal.unwrap_or_else(|| {
+                    "no turn of this session is waiting".to_owned()
+                })))
+            }
+        }
+    }
+
+    /// The limits a root turn runs within: its own allocation, for a turn
+    /// admitted with one, and the host's now for a turn recorded before
+    /// allocations were.
+    fn turn_limits(
+        &self,
+        turn: &oath_core::session::Turn,
+    ) -> RuntimeResult<crate::budget::TurnLimits> {
+        let Some(id) = turn.budget_id else {
+            return Ok(self.config.limits);
+        };
+        let allocation =
+            oath_store::repository::budget::get(&self.db.reader()?, id)?.ok_or_else(|| {
+                RuntimeError::Refused(format!(
+                    "turn {} names budget {id}, which is not recorded",
+                    turn.id
+                ))
+            })?;
+        Ok(crate::budget::TurnLimits::of_turn_budget(&allocation))
     }
 
     /// The catalogue an agent's tools run in, rooted at `root`: the session's
@@ -2523,6 +2689,7 @@ impl InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: scope.limits,
             limits_from_settings: false,
+            admitting: None,
             default_reasoning: self.config.reasoning,
             cancellation,
             approvals: &approvals,
@@ -2927,8 +3094,9 @@ impl InProcessSessionRuntime {
                 clock: self.clock.as_ref(),
                 estimator: &estimator,
                 system_policy: &self.config.system_policy,
-                limits: self.config.limits,
+                limits: self.turn_limits(turn)?,
                 limits_from_settings: self.config.limits_from_settings,
+                admitting: None,
                 default_reasoning: self.config.reasoning,
                 cancellation: cancellation.clone(),
                 approvals: &approvals,
@@ -2980,6 +3148,7 @@ impl InProcessSessionRuntime {
             system_policy: &self.config.system_policy,
             limits: scope.limits,
             limits_from_settings: false,
+            admitting: None,
             default_reasoning: self.config.reasoning,
             cancellation: child_cancel,
             approvals: &approvals,
@@ -3298,6 +3467,28 @@ impl crate::turn::SessionChildren for ExecutionChildren<'_> {
             )
             .await
             .map(|_| ())
+    }
+}
+
+/// What a root turn is admitted with: the limits it runs within, and what
+/// its start records of them.
+#[derive(Debug, Clone, Copy)]
+struct Admission {
+    limits: crate::budget::TurnLimits,
+    admitting: crate::turn::Admitting,
+}
+
+impl Admission {
+    /// A new allocation of `limits`, carved from nothing, for `intent`: a
+    /// person's act admits one.
+    const fn fresh(intent: TurnIntent, limits: crate::budget::TurnLimits) -> Self {
+        Self {
+            limits,
+            admitting: crate::turn::Admitting {
+                intent,
+                parent_budget_id: None,
+            },
+        }
     }
 }
 
@@ -4854,6 +5045,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             true,
             None,
+            self.config.intent,
         )
         .await
     }
@@ -4877,6 +5069,7 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             from_person,
             None,
+            self.config.intent,
         )
         .await
     }
@@ -4900,54 +5093,64 @@ impl SessionRuntime for InProcessSessionRuntime {
             cancellation,
             from_person,
             Some(invoked),
+            self.config.intent,
         )
         .await
     }
+
+    async fn prompt_declaring(
+        &self,
+        session_id: SessionId,
+        instruction: &str,
+        attachments: Vec<crate::editor::Attachment>,
+        invoked: Option<crate::integration_prompts::PromptRequest>,
+        intent: TurnIntent,
+        cancellation: Cancellation,
+        sender: Option<PrincipalId>,
+    ) -> RuntimeResult<TurnOutcome> {
+        let from_person = sender.is_some_and(|by| {
+            self.identity(session_id)
+                .is_ok_and(|i| i.principal_id == by)
+        });
+        if invoked.is_some() && !attachments.is_empty() {
+            return Err(RuntimeError::Refused(
+                "a prompt that invokes an MCP prompt carries no attachment".to_owned(),
+            ));
+        }
+        self.prompt_reading(
+            session_id,
+            instruction,
+            attachments,
+            cancellation,
+            from_person,
+            invoked,
+            intent,
+        )
+        .await
+    }
+
+    async fn resume_declaring(
+        &self,
+        by: Option<PrincipalId>,
+        session_id: SessionId,
+        intent: TurnIntent,
+        cancellation: Cancellation,
+    ) -> RuntimeResult<Option<TurnOutcome>> {
+        match by {
+            Some(by) => self.resume_by(by, session_id, intent, cancellation).await,
+            None => self
+                .resume_with(session_id, cancellation, None)
+                .await
+                .map(Some),
+        }
+    }
+
     async fn resume(
         &self,
         session_id: SessionId,
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome> {
-        // A paused session is resumed by its person, through
-        // [`SessionRuntime::resume_as`], never by a host's own resumes, at
-        // start or after an answer; an archived one by nobody until it is
-        // unarchived.
-        self.refuse_unless_scheduled(session_id, "is not resumed by its host")?;
-        // No turn of a folder being restored, or whose restore awaits
-        // settling, is resumed.
-        self.refuse_while_restoring(session_id)?;
-        // A question past its time is expired before a turn is judged
-        // resumable: an expiry is an end, and resumes the turn.
-        self.expire_lapsed_approvals()?;
-        let after = cancellation.clone();
-        // Every agent's waiting turn whose wait is over moves, children
-        // before the parent that waits on them.
-        let (outcome, refusal) = self.advance(session_id, cancellation.clone()).await?;
-        if outcome.is_none()
-            && let Some(interruption) = self.interruption(session_id)?
-        {
-            // A task its host's death interrupted continues in a new turn,
-            // at a person's asking however often it was interrupted.
-            return self
-                .continue_interrupted(session_id, interruption, cancellation)
-                .await;
-        }
-        self.curate_after_turn(session_id, &after).await;
-        match outcome {
-            Some(outcome) => {
-                // Its processes' protected paths, at the root turn's end.
-                self.check_protected_paths(session_id).await;
-                // The root's turn moved and stopped again: a quiescent point
-                // once nothing of the session runs.
-                self.checkpoint_quiescent(session_id);
-                Ok(outcome)
-            }
-            None => {
-                Err(RuntimeError::Refused(refusal.unwrap_or_else(|| {
-                    "no turn of this session is waiting".to_owned()
-                })))
-            }
-        }
+        self.resume_with(session_id, cancellation, None).await
     }
 
     async fn resume_as(
@@ -4956,12 +5159,8 @@ impl SessionRuntime for InProcessSessionRuntime {
         session_id: SessionId,
         cancellation: Cancellation,
     ) -> RuntimeResult<Option<TurnOutcome>> {
-        let unpaused = self.resume_paused(by, session_id)?;
-        match self.resume(session_id, cancellation).await {
-            // Resumed with nothing waiting: the resume was the whole act.
-            Err(RuntimeError::Refused(_)) if unpaused => Ok(None),
-            resumed => resumed.map(Some),
-        }
+        self.resume_by(by, session_id, self.config.intent, cancellation)
+            .await
     }
 
     fn pause(&self, by: PrincipalId, session_id: SessionId) -> RuntimeResult<()> {
@@ -6594,6 +6793,7 @@ impl InProcessSessionRuntime {
             owner: oath_core::budget::BudgetOwner::Agent(agent_id),
             parent_budget_id: None,
             limits: self.config.limits.root_budget(),
+            max_no_progress_iterations: None,
             created_at: now,
         };
         let task = Task {

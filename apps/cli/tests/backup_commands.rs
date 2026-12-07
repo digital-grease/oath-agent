@@ -906,6 +906,8 @@ pub(crate) fn a_turn_left_in(
             event(DomainEvent::TurnStarted(TurnStarted {
                 turn_id,
                 trigger_event_id: last,
+                intent: None,
+                budget_id: None,
             })),
             vec![StateMutation::InsertTurn(Box::new(Turn {
                 id: turn_id,
@@ -917,6 +919,8 @@ pub(crate) fn a_turn_left_in(
                 started_at: now,
                 completed_at: None,
                 trigger_event_id: last,
+                intent: None,
+                budget_id: None,
             }))],
         )
         .unwrap();

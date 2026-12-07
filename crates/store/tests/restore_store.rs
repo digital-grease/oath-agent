@@ -230,6 +230,8 @@ impl Lab {
             root_agent_id: b.agent_id,
             status: TurnStatus::Running,
             trigger_event_id: self.h.world.next_id(),
+            intent: None,
+            budget_id: None,
             started_at: self.h.now(),
             completed_at: None,
         };
@@ -242,6 +244,8 @@ impl Lab {
                     DomainEvent::TurnStarted(TurnStarted {
                         turn_id: turn.id,
                         trigger_event_id: turn.trigger_event_id,
+                        intent: None,
+                        budget_id: None,
                     }),
                 )
                 .session(b.session_id)

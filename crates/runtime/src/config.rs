@@ -181,8 +181,20 @@ pub struct RuntimeConfig {
     pub granted_capabilities: Vec<Capability>,
     /// The P0 policy fragment.
     pub system_policy: String,
-    /// The bounds one turn runs under.
+    /// The bounds one turn runs under: an interactive root turn's, and a
+    /// child's own limits are carved from its root turn's.
     pub limits: TurnLimits,
+    /// The bounds an unattended root turn runs under:
+    /// [`TurnLimits::unattended`] by default; [`RuntimeConfig::with_limits`]
+    /// sets both intents' to what it is given.
+    pub unattended_limits: TurnLimits,
+    /// What a turn this runtime's own `prompt` and `resume` admit declares:
+    /// interactive by default, the host being its person's process; a host
+    /// that runs turns no person watches, a headless command or an
+    /// evaluation, says so ([`RuntimeConfig::with_intent`]). A client's
+    /// request declares its own through
+    /// [`crate::session::SessionRuntime::prompt_declaring`].
+    pub intent: oath_core::session::TurnIntent,
     /// Whether [`RuntimeConfig::limits`] are a person's `[turn]`, so a root
     /// turn stopped at one names the key that raises it
     /// ([`crate::budget::BudgetExhausted::for_person`]); `false` for limits
@@ -371,6 +383,8 @@ impl RuntimeConfig {
             granted_capabilities: Vec::new(),
             system_policy: DEFAULT_SYSTEM_POLICY.to_owned(),
             limits: TurnLimits::default(),
+            unattended_limits: TurnLimits::unattended(),
+            intent: oath_core::session::TurnIntent::Interactive,
             limits_from_settings: false,
             reasoning: None,
             disk_floor: crate::disk::DiskFloor::host(),
@@ -751,12 +765,32 @@ impl RuntimeConfig {
         self
     }
 
-    /// Replace the per-turn limits.
+    /// Replace the per-turn limits, an interactive turn's and an unattended
+    /// one's alike: an embedding or an evaluation that sets its limits sets
+    /// what every turn it runs is bounded by.
     #[must_use]
     pub const fn with_limits(mut self, limits: TurnLimits) -> Self {
         self.limits = limits;
+        self.unattended_limits = limits;
         self.limits_from_settings = false;
         self
+    }
+
+    /// Admit the turns this runtime's own `prompt` and `resume` start as
+    /// `intent` declares.
+    #[must_use]
+    pub const fn with_intent(mut self, intent: oath_core::session::TurnIntent) -> Self {
+        self.intent = intent;
+        self
+    }
+
+    /// The limits a root turn admitted as `intent` runs within.
+    #[must_use]
+    pub const fn limits_for(&self, intent: oath_core::session::TurnIntent) -> TurnLimits {
+        match intent {
+            oath_core::session::TurnIntent::Interactive => self.limits,
+            oath_core::session::TurnIntent::Unattended => self.unattended_limits,
+        }
     }
 
     /// Replace the per-turn limits with a person's `[turn]`
@@ -829,6 +863,46 @@ mod tests {
                 script: "{\"turns\":[]}".into(),
             },
         )
+    }
+
+    // An interactive turn runs within the host's limits and an unattended one
+    // within the unattended limits, `TurnLimits::unattended` unless the host
+    // says otherwise; a host's own prompts are interactive unless it declares.
+    #[test]
+    fn each_intent_is_bounded_by_its_own_limits_and_a_hosts_prompts_are_interactive_by_default() {
+        let config = config();
+        assert_eq!(config.intent, oath_core::session::TurnIntent::Interactive);
+        assert_eq!(
+            config.limits_for(oath_core::session::TurnIntent::Interactive),
+            TurnLimits::default()
+        );
+        assert_eq!(
+            config.limits_for(oath_core::session::TurnIntent::Unattended),
+            TurnLimits::unattended()
+        );
+        let declared = config.with_intent(oath_core::session::TurnIntent::Unattended);
+        assert_eq!(declared.intent, oath_core::session::TurnIntent::Unattended);
+    }
+
+    // An embedding or an evaluation that sets its limits sets what every turn
+    // it runs is bounded by, whatever the turn's intent: an evaluation's
+    // case budget binds its unattended turns.
+    #[test]
+    fn limits_an_embedding_sets_bound_both_intents() {
+        let one = TurnLimits {
+            resources: oath_core::budget::ResourceLimits {
+                max_calls: Some(1),
+                ..Default::default()
+            },
+            ..TurnLimits::default()
+        };
+        let config = config().with_limits(one);
+        for intent in [
+            oath_core::session::TurnIntent::Interactive,
+            oath_core::session::TurnIntent::Unattended,
+        ] {
+            assert_eq!(config.limits_for(intent), one, "{intent:?}");
+        }
     }
 
     #[test]

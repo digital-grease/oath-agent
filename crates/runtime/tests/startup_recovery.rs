@@ -148,6 +148,8 @@ impl Lab {
                     DomainEvent::TurnStarted(TurnStarted {
                         turn_id,
                         trigger_event_id: session.last,
+                        intent: None,
+                        budget_id: None,
                     }),
                 )
                 .principal(session.principal)
@@ -166,6 +168,8 @@ impl Lab {
                     started_at: self.clock.now(),
                     completed_at: None,
                     trigger_event_id: session.last,
+                    intent: None,
+                    budget_id: None,
                 }))],
             )
             .unwrap();

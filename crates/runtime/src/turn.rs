@@ -271,6 +271,11 @@ pub(crate) struct TurnRunner<'a> {
     /// one says how to go on and which key raises it
     /// ([`BudgetExhausted::for_person`]); a child's are its allocation.
     pub(crate) limits_from_settings: bool,
+    /// What a root turn this runner starts is admitted with, recorded with
+    /// its `turn.started` as its own budget of `limits`; `None` for a child's
+    /// turn, which runs within its agent's budget, and for a resume, whose turn
+    /// has its allocation already.
+    pub(crate) admitting: Option<Admitting>,
     /// The level the host prefers its sessions' turns to reason at where a
     /// session sets none, `[turn] reasoning`; none asks a deployment for the
     /// least it offers, as a host built with no default does.
@@ -622,6 +627,20 @@ impl TurnRunner<'_> {
             .map_err(RuntimeError::Refused)?;
         let turn_id: TurnId = self.writer.ids().next();
         let mut budget = TurnBudget::new(self.limits);
+        // A root turn's own allocation, inserted before the turn that names
+        // it, in the commit of its `turn.started`: what it runs within from
+        // here to its end, whatever a reload or a restart changes in the host's
+        // limits.
+        let allocation = self.admitting.map(|admitting| oath_core::budget::Budget {
+            id: self.writer.ids().next(),
+            owner: oath_core::budget::BudgetOwner::Turn(turn_id),
+            parent_budget_id: admitting.parent_budget_id,
+            limits: self.limits.turn_budget(),
+            max_no_progress_iterations: self.limits.max_no_progress_iterations,
+            created_at: self.clock.now(),
+        });
+        let intent = self.admitting.map(|admitting| admitting.intent);
+        let budget_id = allocation.as_ref().map(|allocation| allocation.id);
 
         let started_event = (
             NewEvent::builder(
@@ -630,6 +649,8 @@ impl TurnRunner<'_> {
                 DomainEvent::TurnStarted(oath_core::event::TurnStarted {
                     turn_id,
                     trigger_event_id: trigger_event,
+                    intent,
+                    budget_id,
                 }),
             )
             .principal(handle.principal_id)
@@ -639,19 +660,25 @@ impl TurnRunner<'_> {
             .workspace(handle.workspace_id)
             .caused_by(trigger_event)
             .build(),
-            vec![StateMutation::InsertTurn(Box::new(Turn {
-                // Every turn names the agent whose loop it is, the root's
-                // included.
-                agent_id: Some(handle.agent_id),
-                id: turn_id,
-                session_id: handle.session_id,
-                task_id: Some(task.id),
-                root_agent_id: handle.root_agent_id,
-                status: TurnStatus::Running,
-                trigger_event_id: trigger_event,
-                started_at: self.clock.now(),
-                completed_at: None,
-            }))],
+            allocation
+                .map(|allocation| StateMutation::InsertBudget(Box::new(allocation)))
+                .into_iter()
+                .chain([StateMutation::InsertTurn(Box::new(Turn {
+                    // Every turn names the agent whose loop it is, the root's
+                    // included.
+                    agent_id: Some(handle.agent_id),
+                    id: turn_id,
+                    session_id: handle.session_id,
+                    task_id: Some(task.id),
+                    root_agent_id: handle.root_agent_id,
+                    status: TurnStatus::Running,
+                    trigger_event_id: trigger_event,
+                    intent,
+                    budget_id,
+                    started_at: self.clock.now(),
+                    completed_at: None,
+                }))])
+                .collect(),
         );
         let mut batch = vec![started_event];
         // A child's first turn is when it starts: recorded with the turn's own
@@ -7412,6 +7439,16 @@ fn bounded(text: &str, limit: usize) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+
+/// What a root turn is admitted with, besides its limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Admitting {
+    /// Whether a person watches it, as the act that admitted it declared.
+    pub(crate) intent: oath_core::session::TurnIntent,
+    /// The allocation it is carved from: none for a turn a person's act
+    /// admits, its predecessor's for a continuation its host starts.
+    pub(crate) parent_budget_id: Option<oath_core::ids::BudgetId>,
 }
 
 /// What a model's task-state proposal did to its turn's state, for the

@@ -392,6 +392,8 @@ pub(crate) async fn run_proposer(
             ..agent.policy.clone()
         })
         .with_limits(limits())
+        // No person watches it.
+        .with_intent(oath_core::session::TurnIntent::Unattended)
         .for_proposer();
     let runtime = crate::session::InProcessSessionRuntime::with_credential_resolver(
         Arc::clone(&db),

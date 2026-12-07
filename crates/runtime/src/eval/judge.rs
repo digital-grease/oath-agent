@@ -143,6 +143,8 @@ impl LiveJudge {
             ..models.policy.clone()
         })
         .with_limits(limits)
+        // No person watches it.
+        .with_intent(oath_core::session::TurnIntent::Unattended)
         .ablating([
             Subsystem::Memory,
             Subsystem::Subagents,

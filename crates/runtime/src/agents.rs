@@ -428,8 +428,9 @@ impl std::fmt::Debug for AgentHost {
 impl AgentHost {
     /// A host over these stores, storing results in `artifacts`, making views
     /// with `workspaces`, checking routes against `adapters`, and carving a
-    /// root's children from `root_limits`, the host's limits for a root now,
-    /// whatever its session stored.
+    /// root's children from its turn's own allocation, or, for a turn
+    /// recorded before allocations were, from `root_limits`, the host's
+    /// limits for a root now, whatever its session stored.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -457,25 +458,71 @@ impl AgentHost {
     }
 
     /// The limits `agent` delegates within, and its children start within:
-    /// `stored`, its budget's, except that a root's per-turn limits are always
-    /// the host's now, since its turn runs within them. So a root's children
-    /// are carved from the limits its own calls are charged against, whether
-    /// `[turn]` changed since its session began or the session was stored
-    /// sixteen model calls, which was lifted: a turn past sixteen calls would
-    /// otherwise have none left to give a child. Its bounds on children stay
-    /// its record's, so a root stored s four; one whose session predates stored
-    /// budgets takes the host's whole. A child's budget is its own allocation,
-    /// and stays it.
-    fn in_force(&self, agent: &AgentInstance, stored: Option<ResourceLimits>) -> ResourceLimits {
-        match (agent.lineage.parent_agent_id, stored) {
-            (Some(_), Some(stored)) => stored,
-            (None, Some(stored)) => ResourceLimits {
+    /// `stored`, its budget's, except that a root's per-turn limits are those
+    /// of `turn`, the turn delegating, since its calls are charged against
+    /// them: the turn's own allocation, recorded when it was admitted, or the
+    /// host's now for a turn recorded before allocations were. So a root's
+    /// children are carved from the limits its own calls are charged against,
+    /// whether `[turn]` changed since its session began or the session was
+    /// stored under an earlier default of sixteen model calls, since lifted: a
+    /// turn past sixteen calls would otherwise have none left to give a child.
+    /// Its bounds on children stay its record's, so a root stored before child
+    /// budgets keeps its four; one whose session predates stored budgets takes
+    /// the turn's whole. A child's budget is its own allocation, and stays it.
+    fn in_force(
+        &self,
+        agent: &AgentInstance,
+        stored: Option<ResourceLimits>,
+        turn: Option<oath_core::ids::TurnId>,
+    ) -> oath_store::StoreResult<ResourceLimits> {
+        if agent.lineage.parent_agent_id.is_some() {
+            return Ok(stored.unwrap_or(self.root_limits));
+        }
+        let turns = self.turn_allocation(turn)?.unwrap_or(self.root_limits);
+        Ok(match stored {
+            Some(stored) => ResourceLimits {
                 max_children: stored.max_children,
                 max_concurrency: stored.max_concurrency,
-                ..self.root_limits
+                ..turns
             },
-            (_, None) => self.root_limits,
+            None => ResourceLimits {
+                max_children: self.root_limits.max_children,
+                max_concurrency: self.root_limits.max_concurrency,
+                ..turns
+            },
+        })
+    }
+
+    /// The allocation `turn` was admitted with, for a root turn recorded
+    /// with one.
+    fn turn_allocation(
+        &self,
+        turn: Option<oath_core::ids::TurnId>,
+    ) -> oath_store::StoreResult<Option<ResourceLimits>> {
+        let Some(turn) = turn else {
+            return Ok(None);
+        };
+        let reader = self.db.reader()?;
+        match oath_store::repository::session::get_turn(&reader, turn)?
+            .and_then(|turn| turn.budget_id)
+        {
+            Some(id) => Ok(budget_repo::get(&reader, id)?.map(|budget| budget.limits)),
+            None => Ok(None),
         }
+    }
+
+    /// The turn whose call `authorization` authorizes, if it names one.
+    fn calling_turn(
+        &self,
+        authorization: &Authorization,
+    ) -> Result<Option<oath_core::ids::TurnId>, CapabilityError> {
+        Ok(match authorization.context().operation.as_ref() {
+            Some(op) => self
+                .events
+                .read_one(op.requested_by)?
+                .and_then(|e| e.turn_id),
+            None => None,
+        })
     }
 
     /// The same host, handing a child items of `extensions`, its session's.
@@ -871,7 +918,8 @@ impl AgentHost {
                 Some(id) => budget_repo::get(&reader, id)?.map(|b| b.limits),
                 None => None,
             },
-        );
+            self.calling_turn(authorization)?,
+        )?;
         let children = task_repo::list_children(&reader, caller_task.id)?;
         let most = caller_budget.max_children.unwrap_or(ROOT_MAX_CHILDREN);
         if children.len() >= most as usize {
@@ -1028,6 +1076,7 @@ impl AgentHost {
             owner: BudgetOwner::Agent(child_id),
             parent_budget_id: caller.budget_id,
             limits,
+            max_no_progress_iterations: None,
             created_at: now,
         };
         let task = Task {
@@ -1493,13 +1542,7 @@ impl AgentHost {
         authorization: &Authorization,
     ) -> Result<ResourceLimits, CapabilityError> {
         let context = authorization.context();
-        let turn = match context.operation.as_ref() {
-            Some(op) => self
-                .events
-                .read_one(op.requested_by)?
-                .and_then(|e| e.turn_id),
-            None => None,
-        };
+        let turn = self.calling_turn(authorization)?;
         let all = self
             .events
             .read(&EventQuery::for_session(context.session_id))?;
@@ -1672,20 +1715,21 @@ impl AgentHost {
         let Some(parent) = agent_repo::get_agent(&reader, parent_id)? else {
             return Ok(limits);
         };
-        let parent_limits = self.in_force(
-            &parent,
-            match parent.budget_id {
-                Some(id) => budget_repo::get(&reader, id)?.map(|b| b.limits),
-                None => None,
-            },
-        );
-        drop(reader);
         let all = self
             .events
             .read(&EventQuery::for_session(child.session_id))?;
         let Some(turn) = admitting_turn(&all, child.id) else {
             return Ok(limits);
         };
+        let parent_limits = self.in_force(
+            &parent,
+            match parent.budget_id {
+                Some(id) => budget_repo::get(&reader, id)?.map(|b| b.limits),
+                None => None,
+            },
+            Some(turn),
+        )?;
+        drop(reader);
         let mut used = spend_of(all.iter().filter(|e| e.turn_id == Some(turn)));
         let others = children_charge(&self.db, &all, parent_id, Some(turn), Some(child.id), true)?;
         used.model_calls = used.model_calls.saturating_add(others.model_calls);

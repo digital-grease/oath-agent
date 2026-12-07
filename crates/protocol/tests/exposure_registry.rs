@@ -81,6 +81,8 @@ fn samples() -> Vec<DomainEvent> {
         DomainEvent::TurnStarted(TurnStarted {
             turn_id: TurnId::generate(),
             trigger_event_id: EventId::generate(),
+            intent: None,
+            budget_id: None,
         }),
         DomainEvent::TurnCompleted(TurnCompleted {
             turn_id: TurnId::generate(),

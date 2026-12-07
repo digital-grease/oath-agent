@@ -348,6 +348,14 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "reasoning_carried",
         sql: include_str!("migrations/0047_reasoning_carried.sql"),
         rebuilds_tables: false,
+    }, // A root turn's own allocation: `budgets` rebuilt to admit a turn's,
+    // with its no-progress bound, and a turn's intent and budget, two
+    // columns added.
+    Migration {
+        version: 48,
+        name: "turn_allocations",
+        sql: include_str!("migrations/0048_turn_allocations.sql"),
+        rebuilds_tables: true,
     },
 ];
 
@@ -2914,6 +2922,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Migration 0048 rebuilds `budgets`, keeping every row, its new no-progress
+    // bound NULL on each, and adds a turn's intent and budget, NULL on every
+    // turn before; every other table keeps every column and row. Afterwards a
+    // turn's own budget may be recorded, and a turn names it only with its
+    // intent.
+    #[test]
+    fn migration_0048_keeps_every_budget_and_turn_and_admits_a_turns_allocation() {
+        let connection = store_before(Schema::Operational, 48);
+        // A session's root budget and a child's carved from it, of every
+        // dimension, and a turn: each reference whole, since a rebuild checks
+        // every reference before it commits. The parents' own columns are not
+        // this test's, so their checks are set aside.
+        connection
+            .pragma_update(None, "ignore_check_constraints", "ON")
+            .unwrap();
+        connection
+            .execute_batch(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                   VALUES ('session_a', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO budgets (id, owner_kind, owner_id, parent_budget_id,
+                                        max_cost_micros, max_input_tokens, max_output_tokens,
+                                        max_calls, max_tool_calls, max_wall_time_ms,
+                                        max_children, max_concurrency, max_external_calls,
+                                        created_at)
+                   VALUES ('budget_root', 'AGENT', 'agent_root', NULL, NULL, NULL, NULL,
+                           NULL, NULL, NULL, 6, 3, NULL, '2026-01-01T00:00:00Z'),
+                          ('budget_child', 'AGENT', 'agent_child', 'budget_root', 1, 2, 3, 4,
+                           5, 6, 0, 0, 7, '2026-01-01T00:00:01Z'),
+                          ('budget_remote', 'TASK', 'task_remote', NULL, NULL, NULL, NULL,
+                           NULL, NULL, 600000, NULL, NULL, NULL, '2026-01-01T00:00:02Z');
+                   INSERT INTO turns (id, session_id, task_id, root_agent_id, status,
+                                      trigger_event_id, started_at, completed_at, agent_id)
+                   VALUES ('turn_1', 'session_a', NULL, 'agent_root', 'COMPLETED', 'event_1',
+                           '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', 'agent_root');"#,
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "ignore_check_constraints", "OFF")
+            .unwrap();
+        let before = every_row(&connection);
+        let migration = MIGRATIONS.iter().find(|m| m.version == 48).unwrap();
+        assert!(
+            migration.rebuilds_tables,
+            "0048 rebuilds a referenced table"
+        );
+        migrate_between(&connection, Schema::Operational, 48, 49);
+        let after = every_row(&connection);
+        assert_eq!(after.len(), before.len(), "no table is added");
+        for ((table, columns, rows), (_, columns_before, rows_before)) in after.iter().zip(&before)
+        {
+            assert_eq!(rows.len(), rows_before.len(), "{table} kept every row");
+            let added: &[&str] = match table.as_str() {
+                "budgets" => &["max_no_progress_iterations"],
+                "turns" => &["intent", "budget_id"],
+                _ => &[],
+            };
+            assert_eq!(
+                &columns[..columns_before.len()],
+                &columns_before[..],
+                "{table} kept every column"
+            );
+            assert_eq!(
+                &columns[columns_before.len()..],
+                added,
+                "{table}'s new columns"
+            );
+            for (row, row_before) in rows.iter().zip(rows_before) {
+                assert_eq!(
+                    &row[..row_before.len()],
+                    &row_before[..],
+                    "{table}: kept as it was"
+                );
+                assert!(
+                    row[row_before.len()..].iter().all(|v| v == "Null"),
+                    "{table}: recorded nothing"
+                );
+            }
+        }
+        // A turn's own budget, with its bound, is admitted now; a bound on
+        // any other budget, a turn naming a budget without its intent, and an
+        // intent outside the list are not.
+        connection
+            .execute(
+                "INSERT INTO budgets (id, owner_kind, owner_id, max_calls, created_at,
+                                      max_no_progress_iterations)
+                 VALUES ('budget_turn', 'TURN', 'turn_a', 16, '2026-11-28T00:00:00Z', 8)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO budgets (id, owner_kind, owner_id, created_at,
+                                          max_no_progress_iterations)
+                     VALUES ('budget_agent', 'AGENT', 'agent_a', '2026-11-28T00:00:00Z', 8)",
+                    [],
+                )
+                .is_err(),
+            "only a turn's budget holds a no-progress bound"
+        );
+        assert!(
+            connection
+                .execute("UPDATE turns SET budget_id = 'budget_turn'", [])
+                .is_err(),
+            "a turn names its budget only with its intent"
+        );
+        assert!(
+            connection
+                .execute(
+                    "UPDATE turns SET intent = 'WATCHED', budget_id = 'budget_turn'",
+                    []
+                )
+                .is_err(),
+            "an intent outside the closed list"
+        );
+        connection
+            .execute(
+                "UPDATE turns SET intent = 'UNATTENDED', budget_id = 'budget_turn'",
+                [],
+            )
+            .unwrap();
     }
 
     // Migration 0044 adds its eight tables and keeps every other table's every

@@ -14,11 +14,15 @@
 //! agent's budget is stored: the root's holds the per-turn limits the host
 //! configured when its session began, with [`ROOT_MAX_CHILDREN`] and
 //! [`ROOT_MAX_RUNNING_CHILDREN`]; what an agent spent is read from the ledger,
-//! never stored as a counter. A root's turn runs within the host's limits now,
-//! and its children are carved from those, its record's bounds on children kept
-//! (`crate::agents::AgentHost`'s `in_force`): a person's `[turn]`, changed,
-//! holds every session from the host's next start, and a session stored sixteen
-//! model calls is not held to them on a host that lifted them.
+//! never stored as a counter. A root's turn runs within its own allocation, a
+//! budget of its own recorded with its `turn.started` from the host's limits
+//! for its intent when it was admitted, and its children are carved from that,
+//! its root's record's bounds on children kept (`crate::agents::AgentHost`'s
+//! `in_force`): a person's `[turn]`, changed, holds every turn admitted after
+//! the change, never one a reload or a restart resumes, and a session stored
+//! under an earlier default of sixteen model calls is not held to them on a
+//! host that lifted them. A turn recorded before its allocation was runs within
+//! the host's limits now, as every turn did.
 //!
 //! No-progress iterations have no `ResourceLimits` field and live here: the
 //! bound does not model it.
@@ -61,6 +65,31 @@ pub const ROOT_MAX_RUNNING_CHILDREN: u32 = 3;
 pub const HOST_MODEL_SLOTS: usize = 4;
 
 impl TurnLimits {
+    /// The durable limits a root turn's own budget records, its allocation:
+    /// these limits, tool calls among them, and no bound on children, which
+    /// stay its root's record's. Its no-progress bound is
+    /// [`oath_core::budget::Budget::max_no_progress_iterations`].
+    #[must_use]
+    pub fn turn_budget(self) -> ResourceLimits {
+        ResourceLimits {
+            max_tool_calls: self.resources.max_tool_calls.or(self.max_tool_calls),
+            max_children: None,
+            max_concurrency: None,
+            ..self.resources
+        }
+    }
+
+    /// The limits a root turn runs within, read from its own budget: what
+    /// [`TurnLimits::turn_budget`] recorded, and its no-progress bound.
+    #[must_use]
+    pub fn of_turn_budget(budget: &oath_core::budget::Budget) -> Self {
+        Self {
+            resources: budget.limits,
+            max_tool_calls: budget.limits.max_tool_calls,
+            max_no_progress_iterations: budget.max_no_progress_iterations,
+        }
+    }
+
     /// The durable limits a root agent's budget records: these per-turn limits,
     /// tool calls among them, and the bounds on its children.
     #[must_use]

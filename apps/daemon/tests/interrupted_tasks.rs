@@ -69,6 +69,8 @@ async fn a_daemon_continues_a_task_its_predecessors_death_interrupted() {
                         DomainEvent::TurnStarted(TurnStarted {
                             turn_id,
                             trigger_event_id: last,
+                            intent: None,
+                            budget_id: None,
                         }),
                     )
                     .principal(session.principal_id)
@@ -86,6 +88,8 @@ async fn a_daemon_continues_a_task_its_predecessors_death_interrupted() {
                         started_at: now,
                         completed_at: None,
                         trigger_event_id: last,
+                        intent: None,
+                        budget_id: None,
                     }))],
                 )
                 .unwrap();
@@ -204,6 +208,8 @@ async fn a_task_held_for_its_person_is_shown_held_and_continued_by_their_resume(
                     event(DomainEvent::TurnStarted(TurnStarted {
                         turn_id,
                         trigger_event_id: last,
+                        intent: None,
+                        budget_id: None,
                     })),
                     vec![StateMutation::InsertTurn(Box::new(Turn {
                         id: turn_id,
@@ -215,6 +221,8 @@ async fn a_task_held_for_its_person_is_shown_held_and_continued_by_their_resume(
                         started_at: now,
                         completed_at: None,
                         trigger_event_id: last,
+                        intent: None,
+                        budget_id: None,
                     }))],
                 )
                 .unwrap();
@@ -378,6 +386,8 @@ async fn a_daemons_recovery_keeps_the_heartbeat_its_lock_held_before_its_own_rec
                         DomainEvent::TurnStarted(TurnStarted {
                             turn_id,
                             trigger_event_id: last,
+                            intent: None,
+                            budget_id: None,
                         }),
                     )
                     .principal(session.principal_id)
@@ -395,6 +405,8 @@ async fn a_daemons_recovery_keeps_the_heartbeat_its_lock_held_before_its_own_rec
                         started_at: now,
                         completed_at: None,
                         trigger_event_id: last,
+                        intent: None,
+                        budget_id: None,
                     }))],
                 )
                 .unwrap();

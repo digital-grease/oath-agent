@@ -92,6 +92,8 @@ pub(crate) fn turn(h: &Harness, b: &Bootstrap) -> TurnId {
         root_agent_id: b.agent_id,
         status: TurnStatus::Running,
         trigger_event_id: h.world.next_id(),
+        intent: None,
+        budget_id: None,
         started_at: h.now(),
         completed_at: None,
     };
@@ -103,6 +105,8 @@ pub(crate) fn turn(h: &Harness, b: &Bootstrap) -> TurnId {
                 DomainEvent::TurnStarted(TurnStarted {
                     turn_id: turn.id,
                     trigger_event_id: turn.trigger_event_id,
+                    intent: None,
+                    budget_id: None,
                 }),
             )
             .id(h.world.next_id())

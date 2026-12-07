@@ -840,6 +840,8 @@ impl EvalAgent {
                 ..self.policy.clone()
             })
             .with_limits(agent_limits())
+            // No person watches it.
+            .with_intent(oath_core::session::TurnIntent::Unattended)
             .for_eval_agent(source);
         let runtime = crate::session::InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&db),

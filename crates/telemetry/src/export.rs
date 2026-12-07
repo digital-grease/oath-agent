@@ -796,6 +796,8 @@ mod tests {
             DomainEvent::TurnStarted(TurnStarted {
                 turn_id: turn,
                 trigger_event_id: EventId::generate(),
+                intent: None,
+                budget_id: None,
             }),
             Sensitivity::Normal,
         );

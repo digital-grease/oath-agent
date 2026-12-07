@@ -388,6 +388,8 @@ fn a_turn_its_host_left_running_is_a_defect_recovery_repairs() {
                 started_at: h.now(),
                 completed_at: None,
                 trigger_event_id: trigger.id,
+                intent: None,
+                budget_id: None,
             }))],
         )
         .unwrap();

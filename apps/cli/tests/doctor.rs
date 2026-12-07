@@ -161,6 +161,8 @@ fn stop_mid_exec(db: &Arc<Database>, writer: &EventWriter, session_id: SessionId
                     DomainEvent::TurnStarted(TurnStarted {
                         turn_id,
                         trigger_event_id: last,
+                        intent: None,
+                        budget_id: None,
                     }),
                 )
                 .principal(session.principal_id)
@@ -178,6 +180,8 @@ fn stop_mid_exec(db: &Arc<Database>, writer: &EventWriter, session_id: SessionId
                     started_at: now,
                     completed_at: None,
                     trigger_event_id: last,
+                    intent: None,
+                    budget_id: None,
                 }))],
             ),
             (

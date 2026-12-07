@@ -7,7 +7,7 @@
 use rusqlite::{Connection, Transaction, params};
 
 use oath_core::budget::{Budget, BudgetOwner, ResourceLimits};
-use oath_core::ids::{AgentId, BudgetId, SessionId, TaskId};
+use oath_core::ids::{AgentId, BudgetId, SessionId, TaskId, TurnId};
 
 use super::{
     classify_insert_error, column, id_from_sql, opt_id_from_sql, timestamp_from_sql, u64_from_sql,
@@ -21,7 +21,7 @@ const ENTITY: &str = "budget";
 const COLUMNS: &str = "id, owner_kind, owner_id, parent_budget_id, max_cost_micros, \
                        max_input_tokens, max_output_tokens, max_calls, max_tool_calls, \
                        max_wall_time_ms, max_children, max_concurrency, max_external_calls, \
-                       created_at";
+                       created_at, max_no_progress_iterations";
 
 fn opt_u64(column: &'static str, value: Option<u64>) -> StoreResult<Option<i64>> {
     value.map(|v| u64_to_sql(TABLE, column, v)).transpose()
@@ -38,12 +38,13 @@ pub(crate) fn insert(tx: &Transaction<'_>, budget: &Budget) -> StoreResult<()> {
         BudgetOwner::Session(id) => ("SESSION", id.to_string()),
         BudgetOwner::Task(id) => ("TASK", id.to_string()),
         BudgetOwner::Agent(id) => ("AGENT", id.to_string()),
+        BudgetOwner::Turn(id) => ("TURN", id.to_string()),
     };
     let l = &budget.limits;
     let result = tx.execute(
         &format!(
             "INSERT INTO budgets ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
         ),
         params![
             budget.id.to_string(),
@@ -60,6 +61,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, budget: &Budget) -> StoreResult<()> {
             l.max_concurrency,
             opt_u64("max_external_calls", l.max_external_calls)?,
             budget.created_at.to_rfc3339(),
+            budget.max_no_progress_iterations,
         ],
     );
     result
@@ -113,6 +115,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Budget> {
         "SESSION" => BudgetOwner::Session(id_from_sql::<SessionId>(TABLE, "owner_id", &owner_id)?),
         "TASK" => BudgetOwner::Task(id_from_sql::<TaskId>(TABLE, "owner_id", &owner_id)?),
         "AGENT" => BudgetOwner::Agent(id_from_sql::<AgentId>(TABLE, "owner_id", &owner_id)?),
+        "TURN" => BudgetOwner::Turn(id_from_sql::<TurnId>(TABLE, "owner_id", &owner_id)?),
         other => {
             return Err(StoreError::corrupt(
                 TABLE,
@@ -140,6 +143,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Budget> {
             max_concurrency: column::<Option<u32>>(row, 11)?,
             max_external_calls: opt_limit(row, 12, "max_external_calls")?,
         },
+        max_no_progress_iterations: column::<Option<u32>>(row, 14)?,
         created_at: timestamp_from_sql(TABLE, "created_at", &column::<String>(row, 13)?)?,
     })
 }

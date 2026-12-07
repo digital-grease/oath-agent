@@ -87,6 +87,15 @@ impl Lab {
     /// A host over this lab's store, driven by `turns`. A second one is what
     /// a restarted host builds.
     fn host(&self, turns: &[serde_json::Value]) -> InProcessSessionRuntime {
+        self.host_within(turns, None)
+    }
+
+    /// As [`Lab::host`], every turn bounded by `limits` where given.
+    fn host_within(
+        &self,
+        turns: &[serde_json::Value],
+        limits: Option<oath_runtime::TurnLimits>,
+    ) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(
             self.dir.path().join("workspace"),
             ModelSource::Scripted {
@@ -97,6 +106,10 @@ impl Lab {
         .granting(tool_capabilities())
         .unwrap()
         .with_state_dir(self.dir.path().join("state"));
+        let config = match limits {
+            Some(limits) => config.with_limits(limits),
+            None => config,
+        };
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -627,6 +640,110 @@ async fn a_wait_on_another_agents_process_is_refused_as_not_found_and_never_wait
     let (_, status, said) = &lab.calls(ours, "process.wait")[0];
     assert_ne!(*status, OperationStatus::Completed);
     assert!(said.as_deref().unwrap().contains("not found"), "{said:?}");
+}
+
+// A root turn records its own allocation when it starts, and a turn that waited
+// on its person's question goes on within it once a restarted host, whose
+// limits lift every call bound, takes the answer; the host's limits now bound
+// only turns admitted after them.
+#[tokio::test]
+async fn a_waiting_turn_resumed_by_a_restarted_host_keeps_the_allocation_it_was_admitted_with() {
+    let lab = Lab::new();
+    let three_calls = oath_runtime::TurnLimits {
+        resources: oath_core::budget::ResourceLimits {
+            max_calls: Some(3),
+            ..Default::default()
+        },
+        ..oath_runtime::TurnLimits::default()
+    };
+    let first = lab.host_within(
+        &[ask("Which branch should I base this on?", &["main", "dev"])],
+        Some(three_calls),
+    );
+    let session_id = first.create_session("look after the server").await.unwrap();
+    let waited = first
+        .prompt(session_id, "open the pull request", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{waited:?}");
+    let question_id = waited.waiting_on_question.expect("it waits on a question");
+    // What it was admitted with, recorded with its start.
+    let turn = session::get_turn(&lab.db.reader().unwrap(), waited.turn_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        turn.intent,
+        Some(oath_core::session::TurnIntent::Interactive),
+        "an embedding's own prompt is its person's"
+    );
+    let allocation = oath_store::repository::budget::get(
+        &lab.db.reader().unwrap(),
+        turn.budget_id.expect("its own allocation"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        allocation.owner,
+        oath_core::budget::BudgetOwner::Turn(turn.id)
+    );
+    assert_eq!(allocation.parent_budget_id, None, "carved from nothing");
+    assert_eq!(allocation.limits.max_calls, Some(3));
+    assert_eq!(
+        allocation.max_no_progress_iterations,
+        Some(oath_runtime::budget::NO_PROGRESS_ITERATIONS)
+    );
+    let started = lab
+        .events(session_id)
+        .into_iter()
+        .find_map(|event| match event.payload {
+            DomainEvent::TurnStarted(started) if started.turn_id == turn.id => Some(started),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(started.intent, turn.intent, "the event says it too");
+    assert_eq!(started.budget_id, turn.budget_id);
+    first.shutdown().await;
+    drop(first);
+
+    // A host with no call limit at all, as a person's `[turn]` lifted.
+    let read = || call("fs.read", serde_json::json!({ "path": "src/lib.rs" }));
+    let restarted = lab.host(&[read(), read(), read(), read(), text("based on dev")]);
+    restarted
+        .answer_question(lab.person(session_id), question_id, "dev")
+        .unwrap();
+    let resumed = restarted
+        .resume(session_id, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(resumed.turn_id, waited.turn_id, "the same turn goes on");
+    assert_eq!(
+        resumed.outcome,
+        LoopOutcome::BudgetExhausted,
+        "bounded by its own three calls, not the host's none: {resumed:?}"
+    );
+    assert_eq!(resumed.model_calls, 3, "the question's call and two more");
+    assert_eq!(
+        lab.count(session_id, "inference.invocation.started"),
+        3,
+        "nothing past its allocation was sent"
+    );
+
+    // A turn admitted now runs within the host's limits now.
+    let next = restarted
+        .prompt(session_id, "and the other branch", Cancellation::new())
+        .await
+        .unwrap();
+    let next = session::get_turn(&lab.db.reader().unwrap(), next.turn_id)
+        .unwrap()
+        .unwrap();
+    let next =
+        oath_store::repository::budget::get(&lab.db.reader().unwrap(), next.budget_id.unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        next.limits.max_calls, None,
+        "the host's limits, as they are now"
+    );
 }
 
 // `person.ask` records the question pending and parks the root's turn durably,

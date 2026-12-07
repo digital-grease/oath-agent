@@ -405,6 +405,7 @@ impl InProcessSessionRuntime {
             owner: oath_core::budget::BudgetOwner::Agent(agent_id),
             parent_budget_id: None,
             limits: self.config.limits.root_budget(),
+            max_no_progress_iterations: None,
             created_at: now,
         };
         let mut initial_constraints = parent_task.initial_constraints.clone();

@@ -331,6 +331,8 @@ async fn a_restore_is_refused_while_its_folder_is_busy() {
         agent_id: Some(lab.root(other)),
         status: TurnStatus::Running,
         trigger_event_id: lab.writer.ids().next(),
+        intent: None,
+        budget_id: None,
         started_at: lab.clock.now(),
         completed_at: None,
     };
@@ -342,6 +344,8 @@ async fn a_restore_is_refused_while_its_folder_is_busy() {
                 DomainEvent::TurnStarted(oath_core::event::TurnStarted {
                     turn_id: running.id,
                     trigger_event_id: running.trigger_event_id,
+                    intent: None,
+                    budget_id: None,
                 }),
             )
             .session(other)

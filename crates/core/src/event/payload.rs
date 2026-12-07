@@ -235,6 +235,14 @@ pub struct TurnStarted {
     pub turn_id: TurnId,
     /// What triggered the continuation.
     pub trigger_event_id: EventId,
+    /// Whether a person watches it, for a root turn. Absent on a child's turn
+    /// and on every turn recorded before turns recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<crate::session::TurnIntent>,
+    /// The budget it runs within, inserted in the same commit, set exactly
+    /// where `intent` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_id: Option<crate::ids::BudgetId>,
 }
 
 /// The pre-route context demand was estimated.
@@ -4624,6 +4632,8 @@ mod tests {
             DomainEvent::TurnStarted(TurnStarted {
                 turn_id: TurnId::generate(),
                 trigger_event_id: EventId::generate(),
+                intent: None,
+                budget_id: None,
             }),
             DomainEvent::ContextDemandPlanned(ContextDemandPlanned {
                 context_demand_id: ContextDemandId::generate(),

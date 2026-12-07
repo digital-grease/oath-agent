@@ -509,7 +509,10 @@ impl Lab {
                 // them: a live lab curates by the rules alone.
                 .without_model_curator();
         }
-        config = config.with_limits(limits(execution.budgets));
+        // No person watches a case's run: its turns are recorded so.
+        config = config
+            .with_limits(limits(execution.budgets))
+            .with_intent(oath_core::session::TurnIntent::Unattended);
         let resolver = self.resolver.clone().unwrap_or_else(|| {
             Arc::new(oath_execution::credential::HostCredentialResolver::system())
         });

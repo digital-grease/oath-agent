@@ -23,7 +23,7 @@ use oath_core::ids::{
     AgentId, ArtifactId, BudgetId, EventId, PrincipalId, SessionId, TaskConstraintId, WorkerId,
 };
 use oath_core::principal::{Principal, PrincipalKind, PrincipalStatus};
-use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnStatus};
+use oath_core::session::{Session, SessionLifecycle, SessionStatus, Turn, TurnIntent, TurnStatus};
 use oath_core::task::{
     ConstraintOrigin, ContractConstraint, Task, TaskPlanRef, TaskState, TaskStateField, TaskStatus,
 };
@@ -112,6 +112,8 @@ fn plain_turn(h: &Harness, session_id: SessionId, root_agent_id: AgentId) -> Tur
         root_agent_id,
         status: TurnStatus::Running,
         trigger_event_id: h.world.next_id(),
+        intent: None,
+        budget_id: None,
         started_at: h.now(),
         completed_at: None,
     }
@@ -125,16 +127,37 @@ fn insert_turn(h: &Harness, turn: &Turn) -> Result<(), StoreError> {
         DomainEvent::TurnStarted(TurnStarted {
             turn_id: turn.id,
             trigger_event_id: turn.trigger_event_id,
+            intent: turn.intent,
+            budget_id: turn.budget_id,
         }),
     )
     .id(h.world.next_id())
     .session(turn.session_id)
     .turn(turn.id)
     .build();
+    // A turn's own allocation commits with it, before it, as the runtime
+    // commits it.
+    let allocation = turn.budget_id.map(|id| oath_core::budget::Budget {
+        id,
+        owner: oath_core::budget::BudgetOwner::Turn(turn.id),
+        parent_budget_id: None,
+        limits: oath_core::budget::ResourceLimits {
+            max_calls: Some(16),
+            max_tool_calls: Some(64),
+            max_wall_time_ms: Some(60 * 60 * 1000),
+            ..Default::default()
+        },
+        max_no_progress_iterations: Some(8),
+        created_at: turn.started_at,
+    });
     h.writer
         .commit(
             event,
-            vec![StateMutation::InsertTurn(Box::new(turn.clone()))],
+            allocation
+                .map(|budget| StateMutation::InsertBudget(Box::new(budget)))
+                .into_iter()
+                .chain([StateMutation::InsertTurn(Box::new(turn.clone()))])
+                .collect(),
         )
         .map(|_| ())
 }
@@ -964,6 +987,8 @@ fn a_turn_round_trips_every_field() {
         trigger_event_id,
         started_at,
         completed_at: Some(completed_at),
+        intent: Some(TurnIntent::Unattended),
+        budget_id: Some(h.world.next_id()),
     };
     insert_turn(&h, &turn).expect("insert turn");
 
@@ -987,7 +1012,27 @@ fn a_turn_round_trips_every_field() {
         started_at, completed_at,
         "the two time columns are read from different places"
     );
+    assert_eq!(
+        stored.intent,
+        Some(TurnIntent::Unattended),
+        "whether a person watches it"
+    );
+    assert_eq!(stored.budget_id, turn.budget_id, "its own allocation");
     assert_eq!(stored, turn, "and no other field drifted");
+    let allocation = oath_store::repository::budget::get(&reader, turn.budget_id.unwrap())
+        .unwrap()
+        .expect("the turn's budget");
+    assert_eq!(
+        allocation.owner,
+        oath_core::budget::BudgetOwner::Turn(turn.id),
+        "owned by the turn"
+    );
+    assert_eq!(
+        allocation.max_no_progress_iterations,
+        Some(8),
+        "its no-progress bound kept"
+    );
+    assert_eq!(allocation.limits.max_wall_time_ms, Some(60 * 60 * 1000));
 
     let unknown = common::turn_id(&h.world);
     assert!(

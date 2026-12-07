@@ -652,6 +652,7 @@ impl ExtensionHost {
                 max_wall_time_ms: Some(request.wall_time_ms()),
                 ..ResourceLimits::default()
             },
+            max_no_progress_iterations: None,
             created_at: now,
         };
         let task = Task {

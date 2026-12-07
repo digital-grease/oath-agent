@@ -799,6 +799,8 @@ fn an_archive_is_refused_while_a_turn_of_the_session_waits() {
         root_agent_id: b.agent_id,
         status: oath_core::session::TurnStatus::Running,
         trigger_event_id: h.world.next_id(),
+        intent: None,
+        budget_id: None,
         started_at: h.now(),
         completed_at: None,
     };
@@ -810,6 +812,8 @@ fn an_archive_is_refused_while_a_turn_of_the_session_waits() {
                 DomainEvent::TurnStarted(oath_core::event::TurnStarted {
                     turn_id: turn.id,
                     trigger_event_id: turn.trigger_event_id,
+                    intent: None,
+                    budget_id: None,
                 }),
             )
             .id(h.world.next_id())

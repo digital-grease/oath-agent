@@ -861,6 +861,8 @@ mod tests {
         let event = DomainEvent::TurnStarted(TurnStarted {
             turn_id: TurnId::generate(),
             trigger_event_id: EventId::generate(),
+            intent: None,
+            budget_id: None,
         });
         assert_eq!(
             public_name(&event).map(|name| name.as_str().to_owned()),

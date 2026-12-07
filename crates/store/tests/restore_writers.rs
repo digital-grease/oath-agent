@@ -1171,6 +1171,8 @@ fn a_restore(s: &Scene, who: &Bootstrap, paths: &[&str]) -> RestoreId {
         root_agent_id: who.agent_id,
         status: TurnStatus::Running,
         trigger_event_id: h.world.next_id(),
+        intent: None,
+        budget_id: None,
         started_at: h.now(),
         completed_at: None,
     };
@@ -1182,6 +1184,8 @@ fn a_restore(s: &Scene, who: &Bootstrap, paths: &[&str]) -> RestoreId {
                 DomainEvent::TurnStarted(TurnStarted {
                     turn_id: turn.id,
                     trigger_event_id: turn.trigger_event_id,
+                    intent: None,
+                    budget_id: None,
                 }),
             )
             .session(who.session_id)

@@ -402,6 +402,23 @@ pub enum TurnStatus {
     Cancelled,
 }
 
+/// Whether a person watches a root turn, declared by the act that admits it.
+///
+/// The list is closed. Fixed for the turn: no attach, detach, reconnect or
+/// reload changes it, so a turn admitted unattended stays bounded as one
+/// however it is watched later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TurnIntent {
+    /// A person watches it from a client and can stop it: the full-screen
+    /// client, the line shell, the editor adapter.
+    Interactive,
+    /// No person is known to watch it: a headless command, an evaluation,
+    /// or a request that declared no intent.
+    Unattended,
+}
+
 /// Why an agent-loop continuation stopped.
 ///
 /// this list is closed, and `adr/ -loop-termination-outcome.md` decides its
@@ -560,6 +577,15 @@ pub struct Turn {
     pub completed_at: Option<Timestamp>,
     /// The event that triggered the continuation.
     pub trigger_event_id: EventId,
+    /// Whether a person watches it, for a root turn; absent on a child's turn
+    /// and on every turn written before turns recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<TurnIntent>,
+    /// The budget it runs within, its own allocation, set exactly where
+    /// `intent` is. A turn without one runs within its host's limits now, as
+    /// every turn did before turns had allocations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_id: Option<crate::ids::BudgetId>,
 }
 
 /// Why a turn ended, in the person's words, carried by `turn.completed` as
