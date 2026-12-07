@@ -22,6 +22,38 @@
 //! Every arrow above commits an event and its state change together, which is
 //! why a process killed mid-turn leaves a record that says exactly how far it
 //! got.
+//!
+//! # Where it is
+//!
+//! `TurnRunner` is the one coordinator, and its methods are its
+//! responsibilities, in this file unless named (moved in mechanical steps,
+//! nothing changed by a move):
+//!
+//! - admission, spans, the start and end of a turn and its resumption:
+//!   `run`, `finish`, `resume`, `withdraw_held` and the gates they pass;
+//! - the loop itself, one iteration at a time: `iterate`, and what an
+//!   answer it cannot take is told (`answer_untaken`);
+//! - a call's way from request to effect: `execute`, `run_tool`,
+//!   `request_operation`, `authorize_and_run`, `begin_operation`,
+//!   `record_dispatch`, and the tools offered (`offered_tools`);
+//! - code's calls: `run_python`, `run_skill`, `run_sdk_call`, with what an
+//!   execution's result tells the model in `turn/python_result.rs`;
+//! - questions, answers and waits: `hold`, `raise_question`,
+//!   `wait_for_answer`, `join_inside`, `wait_for_processes`,
+//!   `wait_for_sign_in`, `ask_person`;
+//! - outcomes recorded: `record_tool_outcome`, `journal_outcome`,
+//!   `commit_with_held`;
+//! - task state proposed: `apply_proposal`, `propose_from_code`,
+//!   `propose_state`;
+//! - invocations and routing: `close_invocation`, `observe`, the view's
+//!   route, `routing_role`, `profile_requirements`, `intent`;
+//! - what the model is shown, assembled, in `turn/context.rs`:
+//!   instructions, recall, the transcript and its checkpoints, notices and
+//!   `build_situation`;
+//! - the output contract and delivery: `output_contract`, `check_output`,
+//!   `deliver`, `reject`, `commit`.
+//!
+//! Its own unit tests are `turn/tests.rs`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

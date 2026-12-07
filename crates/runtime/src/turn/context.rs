@@ -1,9 +1,9 @@
 //! What a turn's model is shown, assembled: the instruction files and the
 //! profile's instructions, what memory recalls, the recent transcript and the
 //! checkpoints that summarize the rest, handed-on results, the notices the
-//! host adds, and the situation they compile into. An `impl` of
-//! [`TurnRunner`]'s own, moved from `turn.rs` whole (a mechanical move; nothing
-//! it does changed).
+//! host adds, and the situation they compile into. An `impl` of `TurnRunner`'s
+//! own, moved from `turn.rs` whole (a mechanical move; nothing it does
+//! changed).
 
 use super::*;
 
