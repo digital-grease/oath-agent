@@ -316,13 +316,20 @@ impl Gathering<'_> {
             .filter_map(|r| self.seeds.get(&r.key))
             .map(|id| format!("memory:{id}"))
             .collect();
-        let critical_keys: BTreeSet<&str> = self.critical.iter().map(|k| k.key.as_str()).collect();
+        // A read item's reads are its keys here: the fragments they put in
+        // front of a model are what it names.
+        let critical_keys: BTreeSet<&str> = self
+            .critical
+            .iter()
+            .flat_map(|k| std::iter::once(&k.key).chain(&k.satisfied_by))
+            .map(String::as_str)
+            .collect();
         let critical_sources: BTreeSet<&str> = self
             .critical
             .iter()
             .filter_map(|k| match &k.declared {
                 CriticalContext::Source { source_ref } => Some(source_ref.as_str()),
-                CriticalContext::ToolResult { .. } => None,
+                CriticalContext::ToolResult { .. } | CriticalContext::FileRead { .. } => None,
             })
             .collect();
         let critical_operations: BTreeSet<String> = tools

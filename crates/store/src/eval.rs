@@ -1276,10 +1276,40 @@ impl EvalStore {
     }
 }
 
+/// Whether a finding of `finding`'s query in its session already rests on
+/// one of the events `finding` rests on.
+fn shares_events(
+    tx: &rusqlite::Transaction<'_>,
+    finding: &MiningFindingEntry,
+) -> StoreResult<bool> {
+    const TABLE: &str = "mining_findings";
+    let mut statement =
+        tx.prepare("SELECT event_ids FROM mining_findings WHERE query = ?1 AND session_id = ?2")?;
+    let stored = statement
+        .query_map(
+            params![enum_to_sql(&finding.query)?, finding.session_id],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<Result<Vec<String>, _>>()?;
+    for events in stored {
+        let events: Vec<String> = json_from_sql(TABLE, "event_ids", &events)?;
+        if events.iter().any(|e| finding.event_ids.contains(e)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl EvalStore {
     /// Record a mining pass and the findings it made, together. A finding an
     /// earlier pass recorded is kept as it was, and not counted again.
     /// Returns how many findings were new.
+    ///
+    /// A repeated read's group is named by its arguments' fingerprint, which
+    /// trace projection 2 made the digest of their canonical form: a group an
+    /// earlier pass recorded under the old fingerprint is known by its events,
+    /// every one of which belongs to that group alone, so a pass that finds it
+    /// again under the new one does not record it a second time.
     ///
     /// # Errors
     ///
@@ -1301,6 +1331,8 @@ impl EvalStore {
                 [&finding.finding_id],
                 |row| row.get(0),
             )?;
+            let known = known
+                || (finding.query == MiningQuery::RepeatedFileRead && shares_events(&tx, finding)?);
             if !known
                 && !fresh
                     .iter()

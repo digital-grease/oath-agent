@@ -283,7 +283,7 @@ fn an_exported_comparison_survives_restart_and_leads_back_to_its_sources() {
             .exports()
             .open_bundle(&store, &full(LOCAL_USER), &side.trace_bundle_id)
             .expect("the bundle reopens");
-        assert_eq!(bundle.projection_version, 1);
+        assert_eq!(bundle.projection_version, 2);
         assert_eq!(bundle.format_version, 1);
         assert_eq!(bundle.id, side.trace_bundle_id);
         // Every source event the bundle names is in the ledger, at the position

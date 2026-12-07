@@ -214,15 +214,35 @@ impl ReadOnlyStore {
                     }
                 }
                 DomainEvent::ToolCallRequested(requested) => {
+                    // A digest of the arguments' canonical form, inline or
+                    // externalized alike, so one call written two ways
+                    // fingerprints once (projection 2). Externalized arguments are read
+                    // to be put in it, once their bytes are verified against their digest
+                    // as every referenced artifact's are below: arguments whose record is
+                    // gone, whose content was purged or whose bytes no longer match have
+                    // no fingerprint, never their artifact's digest in place of one,
+                    // which a canonical fingerprint of the same call need not equal; any
+                    // other failure to read them is the store's, as it is for
+                    // `artifact_state`.
                     let fingerprint = match &requested.arguments {
                         ContentRef::Inline { text, .. } => {
-                            Some(content_digest(text.as_bytes()).to_string())
+                            Some(arguments_fingerprint(text.as_bytes()))
                         }
                         ContentRef::Artifact { artifact_id, .. } => {
                             referenced.insert(*artifact_id);
-                            self.catalog
-                                .get(*artifact_id)?
-                                .map(|a| a.digest.to_string())
+                            match self
+                                .artifacts
+                                .verify(*artifact_id)
+                                .and_then(|()| self.artifacts.get(*artifact_id))
+                            {
+                                Ok(bytes) => Some(arguments_fingerprint(&bytes)),
+                                Err(
+                                    StoreError::NotFound { .. }
+                                    | StoreError::ArtifactPurged { .. }
+                                    | StoreError::ArtifactCorrupt { .. },
+                                ) => None,
+                                Err(other) => return Err(other.into()),
+                            }
                         }
                     };
                     if let Some(fingerprint) = fingerprint {
@@ -275,4 +295,11 @@ impl ReadOnlyStore {
             argument_fingerprints: fingerprints,
         })
     }
+}
+
+/// A tool call's arguments' fingerprint: the store's content digest of their
+/// canonical form ([`oath_core::json::canonical_bytes`]), the one a case's
+/// critical context is resolved by too (`super::runner`).
+pub(crate) fn arguments_fingerprint(arguments: &[u8]) -> String {
+    content_digest(&oath_core::json::canonical_bytes(arguments)).to_string()
 }

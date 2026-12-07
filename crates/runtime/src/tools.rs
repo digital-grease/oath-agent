@@ -3381,6 +3381,90 @@ fn read_observation(
     out
 }
 
+/// What a read showed the model, as [`read_observation`] wrote it: the
+/// file's length and the lines shown whole, first to last. Read back by
+/// evaluation, which credits a critical file read by what it showed rather
+/// than by how its call was written; kept beside the function that writes the
+/// text so a change to one is a change to both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadShown {
+    /// How many lines the file had.
+    pub(crate) total: u64,
+    /// The first and last line shown whole, if any was: a first line shown
+    /// cut, the only line a read cuts, is none.
+    pub(crate) lines: Option<(u64, u64)>,
+}
+
+impl ReadShown {
+    /// Whether every line from `first` to `last` was shown whole.
+    #[must_use]
+    pub(crate) fn covers(&self, first: u64, last: u64) -> bool {
+        self.lines
+            .is_some_and(|(from, to)| from <= first && last <= to && first <= last)
+    }
+
+    /// Whether the whole file was shown: every line, or an empty file.
+    #[must_use]
+    pub(crate) fn whole(&self) -> bool {
+        self.total == 0 || self.lines == Some((1, self.total))
+    }
+}
+
+/// What `observation`, a read's text as [`read_observation`] writes it,
+/// showed: `None` for text it did not write, or that was cut after it was,
+/// which credits nothing.
+#[must_use]
+pub(crate) fn read_shown(observation: &str) -> Option<ReadShown> {
+    let mut rows = observation.split('\n');
+    let header = rows.next()?;
+    let (_, about) = header.rsplit_once(" (")?;
+    let (total, _) = about.strip_suffix(')')?.split_once(" lines, hash ")?;
+    let total: u64 = total.parse().ok()?;
+    let mut shown: Option<(u64, u64)> = None;
+    let mut closed = false;
+    for row in rows {
+        if closed {
+            // Nothing follows the closing line but the text's last newline
+            // and the host's own notes, each a line in brackets, as the
+            // turn appends one when a result that taints the task ends its
+            // networked processes (`turn::ended_for_taint`).
+            if row.is_empty() || (row.starts_with('[') && row.ends_with(']')) {
+                continue;
+            }
+            return None;
+        }
+        if row.is_empty() {
+            closed = true;
+            continue;
+        }
+        if let Some(said) = row.strip_prefix('(') {
+            if said.contains(", cut at ") {
+                return Some(ReadShown { total, lines: None });
+            }
+            closed = true;
+            continue;
+        }
+        let numbered = row.trim_start_matches(' ');
+        let digits = numbered.find(|c: char| !c.is_ascii_digit())?;
+        let number: u64 = numbered[..digits].parse().ok()?;
+        if !numbered[digits..].starts_with("  ") {
+            return None;
+        }
+        shown = match shown {
+            None => Some((number, number)),
+            Some((first, last)) if number == last + 1 => Some((first, number)),
+            Some(_) => return None,
+        };
+    }
+    if shown.is_some_and(|(_, last)| last > total) {
+        return None;
+    }
+    Some(ReadShown {
+        total,
+        lines: shown,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3748,6 +3832,93 @@ mod tests {
         (1..=count)
             .map(|n| format!("    let value_{n} = compute({n}) + offset; // an ordinary line"))
             .collect()
+    }
+
+    // Evaluation credits a critical file read by what it showed, read back from
+    // the text this module writes, so every shape a read takes reads back as
+    // written.
+    #[test]
+    fn what_a_read_showed_reads_back_from_its_observation() {
+        let short = ordinary(3);
+        let long = ordinary(400);
+        for (lines, first, last, total, shown) in [
+            (&short, 1, None, 3, Some((1, 3))),
+            (&long, 318, Some(322), 400, Some((318, 322))),
+            (&long, 320, Some(320), 400, Some((320, 320))),
+            (&long, 390, None, 400, Some((390, 400))),
+            (&long, 401, None, 400, None),
+        ] {
+            let (content, request) = read_of(lines, first, last);
+            let observed = read_observation(&content, &request);
+            let read = read_shown(&observed).unwrap_or_else(|| panic!("{observed}"));
+            assert_eq!(read.total, total, "{observed}");
+            assert_eq!(read.lines, shown, "{observed}");
+        }
+        let (content, request) = read_of(&long, 1, None);
+        let read = read_shown(&read_observation(&content, &request)).unwrap();
+        let (from, to) = read.lines.unwrap();
+        assert_eq!(from, 1);
+        assert!(to > 100 && to < 400, "{to}");
+        assert!(!read.whole());
+        assert!(!read.covers(320, 320));
+        let (content, request) = read_of(&short, 1, None);
+        assert!(
+            read_shown(&read_observation(&content, &request))
+                .unwrap()
+                .whole()
+        );
+        let (content, request) = read_of(&[], 1, None);
+        let read = read_shown(&read_observation(&content, &request)).unwrap();
+        assert!(read.whole(), "an empty file is shown whole");
+        assert_eq!(read.lines, None);
+    }
+
+    #[test]
+    fn a_first_line_shown_cut_is_no_line_shown_whole() {
+        let lines = vec!["x".repeat(MAX_FILE_OBSERVATION_BYTES * 2)];
+        let (content, request) = read_of(&lines, 1, None);
+        let observed = read_observation(&content, &request);
+        assert!(observed.contains(", cut at "), "{observed}");
+        let read = read_shown(&observed).unwrap();
+        assert_eq!(read.lines, None);
+        assert!(!read.whole());
+        assert!(!read.covers(1, 1));
+    }
+
+    // A read whose result tainted the task has the host's note that its
+    // processes stopped appended, and is still the read the model was shown.
+    #[test]
+    fn a_hosts_note_after_a_read_leaves_what_it_showed() {
+        let (content, request) = read_of(&ordinary(68), 10, Some(20));
+        let observed = format!(
+            "{}\n[process process_1 stopped: this task read private data]",
+            read_observation(&content, &request)
+        );
+        assert_eq!(read_shown(&observed).unwrap().lines, Some((10, 20)));
+        let (content, request) = read_of(&ordinary(3), 1, None);
+        let observed = format!(
+            "{}\n[process process_1 stopped]",
+            read_observation(&content, &request)
+        );
+        assert!(read_shown(&observed).unwrap().whole());
+        // A note is the host's line, never a numbered one after it.
+        assert_eq!(read_shown(&format!("{observed}\n    4  more\n")), None);
+    }
+
+    #[test]
+    fn text_a_read_did_not_write_or_cut_after_it_was_credits_nothing() {
+        let (content, request) = read_of(&ordinary(68), 10, Some(20));
+        let observed = read_observation(&content, &request);
+        for text in [
+            "".to_owned(),
+            "patched src/lib.rs (1 changed range(s))".to_owned(),
+            format!("{}\n… truncated", &observed[..observed.len() / 2]),
+            observed.replace("   12  ", "   13  "),
+            format!("{observed}    21  more\n"),
+            observed.replace("(68 lines", "(sixty-eight lines"),
+        ] {
+            assert_eq!(read_shown(&text), None, "{text}");
+        }
     }
 
     // A file of 68 short lines took two reads, the first cut part way through

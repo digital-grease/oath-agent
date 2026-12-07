@@ -40,7 +40,8 @@ use crate::trace::bundle::{Evidence, RedactionCategory, TraceBundle, Unavailabil
 /// the structural. Every field it adds is omitted from a case that does not use
 /// it, so a format 1 case reads and digests exactly as it did. Format 3 adds
 /// [`Oracle::AnswerExcludes`] and, before its first release,
-/// [`Oracle::CommandExit`], each omitted alike.
+/// [`Oracle::CommandExit`], each omitted alike, and, before the first
+/// evaluation baseline, the critical file read [`CriticalContext::FileRead`].
 pub const EVAL_CASE_FORMAT_VERSION: u32 = 3;
 
 /// How long a [`Oracle::CommandExit`]'s command may run when its case does
@@ -419,7 +420,11 @@ impl EvalCase {
         }
         if self.format_version < 3
             && (self.oracles.iter().any(Oracle::needs_format_3)
-                || !self.requires.programs.is_empty())
+                || !self.requires.programs.is_empty()
+                || self
+                    .critical_context
+                    .iter()
+                    .any(|c| matches!(c, CriticalContext::FileRead { .. })))
         {
             return Err(format!(
                 "a format {} case uses what format 3 added",
@@ -443,6 +448,33 @@ impl EvalCase {
             }
             if !programs.insert(program.as_str()) {
                 return Err(format!("a case requires {program} twice"));
+            }
+        }
+        for item in &self.critical_context {
+            if let CriticalContext::FileRead {
+                path,
+                first_line,
+                last_line,
+            } = item
+            {
+                if !is_workspace_path(path) {
+                    return Err(format!(
+                        "a critical file read names a workspace-relative path, of names \
+                         alone: {path:?} is not"
+                    ));
+                }
+                match (first_line, last_line) {
+                    (None, None) => {}
+                    (Some(first), Some(last)) if 1 <= *first && first <= last => {}
+                    _ => {
+                        return Err(
+                            "a critical file read names both its first and last line, the \
+                             first at least 1 and at most the last, or neither for the whole \
+                             file"
+                                .to_owned(),
+                        );
+                    }
+                }
             }
         }
         let mut keys = std::collections::BTreeSet::new();
@@ -919,16 +951,40 @@ pub enum OracleStrength {
     ModelJudge,
 }
 
+/// The tool whose reads [`CriticalContext::FileRead`] names.
+pub const FILE_READ_TOOL: &str = "inspect.file";
+
 /// Material the model must have been given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind", deny_unknown_fields)]
 pub enum CriticalContext {
-    /// The successful result of a tool call with exactly these arguments.
+    /// The successful result of a tool call with these arguments: the same
+    /// JSON document, however its whitespace, its keys' order or its
+    /// strings' escapes are written, since a call is fingerprinted by its
+    /// arguments' canonical form (`oath_core::json`).
     ToolResult {
         /// The tool.
         tool: String,
-        /// The arguments, exactly as the model sends them.
+        /// The arguments, a JSON document as the model sends them.
         arguments: String,
+    },
+    /// A successful read of `path` by [`FILE_READ_TOOL`] that showed the
+    /// model every line from `first_line` to `last_line` whole, or the whole
+    /// file where the case names neither: decided by what the read showed,
+    /// whatever range its call asked for, so a read of lines 318 to 322
+    /// gives the model line 320 as a read of 315 to 325 does. One read must
+    /// show them all. The read whose result reached a model call is the one the
+    /// item resolves to, where any did. Format 3.
+    FileRead {
+        /// The workspace-relative path, as a read names it: `./` and empty
+        /// components aside, the same components.
+        path: String,
+        /// The first line the read must show, one-based.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_line: Option<u64>,
+        /// The last it must show, inclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_line: Option<u64>,
     },
     /// A fragment with this source reference, for sources that are stable
     /// across runs (`policy:system`, `turn:instruction`).
@@ -936,6 +992,30 @@ pub enum CriticalContext {
         /// The source reference.
         source_ref: String,
     },
+}
+
+/// `path` as a workspace-relative path of names alone, `./` and empty
+/// components dropped: `None` for one that is absolute, climbs with `..`,
+/// holds a NUL or names nothing. How a [`CriticalContext::FileRead`] and a
+/// read are compared.
+#[must_use]
+pub fn workspace_path(path: &str) -> Option<String> {
+    if path.starts_with('/') || path.contains('\0') {
+        return None;
+    }
+    let mut names = Vec::new();
+    for name in path.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => return None,
+            name => names.push(name),
+        }
+    }
+    (!names.is_empty()).then(|| names.join("/"))
+}
+
+fn is_workspace_path(path: &str) -> bool {
+    workspace_path(path).is_some()
 }
 
 /// A critical-context item and the alignment key it resolves to.
@@ -946,8 +1026,26 @@ pub enum CriticalContext {
 pub struct CriticalContextKey {
     /// What the case declared.
     pub declared: CriticalContext,
-    /// The key the comparison aligns on.
+    /// The key the comparison aligns on: for a [`CriticalContext::FileRead`],
+    /// `file-read:` and what it names, the same in every run of its case.
     pub key: String,
+    /// The reads of this run that showed what a [`CriticalContext::FileRead`]
+    /// names, each by the key its result aligns on, in the order they were
+    /// made; the item reached a model where any of them did. Resolved by the
+    /// runner from what each read showed, which only the host reads, and shown
+    /// to a reader only where its level shows the read's fingerprint. Empty for
+    /// every other kind, and for a read no read of the run showed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub satisfied_by: Vec<String>,
+}
+
+impl CriticalContextKey {
+    /// What the item is, the same in every run of its case: what two runs
+    /// are compared on, never which of a run's reads showed it.
+    #[must_use]
+    pub fn identity(&self) -> (&CriticalContext, &str) {
+        (&self.declared, &self.key)
+    }
 }
 
 /// One harness configuration a case is run under.
@@ -1579,10 +1677,26 @@ impl EvalRunRecord {
     pub fn view(&self, bundle: &TraceBundle) -> Self {
         let mut out = self.clone();
         let sees_content = bundle.access.visibility == crate::redaction::TraceVisibility::Full;
+        // A read that showed a critical item is named by its arguments'
+        // fingerprint, which is content: kept only where this reader's
+        // view of the run shows it.
+        let shown: std::collections::BTreeSet<String> = bundle
+            .activity
+            .tool_calls
+            .iter()
+            .filter_map(|call| {
+                call.arguments_fingerprint.present().map(|fingerprint| {
+                    crate::compare::tool_result_key(&call.tool_name, fingerprint)
+                })
+            })
+            .collect();
+        for item in &mut out.critical_context {
+            item.satisfied_by.retain(|key| shown.contains(key));
+        }
         for result in &mut out.oracle_results {
             if result.oracle == Oracle::CriticalContextDelivered {
                 let (verdict, evidence) =
-                    crate::compare::critical_context_verdict(&self.critical_context, bundle);
+                    crate::compare::critical_context_verdict(&out.critical_context, bundle);
                 result.verdict = verdict;
                 result.evidence = evidence;
             } else if result.oracle.reads_content() && !sees_content {
@@ -1600,7 +1714,7 @@ impl EvalRunRecord {
             }
         }
         out.failure_attribution =
-            crate::compare::attribute(&out.oracle_results, &self.critical_context, bundle);
+            crate::compare::attribute(&out.oracle_results, &out.critical_context, bundle);
         out.metrics = self
             .metrics
             .as_ref()

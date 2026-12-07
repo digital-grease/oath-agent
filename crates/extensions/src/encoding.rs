@@ -4,23 +4,12 @@
 /// `value` with every object's keys sorted, at every level: the form a
 /// digest of a server's JSON is taken over, so a server that reorders its
 /// keys changes no digest and any change of a value does. A remote agent's
-/// card and an MCP tool's definition are both digested over it.
+/// card and an MCP tool's definition are both digested over it. The core's one
+/// canonical form ([`oath_core::json::canonical`]), which a tool call's
+/// arguments are fingerprinted over too.
 #[must_use]
 pub fn canonical(value: &serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            Value::Object(
-                keys.into_iter()
-                    .map(|k| (k.clone(), canonical(&map[k])))
-                    .collect(),
-            )
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-        other => other.clone(),
-    }
+    oath_core::json::canonical(value)
 }
 
 /// Standard base64, padded, strictly: anything else is `None`. An MCP

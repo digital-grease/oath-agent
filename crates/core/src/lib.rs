@@ -115,6 +115,11 @@
 //! recorded with nothing of the data directory moved, and [`restore::SPAN_CLOSE_WAIT`], how long a host
 //! waits, for a plan or a restore asked just after a root turn ended, for the turn's span to be closed,
 //! the one home of the number the shell and the editor read.
+//!
+//! After the first release, the measurement fixes before the first evaluation baseline added [`json`]:
+//! JSON's canonical form, every object's keys sorted, the one a digest of a JSON document is taken over
+//! where two encodings of it must digest alike, an extension's definitions and a tool call's arguments
+//! among them.
 
 #![forbid(unsafe_code)]
 
@@ -137,6 +142,7 @@ pub mod harness;
 pub mod ids;
 pub mod image;
 pub mod inference;
+pub mod json;
 pub mod kernel;
 pub mod kernel_environment;
 pub mod memory;

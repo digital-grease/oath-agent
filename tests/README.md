@@ -103,6 +103,28 @@ sees. And a check that compiles does so from a directory of its own, never
 `/workspace`: a rustup proxy honours a `rust-toolchain.toml` the run could
 leave there, and so would compile with a toolchain the run chose.
 
+A case names the material its model must have been given as
+`critical_context`, which `CRITICAL_CONTEXT_DELIVERED` checks reached a model
+call, and is matched by meaning, never by how the run wrote its call. A
+`TOOL_RESULT` is a call's successful result, its arguments the same JSON
+document however its whitespace, its keys' order or its strings' escapes are
+written. A file the model must have read is a `FILE_READ`, case format 3,
+credited to any read of that path whose result showed every line named whole,
+whatever range its call asked for, or the whole file where none is named:
+
+```toml
+[[critical_context]]
+kind = "FILE_READ"
+path = "src/consts.rs"
+first_line = 320   # both, or neither for the whole file
+last_line = 320
+```
+
+Name the lines the task needs, not the range the script reads: a read shows
+about 150 lines, so the whole of a longer file is never one read's, and a
+case naming one fails every run. A search hit showing a line is not a read
+of its file.
+
 `adversarial/` is still empty. The sandbox's adversarial tests live beside
 it, in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several
 suites share appear. A fixture with nothing to test against is a fixture that

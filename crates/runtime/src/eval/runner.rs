@@ -49,9 +49,10 @@ use oath_telemetry::compare::{attribute, critical_context_verdict, tool_result_k
 use oath_telemetry::eval::{
     CaseSet, Closure, CommandEnding, CriticalContext, CriticalContextKey, Dependency,
     DependencyClosure, DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId,
-    EvalRunRecord, EvidenceRef, Fixture, HELD_OUT_READ_CAPABILITY, HardGate, HardGateResult,
-    HarnessVariant, JudgeRequest, ModelFixture, ModelIdentity, Oracle, OracleResult, RecordRef,
-    RunIntent, RunMode, Subsystem, SubsystemReport, SubsystemState, Timing, Verdict,
+    EvalRunRecord, EvidenceRef, FILE_READ_TOOL, Fixture, HELD_OUT_READ_CAPABILITY, HardGate,
+    HardGateResult, HarnessVariant, JudgeRequest, ModelFixture, ModelIdentity, Oracle,
+    OracleResult, RecordRef, RunIntent, RunMode, Subsystem, SubsystemReport, SubsystemState,
+    Timing, Verdict, workspace_path,
 };
 use oath_telemetry::trace::{
     Evidence, SourceRecords, TraceAccess, TraceBundle, Unavailability, project,
@@ -60,7 +61,7 @@ use oath_telemetry::trace::{
 use super::EvalError;
 use super::export::{ExportDirectory, ExportPurpose, Placement};
 use super::judge::Judge;
-use super::source::ReadOnlyStore;
+use super::source::{ReadOnlyStore, arguments_fingerprint};
 use crate::budget::TurnLimits;
 use crate::config::{EmbeddingConfig, ModelSource, RuntimeConfig};
 use crate::session::{InProcessSessionRuntime, InitialTask, SessionRuntime};
@@ -834,7 +835,7 @@ impl Lab {
             project(&records, export_access, self.clock.now()).map_err(|_| EvalError::NotFound)?;
         let bundle = self.exports.save_bundle(&bundle, &Placement::of(case))?;
 
-        let critical = critical_keys(case);
+        let critical = critical_keys(case, &store, &records)?;
         let answer = last_answer(&store, &records)?;
         let oracle_results = self
             .oracles(case, &workspace, outcome, &critical, &bundle, &answer)
@@ -1749,19 +1750,150 @@ fn last_answer(store: &ReadOnlyStore, records: &SourceRecords) -> Result<Answer,
     })
 }
 
-fn critical_keys(case: &EvalCase) -> Vec<CriticalContextKey> {
-    case.critical_context
+/// The key each of `case`'s critical items aligns on, and, for a read item,
+/// the reads of this run that showed what it names, by what each showed
+/// rather than how its call was written. A tool result is keyed by its
+/// arguments' canonical form, as the run's calls are fingerprinted, so the same
+/// document written another way is the same call.
+///
+/// # Errors
+///
+/// Returns the store's error where a read's arguments or result cannot be
+/// read for a reason other than its artifact being gone.
+fn critical_keys(
+    case: &EvalCase,
+    store: &ReadOnlyStore,
+    records: &SourceRecords,
+) -> Result<Vec<CriticalContextKey>, EvalError> {
+    let reads = if case
+        .critical_context
         .iter()
-        .map(|declared| CriticalContextKey {
-            key: match declared {
-                CriticalContext::ToolResult { tool, arguments } => {
-                    tool_result_key(tool, &content_digest(arguments.as_bytes()).to_string())
+        .any(|c| matches!(c, CriticalContext::FileRead { .. }))
+    {
+        reads_of(store, records)?
+    } else {
+        Vec::new()
+    };
+    Ok(case
+        .critical_context
+        .iter()
+        .map(|declared| {
+            let (key, satisfied_by) = match declared {
+                CriticalContext::ToolResult { tool, arguments } => (
+                    tool_result_key(tool, &arguments_fingerprint(arguments.as_bytes())),
+                    Vec::new(),
+                ),
+                CriticalContext::Source { source_ref } => (source_ref.clone(), Vec::new()),
+                CriticalContext::FileRead {
+                    path,
+                    first_line,
+                    last_line,
+                } => {
+                    let path = workspace_path(path).unwrap_or_else(|| path.clone());
+                    let range = first_line.zip(*last_line);
+                    let key = match range {
+                        Some((first, last)) => format!("file-read:{path}:{first}-{last}"),
+                        None => format!("file-read:{path}"),
+                    };
+                    let mut satisfied_by: Vec<String> = Vec::new();
+                    for read in &reads {
+                        let showed = read.path.as_deref() == Some(path.as_str())
+                            && range.map_or_else(
+                                || read.shown.whole(),
+                                |(first, last)| read.shown.covers(first, last),
+                            );
+                        if showed && !satisfied_by.contains(&read.key) {
+                            satisfied_by.push(read.key.clone());
+                        }
+                    }
+                    (key, satisfied_by)
                 }
-                CriticalContext::Source { source_ref } => source_ref.clone(),
-            },
-            declared: declared.clone(),
+            };
+            CriticalContextKey {
+                declared: declared.clone(),
+                key,
+                satisfied_by,
+            }
         })
-        .collect()
+        .collect())
+}
+
+/// A read the run completed: the key its result aligns on, the
+/// workspace-relative path its call named and what its result showed.
+struct CompletedRead {
+    key: String,
+    path: Option<String>,
+    shown: crate::tools::ReadShown,
+}
+
+/// Every read by [`FILE_READ_TOOL`] the run completed, in the order they
+/// completed, each with what its result showed the model as the tool wrote
+/// it. A read whose result cannot be read back, gone or cut after it was
+/// written, showed nothing this can credit.
+///
+/// # Errors
+///
+/// Returns the store's error, as [`text_of`] does.
+fn reads_of(
+    store: &ReadOnlyStore,
+    records: &SourceRecords,
+) -> Result<Vec<CompletedRead>, EvalError> {
+    let mut asked: std::collections::HashMap<oath_core::ids::OperationId, Option<String>> =
+        std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for envelope in &records.events {
+        match &envelope.payload {
+            DomainEvent::ToolCallRequested(requested) if requested.tool_name == FILE_READ_TOOL => {
+                let path = text_of(store, &requested.arguments)?
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|arguments| arguments.get("path")?.as_str().and_then(workspace_path));
+                asked.insert(requested.operation_id, path);
+            }
+            DomainEvent::OperationCompleted(completed) => {
+                let Some(path) = asked.remove(&completed.operation_id) else {
+                    continue;
+                };
+                let Some(fingerprint) = records.argument_fingerprints.get(&completed.operation_id)
+                else {
+                    continue;
+                };
+                let Some(shown) = text_of(store, &completed.observation)?
+                    .as_deref()
+                    .and_then(crate::tools::read_shown)
+                else {
+                    continue;
+                };
+                out.push(CompletedRead {
+                    key: tool_result_key(FILE_READ_TOOL, fingerprint),
+                    path,
+                    shown,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The text `content` holds: `None` where its artifact is gone, or holds
+/// bytes that are not UTF-8, which no read writes.
+///
+/// # Errors
+///
+/// Returns the store's error for anything but the artifact being gone.
+fn text_of(store: &ReadOnlyStore, content: &ContentRef) -> Result<Option<String>, EvalError> {
+    match content {
+        ContentRef::Inline { text, .. } => Ok(Some(text.clone())),
+        ContentRef::Artifact { artifact_id, .. } => match store.artifact_bytes(*artifact_id) {
+            Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
+            Err(
+                oath_store::StoreError::NotFound { .. }
+                | oath_store::StoreError::ArtifactPurged { .. }
+                | oath_store::StoreError::ArtifactCorrupt { .. },
+            ) => Ok(None),
+            Err(other) => Err(other.into()),
+        },
+    }
 }
 
 pub(crate) fn digest<T: serde::Serialize>(value: &T) -> Result<String, EvalError> {

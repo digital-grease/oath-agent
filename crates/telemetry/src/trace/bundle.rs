@@ -62,7 +62,12 @@ pub const TRACE_BUNDLE_FORMAT_VERSION: u32 = 1;
 /// Separate from the format: the same format can be filled by a revised
 /// projection that reads the records differently, and a comparison must refuse
 /// to align two bundles whose projections disagree.
-pub const TRACE_PROJECTION_VERSION: u32 = 1;
+///
+/// Version 2: a tool call's arguments are fingerprinted by their canonical form
+/// (`oath_core::json`), so a call written with other whitespace, keys in
+/// another order or a string escaped otherwise is the same call; under 1 the
+/// fingerprint was a digest of the text as the model wrote it.
+pub const TRACE_PROJECTION_VERSION: u32 = 2;
 
 /// Which field classifications and redaction rules applied.
 pub const REDACTION_VERSION: u32 = 1;

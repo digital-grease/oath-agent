@@ -821,6 +821,52 @@ fn a_finding_is_recorded_once_and_a_pass_counts_what_it_added() {
     );
 }
 
+// Trace projection 2 fingerprints a call's arguments by their canonical form,
+// so a session mined before it and again after finds its repeated-read group
+// under another name. The group is known by its events, and is recorded once;
+// another session's, or another query's over the same events, is its own.
+#[test]
+fn a_repeated_read_found_again_under_a_new_fingerprint_is_recorded_once() {
+    use oath_core::mining::MiningQuery;
+    let (_dir, store) = store();
+    let mut old = finding("old", "1", "2026-11-20");
+    old.session_id = "session-s".to_owned();
+    old.event_ids = (1..=6).map(|n| format!("e{n}")).collect();
+    assert_eq!(
+        store.record_mining_run(&pass("1", 1, 10), &[old]).unwrap(),
+        1
+    );
+
+    let mut again = finding("new", "2", "2026-11-30");
+    again.session_id = "session-s".to_owned();
+    again.event_ids = (1..=7).map(|n| format!("e{n}")).collect();
+    let mut elsewhere = again.clone();
+    elsewhere.finding_id = "mining-finding_elsewhere".to_owned();
+    elsewhere.session_id = "session-t".to_owned();
+    let mut other_query = again.clone();
+    other_query.finding_id = "mining-finding_route".to_owned();
+    other_query.query = MiningQuery::RouteChanges;
+    let mut other_group = again.clone();
+    other_group.finding_id = "mining-finding_other".to_owned();
+    other_group.event_ids = (8..=13).map(|n| format!("e{n}")).collect();
+    let added = store
+        .record_mining_run(
+            &pass("2", 2, 20),
+            &[again, elsewhere, other_query, other_group],
+        )
+        .unwrap();
+    assert_eq!(added, 3);
+    let ids: Vec<String> = store
+        .findings(None)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.finding_id)
+        .collect();
+    assert!(ids.contains(&"mining-finding_old".to_owned()), "{ids:?}");
+    assert!(!ids.contains(&"mining-finding_new".to_owned()), "{ids:?}");
+    assert_eq!(ids.len(), 4, "{ids:?}");
+}
+
 // A draft holds references only, and the person decides it once; an acceptance
 // names the case it became.
 #[test]

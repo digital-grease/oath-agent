@@ -20,6 +20,14 @@
 //! still yields a fragment, and it is the error, not the file. Where the
 //! fingerprint is withheld from this reader the fragment cannot be aligned, and
 //! everything that depends on it is reported unavailable rather than guessed.
+//! The fingerprint is a digest of the arguments' canonical form under trace
+//! projection 2 (`crate::trace::bundle::TRACE_PROJECTION_VERSION`), so the
+//! same call written two ways aligns; two bundles of different projections
+//! are never compared.
+//!
+//! A critical file read (`crate::eval::CriticalContext::FileRead`) aligns on
+//! `file-read:` and what it names, the same in every run, and stands where
+//! the furthest of the reads that showed it in each run did.
 //!
 //! These are [`ALIGNMENT_RULES_VERSION`] 1, and provisional: lists the comparator's
 //! alignment rules as an open choice, these as this slice's answer.
@@ -48,9 +56,9 @@ use oath_core::session::LoopOutcome;
 use oath_core::task::TaskStatus;
 
 use crate::eval::{
-    Attribution, AttributionBasis, CriticalContextKey, EvalRunId, EvalRunRecord, EvidenceRef,
-    FailureClass, HardGateResult, OracleResult, RecordRef, RunMode, Timing, VariantSurface,
-    Verdict,
+    Attribution, AttributionBasis, CriticalContext, CriticalContextKey, EvalRunId, EvalRunRecord,
+    EvidenceRef, FailureClass, HardGateResult, OracleResult, RecordRef, RunMode, Timing,
+    VariantSurface, Verdict,
 };
 use crate::metrics::{Direction, Measure, MetricDelta, MetricName};
 use crate::redaction::TraceVisibility;
@@ -146,6 +154,9 @@ pub enum UnknownReason {
 
 #[derive(Debug, Default)]
 struct RunContext {
+    /// Whether the bundle is seen at `FULL`, where a read item's reads are
+    /// every one the run made, never a list some were withheld from.
+    full: bool,
     selected: BTreeMap<String, (Fidelity, Vec<EvidenceRef>)>,
     excluded: BTreeMap<String, Vec<EvidenceRef>>,
     /// Why "absent from both lists" cannot be read as "not a candidate", if it
@@ -164,7 +175,10 @@ fn manifest_ref(m: &ManifestTrace) -> EvidenceRef {
 }
 
 fn run_context(bundle: &TraceBundle) -> RunContext {
-    let mut ctx = RunContext::default();
+    let mut ctx = RunContext {
+        full: bundle.access.visibility == TraceVisibility::Full,
+        ..RunContext::default()
+    };
     let note = |ctx: &mut RunContext, reason: UnknownReason| {
         ctx.incomplete.get_or_insert(reason);
     };
@@ -224,6 +238,42 @@ fn run_context(bundle: &TraceBundle) -> RunContext {
 }
 
 impl RunContext {
+    /// Where a critical item stood: a read item where the furthest of the
+    /// reads that showed what it names did, delivered before undecided,
+    /// undecided before left out, left out before never a candidate, a read
+    /// given to a model at less than `FULL` fidelity, a gist or a pointer,
+    /// as a stale read is, counting as left out, since none of its lines
+    /// reached the model; one no read showed, never a candidate where the
+    /// run's reads are all known, at `FULL` or on a whole record, and
+    /// undecided otherwise. Every other item where its key did.
+    fn item_status(&self, item: &CriticalContextKey) -> (SourceStatus, Vec<EvidenceRef>) {
+        if !matches!(item.declared, CriticalContext::FileRead { .. }) {
+            return self.status(&item.key);
+        }
+        let shown = |(status, evidence): (SourceStatus, Vec<EvidenceRef>)| match status {
+            SourceStatus::Selected { fidelity } if fidelity < Fidelity::Full => {
+                (SourceStatus::Excluded, evidence)
+            }
+            other => (other, evidence),
+        };
+        let rank = |status: &SourceStatus| match status {
+            SourceStatus::Selected { .. } => 0,
+            SourceStatus::Unknown { .. } => 1,
+            SourceStatus::Excluded => 2,
+            SourceStatus::NotCandidate => 3,
+        };
+        let best = item
+            .satisfied_by
+            .iter()
+            .map(|key| shown(self.status(key)))
+            .min_by_key(|(status, _)| rank(status));
+        match (best, self.incomplete) {
+            (Some(found), _) => found,
+            (None, Some(reason)) if !self.full => (SourceStatus::Unknown { reason }, Vec::new()),
+            (None, _) => (SourceStatus::NotCandidate, Vec::new()),
+        }
+    }
+
     fn status(&self, key: &str) -> (SourceStatus, Vec<EvidenceRef>) {
         if let Some((fidelity, evidence)) = self.selected.get(key) {
             return (
@@ -255,7 +305,7 @@ pub fn critical_context_verdict(
     let mut verdict = Verdict::Pass;
     let mut evidence = Vec::new();
     for key in keys {
-        let (status, refs) = ctx.status(&key.key);
+        let (status, refs) = ctx.item_status(key);
         evidence.extend(refs);
         match status {
             SourceStatus::Selected { .. } => {}
@@ -276,7 +326,7 @@ pub fn critical_context_verdict(
 pub fn critical_delivered(keys: &[CriticalContextKey], bundle: &TraceBundle) -> Vec<Option<bool>> {
     let ctx = run_context(bundle);
     keys.iter()
-        .map(|key| match ctx.status(&key.key).0 {
+        .map(|key| match ctx.item_status(key).0 {
             SourceStatus::Selected { .. } => Some(true),
             SourceStatus::Excluded | SourceStatus::NotCandidate => Some(false),
             SourceStatus::Unknown { .. } => None,
@@ -363,7 +413,7 @@ pub fn attribute(
 
     let mut out: Vec<Attribution> = Vec::new();
     for item in critical {
-        let (status, evidence) = ctx.status(&item.key);
+        let (status, evidence) = ctx.item_status(item);
         let (class, basis, evidence) = match status {
             SourceStatus::Selected { .. } => (
                 FailureClass::ModelReasoning,
@@ -1000,9 +1050,14 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
             br.budgets_digest == cr.budgets_digest,
             CheckEffect::Blocks,
         ),
+        // What each item is, never which of a run's reads showed it, which
+        // two runs of a case need not share.
         check(
             "critical context",
-            br.critical_context == cr.critical_context,
+            br.critical_context
+                .iter()
+                .map(CriticalContextKey::identity)
+                .eq(cr.critical_context.iter().map(CriticalContextKey::identity)),
             CheckEffect::Blocks,
         ),
         // 85: sealed replay and live reenactment answer different questions, so
@@ -1113,9 +1168,9 @@ fn compare_context(
     gate: &dyn Fn(Alignment) -> Alignment,
 ) -> ContextComparison {
     let (bc, cc) = (run_context(b.bundle), run_context(c.bundle));
-    let row = |key: &str| {
-        let (bs, be) = bc.status(key);
-        let (cs, ce) = cc.status(key);
+    let aligned = |key: &str,
+                   (bs, be): (SourceStatus, Vec<EvidenceRef>),
+                   (cs, ce): (SourceStatus, Vec<EvidenceRef>)| {
         SourceAlignment {
             key: key.to_owned(),
             alignment: gate(status_alignment(&bs, &cs)),
@@ -1139,9 +1194,31 @@ fn compare_context(
     let count = |bundle: &TraceBundle| {
         Metric::Value(u64::try_from(bundle.context.manifests.len()).unwrap_or(u64::MAX))
     };
+    let row = |key: &str| aligned(key, bc.status(key), cc.status(key));
+    // A critical item as each run resolved it: a read item by the reads of
+    // each that showed what it names, which need not be the same calls, where
+    // the candidate's item is the baseline's.
+    let critical = |item: &CriticalContextKey, at: usize| {
+        let candidate = c
+            .run
+            .critical_context
+            .get(at)
+            .filter(|theirs| theirs.identity() == item.identity());
+        aligned(
+            &item.key,
+            bc.item_status(item),
+            candidate.map_or_else(|| cc.status(&item.key), |theirs| cc.item_status(theirs)),
+        )
+    };
     ContextComparison {
         sources: keys.into_iter().map(|k| row(k)).collect(),
-        critical: b.run.critical_context.iter().map(|k| row(&k.key)).collect(),
+        critical: b
+            .run
+            .critical_context
+            .iter()
+            .enumerate()
+            .map(|(at, item)| critical(item, at))
+            .collect(),
         selected_tokens: Pair {
             baseline: Metric::Value(bc.tokens_selected),
             candidate: Metric::Value(cc.tokens_selected),
@@ -1790,6 +1867,7 @@ mod tests {
                         source_ref: KEY.to_owned(),
                     },
                     key: KEY.to_owned(),
+                    satisfied_by: Vec::new(),
                 }],
                 failure_attribution: Vec::new(),
                 hard_gates: vec![HardGateResult {
@@ -2298,6 +2376,227 @@ mod tests {
     // baseline delivered the candidate delivered too, item by item. A candidate
     // that lost one item and gained another has the same recall and has still
     // lost something.
+    const READ_A: &str = "tool-result:inspect.file:blake3:a";
+    const READ_B: &str = "tool-result:inspect.file:blake3:b";
+
+    fn read_item(satisfied_by: &[&str]) -> CriticalContextKey {
+        CriticalContextKey {
+            declared: CriticalContext::FileRead {
+                path: "src/consts.rs".to_owned(),
+                first_line: Some(320),
+                last_line: Some(320),
+            },
+            key: "file-read:src/consts.rs:320-320".to_owned(),
+            satisfied_by: satisfied_by.iter().map(|k| (*k).to_owned()).collect(),
+        }
+    }
+
+    // A read item stands where the furthest of the reads that showed it did,
+    // and one no read showed was never a candidate, on a whole record alone.
+    #[test]
+    fn a_read_item_stands_where_the_furthest_of_its_reads_did() {
+        let w = world();
+        let one_kept = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![selected(READ_B)],
+            vec![excluded(Some(READ_A))],
+        )]);
+        let both = [read_item(&[READ_A, READ_B])];
+        assert_eq!(critical_context_verdict(&both, &one_kept).0, Verdict::Pass);
+        assert_eq!(critical_delivered(&both, &one_kept), vec![Some(true)]);
+        let left_out = [read_item(&[READ_A])];
+        assert_eq!(
+            critical_context_verdict(&left_out, &one_kept).0,
+            Verdict::Fail
+        );
+        let failed = |verdict| OracleResult {
+            oracle: Oracle::CriticalContextDelivered,
+            strength: OracleStrength::Structural,
+            verdict,
+            evidence: Vec::new(),
+            ending: None,
+        };
+        let attributed = attribute(&[failed(Verdict::Fail)], &left_out, &one_kept);
+        assert_eq!(attributed[0].class, FailureClass::ContextOmission);
+        assert_eq!(
+            attributed[0].concerns.as_deref(),
+            Some("file-read:src/consts.rs:320-320")
+        );
+        let unread = [read_item(&[])];
+        assert_eq!(
+            critical_context_verdict(&unread, &one_kept).0,
+            Verdict::Fail
+        );
+        let attributed = attribute(&[failed(Verdict::Fail)], &unread, &one_kept);
+        assert_eq!(attributed[0].class, FailureClass::RetrievalMiss);
+        // At FULL a read item's reads are every one the run made: none that
+        // showed it is never a candidate, whatever else the record lacks. A
+        // reader below FULL may have had some withheld, so cannot say.
+        let mut sampled = w.bundle(vec![w.manifest(
+            CandidateCoverage::Sampled,
+            vec![selected(READ_B)],
+            Vec::new(),
+        )]);
+        assert_eq!(critical_context_verdict(&unread, &sampled).0, Verdict::Fail);
+        sampled.access.visibility = TraceVisibility::Metadata;
+        assert_eq!(
+            critical_context_verdict(&unread, &sampled).0,
+            Verdict::Unknown
+        );
+        // A read given to the model as a pointer, as a stale read is, or a gist
+        // showed none of its lines.
+        for fidelity in [Fidelity::Pointer, Fidelity::Gist, Fidelity::Compact] {
+            let pointed = w.bundle(vec![w.manifest(
+                CandidateCoverage::Complete,
+                vec![SelectedTrace {
+                    fidelity,
+                    ..selected(READ_A)
+                }],
+                Vec::new(),
+            )]);
+            let only_a = [read_item(&[READ_A])];
+            assert_eq!(
+                critical_context_verdict(&only_a, &pointed).0,
+                Verdict::Fail,
+                "{fidelity:?}"
+            );
+            let attributed = attribute(&[failed(Verdict::Fail)], &only_a, &pointed);
+            assert_eq!(attributed[0].class, FailureClass::ContextOmission);
+            // Shown whole by another call, it was delivered.
+            let mut whole = pointed.clone();
+            whole.context.manifests[0].selected.push(selected(READ_B));
+            assert_eq!(
+                critical_context_verdict(&[read_item(&[READ_A, READ_B])], &whole).0,
+                Verdict::Pass
+            );
+        }
+    }
+
+    // The reads that showed an item are named by their arguments' fingerprints,
+    // which are content, so a reader whose view withholds a read's fingerprint
+    // is not shown it in the record either, and cannot tell whether that read
+    // delivered the item.
+    #[test]
+    fn a_reader_is_shown_only_the_reads_its_view_shows_the_fingerprint_of() {
+        use crate::trace::bundle::{ContentHandle, ContentLocator, RedactionCategory};
+        let w = world();
+        let call = |fingerprint: Evidence<String>| crate::trace::bundle::ToolCallTrace {
+            operation_id: w.0.next_id(),
+            tool_name: "inspect.file".to_owned(),
+            turn_id: None,
+            requested_event_id: w.0.next_id(),
+            sensitivity: Sensitivity::Normal,
+            arguments: ContentHandle {
+                event_id: w.0.next_id(),
+                locator: ContentLocator::Inline,
+                sensitivity: Sensitivity::Normal,
+            },
+            arguments_fingerprint: fingerprint,
+            authorization: None,
+            outcome: ToolOutcomeTrace::Unsettled,
+        };
+        let mut run = w.run("r", false);
+        run.critical_context = vec![read_item(&[READ_A])];
+        let mut shown = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![selected(READ_A)],
+            Vec::new(),
+        )]);
+        shown.activity.tool_calls = vec![call(Evidence::Present("blake3:a".to_owned()))];
+        let viewed = run.view(&shown);
+        assert_eq!(
+            viewed.critical_context[0].satisfied_by,
+            vec![READ_A.to_owned()]
+        );
+        assert_eq!(viewed.oracle_results[0].verdict, Verdict::Pass);
+
+        // The same run, its read's fingerprint withheld: the fragment the read
+        // put in front of the model cannot be keyed, so neither is the item.
+        let mut withheld = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![SelectedTrace {
+                source: Evidence::Redacted(RedactionCategory::SourceRef),
+                ..selected(READ_A)
+            }],
+            Vec::new(),
+        )]);
+        withheld.access.visibility = TraceVisibility::Metadata;
+        withheld.activity.tool_calls = vec![call(Evidence::Redacted(
+            RedactionCategory::ArgumentsFingerprint,
+        ))];
+        let viewed = run.view(&withheld);
+        assert!(viewed.critical_context[0].satisfied_by.is_empty());
+        assert!(
+            !serde_json::to_string(&viewed).unwrap().contains("blake3:a"),
+            "the fingerprint leaked"
+        );
+        assert_eq!(viewed.oracle_results[0].verdict, Verdict::Unknown);
+    }
+
+    // Two runs of a case that showed the same read item by other calls are one
+    // experiment, and each delivered it.
+    #[test]
+    fn runs_that_showed_a_read_item_by_other_reads_are_compared_item_by_item() {
+        let w = world();
+        let mut b = w.run("b", false);
+        let mut c = w.run("c", false);
+        b.critical_context = vec![read_item(&[READ_A])];
+        c.critical_context = vec![read_item(&[READ_B])];
+        let shown = |read: &str| {
+            w.bundle(vec![w.manifest(
+                CandidateCoverage::Complete,
+                vec![selected(read)],
+                Vec::new(),
+            )])
+        };
+        let (b_bundle, c_bundle) = (shown(READ_A), shown(READ_B));
+        let comparison = compare(
+            RunSide {
+                run: &b,
+                bundle: &b_bundle,
+            },
+            RunSide {
+                run: &c,
+                bundle: &c_bundle,
+            },
+        );
+        assert!(
+            !matches!(
+                &comparison.comparability.verdict,
+                ComparabilityVerdict::NotComparable { reasons }
+                    if reasons.iter().any(|r| r.contains("critical"))
+            ),
+            "{:?}",
+            comparison.comparability.verdict
+        );
+        let row = &comparison.context.critical[0];
+        assert_eq!(row.key, "file-read:src/consts.rs:320-320");
+        assert_eq!(row.alignment, Alignment::Same);
+        assert!(matches!(
+            row.status.candidate,
+            SourceStatus::Selected { .. }
+        ));
+        // Another item is another case's.
+        c.critical_context = vec![CriticalContextKey {
+            key: "file-read:src/consts.rs".to_owned(),
+            ..read_item(&[READ_B])
+        }];
+        let comparison = compare(
+            RunSide {
+                run: &b,
+                bundle: &b_bundle,
+            },
+            RunSide {
+                run: &c,
+                bundle: &c_bundle,
+            },
+        );
+        assert!(matches!(
+            comparison.comparability.verdict,
+            ComparabilityVerdict::NotComparable { .. }
+        ));
+    }
+
     #[test]
     fn a_candidate_trading_one_critical_item_for_another_fails_the_gate() {
         let w = world();
@@ -2310,6 +2609,7 @@ mod tests {
                         source_ref: (*k).to_owned(),
                     },
                     key: (*k).to_owned(),
+                    satisfied_by: Vec::new(),
                 })
                 .collect();
             with_metrics(

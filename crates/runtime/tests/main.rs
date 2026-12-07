@@ -27,6 +27,7 @@ mod disk_floor;
 mod editor_servers;
 mod eval_ablation;
 mod eval_cases;
+mod eval_critical_reads;
 mod eval_experiments;
 mod eval_fatigue;
 mod eval_live;
