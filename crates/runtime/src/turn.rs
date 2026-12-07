@@ -512,6 +512,9 @@ struct TurnProgress {
     /// without progress, for the next call alone: appended after everything
     /// else, as an answer's note is, and taken when shown.
     reassess: Option<Box<FragmentSource>>,
+    /// What the turn's count limits have told its model, and the tool-call
+    /// limit once the model asked past it.
+    count_limits: CountLimits,
     /// This span's restore point, being taken or taken, for a root turn of
     /// a host that takes them: the gate every operation of the span waits on,
     /// and what the span's end closes.
@@ -546,6 +549,53 @@ pub fn reassess_observation(stalled: u32, limit: u32) -> String {
         "No progress for {stalled} iterations: no call returned anything new and the task \
          state has not changed. At {limit} the turn stops. Reassess before going on: say \
          what is in the way, try another approach, or end the turn and say why."
+    )
+}
+
+/// What a turn's count limits have told its model, and the tool-call limit
+/// once the model asked past it. A turn that reached a limit used to end with
+/// nothing from its model: a tool call past the tool-call limit ended it where
+/// it was asked for, and the results of the tools the last allowed model call
+/// asked for reached no model.
+#[derive(Debug, Default)]
+struct CountLimits {
+    /// The tool-call limit, once the model asked for a call past it: each such
+    /// call is refused unrun, and the next model call, where every other limit
+    /// admits one, is the turn's last, offered no tools and told why; the turn
+    /// then ends on it, stopped by this limit, with its answer.
+    reached: Option<BudgetExhausted>,
+    /// Whether the model was told one tool call is left.
+    one_tool_left_told: bool,
+    /// Whether the model was told its call is the turn's last.
+    last_call_told: bool,
+}
+
+/// The host's words to a model whose turn reached its tool-call `limit`, on
+/// the call that follows, offered no tools: say where it stopped.
+#[must_use]
+pub fn tool_limit_observation(limit: u64) -> String {
+    format!(
+        "This turn's limit of {limit} tool calls is reached: no more tools run in it, and the \
+         calls past it were not run. Answer now: say what you did, what you found, and what is \
+         left undone."
+    )
+}
+
+/// The host's words to a model with one tool call left of its turn's `limit`.
+#[must_use]
+pub fn one_tool_left_observation(limit: u64) -> String {
+    format!(
+        "One tool call is left of this turn's {limit}: use it for what matters most, or answer."
+    )
+}
+
+/// The host's words to a model whose call is its turn's last of `limit`.
+#[must_use]
+pub fn last_model_call_observation(limit: u64) -> String {
+    format!(
+        "This is the last of this turn's {limit} model calls: a tool you call now still runs, \
+         but no model reads its result. Answer now, saying what you did and what is left; if \
+         you call a tool, say with it what it does."
     )
 }
 
@@ -812,6 +862,7 @@ impl TurnRunner<'_> {
             instructions: None,
             answers: Answers::default(),
             reassess: None,
+            count_limits: CountLimits::default(),
             span,
         };
         progress.output_contract = self.output_contract(handle, &progress.task)?;
@@ -1778,6 +1829,7 @@ impl TurnRunner<'_> {
             instructions: None,
             answers: Answers::default(),
             reassess: None,
+            count_limits: CountLimits::default(),
             span,
         };
         progress.output_contract = self.output_contract(handle, &progress.task)?;
@@ -2256,6 +2308,30 @@ impl TurnRunner<'_> {
             if let Some(note) = progress.reassess.take() {
                 observations.push(*note);
             }
+            // The count limits' notes, after the rest for the same reason:
+            // the tool-call limit reached, for the call it leaves the model;
+            // one tool call left, once; the turn's last model call, once.
+            if let Some(reached) = &progress.count_limits.reached {
+                observations.push(situation::answer_note(
+                    "host.tool_limit",
+                    &tool_limit_observation(reached.limit),
+                ));
+            } else if budget.tool_calls_left() == Some(1)
+                && !progress.count_limits.one_tool_left_told
+            {
+                progress.count_limits.one_tool_left_told = true;
+                observations.push(situation::answer_note(
+                    "host.tool_limit",
+                    &one_tool_left_observation(budget.limits().max_tool_calls.unwrap_or(1)),
+                ));
+            }
+            if budget.model_calls_left() == Some(1) && !progress.count_limits.last_call_told {
+                progress.count_limits.last_call_told = true;
+                observations.push(situation::answer_note(
+                    "host.model_call_limit",
+                    &last_model_call_observation(budget.limits().resources.max_calls.unwrap_or(1)),
+                ));
+            }
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
             let demand_id: ContextDemandId = self.writer.ids().next();
@@ -2601,10 +2677,13 @@ impl TurnRunner<'_> {
                         .map_err(StopReason::Host)?,
                 );
             }
-            budget
-                .check_running(self.clock.now())
-                .map_err(StopReason::Budget)?;
-            budget.charge_model_call().map_err(StopReason::Budget)?;
+            // Past its tool-call limit, the call this would be is the turn's
+            // last, and a limit that will not admit it leaves the tool-call
+            // limit what stopped the turn.
+            let final_call = progress.count_limits.reached;
+            let stopped = |exhausted| StopReason::Budget(final_call.unwrap_or(exhausted));
+            budget.check_running(self.clock.now()).map_err(stopped)?;
+            budget.charge_model_call().map_err(stopped)?;
 
             let invocation_id: InvocationId = self.writer.ids().next();
             let retry = retrying.take();
@@ -2624,7 +2703,14 @@ impl TurnRunner<'_> {
                 compiled.context.clone(),
                 route.reasoning_effort,
             )
-            .with_tools(self.offered_tools(handle.agent_id, progress.task.id))
+            // Past its tool-call limit, the turn's last call is offered no
+            // tools; the calls before it go as text, as with any request that
+            // offers none.
+            .with_tools(if progress.count_limits.reached.is_some() {
+                Vec::new()
+            } else {
+                self.offered_tools(handle.agent_id, progress.task.id)
+            })
             // With the cloud denied, the call connects only on this host's
             // network, wherever its deployment's name resolves now.
             .within_this_network(!permissions.cloud)
@@ -2699,7 +2785,7 @@ impl TurnRunner<'_> {
                     adapter.constraints().output_limit,
                     pricing_now.as_ref(),
                 )
-                .map_err(StopReason::Budget)?
+                .map_err(stopped)?
             {
                 request.max_output_tokens =
                     Some(request.max_output_tokens.map_or(most, |m| m.min(most)));
@@ -3185,6 +3271,12 @@ impl TurnRunner<'_> {
                 )?;
             }
 
+            // The call that followed the tool-call limit was the turn's last:
+            // it ends here, stopped by that limit, with this answer.
+            if let Some(reached) = final_call {
+                return Err(StopReason::Budget(reached));
+            }
+
             // A refusal is provider output, not a harness action. It ends the
             // turn because there is nothing to continue from.
             //
@@ -3479,7 +3571,11 @@ impl TurnRunner<'_> {
                     budget
                         .check_running(self.clock.now())
                         .map_err(StopReason::Budget)?;
-                    budget.charge_tool_call().map_err(StopReason::Budget)?;
+                    if let Err(reached) = budget.charge_tool_call() {
+                        refuse_past_tool_limit(turn_id, progress, call, reached);
+                        summary.every_action_refused = false;
+                        continue;
+                    }
                     let asked = self.ask_person(handle, turn_id, progress, call)?;
                     summary.every_action_refused = false;
                     summary.made_progress |= asked;
@@ -3497,7 +3593,11 @@ impl TurnRunner<'_> {
                     budget
                         .check_running(self.clock.now())
                         .map_err(StopReason::Budget)?;
-                    budget.charge_tool_call().map_err(StopReason::Budget)?;
+                    if let Err(reached) = budget.charge_tool_call() {
+                        refuse_past_tool_limit(turn_id, progress, call, reached);
+                        summary.every_action_refused = false;
+                        continue;
+                    }
                     let Some(outcome) = self
                         .run_tool(handle, turn_id, progress, budget, call)
                         .await?
@@ -6554,6 +6654,26 @@ impl TurnRunner<'_> {
 /// The model's call `call`, which the loop carries out itself, as the
 /// result the loop gives it answers it: named by its turn, its answer and its
 /// place in that answer, since nothing recorded of it would name it.
+/// Refuse `call`, past the turn's tool-call limit, unrun: the model is told
+/// why as its result, and the limit is kept for the call that follows, the
+/// turn's last.
+fn refuse_past_tool_limit(
+    turn_id: TurnId,
+    progress: &mut TurnProgress,
+    call: &oath_inference::contract::ToolCall,
+    reached: BudgetExhausted,
+) {
+    let said = format!(
+        "`{}` was not run: this turn's limit of {} tool calls is reached",
+        call.name, reached.limit
+    );
+    progress.observations.push(
+        situation::observation_fragment(format!("tool:{}", call.name), &said)
+            .answering(loop_call(turn_id, progress, call, true)),
+    );
+    progress.count_limits.reached.get_or_insert(reached);
+}
+
 fn loop_call(
     turn_id: TurnId,
     progress: &TurnProgress,

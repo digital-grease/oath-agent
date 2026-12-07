@@ -685,6 +685,33 @@ impl TurnBudget {
         let half = limit / 2;
         half >= 1 && self.spend.no_progress_iterations == half
     }
+
+    /// How many more tool calls the turn's limit admits, what its children
+    /// hold of it counted: `None` with no limit.
+    #[must_use]
+    pub fn tool_calls_left(&self) -> Option<u64> {
+        let spent = self
+            .spend
+            .tool_calls
+            .saturating_add(self.delegated.tool_calls);
+        self.limits
+            .max_tool_calls
+            .map(|limit| limit.saturating_sub(spent))
+    }
+
+    /// How many more model calls the turn's limit admits, what its children
+    /// hold of it counted: `None` with no limit.
+    #[must_use]
+    pub fn model_calls_left(&self) -> Option<u64> {
+        let spent = self
+            .spend
+            .model_calls
+            .saturating_add(self.delegated.model_calls);
+        self.limits
+            .resources
+            .max_calls
+            .map(|limit| limit.saturating_sub(spent))
+    }
 }
 
 #[cfg(test)]

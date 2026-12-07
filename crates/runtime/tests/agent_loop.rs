@@ -1830,6 +1830,191 @@ fn a_turn_without_progress_is_told_to_reassess_once_at_half_its_bound() {
     assert!(oath_runtime::turn::reassess_observation(4, 8).contains("At 8 the turn stops"));
 }
 
+/// Which of `turn`'s model calls, counted from one, carried a fragment from
+/// `source`.
+fn calls_noting(harness: &Harness, turn: oath_core::ids::TurnId, source: &str) -> Vec<usize> {
+    compiled_sources(harness, turn)
+        .iter()
+        .enumerate()
+        .filter(|(_, sources)| sources.iter().any(|s| s == source))
+        .map(|(call, _)| call + 1)
+        .collect()
+}
+
+fn read_lib(i: usize) -> serde_json::Value {
+    tool(
+        &i.to_string(),
+        "inspect.file",
+        serde_json::json!({ "path": "src/lib.rs" }),
+    )
+}
+
+// A tool call past the turn's tool-call limit is refused unrun, and the model is
+// given one last call, offered no tools and told why, to say where it stopped:
+// the turn ends stopped by the limit, with that answer. It was told when one
+// call was left.
+#[test]
+fn a_turn_past_its_tool_call_limit_is_given_a_last_call_to_say_where_it_stopped() {
+    let said = "I read src/lib.rs twice; the fix to add is still to do.";
+    let h = Harness::configured(
+        &script(&[read_lib(0), read_lib(1), read_lib(2), text(said)]),
+        tool_capabilities(),
+        TurnLimits {
+            max_tool_calls: Some(2),
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&h, "fix add");
+    let outcome = run(&h, session, "fix add");
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    let failure = outcome.failure.as_deref().unwrap();
+    assert!(
+        failure.contains("tool calls reached its limit of 2"),
+        "{failure}"
+    );
+    assert_eq!(outcome.model_calls, 4);
+    assert_eq!(outcome.tool_calls, 2);
+    assert_eq!(outcome.assistant_message.as_deref(), Some(said));
+    assert_eq!(
+        requested_tools(&h, session),
+        ["inspect.file", "inspect.file"],
+        "the third was never run"
+    );
+    assert_eq!(calls_noting(&h, outcome.turn_id, "host.tool_limit"), [2, 4]);
+    assert!(
+        oath_runtime::turn::tool_limit_observation(2)
+            .starts_with("This turn's limit of 2 tool calls is reached: no more tools run"),
+    );
+    assert!(oath_runtime::turn::one_tool_left_observation(2).starts_with("One tool call is left"));
+}
+
+// A model that answers within its tool-call limit ends its turn as before; it
+// was told once that one call was left, and nothing more.
+#[test]
+fn a_turn_that_answers_within_its_tool_call_limit_completes_told_once_that_one_was_left() {
+    let h = Harness::configured(
+        &script(&[read_lib(0), read_lib(1), text("done")]),
+        tool_capabilities(),
+        TurnLimits {
+            max_tool_calls: Some(2),
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&h, "look");
+    let outcome = run(&h, session, "look");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    assert_eq!(outcome.model_calls, 3);
+    assert_eq!(calls_noting(&h, outcome.turn_id, "host.tool_limit"), [2]);
+}
+
+// Several calls in one answer: those the limit admits run, the rest are refused
+// unrun, each answered, and the next call is the turn's last.
+#[test]
+fn the_calls_of_one_answer_past_the_tool_call_limit_are_refused_and_the_rest_run() {
+    let h = Harness::configured(
+        &script(&[
+            tools(&[
+                (
+                    "1",
+                    "inspect.file",
+                    serde_json::json!({ "path": "src/lib.rs" }),
+                ),
+                ("2", "inspect.search", serde_json::json!({ "query": "add" })),
+                (
+                    "3",
+                    "inspect.file",
+                    serde_json::json!({ "path": "src/lib.rs" }),
+                ),
+            ]),
+            text("partly read"),
+        ]),
+        tool_capabilities(),
+        TurnLimits {
+            max_tool_calls: Some(2),
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&h, "look");
+    let outcome = run(&h, session, "look");
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    assert_eq!(
+        requested_tools(&h, session),
+        ["inspect.file", "inspect.search"]
+    );
+    assert_eq!(outcome.assistant_message.as_deref(), Some("partly read"));
+    assert_eq!(outcome.model_calls, 2);
+    assert_eq!(calls_noting(&h, outcome.turn_id, "host.tool_limit"), [2]);
+}
+
+// The last call past the tool-call limit is made only where every other limit
+// admits it; where the model-call limit does not, the turn ends there, still
+// stopped by the tool-call limit, which is what ended its work. The call that
+// was the turn's last was told so.
+#[test]
+fn a_turn_past_its_tool_call_limit_with_no_model_call_left_ends_stopped_by_that_limit() {
+    let h = Harness::configured(
+        &script(&[read_lib(0), read_lib(1), read_lib(2), text("unreached")]),
+        tool_capabilities(),
+        TurnLimits {
+            max_tool_calls: Some(2),
+            resources: oath_core::budget::ResourceLimits {
+                max_calls: Some(3),
+                ..oath_core::budget::ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&h, "look");
+    let outcome = run(&h, session, "look");
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    let failure = outcome.failure.as_deref().unwrap();
+    assert!(
+        failure.contains("tool calls reached its limit of 2"),
+        "{failure}"
+    );
+    assert_eq!(outcome.model_calls, 3);
+    assert_eq!(
+        calls_noting(&h, outcome.turn_id, "host.model_call_limit"),
+        [3]
+    );
+}
+
+// The turn's last model call is told so, once, so the model can answer with
+// what it calls, or instead; no call is added past the limit.
+#[test]
+fn a_turns_last_model_call_is_told_it_is_the_last() {
+    let h = Harness::configured(
+        &script(&[read_lib(0), read_lib(1), text("unreached")]),
+        tool_capabilities(),
+        TurnLimits {
+            resources: oath_core::budget::ResourceLimits {
+                max_calls: Some(2),
+                ..oath_core::budget::ResourceLimits::default()
+            },
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&h, "look");
+    let outcome = run(&h, session, "look");
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    assert!(
+        outcome
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("model calls reached its limit of 2")
+    );
+    assert_eq!(outcome.model_calls, 2);
+    assert_eq!(
+        calls_noting(&h, outcome.turn_id, "host.model_call_limit"),
+        [2]
+    );
+    assert!(
+        oath_runtime::turn::last_model_call_observation(2)
+            .starts_with("This is the last of this turn's 2 model calls")
+    );
+}
+
 #[test]
 fn a_task_update_that_changes_nothing_is_not_progress() {
     // "No task-state delta across N iterations": a proposal the host validates

@@ -999,15 +999,26 @@ RERUN_CRITERIA = {
           'name it here and the person is asked']),
         ('crates/core/src/capability.rs', 'every_denial_reason_is_worded_for_the_model',
          ['!words.contains(variant)', '"no grant in this session covers it"'])],
+    6: [('crates/runtime/tests/agent_loop.rs', 'a_turn_past_its_tool_call_limit_is_given_a_last_call_to_say_where_it_stopped',
+         ['"the third was never run"', '"host.tool_limit"), [2, 4]', 'outcome.model_calls, 4']),
+        ('crates/runtime/tests/agent_loop.rs', 'a_turn_that_answers_within_its_tool_call_limit_completes_told_once_that_one_was_left',
+         ['LoopOutcome::TurnComplete', '"host.tool_limit"), [2]']),
+        ('crates/runtime/tests/agent_loop.rs', 'the_calls_of_one_answer_past_the_tool_call_limit_are_refused_and_the_rest_run',
+         ['["inspect.file", "inspect.search"]']),
+        ('crates/runtime/tests/agent_loop.rs', 'a_turn_past_its_tool_call_limit_with_no_model_call_left_ends_stopped_by_that_limit',
+         ['tool calls reached its limit of 2', 'outcome.model_calls, 3']),
+        ('crates/runtime/tests/agent_loop.rs', 'a_turns_last_model_call_is_told_it_is_the_last',
+         ['"host.model_call_limit"', 'model calls reached its limit of 2'])],
 }
-RERUN_COUNT = 5
+RERUN_COUNT = 6
 
 
 @check('baseline measure',
        (EVC, 'by_tokens > cost', 'by_tokens >= 0'),
        ('crates/telemetry/src/compare.rs', '"answer matching differs"', '"answer matching"'),
        (ECR, 'the hit showed line 3 alone', 'the hit showed it'),
-       ('crates/core/src/capability.rs', '!words.contains(variant)', 'words.len() > 0'))
+       ('crates/core/src/capability.rs', '!words.contains(variant)', 'words.len() > 0'),
+       ('crates/runtime/tests/agent_loop.rs', '"the third was never run"', '"the third ran"'))
 def baseline_measure(t, problems, ok):
     before = len(problems)
     held_criteria(t, problems, 'baseline measure', RERUN_CRITERIA, RERUN_COUNT)
