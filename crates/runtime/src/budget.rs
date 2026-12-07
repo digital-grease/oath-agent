@@ -565,12 +565,12 @@ impl TurnBudget {
     ///
     /// Its output is held to what is left of the turn's output ceiling and,
     /// at `pricing`, to what is left of its cost ceiling once its input is
-    /// paid for, each output token at the dearer of the output and
-    /// reasoning prices. It is refused when what it would send, `input`,
-    /// passes what is left of the input ceiling, or when no output is left
-    /// under either. A call is otherwise known only once its usage is
-    /// reported (`record_usage`), so this is what makes a turn's ceilings a
-    /// bound on what it spends, to the host's estimate of what it sends.
+    /// paid for, each input token at the dearest of the fresh, cached and
+    /// cache-write prices and each output token at the dearer of the output
+    /// and reasoning prices. It is refused when what it would send, `input`, passes what is left of the input
+    /// ceiling, or when no output is left under either. A call is otherwise known only once its usage is
+    /// reported (`record_usage`), so this is what makes a turn's ceilings a bound on what it spends, to the
+    /// host's estimate of what it sends.
     ///
     /// # Errors
     ///
@@ -611,10 +611,11 @@ impl TurnBudget {
             // In millionths of a micro-unit, as prices are per million
             // tokens: exact, so rounding never lets a call pass the ceiling.
             let left = u128::from(limit.saturating_sub(cost_used)) * 1_000_000;
-            let inputs = u128::from(input) * u128::from(pricing.input_micros_per_mtok);
-            let output_price = pricing
-                .output_micros_per_mtok
-                .max(pricing.reasoning_micros_per_mtok.unwrap_or(0));
+            // Every input token at the dearest its class can be, since the
+            // provider decides after the call how much was read from its
+            // cache or written to it.
+            let inputs = u128::from(input) * u128::from(pricing.dearest_input_micros_per_mtok());
+            let output_price = pricing.dearest_output_micros_per_mtok();
             let affordable = match left.checked_sub(inputs) {
                 None => Some(0),
                 Some(_) if output_price == 0 => None,
@@ -882,6 +883,53 @@ mod tests {
             .unwrap_err();
         let refused = budget.admit_call(10, 4_000, None).unwrap_err();
         assert_eq!(refused.bound, "output tokens");
+    }
+
+    // The input ceiling counts tokens read from the provider's cache and
+    // written to it as it counts fresh ones, and a cache write costs a quarter
+    // more on Anthropic's list, so pricing every input token at the fresh price
+    // let a call the provider wrote to cache pass the ceiling.
+    #[test]
+    fn a_calls_input_is_priced_at_the_dearest_its_class_can_be() {
+        let budget = ceilings(10_000_000, 10_000_000, Some(3_000_000));
+        let fresh = priced(1_000_000, 2_000_000);
+        let writes = oath_core::inference::Pricing {
+            cached_input_micros_per_mtok: Some(100_000),
+            cache_write_micros_per_mtok: Some(1_250_000),
+            ..fresh.clone()
+        };
+        // A million in at a cache write's $1.25 leaves $1.75: 875,000 out.
+        assert_eq!(
+            budget
+                .admit_call(1_000_000, 4_000_000, Some(&writes))
+                .unwrap(),
+            Some(875_000)
+        );
+        // At the fresh price alone it left two dollars.
+        assert_eq!(
+            budget
+                .admit_call(1_000_000, 4_000_000, Some(&fresh))
+                .unwrap(),
+            Some(1_000_000)
+        );
+        // A cheaper cache read never lowers the bound below the fresh price.
+        let reads = oath_core::inference::Pricing {
+            cached_input_micros_per_mtok: Some(100_000),
+            ..fresh.clone()
+        };
+        assert_eq!(
+            budget
+                .admit_call(1_000_000, 4_000_000, Some(&reads))
+                .unwrap(),
+            Some(1_000_000)
+        );
+        // Input that a cache write would price past what is left is refused.
+        let refused = budget
+            .admit_call(2_400_000, 4_000_000, Some(&writes))
+            .unwrap_err();
+        assert_eq!(refused.bound, "cost");
+        assert_eq!(writes.dearest_input_micros_per_mtok(), 1_250_000);
+        assert_eq!(reads.dearest_input_micros_per_mtok(), 1_000_000);
     }
 
     #[test]

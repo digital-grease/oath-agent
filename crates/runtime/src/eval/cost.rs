@@ -39,9 +39,10 @@ pub(crate) enum Price {
     Free,
     /// Per million tokens, in micro-units.
     PerMillion {
-        /// Input.
+        /// Input: a declaration's dearest, of fresh, cached and
+        /// cache-written tokens.
         input: u64,
-        /// Output.
+        /// Output: a declaration's dearest, of output and reasoning.
         output: u64,
     },
 }
@@ -108,9 +109,13 @@ impl Prices {
             .map(|d| {
                 let price = match &d.pricing {
                     _ if plans.contains(&d.name) => Ok(Price::Free),
+                    // Each token at the dearest its class can be: a
+                    // turn's input ceiling counts fresh, cached and
+                    // cache-written tokens alike, and its output ceiling
+                    // reasoning with output.
                     Some(p) => Ok(Price::PerMillion {
-                        input: p.input_micros_per_mtok,
-                        output: p.output_micros_per_mtok,
+                        input: p.dearest_input_micros_per_mtok(),
+                        output: p.dearest_output_micros_per_mtok(),
                     }),
                     None if d.provider == ProviderKind::Scripted => Ok(Price::Free),
                     None => match configuration::location(d.provider, &d.endpoint, d.local_network)
@@ -293,6 +298,36 @@ pub(crate) fn requirements_met(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A case's input budget counts fresh, cached and cache-written tokens
+    // alike, so its bound prices each at the dearest of the three, and its
+    // output at the dearer of output and reasoning.
+    #[test]
+    fn a_declared_price_bounds_each_token_at_the_dearest_its_class_can_be() {
+        use oath_inference::configuration::DeclaredPricing;
+        let declared = |cached, write, reasoning| DeclaredPricing {
+            effective_from: None,
+            input_micros_per_mtok: 2_000_000,
+            output_micros_per_mtok: 10_000_000,
+            cached_input_micros_per_mtok: cached,
+            cache_write_micros_per_mtok: write,
+            reasoning_micros_per_mtok: reasoning,
+        };
+        let list = declared(Some(100_000), Some(2_500_000), None);
+        assert_eq!(list.dearest_input_micros_per_mtok(), 2_500_000);
+        assert_eq!(list.dearest_output_micros_per_mtok(), 10_000_000);
+        let plain = declared(None, None, None);
+        assert_eq!(plain.dearest_input_micros_per_mtok(), 2_000_000);
+        let reasoning = declared(None, None, Some(12_000_000));
+        assert_eq!(reasoning.dearest_output_micros_per_mtok(), 12_000_000);
+        // A turn of 64,000 in and 8,000 out at Sonnet 5.5's list: $0.24,
+        // where pricing input fresh said $0.208.
+        let price = Price::PerMillion {
+            input: list.dearest_input_micros_per_mtok(),
+            output: list.dearest_output_micros_per_mtok(),
+        };
+        assert_eq!(price.of(64_000, 8_000), 240_000);
+    }
 
     #[test]
     fn a_price_rounds_up_and_the_dearer_of_two_takes_each_side() {

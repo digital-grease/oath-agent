@@ -174,6 +174,28 @@ pub struct DeclaredPricing {
     pub reasoning_micros_per_mtok: Option<u64>,
 }
 
+impl DeclaredPricing {
+    /// The most one input token can cost, as
+    /// [`oath_core::inference::Pricing::dearest_input_micros_per_mtok`]
+    /// reckons it.
+    #[must_use]
+    pub fn dearest_input_micros_per_mtok(&self) -> u64 {
+        oath_core::inference::dearest_input(
+            self.input_micros_per_mtok,
+            self.cached_input_micros_per_mtok,
+            self.cache_write_micros_per_mtok,
+        )
+    }
+
+    /// The most one output token can cost: the dearer of the output and
+    /// reasoning prices.
+    #[must_use]
+    pub fn dearest_output_micros_per_mtok(&self) -> u64 {
+        self.output_micros_per_mtok
+            .max(self.reasoning_micros_per_mtok.unwrap_or(0))
+    }
+}
+
 /// A deployment as declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeploymentDeclaration {

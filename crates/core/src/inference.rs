@@ -360,6 +360,43 @@ pub struct Pricing {
     pub reasoning_micros_per_mtok: Option<u64>,
 }
 
+impl Pricing {
+    /// The most one input token can cost: a token sent fresh, read from
+    /// cache or written to it, each class priced apart or else at the input
+    /// price, as a call's cost is reckoned. A turn's input ceiling counts all
+    /// three, so a bound on what its input costs before a call is made,
+    /// which cannot know how the provider will split it, prices every token
+    /// at this (a cache write costs a quarter more than a fresh token on
+    /// Anthropic's list).
+    #[must_use]
+    pub fn dearest_input_micros_per_mtok(&self) -> u64 {
+        dearest_input(
+            self.input_micros_per_mtok,
+            self.cached_input_micros_per_mtok,
+            self.cache_write_micros_per_mtok,
+        )
+    }
+
+    /// The most one output token can cost: the dearer of the output and
+    /// reasoning prices.
+    #[must_use]
+    pub fn dearest_output_micros_per_mtok(&self) -> u64 {
+        self.output_micros_per_mtok
+            .max(self.reasoning_micros_per_mtok.unwrap_or(0))
+    }
+}
+
+/// The dearest of a fresh, a cached and a cache-written input token, the two
+/// latter at the input price where not priced apart: what
+/// [`Pricing::dearest_input_micros_per_mtok`] and a declaration's price alike
+/// bound an input token at.
+#[must_use]
+pub fn dearest_input(input: u64, cached: Option<u64>, cache_write: Option<u64>) -> u64 {
+    input
+        .max(cached.unwrap_or(input))
+        .max(cache_write.unwrap_or(input))
+}
+
 /// A deployment's health as one host observes it. Closed: an observation,
 /// recorded only as a change of state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
