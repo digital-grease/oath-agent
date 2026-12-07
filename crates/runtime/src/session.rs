@@ -6541,7 +6541,10 @@ impl InProcessSessionRuntime {
                 E::OperationStarted(started) if crate::agents::is_external_send(started) => {
                     history.spend.external_calls += 1;
                 }
+                // An asked question was charged a tool call, as every call the
+                // model makes is, and a resumed turn counts it so.
                 E::PersonQuestionAsked(asked) => {
+                    history.spend.tool_calls += 1;
                     question_asked_by.insert(
                         asked.question_id,
                         u32::try_from(history.spend.model_calls.saturating_sub(1))

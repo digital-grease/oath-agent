@@ -3043,7 +3043,7 @@ fn secret_path_note(
     {
         return None;
     }
-    let named = secret_paths_named(&call.arguments, rules);
+    let named = secret_paths_named(call, rules);
     let (last, rest) = named.split_last()?;
     let paths = if rest.is_empty() {
         format!("{last} looks like a secret")
@@ -3056,34 +3056,64 @@ fn secret_path_note(
     ))
 }
 
-/// The secret-looking workspace paths `arguments` name, at most three, each as
-/// `rules` judge a workspace-relative path: every string the arguments hold,
-/// and every word of one, as a command line's words are. A path from the root
-/// or one leaving the workspace is no workspace path and is not named.
+/// The secret-looking workspace paths `call` names, at most three, each as
+/// `rules` judge a workspace-relative path: an `exec` argument, whole, and each
+/// word of the script a shell is given with `-c`; and any `path` or `paths` an
+/// argument holds. Never other text, a message or a patch's content, whose
+/// words name no file. A path from the root, one leaving the workspace or a
+/// URL is no workspace path and is not named.
 fn secret_paths_named(
-    arguments: &str,
+    call: &ToolCall,
     rules: &oath_execution::secret_paths::SecretRules,
 ) -> Vec<String> {
-    fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    fn paths<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match value {
-            serde_json::Value::String(text) => out.push(text),
-            serde_json::Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
-            serde_json::Value::Object(fields) => fields.values().for_each(|v| strings(v, out)),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| paths(v, out)),
+            serde_json::Value::Object(fields) => {
+                for (key, field) in fields {
+                    match (key.as_str(), field) {
+                        ("path", serde_json::Value::String(path)) => out.push(path),
+                        ("paths", serde_json::Value::Array(items)) => {
+                            out.extend(items.iter().filter_map(serde_json::Value::as_str));
+                        }
+                        _ => paths(field, out),
+                    }
+                }
+            }
             _ => {}
         }
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
         return Vec::new();
     };
-    let mut texts = Vec::new();
-    strings(&value, &mut texts);
-    let mut named: Vec<String> = Vec::new();
-    for word in texts
-        .iter()
-        .flat_map(|text| text.split(|c: char| c.is_whitespace() || ";|&<>()'\"`=,".contains(c)))
+    let mut candidates: Vec<&str> = Vec::new();
+    paths(&value, &mut candidates);
+    if call.name == "exec"
+        && let Some(argv) = value.get("argv").and_then(serde_json::Value::as_array)
     {
+        let argv: Vec<&str> = argv.iter().filter_map(serde_json::Value::as_str).collect();
+        candidates.extend(argv.iter().copied());
+        let shell = argv.first().is_some_and(|program| {
+            matches!(
+                program.rsplit('/').next(),
+                Some("sh" | "bash" | "zsh" | "dash" | "ksh")
+            )
+        });
+        if shell
+            && matches!(argv.get(1), Some(&("-c" | "-lc")))
+            && let Some(script) = argv.get(2)
+        {
+            candidates
+                .extend(script.split(|c: char| c.is_whitespace() || ";|&<>()'\"`=,".contains(c)));
+        }
+    }
+    let mut named: Vec<String> = Vec::new();
+    for word in candidates {
         let word = word.trim_start_matches("./");
+        // Text with spaces in it is a script or a message, whose last part
+        // after a `/` could read as a name it never was.
         if word.is_empty()
+            || word.contains(char::is_whitespace)
             || word.starts_with('/')
             || word.split('/').any(|part| part == "..")
             || word.contains("://")
@@ -4186,7 +4216,7 @@ mod tests {
             serde_json::json!({"argv": ["sh", "-c", "grep TOKEN ./config/.env.local | head; cat id_rsa"]}),
         );
         assert_eq!(
-            secret_paths_named(&shell.arguments, &rules),
+            secret_paths_named(&shell, &rules),
             ["config/.env.local", "id_rsa"]
         );
         assert!(
@@ -4194,11 +4224,20 @@ mod tests {
                 .unwrap()
                 .starts_with("config/.env.local and id_rsa look like secrets")
         );
+        // A path argument names one as an argument vector does.
+        let patched = call(
+            "patch",
+            serde_json::json!({"path": "deploy/.env", "operations": []}),
+        );
+        assert_eq!(secret_paths_named(&patched, &rules), ["deploy/.env"]);
         for quiet in [
             serde_json::json!({"argv": ["cat", "/home/someone/.env"]}),
             serde_json::json!({"argv": ["cat", "../.env"]}),
             serde_json::json!({"argv": ["cat", "src/lib.rs"]}),
             serde_json::json!({"argv": ["curl", "https://example.invalid/.env"]}),
+            // A message's words name no file, whatever they say.
+            serde_json::json!({"argv": ["echo", "Rotate credentials, update .env docs"]}),
+            serde_json::json!({"argv": ["python3", "-c", "print('see id_rsa')"]}),
         ] {
             assert_eq!(
                 secret_path_note(&call("exec", quiet.clone()), &refused, &rules),

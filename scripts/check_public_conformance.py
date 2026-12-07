@@ -1008,7 +1008,16 @@ RERUN_CRITERIA = {
         ('crates/runtime/tests/agent_loop.rs', 'a_turn_past_its_tool_call_limit_with_no_model_call_left_ends_stopped_by_that_limit',
          ['tool calls reached its limit of 2', 'outcome.model_calls, 3']),
         ('crates/runtime/tests/agent_loop.rs', 'a_turns_last_model_call_is_told_it_is_the_last',
-         ['"host.model_call_limit"', 'model calls reached its limit of 2'])],
+         ['"host.model_call_limit"', 'model calls reached its limit of 2']),
+        ('crates/runtime/tests/agent_loop.rs',
+         'a_turns_last_call_past_its_tool_call_limit_is_kept_from_the_no_progress_bound',
+         ['max_no_progress_iterations: Some(2)', '"host.model_call_limit").is_empty()']),
+        ('crates/runtime/tests/session_waits.rs',
+         'a_turn_past_its_tool_call_limit_that_waits_resumes_to_its_last_call',
+         ['"person.ask"', 'the resumed turn\'s last call is told the limit is reached']),
+        ('crates/runtime/tests/structured_output.rs',
+         'a_schema_bearing_turn_past_its_tool_call_limit_ends_there_without_a_last_call',
+         ['"no last call was made"', 'InferenceOutputRejected'])],
 }
 RERUN_COUNT = 6
 

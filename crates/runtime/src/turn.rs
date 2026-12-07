@@ -564,10 +564,8 @@ struct CountLimits {
     /// admits one, is the turn's last, offered no tools and told why; the turn
     /// then ends on it, stopped by this limit, with its answer.
     reached: Option<BudgetExhausted>,
-    /// Whether the model was told one tool call is left.
+    /// Whether a model call told one tool call is left was answered.
     one_tool_left_told: bool,
-    /// Whether the model was told its call is the turn's last.
-    last_call_told: bool,
 }
 
 /// The host's words to a model whose turn reached its tool-call `limit`, on
@@ -1852,6 +1850,18 @@ impl TurnRunner<'_> {
         }
         self.activate_recorded_constraints(handle, turn_id, &mut progress)?;
         let mut budget = TurnBudget::resumed(self.limits, history.spend);
+        // A turn that waited with its tool calls spent resumes to its last
+        // call, told the limit is reached: a refusal of a call past the limit
+        // is never recorded, so whether one was made before it waited is read
+        // from what it spent. A turn whose task has a result schema is given
+        // no such call, as before it waited.
+        if budget.tool_calls_left() == Some(0) && progress.output_contract.is_none() {
+            progress.count_limits.reached = Some(BudgetExhausted {
+                bound: crate::budget::TOOL_CALLS,
+                limit: budget.limits().max_tool_calls.unwrap_or(0),
+                spent: budget.spend().tool_calls,
+            });
+        }
         // What it ran before, and from now.
         if handle.agent_id == handle.root_agent_id {
             budget = budget.with_running(history.ran_ms, self.clock.now());
@@ -2308,29 +2318,40 @@ impl TurnRunner<'_> {
             if let Some(note) = progress.reassess.take() {
                 observations.push(*note);
             }
-            // The count limits' notes, after the rest for the same reason:
-            // the tool-call limit reached, for the call it leaves the model;
-            // one tool call left, once; the turn's last model call, once.
+            // The count limits' notes, after the rest for the same reason,
+            // counting what the turn's children hold of it now: the tool-call
+            // limit reached, for the call it leaves the model; else one tool
+            // call left, until a call that carried it is answered; else the
+            // turn's last model call, which only one charged call can be.
+            if let Some(host) = self.catalog.agent_host() {
+                budget.set_delegated(
+                    host.children_charge(handle.agent_id, turn_id)
+                        .map_err(StopReason::Host)?,
+                );
+            }
+            let mut told_one_left = false;
             if let Some(reached) = &progress.count_limits.reached {
                 observations.push(situation::answer_note(
                     "host.tool_limit",
                     &tool_limit_observation(reached.limit),
                 ));
-            } else if budget.tool_calls_left() == Some(1)
-                && !progress.count_limits.one_tool_left_told
-            {
-                progress.count_limits.one_tool_left_told = true;
-                observations.push(situation::answer_note(
-                    "host.tool_limit",
-                    &one_tool_left_observation(budget.limits().max_tool_calls.unwrap_or(1)),
-                ));
-            }
-            if budget.model_calls_left() == Some(1) && !progress.count_limits.last_call_told {
-                progress.count_limits.last_call_told = true;
-                observations.push(situation::answer_note(
-                    "host.model_call_limit",
-                    &last_model_call_observation(budget.limits().resources.max_calls.unwrap_or(1)),
-                ));
+            } else {
+                if budget.tool_calls_left() == Some(1) && !progress.count_limits.one_tool_left_told
+                {
+                    told_one_left = true;
+                    observations.push(situation::answer_note(
+                        "host.tool_limit",
+                        &one_tool_left_observation(budget.limits().max_tool_calls.unwrap_or(1)),
+                    ));
+                }
+                if budget.model_calls_left() == Some(1) {
+                    observations.push(situation::answer_note(
+                        "host.model_call_limit",
+                        &last_model_call_observation(
+                            budget.limits().resources.max_calls.unwrap_or(1),
+                        ),
+                    ));
+                }
             }
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
@@ -3229,9 +3250,13 @@ impl TurnRunner<'_> {
                     .with_mechanism(recorded_mechanism)
                     .carrying(carried_counts(&result)),
             )?;
-            budget
-                .record_usage(&result.usage)
-                .map_err(StopReason::Budget)?;
+            // The turn's last call past its tool-call limit ends it whatever
+            // it spent, so what its usage crosses does not lose its answer.
+            if let Err(exhausted) = budget.record_usage(&result.usage)
+                && final_call.is_none()
+            {
+                return Err(StopReason::Budget(exhausted));
+            }
 
             // A result that is not a shape permits ends the turn. Not a host
             // failure (`RuntimeError`) — the host did its job and the provider
@@ -3256,6 +3281,7 @@ impl TurnRunner<'_> {
             if let Some(mechanism) = mechanism {
                 self.check_output(handle, turn_id, progress, invocation_id, mechanism, checked)?;
             }
+            progress.count_limits.one_tool_left_told |= told_one_left;
             let acted = self
                 .execute(handle, turn_id, progress, budget, &interpreted)
                 .await?;
@@ -3272,8 +3298,15 @@ impl TurnRunner<'_> {
             }
 
             // The call that followed the tool-call limit was the turn's last:
-            // it ends here, stopped by that limit, with this answer.
-            if let Some(reached) = final_call {
+            // it ends here, stopped by that limit, with this answer. A turn
+            // whose task has a result schema is given no such call, since a
+            // value is what its every answer is read as: it ends where its
+            // calls passed the limit.
+            if let Some(reached) = final_call.or(progress
+                .count_limits
+                .reached
+                .filter(|_| progress.output_contract.is_some()))
+            {
                 return Err(StopReason::Budget(reached));
             }
 
@@ -3374,6 +3407,13 @@ impl TurnRunner<'_> {
                 });
             }
 
+            // An iteration whose calls went past the tool-call limit is
+            // followed by the turn's last call, which the no-progress bound,
+            // like no other limit but the model-call, token, cost and time
+            // ones, may not take from it.
+            if progress.count_limits.reached.is_some() {
+                continue;
+            }
             budget
                 .record_progress(acted.made_progress)
                 .map_err(StopReason::Budget)?;

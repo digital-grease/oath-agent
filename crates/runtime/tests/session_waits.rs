@@ -1470,3 +1470,65 @@ async fn a_process_that_ends_before_its_wait_is_written_does_not_strand_the_turn
     assert!(!host.resumable_sessions().unwrap().contains(&session_id));
     host.shutdown().await;
 }
+
+// A turn whose calls went past its tool-call limit as it asked the person waits
+// for the answer and resumes to its last call, offered no tools and told the
+// limit is reached, and ends stopped by it with that call's answer: the refusal
+// of the call past the limit was never recorded, and an asked question counts as
+// the tool call it was charged, so the resumed turn reads its calls as spent.
+#[tokio::test]
+async fn a_turn_past_its_tool_call_limit_that_waits_resumes_to_its_last_call() {
+    let lab = Lab::new();
+    let limits = oath_runtime::TurnLimits {
+        max_tool_calls: Some(2),
+        ..oath_runtime::TurnLimits::default()
+    };
+    let read = serde_json::json!({ "path": "src/lib.rs" }).to_string();
+    let asked =
+        serde_json::json!({ "question": "Which branch?", "choices": ["main", "dev"] }).to_string();
+    let past_the_limit = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [
+            { "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file", "arguments": read },
+            { "kind": "TOOL_CALL", "call_id": "2", "name": "person.ask", "arguments": asked },
+            { "kind": "TOOL_CALL", "call_id": "3", "name": "inspect.file", "arguments": read }
+        ]
+    });
+    let first = lab.host_within(&[past_the_limit], Some(limits));
+    let session_id = first.create_session("look after the server").await.unwrap();
+    let waited = first
+        .prompt(session_id, "open the pull request", Cancellation::new())
+        .await
+        .unwrap();
+    let question_id = waited.waiting_on_question.expect("it waits on a question");
+    first.shutdown().await;
+    drop(first);
+
+    let said = "I read src/lib.rs and asked which branch; the change is still to make.";
+    let restarted = lab.host_within(&[text(said)], Some(limits));
+    restarted
+        .answer_question(lab.person(session_id), question_id, "dev")
+        .unwrap();
+    let resumed = restarted
+        .resume(session_id, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(resumed.turn_id, waited.turn_id);
+    assert_eq!(resumed.outcome, LoopOutcome::BudgetExhausted, "{resumed:?}");
+    let failure = resumed.failure.as_deref().unwrap();
+    assert!(
+        failure.contains("tool calls reached its limit of 2"),
+        "{failure}"
+    );
+    assert_eq!(resumed.assistant_message.as_deref(), Some(said));
+    let turn_resumed = lab
+        .events(session_id)
+        .into_iter()
+        .find(|e| matches!(e.payload, DomainEvent::TurnResumed(_)))
+        .unwrap();
+    assert_eq!(
+        compiled_after(&lab, session_id, turn_resumed.global_seq, "host.tool_limit"),
+        vec![true],
+        "the resumed turn's last call is told the limit is reached"
+    );
+}

@@ -1888,6 +1888,42 @@ fn a_turn_past_its_tool_call_limit_is_given_a_last_call_to_say_where_it_stopped(
     assert!(oath_runtime::turn::one_tool_left_observation(2).starts_with("One tool call is left"));
 }
 
+// The turn's last call past its tool-call limit is made though the iteration
+// whose calls the limit refused made no progress, which the no-progress bound
+// would otherwise have stopped the turn at; and it carries the one note that the
+// limit is reached, not also the last-model-call note it would contradict.
+#[test]
+fn a_turns_last_call_past_its_tool_call_limit_is_kept_from_the_no_progress_bound() {
+    let said = "I read src/lib.rs; nothing changed since.";
+    let h = Harness::configured(
+        &script(&[read_lib(0), read_lib(1), read_lib(2), text(said)]),
+        tool_capabilities(),
+        TurnLimits {
+            max_tool_calls: Some(2),
+            max_no_progress_iterations: Some(2),
+            resources: oath_core::budget::ResourceLimits {
+                max_calls: Some(4),
+                ..oath_core::budget::ResourceLimits::default()
+            },
+        },
+    );
+    let session = open(&h, "look");
+    let outcome = run(&h, session, "look");
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    let failure = outcome.failure.as_deref().unwrap();
+    assert!(
+        failure.contains("tool calls reached its limit of 2"),
+        "{failure}"
+    );
+    assert_eq!(outcome.model_calls, 4);
+    assert_eq!(outcome.assistant_message.as_deref(), Some(said));
+    assert_eq!(calls_noting(&h, outcome.turn_id, "host.tool_limit"), [2, 4]);
+    assert!(
+        calls_noting(&h, outcome.turn_id, "host.model_call_limit").is_empty(),
+        "the last call is told the tool-call limit is reached, and only that"
+    );
+}
+
 // A model that answers within its tool-call limit ends its turn as before; it
 // was told once that one call was left, and nothing more.
 #[test]

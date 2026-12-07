@@ -49,6 +49,15 @@ impl Harness {
     /// A runtime over `turns`, on a deployment that can or cannot constrain
     /// its output natively.
     fn new(turns: &[serde_json::Value], native: bool) -> Self {
+        Self::within(turns, native, None)
+    }
+
+    /// As [`Harness::new`], every turn bounded by `limits` where given.
+    fn within(
+        turns: &[serde_json::Value],
+        native: bool,
+        limits: Option<oath_runtime::TurnLimits>,
+    ) -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
@@ -70,6 +79,10 @@ impl Harness {
             .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap();
+        let config = match limits {
+            Some(limits) => config.with_limits(limits),
+            None => config,
+        };
         let runtime = InProcessSessionRuntime::new(
             Arc::clone(&db),
             Arc::clone(&writer),
@@ -614,4 +627,42 @@ fn a_schema_whose_reference_cannot_be_resolved_is_refused_when_the_task_is_made(
             "{schema}: {refused}"
         );
     }
+}
+
+// A turn whose task has a result schema is given no last call past its
+// tool-call limit: every answer it gives is read as its value, and on a route
+// that parses a value from text an answer saying where it stopped would fail as
+// one. It ends where its calls passed the limit, stopped by it.
+#[test]
+fn a_schema_bearing_turn_past_its_tool_call_limit_ends_there_without_a_last_call() {
+    let h = Harness::within(
+        &[
+            tool_call(),
+            tool_call(),
+            text("I read src/lib.rs; the count is still to do."),
+        ],
+        true,
+        Some(oath_runtime::TurnLimits {
+            max_tool_calls: Some(1),
+            ..oath_runtime::TurnLimits::default()
+        }),
+    );
+    let session = h.open();
+    let outcome = h.run(session);
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    assert!(
+        outcome
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("tool calls reached its limit of 1"),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.model_calls, 2, "no last call was made");
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::InferenceOutputRejected(_))),
+        "nothing was read as a value and rejected"
+    );
 }
