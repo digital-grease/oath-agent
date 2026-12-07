@@ -5493,10 +5493,7 @@ where
                         std::process::exit(130);
                     }
                     interrupted = true;
-                    eprintln!(
-                        "oath: cancelling the turn; a question it waits on is withdrawn, and a \
-                         call held for a sign-in is not sent (Ctrl-C again ends the command now)"
-                    );
+                    eprintln!("{}", headless::CANCELLING);
                     cancellation.cancel();
                 }
             }

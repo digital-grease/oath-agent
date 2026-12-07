@@ -33,6 +33,11 @@
 //! waiting. A wait on a process or a child is no person's and is waited
 //! through either way. `--detach` returns once the prompt is recorded.
 //!
+//! A person's Ctrl-C cancels the turn followed, as it does in process: the first sends `session.cancel`
+//! and the command follows the turn to its end, `130`; a turn the request starts after that is cancelled
+//! too; a second ends the command at once. Before it, Ctrl-C ended the command and left the turn running
+//! in the daemon, which the person had meant to stop.
+//!
 //! # In process
 //!
 //! The command's own host ends with it, so a turn that comes to wait is
@@ -48,7 +53,9 @@ use std::sync::Arc;
 
 use oath_core::ids::{SessionId, TurnId};
 use oath_protocol::client::{Client, EventStream};
-use oath_protocol::command::{Request, Response, SessionAttachParams, SessionDetachParams};
+use oath_protocol::command::{
+    Request, Response, SessionAttachParams, SessionCancelParams, SessionDetachParams,
+};
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{ProviderErrorClass, SessionSnapshot, TurnEndingSummary, TurnOutcome};
 use oath_protocol::envelope::EventFrame;
@@ -57,6 +64,11 @@ use oath_protocol::transport::Endpoint;
 use serde_json::{Value, json};
 
 use crate::CliError;
+
+/// What a first Ctrl-C says, in process or through a daemon.
+pub(crate) const CANCELLING: &str = "oath: cancelling the turn; a question it waits on is \
+                                     withdrawn, and a call held for a sign-in is not sent \
+                                     (Ctrl-C again ends the command now)";
 
 /// The turn completed.
 pub(crate) const COMPLETED: u8 = 0;
@@ -538,10 +550,17 @@ pub(crate) async fn watch(watch: Watch) -> Result<(), CliError> {
         following.turn = attached.snapshot.current_turn_id;
     }
 
+    // Made before the request is sent, so an interrupt at any moment after
+    // is kept for the loop to take, never lost between two of its waits.
+    let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| CliError::DaemonStart(format!("could not watch for Ctrl-C: {e}")))?;
     let asking = Arc::clone(&client);
     let request = watch.request;
     let mut answer = tokio::spawn(async move { asking.call(request).await });
     let mut answered = false;
+    // Whether the person has interrupted, and the turn last cancelled for it.
+    let mut interrupted = false;
+    let mut cancelled: Option<TurnId> = None;
     loop {
         if events.missed() > 0 {
             // The live stream dropped frames: the ledger has them.
@@ -551,8 +570,16 @@ pub(crate) async fn watch(watch: Watch) -> Result<(), CliError> {
             let code = ended.code();
             return end(session, &ended, json, code);
         }
+        // A turn the request started after the cancel was sent, the prompt
+        // still on its way, is cancelled too: the daemon's cancel ends only
+        // the turns running or waiting as it arrives.
+        if interrupted && following.turn.is_some() && cancelled != following.turn {
+            cancelled = following.turn;
+            cancel(&client, session).await?;
+        }
         if let Some(waiting) = following.waiting.take()
             && waits_on_person(&waiting)
+            && !interrupted
         {
             // Told once for each wait; with `--no-wait` the command ends on
             // it, the turn left waiting.
@@ -589,6 +616,15 @@ pub(crate) async fn watch(watch: Watch) -> Result<(), CliError> {
                     )));
                 }
             },
+            _ = interrupts.recv() => {
+                if interrupted {
+                    std::process::exit(i32::from(INTERRUPTED));
+                }
+                interrupted = true;
+                eprintln!("{CANCELLING}");
+                cancelled = following.turn;
+                cancel(&client, session).await?;
+            }
             replied = &mut answer, if !answered => {
                 answered = true;
                 match replied {
@@ -631,6 +667,17 @@ pub(crate) async fn watch(watch: Watch) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// Ask the daemon to cancel `session`'s turn, for a person's Ctrl-C.
+async fn cancel(client: &Client, session: SessionId) -> Result<(), CliError> {
+    client
+        .call(Request::SessionCancel(SessionCancelParams {
+            session_id: session,
+            reason: Some("the person interrupted `oath session prompt`".to_owned()),
+        }))
+        .await?;
+    Ok(())
 }
 
 /// What `oath session answer` asks of a daemon.

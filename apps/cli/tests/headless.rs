@@ -401,6 +401,64 @@ fn no_wait_ends_promptly_with_six_and_the_turn_goes_on_once_answered() {
     }
 }
 
+// Through a daemon, as in process, a person's Ctrl-C at `oath session prompt`
+// cancels the turn it follows, withdrawing the question the turn waits on, and
+// the command ends with 130 once the turn has. Before, the command ended and
+// the turn went on in the daemon.
+#[test]
+fn an_interrupt_through_a_daemon_cancels_the_turn_and_withdraws_its_question() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let script = lab.script("exec.json", &[exec(), answer("ran it")]);
+    let (_daemon, socket) = lab.daemon(&script);
+
+    let prompting = Started::new(
+        lab.command(Some(&socket), &["session", "prompt", &session, "run it"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let question = loop {
+        if let Some(asked) = lab.approvals().into_iter().next() {
+            break asked;
+        }
+        assert!(Instant::now() < deadline, "the question was never asked");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let interrupted = Command::new("kill")
+        .args(["-INT", &prompting.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(interrupted.success());
+    let ended = prompting.wait_with_output();
+    assert_eq!(ended.status.code(), Some(130), "{}", said(&ended));
+    assert!(
+        String::from_utf8_lossy(&ended.stderr).contains("cancelling the turn"),
+        "{}",
+        said(&ended)
+    );
+    assert_eq!(
+        lab.outcomes(),
+        [LoopOutcome::Cancelled],
+        "the turn is not left running"
+    );
+    let reader = Database::open(DatabaseConfig::new(lab.path("data/state.db")))
+        .unwrap()
+        .reader()
+        .unwrap();
+    let approval = question.parse().unwrap();
+    assert_eq!(
+        oath_store::repository::approval::get(&reader, approval)
+            .unwrap()
+            .unwrap()
+            .status,
+        oath_core::capability::ApprovalStatus::Cancelled,
+        "withdrawn"
+    );
+}
+
 // In process, a turn that waits on its person ends the command with 6 under
 // `--no-wait`, its `--json` naming the approval; `--detach`, a daemon's, is
 // refused as usage; and no prompt at all, with standard input empty, sends

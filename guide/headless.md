@@ -24,6 +24,12 @@ oath session prompt last "run the tests and fix what fails"
 `--detach` returns as soon as the prompt is recorded and leaves the turn to
 run in the daemon. `oath session show <session>` says later how it went.
 
+Ctrl-C cancels the turn the command follows, as it does with
+`--in-process`: a question the turn waits on is withdrawn, and the command
+ends with `130` once the turn has stopped. A second Ctrl-C ends the command
+at once. To stop watching a turn and leave it running, start it with
+`--detach` instead.
+
 `oath session resume` and `oath session answer` follow the turn they let
 go on in the same way, and end by the same table:
 
