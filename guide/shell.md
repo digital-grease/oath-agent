@@ -162,6 +162,25 @@ on an empty box, a turn running or not, leaves the client; the session goes
 on. Any other key between the two makes the second a first again. Ctrl-Z
 leaves the screen and suspends the client; `fg` brings it back.
 
+## Undoing a turn
+
+`:undo` shows the plan of putting the folder back as it was before the
+latest turn, or before the one named and every later one, and `:restore`
+carries out the plan the shell printed last; `:redo` plans the reverse.
+Undo works on the folder alone: the files the session's agents changed
+there, by a patch, a command, Python or a child's published change set,
+from the restore point taken before each turn. A file you changed since
+is left as you left it, and listed. What a turn did beyond the folder,
+a request it sent, a message, a push, a call to an MCP server or a remote
+agent, undo cannot take back: the plan says "it cannot undo what reached
+beyond the folder" and names each such operation, so you can see what is
+left to put right yourself. Neither undo nor redo runs a turn again:
+they put files back.
+
+Restoring a backup is not undo either: work that was open when the
+backup was taken is not continued by itself after `oath restore`, but
+waits for you ([Data](data.md#backup-and-restore)).
+
 ## Opening a changed file
 
 A `patch` call names the file it changed with its first changed line, as

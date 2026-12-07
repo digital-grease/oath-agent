@@ -3,7 +3,8 @@
 //! through a daemon, as it does in process, saying why; and a credential a
 //! provider echoes in its error, one of a shape the secret gate knows and one
 //! the resolver handed out of no known shape, reaches neither the ledger, the
-//! turn's ending, nor what the command prints.
+//! turn's ending, nor what the command prints; nor does a provider's reasoning,
+//! carried within its turn, reach the store or the daemon's log.
 
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
@@ -457,4 +458,159 @@ fn a_turn_no_deployment_can_serve_ends_failed_at_once_through_a_daemon() {
     let said = String::from_utf8_lossy(&prompted.stderr);
     assert!(said.contains(&ending.detail), "the same words: {said}");
     assert_eq!(*calls.lock().unwrap(), 0, "no call was sent");
+}
+
+/// A loopback Responses API whose first answer reasoned, its reasoning
+/// encrypted as `encrypted`, and read `notes.txt`, and whose every later
+/// answer says `answer`; what it was sent, kept.
+fn reasoning_stub(
+    encrypted: &'static str,
+    answer: &'static str,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&sent);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let kept = Arc::clone(&kept);
+            std::thread::spawn(move || {
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                loop {
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buffer).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let length: usize = text[..split]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if buffer.len() >= split + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let first = {
+                    let mut kept = kept.lock().unwrap();
+                    kept.push(String::from_utf8_lossy(&buffer).into_owned());
+                    kept.len() == 1
+                };
+                let output = if first {
+                    serde_json::json!([
+                        { "type": "reasoning", "id": "rs_daemon", "summary": [],
+                          "encrypted_content": encrypted },
+                        { "type": "function_call", "id": "fc_daemon", "call_id": "call_daemon",
+                          "name": "inspect_file", "arguments": "{\"path\":\"notes.txt\"}",
+                          "status": "completed" }
+                    ])
+                } else {
+                    serde_json::json!([{ "type": "message", "role": "assistant",
+                        "content": [{ "type": "output_text", "text": answer }] }])
+                };
+                let payload = serde_json::json!({
+                    "id": "resp_daemon", "object": "response", "status": "completed",
+                    "output": output,
+                    "usage": { "input_tokens": 10, "output_tokens": 20 }
+                })
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            });
+        }
+    });
+    (endpoint, sent)
+}
+
+// Through a daemon logging at its most verbose, a turn's reasoning is carried
+// to the turn's next call and kept in no file: not the store, its artifacts,
+// the daemon's log, nor what the command prints.
+#[test]
+fn a_turns_reasoning_reaches_neither_the_store_nor_the_daemons_log() {
+    const ENCRYPTED: &str = "ENC-DAEMON-3e8a51c7";
+    let lab = Lab::routed();
+    let (endpoint, sent) = reasoning_stub(ENCRYPTED, "read it");
+    std::fs::write(
+        lab.path("config/oath/models.toml"),
+        format!(
+            "schema_version = 1\n[models.gpt]\nfamily = \"gpt\"\nversion = \"5\"\n\
+             context_limit = 100000\noutput_limit = 4096\ntools = true\n\
+             reasoning = [\"OFF\", \"LOW\", \"MEDIUM\", \"HIGH\"]\n\
+             [deployments.stub]\nmodel = \"gpt\"\nprovider = \"openai\"\n\
+             provider_model = \"gpt-test\"\nendpoint = \"{endpoint}\"\ncredential = \"stub\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        lab.path("config/oath/credentials.toml"),
+        format!(
+            "schema_version = 1\n[credentials.stub]\ndeployment = \"stub\"\n\
+             environment = \"{VARIABLE}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        lab.path("config/oath/config.toml"),
+        "schema_version = 1\n[turn]\nreasoning = \"medium\"\n",
+    )
+    .unwrap();
+    std::fs::write(lab.path("ws/notes.txt"), "one\n").unwrap();
+    let daemon = Started::new(
+        lab.command()
+            .env("OATH_LOG", "trace")
+            .args(["daemon", "run", "--workspace"])
+            .arg(lab.path("ws"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    until("the daemon serves", || {
+        std::os::unix::net::UnixStream::connect(lab.socket()).is_ok()
+    });
+    let session = lab.session();
+    let (prompted, finished) = lab.oath_within(
+        &["session", "prompt", &session, "read notes.txt"],
+        Duration::from_secs(60),
+    );
+    assert!(finished, "{}", String::from_utf8_lossy(&prompted.stderr));
+    let calls = sent.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls[0].contains("reasoning.encrypted_content"),
+        "the first call asks for its reasoning back"
+    );
+    assert!(
+        calls[1].contains(ENCRYPTED),
+        "the call after it carries it back"
+    );
+    drop(daemon);
+    let log = std::fs::read(lab.path("state/oath/log/daemon.log")).unwrap_or_default();
+    assert!(
+        String::from_utf8_lossy(&log).contains("TRACE")
+            || String::from_utf8_lossy(&log).contains("DEBUG"),
+        "the daemon logged at its most verbose"
+    );
+    assert!(
+        String::from_utf8_lossy(&lab.stored_bytes()).contains("read it"),
+        "the store keeps the turn's answer"
+    );
+    holds_none("the store", &lab.stored_bytes(), &[ENCRYPTED]);
+    holds_none("the daemon's log", &log, &[ENCRYPTED]);
+    holds_none("standard output", &prompted.stdout, &[ENCRYPTED]);
+    holds_none("standard error", &prompted.stderr, &[ENCRYPTED]);
 }

@@ -145,7 +145,11 @@ call's result, so the model carries on from where it was rather than
 reasoning again from the start, and on the Messages API the turn's results
 then go as the API's own tool results rather than as text. It is kept in
 memory for the turn alone, never written to disk, and sent only to the
-deployment that gave it. Anthropic binds thinking to everything before it,
+deployment that gave it. So it does not outlive what holds it: a turn the
+daemon continues after a restart, a call that falls back to another
+deployment, and every new turn start their reasoning again from the
+session's own record, which keeps the turn's messages, calls and results
+but never the provider's reasoning. Anthropic binds thinking to everything before it,
 so where something before it changed during the turn, a task's state
 among them, oath asks Anthropic to drop that thinking rather than refuse
 the call; `:verbose` shows each call's count of what was carried and what

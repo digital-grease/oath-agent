@@ -644,3 +644,151 @@ async fn live_the_suite_concludes_on_a_chatgpt_plan() {
         report.checks
     );
 }
+
+/// A loopback plan route at `path`, streaming each request's reply as the
+/// plan route does, one `response.completed` event of the next of
+/// `answers`, the last again once they run out, and keeping what it was
+/// sent.
+async fn streaming(
+    path: &str,
+    answers: Vec<serde_json::Value>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}{path}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let answers = Arc::new(Mutex::new(std::collections::VecDeque::from(answers)));
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            let answer = {
+                let mut answers = answers.lock().unwrap();
+                if answers.len() > 1 {
+                    answers.pop_front().unwrap()
+                } else {
+                    answers.front().cloned().unwrap()
+                }
+            };
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(str::to_owned)
+                            })
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let event = json!({ "type": "response.completed", "response": answer });
+                let body = format!("event: response.completed\ndata: {event}\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (url, seen)
+}
+
+const REASONING_MODEL: &str = "schema_version = 1\n[models.gpt]\nfamily = \"gpt\"\nversion = \"1\"\n\
+                               context_limit = 128000\noutput_limit = 4096\ntools = true\n\
+                               reasoning = [\"OFF\", \"LOW\", \"MEDIUM\", \"HIGH\"]\n";
+
+// On the plan route, as on the Responses API, an answer's reasoning is carried
+// to the turn's next call and kept nowhere: the call after it sends it back,
+// verbatim, and no file the host writes, its store, its artifacts or the folder
+// that holds its accounts, holds it.
+#[tokio::test]
+async fn a_plans_reasoning_is_carried_within_its_turn_and_kept_in_no_file() {
+    let lab = Lab::new();
+    lab.sign_in();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\n").unwrap();
+    let reasoned = json!({
+        "id": "resp_plan_1", "object": "response", "status": "completed",
+        "output": [
+            { "type": "reasoning", "id": "rs_plan_1", "summary": [],
+              "encrypted_content": "ENC-PLAN-9c4e" },
+            { "type": "function_call", "id": "fc_plan_1", "call_id": "call_plan_1",
+              "name": "inspect_file", "namespace": oath_inference::openai::PLAN_NAMESPACE,
+              "arguments": "{\"path\":\"notes.txt\"}" }
+        ],
+        "usage": { "input_tokens": 10, "output_tokens": 20 }
+    });
+    let (url, seen) = streaming("/v1/responses", vec![reasoned, answered("read it")]).await;
+    lab.files(
+        &format!("{REASONING_MODEL}{}", plan_deployment(&url, "")),
+        PLAN_BINDING,
+    );
+    let rt = lab
+        .try_runtime(
+            lab.config(&url)
+                .with_accounts(lab.accounts.clone())
+                .with_reasoning(oath_core::inference::ReasoningIntensity::Medium),
+        )
+        .unwrap();
+    let outcome = turn(&rt, "read notes.txt").await;
+    assert_eq!(
+        outcome.assistant_message.as_deref(),
+        Some("read it"),
+        "{:?}",
+        outcome.failure
+    );
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent[0].contains("reasoning.encrypted_content"),
+        "the first call asks for its reasoning back"
+    );
+    assert!(
+        sent[1].contains("ENC-PLAN-9c4e"),
+        "the call after it carries it back"
+    );
+    drop(rt);
+    assert!(
+        any_file_holds(lab.dir.path(), b"read it").is_some(),
+        "the scan reads what the host keeps"
+    );
+    assert_eq!(
+        any_file_holds(lab.dir.path(), b"ENC-PLAN-9c4e"),
+        None,
+        "the plan's reasoning was written"
+    );
+}
+
+/// The first file under `dir` holding `needle`, if any.
+fn any_file_holds(dir: &std::path::Path, needle: &[u8]) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            if let Some(found) = any_file_holds(&path, needle) {
+                return Some(found);
+            }
+        } else if std::fs::read(&path)
+            .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+        {
+            return Some(path);
+        }
+    }
+    None
+}

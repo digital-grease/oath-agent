@@ -3086,6 +3086,87 @@ async fn a_turns_later_calls_carry_its_answers_reasoning_and_nothing_stores_it()
     }
 }
 
+// An evaluation export of a session whose turn carried reasoning holds none of
+// it. The trace bundle a person may export from the session, saved, reopened
+// and read through at the fullest visibility, names the turn's calls and holds
+// no reasoning, and no file the export directory keeps does.
+#[tokio::test]
+async fn an_evaluation_export_of_a_session_that_reasoned_holds_none_of_its_reasoning() {
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\ntwo\n").unwrap();
+    let (url, _seen) = loopback_server(
+        "/v1/responses",
+        vec![
+            (
+                200,
+                responses_reasoned_call("c1", "ENC-EXPORT-5b1d", "notes.txt"),
+            ),
+            (200, responses_answer("read once")),
+        ],
+    )
+    .await;
+    reasoning_openai(&lab, &[("gpt", &url)]);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    let outcome = rt
+        .prompt(session, "read notes.txt", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.assistant_message.as_deref(), Some("read once"));
+    assert_eq!(carried_counts(&lab), [None, Some((1, 0))], "it carried");
+    let task = rt.snapshot(session).await.unwrap().task.unwrap().id;
+    drop(rt);
+
+    let store = oath_runtime::eval::ReadOnlyStore::new(
+        Arc::clone(&lab.db),
+        oath_store::SqliteEventStore::from_writer(&lab.writer),
+        Arc::clone(&lab.artifacts),
+    );
+    let access = oath_telemetry::trace::TraceAccess::new(oath_core::principal::LOCAL_USER)
+        .at(oath_telemetry::redaction::TraceVisibility::Full);
+    let records = store.load(session, task).unwrap();
+    let projected =
+        oath_telemetry::trace::project(&records, &access, oath_core::time::Clock::now(&*lab.clock))
+            .expect("discoverable");
+    let exported = crate::scratch::tempdir().unwrap();
+    let exports = oath_runtime::eval::ExportDirectory::open(
+        exported.path(),
+        oath_runtime::eval::ExportPurpose::UserRequested,
+    )
+    .unwrap();
+    let saved = exports
+        .save_bundle(&projected, &oath_runtime::eval::Placement::Search)
+        .unwrap();
+    let opened = exports.open_bundle(&store, &access, &saved.id).unwrap();
+    assert!(
+        !opened.activity.tool_calls.is_empty(),
+        "the bundle names the turn's call"
+    );
+    let mut read = serde_json::to_vec(&opened).unwrap();
+    for handle in opened.content_handles() {
+        if let Ok(content) = exports.read_content(&store, &access, &saved.id, handle) {
+            read.extend_from_slice(&content);
+        }
+    }
+    assert!(
+        read.windows(b"read once".len()).any(|w| w == b"read once"),
+        "what the export reads through holds the turn's answer"
+    );
+    assert!(
+        !read
+            .windows(b"ENC-EXPORT-5b1d".len())
+            .any(|w| w == b"ENC-EXPORT-5b1d"),
+        "the export read the turn's reasoning"
+    );
+    assert!(any_file_holds(exported.path(), saved.id.as_str().as_bytes()).is_some());
+    assert_eq!(
+        any_file_holds(exported.path(), b"ENC-EXPORT-5b1d"),
+        None,
+        "an exported file holds the turn's reasoning"
+    );
+    assert_eq!(any_file_holds(lab.dir.path(), b"ENC-EXPORT-5b1d"), None);
+}
+
 /// A Messages API answer that thought, its thinking signed `signature`, and
 /// called `inspect.file` on `path`, as `id`.
 fn messages_thought_call(id: &str, signature: &str, path: &str) -> serde_json::Value {
