@@ -781,7 +781,10 @@ def needs(block):
 # itself waits on the gate; CI can be called by it; its conformance step runs
 # the self-test and the checks, and the full check where docs/ is present, and
 # no step or job of CI is let fail without failing the run; and `just
-# conformance` runs what CI runs.
+# conformance` runs what CI runs. And, since CI cannot run the checks against
+# docs/, the release checks the maintainer's attestation that the full check
+# passed on its tree, and nothing is built before that check; CI and `just
+# check` run its self-test.
 CONFORMANCE_STEP = (
     'python3 scripts/check_public_conformance.py --self-test',
     'python3 scripts/check_public_conformance.py',
@@ -803,6 +806,8 @@ CONFORMANCE_RECIPE = (
     'echo "docs/ is not in this checkout; the checks against it did not run"',
     'fi',
 )
+ATTESTATION_VERIFY = 'python3 scripts/attest_conformance.py --verify'
+ATTESTATION_SELF_TEST = 'python3 scripts/attest_conformance.py --self-test'
 
 
 @check('release gate',
@@ -810,7 +815,11 @@ CONFORMANCE_RECIPE = (
        ('.github/workflows/ci.yml', '      - name: Lint\n', '      - name: Lint\n        continue-on-error: true\n'),
        ('.github/workflows/ci.yml', CONFORMANCE_STEP[0], 'true'),
        ('justfile', CONFORMANCE_RECIPE[2] + '\n', 'true\n'),
-       ('justfile', 'citations conformance test', 'citations test'))
+       ('justfile', 'citations conformance attestation-check test', 'citations attestation-check test'),
+       ('.github/workflows/release.yml', 'needs: [version, gate, attested]', 'needs: [version, gate]'),
+       ('.github/workflows/release.yml', '        run: ' + ATTESTATION_VERIFY + '\n', '        run: true\n'),
+       ('.github/workflows/ci.yml', '        run: ' + ATTESTATION_SELF_TEST + '\n', '        run: true\n'),
+       ('justfile', 'conformance attestation-check test', 'conformance test'))
 def release_gate(t, problems, ok):
     before = len(problems)
     release = workflow_jobs(t.text('.github/workflows/release.yml'))
@@ -840,9 +849,28 @@ def release_gate(t, problems, ok):
     checks = re.search(r'^check: (.*)$', just, re.M)
     if not checks or 'conformance' not in checks.group(1).split():
         problems.append("release gate: `just check` does not run `conformance`")
+    attesting = [name for name, block in release.items()
+                 if re.search(r'^        run: ' + re.escape(ATTESTATION_VERIFY) + r'\s*$', block, re.M)]
+    if len(attesting) != 1:
+        problems.append(f"release gate: {len(attesting)} jobs of release.yml check the conformance "
+                        f"attestation, not one")
+    else:
+        for name, block in release.items():
+            if name in (attesting[0], 'version') + tuple(gates[:1]):
+                continue
+            if attesting[0] not in needs(block):
+                problems.append(f"release gate: release.yml's {name} does not wait on {attesting[0]}, "
+                                f"the attestation's check")
+    if not re.search(r'^        run: ' + re.escape(ATTESTATION_SELF_TEST) + r'\s*$', ci, re.M):
+        problems.append("release gate: ci.yml does not run the attestation's self-test")
+    self_test = re.search(r'^attestation-check:\n((?:    .*\n)+)', just, re.M)
+    if (not self_test or [l.strip() for l in self_test.group(1).splitlines()] != [ATTESTATION_SELF_TEST]
+            or not checks or 'attestation-check' not in checks.group(1).split()):
+        problems.append("release gate: `just check` does not run the attestation's self-test")
     if len(problems) == before:
         ok(f"{'release gate':18} a release builds nothing before the CI gate, which runs the "
-           f"conformance checks and lets nothing fail unseen")
+           f"conformance checks and lets nothing fail unseen, and the maintainer's attestation that "
+           f"the full run passed on its tree")
 
 
 # ── Running them ─────────────────────────────────────────────────────────────

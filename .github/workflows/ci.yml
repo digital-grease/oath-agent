@@ -108,6 +108,14 @@ jobs:
             echo "Against docs/: NOT RUN, docs/ is absent from this checkout." >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # A release requires the maintainer's record that the full conformance run
+      # passed on its tree (scripts/attest_conformance.py --verify, in
+      # release.yml). Here, every way that check must refuse, each in a
+      # repository of its own; the record itself is checked only at a release,
+      # since main moves past it between releases.
+      - name: Conformance attestation
+        run: python3 scripts/attest_conformance.py --self-test
+
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 

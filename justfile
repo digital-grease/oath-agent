@@ -7,7 +7,7 @@
 default: check
 
 # Everything CI runs, in the order CI runs it.
-check: fmt-check lint deps public-suffix-check model-catalog notices citations conformance test schema-check doc
+check: fmt-check lint deps public-suffix-check model-catalog notices citations conformance attestation-check test schema-check doc
 
 # Build every crate.
 build:
@@ -82,6 +82,18 @@ conformance:
         python3 scripts/check_public_conformance.py
         echo "docs/ is not in this checkout; the checks against it did not run"
     fi
+
+# A release requires a record that the full conformance run passed on its
+# tree, which the design suite in docs/ must be present to make: run this on
+# the commit to release, with docs/ a repository of its own and nothing in
+# it uncommitted, then commit `attestations/conformance.toml` alone and tag
+# that commit (scripts/attest_conformance.py).
+attest:
+    python3 scripts/attest_conformance.py --write
+
+# Every way a release's check of that record must refuse.
+attestation-check:
+    python3 scripts/attest_conformance.py --self-test
 
 # Fail if the vendored public suffix list is not what its record says
 # (`crates/core/src/public_suffix/`). Offline.

@@ -57,9 +57,24 @@ jobs:
     needs: version
     uses: ./.github/workflows/ci.yml
 
+  # The full conformance run checks the code against the design suite,
+  # which this repository never holds, so it cannot run here: the
+  # maintainer runs it on the commit to be released (`just attest`), and
+  # commits the record it writes, alone. The record names the tree it
+  # checked, this commit's with the record taken out, so any change after
+  # it is refused here (scripts/attest_conformance.py).
+  attested:
+    name: the conformance run is attested for this tree
+    needs: [version, gate]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check the conformance attestation
+        run: python3 scripts/attest_conformance.py --verify
+
   build:
     name: build and publish
-    needs: [version, gate]
+    needs: [version, gate, attested]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
