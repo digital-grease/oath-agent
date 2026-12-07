@@ -51,8 +51,8 @@ use oath_telemetry::eval::{
     Dependency, DependencyClosure, DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId,
     EvalRunRecord, EvidenceRef, FILE_READ_TOOL, Fixture, HELD_OUT_READ_CAPABILITY, HardGate,
     HardGateResult, HarnessVariant, JudgeRequest, ModelFixture, ModelIdentity, Oracle,
-    OracleResult, RecordRef, RunIntent, RunMode, Subsystem, SubsystemReport, SubsystemState,
-    Timing, Verdict, answer_match_text, workspace_path,
+    OracleResult, RecordRef, RunIntent, RunMode, SEARCH_TOOL, Subsystem, SubsystemReport,
+    SubsystemState, Timing, Verdict, answer_match_text, workspace_path,
 };
 use oath_telemetry::trace::{
     Evidence, SourceRecords, TraceAccess, TraceBundle, Unavailability, project,
@@ -1754,9 +1754,9 @@ fn last_answer(store: &ReadOnlyStore, records: &SourceRecords) -> Result<Answer,
     })
 }
 
-/// The key each of `case`'s critical items aligns on, and, for a read item,
-/// the reads of this run that showed what it names, by what each showed
-/// rather than how its call was written. A tool result is keyed by its
+/// The key each of `case`'s critical items aligns on, and, for an item tool
+/// results show, the reads and searches of this run that showed what it names,
+/// by what each showed rather than how its call was written. A tool result is keyed by its
 /// arguments' canonical form, as the run's calls are fingerprinted, so the same
 /// document written another way is the same call.
 ///
@@ -1772,7 +1772,7 @@ fn critical_keys(
     let reads = if case
         .critical_context
         .iter()
-        .any(|c| matches!(c, CriticalContext::FileRead { .. }))
+        .any(CriticalContext::is_shown_by_tools)
     {
         reads_of(store, records)?
     } else {
@@ -1801,11 +1801,36 @@ fn critical_keys(
                     };
                     let mut satisfied_by: Vec<String> = Vec::new();
                     for read in &reads {
+                        let Shown::Read(shown) = &read.shown else {
+                            continue;
+                        };
                         let showed = read.path.as_deref() == Some(path.as_str())
                             && range.map_or_else(
-                                || read.shown.whole(),
-                                |(first, last)| read.shown.covers(first, last),
+                                || shown.whole(),
+                                |(first, last)| shown.covers(first, last),
                             );
+                        if showed && !satisfied_by.contains(&read.key) {
+                            satisfied_by.push(read.key.clone());
+                        }
+                    }
+                    (key, satisfied_by)
+                }
+                CriticalContext::LinesShown {
+                    path,
+                    first_line,
+                    last_line,
+                } => {
+                    let path = workspace_path(path).unwrap_or_else(|| path.clone());
+                    let key = format!("lines-shown:{path}:{first_line}-{last_line}");
+                    let mut satisfied_by: Vec<String> = Vec::new();
+                    for read in &reads {
+                        let showed = match &read.shown {
+                            Shown::Read(shown) => {
+                                read.path.as_deref() == Some(path.as_str())
+                                    && shown.covers(*first_line, *last_line)
+                            }
+                            Shown::Search(shown) => shown.covers(&path, *first_line, *last_line),
+                        };
                         if showed && !satisfied_by.contains(&read.key) {
                             satisfied_by.push(read.key.clone());
                         }
@@ -1822,18 +1847,26 @@ fn critical_keys(
         .collect())
 }
 
-/// A read the run completed: the key its result aligns on, the
-/// workspace-relative path its call named and what its result showed.
+/// A read or search the run completed: the key its result aligns on, the
+/// workspace-relative path a read's call named and what its result showed.
 struct CompletedRead {
     key: String,
     path: Option<String>,
-    shown: crate::tools::ReadShown,
+    shown: Shown,
 }
 
-/// Every read by [`FILE_READ_TOOL`] the run completed, in the order they
-/// completed, each with what its result showed the model as the tool wrote
-/// it. A read whose result cannot be read back, gone or cut after it was
-/// written, showed nothing this can credit.
+/// What a completed read or search showed the model.
+enum Shown {
+    /// A read's lines, of the file its call named.
+    Read(crate::tools::ReadShown),
+    /// A search's hits, each naming its file.
+    Search(crate::tools::SearchShown),
+}
+
+/// Every read by [`FILE_READ_TOOL`] and search by [`SEARCH_TOOL`] the run
+/// completed, in the order they completed, each with what its result showed
+/// the model as the tool wrote it. One whose result cannot be read back, gone
+/// or cut after it was written, showed nothing this can credit.
 ///
 /// # Errors
 ///
@@ -1842,8 +1875,10 @@ fn reads_of(
     store: &ReadOnlyStore,
     records: &SourceRecords,
 ) -> Result<Vec<CompletedRead>, EvalError> {
-    let mut asked: std::collections::HashMap<oath_core::ids::OperationId, Option<String>> =
-        std::collections::HashMap::new();
+    let mut asked: std::collections::HashMap<
+        oath_core::ids::OperationId,
+        (&'static str, Option<String>),
+    > = std::collections::HashMap::new();
     let mut out = Vec::new();
     for envelope in &records.events {
         match &envelope.payload {
@@ -1851,24 +1886,32 @@ fn reads_of(
                 let path = text_of(store, &requested.arguments)?
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
                     .and_then(|arguments| arguments.get("path")?.as_str().and_then(workspace_path));
-                asked.insert(requested.operation_id, path);
+                asked.insert(requested.operation_id, (FILE_READ_TOOL, path));
+            }
+            DomainEvent::ToolCallRequested(requested) if requested.tool_name == SEARCH_TOOL => {
+                asked.insert(requested.operation_id, (SEARCH_TOOL, None));
             }
             DomainEvent::OperationCompleted(completed) => {
-                let Some(path) = asked.remove(&completed.operation_id) else {
+                let Some((tool, path)) = asked.remove(&completed.operation_id) else {
                     continue;
                 };
                 let Some(fingerprint) = records.argument_fingerprints.get(&completed.operation_id)
                 else {
                     continue;
                 };
-                let Some(shown) = text_of(store, &completed.observation)?
-                    .as_deref()
-                    .and_then(crate::tools::read_shown)
-                else {
+                let Some(text) = text_of(store, &completed.observation)? else {
+                    continue;
+                };
+                let shown = if tool == FILE_READ_TOOL {
+                    crate::tools::read_shown(&text).map(Shown::Read)
+                } else {
+                    crate::tools::search_shown(&text).map(Shown::Search)
+                };
+                let Some(shown) = shown else {
                     continue;
                 };
                 out.push(CompletedRead {
-                    key: tool_result_key(FILE_READ_TOOL, fingerprint),
+                    key: tool_result_key(tool, fingerprint),
                     path,
                     shown,
                 });

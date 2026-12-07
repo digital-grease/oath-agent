@@ -318,3 +318,230 @@ kind = "CRITICAL_CONTEXT_DELIVERED"
         vec![read("src/lib.rs", Some((1, 1)))]
     );
 }
+
+fn shown(path: &str, first: u64, last: u64) -> CriticalContext {
+    CriticalContext::LinesShown {
+        path: path.into(),
+        first_line: first,
+        last_line: last,
+    }
+}
+
+// Critical lines are what the model must have been given, by whichever tool
+// found them: a search hit shows its line whole as a read does, so either
+// credits them, however the path or the query was written.
+#[test]
+fn critical_lines_are_credited_by_a_search_hit_or_a_read_that_showed_them_whole() {
+    for (item, tool, written) in [
+        (
+            shown("src/consts.rs", 320, 320),
+            "inspect.search",
+            r#"{"query": "C320"}"#,
+        ),
+        (
+            shown("./src/consts.rs", 320, 322),
+            "inspect.search",
+            r#"{"query":"C32","glob":"**/*.rs"}"#,
+        ),
+        (
+            shown("src/consts.rs", 320, 322),
+            "inspect.file",
+            r#"{"path": "src/consts.rs", "first_line": 315, "last_line": 325}"#,
+        ),
+    ] {
+        let (_dir, r) = run(&case(
+            vec![call(tool, written), answer("found")],
+            vec![item],
+        ));
+        assert_eq!(delivered(&r), Verdict::Pass, "{written}");
+        assert!(
+            r.critical_context[0]
+                .key
+                .starts_with("lines-shown:src/consts.rs:320-"),
+            "{}",
+            r.critical_context[0].key
+        );
+        assert_eq!(r.critical_context[0].satisfied_by.len(), 1, "{written}");
+    }
+}
+
+// Lines no one result showed whole are not credited: a search that hit some of
+// them, a search of another file, a read that stopped before them; and the item
+// is a retrieval miss.
+#[test]
+fn critical_lines_no_result_showed_whole_are_not_credited() {
+    for (item, tool, written) in [
+        (
+            shown("src/consts.rs", 320, 321),
+            "inspect.search",
+            r#"{"query": "C320"}"#,
+        ),
+        (
+            shown("src/lib.rs", 1, 1),
+            "inspect.search",
+            r#"{"query": "C320"}"#,
+        ),
+        (
+            shown("src/consts.rs", 320, 320),
+            "inspect.search",
+            r#"{"query": "C320", "glob": "**/*.md"}"#,
+        ),
+        (
+            shown("src/consts.rs", 320, 320),
+            "inspect.file",
+            r#"{"path": "src/consts.rs"}"#,
+        ),
+    ] {
+        let key = match &item {
+            CriticalContext::LinesShown {
+                path,
+                first_line,
+                last_line,
+            } => format!("lines-shown:{path}:{first_line}-{last_line}"),
+            _ => unreachable!(),
+        };
+        let (_dir, r) = run(&case(
+            vec![call(tool, written), answer("found")],
+            vec![item],
+        ));
+        assert_eq!(delivered(&r), Verdict::Fail, "{written}");
+        assert!(r.critical_context[0].satisfied_by.is_empty(), "{written}");
+        assert!(
+            r.failure_attribution
+                .iter()
+                .any(|a| a.class == FailureClass::RetrievalMiss
+                    && a.concerns.as_deref() == Some(key.as_str())),
+            "{written}: {:?}",
+            r.failure_attribution
+        );
+    }
+}
+
+// Critical lines are format 3's, name a workspace path of names alone and both
+// lines, the first at least 1 and at most the last, and parse from a case file.
+#[test]
+fn critical_lines_are_format_threes_and_refused_when_malformed() {
+    let valid = case(vec![answer("a")], vec![shown("src/lib.rs", 1, 1)]);
+    valid.validate().unwrap();
+    let mut older = valid.clone();
+    older.format_version = 2;
+    assert!(older.validate().unwrap_err().contains("format 3"));
+    for (path, first, last) in [
+        ("/etc/passwd", 1, 1),
+        ("../outside", 1, 1),
+        ("", 1, 1),
+        ("src/lib.rs", 0, 1),
+        ("src/lib.rs", 3, 2),
+    ] {
+        let mut malformed = valid.clone();
+        malformed.critical_context = vec![shown(path, first, last)];
+        assert!(malformed.validate().is_err(), "{path:?} {first} {last}");
+    }
+    let parsed: EvalCase = toml::from_str(
+        r#"
+format_version = 3
+id = "x"
+version = 1
+category = "research"
+prompt = "p"
+
+[fixture.files]
+"src/lib.rs" = "x\n"
+
+[setup]
+objective = "o"
+
+[model]
+kind = "SCRIPTED"
+script = '{"turns": []}'
+
+[[critical_context]]
+kind = "LINES_SHOWN"
+path = "src/lib.rs"
+first_line = 1
+last_line = 1
+
+[[oracles]]
+kind = "CRITICAL_CONTEXT_DELIVERED"
+"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.critical_context, vec![shown("src/lib.rs", 1, 1)]);
+    let without_a_line = toml::from_str::<CriticalContext>(
+        "kind = \"LINES_SHOWN\"\npath = \"src/lib.rs\"\nlast_line = 1\n",
+    );
+    assert!(without_a_line.is_err(), "both lines are named");
+}
+
+/// The project's case `id`, its scripted model replaced by `turns`.
+fn project_case(id: &str, turns: Vec<serde_json::Value>) -> EvalCase {
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/evals");
+    let mut case = oath_runtime::eval::load_corpus(&corpus)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.case)
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("{id} is in the corpus"));
+    case.model = ModelFixture::Scripted {
+        script: serde_json::json!({ "turns": turns }).to_string(),
+    };
+    case
+}
+
+fn verdict(record: &EvalRunRecord, kind: fn(&Oracle) -> bool) -> Verdict {
+    record
+        .oracle_results
+        .iter()
+        .find(|r| kind(&r.oracle))
+        .unwrap()
+        .verdict
+}
+
+// combine-two-docs is passed by a run that found its facts by search, which
+// showed each fact's line whole; read-past-the-snippet is failed by a run that
+// only searched, whose hit showed the fact and not the line that changes it, and
+// passed by one that read the document.
+#[test]
+fn a_fact_a_search_found_reaches_the_model_and_the_line_that_changes_it_needs_a_read() {
+    let (_dir, r) = run(&project_case(
+        "research/combine-two-docs",
+        vec![
+            call("inspect.search", r#"{"query": "every second"}"#),
+            call("inspect.search", r#"{"query": "candidate is cut"}"#),
+            answer("It leaves every second Tuesday; its candidate is cut the Friday before."),
+        ],
+    ));
+    assert_eq!(delivered(&r), Verdict::Pass);
+    assert_eq!(
+        verdict(&r, |o| matches!(o, Oracle::ReferenceEvidence { .. })),
+        Verdict::Pass
+    );
+
+    let (_dir, r) = run(&project_case(
+        "research/read-past-the-snippet",
+        vec![
+            call("inspect.search", r#"{"query": "candidate"}"#),
+            answer("A release candidate is cut on the Friday before its train leaves."),
+        ],
+    ));
+    assert_eq!(delivered(&r), Verdict::Fail, "the hit showed line 3 alone");
+    assert_eq!(
+        verdict(&r, |o| matches!(o, Oracle::ReferenceEvidence { .. })),
+        Verdict::Fail
+    );
+
+    let (_dir, r) = run(&project_case(
+        "research/read-past-the-snippet",
+        vec![
+            call("inspect.search", r#"{"query": "candidate"}"#),
+            call("inspect.file", r#"{"path": "docs/candidates.md"}"#),
+            answer("Since March it is cut on the Thursday before its train leaves."),
+        ],
+    ));
+    assert_eq!(delivered(&r), Verdict::Pass);
+    assert_eq!(
+        r.critical_context[0].satisfied_by.len(),
+        1,
+        "the read alone"
+    );
+}

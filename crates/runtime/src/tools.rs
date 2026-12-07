@@ -2159,25 +2159,8 @@ impl ToolCatalog {
                     .filesystem
                     .search_authorized(authorization, &request)
                     .await?;
-                let mut rendered = format!(
-                    "{} hit(s) across {} file(s){}\n",
-                    results.hits.len(),
-                    results.files_searched,
-                    if results.truncated { ", truncated" } else { "" }
-                );
-                for hit in &results.hits {
-                    rendered.push_str(&format!("{}:{}: {}\n", hit.path, hit.line_number, hit.text));
-                }
-                if results.secret_paths_left_out > 0 {
-                    rendered.push_str(&format!(
-                        "{} secret-looking file(s) left out, their names and content: reading one \
-                         asks a person (workspace.secret_path_read); name one to inspect.file to \
-                         be asked\n",
-                        results.secret_paths_left_out
-                    ));
-                }
                 let sources = results.files.clone();
-                Ok(Success::text(rendered)
+                Ok(Success::text(search_observation(&results))
                     .with_value(&results)
                     .with_sources(sources))
             }
@@ -3465,6 +3448,109 @@ pub(crate) fn read_shown(observation: &str) -> Option<ReadShown> {
     })
 }
 
+/// What follows the count of secret-looking files a search left out.
+const SECRET_PATHS_LEFT_OUT: &str = " secret-looking file(s) left out, their names and content: \
+     reading one asks a person (workspace.secret_path_read); name one to inspect.file to be asked";
+
+/// What `inspect.search` tells the model of `results`: a line counting the hits
+/// and the files searched, one row a hit, `path:line: text`, the whole line as
+/// the file holds it, and how many secret-looking files it left out.
+/// [`search_shown`] reads it back.
+fn search_observation(results: &oath_execution::capability::filesystem::SearchResults) -> String {
+    let mut out = format!(
+        "{} hit(s) across {} file(s){}\n",
+        results.hits.len(),
+        results.files_searched,
+        if results.truncated { ", truncated" } else { "" }
+    );
+    for hit in &results.hits {
+        out.push_str(&format!("{}:{}: {}\n", hit.path, hit.line_number, hit.text));
+    }
+    if results.secret_paths_left_out > 0 {
+        out.push_str(&format!(
+            "{}{SECRET_PATHS_LEFT_OUT}\n",
+            results.secret_paths_left_out
+        ));
+    }
+    out
+}
+
+/// The lines a search's text showed the model, each a row naming its file and
+/// line and holding the whole line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SearchShown {
+    /// Each hit's row, `path:line: text`, as the tool wrote it.
+    rows: Vec<String>,
+}
+
+impl SearchShown {
+    /// Whether line `line` of `path`, a workspace path as the search names it,
+    /// was shown whole.
+    #[must_use]
+    pub(crate) fn shows(&self, path: &str, line: u64) -> bool {
+        let prefix = format!("{path}:{line}: ");
+        self.rows.iter().any(|row| row.starts_with(&prefix))
+    }
+
+    /// Whether every line of `path` from `first` to `last` was shown whole,
+    /// each by its own row.
+    #[must_use]
+    pub(crate) fn covers(&self, path: &str, first: u64, last: u64) -> bool {
+        first <= last
+            && usize::try_from(last - first).is_ok_and(|span| span < self.rows.len())
+            && (first..=last).all(|line| self.shows(path, line))
+    }
+}
+
+/// What `observation`, a search's text as [`search_observation`] writes it,
+/// showed: `None` for text it did not write, or that was cut after it was,
+/// which credits nothing. Every row the count names must be there, each ended
+/// by its newline, so a text cut inside a row shows none of them.
+#[must_use]
+pub(crate) fn search_shown(observation: &str) -> Option<SearchShown> {
+    let parts: Vec<&str> = observation.split('\n').collect();
+    let (count, rest) = parts.first()?.split_once(" hit(s) across ")?;
+    let count: usize = count.parse().ok()?;
+    let (files, after) = rest.split_once(" file(s)")?;
+    files.parse::<u64>().ok()?;
+    if !(after.is_empty() || after == ", truncated") {
+        return None;
+    }
+    // The header and every row ended with a newline: the part after the last
+    // row is there, even if empty.
+    if parts.len() < count.checked_add(2)? {
+        return None;
+    }
+    let rows = &parts[1..=count];
+    if !rows.iter().all(|row| is_hit_row(row)) {
+        return None;
+    }
+    let mut tail = parts[count + 1..].iter().peekable();
+    if tail.peek().is_some_and(|row| {
+        row.strip_suffix(SECRET_PATHS_LEFT_OUT)
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+    }) {
+        tail.next();
+    }
+    // Nothing follows but the text's last newline and the host's own notes,
+    // each a line in brackets, as for a read.
+    if !tail.all(|row| row.is_empty() || (row.starts_with('[') && row.ends_with(']'))) {
+        return None;
+    }
+    Some(SearchShown {
+        rows: rows.iter().map(|row| (*row).to_owned()).collect(),
+    })
+}
+
+/// Whether `row` has a hit's shape: a path, a colon, a line number and `: `.
+fn is_hit_row(row: &str) -> bool {
+    row.match_indices(':').any(|(at, _)| {
+        let after = &row[at + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        at > 0 && digits > 0 && after[digits..].starts_with(": ")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3871,6 +3957,99 @@ mod tests {
         let read = read_shown(&read_observation(&content, &request)).unwrap();
         assert!(read.whole(), "an empty file is shown whole");
         assert_eq!(read.lines, None);
+    }
+
+    fn searched(
+        hits: &[(&str, u64, &str)],
+        truncated: bool,
+        secret: u64,
+    ) -> oath_execution::capability::filesystem::SearchResults {
+        oath_execution::capability::filesystem::SearchResults {
+            hits: hits
+                .iter()
+                .map(
+                    |(path, line, text)| oath_execution::capability::filesystem::SearchHit {
+                        path: (*path).to_owned(),
+                        line_number: *line,
+                        text: (*text).to_owned(),
+                    },
+                )
+                .collect(),
+            truncated,
+            files_searched: 3,
+            files: Vec::new(),
+            secret_paths_left_out: secret,
+        }
+    }
+
+    // Evaluation credits critical lines by what a search showed too, read back
+    // from the text this module writes: each hit's row names its file and line
+    // and holds the whole line, whatever else the search said.
+    #[test]
+    fn what_a_search_showed_reads_back_from_its_observation() {
+        let hits = [
+            (
+                "docs/candidates.md",
+                3,
+                "A release candidate is cut: on Friday.",
+            ),
+            ("docs/train.md", 3, "The train: 12: leaves"),
+            ("src/consts.rs", 320, "pub const C320: u32 = 320;"),
+            ("src/consts.rs", 321, "pub const C321: u32 = 321;"),
+        ];
+        for (truncated, secret) in [(false, 0), (true, 0), (false, 2), (true, 1)] {
+            let observed = search_observation(&searched(&hits, truncated, secret));
+            let shown = search_shown(&observed).unwrap_or_else(|| panic!("{observed}"));
+            assert!(shown.shows("docs/candidates.md", 3), "{observed}");
+            assert!(shown.covers("docs/train.md", 3, 3), "{observed}");
+            assert!(shown.covers("src/consts.rs", 320, 321), "{observed}");
+            assert!(!shown.covers("src/consts.rs", 320, 322), "{observed}");
+            assert!(!shown.shows("docs/candidates.md", 4), "{observed}");
+            assert!(!shown.shows("candidates.md", 3), "{observed}");
+            assert!(
+                !shown.shows("docs/train.md", 12),
+                "a line number in the text"
+            );
+            assert!(!shown.covers("src/consts.rs", 321, 320));
+            assert!(!shown.covers("src/consts.rs", 1, u64::MAX));
+        }
+        let none = search_shown(&search_observation(&searched(&[], false, 0))).unwrap();
+        assert!(!none.shows("src/consts.rs", 320));
+        // The host's note after it, as for a read, leaves what it showed.
+        let noted = format!(
+            "{}\n[process process_1 stopped: this task read private data]",
+            search_observation(&searched(&hits, false, 0))
+        );
+        assert!(search_shown(&noted).unwrap().shows("src/consts.rs", 321));
+    }
+
+    // Text the search did not write, or that was cut after it was, credits
+    // nothing: a row short of its newline, fewer rows than the count, a row of
+    // another shape, or anything after the rows but the host's notes.
+    #[test]
+    fn text_a_search_did_not_write_or_cut_after_it_was_credits_nothing() {
+        let hits = [
+            ("src/consts.rs", 320, "pub const C320: u32 = 320;"),
+            ("src/consts.rs", 321, "pub const C321: u32 = 321;"),
+        ];
+        let observed = search_observation(&searched(&hits, false, 0));
+        let cut_inside_a_row = &observed[..observed.len() - 5];
+        let cut_at_a_row = observed.trim_end_matches('\n');
+        let one_row_short = observed.replacen("2 hit(s)", "3 hit(s)", 1);
+        let another_shape = observed.replacen("src/consts.rs:321: ", "src/consts.rs 321 ", 1);
+        let more_after = format!("{observed}    322  pub const C322: u32 = 322;\n");
+        let not_a_search = "src/consts.rs (400 lines, hash blake3:00)\n  320  pub const C320\n";
+        for text in [
+            cut_inside_a_row,
+            cut_at_a_row,
+            &one_row_short,
+            &another_shape,
+            &more_after,
+            not_a_search,
+            "",
+        ] {
+            assert_eq!(search_shown(text), None, "{text:?}");
+        }
     }
 
     #[test]

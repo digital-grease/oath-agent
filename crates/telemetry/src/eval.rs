@@ -41,7 +41,8 @@ use crate::trace::bundle::{Evidence, RedactionCategory, TraceBundle, Unavailabil
 /// it, so a format 1 case reads and digests exactly as it did. Format 3 adds
 /// [`Oracle::AnswerExcludes`] and, before its first release,
 /// [`Oracle::CommandExit`], each omitted alike, and, before the first
-/// evaluation baseline, the critical file read [`CriticalContext::FileRead`].
+/// evaluation baseline, the critical file read [`CriticalContext::FileRead`],
+/// and, before it was run again, the lines [`CriticalContext::LinesShown`].
 pub const EVAL_CASE_FORMAT_VERSION: u32 = 3;
 
 /// How long a [`Oracle::CommandExit`]'s command may run when its case does
@@ -461,7 +462,7 @@ impl EvalCase {
                 || self
                     .critical_context
                     .iter()
-                    .any(|c| matches!(c, CriticalContext::FileRead { .. })))
+                    .any(CriticalContext::is_shown_by_tools))
         {
             return Err(format!(
                 "a format {} case uses what format 3 added",
@@ -488,6 +489,26 @@ impl EvalCase {
             }
         }
         for item in &self.critical_context {
+            if let CriticalContext::LinesShown {
+                path,
+                first_line,
+                last_line,
+            } = item
+            {
+                if !is_workspace_path(path) {
+                    return Err(format!(
+                        "critical lines name a workspace-relative path, of names alone: \
+                         {path:?} is not"
+                    ));
+                }
+                if !(1 <= *first_line && first_line <= last_line) {
+                    return Err(
+                        "critical lines name their first and last line, the first at least 1 \
+                         and at most the last"
+                            .to_owned(),
+                    );
+                }
+            }
             if let CriticalContext::FileRead {
                 path,
                 first_line,
@@ -996,6 +1017,10 @@ pub enum OracleStrength {
 /// The tool whose reads [`CriticalContext::FileRead`] names.
 pub const FILE_READ_TOOL: &str = "inspect.file";
 
+/// The tool whose hits, beside [`FILE_READ_TOOL`]'s reads, can show the lines
+/// a [`CriticalContext::LinesShown`] names.
+pub const SEARCH_TOOL: &str = "inspect.search";
+
 /// Material the model must have been given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind", deny_unknown_fields)]
@@ -1028,12 +1053,39 @@ pub enum CriticalContext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_line: Option<u64>,
     },
+    /// Every line of `path` from `first_line` to `last_line`, shown whole by
+    /// one result of [`FILE_READ_TOOL`] or [`SEARCH_TOOL`]: what the model must
+    /// have been given, by whichever of the two found it, where a
+    /// [`Self::FileRead`] asks that the file be read. A search shows each line
+    /// it hit whole, so a fact on one line reaches the model by a search as by
+    /// a read; lines a search did not hit, as the line after a fact that
+    /// changes it may be, reach it only by a read. Not by a file printed by a
+    /// process or read by Python code, since nothing records which of its
+    /// lines reached the model. Stands as a read item does. Format 3.
+    LinesShown {
+        /// The workspace-relative path, as a read or a search names it.
+        path: String,
+        /// The first line that must be shown, one-based.
+        first_line: u64,
+        /// The last, inclusive.
+        last_line: u64,
+    },
     /// A fragment with this source reference, for sources that are stable
     /// across runs (`policy:system`, `turn:instruction`).
     Source {
         /// The source reference.
         source_ref: String,
     },
+}
+
+impl CriticalContext {
+    /// Whether the item is shown by the results of tool calls the run made,
+    /// resolved to them by what each showed: a [`Self::FileRead`] or a
+    /// [`Self::LinesShown`].
+    #[must_use]
+    pub const fn is_shown_by_tools(&self) -> bool {
+        matches!(self, Self::FileRead { .. } | Self::LinesShown { .. })
+    }
 }
 
 /// `path` as a workspace-relative path of names alone, `./` and empty
@@ -1069,11 +1121,12 @@ pub struct CriticalContextKey {
     /// What the case declared.
     pub declared: CriticalContext,
     /// The key the comparison aligns on: for a [`CriticalContext::FileRead`],
-    /// `file-read:` and what it names, the same in every run of its case.
+    /// `file-read:` and what it names, for a [`CriticalContext::LinesShown`],
+    /// `lines-shown:` and what it names, the same in every run of its case.
     pub key: String,
-    /// The reads of this run that showed what a [`CriticalContext::FileRead`]
-    /// names, each by the key its result aligns on, in the order they were
-    /// made; the item reached a model where any of them did. Resolved by the
+    /// The results of this run that showed what a
+    /// [`CriticalContext::is_shown_by_tools`] item names, each by the key its
+    /// result aligns on, in the order they were made; the item reached a model where any of them did. Resolved by the
     /// runner from what each read showed, which only the host reads, and shown
     /// to a reader only where its level shows the read's fingerprint. Empty for
     /// every other kind, and for a read no read of the run showed.

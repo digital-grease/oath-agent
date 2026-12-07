@@ -329,7 +329,9 @@ impl Gathering<'_> {
             .iter()
             .filter_map(|k| match &k.declared {
                 CriticalContext::Source { source_ref } => Some(source_ref.as_str()),
-                CriticalContext::ToolResult { .. } | CriticalContext::FileRead { .. } => None,
+                CriticalContext::ToolResult { .. }
+                | CriticalContext::FileRead { .. }
+                | CriticalContext::LinesShown { .. } => None,
             })
             .collect();
         let critical_operations: BTreeSet<String> = tools

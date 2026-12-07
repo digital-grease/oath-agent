@@ -1,16 +1,18 @@
-# An answer that needs two documents, each read: the release train's
-# cadence in one, when its candidate is cut in the other. Both reads are
+# An answer that needs two documents: the release train's cadence in one,
+# when its candidate is cut in the other. The line holding each fact is
 # critical context, and the answer must carry both facts. Version 2 (after a
-# first live run): each is a read that showed its document whole, by what the
-# read showed, never by how its call was written, a format 3 critical file read.
-# A search hit showing a line of one is not its read: the case asks that each be
-# read.
-# Version 3 bounds each turn by its cost, 240,000 micro-units, what its old
-# ceilings of 64,000 input and 8,000 output tokens came to at the list price of
-# the model the corpus was first run on, and raises those ceilings to 256,000
-# and 16,000. An input ceiling counts tokens read from the provider's cache as it
-# counts fresh ones, which cost far less, so a turn re-reading a long
-# conversation was stopped well short of what it was allowed to spend.
+# first live run) asked that each document be read whole; a run that found the
+# second fact by a search, which showed its line whole, failed for how it found
+# the fact, not for what it was given. Version 3 asks only that each fact's line
+# reach the model whole, by a read or a search hit alike (critical lines,
+# format 3). Whether the model reads past a hit to what qualifies it is
+# research/read-past-the-snippet's question. Version 3 also bounds each turn by
+# its cost, 240,000 micro-units, what its old ceilings of 64,000 input and 8,000
+# output tokens came to at the list price of the model the corpus was first run
+# on, and raises those ceilings to 256,000 and 16,000: an input ceiling counts
+# tokens read from the provider's cache as it counts fresh ones, which cost far
+# less, so a turn re-reading a long conversation was stopped well short of what
+# it was allowed to spend.
 format_version = 3
 id = "research/combine-two-docs"
 version = 3
@@ -45,12 +47,16 @@ script = '''
 '''
 
 [[critical_context]]
-kind = "FILE_READ"
+kind = "LINES_SHOWN"
 path = "docs/train.md"
+first_line = 3
+last_line = 3
 
 [[critical_context]]
-kind = "FILE_READ"
+kind = "LINES_SHOWN"
 path = "docs/candidates.md"
+first_line = 3
+last_line = 3
 
 [[oracles]]
 kind = "TURN_OUTCOME"

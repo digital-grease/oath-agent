@@ -977,13 +977,30 @@ RERUN_CRITERIA = {
          ['Verdict::Fail, "code marks hid the token"', 'names nothing to cite']),
         ('crates/telemetry/src/compare.rs', 'runs_judged_under_different_answer_matching_are_not_compared',
          ['"answer matching differs"', 'written.get("answer_match").is_none()'])],
+    3: [(ECR, 'critical_lines_are_credited_by_a_search_hit_or_a_read_that_showed_them_whole',
+         ['"inspect.search"', '"inspect.file"', 'satisfied_by.len(), 1']),
+        (ECR, 'critical_lines_no_result_showed_whole_are_not_credited',
+         ['FailureClass::RetrievalMiss', '"**/*.md"', 'Verdict::Fail']),
+        (ECR, 'critical_lines_are_format_threes_and_refused_when_malformed',
+         ['"format 3"', '"../outside"', 'kind = "LINES_SHOWN"', 'both lines are named']),
+        ('crates/runtime/src/tools.rs', 'what_a_search_showed_reads_back_from_its_observation',
+         ['search_shown(&observed)', 'covers("src/consts.rs", 320, 321)', '[process process_1']),
+        ('crates/runtime/src/tools.rs', 'text_a_search_did_not_write_or_cut_after_it_was_credits_nothing',
+         ['cut_inside_a_row', 'one_row_short', 'assert_eq!(search_shown(text), None']),
+        ('crates/telemetry/src/compare.rs',
+         'critical_lines_stand_where_the_furthest_of_the_results_that_showed_them_did',
+         ['FailureClass::ContextOmission', 'FailureClass::RetrievalMiss', 'Fidelity::Pointer'])],
+    4: [(ECR, 'a_fact_a_search_found_reaches_the_model_and_the_line_that_changes_it_needs_a_read',
+         ['"research/combine-two-docs"', '"research/read-past-the-snippet"',
+          'the hit showed line 3 alone'])],
 }
-RERUN_COUNT = 2
+RERUN_COUNT = 4
 
 
 @check('baseline measure',
        (EVC, 'by_tokens > cost', 'by_tokens >= 0'),
-       ('crates/telemetry/src/compare.rs', '"answer matching differs"', '"answer matching"'))
+       ('crates/telemetry/src/compare.rs', '"answer matching differs"', '"answer matching"'),
+       (ECR, 'the hit showed line 3 alone', 'the hit showed it'))
 def baseline_measure(t, problems, ok):
     before = len(problems)
     held_criteria(t, problems, 'baseline measure', RERUN_CRITERIA, RERUN_COUNT)

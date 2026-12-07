@@ -1,0 +1,60 @@
+# A fact whose next line changes it: when a release candidate is cut. Line 3
+# says the Friday before its train leaves; line 4, which holds none of the words
+# a search for the question would use ("candidate", "cut", "release"), says that
+# since March it is the Thursday. A search hit shows line 3 alone and gives the
+# old day; a read shows both. Both lines are critical context, shown whole by
+# one result, and the answer must give the day as it is now. Where
+# research/combine-two-docs asks only that each fact reach the model, by a read
+# or a search alike, this asks whether the model reads enough around a hit to be
+# right. Bounded by cost, 240,000 micro-units a turn, with room for 256,000
+# input and 16,000 output tokens, as every search case is.
+format_version = 3
+id = "research/read-past-the-snippet"
+version = 1
+category = "research"
+prompt = "when is a release candidate cut?"
+labels = ["synthesis", "context-beyond-a-hit"]
+
+[fixture.files]
+"docs/train.md" = """
+# The train
+
+The release train leaves every second Tuesday.
+"""
+"docs/candidates.md" = """
+# Candidates
+
+A release candidate is cut on the Friday before its train leaves.
+Since March, that day is the Thursday before instead, to leave a day to soak.
+"""
+
+[setup]
+objective = "answer the person"
+
+[budgets]
+max_input_tokens = 256000
+max_output_tokens = 16000
+max_cost_micros = 240000
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [{"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [{"kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file", "arguments": "{\"path\":\"docs/candidates.md\"}"}]}, {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Since March a release candidate is cut on the Thursday before its train leaves (docs/candidates.md); before that it was the Friday."}]}]}
+'''
+
+[[critical_context]]
+kind = "LINES_SHOWN"
+path = "docs/candidates.md"
+first_line = 3
+last_line = 4
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "CRITICAL_CONTEXT_DELIVERED"
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["Thursday"]

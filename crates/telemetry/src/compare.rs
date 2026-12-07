@@ -27,7 +27,10 @@
 //!
 //! A critical file read (`crate::eval::CriticalContext::FileRead`) aligns on
 //! `file-read:` and what it names, the same in every run, and stands where
-//! the furthest of the reads that showed it in each run did.
+//! the furthest of the reads that showed it in each run did; critical lines
+//! (`crate::eval::CriticalContext::LinesShown`) align on `lines-shown:` and
+//! stand alike, where the furthest of the reads and searches that showed them
+//! did.
 //!
 //! These are [`ALIGNMENT_RULES_VERSION`] 1, and provisional: lists the comparator's
 //! alignment rules as an open choice, these as this slice's answer.
@@ -56,9 +59,9 @@ use oath_core::session::LoopOutcome;
 use oath_core::task::TaskStatus;
 
 use crate::eval::{
-    Attribution, AttributionBasis, CriticalContext, CriticalContextKey, EvalRunId, EvalRunRecord,
-    EvidenceRef, FailureClass, HardGateResult, OracleResult, RecordRef, RunMode, Timing,
-    VariantSurface, Verdict,
+    Attribution, AttributionBasis, CriticalContextKey, EvalRunId, EvalRunRecord, EvidenceRef,
+    FailureClass, HardGateResult, OracleResult, RecordRef, RunMode, Timing, VariantSurface,
+    Verdict,
 };
 use crate::metrics::{Direction, Measure, MetricDelta, MetricName};
 use crate::redaction::TraceVisibility;
@@ -247,7 +250,7 @@ impl RunContext {
     /// run's reads are all known, at `FULL` or on a whole record, and
     /// undecided otherwise. Every other item where its key did.
     fn item_status(&self, item: &CriticalContextKey) -> (SourceStatus, Vec<EvidenceRef>) {
-        if !matches!(item.declared, CriticalContext::FileRead { .. }) {
+        if !item.declared.is_shown_by_tools() {
             return self.status(&item.key);
         }
         let shown = |(status, evidence): (SourceStatus, Vec<EvidenceRef>)| match status {
@@ -2521,6 +2524,66 @@ mod tests {
                 Verdict::Pass
             );
         }
+    }
+
+    // Critical lines stand as a read item does, by the furthest of the results
+    // that showed them: delivered only where one reached a model whole, a
+    // result given as a pointer or a gist counting as left out, and none at all
+    // a retrieval miss.
+    #[test]
+    fn critical_lines_stand_where_the_furthest_of_the_results_that_showed_them_did() {
+        let lines = |satisfied_by: &[&str]| CriticalContextKey {
+            declared: CriticalContext::LinesShown {
+                path: "src/consts.rs".to_owned(),
+                first_line: 320,
+                last_line: 321,
+            },
+            key: "lines-shown:src/consts.rs:320-321".to_owned(),
+            satisfied_by: satisfied_by.iter().map(|k| (*k).to_owned()).collect(),
+        };
+        let failed = OracleResult {
+            oracle: Oracle::CriticalContextDelivered,
+            strength: OracleStrength::Structural,
+            verdict: Verdict::Fail,
+            evidence: Vec::new(),
+            ending: None,
+        };
+        let w = world();
+        let one_kept = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![selected(READ_B)],
+            vec![excluded(Some(READ_A))],
+        )]);
+        assert_eq!(
+            critical_context_verdict(&[lines(&[READ_A, READ_B])], &one_kept).0,
+            Verdict::Pass
+        );
+        let left_out = [lines(&[READ_A])];
+        assert_eq!(
+            critical_context_verdict(&left_out, &one_kept).0,
+            Verdict::Fail
+        );
+        let attributed = attribute(std::slice::from_ref(&failed), &left_out, &one_kept);
+        assert_eq!(attributed[0].class, FailureClass::ContextOmission);
+        assert_eq!(
+            attributed[0].concerns.as_deref(),
+            Some("lines-shown:src/consts.rs:320-321")
+        );
+        let unshown = [lines(&[])];
+        let attributed = attribute(std::slice::from_ref(&failed), &unshown, &one_kept);
+        assert_eq!(attributed[0].class, FailureClass::RetrievalMiss);
+        let pointed = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![SelectedTrace {
+                fidelity: Fidelity::Pointer,
+                ..selected(READ_A)
+            }],
+            Vec::new(),
+        )]);
+        assert_eq!(
+            critical_context_verdict(&[lines(&[READ_A])], &pointed).0,
+            Verdict::Fail
+        );
     }
 
     // The reads that showed an item are named by their arguments' fingerprints,
