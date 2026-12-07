@@ -696,8 +696,13 @@ pub(crate) fn run(cli: &Cli, command: &EvalCommand) -> Result<(), CliError> {
         } => {
             let id = run_id(run)?;
             // Each other route's deployment replaces this one.
-            let experiments =
-                Experiments::new(evaluation(cli)?, timing(*measured)).live(live_models(""));
+            let exports = evaluation(cli)?;
+            let toolchain = eval_toolchain(cli, &[], &exports)?;
+            let mut experiments =
+                Experiments::new(exports, timing(*measured)).live(live_models(""));
+            if let Some(toolchain) = toolchain {
+                experiments = experiments.with_toolchain(toolchain);
+            }
             let regret = block_on(experiments.regret(&id, &reader(LevelArg::Full), *max_cost))??;
             println!("regret {}", regret.id);
             for route in &regret.routes {
@@ -1005,9 +1010,24 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
         plan.judge_script,
         plan.live.judge_deployment.as_deref(),
     )?;
+    let toolchain = eval_toolchain(cli, &[plan.corpus], &exports)?;
+    let runtime = oath_runtime::host_runtime(false).map_err(|source| CliError::Io {
+        what: "async runtime".to_owned(),
+        source,
+    })?;
+    // What every case needs of this host's sandbox, before a lab is opened
+    // for any, so a corpus one of whose cases would be refused is refused
+    // whole and leaves nothing behind.
+    runtime.block_on(oath_runtime::eval::programs_held(
+        toolchain.as_ref(),
+        to_run.iter().map(|found| &found.case),
+    ))?;
     let mut lab = Lab::open_in(exports, &name, clock, timing, Identifiers::Seeded(seed))?;
     if let Some(judge) = judge {
         lab = lab.with_judge(judge);
+    }
+    if let Some(toolchain) = toolchain {
+        lab = lab.with_toolchain(toolchain);
     }
     let ceiling = match (&plan.live.deployment, plan.live.max_cost) {
         (Some(deployment), Some(ceiling)) if plan.live.live => {
@@ -1028,10 +1048,6 @@ fn run_cases(cli: &Cli, plan: &RunPlan<'_>) -> Result<(), CliError> {
     };
 
     println!("lab {name}, seed {seed}");
-    let runtime = oath_runtime::host_runtime(false).map_err(|source| CliError::Io {
-        what: "async runtime".to_owned(),
-        source,
-    })?;
     let mut failed = 0usize;
     for (n, found) in to_run.iter().enumerate() {
         let record = runtime.block_on(lab.run(
@@ -1107,7 +1123,8 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             judge_script,
             live,
         } => {
-            let corpus = corpora(corpus)?;
+            let corpus_dir: &Path = corpus;
+            let corpus = corpora(corpus_dir)?;
             let wanted: BTreeSet<&str> = cases.iter().map(String::as_str).collect();
             for name in &wanted {
                 if !corpus
@@ -1170,7 +1187,15 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
                 })
                 .transpose()?;
             let seed = seed.unwrap_or_else(fresh_seed);
-            let mut experiments = Experiments::new(evaluation(cli)?, timing(*measured));
+            let exports = evaluation(cli)?;
+            let toolchain = eval_toolchain(cli, &[corpus_dir], &exports)?;
+            let mut experiments = Experiments::new(exports, timing(*measured));
+            if let Some(toolchain) = toolchain {
+                experiments = experiments.with_toolchain(toolchain);
+            }
+            // Its sealed held-out cases' programs too, before its search
+            // phase spends anything.
+            block_on(experiments.requirements_held(search.iter().chain(&held_out)))??;
             if let Some(judge) = judge_for(
                 cli,
                 judge_script.as_deref(),
@@ -1224,7 +1249,11 @@ fn experiment(cli: &Cli, command: &ExperimentCommand) -> Result<(), CliError> {
             ));
             let exports = evaluation(cli)?;
             let manifest = exports.load_experiment(&id)?;
+            let toolchain = eval_toolchain(cli, &[corpus.as_path()], &exports)?;
             let mut experiments = Experiments::new(exports, timing(*measured));
+            if let Some(toolchain) = toolchain {
+                experiments = experiments.with_toolchain(toolchain);
+            }
             if let Some(judge) =
                 judge_for(cli, judge_script.as_deref(), judge_deployment.as_deref())?
             {
@@ -1517,7 +1546,8 @@ fn propose(
     seed: Option<u64>,
 ) -> Result<(), CliError> {
     use oath_runtime::eval::proposer::{self, Shown, Trial};
-    let corpus = load_corpus(corpus)?;
+    let corpus_dir = corpus;
+    let corpus = load_corpus(corpus_dir)?;
     let search: Vec<oath_telemetry::eval::EvalCase> = corpus
         .iter()
         .filter(|c| c.case.set == CaseSet::Search)
@@ -1529,7 +1559,12 @@ fn propose(
         .map(|c| c.case.clone())
         .collect();
     let baseline = load_variant(None)?;
-    let experiments = Experiments::new(evaluation(cli)?, Timing::Synthetic);
+    let exports = evaluation(cli)?;
+    let toolchain = eval_toolchain(cli, &[corpus_dir], &exports)?;
+    let mut experiments = Experiments::new(exports, Timing::Synthetic);
+    if let Some(toolchain) = toolchain {
+        experiments = experiments.with_toolchain(toolchain);
+    }
     let seed = seed.unwrap_or_else(fresh_seed);
     println!("seed {seed}");
     let read = |path: &Path| -> Result<String, CliError> {
@@ -1748,6 +1783,59 @@ fn corpora(project: &std::path::Path) -> Result<Vec<oath_runtime::eval::CorpusCa
         held_out.as_deref(),
         &here,
     )?)
+}
+
+/// The person's toolchain as an evaluation shows it: `[sandbox]` as the
+/// system's and the person's `config.toml` declare it, judged once for every
+/// lab this command opens over `exports`, without its build cache, its folders
+/// walked for secret paths by the person's own `secret_paths`, and judged
+/// against every directory a run must not see through one of its folders,
+/// whatever this command names: the host's own; oath's data directory, this
+/// command's and the person's own, its session history; the corpora this
+/// command reads, `corpora`, and the project's, `tests/evals` where the command
+/// works, whose cases' oracles a run must not see; and every held-out corpus
+/// `eval.toml` names. Each made absolute first: a relative path reserves
+/// nothing. `None` where it declares no folder and no `PATH` entry.
+///
+/// # Errors
+///
+/// A policy file of the system's or the person's that cannot be read: a
+/// secret path it names would otherwise be shown.
+fn eval_toolchain(
+    cli: &Cli,
+    corpora: &[&Path],
+    exports: &ExportDirectory,
+) -> Result<Option<Arc<oath_runtime::Toolchain>>, CliError> {
+    let toolchain = crate::toolchain_in_effect();
+    if toolchain.declaration.toolchains.is_empty() && toolchain.declaration.path.is_empty() {
+        return Ok(None);
+    }
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut reserved = oath_runtime::roots::reserved_on_host(
+        paths::data_dir(cli.data_dir.clone()),
+        crate::accounts::state_root(),
+        toolchain.cache.clone(),
+    );
+    if let Some(own) = paths::data_dir(None) {
+        reserved = reserved.reserving(absolute(&own), "the person's data directory");
+    }
+    for corpus in corpora.iter().copied().chain([Path::new(DEFAULT_CORPUS)]) {
+        reserved = reserved.reserving(absolute(corpus), "a corpus of evaluation cases");
+    }
+    for held_out in oath_runtime::eval::mining::held_out_corpora(
+        &oath_runtime::eval::mining::EvalDirectories::host(),
+    ) {
+        reserved = reserved.reserving(held_out, "a held-out corpus `eval.toml` names");
+    }
+    let secrets = oath_runtime::policy_files::persons_secret_rules(
+        &oath_runtime::policy_files::PolicyDirectories::host(),
+    )?;
+    Ok(oath_runtime::eval::judge_toolchain(
+        &toolchain,
+        reserved,
+        exports,
+        Arc::new(secrets),
+    ))
 }
 
 /// What mining reads of the person's configuration.

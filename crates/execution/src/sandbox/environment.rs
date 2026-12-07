@@ -195,25 +195,9 @@ pub async fn trivial_sandbox() -> Result<(), String> {
         .map_err(|refusal| refusal.detail)
 }
 
-/// The longest program name `--run` takes.
-///
-/// **Provisional**: longer than any program's name a person would ask
-/// about, short enough to show whole.
-pub const PROGRAM_NAME_MAX: usize = 64;
-
-/// Whether `name` is a program `--run` runs: a bare name, looked up on the
-/// sandbox's own `PATH`, of letters, digits, `-`, `_`, `.` and `+`, not
-/// beginning with `-` or `.`, at most [`PROGRAM_NAME_MAX`] bytes. Never a
-/// path, so nothing outside what a sandbox shows is named.
-#[must_use]
-pub fn valid_program_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= PROGRAM_NAME_MAX
-        && !name.starts_with(['-', '.'])
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
-}
+/// The program-name rule `--run` and an evaluation case's required
+/// programs share, `oath_core`'s.
+pub use oath_core::process::{PROGRAM_NAME_MAX, valid_program_name};
 
 /// How long a program's `--version` may take.
 ///
@@ -254,12 +238,24 @@ pub async fn version_of(
     program: &str,
     toolchain: Option<std::sync::Arc<super::toolchain::Toolchain>>,
 ) -> Ran {
+    let backend: std::sync::Arc<dyn super::SandboxBackend> =
+        std::sync::Arc::new(BubblewrapBackend::locate());
+    version_under(&backend, program, toolchain).await
+}
+
+/// [`version_of`] under `backend`, the sandbox a caller's other processes
+/// run in: an evaluation lab's, so the programs a case requires are probed
+/// where its runs' commands will run.
+pub async fn version_under(
+    backend: &std::sync::Arc<dyn super::SandboxBackend>,
+    program: &str,
+    toolchain: Option<std::sync::Arc<super::toolchain::Toolchain>>,
+) -> Ran {
     if !valid_program_name(program) {
         return Ran::Refused(format!(
             "{program:?} is not a program's name: a bare name, looked up on the sandbox's PATH"
         ));
     }
-    let backend = BubblewrapBackend::locate();
     let layout = SystemLayout::discover();
     let mut spec = super::derive_spec(super::WorkspaceAccess::Hidden, false, &layout);
     let reserved = crate::reserved::ReservedDirectories::default();
@@ -317,9 +313,8 @@ pub async fn version_of(
         Ok(spawned) => spawned,
         Err(error) => return Ran::Refused(error.to_string()),
     };
-    let backend: std::sync::Arc<dyn super::SandboxBackend> = std::sync::Arc::new(backend);
     let mut child =
-        SandboxedChild::new(spawned, std::sync::Arc::clone(&backend)).holding_masks(masks);
+        SandboxedChild::new(spawned, std::sync::Arc::clone(backend)).holding_masks(masks);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let finished = tokio::time::timeout(VERSION_TIMEOUT, async {

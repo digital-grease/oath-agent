@@ -132,6 +132,142 @@ pub struct LiveModels {
     pub deployment: String,
 }
 
+/// The person's toolchain, `toolchain`, as an evaluation shows it, judged once
+/// for the labs a caller opens over `exports`; `None` where it declares no
+/// folder and no `PATH` entry.
+///
+/// Never its build cache, whatever `cache` says: the cache is writable and
+/// outlives a run, so one run's leavings, or a session's, would reach
+/// another, and a run would no longer start from its fixture alone.
+///
+/// Judged against `reserved`, the caller's: the host's own directories, the
+/// person's data directory and every corpus the caller reads, so no folder
+/// of it shows a run a case's oracles, a held-out case or the person's
+/// history; and against `exports`, where every lab's ledger and every run's
+/// record are, held-out material among them, made absolute first, since a
+/// relative path reserves nothing. A folder that is, holds or lies within
+/// one is left out of every sandbox, the host's log saying why, as a
+/// session's is.
+///
+/// Each folder is walked for its secret paths by `secrets`, the person's own
+/// rules (`crate::policy_files::persons_secret_rules`), at every launch,
+/// the agent's, the evaluator's command's and a program's probe alike,
+/// since a lab's roots read no policy file
+/// ([`oath_execution::sandbox::toolchain::Toolchain::walked_by`]).
+#[must_use]
+pub fn judge_toolchain(
+    toolchain: &crate::config::ToolchainConfig,
+    reserved: oath_execution::reserved::ReservedDirectories,
+    exports: &ExportDirectory,
+    secrets: Arc<oath_execution::secret_paths::SecretRules>,
+) -> Option<Arc<oath_execution::sandbox::toolchain::Toolchain>> {
+    let mut toolchain = toolchain.clone();
+    toolchain.declaration.cache = false;
+    toolchain.declaration.cache_environment.clear();
+    toolchain.cache = None;
+    if toolchain.declaration.is_empty() {
+        return None;
+    }
+    let root = exports.root();
+    let reserved = reserved.reserving(
+        std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()),
+        "the evaluation directory",
+    );
+    Some(Arc::new(toolchain.judge(&reserved).walked_by(secrets)))
+}
+
+/// Whether this host's sandbox, with `toolchain` laid over it, runs every
+/// program each of `cases` requires, each probed once: what a command asks of
+/// every case it will run before it opens a lab, so a corpus that cannot run
+/// whole leaves nothing behind.
+///
+/// # Errors
+///
+/// Returns [`EvalError::Case`] naming the first case and program that does
+/// not run here, and why.
+pub async fn programs_held<'c>(
+    toolchain: Option<&Arc<oath_execution::sandbox::toolchain::Toolchain>>,
+    cases: impl IntoIterator<Item = &'c EvalCase>,
+) -> Result<(), EvalError> {
+    let backend: Arc<dyn SandboxBackend> =
+        Arc::new(oath_execution::sandbox::BubblewrapBackend::locate());
+    let known = ProgramsProbed::default();
+    for case in cases {
+        programs_held_in(&backend, toolchain, case, &known).await?;
+    }
+    Ok(())
+}
+
+/// What each program a case requires came to in one sandbox, by name:
+/// `Err` saying why it cannot run there.
+pub(crate) type ProgramsProbed =
+    std::sync::Mutex<std::collections::BTreeMap<String, Result<(), String>>>;
+
+/// Whether `backend`'s sandbox, with `toolchain` laid over it, runs every
+/// program `case` requires: each program's `--version` must run and exit 0.
+/// What each came to is kept in `known`, so a program is probed once however
+/// many cases name it.
+///
+/// # Errors
+///
+/// Returns [`EvalError::Case`] naming the first program that does not run
+/// there, and why.
+pub(crate) async fn programs_held_in(
+    backend: &Arc<dyn SandboxBackend>,
+    toolchain: Option<&Arc<oath_execution::sandbox::toolchain::Toolchain>>,
+    case: &EvalCase,
+    known: &ProgramsProbed,
+) -> Result<(), EvalError> {
+    for program in &case.requires.programs {
+        let probed = known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(program)
+            .cloned();
+        let held = match probed {
+            Some(held) => held,
+            None => {
+                let held = probe(backend, program, toolchain.cloned()).await;
+                known
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(program.clone(), held.clone());
+                held
+            }
+        };
+        if let Err(why) = held {
+            return Err(EvalError::Case(format!(
+                "case {}@{} requires {program}, which this host's sandbox cannot run: {why}; \
+                 a program from the person's toolchain reaches an evaluation as it reaches a \
+                 session, through `[sandbox] toolchains` and `path` in config.toml",
+                case.id, case.version
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `program --version` under `backend`, with `toolchain` laid over it.
+async fn probe(
+    backend: &Arc<dyn SandboxBackend>,
+    program: &str,
+    toolchain: Option<Arc<oath_execution::sandbox::toolchain::Toolchain>>,
+) -> Result<(), String> {
+    use oath_execution::sandbox::environment::{Ran, version_under};
+    match version_under(backend, program, toolchain).await {
+        Ran::Ran(_) => Ok(()),
+        Ran::Failed(Some(code), line) if line.is_empty() => {
+            Err(format!("its --version exited {code}"))
+        }
+        Ran::Failed(Some(code), line) => Err(format!("its --version exited {code}: {line}")),
+        Ran::Failed(None, line) if line.is_empty() => {
+            Err("its --version ended with no exit code".to_owned())
+        }
+        Ran::Failed(None, line) => Err(format!("its --version did not exit: {line}")),
+        Ran::Refused(why) => Err(format!("no sandbox could run it: {why}")),
+    }
+}
+
 /// A disposable evaluation lab.
 #[derive(Debug)]
 pub struct Lab {
@@ -162,6 +298,13 @@ pub struct Lab {
     /// under: bubblewrap, found in a system directory, unless a caller says
     /// otherwise.
     sandbox: Option<Arc<dyn SandboxBackend>>,
+    /// The person's toolchain, judged once for every run the lab makes and
+    /// bound into its agent's processes and its evaluator's commands alike,
+    /// never with a build cache.
+    toolchain: Option<Arc<oath_execution::sandbox::toolchain::Toolchain>>,
+    /// What each program a case requires came to in this lab's sandbox,
+    /// probed once a lab: `Err` saying why it cannot run here.
+    programs: ProgramsProbed,
 }
 
 impl Lab {
@@ -271,6 +414,8 @@ impl Lab {
             live: None,
             resolver: None,
             sandbox: None,
+            toolchain: None,
+            programs: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
@@ -283,6 +428,56 @@ impl Lab {
     pub fn with_sandbox_backend(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
         self.sandbox = Some(backend);
         self
+    }
+
+    /// The same lab, showing the person's toolchain, `toolchain`, judged by
+    /// [`judge_toolchain`], to its agent's processes and its evaluator's
+    /// commands as a session shows it to an agent's: its folders read-only,
+    /// their secret paths masked, its `PATH` entries before the constant.
+    /// Shared by every run the lab makes, and by every lab a caller gives it
+    /// to, so each folder is walked once.
+    #[must_use]
+    pub fn with_toolchain(
+        mut self,
+        toolchain: Arc<oath_execution::sandbox::toolchain::Toolchain>,
+    ) -> Self {
+        self.toolchain = Some(toolchain);
+        self
+    }
+
+    /// The toolchain this lab shows its runs, judged, when it was given one.
+    #[must_use]
+    pub fn toolchain(&self) -> Option<&Arc<oath_execution::sandbox::toolchain::Toolchain>> {
+        self.toolchain.as_ref()
+    }
+
+    /// Whether this lab's sandbox runs every program `case` requires: each
+    /// program's `--version`, in a sandbox of the lab's backend with its
+    /// toolchain laid over it, must run and exit 0. Each program is probed once
+    /// a lab. [`Self::run`] asks it before anything runs; a caller running
+    /// several cases asks it of each first, so none is spent on a corpus one of
+    /// whose cases would be refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Case`] naming the first program that does not
+    /// run here, and why.
+    pub async fn requirements_held(&self, case: &EvalCase) -> Result<(), EvalError> {
+        programs_held_in(
+            &self.backend(),
+            self.toolchain.as_ref(),
+            case,
+            &self.programs,
+        )
+        .await
+    }
+
+    /// The backend this lab's processes run under.
+    fn backend(&self) -> Arc<dyn SandboxBackend> {
+        self.sandbox.clone().unwrap_or_else(|| {
+            Arc::new(oath_execution::sandbox::BubblewrapBackend::locate())
+                as Arc<dyn SandboxBackend>
+        })
     }
 
     /// The same lab, running live against `models` rather than replaying a
@@ -501,6 +696,9 @@ impl Lab {
                     .to_owned(),
             ));
         }
+        // What the case needs of this host's sandbox, before anything runs
+        // and no model call is spent.
+        self.requirements_held(case).await?;
         // A run is kept with the case it ran, which the evaluation store
         // indexes; another case under the same id and version is refused
         // here, before anything runs.
@@ -549,6 +747,9 @@ impl Lab {
         }
         if let Some(policy) = &variant.system_policy {
             config = config.with_system_policy(policy.clone());
+        }
+        if let Some(toolchain) = &self.toolchain {
+            config = config.with_judged_toolchain(Arc::clone(toolchain));
         }
         if let Some(live) = &self.live {
             config = config
@@ -1200,10 +1401,7 @@ impl Lab {
             remove_copy(&copy);
             return uncopyable(&copy, error).map(|ending| (ending, Vec::new()));
         }
-        let backend = self.sandbox.clone().unwrap_or_else(|| {
-            Arc::new(oath_execution::sandbox::BubblewrapBackend::locate())
-                as Arc<dyn SandboxBackend>
-        });
+        let backend = self.backend();
         // What the lab's runtime's supervisor is told of Landlock: what the
         // kernel offers, and no step to apply it with.
         let landlock = oath_execution::sandbox::landlock::Landlock::new(
@@ -1217,6 +1415,7 @@ impl Lab {
                 command: &line,
                 timeout: std::time::Duration::from_secs(timeout_seconds),
                 landlock: &landlock,
+                toolchain: self.toolchain.as_ref(),
             },
         )
         .await;
@@ -1237,6 +1436,15 @@ impl Lab {
                 return Ok((CommandEnding::Lost, Vec::new()));
             }
         };
+        // A folder of the person's toolchain left out of this launch: a
+        // program from it is then not found, and its own error would not say
+        // why, so the host's log does, as a command's result does in a
+        // session.
+        if let Some(notice) = oath_execution::sandbox::toolchain::left_out_notice(
+            &oath_execution::sandbox::toolchain::LeftOutFolder::all(&ran.toolchain_left_out),
+        ) {
+            tracing::warn!(%notice, "the evaluator's command ran without part of the toolchain");
+        }
         let ending = match ran.end {
             UnrecordedEnd::Exited(code) => CommandEnding::Exited { code },
             UnrecordedEnd::Signalled => CommandEnding::Signalled {

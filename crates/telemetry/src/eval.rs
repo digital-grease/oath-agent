@@ -108,10 +108,11 @@ pub struct EvalCase {
     pub constraints: Vec<String>,
     /// The model's side of the run.
     pub model: ModelFixture,
-    /// What a live run's deployment must be able to do: a capability, never a
-    /// model's name. A sealed run replays the script and needs none of it.
-    #[serde(default, skip_serializing_if = "ModelRequirements::is_empty")]
-    pub requires: ModelRequirements,
+    /// What a run needs: of a live run's deployment, a capability, never a
+    /// model's name, which a sealed run, replaying its script, needs none of;
+    /// and of the host's sandbox, sealed or live, the programs it must run.
+    #[serde(default, skip_serializing_if = "CaseRequirements::is_empty")]
+    pub requires: CaseRequirements,
     /// How success is decided, strongest first.
     pub oracles: Vec<Oracle>,
     /// Material the model must have been given for the run to have had a fair
@@ -195,10 +196,18 @@ impl From<PersonAnswer> for oath_core::capability::ApprovalResolution {
     }
 }
 
-/// What a live run's deployment must be able to do.
+/// The most programs a case may require of the host's sandbox.
+///
+/// **Provisional**: each is probed once a lab, in a sandbox of its own; a
+/// case's commands need a toolchain's compiler or interpreter, seldom more
+/// than two, and eight is several toolchains' worth.
+pub const MAX_REQUIRED_PROGRAMS: usize = 8;
+
+/// What a run of a case needs: of a live run's deployment, and of the
+/// host's sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ModelRequirements {
+pub struct CaseRequirements {
     /// It calls tools.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tools: bool,
@@ -208,12 +217,28 @@ pub struct ModelRequirements {
     /// Its window holds at least this many tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_context_tokens: Option<u64>,
+    /// The programs the host's sandbox must run, sealed or live, the
+    /// agent's processes and the evaluator's commands alike: each a bare
+    /// name, looked up on the sandbox's `PATH` with the person's toolchain
+    /// laid over it. A lab whose sandbox cannot run one refuses the case before
+    /// anything runs. Format 3.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<String>,
 }
 
-impl ModelRequirements {
+impl CaseRequirements {
     /// Whether nothing is required.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
+        !self.tools
+            && !self.structured_output
+            && self.min_context_tokens.is_none()
+            && self.programs.is_empty()
+    }
+
+    /// Whether nothing is required of a live run's deployment.
+    #[must_use]
+    pub const fn of_deployment_is_empty(&self) -> bool {
         !self.tools && !self.structured_output && self.min_context_tokens.is_none()
     }
 }
@@ -382,7 +407,7 @@ impl EvalCase {
                 || self.budgets.uses_format_2()
                 || self.oracles.iter().any(Oracle::needs_format_2)
                 || !self.seeds.is_empty()
-                || !self.requires.is_empty()
+                || !self.requires.of_deployment_is_empty()
                 || !self.relevant_memories.is_empty()
                 || !self.expected_memories.is_empty()
                 || !self.forbidden_memories.is_empty()
@@ -392,11 +417,33 @@ impl EvalCase {
         {
             return Err("a format 1 case uses what format 2 added".to_owned());
         }
-        if self.format_version < 3 && self.oracles.iter().any(Oracle::needs_format_3) {
+        if self.format_version < 3
+            && (self.oracles.iter().any(Oracle::needs_format_3)
+                || !self.requires.programs.is_empty())
+        {
             return Err(format!(
                 "a format {} case uses what format 3 added",
                 self.format_version
             ));
+        }
+        if self.requires.programs.len() > MAX_REQUIRED_PROGRAMS {
+            return Err(format!(
+                "a case requires at most {MAX_REQUIRED_PROGRAMS} programs"
+            ));
+        }
+        let mut programs = std::collections::BTreeSet::new();
+        for program in &self.requires.programs {
+            if !oath_core::process::valid_program_name(program) {
+                return Err(format!(
+                    "a required program is a bare name, looked up on the sandbox's PATH, of \
+                     letters, digits, -, _, . and +, not beginning with - or ., at most {} \
+                     bytes: {program:?} is not",
+                    oath_core::process::PROGRAM_NAME_MAX
+                ));
+            }
+            if !programs.insert(program.as_str()) {
+                return Err(format!("a case requires {program} twice"));
+            }
         }
         let mut keys = std::collections::BTreeSet::new();
         for seed in &self.seeds.memories {

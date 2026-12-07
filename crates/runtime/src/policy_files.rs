@@ -737,6 +737,58 @@ pub(crate) fn classified_paths(
     Ok(classified)
 }
 
+/// The secret paths the system's and the person's policy files name, and
+/// those they exempt from the built-in list, as one set of rules over the
+/// built-in ones: what an evaluation walks the person's toolchain folders
+/// by, since a lab's roots read no policy file, and a session's toolchain
+/// folders are walked by these and more. A project's files are never read here.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Configuration`] for a file that cannot be read or
+/// parsed, or whose classified paths are wrong: nothing is set aside, since a
+/// secret path dropped would be shown.
+pub fn persons_secret_rules(
+    directories: &PolicyDirectories,
+) -> RuntimeResult<oath_execution::secret_paths::SecretRules> {
+    let (mut protected, mut secret, mut exempt) = (Vec::new(), Vec::new(), Vec::new());
+    for (dir, layer) in [
+        (&directories.system, PolicyLayer::System),
+        (&directories.user, PolicyLayer::User),
+    ] {
+        let Some(dir) = dir else {
+            continue;
+        };
+        let source = Source {
+            dir: dir.clone(),
+            layer,
+            scope: PolicyScope::Global,
+            trusted: true,
+            regular_only: false,
+            project: None,
+        };
+        for path in policy_files(&source)? {
+            let (text, _) = read_policy_file(&path, &source)?;
+            let file = Parsed {
+                path: &path,
+                layer: config_layer(source.layer),
+                text: &text,
+            };
+            let table = file.table()?;
+            classified_globs(
+                &table,
+                &source,
+                &file,
+                &mut protected,
+                (&mut secret, &mut exempt),
+            )?;
+        }
+    }
+    Ok(oath_execution::secret_paths::SecretRules::of(
+        secret, exempt,
+    ))
+}
+
 /// The keys a policy file's top holds.
 pub const FILE_KEYS: &[&str] = &[
     "schema_version",

@@ -328,6 +328,9 @@ pub struct Toolchain {
     path: Vec<(usize, String)>,
     cache: Option<BuildCache>,
     cache_refused: Option<String>,
+    /// The rules every folder is walked by at every launch, whatever rules
+    /// the launch passes, when set ([`Self::walked_by`]).
+    secrets: Option<Arc<SecretRules>>,
     walks: Mutex<HashMap<PathBuf, Kept>>,
     /// How many walks were made, for a test of the kept one.
     #[cfg(test)]
@@ -431,6 +434,19 @@ pub struct ToolchainBinding {
 }
 
 impl Toolchain {
+    /// The same, each folder walked for its secret paths by `secrets` at
+    /// every launch, whatever rules the launch passes: an evaluation's
+    /// toolchain, walked by the person's own `secret_paths` and
+    /// `secret_paths_exempt`, the system's and the person's policy files',
+    /// though a lab's roots read no policy file, and by the same rules for the
+    /// agent's launches, the evaluator's commands and the probe of a case's
+    /// programs alike, so each folder is walked once and not once for each.
+    #[must_use]
+    pub fn walked_by(mut self, secrets: Arc<SecretRules>) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
     /// Judge `declared` at the host's start: each folder against the home
     /// `home` (the person's, as `$HOME` names it), `reserved` and what every
     /// sandbox shows; each `PATH` entry mapped as its folder is, one in a
@@ -548,6 +564,7 @@ impl Toolchain {
     /// lists the folder.
     #[must_use]
     pub fn place(&self, secrets: &Arc<SecretRules>, reserved: &ReservedDirectories) -> Placed {
+        let secrets = self.secrets.as_ref().unwrap_or(secrets);
         // A folder refused at the start is left out of every launch, and
         // each launch says so as it says of the rest.
         let mut placed = Placed {
@@ -1271,6 +1288,38 @@ mod tests {
                 .walks_made
                 .load(std::sync::atomic::Ordering::Relaxed),
             3
+        );
+    }
+
+    // A toolchain walked by rules of its own masks what they name whatever
+    // rules a launch passes, and one walk serves every launch, however their
+    // rules differ.
+    #[test]
+    fn a_toolchain_walked_by_its_own_rules_masks_what_they_name_at_every_launch() {
+        let home = Home::new();
+        std::fs::write(home.home.join(".cargo/registry-token"), b"PERSONS-SECRET").unwrap();
+        let toolchain = home
+            .judge(&declared(&["~/.cargo"], &[], false))
+            .walked_by(Arc::new(SecretRules::of(
+                vec!["registry-token".to_owned()],
+                Vec::new(),
+            )));
+        let other = Arc::new(SecretRules::of(vec!["*.lock".to_owned()], Vec::new()));
+        for rules in [built_in(), other, built_in()] {
+            let placed = toolchain.place(&rules, &home.reserved());
+            assert!(
+                placed.masks.iter().any(|(target, kind)| target
+                    == "/home/agent/.cargo/registry-token"
+                    && *kind == MaskKind::SecretFile),
+                "{:?}",
+                placed.masks
+            );
+        }
+        assert_eq!(
+            toolchain
+                .walks_made
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
     }
 

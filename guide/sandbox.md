@@ -59,6 +59,14 @@ A change applies at `oath daemon restart`. `oath doctor --run cargo`
 runs `cargo --version` in a sandbox with your toolchain laid over it and
 says whether it ran.
 
+`oath eval` shows the same folders and `path` to its runs, the agent's
+commands and the checks it runs after each, but never the build cache:
+every run starts from its case alone. A folder that holds the corpus being
+run, the evaluation directory or oath's data directory is left out, so no
+run sees a case's answers or a held-out case through it. A case that needs
+a program, `rustc` say, says so, and a run is refused before it starts when
+no sandbox here runs that program.
+
 ## Python kernels
 
 A session's Python kernel runs in a sandbox like any command. In your

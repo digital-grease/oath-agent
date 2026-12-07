@@ -142,6 +142,28 @@ pub fn is_process_binding_target(recorded: &str) -> bool {
     recorded.starts_with(PROCESS_BINDING_PREFIX)
 }
 
+/// The longest bare program name the host looks up on a sandbox's `PATH`
+/// for a person's `oath doctor --run`, or for a program an evaluation case
+/// requires.
+///
+/// **Provisional**: longer than any program's name a person would ask
+/// about, short enough to show whole.
+pub const PROGRAM_NAME_MAX: usize = 64;
+
+/// Whether `name` is a program's bare name, looked up on the sandbox's own
+/// `PATH`: of letters, digits, `-`, `_`, `.` and `+`, not beginning with
+/// `-` or `.`, at most [`PROGRAM_NAME_MAX`] bytes. Never a path, so nothing
+/// outside what a sandbox shows is named.
+#[must_use]
+pub fn valid_program_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= PROGRAM_NAME_MAX
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
 /// A command as an executable plus an argument vector.
 ///
 /// The design requires argv-based launch rather than an implicit shell command

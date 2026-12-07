@@ -3755,10 +3755,12 @@ fn supervisor_over(
     .with_quarantine(quarantine)
     .with_landlock(landlock_at_start(config));
     // The person's toolchain, judged once, at the host's start, and bound
-    // into each sandbox that runs a command or a kernel.
-    let supervisor = match &config.toolchain {
-        Some(toolchain) => supervisor.with_toolchain(Arc::new(toolchain.judge(reserved))),
-        None => supervisor,
+    // into each sandbox that runs a command or a kernel; or judged already, by
+    // an evaluation lab for every run it makes.
+    let supervisor = match (&config.judged_toolchain, &config.toolchain) {
+        (Some(judged), _) => supervisor.with_toolchain(Arc::clone(judged)),
+        (None, Some(toolchain)) => supervisor.with_toolchain(Arc::new(toolchain.judge(reserved))),
+        (None, None) => supervisor,
     };
     // An egress gateway for each process granted `network.connect`, its
     // socket in the host's runtime directory, when the host names a

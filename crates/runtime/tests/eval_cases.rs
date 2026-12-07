@@ -1799,3 +1799,345 @@ fn a_command_that_leaves_a_child_running_leaves_nothing_running_once_decided() {
         .count();
     assert_eq!(sleeping, 0, "the command's child still runs");
 }
+
+// --------------------------------------------------------------------------------
+// The person's toolchain in a lab
+// --------------------------------------------------------------------------------
+//
+// These need bubblewrap, and fail rather than skip without it.
+
+/// A home under `root` holding a toolchain folder `~/tc` with one program,
+/// `oath-probe`, which says it ran, and the person's toolchain declaring it
+/// with its `bin` on `PATH` and the build cache on, cache variables and all.
+fn probe_toolchain(root: &Path) -> oath_runtime::ToolchainConfig {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = root.join("home");
+    let bin = home.join("tc/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("oath-probe");
+    std::fs::write(&program, "#!/bin/sh\necho probe ran\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    oath_runtime::ToolchainConfig {
+        declaration: oath_execution::sandbox::toolchain::ToolchainDeclaration {
+            toolchains: vec!["~/tc".into()],
+            path: vec!["~/tc/bin".into()],
+            cache: true,
+            cache_environment: vec![("CARGO_HOME".into(), "cargo".into())],
+        },
+        home: Some(home),
+        cache: Some(root.join("build-cache")),
+    }
+}
+
+/// `lab` showing `toolchain`, judged as a command's would be.
+fn showing(lab: Lab, toolchain: &oath_runtime::ToolchainConfig) -> Lab {
+    let judged = oath_runtime::eval::judge_toolchain(
+        toolchain,
+        oath_execution::reserved::ReservedDirectories::default(),
+        lab.exports(),
+        Arc::new(oath_execution::secret_paths::SecretRules::built_in()),
+    )
+    .expect("it declares a folder");
+    lab.with_toolchain(judged)
+}
+
+/// What a sandbox shows of the toolchain, as a shell asks: the program on
+/// `PATH`, and neither the build cache nor a variable naming it.
+const SEES_THE_TOOLCHAIN_AND_NO_CACHE: &str = "oath-probe | grep -q 'probe ran' \
+     && test -z \"${CARGO_HOME:-}\" && test ! -e /home/agent/.cache/oath-build";
+
+// A lab given the person's toolchain shows its folders and `PATH` to its
+// agent's processes and its evaluator's commands alike, as a session shows them
+// to an agent's; and never its build cache, whatever `cache` says, which is
+// writable and outlives a run, so it is neither bound nor made, and no variable
+// names it.
+#[test]
+fn a_lab_shows_the_persons_toolchain_to_its_agent_and_its_evaluator_never_its_build_cache() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let toolchain = probe_toolchain(dir.path());
+    let lab = showing(open_lab(&dir.path().join("lab")), &toolchain);
+    let mut c = command_case(
+        "toolchain/shown",
+        vec![
+            Oracle::FileContains {
+                path: "found.txt".into(),
+                text: "seen".into(),
+            },
+            command(&["sh", "-c", SEES_THE_TOOLCHAIN_AND_NO_CACHE]),
+        ],
+    );
+    c.requires.programs = vec!["oath-probe".into()];
+    c.model = ModelFixture::Scripted {
+        script: serde_json::json!({
+            "turns": [
+                { "kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+                    { "kind": "TOOL_CALL", "call_id": "1", "name": "exec",
+                      "arguments": serde_json::json!({ "argv": [
+                          "/bin/sh", "-c",
+                          format!("{SEES_THE_TOOLCHAIN_AND_NO_CACHE} && echo seen > found.txt")
+                      ] }).to_string() } ] },
+                { "kind": "RESPOND", "items": [ { "kind": "ASSISTANT_TEXT", "text": "ran" } ] }
+            ]
+        })
+        .to_string(),
+    };
+    let mut exec = variant("can-exec");
+    // A writable workspace is the four mutating capabilities'.
+    exec.granted_capabilities.extend(
+        [
+            "filesystem.write",
+            "filesystem.create",
+            "filesystem.delete",
+            "filesystem.rename",
+            "process.exec",
+        ]
+        .map(String::from),
+    );
+    let r = block_on(lab.run(&c, &exec, &at(TraceVisibility::Full), "shown")).unwrap();
+    assert_eq!(
+        r.oracle_results
+            .iter()
+            .map(|o| o.verdict)
+            .collect::<Vec<_>>(),
+        [Verdict::Pass, Verdict::Pass],
+        "{:?}",
+        r.oracle_results
+    );
+    assert!(
+        !dir.path().join("build-cache").exists(),
+        "an evaluation makes no build cache"
+    );
+
+    // The same lab without the toolchain: the evaluator's command finds no
+    // `oath-probe`, as the agent's would not.
+    let bare = open_lab(&dir.path().join("bare"));
+    let mut unrequired = command_case(
+        "toolchain/unshown",
+        vec![command(&["sh", "-c", SEES_THE_TOOLCHAIN_AND_NO_CACHE])],
+    );
+    unrequired.format_version = 3;
+    assert_eq!(
+        verdict_of(&run(&bare, &unrequired, "unshown"), 0),
+        Verdict::Fail
+    );
+}
+
+// A case naming a program its lab's sandbox cannot run is refused before
+// anything runs, naming the program and where a person's toolchain reaches an
+// evaluation from: no session is made, no model asked, the case not kept. A
+// program the sandbox runs lets the case run.
+#[test]
+fn a_case_requiring_a_program_the_sandbox_cannot_run_is_refused_before_anything_runs() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = open_lab(dir.path());
+    let mut c = command_case("toolchain/missing", vec![command(&["true"])]);
+    c.requires.programs = vec!["true".into(), "oath-probe".into()];
+    let refused = block_on(lab.requirements_held(&c));
+    assert!(
+        matches!(&refused, Err(EvalError::Case(m))
+            if m.contains("toolchain/missing@1 requires oath-probe")
+                && m.contains("[sandbox] toolchains")),
+        "{refused:?}"
+    );
+    let result = block_on(lab.run(
+        &c,
+        &variant("baseline"),
+        &at(TraceVisibility::Full),
+        "missing",
+    ));
+    assert!(
+        matches!(&result, Err(EvalError::Case(m)) if m.contains("requires oath-probe")),
+        "{result:?}"
+    );
+    assert_eq!(
+        count(&dir.path().join("state.db"), "SELECT COUNT(*) FROM events"),
+        0,
+        "nothing ran"
+    );
+    assert!(matches!(
+        lab.exports()
+            .open_case(&at(TraceVisibility::Full), "toolchain/missing", 1),
+        Err(EvalError::NotFound)
+    ));
+    assert!(!dir.path().join("runs/missing").exists());
+
+    // Where no sandbox can be built, no program runs, and the case is
+    // refused, never run to be undecided.
+    let unbuildable = open_lab(&dir.path().join("unbuildable")).with_sandbox_backend(Arc::new(
+        oath_execution::sandbox::BubblewrapBackend::at(dir.path().join("no-bwrap")),
+    ));
+    let mut needs_true = command_case("toolchain/true", vec![command(&["true"])]);
+    needs_true.requires.programs = vec!["true".into()];
+    assert!(matches!(
+        block_on(unbuildable.requirements_held(&needs_true)),
+        Err(EvalError::Case(m)) if m.contains("requires true") && m.contains("no sandbox")
+    ));
+
+    // A program the sandbox runs, there by the system's files or by the
+    // person's toolchain.
+    let shown = showing(
+        open_lab(&dir.path().join("shown")),
+        &probe_toolchain(&dir.path().join("person")),
+    );
+    assert!(block_on(shown.requirements_held(&c)).is_ok());
+    assert_eq!(verdict_of(&run(&shown, &c, "required"), 0), Verdict::Pass);
+}
+
+// No folder of the person's toolchain shows a run what it must not see. One
+// that is, holds or lies within the evaluation directory, where every lab's
+// ledger and every run's record are, held-out material among them, or within
+// what the caller reserves (oath's data directory, the corpora it reads), is
+// left out of every sandbox, so a program from it is not found and a case
+// requiring it is refused.
+#[test]
+fn a_toolchain_folder_holding_the_evaluation_directory_or_a_corpus_is_left_out() {
+    use oath_execution::reserved::ReservedDirectories;
+    let dir = crate::scratch::tempdir().unwrap();
+    let toolchain = probe_toolchain(dir.path());
+    let tc = dir.path().join("home/tc");
+    let mut c = command_case("toolchain/reserved", vec![command(&["true"])]);
+    c.requires.programs = vec!["oath-probe".into()];
+
+    // The evaluation directory inside the folder.
+    let exports = ExportDirectory::open(tc.join("eval"), ExportPurpose::UserRequested).unwrap();
+    let judged = oath_runtime::eval::judge_toolchain(
+        &toolchain,
+        ReservedDirectories::default(),
+        &exports,
+        Arc::new(oath_execution::secret_paths::SecretRules::built_in()),
+    )
+    .unwrap();
+    assert_eq!(judged.refused().len(), 1, "{:?}", judged.refused());
+    let lab = open_lab(&dir.path().join("lab")).with_toolchain(judged);
+    assert!(matches!(
+        block_on(lab.requirements_held(&c)),
+        Err(EvalError::Case(m)) if m.contains("requires oath-probe")
+    ));
+
+    // A corpus the caller reads inside it.
+    std::fs::create_dir_all(tc.join("corpus")).unwrap();
+    let elsewhere =
+        ExportDirectory::open(dir.path().join("eval"), ExportPurpose::UserRequested).unwrap();
+    let judged = oath_runtime::eval::judge_toolchain(
+        &toolchain,
+        ReservedDirectories::default().reserving(tc.join("corpus"), "the corpus"),
+        &elsewhere,
+        Arc::new(oath_execution::secret_paths::SecretRules::built_in()),
+    )
+    .unwrap();
+    assert_eq!(judged.refused().len(), 1, "{:?}", judged.refused());
+
+    // Neither: shown.
+    let judged = oath_runtime::eval::judge_toolchain(
+        &toolchain,
+        ReservedDirectories::default(),
+        &elsewhere,
+        Arc::new(oath_execution::secret_paths::SecretRules::built_in()),
+    )
+    .unwrap();
+    assert!(judged.refused().is_empty(), "{:?}", judged.refused());
+}
+
+// A toolchain declaring nothing a lab would show, its build cache alone, is no
+// toolchain to an evaluation.
+#[test]
+fn a_toolchain_declaring_only_its_build_cache_is_none_to_an_evaluation() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let mut toolchain = probe_toolchain(dir.path());
+    toolchain.declaration.toolchains.clear();
+    toolchain.declaration.path.clear();
+    let exports =
+        ExportDirectory::open(dir.path().join("eval"), ExportPurpose::UserRequested).unwrap();
+    assert!(
+        oath_runtime::eval::judge_toolchain(
+            &toolchain,
+            oath_execution::reserved::ReservedDirectories::default(),
+            &exports,
+            Arc::new(oath_execution::secret_paths::SecretRules::built_in())
+        )
+        .is_none()
+    );
+}
+
+// `requires.programs` is format 3's; a format 1 or 2 case naming one is
+// refused, and one naming a program by a path, a blank name, a name beginning
+// with `-`, one twice, or more than eight.
+#[test]
+fn required_programs_are_format_threes_and_refused_when_not_bare_names() {
+    let mut c = command_case("toolchain/format", vec![command(&["true"])]);
+    c.requires.programs = vec!["rustc".into()];
+    assert!(c.validate().is_ok());
+    for format in [1, 2] {
+        let mut old = c.clone();
+        old.format_version = format;
+        old.oracles = vec![Oracle::TurnOutcome {
+            outcome: LoopOutcome::TurnComplete,
+        }];
+        let refused = old.validate();
+        assert!(
+            matches!(&refused, Err(m) if m.contains("format 3 added")),
+            "{format}: {refused:?}"
+        );
+    }
+    let nine: Vec<String> = (0..9).map(|n| format!("p{n}")).collect();
+    for (programs, says) in [
+        (vec!["/usr/bin/rustc".to_owned()], "bare name"),
+        (vec![String::new()], "bare name"),
+        (vec!["-rf".to_owned()], "bare name"),
+        (vec!["rust c".to_owned()], "bare name"),
+        (vec!["rustc".to_owned(), "rustc".to_owned()], "twice"),
+        (nine, "at most 8"),
+    ] {
+        let mut bad = c.clone();
+        bad.requires.programs.clone_from(&programs);
+        let refused = bad.validate();
+        assert!(
+            matches!(&refused, Err(m) if m.contains(says)),
+            "{programs:?}: {refused:?}"
+        );
+    }
+}
+
+// A lab's roots read no policy file, so the toolchain it is given is walked by
+// the person's own secret paths, which the command judging it passes: a file
+// one names is empty to the evaluator's command, as it is to a session's
+// processes, where a toolchain walked by the built-in rules alone shows it.
+#[test]
+fn a_labs_toolchain_is_walked_by_the_persons_own_secret_paths() {
+    let dir = crate::scratch::tempdir().unwrap();
+    let toolchain = probe_toolchain(dir.path());
+    std::fs::write(
+        dir.path().join("home/tc/registry-token"),
+        "PERSONS-SECRET\n",
+    )
+    .unwrap();
+    let empty = command(&["sh", "-c", "test ! -s /home/agent/tc/registry-token"]);
+    let mut c = command_case("toolchain/secret", vec![empty]);
+    c.requires.programs = vec!["oath-probe".into()];
+    for (name, rules, verdict) in [
+        (
+            "persons",
+            oath_execution::secret_paths::SecretRules::of(
+                vec!["registry-token".to_owned()],
+                Vec::new(),
+            ),
+            Verdict::Pass,
+        ),
+        (
+            "built-in",
+            oath_execution::secret_paths::SecretRules::built_in(),
+            Verdict::Fail,
+        ),
+    ] {
+        let lab = open_lab(&dir.path().join(name));
+        let judged = oath_runtime::eval::judge_toolchain(
+            &toolchain,
+            oath_execution::reserved::ReservedDirectories::default(),
+            lab.exports(),
+            Arc::new(rules),
+        )
+        .unwrap();
+        let lab = lab.with_toolchain(judged);
+        assert_eq!(verdict_of(&run(&lab, &c, name), 0), verdict, "{name}");
+    }
+}

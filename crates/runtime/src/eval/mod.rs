@@ -46,7 +46,7 @@ pub use export::{ContentError, ExportDirectory, ExportPurpose, OpenedComparison,
 pub use judge::{Judge, LiveJudge, ScriptedJudge};
 pub use oath_core::eval::{HeldOutAction, HeldOutAuditEntry, HeldOutOutcome};
 pub use promote::{PromotionTargets, promote};
-pub use runner::{Identifiers, Lab, LiveModels, ProcessIsolation};
+pub use runner::{Identifiers, Lab, LiveModels, ProcessIsolation, judge_toolchain, programs_held};
 pub use source::ReadOnlyStore;
 
 /// Why an evaluation step could not be completed.

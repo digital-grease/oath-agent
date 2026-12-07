@@ -252,7 +252,7 @@ pub(crate) fn requirements_met(
     deployment: &str,
 ) -> Result<(), EvalError> {
     let requires = &case.requires;
-    if requires.is_empty() {
+    if requires.of_deployment_is_empty() {
         return Ok(());
     }
     let declared = declarations

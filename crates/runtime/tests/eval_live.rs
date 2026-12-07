@@ -25,9 +25,9 @@ use oath_runtime::eval::{
 use oath_runtime::extensions::ExtensionDirectories;
 use oath_runtime::policy_files::PolicyDirectories;
 use oath_telemetry::eval::{
-    CaseBudgets, CaseSeeds, CaseSet, CaseSetup, Closure, Dependency, EvalCase, EvalRunRecord,
-    Fixture, HarnessVariant, ModelFixture, ModelIdentity, ModelRequirements, Oracle, RunMode,
-    Timing, VariantSurface, Verdict,
+    CaseBudgets, CaseRequirements, CaseSeeds, CaseSet, CaseSetup, Closure, Dependency, EvalCase,
+    EvalRunRecord, Fixture, HarnessVariant, ModelFixture, ModelIdentity, Oracle, RunMode, Timing,
+    VariantSurface, Verdict,
 };
 use oath_telemetry::redaction::TraceVisibility;
 use oath_telemetry::trace::TraceAccess;
@@ -122,7 +122,7 @@ fn case(cite: &str) -> EvalCase {
         model: ModelFixture::Scripted {
             script: serde_json::json!({ "turns": [answer("replayed")] }).to_string(),
         },
-        requires: ModelRequirements::default(),
+        requires: CaseRequirements::default(),
         oracles: vec![
             Oracle::TurnOutcome {
                 outcome: oath_core::session::LoopOutcome::TurnComplete,

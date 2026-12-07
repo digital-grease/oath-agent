@@ -80,9 +80,9 @@ Yours and the system's, never a project's. Every key is optional.
 | `[shell] banner`, `animate` | `true` | a theme's welcome banner, and its spinner |
 | `[shell.folder_themes]` | none | a theme for each folder and the folders in it, a folder absolute or under `~`, at most 256 |
 | `[theme]` | none | a theme file's sections, applied over whichever theme is chosen |
-| `[sandbox] toolchains` | none | folders shown read-only in every sandbox, `~/` or absolute, at most 16 ([Sandbox](sandbox.md)) |
+| `[sandbox] toolchains` | none | folders shown read-only in every sandbox, `~/` or absolute, at most 16, an evaluation's runs among them ([Sandbox](sandbox.md)) |
 | `[sandbox] path` | none | `PATH` entries inside those folders, before the system's |
-| `[sandbox] cache` | `false` | one writable build cache for every sandbox, `~/.cache/oath/build-cache` |
+| `[sandbox] cache` | `false` | one writable build cache for every sandbox, `~/.cache/oath/build-cache`; never an evaluation's, so each run starts from its case alone |
 | `[sandbox] cache_environment` | six build tools' variables when `cache = true` | variables set to directories inside the cache |
 | `[python] idle_minutes` | `30` | a kernel unused this long is saved and ended, then restored at its next use, 1 to 10,080 |
 | `[python] max_kernels` | `4` | the most kernels a host runs at once, 1 to 64 |

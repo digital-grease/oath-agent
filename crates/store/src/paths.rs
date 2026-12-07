@@ -13,13 +13,19 @@ use crate::error::{StoreError, StoreResult};
 ///
 /// Resolution order:
 ///
-/// * an explicit override, for tests and for running several instances;
+/// * an explicit override, for tests and for running several instances,
+///   made absolute against the current directory when relative;
 /// * `XDG_DATA_HOME` on unix, `LOCALAPPDATA` on Windows;
 /// * `$HOME/.local/share` on unix.
 #[must_use]
 pub fn data_dir(override_path: Option<PathBuf>) -> Option<PathBuf> {
+    // A relative override names a directory under the folder the command
+    // was started in, and is made absolute there, once: a host's own
+    // directories are reserved by where they lie, and a relative path
+    // reserves nothing (`oath_execution::reserved`), so a session's folder,
+    // or an evaluation's toolchain folder, could otherwise be or hold it.
     if let Some(path) = override_path {
-        return Some(path);
+        return Some(std::path::absolute(&path).unwrap_or(path));
     }
     platform_data_root().map(|root| root.join(APP_DIR))
 }
@@ -401,6 +407,18 @@ mod tests {
     fn an_override_wins() {
         let explicit = PathBuf::from("/tmp/somewhere");
         assert_eq!(data_dir(Some(explicit.clone())), Some(explicit));
+    }
+
+    // A relative override is the directory under the folder the command was
+    // started in, made absolute there, since a host reserves its own
+    // directories by where they lie and a relative path reserves nothing.
+    #[test]
+    fn a_relative_override_is_made_absolute_where_the_command_started() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            data_dir(Some(PathBuf::from("data"))),
+            Some(here.join("data"))
+        );
     }
 
     #[test]

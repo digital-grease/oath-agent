@@ -94,6 +94,8 @@ pub struct Experiments {
     judge: Option<Arc<dyn Judge>>,
     live: Option<LiveModels>,
     resolver: Option<Arc<dyn oath_inference::credential::CredentialResolver>>,
+    toolchain: Option<Arc<oath_execution::sandbox::toolchain::Toolchain>>,
+    programs: Arc<super::runner::ProgramsProbed>,
 }
 
 /// A pair's case, version and repetition.
@@ -114,7 +116,7 @@ impl Experiments {
     /// Experiments kept in `exports`, each trial's lab timed as `timing`
     /// says: a fixed clock started afresh for each lab, or the system's.
     #[must_use]
-    pub const fn new(exports: ExportDirectory, timing: Timing) -> Self {
+    pub fn new(exports: ExportDirectory, timing: Timing) -> Self {
         Self {
             exports,
             timing,
@@ -123,6 +125,8 @@ impl Experiments {
             judge: None,
             live: None,
             resolver: None,
+            toolchain: None,
+            programs: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         }
     }
 
@@ -157,6 +161,46 @@ impl Experiments {
     pub fn with_embedding(mut self, source: EmbeddingConfig) -> Self {
         self.embedding = Some(source);
         self
+    }
+
+    /// Every lab shows its runs the person's toolchain, `toolchain`, judged
+    /// once by [`super::judge_toolchain`].
+    #[must_use]
+    pub fn with_toolchain(
+        mut self,
+        toolchain: Arc<oath_execution::sandbox::toolchain::Toolchain>,
+    ) -> Self {
+        self.toolchain = Some(toolchain);
+        self
+    }
+
+    /// Whether every lab's sandbox runs each program `cases` require, each
+    /// probed once, before any trial runs: an experiment one of whose cases
+    /// would be refused is refused whole, nothing spent. Its search phase asks
+    /// it of its search cases; a caller holding its sealed held-out cases too
+    /// asks it of both before the search phase, so a held-out case that cannot
+    /// run here is found before anything is spent on the search.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::Case`] naming the first case and program that
+    /// does not run here, and why.
+    pub async fn requirements_held<'c>(
+        &self,
+        cases: impl IntoIterator<Item = &'c EvalCase>,
+    ) -> Result<(), EvalError> {
+        let backend: Arc<dyn oath_execution::sandbox::SandboxBackend> =
+            Arc::new(oath_execution::sandbox::BubblewrapBackend::locate());
+        for case in cases {
+            super::runner::programs_held_in(
+                &backend,
+                self.toolchain.as_ref(),
+                case,
+                &self.programs,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Every lab asks `judge` its cases' `MODEL_JUDGE` oracles.
@@ -273,6 +317,7 @@ impl Experiments {
         manifest.validate().map_err(EvalError::Case)?;
         self.runnable(manifest, access)?;
         let ordered = Self::matching(&manifest.evaluation.search, cases)?;
+        self.requirements_held(ordered.iter().copied()).await?;
         self.exports.save_experiment(manifest)?;
         let pairs = self
             .run_phase(manifest, CaseSet::Search, &ordered, access)
@@ -354,6 +399,7 @@ impl Experiments {
             ));
         }
         let ordered = Self::matching(&refs, cases)?;
+        self.requirements_held(ordered.iter().copied()).await?;
         let pairs = self
             .run_phase(&manifest, CaseSet::HeldOut, &ordered, access)
             .await?;
@@ -509,6 +555,9 @@ impl Experiments {
         }
         if let Some(resolver) = &self.resolver {
             lab = lab.with_credential_resolver(Arc::clone(resolver));
+        }
+        if let Some(toolchain) = &self.toolchain {
+            lab = lab.with_toolchain(Arc::clone(toolchain));
         }
         Ok(lab)
     }
@@ -735,6 +784,9 @@ impl Experiments {
             }
             if let Some(judge) = &self.judge {
                 lab = lab.with_judge(Arc::clone(judge));
+            }
+            if let Some(toolchain) = &self.toolchain {
+                lab = lab.with_toolchain(Arc::clone(toolchain));
             }
             let variant = record.variant.without(
                 Subsystem::DynamicRouting,

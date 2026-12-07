@@ -10,9 +10,13 @@
 //! read-only over it; the host's system layout read-only; a private `/tmp`
 //! and home; no network; the backend's constant environment and nothing of
 //! the host's; the spec's limits and syscall filter, in a cgroup of its own;
-//! and Landlock's restriction as the caller's host found it at its start. No
-//! person's toolchain is bound: an evaluation lab's runtime binds none for
-//! its agent's processes, so its evaluator's command sees what they see.
+//! and Landlock's restriction as the caller's host found it at its start.
+//! The person's toolchain, where the caller gives one, is placed at the
+//! launch as the supervisor places it for an agent's command: its folders
+//! read-only, their secret paths masked and the masks held until the sandbox
+//! ends, its `PATH` entries before the constant, so an evaluation lab's
+//! evaluator's command sees what its agent's processes see. The caller gives it
+//! without a build cache: an evaluation binds none.
 //!
 //! A timeout ends the whole sandbox, as the supervisor's does
 //! ([`SandboxBackend::stop`]), and what the pipes still hold is read for at
@@ -23,10 +27,12 @@
 //! # What it does not do
 //!
 //! It registers no process and no sandbox and writes no event: the command is
-//! no agent's act, and nothing of it is the ledger's. It walks nothing: the
-//! folder is the caller's own, made for the command alone, so there is no
-//! person's protected path to bind read-only and no secret path of a
-//! person's to mask, and what the command prints reaches no model. A backend
+//! no agent's act, and nothing of it is the ledger's. It walks nothing of
+//! the folder: the folder is the caller's own, made for the command alone,
+//! so there is no person's protected path in it to bind read-only and no
+//! secret path of a person's to mask, and what the command prints reaches
+//! no model. A toolchain's folders are walked as any launch walks them,
+//! the walk kept by the toolchain the caller gives. A backend
 //! that cannot run the command refuses and nothing runs: there is no
 //! unconfined fallback.
 
@@ -38,10 +44,12 @@ use oath_core::process::{CommandLine, LimitReached, ProcessStatus};
 use oath_core::sandbox::SandboxDenialReason;
 
 use super::landlock::Landlock;
+use super::toolchain::{self, Toolchain};
 use super::{
-    HostBindings, SandboxBackend, SandboxRefusal, SandboxedChild, SystemLayout, WORKSPACE_TARGET,
-    WorkspaceAccess, derive_spec, with_landlock,
+    HostBindings, MaskFiles, SandboxBackend, SandboxRefusal, SandboxedChild, SystemLayout,
+    WORKSPACE_TARGET, WorkspaceAccess, derive_spec, with_landlock, with_toolchain,
 };
+use crate::secret_paths::SecretRules;
 
 /// The most of each stream's end kept: its last 32 KiB.
 ///
@@ -63,6 +71,8 @@ pub struct Unrecorded<'a> {
     pub timeout: Duration,
     /// What the caller's host found of Landlock's restriction at its start.
     pub landlock: &'a Landlock,
+    /// The person's toolchain, placed at the launch, or none.
+    pub toolchain: Option<&'a Arc<Toolchain>>,
 }
 
 /// How the command ended.
@@ -100,6 +110,10 @@ pub struct UnrecordedRun {
     pub stdout: Tail,
     /// The end of its standard error.
     pub stderr: Tail,
+    /// Each toolchain folder declared and not bound at its launch, and
+    /// why: a program from one is then not found, or found without its
+    /// files, and the program's own error would not say why.
+    pub toolchain_left_out: Vec<(String, String)>,
 }
 
 /// Why a command came to no end the host could tell.
@@ -125,20 +139,55 @@ pub async fn run(
 ) -> Result<UnrecordedRun, UnrecordedError> {
     let layout = SystemLayout::discover();
     let git_metadata = std::fs::symlink_metadata(request.folder.join(".git")).is_ok();
-    let spec = with_landlock(
+    let mut spec = with_landlock(
         derive_spec(WorkspaceAccess::ReadWrite, git_metadata, &layout),
         request.landlock,
     );
+    let reserved = crate::reserved::ReservedDirectories::default();
+    // Placed off the async threads: a folder's first walk lists every entry
+    // in it, as the supervisor's launch does.
+    let placed = match request.toolchain {
+        Some(toolchain) => {
+            let toolchain = Arc::clone(toolchain);
+            let held = reserved.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    toolchain.place(&Arc::new(SecretRules::built_in()), &held)
+                })
+                .await
+                .map_err(|error| {
+                    UnrecordedError::Refused(SandboxRefusal::new(
+                        SandboxDenialReason::BackendFailed,
+                        format!("the person's toolchain could not be placed: {error}"),
+                    ))
+                })?,
+            )
+        }
+        None => None,
+    };
+    let mut masks = None;
+    if let Some(placed) = &placed {
+        spec = with_toolchain(spec, placed);
+        let targets = toolchain::mask_targets(None, Some(placed));
+        if !targets.is_empty() {
+            masks = Some(MaskFiles::write_targets(&targets, None).map_err(|error| {
+                UnrecordedError::Refused(SandboxRefusal::new(
+                    SandboxDenialReason::BackendFailed,
+                    format!("the masks of the person's toolchain: {error}"),
+                ))
+            })?);
+        }
+    }
     let bindings = HostBindings {
         workspace_root: request.folder.to_path_buf(),
         layout,
         python_runtime: None,
         extensions: std::collections::BTreeMap::new(),
-        reserved: crate::reserved::ReservedDirectories::default(),
+        reserved,
         egress: None,
-        masks: None,
+        masks: masks.clone(),
         landlock: request.landlock.step().cloned(),
-        toolchain: None,
+        toolchain: placed.as_ref().map(toolchain::Placed::binding),
     };
     let prepared = backend
         .prepare(&spec, &bindings)
@@ -158,8 +207,8 @@ pub async fn run(
                 format!("{} could not be launched: {error}", request.command.program),
             ))
         })?;
-    let mut child =
-        SandboxedChild::new(spawned, Arc::clone(backend)).holding_masks(prepared.masks().cloned());
+    let mut child = SandboxedChild::new(spawned, Arc::clone(backend))
+        .holding_masks(prepared.masks().cloned().or(masks));
     let waited = supervise(backend.as_ref(), &mut child, request.timeout).await;
     // Ended whole before anything is said of it, however it ended, so
     // nothing of it is left running in the folder.
@@ -183,6 +232,7 @@ pub async fn run(
         limit_reached,
         stdout: out,
         stderr: err,
+        toolchain_left_out: placed.map(|placed| placed.left_out).unwrap_or_default(),
     })
 }
 

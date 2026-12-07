@@ -578,3 +578,280 @@ fn a_forgotten_lab_keeps_its_runs_as_metadata_and_nothing_they_said() {
     ));
     assert!(!data.path().join("eval").exists());
 }
+
+/// A case file of format 3 answering once, its oracles `oracles` and what it
+/// requires `requires`, TOML lines each.
+fn answering_case(id: &str, requires: &str, oracles: &str) -> String {
+    format!(
+        r#"format_version = 3
+id = "{id}"
+version = 1
+category = "coding"
+prompt = "say what it defines"
+{requires}
+
+[fixture.files]
+"src/lib.rs" = "pub fn one() -> u8 {{ 1 }}\n"
+
+[setup]
+objective = "say what it defines"
+
+[model]
+kind = "SCRIPTED"
+script = '{{"turns": [{{"kind": "RESPOND", "items": [{{"kind": "ASSISTANT_TEXT", "text": "one"}}]}}]}}'
+
+{oracles}
+"#
+    )
+}
+
+// `oath eval run` shows its lab's runs the person's toolchain as their
+// `config.toml` declares it; and a corpus one of whose cases requires a program
+// this host's sandbox cannot run is refused before any case of it runs, naming
+// the program, so nothing is spent on a corpus that cannot be run whole.
+#[test]
+fn an_eval_run_shows_the_persons_toolchain_and_refuses_a_corpus_it_cannot_run_before_any_runs() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = crate::scratch::tempdir().unwrap();
+    let corpus = crate::scratch::tempdir().unwrap();
+    let config = crate::scratch::tempdir().unwrap();
+    let home = crate::scratch::tempdir().unwrap();
+    let write = |relative: &str, text: &str| {
+        let path = corpus.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    // Read first, and passing wherever it runs.
+    write(
+        "search/answers/plain.toml",
+        &answering_case(
+            "answers/plain",
+            "",
+            "[[oracles]]\nkind = \"TURN_OUTCOME\"\noutcome = \"TURN_COMPLETE\"",
+        ),
+    );
+    write(
+        "search/tools/probe.toml",
+        &answering_case(
+            "tools/probe",
+            "requires = { programs = [\"oath-probe\"] }",
+            // The person's own secret paths are masked in the toolchain an
+            // evaluation shows, as in a session's.
+            "[[oracles]]\nkind = \"COMMAND_EXIT\"\ncommand = [\"sh\", \"-c\", \"oath-probe | grep -q 'probe ran' && test ! -s /home/agent/tc/registry-token\"]",
+        ),
+    );
+    let run = || {
+        crate::scratch::oath_command()
+            .arg("--data-dir")
+            .arg(data.path())
+            .args(["eval", "run", "--corpus"])
+            .arg(corpus.path())
+            .args(["--seed", "3"])
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("HOME", home.path())
+            .output()
+            .expect("oath runs")
+    };
+
+    let refused = run();
+    let stdout = String::from_utf8_lossy(&refused.stdout);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("tools/probe@1 requires oath-probe")
+            && stderr.contains("[sandbox] toolchains"),
+        "{stderr}"
+    );
+    assert!(run_ids(&stdout).is_empty(), "no case ran: {stdout}");
+    // Refused before a lab is opened, so nothing is left behind.
+    assert!(
+        std::fs::read_dir(data.path().join("eval/labs")).map_or(true, |mut d| d.next().is_none()),
+        "no lab is left behind"
+    );
+
+    let bin = home.path().join("tc/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("oath-probe"), "#!/bin/sh\necho probe ran\n").unwrap();
+    std::fs::set_permissions(
+        bin.join("oath-probe"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(home.path().join("tc/registry-token"), "PERSONS-SECRET\n").unwrap();
+    std::fs::create_dir_all(config.path().join("oath/policies")).unwrap();
+    std::fs::write(
+        config.path().join("oath/policies/secrets.toml"),
+        "schema_version = 1\nsecret_paths = [\"registry-token\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config.path().join("oath/config.toml"),
+        "schema_version = 1\n\n[sandbox]\ntoolchains = [\"~/tc\"]\npath = [\"~/tc/bin\"]\n",
+    )
+    .unwrap();
+    let out = ok(&run());
+    assert!(out.contains("tools/probe@1  PASS"), "{out}");
+    assert!(out.contains("2 run, 0 not passed"), "{out}");
+}
+
+/// An executable `oath-probe` in `bin`, which says it ran.
+fn probe_program(bin: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(bin).unwrap();
+    std::fs::write(bin.join("oath-probe"), "#!/bin/sh\necho probe ran\n").unwrap();
+    std::fs::set_permissions(
+        bin.join("oath-probe"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+}
+
+/// A corpus at `root` of one search case requiring `oath-probe`.
+fn probing_corpus(root: &Path) {
+    let path = root.join("search/tools/probe.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        answering_case(
+            "tools/probe",
+            "requires = { programs = [\"oath-probe\"] }",
+            "[[oracles]]\nkind = \"COMMAND_EXIT\"\ncommand = [\"oath-probe\"]",
+        ),
+    )
+    .unwrap();
+}
+
+// A corpus or a data directory named relative to the folder the command works
+// in is reserved where it lies, as one named absolutely is, so a toolchain
+// folder that is it is left out of every sandbox and a case requiring a program
+// of it is refused; the same folder, when it is neither, is shown. Each
+// toolchain folder lies beside the project's corpus the command would read by
+// default, `tests/evals` there, so only the relative name reserves it.
+#[test]
+fn a_relative_corpus_or_data_directory_is_never_shown_to_a_run_through_the_toolchain() {
+    let home = crate::scratch::tempdir().unwrap();
+    let elsewhere = crate::scratch::tempdir().unwrap();
+    let project = home.path().join("proj");
+    let other_data = elsewhere.path().join("data");
+    let other_corpus = elsewhere.path().join("corpus");
+    probing_corpus(&other_corpus);
+    let run = |toolchain: &str, cwd: &Path, data: &str, corpus: &str| {
+        let config = home
+            .path()
+            .join(format!(".config-{}", toolchain.replace('/', "-")));
+        std::fs::create_dir_all(config.join("oath")).unwrap();
+        std::fs::write(
+            config.join("oath/config.toml"),
+            format!(
+                "schema_version = 1\n\n[sandbox]\ntoolchains = [\"~/{toolchain}\"]\n\
+                 path = [\"~/{toolchain}/bin\"]\n"
+            ),
+        )
+        .unwrap();
+        crate::scratch::oath_command()
+            .current_dir(cwd)
+            .args([
+                "--data-dir",
+                data,
+                "eval",
+                "run",
+                "--corpus",
+                corpus,
+                "--seed",
+                "4",
+            ])
+            .env("XDG_CONFIG_HOME", &config)
+            .env("HOME", home.path())
+            .output()
+            .expect("oath runs")
+    };
+    // The corpus, named relative: its folder is the toolchain's.
+    probe_program(&project.join("corpus/bin"));
+    probing_corpus(&project.join("corpus"));
+    // The data directory, named relative: its folder is the toolchain's.
+    probe_program(&project.join("data/bin"));
+    for (what, toolchain, data, corpus) in [
+        (
+            "a relative corpus",
+            "proj/corpus",
+            other_data.to_str().unwrap(),
+            "corpus",
+        ),
+        (
+            "a relative data directory",
+            "proj/data",
+            "data",
+            other_corpus.to_str().unwrap(),
+        ),
+    ] {
+        let refused = run(toolchain, &project, data, corpus);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success() && stderr.contains("tools/probe@1 requires oath-probe"),
+            "{what}: {stderr}"
+        );
+        // Named by neither, the same folder is shown.
+        let shown = ok(&run(
+            toolchain,
+            elsewhere.path(),
+            other_data.to_str().unwrap(),
+            other_corpus.to_str().unwrap(),
+        ));
+        assert!(shown.contains("tools/probe@1  PASS"), "{what}: {shown}");
+    }
+}
+
+// An experiment asks what every case it holds needs of the sandbox, its sealed
+// held-out cases' among them, before its search phase, so one whose held-out
+// case could not run here is refused before anything is spent or kept.
+#[test]
+fn an_experiment_whose_held_out_case_cannot_run_here_is_refused_before_its_search() {
+    let data = crate::scratch::tempdir().unwrap();
+    let corpus = crate::scratch::tempdir().unwrap();
+    let write = |relative: &str, text: &str| {
+        let path = corpus.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "search/answers/plain.toml",
+        &answering_case(
+            "answers/plain",
+            "",
+            "[[oracles]]\nkind = \"TURN_OUTCOME\"\noutcome = \"TURN_COMPLETE\"",
+        ),
+    );
+    write(
+        "heldout/tools/absent.toml",
+        &answering_case(
+            "tools/absent",
+            "requires = { programs = [\"oath-probe-absent\"] }",
+            "[[oracles]]\nkind = \"TURN_OUTCOME\"\noutcome = \"TURN_COMPLETE\"",
+        ),
+    );
+    let refused = oath(
+        data.path(),
+        &[
+            "eval",
+            "experiment",
+            "run",
+            "--corpus",
+            corpus.path().to_str().unwrap(),
+            "--off",
+            "memory",
+            "--seed",
+            "3",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && stderr.contains("requires oath-probe-absent"),
+        "{stderr}"
+    );
+    assert!(
+        std::fs::read_dir(data.path().join("eval/labs")).map_or(true, |mut d| d.next().is_none()),
+        "no trial ran"
+    );
+    let listed = ok(&oath(data.path(), &["eval", "experiment", "list"]));
+    assert!(!listed.contains("experiment_"), "none kept: {listed}");
+}

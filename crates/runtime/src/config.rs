@@ -289,6 +289,10 @@ pub struct RuntimeConfig {
     /// into each sandbox that runs a command or a kernel. `None`: a sandbox is
     /// as before.
     pub toolchain: Option<ToolchainConfig>,
+    /// The person's toolchain already judged, shared with whoever judged it,
+    /// over [`Self::toolchain`]: an evaluation lab's, judged once for every
+    /// run it makes, so each folder is walked once a lab and not once a run.
+    pub judged_toolchain: Option<Arc<oath_execution::sandbox::toolchain::Toolchain>>,
     /// Where memory's vectors come from, if anywhere. `None`: recall runs its
     /// exact and full-text channels only.
     pub embedding: Option<EmbeddingConfig>,
@@ -410,6 +414,7 @@ impl RuntimeConfig {
             landlock_step: None,
             landlock_probe: None,
             toolchain: None,
+            judged_toolchain: None,
             embedding: None,
             curator: None,
             curator_deployment: None,
@@ -634,6 +639,18 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_toolchain(mut self, toolchain: ToolchainConfig) -> Self {
         self.toolchain = (!toolchain.declaration.is_empty()).then_some(toolchain);
+        self
+    }
+
+    /// Bind `toolchain`, judged already, into each sandbox that runs a
+    /// command or a kernel, in place of judging [`Self::toolchain`] at the
+    /// start: its kept walks are shared with whoever else holds it.
+    #[must_use]
+    pub fn with_judged_toolchain(
+        mut self,
+        toolchain: Arc<oath_execution::sandbox::toolchain::Toolchain>,
+    ) -> Self {
+        self.judged_toolchain = Some(toolchain);
         self
     }
 

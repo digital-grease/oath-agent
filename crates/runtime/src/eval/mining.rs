@@ -1057,6 +1057,29 @@ pub fn held_out_corpus(directories: &EvalDirectories) -> (Option<PathBuf>, Vec<S
     (user.or(system), notices)
 }
 
+/// Every held-out corpus `eval.toml` names, the system's and the person's,
+/// where each names one: what no folder of an evaluation's toolchain may
+/// be, hold or lie within, whichever of them is read. A file that cannot be
+/// read names none; [`held_out_corpus`] says so.
+#[must_use]
+pub fn held_out_corpora(directories: &EvalDirectories) -> Vec<PathBuf> {
+    [&directories.system, &directories.user]
+        .into_iter()
+        .zip([
+            oath_core::config_error::ConfigLayer::System,
+            oath_core::config_error::ConfigLayer::Person,
+        ])
+        .filter_map(|(path, layer)| {
+            let path = path.as_ref().filter(|p| p.exists())?;
+            read_eval_file(path, layer)
+                .ok()?
+                .corpus
+                .and_then(|c| c.held_out)
+                .filter(|named| named.is_absolute())
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BudgetTable {

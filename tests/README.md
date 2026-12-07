@@ -59,9 +59,23 @@ command, which never runs. It sees the host's system files read-only, a private 
 home, no environment of the host's and no network, ever: a case whose
 command needs the network, to fetch a crate or a package, cannot be written,
 so its fixture holds what the command needs, or the command needs nothing
-beyond the system's own toolchain. A toolchain kept in the person's home,
-rustup's among them, is not there: `/usr/bin/rustc` as a rustup proxy finds
-no toolchain in the sandbox's empty home. It passes on `exit_code`, below 126, since
+beyond the system's own toolchain and the person's. The person's toolchain,
+`[sandbox] toolchains` and `path` in their `config.toml`, is shown to a
+lab's runs as to a session's, the agent's processes and the evaluator's
+commands alike, read-only, and never its build cache, which would carry one
+run's leavings into another; a folder of it that holds a corpus being run, the
+evaluation directory or oath's data directory is left out. A case says which
+programs it needs the sandbox to run, so a host that lacks one refuses it
+before anything runs rather than failing it:
+
+```toml
+requires = { programs = ["rustc"] }
+```
+
+Each is a bare name, looked up on the sandbox's `PATH`, whose `--version`
+must run and exit 0 in the lab's sandbox; `oath eval run` asks it of every
+case before the first runs, so a corpus it cannot run whole is refused
+whole. It passes on `exit_code`, below 126, since
 a shell says 126 and above for a command it could not run or one a signal
 ended; it fails on any other, on a signal or past its timeout, and is undecided where no
 sandbox can run it; it is never run unconfined. How it ended is shown to
