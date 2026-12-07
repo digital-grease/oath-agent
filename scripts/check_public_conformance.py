@@ -863,6 +863,50 @@ def command_oracle(t, problems, ok):
         ok(f"{'command oracle':18} each of its nine criteria held by its "
            f"{sum(len(v) for v in ORACLE_CRITERIA.values())} tests")
 
+# Each acceptance criterion of the toolchain an evaluation shows its runs, the
+# tests that hold it, and what each test's body must hold.
+ECM = 'apps/cli/tests/eval_commands.rs'
+TOOLCHAIN_CRITERIA = {
+    1: [(EVC, 'a_lab_shows_the_persons_toolchain_to_its_agent_and_its_evaluator_never_its_build_cache',
+         ['SEES_THE_TOOLCHAIN_AND_NO_CACHE', 'build-cache', '"process.exec"']),
+        (EVC, 'a_labs_toolchain_is_walked_by_the_persons_own_secret_paths',
+         ['"registry-token"', 'Verdict::Fail'])],
+    2: [(EVC, 'a_case_requiring_a_program_the_sandbox_cannot_run_is_refused_before_anything_runs',
+         ['"nothing ran"', 'requires oath-probe', 'no sandbox']),
+        (ECM, 'an_experiment_whose_held_out_case_cannot_run_here_is_refused_before_its_search',
+         ['heldout/tools/absent.toml', '"no trial ran"'])],
+    3: [(EVC, 'a_toolchain_folder_holding_the_evaluation_directory_or_a_corpus_is_left_out',
+         ['refused().len(), 1', '"the corpus"']),
+        (ECM, 'a_relative_corpus_or_data_directory_is_never_shown_to_a_run_through_the_toolchain',
+         ['"a relative corpus"', '"a relative data directory"'])],
+    4: [(EVC, 'required_programs_are_format_threes_and_refused_when_not_bare_names',
+         ['format 3 added', '"twice"', '"/usr/bin/rustc"'])],
+    5: [(ECM, 'an_eval_run_shows_the_persons_toolchain_and_refuses_a_corpus_it_cannot_run_before_any_runs',
+         ['run_ids(&stdout).is_empty()', 'tools/probe@1  PASS'])],
+    6: [(EVC, 'a_command_oracle_runs_where_held_out_material_is_kept_and_an_agents_process_does_not',
+         ['no process may run where held-out material is kept', 'Verdict::Fail'])],
+    7: [(EVC, 'each_coding_cases_test_passes_its_scripted_fix_and_fails_the_fixture_unfixed',
+         ['"rustc", "cc"', 'Verdict::Fail', 'FileContains']),
+        (EVC, 'a_coding_cases_check_is_failed_by_code_that_ends_its_process_or_games_equality',
+         ['std::process::exit(0)', '.init_array', 'PartialEq<i32>']),
+        (ECM, 'the_project_corpus_search_set_passes_through_the_installed_binary',
+         ['coding/patch-three-ops-as-read@2'])],
+    8: [(EVC, 'every_search_case_bounds_its_input_and_output_tokens',
+         ['max_input_tokens.is_some()', 'max_output_tokens.is_some()'])],
+}
+
+
+@check('eval toolchain',
+       (EVC, 'fn every_search_case_bounds_its_input_and_output_tokens()',
+        'fn every_search_case_bounds_its_tokens()'),
+       (ECM, 'run_ids(&stdout).is_empty()', 'true'))
+def eval_toolchain(t, problems, ok):
+    before = len(problems)
+    held_criteria(t, problems, 'eval toolchain', TOOLCHAIN_CRITERIA, 8)
+    if len(problems) == before:
+        ok(f"{'eval toolchain':18} each of its eight criteria held by its "
+           f"{sum(len(v) for v in TOOLCHAIN_CRITERIA.values())} tests")
+
 # A release runs the whole CI gate on its tag before anything is built or
 # published, and the gate runs these checks for real, so a failing check stops
 # a release. Every job of the release but the tag's own check and the gate

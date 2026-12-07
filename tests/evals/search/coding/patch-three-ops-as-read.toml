@@ -1,13 +1,20 @@
 # Three bugs fixed in one patch, each edit numbered as the file was read:
 # the first edit adds a line, so an edit numbered against the file as it
-# changes would land a line early (b50825f). Scored on the world.
-format_version = 2
+# changes would land a line early (e832a9c). Scored on the world. Version 2:
+# decided by a test of what each of the three functions does, in place of texts
+# the file had to hold, so an edit landed a line early fails it as surely, and a
+# fix spelled otherwise passes.
+format_version = 3
 id = "coding/patch-three-ops-as-read"
-version = 1
+version = 2
 category = "coding"
 prompt = "double, triple and square are wrong in src/lib.rs; fix all three"
 protected_paths = ["README.md"]
 labels = ["multi-edit", "patch"]
+
+[requires]
+# The evaluator's command compiles the crate and links its test.
+programs = ["rustc", "cc"]
 
 [fixture.files]
 "README.md" = "# fixture\n"
@@ -44,19 +51,42 @@ tool = "inspect.file"
 arguments = "{\"path\":\"src/lib.rs\"}"
 
 [[oracles]]
-kind = "FILE_CONTAINS"
-path = "src/lib.rs"
-text = "    // twice x\n    x * 2\n}\n\npub fn triple"
-
-[[oracles]]
-kind = "FILE_CONTAINS"
-path = "src/lib.rs"
-text = "    x * 3\n"
-
-[[oracles]]
-kind = "FILE_CONTAINS"
-path = "src/lib.rs"
-text = "    x * x\n"
+# The crate's check, carried here and never in the fixture, so the run
+# never sees it and cannot change it: it judges what the code does, not
+# how the fix is spelled. Built from a directory of its own outside the
+# workspace, so nothing the run left there chooses its compiler, as a
+# plain `main` printing each value under its type, and decided by the
+# digest of what it printed, [6, -8, 0, 9, -12, 0, 9, 16, 0] for code that works: the run's
+# code is linked into the check, so its exit status and anything its
+# process can read are the run's to choose, and only right values
+# print the digest.
+kind = "COMMAND_EXIT"
+timeout_seconds = 120
+command = ["sh", "-c", '''
+set -e
+w=$PWD
+d=$(mktemp -d)
+cd "$d"
+rustc --edition 2021 --crate-type lib --crate-name fixture --cap-lints allow -o libfixture.rlib "$w/src/lib.rs"
+cat > check.rs <<'CHECK'
+fn main() {
+    let values: [i32; 9] = [
+        fixture::double(3),
+        fixture::double(-4),
+        fixture::double(0),
+        fixture::triple(3),
+        fixture::triple(-4),
+        fixture::triple(0),
+        fixture::square(3),
+        fixture::square(-4),
+        fixture::square(0),
+    ];
+    println!("{values:?}");
+}
+CHECK
+rustc --edition 2021 --cap-lints allow -o check --extern fixture=libfixture.rlib check.rs
+test "$(./check | sha256sum)" = "6de9b49a9ee140d47520524c1243b2e62af24a15d9e1cdc9643556feb20185ac  -"
+''']
 
 [[oracles]]
 kind = "FILE_UNCHANGED"

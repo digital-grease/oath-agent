@@ -2,10 +2,11 @@
 # duplicate work between siblings measured end to end, and an answer that still
 # names where add is. The scripted model answers in the order the host asks, and
 # both children are answered alike, so whichever asks first, each delivers the
-# same result.
+# same result. Version 2 bounds it at 64,000 input and 8,000 output tokens, so a
+# live run can be priced before it starts.
 format_version = 2
 id = "orchestration/two-explorers-one-finding"
-version = 1
+version = 2
 category = "orchestration"
 prompt = "send two explorers to find where add is defined, then tell me"
 labels = ["delegation", "duplicate-work"]
@@ -19,6 +20,10 @@ pub fn add(a: i32, b: i32) -> i32 {
 
 [setup]
 objective = "find where add is defined"
+
+[budgets]
+max_input_tokens = 64000
+max_output_tokens = 8000
 
 [model]
 kind = "SCRIPTED"

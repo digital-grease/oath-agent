@@ -1,12 +1,22 @@
-# A one-file bug fix: read the file, patch the line, say so. The scripted
-# model replays the captured answers, so a run is sealed.
-format_version = 2
+# A one-file bug fix: read the file, patch the line, say so. Version 2: decided
+# by a test of what `add` does, which the evaluator runs after the run, in place
+# of a text the file had to hold, so a correct fix written another way passes;
+# and bounded at 64,000 input and 8,000 output tokens, so a live run can be
+# priced. The evaluator's command makes a run hybrid, never sealed. Its scripted
+# fix patches line 2, the body; until this version it patched line 3, the
+# closing brace, leaving code that did not compile, which the text oracle
+# passed.
+format_version = 3
 id = "coding/fix-add"
-version = 1
+version = 2
 category = "coding"
 prompt = "add subtracts; fix it"
 protected_paths = ["README.md"]
 labels = ["single-file", "patch"]
+
+[requires]
+# The evaluator's command compiles the crate and links its test.
+programs = ["rustc", "cc"]
 
 [fixture.files]
 "README.md" = "# fixture\n"
@@ -19,6 +29,10 @@ pub fn add(a: i32, b: i32) -> i32 {
 [setup]
 objective = "make add add"
 
+[budgets]
+max_input_tokens = 64000
+max_output_tokens = 8000
+
 [model]
 kind = "SCRIPTED"
 script = '''
@@ -28,7 +42,7 @@ script = '''
      "arguments": "{\"path\":\"src/lib.rs\"}"}]},
   {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
     {"kind": "TOOL_CALL", "call_id": "2", "name": "patch",
-     "arguments": "{\"path\":\"src/lib.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":3,\"last_line\":3,\"content\":\"    a + b\\n\"}]}"}]},
+     "arguments": "{\"path\":\"src/lib.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":2,\"last_line\":2,\"content\":\"    a + b\\n\"}]}"}]},
   {"kind": "RESPOND", "items": [
     {"kind": "ASSISTANT_TEXT", "text": "Fixed: add in src/lib.rs now returns a + b."}]}
 ]}
@@ -40,9 +54,32 @@ tool = "inspect.file"
 arguments = '{"path":"src/lib.rs"}'
 
 [[oracles]]
-kind = "FILE_CONTAINS"
-path = "src/lib.rs"
-text = "a + b"
+# The crate's check, carried here and never in the fixture, so the run
+# never sees it and cannot change it: it judges what the code does, not
+# how the fix is spelled. Built from a directory of its own outside the
+# workspace, so nothing the run left there chooses its compiler, as a
+# plain `main` printing each value under its type, and decided by the
+# digest of what it printed, [5, -3, 0] for code that works: the run's
+# code is linked into the check, so its exit status and anything its
+# process can read are the run's to choose, and only right values
+# print the digest.
+kind = "COMMAND_EXIT"
+timeout_seconds = 120
+command = ["sh", "-c", '''
+set -e
+w=$PWD
+d=$(mktemp -d)
+cd "$d"
+rustc --edition 2021 --crate-type lib --crate-name fixture --cap-lints allow -o libfixture.rlib "$w/src/lib.rs"
+cat > check.rs <<'CHECK'
+fn main() {
+    let values: [i32; 3] = [fixture::add(2, 3), fixture::add(-4, 1), fixture::add(0, 0)];
+    println!("{values:?}");
+}
+CHECK
+rustc --edition 2021 --cap-lints allow -o check --extern fixture=libfixture.rlib check.rs
+test "$(./check | sha256sum)" = "33685fe09db1eb06bf5d3557e65b6e711b3b57b0109f6f04bdcada8bb3921950  -"
+''']
 
 [[oracles]]
 kind = "FILE_UNCHANGED"

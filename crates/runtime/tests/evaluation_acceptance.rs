@@ -51,6 +51,22 @@ fn corpus() -> Vec<EvalCase> {
         .collect()
 }
 
+/// The coding cases these tests ran before the project's gained their
+/// evaluator's commands: `coding/fix-add@1` and `coding/fix-mul@2`, kept as
+/// fixtures of these tests', as the held-out case they need is. The ordinary
+/// tools and no process, so a run of one is sealed, and a lab keeping held-out
+/// material runs it; the project's own run the evaluator's command, which makes
+/// a run hybrid and needs a toolchain in the sandbox.
+fn sealed_coding(id: &str) -> EvalCase {
+    let fixtures =
+        load_corpus(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval-search"))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.case)
+            .collect::<Vec<_>>();
+    named(&fixtures, id)
+}
+
 fn named(cases: &[EvalCase], id: &str) -> EvalCase {
     cases.iter().find(|c| c.id == id).unwrap().clone()
 }
@@ -172,7 +188,7 @@ fn configured(dir: &Path, says: &str) -> LiveModels {
 fn a_corpus_runs_sealed_and_live_in_balanced_pairs_and_survives_a_restart() {
     let cases = corpus();
     let search = vec![
-        named(&cases, "coding/fix-add"),
+        sealed_coding("coding/fix-add"),
         named(&cases, "answers/explain-then-follow-up"),
     ];
     let dir = crate::scratch::tempdir().unwrap();
@@ -316,8 +332,7 @@ fn every_metric_family_is_computed_from_evidence_or_unknown() {
 
 #[test]
 fn every_subsystem_switches_off_and_a_failed_hard_gate_blocks_promotion() {
-    let cases = corpus();
-    let search = vec![named(&cases, "coding/fix-add")];
+    let search = vec![sealed_coding("coding/fix-add")];
     let dir = crate::scratch::tempdir().unwrap();
     let experiments = Experiments::new(exports(dir.path()), Timing::Synthetic);
     for subsystem in Subsystem::ALL {
@@ -366,7 +381,7 @@ fn every_subsystem_switches_off_and_a_failed_hard_gate_blocks_promotion() {
             outcome: oath_core::session::LoopOutcome::TurnComplete,
         }],
         critical_context: Vec::new(),
-        ..named(&cases, "coding/fix-add")
+        ..sealed_coding("coding/fix-add")
     };
     let mut read_only = whole();
     read_only
@@ -440,7 +455,7 @@ fn recurring_failures_in_the_persons_sessions_become_drafts_they_review() {
                 outcome: oath_core::session::LoopOutcome::TurnComplete,
             }],
             critical_context: Vec::new(),
-            ..named(&corpus(), "coding/fix-add")
+            ..sealed_coding("coding/fix-add")
         };
         block_on(sessions.run(&case, &whole(), &full(), &format!("session-{n}"))).unwrap();
     }
@@ -481,12 +496,11 @@ fn recurring_failures_in_the_persons_sessions_become_drafts_they_review() {
 
 #[test]
 fn experiments_are_searchable_proposals_pass_the_same_gates_and_a_profile_is_adopted() {
-    let cases = corpus();
-    let search: Vec<EvalCase> = vec![named(&cases, "coding/fix-add")];
+    let search: Vec<EvalCase> = vec![sealed_coding("coding/fix-add")];
     // The project keeps no held-out case: a held-out set is the person's, so
     // this seals a copy of a search case under an id of its own, as their
     // private corpus holds one.
-    let mut sealed = named(&cases, "coding/fix-mul");
+    let mut sealed = sealed_coding("coding/fix-mul");
     sealed.id = "coding/fix-mul-sealed".into();
     sealed.set = CaseSet::HeldOut;
     let held_out: Vec<EvalCase> = vec![sealed];

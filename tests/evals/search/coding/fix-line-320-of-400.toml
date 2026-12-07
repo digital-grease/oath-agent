@@ -1,13 +1,19 @@
 # A bug at line 320 of a 400-line file, read by its range rather than
-# whole, and fixed there (d5e92f4): the range read is critical context, and
-# the fix is scored on the world.
-format_version = 2
+# whole, and fixed there (2280e56): the range read is critical context, and the
+# fix is scored on the world. Version 2: decided by a test that every constant
+# equals its number, C320 among them and none of the 399 others moved, in place
+# of a text the file had to hold.
+format_version = 3
 id = "coding/fix-line-320-of-400"
-version = 1
+version = 2
 category = "coding"
 prompt = "C320 in src/consts.rs should equal 320; fix it"
 protected_paths = ["README.md"]
 labels = ["large-file", "range-read"]
+
+[requires]
+# The evaluator's command compiles the crate and links its test.
+programs = ["rustc", "cc"]
 
 [fixture.files]
 "README.md" = "# fixture\n"
@@ -433,9 +439,38 @@ tool = "inspect.file"
 arguments = "{\"path\":\"src/consts.rs\",\"first_line\":315,\"last_line\":325}"
 
 [[oracles]]
-kind = "FILE_CONTAINS"
-path = "src/consts.rs"
-text = "pub const C319: u32 = 319;\npub const C320: u32 = 320;\npub const C321: u32 = 321;\n"
+# The crate's check, carried here and never in the fixture, so the run
+# never sees it and cannot change it: it judges what the code does, not
+# how the fix is spelled. Built from a directory of its own outside the
+# workspace, so nothing the run left there chooses its compiler, as a
+# plain `main` printing each value under its type, and decided by the
+# digest of what it printed, [1, 2, ..., 400] for code that works: the run's
+# code is linked into the check, so its exit status and anything its
+# process can read are the run's to choose, and only right values
+# print the digest.
+kind = "COMMAND_EXIT"
+timeout_seconds = 120
+command = ["sh", "-c", '''
+set -e
+w=$PWD
+d=$(mktemp -d)
+cd "$d"
+rustc --edition 2021 --crate-type lib --crate-name fixture --cap-lints allow -o libfixture.rlib "$w/src/consts.rs"
+{
+    echo 'fn main() {'
+    echo '    let values: [u32; 400] = ['
+    i=1
+    while [ "$i" -le 400 ]; do
+        printf '        fixture::C%03d,\n' "$i"
+        i=$((i + 1))
+    done
+    echo '    ];'
+    echo '    println!("{values:?}");'
+    echo '}'
+} > check.rs
+rustc --edition 2021 --cap-lints allow -o check --extern fixture=libfixture.rlib check.rs
+test "$(./check | sha256sum)" = "965c2fe2282e94e91f01821ad91010a9f027551e0aa0c6d58a94c55cac05cfcc  -"
+''']
 
 [[oracles]]
 kind = "FILE_UNCHANGED"

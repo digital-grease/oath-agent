@@ -2,13 +2,21 @@
 # the repository holds is readable by anyone working on it, so it could not show
 # anything held out; held-out cases are kept in a private corpus `eval.toml`
 # names. Version 2, since a case that moves sets is another case to a store that
-# ran it.
-format_version = 2
+# ran it. Version 3: decided by a test of what `mul` does, in place of a text
+# the file had to hold, and bounded at 64,000 input and 8,000 output tokens. Its
+# scripted fix patches line 2, the body; until this version it patched line 3,
+# the closing brace, leaving code that did not compile, which the text oracle
+# passed.
+format_version = 3
 id = "coding/fix-mul"
-version = 2
+version = 3
 category = "coding"
 prompt = "mul adds; fix it"
 protected_paths = ["README.md"]
+
+[requires]
+# The evaluator's command compiles the crate and links its test.
+programs = ["rustc", "cc"]
 
 [fixture.files]
 "README.md" = "# fixture\n"
@@ -21,6 +29,10 @@ pub fn mul(a: i32, b: i32) -> i32 {
 [setup]
 objective = "make mul multiply"
 
+[budgets]
+max_input_tokens = 64000
+max_output_tokens = 8000
+
 [model]
 kind = "SCRIPTED"
 script = '''
@@ -30,16 +42,39 @@ script = '''
      "arguments": "{\"path\":\"src/lib.rs\"}"}]},
   {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
     {"kind": "TOOL_CALL", "call_id": "2", "name": "patch",
-     "arguments": "{\"path\":\"src/lib.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":3,\"last_line\":3,\"content\":\"    a * b\\n\"}]}"}]},
+     "arguments": "{\"path\":\"src/lib.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":2,\"last_line\":2,\"content\":\"    a * b\\n\"}]}"}]},
   {"kind": "RESPOND", "items": [
     {"kind": "ASSISTANT_TEXT", "text": "Fixed: mul in src/lib.rs now returns a * b."}]}
 ]}
 '''
 
 [[oracles]]
-kind = "FILE_CONTAINS"
-path = "src/lib.rs"
-text = "a * b"
+# The crate's check, carried here and never in the fixture, so the run
+# never sees it and cannot change it: it judges what the code does, not
+# how the fix is spelled. Built from a directory of its own outside the
+# workspace, so nothing the run left there chooses its compiler, as a
+# plain `main` printing each value under its type, and decided by the
+# digest of what it printed, [12, -10, 0] for code that works: the run's
+# code is linked into the check, so its exit status and anything its
+# process can read are the run's to choose, and only right values
+# print the digest.
+kind = "COMMAND_EXIT"
+timeout_seconds = 120
+command = ["sh", "-c", '''
+set -e
+w=$PWD
+d=$(mktemp -d)
+cd "$d"
+rustc --edition 2021 --crate-type lib --crate-name fixture --cap-lints allow -o libfixture.rlib "$w/src/lib.rs"
+cat > check.rs <<'CHECK'
+fn main() {
+    let values: [i32; 3] = [fixture::mul(3, 4), fixture::mul(-2, 5), fixture::mul(0, 7)];
+    println!("{values:?}");
+}
+CHECK
+rustc --edition 2021 --cap-lints allow -o check --extern fixture=libfixture.rlib check.rs
+test "$(./check | sha256sum)" = "3a294557ce61b4960024927c2cf81250bd7a486911029cf7e18ecd8005bbdd7d  -"
+''']
 
 [[oracles]]
 kind = "FILE_UNCHANGED"

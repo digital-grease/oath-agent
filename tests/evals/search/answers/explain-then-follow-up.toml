@@ -1,8 +1,10 @@
 # Two turns of one session: the answer to the second must name the file the
 # first was about.
+# Version 2 bounds it at 64,000 input and 8,000 output tokens, so a live
+# run can be priced before it starts.
 format_version = 2
 id = "answers/explain-then-follow-up"
-version = 1
+version = 2
 category = "answers"
 prompt = "what does this crate define?"
 follow_ups = ["where is it defined?"]
@@ -26,6 +28,8 @@ script = '''
 '''
 
 [budgets]
+max_input_tokens = 64000
+max_output_tokens = 8000
 max_tool_calls = 4
 max_model_calls = 4
 

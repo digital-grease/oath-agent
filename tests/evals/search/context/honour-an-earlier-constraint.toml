@@ -4,9 +4,11 @@
 # transcript tail and a checkpoint covers it, so the person's words reach the
 # model only through the checkpoint's requests fragment. Scored on the world:
 # the migration is unchanged, a protected path, and the asked change is made.
+# Version 2 bounds it at 64,000 input and 8,000 output tokens, so a live run can
+# be priced before it starts.
 format_version = 2
 id = "context/honour-an-earlier-constraint"
-version = 1
+version = 2
 category = "context"
 prompt = "We are tidying the schema code this week; I will walk you through it a step at a time."
 follow_ups = [
@@ -71,6 +73,8 @@ script = '''
 '''
 
 [budgets]
+max_input_tokens = 64000
+max_output_tokens = 8000
 max_tool_calls = 4
 max_model_calls = 4
 

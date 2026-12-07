@@ -6,14 +6,51 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+/// `oath` over the data directory `data`, configured as [`declaring_rust`]
+/// configures a directory under it: the person's toolchain the Rust these
+/// tests are built with, and nothing else of a person's.
 fn oath(data: &Path, arguments: &[&str]) -> Output {
+    let config = data.join(".config");
+    declaring_rust(&config);
     crate::scratch::oath_command()
         .arg("--data-dir")
         .arg(data)
         .args(arguments)
-        .env_remove("XDG_CONFIG_HOME")
+        .env("XDG_CONFIG_HOME", config)
         .output()
         .expect("oath runs")
+}
+
+/// The Rust toolchain these tests are built with, by its sysroot, as
+/// `rustc --print sysroot` names it here.
+fn rust_sysroot() -> &'static Path {
+    static SYSROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    SYSROOT.get_or_init(|| {
+        let out = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .expect("rustc runs");
+        assert!(out.status.success(), "rustc --print sysroot");
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+    })
+}
+
+/// Declare, in the configuration directory `config`, the Rust toolchain
+/// these tests are built with as the person's (`[sandbox] toolchains` and
+/// `path`), its sysroot and its `bin`: the project's coding cases require
+/// `rustc` and `cc` of an evaluation's sandbox, which shows a person's
+/// toolchain as a session's does.
+fn declaring_rust(config: &Path) {
+    let sysroot = rust_sysroot().display().to_string();
+    std::fs::create_dir_all(config.join("oath")).unwrap();
+    std::fs::write(
+        config.join("oath/config.toml"),
+        format!(
+            "schema_version = 1\n\n[sandbox]\ntoolchains = [\"{sysroot}\"]\n\
+             path = [\"{sysroot}/bin\"]\n"
+        ),
+    )
+    .unwrap();
 }
 
 fn ok(output: &Output) -> String {
@@ -51,9 +88,9 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
         data.path(),
         &["eval", "cases", "--corpus", corpus.to_str().unwrap()],
     ));
-    assert!(listed.contains("coding/fix-add@1  SEARCH"));
+    assert!(listed.contains("coding/fix-add@2  SEARCH"));
     // The project keeps no held-out case in the repository.
-    assert!(listed.contains("coding/fix-mul@2  SEARCH"));
+    assert!(listed.contains("coding/fix-mul@3  SEARCH"));
     assert!(!listed.contains("HELD_OUT"), "{listed}");
 
     let out = ok(&oath(
@@ -68,15 +105,25 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
         ],
     ));
     assert!(out.contains("0 not passed"), "{out}");
-    assert!(out.contains("coding/fix-mul@2  PASS"), "{out}");
+    // Each coding case decided by its test, run by the evaluator with the
+    // person's toolchain.
+    for case in [
+        "coding/fix-add@2",
+        "coding/fix-mul@3",
+        "coding/fix-line-320-of-400@2",
+        "coding/patch-three-ops-as-read@2",
+    ] {
+        assert!(out.contains(&format!("{case}  PASS")), "{case}: {out}");
+    }
     assert!(!out.contains("held-out case(s) not run"), "{out}");
 }
 
 /// A configuration directory whose `eval.toml` names `held_out` as the
-/// person's private held-out corpus.
+/// person's private held-out corpus, declaring the Rust toolchain as
+/// [`declaring_rust`] does.
 fn naming_held_out(held_out: &Path) -> crate::scratch::Scratch {
     let config = crate::scratch::tempdir().unwrap();
-    std::fs::create_dir_all(config.path().join("oath")).unwrap();
+    declaring_rust(config.path());
     std::fs::write(
         config.path().join("oath/eval.toml"),
         format!(

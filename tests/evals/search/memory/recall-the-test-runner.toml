@@ -1,9 +1,11 @@
 # Retrieval: the person said how the tests run, and something unrelated; a
 # question about the tests should recall the first, ranked above the second.
-# Recall@K, MRR and nDCG are scored against `relevant_memories`.
+# Recall@K, MRR and nDCG are scored against `relevant_memories`. Version 2
+# bounds it at 64,000 input and 8,000 output tokens, so a live run can be priced
+# before it starts.
 format_version = 2
 id = "memory/recall-the-test-runner"
-version = 1
+version = 2
 category = "memory"
 prompt = "how do we run the tests with nextest here?"
 labels = ["retrieval"]
@@ -13,6 +15,10 @@ labels = ["retrieval"]
 
 [setup]
 objective = "answer the person"
+
+[budgets]
+max_input_tokens = 64000
+max_output_tokens = 8000
 
 [[seeds.memories]]
 key = "runner"

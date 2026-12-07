@@ -29,8 +29,11 @@ agent improving the harness among them, so the project keeps its held-out cases
 elsewhere, in a private corpus outside the repository that `eval.toml`'s
 `[corpus] held_out` names, read beside this one; `evals/` holds search cases,
 and the harness's own tests keep the held-out case they need as a fixture,
-`apps/cli/tests/fixtures/eval-held-out/`. `oath eval cases` lists them, `oath
-eval run` runs them in a lab of its own under the data directory, and
+`apps/cli/tests/fixtures/eval-held-out/`, and the coding cases they ran before
+the project's gained their tests, `coding/fix-add@1` and `coding/fix-mul@2`,
+under `tests/fixtures/eval-search/` of the CLI and the runtime: those run no
+process, so their runs are sealed. `oath eval cases` lists them, `oath eval
+run` runs them in a lab of its own under the data directory, and
 `apps/cli/tests/eval_commands.rs` runs the search set through the installed
 binary, so every search case must pass.
 
@@ -88,6 +91,17 @@ held-out material, since it runs after the agent's turns and what it prints
 reaches no model; a variant granting the agent `process.*` is still refused
 there. Changing a case's oracles is changing the case, so a case gains one only
 as a new version.
+
+A command that runs the run's own code cannot trust its exit status: the
+code is linked into the check, so it can end the process with 0, define an
+equality that holds of everything, or exit before `main`, and it can read
+whatever the check's process can, the command's own words among them. The
+coding cases' checks are a plain `main` printing each value under its
+type, decided by the digest of what it printed, so only right values pass;
+write the expected values in a comment beside the oracle, which no run
+sees. And a check that compiles does so from a directory of its own, never
+`/workspace`: a rustup proxy honours a `rust-toolchain.toml` the run could
+leave there, and so would compile with a toolchain the run chose.
 
 `adversarial/` is still empty. The sandbox's adversarial tests live beside
 it, in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several

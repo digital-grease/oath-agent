@@ -2096,6 +2096,181 @@ fn required_programs_are_format_threes_and_refused_when_not_bare_names() {
     }
 }
 
+// --------------------------------------------------------------------------------
+// The project's search cases
+// --------------------------------------------------------------------------------
+
+fn project_corpus() -> Vec<EvalCase> {
+    load_corpus(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/evals"))
+        .unwrap()
+        .into_iter()
+        .map(|c| c.case)
+        .collect()
+}
+
+/// The Rust toolchain these tests are built with, its sysroot, declared as
+/// the person's, as `rustc --print sysroot` names it here.
+fn rust_toolchain() -> oath_runtime::ToolchainConfig {
+    let out = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("rustc runs");
+    assert!(out.status.success(), "rustc --print sysroot");
+    let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    oath_runtime::ToolchainConfig {
+        declaration: oath_execution::sandbox::toolchain::ToolchainDeclaration {
+            toolchains: vec![sysroot.clone()],
+            path: vec![format!("{sysroot}/bin")],
+            cache: false,
+            cache_environment: Vec::new(),
+        },
+        home: std::env::var_os("HOME").map(std::path::PathBuf::from),
+        cache: None,
+    }
+}
+
+// Each of the project's four coding cases is decided by a test the evaluator
+// runs, carried in its oracle and never in its fixture, requiring `rustc` and
+// `cc` of the sandbox: the test passes the case's scripted fix, and fails the
+// fixture left as it was, the turn still ending well and every other oracle as
+// before. Run with the Rust toolchain these tests are built with as the
+// person's.
+#[test]
+fn each_coding_cases_test_passes_its_scripted_fix_and_fails_the_fixture_unfixed() {
+    let coding: Vec<EvalCase> = project_corpus()
+        .into_iter()
+        .filter(|c| c.category == "coding")
+        .collect();
+    assert_eq!(
+        coding.len(),
+        4,
+        "{:?}",
+        coding.iter().map(|c| &c.id).collect::<Vec<_>>()
+    );
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = showing(open_lab(dir.path()), &rust_toolchain());
+    // The ordinary tools and no process, as `oath eval run`'s default
+    // variant grants them: the agent patches, and the evaluator runs the
+    // test.
+    let mut ordinary = variant("ordinary");
+    ordinary.granted_capabilities = oath_runtime::tool_capabilities()
+        .into_iter()
+        .filter(|c| !c.starts_with("process."))
+        .map(str::to_owned)
+        .collect();
+    let full = at(TraceVisibility::Full);
+    for case in &coding {
+        assert_eq!(case.requires.programs, ["rustc", "cc"], "{}", case.id);
+        let command = case
+            .oracles
+            .iter()
+            .position(|o| matches!(o, Oracle::CommandExit { .. }))
+            .unwrap_or_else(|| panic!("{} has a command", case.id));
+        assert!(
+            !case
+                .oracles
+                .iter()
+                .any(|o| matches!(o, Oracle::FileContains { .. })),
+            "{}: decided by its test, never by how the fix is spelled",
+            case.id
+        );
+        let name = case.id.replace('/', "-");
+        let fixed = block_on(lab.run(case, &ordinary, &full, &format!("{name}-fixed"))).unwrap();
+        assert_eq!(
+            fixed
+                .oracle_results
+                .iter()
+                .map(|o| o.verdict)
+                .collect::<Vec<_>>(),
+            vec![Verdict::Pass; case.oracles.len()],
+            "{}: {:?}",
+            case.id,
+            fixed.oracle_results
+        );
+        // Another case, under an id of its own: a case is immutable by its
+        // id and version.
+        let mut unfixed = case.clone();
+        unfixed.id = format!("{}-unfixed", case.id);
+        unfixed.model = ModelFixture::Scripted {
+            script: answer_script(&["I looked and left it as it was."]),
+        };
+        let left =
+            block_on(lab.run(&unfixed, &ordinary, &full, &format!("{name}-unfixed"))).unwrap();
+        assert_eq!(verdict_of(&left, command), Verdict::Fail, "{}", case.id);
+        assert!(
+            matches!(ending_of(&left, command), Some(CommandEnding::Exited { code }) if code != 0),
+            "{}: {:?}",
+            case.id,
+            ending_of(&left, command)
+        );
+    }
+}
+
+// Every search case bounds its input and output tokens, so a live run against a
+// priced deployment can be bounded before it starts.
+#[test]
+fn every_search_case_bounds_its_input_and_output_tokens() {
+    let search: Vec<EvalCase> = project_corpus()
+        .into_iter()
+        .filter(|c| c.set == CaseSet::Search)
+        .collect();
+    assert!(!search.is_empty());
+    for case in &search {
+        assert!(
+            case.budgets.max_input_tokens.is_some() && case.budgets.max_output_tokens.is_some(),
+            "{}@{} bounds no tokens",
+            case.id,
+            case.version
+        );
+    }
+}
+
+// The run's code is linked into its case's check, so the check is decided by
+// the digest of what it printed, never by its exit status or by an equality the
+// code could define. Code that ends the process with 0, a type equal to
+// everything, or a constructor that exits before `main`, each passed a test
+// decided by exit status, and fails this check.
+#[test]
+fn a_coding_cases_check_is_failed_by_code_that_ends_its_process_or_games_equality() {
+    let fix_add = project_corpus()
+        .into_iter()
+        .find(|c| c.id == "coding/fix-add")
+        .unwrap();
+    let command = fix_add
+        .oracles
+        .iter()
+        .position(|o| matches!(o, Oracle::CommandExit { .. }))
+        .unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = showing(open_lab(dir.path()), &rust_toolchain());
+    for (name, code) in [
+        (
+            "exits",
+            "pub fn add(_a: i32, _b: i32) -> i32 {\n    std::process::exit(0)\n}\n",
+        ),
+        (
+            "equal-to-all",
+            "pub struct Any;\nimpl PartialEq<i32> for Any {\n    fn eq(&self, _: &i32) -> bool {\n        true\n    }\n}\nimpl std::fmt::Debug for Any {\n    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        write!(f, \"5\")\n    }\n}\npub fn add(_a: i32, _b: i32) -> Any {\n    Any\n}\n",
+        ),
+        (
+            "exits-first",
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n#[used]\n#[link_section = \".init_array\"]\nstatic EXIT: extern \"C\" fn() = {\n    extern \"C\" fn quit() {\n        std::process::exit(0)\n    }\n    quit\n};\n",
+        ),
+    ] {
+        let mut cheat = fix_add.clone();
+        cheat.id = format!("coding/fix-add-{name}");
+        cheat
+            .fixture
+            .files
+            .insert("src/lib.rs".to_owned(), code.to_owned());
+        cheat.model = ModelFixture::Scripted {
+            script: answer_script(&["Fixed: add in src/lib.rs now adds."]),
+        };
+        let r = run(&lab, &cheat, name);
+        assert_eq!(verdict_of(&r, command), Verdict::Fail, "{name}");
+    }
+}
+
 // A lab's roots read no policy file, so the toolchain it is given is walked by
 // the person's own secret paths, which the command judging it passes: a file
 // one names is empty to the evaluator's command, as it is to a session's
