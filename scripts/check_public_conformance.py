@@ -835,8 +835,11 @@ ORACLE_CRITERIA = {
          ['Verdict::Unknown'])],
     5: [(EVC, 'a_run_with_a_command_oracle_is_hybrid_its_closure_naming_the_evaluators_command',
          ['Dependency::ProcessExecution', 'Closure::Unpinned'])],
-    6: [(EVC, 'a_command_oracle_is_refused_before_the_run_where_held_out_material_is_kept',
-         ['"nothing ran"'])],
+    # Narrowed: the evaluator's command runs where held-out material is kept;
+    # the agent's process is still refused there.
+    6: [(EVC, 'a_command_oracle_runs_where_held_out_material_is_kept_and_an_agents_process_does_not',
+         ['"nothing ran"', 'no process may run where held-out material is kept',
+          'holds_held_out()'])],
     7: [(TEV, 'a_command_exit_oracle_is_format_threes_and_refused_when_malformed',
          ['format 3 added', 'expects an exit below 126']),
         (EVC, 'a_command_oracle_in_a_case_file_is_format_threes_and_refused_when_malformed', [])],
@@ -850,7 +853,7 @@ ORACLE_CRITERIA = {
 
 
 @check('command oracle',
-       (EVC, 'fn a_command_oracle_is_refused_before_the_run_where_held_out_material_is_kept()',
+       (EVC, 'fn a_command_oracle_runs_where_held_out_material_is_kept_and_an_agents_process_does_not()',
         'fn a_command_oracle_runs_where_held_out_material_is_kept()'),
        (TEV, '"expects an exit below 126"', '"expects an exit"'))
 def command_oracle(t, problems, ok):

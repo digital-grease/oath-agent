@@ -760,8 +760,8 @@ impl Oracle {
     }
 
     /// Whether deciding it runs a process: the evaluator's command, which
-    /// makes a run hybrid and is refused where held-out material is kept,
-    /// as any process a lab runs is.
+    /// makes a run hybrid. Unlike the agent's processes it runs where held-out
+    /// material is kept.
     #[must_use]
     pub const fn runs_a_process(&self) -> bool {
         matches!(self, Self::CommandExit { .. })

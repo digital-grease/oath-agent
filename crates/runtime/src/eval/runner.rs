@@ -552,7 +552,7 @@ impl Lab {
     /// The same lab, running Python from the managed runtime under
     /// `data_dir`, so a variant may switch it off. A run that executes Python
     /// executes a process, which makes it hybrid and is refused where held-out
-    /// material is kept, as any process is.
+    /// material is kept, as any of the agent's processes is.
     #[must_use]
     pub fn with_python(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.python = Some(data_dir.into());
@@ -683,19 +683,12 @@ impl Lab {
                     .to_owned(),
             ));
         }
-        // The rule is about any process a lab runs there, the evaluator's
-        // command among them, so a case whose oracle runs one is refused the
-        // same way, before the run, and no model call is spent on a verdict
-        // that could not be decided.
-        if case.oracles.iter().any(Oracle::runs_a_process)
-            && (case.set == CaseSet::HeldOut || self.exports.holds_held_out()?)
-        {
-            return Err(EvalError::Case(
-                "a COMMAND_EXIT oracle runs the evaluator's command, a process, and no process \
-                 may run where held-out material is kept until a sandbox confines it"
-                    .to_owned(),
-            ));
-        }
+        // The rule is about the agent's processes. The evaluator's command is
+        // not refused here: it runs once the agent's turns have ended and its
+        // processes have been ended, confined to a copy of the workspace made
+        // for it alone, and what it prints reaches no model, only this run's
+        // record, held-out material itself.
+
         // What the case needs of this host's sandbox, before anything runs
         // and no model call is spent.
         self.requirements_held(case).await?;

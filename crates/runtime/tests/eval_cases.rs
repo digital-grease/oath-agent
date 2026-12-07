@@ -1241,67 +1241,65 @@ fn a_run_with_a_command_oracle_is_hybrid_its_closure_naming_the_evaluators_comma
     assert!(processes.iter().any(|b| b.starts_with("executed over")));
 }
 
-// The rule that no process runs where held-out material is kept covers the
-// evaluator's command. A held-out case with a command oracle, and any case with
-// one in a lab whose export directory keeps held-out material, is refused
-// before the run, naming the oracle: no session is made and no model is asked.
-// A case without one runs there as before.
+// The rule that no process runs where held-out material is kept is the agent's.
+// The evaluator's command runs in a held-out case and in a lab whose export
+// directory keeps held-out material, once the agent's turns have ended, and
+// decides its oracle there as anywhere; a variant granting the agent a process
+// is still refused there before the run: no session is made and no model is
+// asked.
 #[test]
-fn a_command_oracle_is_refused_before_the_run_where_held_out_material_is_kept() {
-    let names_the_oracle = |result: Result<EvalRunRecord, EvalError>| {
-        assert!(
-            matches!(&result, Err(EvalError::Case(m)) if m.contains("COMMAND_EXIT")),
-            "{result:?}"
-        );
-    };
+fn a_command_oracle_runs_where_held_out_material_is_kept_and_an_agents_process_does_not() {
     let events = |root: &Path| count(&root.join("state.db"), "SELECT COUNT(*) FROM events");
 
     // A held-out case, run under an authority that covers it.
     let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
-    let mut sealed = command_case("command/sealed", vec![command(&["true"])]);
+    let mut sealed = command_case(
+        "command/sealed",
+        vec![command(&["true"]), command(&["sh", "-c", "exit 1"])],
+    );
     sealed.set = CaseSet::HeldOut;
     let authority = oath_telemetry::trace::HeldOutAuthority::for_run(
         LOCAL_USER,
         [("command/sealed".to_owned(), 1)],
         "release check",
     );
-    names_the_oracle(block_on(lab.run(
-        &sealed,
-        &variant("baseline"),
-        &at(TraceVisibility::Full).with_held_out(&authority),
-        "sealed",
-    )));
-    assert_eq!(events(dir.path()), 0, "nothing ran");
-
-    // A search case, in a lab that keeps held-out material.
-    let mut kept = sealed.clone();
-    kept.id = "command/kept".into();
-    kept.oracles = vec![Oracle::TurnOutcome {
-        outcome: LoopOutcome::TurnComplete,
-    }];
-    lab.exports().save_case(&kept).unwrap();
-    let searching = command_case("command/search", vec![command(&["true"])]);
-    names_the_oracle(block_on(lab.run(
-        &searching,
-        &variant("baseline"),
-        &at(TraceVisibility::Full),
-        "search",
-    )));
-    assert_eq!(events(dir.path()), 0, "nothing ran");
-    assert!(matches!(
-        lab.exports()
-            .open_case(&at(TraceVisibility::Full), "command/search", 1),
-        Err(EvalError::NotFound)
-    ));
-    let mut without = searching.clone();
-    without.oracles = vec![Oracle::TurnOutcome {
-        outcome: LoopOutcome::TurnComplete,
-    }];
+    let held_out = at(TraceVisibility::Full).with_held_out(&authority);
+    let r = block_on(lab.run(&sealed, &variant("baseline"), &held_out, "sealed")).unwrap();
     assert_eq!(
-        verdict_of(&run(&lab, &without, "without"), 0),
+        (verdict_of(&r, 0), verdict_of(&r, 1)),
+        (Verdict::Pass, Verdict::Fail)
+    );
+    assert_eq!(ending_of(&r, 1), Some(CommandEnding::Exited { code: 1 }));
+
+    // A search case, in a lab that now keeps held-out material.
+    assert!(lab.exports().holds_held_out().unwrap());
+    let searching = command_case("command/search", vec![command(&["true"])]);
+    assert_eq!(
+        verdict_of(&run(&lab, &searching, "search"), 0),
         Verdict::Pass
     );
+
+    // The agent's own process is still refused there, before anything runs.
+    let before = events(dir.path());
+    let mut exec = variant("can-exec");
+    exec.granted_capabilities.push("process.exec".into());
+    let mut executing = command_case("command/executing", vec![command(&["true"])]);
+    executing.oracles = vec![Oracle::TurnOutcome {
+        outcome: LoopOutcome::TurnComplete,
+    }];
+    let refused = block_on(lab.run(&executing, &exec, &at(TraceVisibility::Full), "exec"));
+    assert!(
+        matches!(&refused, Err(EvalError::Case(m))
+            if m.contains("no process may run where held-out material is kept")),
+        "{refused:?}"
+    );
+    assert_eq!(events(dir.path()), before, "nothing ran");
+    assert!(matches!(
+        lab.exports()
+            .open_case(&at(TraceVisibility::Full), "command/executing", 1),
+        Err(EvalError::NotFound)
+    ));
 }
 
 // In a case file, a command oracle takes its defaults, exit code 0 and a

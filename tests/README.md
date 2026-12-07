@@ -82,10 +82,12 @@ sandbox can run it; it is never run unconfined. How it ended is shown to
 every reader, and the end of what it printed, kept as artifacts, to a reader
 at `FULL` alone. A run with one is never sealed: its closure names the
 evaluator's command, run over the host's live system files and toolchain,
-which nothing pins, so the run is `HYBRID`. And as any process a lab runs,
-it is refused, before the run, in a held-out case or where the lab's
-evaluation directory keeps held-out material. Changing a case's oracles is
-changing the case, so a case gains one only as a new version.
+which nothing pins, so the run is `HYBRID`. Unlike the agent's processes,
+it runs in a held-out case and where the lab's evaluation directory keeps
+held-out material, since it runs after the agent's turns and what it prints
+reaches no model; a variant granting the agent `process.*` is still refused
+there. Changing a case's oracles is changing the case, so a case gains one only
+as a new version.
 
 `adversarial/` is still empty. The sandbox's adversarial tests live beside
 it, in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several
