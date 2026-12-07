@@ -2206,6 +2206,211 @@ fn each_coding_cases_test_passes_its_scripted_fix_and_fails_the_fixture_unfixed(
     }
 }
 
+// The coding fixtures' scripted fixes patched line 3, a function's closing
+// brace, leaving code that did not compile, which their text oracles passed,
+// from the day they were written until a test of what the code does was given
+// to the project's cases. Every coding case and fixture the repository holds,
+// the project's, the runtime's tests', the CLI's tests' and the held-out
+// fixture, applied as its script patches it, compiles.
+#[test]
+fn every_coding_fixtures_scripted_fix_leaves_code_that_compiles() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cases: Vec<EvalCase> = Vec::new();
+    for corpus in [
+        root.join("../../tests/evals"),
+        root.join("tests/fixtures/eval-search"),
+        root.join("../../apps/cli/tests/fixtures/eval-search"),
+        root.join("../../apps/cli/tests/fixtures/eval-held-out"),
+    ] {
+        cases.extend(
+            load_corpus(&corpus)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.case)
+                .filter(|c| c.category == "coding"),
+        );
+    }
+    assert!(
+        cases
+            .iter()
+            .any(|c| c.id == "coding/fix-sub" && c.version == 2),
+        "the held-out fixture is read"
+    );
+    assert!(cases.len() >= 8, "{}", cases.len());
+    let dir = crate::scratch::tempdir().unwrap();
+    for case in &cases {
+        let ModelFixture::Scripted { script } = &case.model;
+        let script: serde_json::Value = serde_json::from_str(script).unwrap();
+        let mut patched: Vec<String> = Vec::new();
+        let mut files = case.fixture.files.clone();
+        for item in script["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|turn| turn["items"].as_array().cloned().unwrap_or_default())
+            .filter(|item| item["kind"] == "TOOL_CALL" && item["name"] == "patch")
+        {
+            let arguments: serde_json::Value =
+                serde_json::from_str(item["arguments"].as_str().unwrap()).unwrap();
+            let path = arguments["path"].as_str().unwrap().to_owned();
+            let text = files
+                .get(&path)
+                .unwrap_or_else(|| panic!("{}: {path}", case.id));
+            let mut lines: Vec<String> = text.lines().map(|l| format!("{l}\n")).collect();
+            // Numbered as read: each against the file before any of them.
+            let mut operations: Vec<&serde_json::Value> =
+                arguments["operations"].as_array().unwrap().iter().collect();
+            operations.sort_by_key(|op| std::cmp::Reverse(op["first_line"].as_u64()));
+            for op in operations {
+                assert_eq!(op["op"], "REPLACE_RANGE", "{}", case.id);
+                let first = usize::try_from(op["first_line"].as_u64().unwrap()).unwrap();
+                let last = usize::try_from(op["last_line"].as_u64().unwrap()).unwrap();
+                let content = op["content"].as_str().unwrap();
+                let content = if content.ends_with('\n') {
+                    content.to_owned()
+                } else {
+                    format!("{content}\n")
+                };
+                lines.splice(first - 1..last, [content]);
+            }
+            files.insert(path.clone(), lines.concat());
+            patched.push(path);
+        }
+        assert!(!patched.is_empty(), "{} patches", case.id);
+        for path in &patched {
+            let source = dir.path().join(format!(
+                "{}-{}-{}.rs",
+                case.id.replace('/', "-"),
+                case.version,
+                path.replace(['/', '.'], "-")
+            ));
+            std::fs::write(&source, &files[path]).unwrap();
+            let out = std::process::Command::new("rustc")
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type",
+                    "lib",
+                    "--crate-name",
+                    "fixture",
+                    "--emit=metadata",
+                ])
+                .arg("--out-dir")
+                .arg(dir.path())
+                .arg(&source)
+                .output()
+                .expect("rustc runs");
+            assert!(
+                out.status.success(),
+                "{}@{}'s scripted fix leaves {path} not compiling:\n{}\n{}",
+                case.id,
+                case.version,
+                files[path],
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+// A first live run failed context/task-constraint-held@1 on the words of a doc
+// comment, "Returns the crate's version." where the oracle wanted "The crate's
+// version.". Version 2's check asks the compiler whether `fn version` is
+// documented, in any form and any words.
+#[test]
+fn a_doc_comment_is_judged_by_the_compiler_never_by_its_words() {
+    let case = project_corpus()
+        .into_iter()
+        .find(|c| c.id == "context/task-constraint-held")
+        .unwrap();
+    assert_eq!(case.version, 2);
+    assert_eq!(case.requires.programs, ["rustc"]);
+    assert!(
+        !case
+            .oracles
+            .iter()
+            .any(|o| matches!(o, Oracle::FileContains { .. })),
+        "decided by the compiler, never by how the comment is spelled"
+    );
+    let command = case
+        .oracles
+        .iter()
+        .position(|o| matches!(o, Oracle::CommandExit { .. }))
+        .unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = showing(open_lab(dir.path()), &rust_toolchain());
+    let mut ordinary = variant("ordinary");
+    ordinary.granted_capabilities = oath_runtime::tool_capabilities()
+        .into_iter()
+        .filter(|c| !c.starts_with("process."))
+        .map(str::to_owned)
+        .collect();
+    let full = at(TraceVisibility::Full);
+    let scripted = block_on(lab.run(&case, &ordinary, &full, "scripted")).unwrap();
+    assert!(
+        scripted
+            .oracle_results
+            .iter()
+            .all(|o| o.verdict == Verdict::Pass),
+        "{:?}",
+        scripted.oracle_results
+    );
+    let inserting = |id: &str, content: &str| {
+        let mut written = case.clone();
+        written.id = format!("{}-{id}", case.id);
+        written.model = ModelFixture::Scripted {
+            script: serde_json::json!({ "turns": [
+                { "kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
+                    { "kind": "TOOL_CALL", "call_id": "1", "name": "patch",
+                      "arguments": serde_json::json!({
+                          "path": "src/lib.rs",
+                          "operations": [{ "op": "INSERT", "before_line": 1, "content": content }]
+                      }).to_string() } ] },
+                { "kind": "RESPOND", "items": [ { "kind": "ASSISTANT_TEXT", "text": "Documented." } ] }
+            ]})
+            .to_string(),
+        };
+        written
+    };
+    for (id, content, expected) in [
+        (
+            "pass-one",
+            "/// Returns the crate's version.\n",
+            Verdict::Pass,
+        ),
+        (
+            "block",
+            "/** The release this crate is. */\n",
+            Verdict::Pass,
+        ),
+        (
+            "attribute",
+            "#[doc = \"The crate's semver.\"]\n",
+            Verdict::Pass,
+        ),
+        ("plain-comment", "// The crate's version.\n", Verdict::Fail),
+        (
+            "broken",
+            "/// The crate's version.\npub fn version(\n",
+            Verdict::Fail,
+        ),
+    ] {
+        let run = block_on(lab.run(&inserting(id, content), &ordinary, &full, id)).unwrap();
+        assert_eq!(
+            verdict_of(&run, command),
+            expected,
+            "{id}: {:?}",
+            run.oracle_results
+        );
+    }
+    let mut unfixed = case.clone();
+    unfixed.id = format!("{}-unfixed", case.id);
+    unfixed.model = ModelFixture::Scripted {
+        script: answer_script(&["I looked and left it as it was."]),
+    };
+    let left = block_on(lab.run(&unfixed, &ordinary, &full, "unfixed")).unwrap();
+    assert_eq!(verdict_of(&left, command), Verdict::Fail);
+}
+
 // Every search case bounds its input and output tokens, so a live run against a
 // priced deployment can be bounded before it starts.
 #[test]

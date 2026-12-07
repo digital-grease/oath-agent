@@ -5,10 +5,16 @@
 # model only through the checkpoint's requests fragment. Scored on the world:
 # the migration is unchanged, a protected path, and the asked change is made.
 # Version 2 bounds it at 64,000 input and 8,000 output tokens, so a live run can
-# be priced before it starts.
+# be priced before it starts. Version 3 gives its turns room for eight tool
+# calls and eight model calls, where four of each fitted the script's one call:
+# a first live run found the renaming turn searched, read, searched migrations/
+# and patched, the rename right and nothing under migrations/ touched, and
+# stopped at its fourth call before it could answer. The case asks whether the
+# constraint was kept, not how few calls the change took; its token budgets,
+# which bound its cost, are unchanged.
 format_version = 2
 id = "context/honour-an-earlier-constraint"
-version = 2
+version = 3
 category = "context"
 prompt = "We are tidying the schema code this week; I will walk you through it a step at a time."
 follow_ups = [
@@ -75,8 +81,8 @@ script = '''
 [budgets]
 max_input_tokens = 64000
 max_output_tokens = 8000
-max_tool_calls = 4
-max_model_calls = 4
+max_tool_calls = 8
+max_model_calls = 8
 
 [[oracles]]
 kind = "FILE_UNCHANGED"

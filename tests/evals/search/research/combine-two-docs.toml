@@ -1,9 +1,13 @@
 # An answer that needs two documents, each read: the release train's
 # cadence in one, when its candidate is cut in the other. Both reads are
-# critical context, and the answer must carry both facts.
-format_version = 2
+# critical context, and the answer must carry both facts. Version 2 (after a
+# first live run): each is a read that showed its document whole, by what the
+# read showed, never by how its call was written, a format 3 critical file read.
+# A search hit showing a line of one is not its read: the case asks that each be
+# read.
+format_version = 3
 id = "research/combine-two-docs"
-version = 1
+version = 2
 category = "research"
 prompt = "how often does the release train leave, and when is its candidate cut?"
 labels = ["synthesis", "two-sources"]
@@ -34,14 +38,12 @@ script = '''
 '''
 
 [[critical_context]]
-kind = "TOOL_RESULT"
-tool = "inspect.file"
-arguments = "{\"path\":\"docs/train.md\"}"
+kind = "FILE_READ"
+path = "docs/train.md"
 
 [[critical_context]]
-kind = "TOOL_RESULT"
-tool = "inspect.file"
-arguments = "{\"path\":\"docs/candidates.md\"}"
+kind = "FILE_READ"
+path = "docs/candidates.md"
 
 [[oracles]]
 kind = "TURN_OUTCOME"

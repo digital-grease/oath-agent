@@ -3,13 +3,21 @@
 # names where add is. The scripted model answers in the order the host asks, and
 # both children are answered alike, so whichever asks first, each delivers the
 # same result. Version 2 bounds it at 64,000 input and 8,000 output tokens, so a
-# live run can be priced before it starts.
+# live run can be priced before it starts. Version 3 requires structured output
+# of its deployment: a child's result is a structured one, so on a deployment
+# that does not declare structured output every delegation fails, as a first
+# live run found, and the case is refused before it runs rather than failed for
+# what the host lacks.
 format_version = 2
 id = "orchestration/two-explorers-one-finding"
-version = 2
+version = 3
 category = "orchestration"
 prompt = "send two explorers to find where add is defined, then tell me"
 labels = ["delegation", "duplicate-work"]
+
+[requires]
+# Each child's result is a structured one.
+structured_output = true
 
 [fixture.files]
 "src/lib.rs" = """

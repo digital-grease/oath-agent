@@ -32,8 +32,12 @@ and the harness's own tests keep the held-out case they need as a fixture,
 `apps/cli/tests/fixtures/eval-held-out/`, and the coding cases they ran before
 the project's gained their tests, `coding/fix-add@1` and `coding/fix-mul@2`,
 under `tests/fixtures/eval-search/` of the CLI and the runtime: those run no
-process, so their runs are sealed. `oath eval cases` lists them, `oath eval
-run` runs them in a lab of its own under the data directory, and
+process, so their runs are sealed. Each of these fixtures' scripted fixes
+patched a function's closing brace, leaving code that did not compile, which
+their text oracles passed, until the project's cases were decided by a test of
+what their code does; they patch its body now, and the held-out fixture is
+`coding/fix-sub@2`. `oath eval cases` lists them, `oath eval run` runs them in
+a lab of its own under the data directory, and
 `apps/cli/tests/eval_commands.rs` runs the search set through the installed
 binary, so every search case must pass.
 

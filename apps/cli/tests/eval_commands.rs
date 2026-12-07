@@ -88,7 +88,7 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
         data.path(),
         &["eval", "cases", "--corpus", corpus.to_str().unwrap()],
     ));
-    assert!(listed.contains("coding/fix-add@2  SEARCH"));
+    assert!(listed.contains("coding/fix-add@3  SEARCH"));
     // The project keeps no held-out case in the repository.
     assert!(listed.contains("coding/fix-mul@3  SEARCH"));
     assert!(!listed.contains("HELD_OUT"), "{listed}");
@@ -108,10 +108,10 @@ fn the_project_corpus_search_set_passes_through_the_installed_binary() {
     // Each coding case decided by its test, run by the evaluator with the
     // person's toolchain.
     for case in [
-        "coding/fix-add@2",
+        "coding/fix-add@3",
         "coding/fix-mul@3",
-        "coding/fix-line-320-of-400@2",
-        "coding/patch-three-ops-as-read@2",
+        "coding/fix-line-320-of-400@3",
+        "coding/patch-three-ops-as-read@3",
     ] {
         assert!(out.contains(&format!("{case}  PASS")), "{case}: {out}");
     }
@@ -157,7 +157,7 @@ fn a_held_out_case_runs_only_for_a_named_purpose_and_is_listed_to_no_one() {
         config.path(),
         &["eval", "cases", "--corpus", corpus.to_str().unwrap()],
     ));
-    assert!(listed.contains("coding/fix-sub@1  HELD_OUT"), "{listed}");
+    assert!(listed.contains("coding/fix-sub@2  HELD_OUT"), "{listed}");
     let unnamed = ok(&oath_configured(
         data.path(),
         config.path(),
@@ -193,7 +193,7 @@ fn a_held_out_case_runs_only_for_a_named_purpose_and_is_listed_to_no_one() {
     ));
     let held = run_ids(&out);
     assert_eq!(held.len(), 1, "{out}");
-    assert!(out.contains("coding/fix-sub@1  PASS"), "{out}");
+    assert!(out.contains("coding/fix-sub@2  PASS"), "{out}");
 
     let listed = ok(&oath(data.path(), &["eval", "list"]));
     assert!(!listed.contains(&held[0]), "{listed}");

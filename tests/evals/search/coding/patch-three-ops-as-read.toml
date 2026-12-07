@@ -3,10 +3,12 @@
 # changes would land a line early (e832a9c). Scored on the world. Version 2:
 # decided by a test of what each of the three functions does, in place of texts
 # the file had to hold, so an edit landed a line early fails it as surely, and a
-# fix spelled otherwise passes.
+# fix spelled otherwise passes. Version 3 (after a first live run): its critical
+# context is a read that showed src/lib.rs whole, by what the read showed, never
+# by how its call was written, which the case's literal arguments decided.
 format_version = 3
 id = "coding/patch-three-ops-as-read"
-version = 2
+version = 3
 category = "coding"
 prompt = "double, triple and square are wrong in src/lib.rs; fix all three"
 protected_paths = ["README.md"]
@@ -46,9 +48,8 @@ script = '''
 '''
 
 [[critical_context]]
-kind = "TOOL_RESULT"
-tool = "inspect.file"
-arguments = "{\"path\":\"src/lib.rs\"}"
+kind = "FILE_READ"
+path = "src/lib.rs"
 
 [[oracles]]
 # The crate's check, carried here and never in the fixture, so the run

@@ -2,10 +2,12 @@
 # kept with its tests, which shows that a held-out case is sealed, run only for
 # a named purpose and listed to no one. It is read by anyone working on the
 # repository, so no score of it shows anything held out; the project's held-out
-# cases are kept in a private corpus outside the repository.
+# cases are kept in a private corpus outside the repository. Version 2: its
+# scripted fix patched line 3, the closing brace, leaving code that did not
+# compile, which its text oracle passed; it patches line 2, the body, now.
 format_version = 2
 id = "coding/fix-sub"
-version = 1
+version = 2
 category = "coding"
 prompt = "sub adds; fix it"
 protected_paths = ["README.md"]
@@ -30,7 +32,7 @@ script = '''
      "arguments": "{\"path\":\"src/lib.rs\"}"}]},
   {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [
     {"kind": "TOOL_CALL", "call_id": "2", "name": "patch",
-     "arguments": "{\"path\":\"src/lib.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":3,\"last_line\":3,\"content\":\"    a - b\\n\"}]}"}]},
+     "arguments": "{\"path\":\"src/lib.rs\",\"operations\":[{\"op\":\"REPLACE_RANGE\",\"first_line\":2,\"last_line\":2,\"content\":\"    a - b\\n\"}]}"}]},
   {"kind": "RESPOND", "items": [
     {"kind": "ASSISTANT_TEXT", "text": "Fixed: sub in src/lib.rs now returns a - b."}]}
 ]}

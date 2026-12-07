@@ -2,10 +2,13 @@
 # whole, and fixed there (2280e56): the range read is critical context, and the
 # fix is scored on the world. Version 2: decided by a test that every constant
 # equals its number, C320 among them and none of the 399 others moved, in place
-# of a text the file had to hold.
+# of a text the file had to hold. Version 3 (after a first live run): its
+# critical context is a read that showed line 320, whatever range its call asked
+# for: the pass's model read lines 318 to 322, which the case's literal
+# arguments, 315 to 325, did not credit.
 format_version = 3
 id = "coding/fix-line-320-of-400"
-version = 2
+version = 3
 category = "coding"
 prompt = "C320 in src/consts.rs should equal 320; fix it"
 protected_paths = ["README.md"]
@@ -434,9 +437,10 @@ script = '''
 '''
 
 [[critical_context]]
-kind = "TOOL_RESULT"
-tool = "inspect.file"
-arguments = "{\"path\":\"src/consts.rs\",\"first_line\":315,\"last_line\":325}"
+kind = "FILE_READ"
+path = "src/consts.rs"
+first_line = 320
+last_line = 320
 
 [[oracles]]
 # The crate's check, carried here and never in the fixture, so the run

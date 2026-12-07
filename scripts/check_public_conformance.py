@@ -890,7 +890,7 @@ TOOLCHAIN_CRITERIA = {
         (EVC, 'a_coding_cases_check_is_failed_by_code_that_ends_its_process_or_games_equality',
          ['std::process::exit(0)', '.init_array', 'PartialEq<i32>']),
         (ECM, 'the_project_corpus_search_set_passes_through_the_installed_binary',
-         ['coding/patch-three-ops-as-read@2'])],
+         ['coding/patch-three-ops-as-read@3'])],
     8: [(EVC, 'every_search_case_bounds_its_input_and_output_tokens',
          ['max_input_tokens.is_some()', 'max_output_tokens.is_some()'])],
 }
@@ -906,6 +906,66 @@ def eval_toolchain(t, problems, ok):
     if len(problems) == before:
         ok(f"{'eval toolchain':18} each of its eight criteria held by its "
            f"{sum(len(v) for v in TOOLCHAIN_CRITERIA.values())} tests")
+
+# Each acceptance criterion of how an evaluation measures what a run was given,
+# the tests that hold it, and what each test's body must hold.
+ECR = 'crates/runtime/tests/eval_critical_reads.rs'
+MEASURE_CRITERIA = {
+    1: [(ECR, 'a_critical_tool_result_is_the_same_call_however_its_arguments_are_written',
+         ['"path": "src/consts.rs"', 'src\\/consts.rs', 'Verdict::Fail']),
+        ('crates/core/src/json.rs', 'one_document_written_two_ways_gives_the_same_bytes',
+         ['canonical_bytes(compact), canonical_bytes(spaced)']),
+        ('crates/runtime/tests/harness_experiments.rs',
+         'an_exported_comparison_survives_restart_and_leads_back_to_its_sources',
+         ['projection_version, 2']),
+        ('crates/store/tests/eval_store.rs',
+         'a_repeated_read_found_again_under_a_new_fingerprint_is_recorded_once',
+         ['assert_eq!(added, 3)', '"mining-finding_new"'])],
+    2: [(ECR, 'a_critical_file_read_is_credited_by_the_lines_a_read_showed',
+         ['"./src/consts.rs"', 'satisfied_by.len(), 1', '"file-read:src/consts.rs:320-320"']),
+        (ECR, 'a_read_that_did_not_show_the_lines_named_is_not_credited',
+         ['FailureClass::RetrievalMiss', '"../src/consts.rs"', 'Verdict::Fail']),
+        (ECR, 'a_whole_file_item_needs_a_read_that_showed_every_line',
+         ['"file-read:src/lib.rs"', 'Verdict::Fail'])],
+    3: [('crates/runtime/src/tools.rs', 'what_a_read_showed_reads_back_from_its_observation',
+         ['Some((318, 322))', 'read_shown(&read_observation']),
+        ('crates/runtime/src/tools.rs', 'text_a_read_did_not_write_or_cut_after_it_was_credits_nothing',
+         ['truncated', 'assert_eq!(read_shown(&text), None']),
+        ('crates/runtime/src/tools.rs', 'a_first_line_shown_cut_is_no_line_shown_whole',
+         ['", cut at "']),
+        ('crates/runtime/src/tools.rs', 'a_hosts_note_after_a_read_leaves_what_it_showed',
+         ['[process process_1 stopped', 'Some((10, 20))'])],
+    4: [('crates/telemetry/src/compare.rs', 'runs_that_showed_a_read_item_by_other_reads_are_compared_item_by_item',
+         ['Alignment::Same', 'ComparabilityVerdict::NotComparable']),
+        ('crates/telemetry/src/compare.rs', 'a_read_item_stands_where_the_furthest_of_its_reads_did',
+         ['FailureClass::ContextOmission', 'FailureClass::RetrievalMiss', 'Verdict::Unknown',
+          'Fidelity::Pointer', 'TraceVisibility::Metadata'])],
+    5: [('crates/telemetry/src/compare.rs', 'a_reader_is_shown_only_the_reads_its_view_shows_the_fingerprint_of',
+         ['"the fingerprint leaked"', 'satisfied_by.is_empty()'])],
+    6: [(ECR, 'a_critical_file_read_is_format_threes_and_refused_when_malformed',
+         ['"format 3"', '"../outside"', 'kind = "FILE_READ"'])],
+    7: [(EVC, 'a_doc_comment_is_judged_by_the_compiler_never_by_its_words',
+         ['"plain-comment"', 'Oracle::FileContains', '#[doc = ']),
+        (EVC, 'every_coding_fixtures_scripted_fix_leaves_code_that_compiles',
+         ['"coding/fix-sub"', 'not compiling', 'eval-held-out'])],
+    8: [('crates/runtime/src/budget.rs', 'a_calls_input_is_priced_at_the_dearest_its_class_can_be',
+         ['Some(875_000)', 'cache_write_micros_per_mtok: Some(1_250_000)']),
+        ('crates/runtime/src/eval/cost.rs', 'a_declared_price_bounds_each_token_at_the_dearest_its_class_can_be',
+         ['240_000', 'dearest_input_micros_per_mtok(), 2_500_000'])],
+}
+
+
+@check('evaluation measure',
+       (ECR, 'fn a_critical_file_read_is_credited_by_the_lines_a_read_showed()',
+        'fn a_critical_file_read_is_credited()'),
+       ('crates/runtime/src/budget.rs', 'Some(875_000)', 'Some(1_000_000)'))
+def evaluation_measure(t, problems, ok):
+    before = len(problems)
+    held_criteria(t, problems, 'evaluation measure', MEASURE_CRITERIA, 8)
+    if len(problems) == before:
+        ok(f"{'evaluation measure':18} each of its eight criteria held by its "
+           f"{sum(len(v) for v in MEASURE_CRITERIA.values())} tests")
+
 
 # A release runs the whole CI gate on its tag before anything is built or
 # published, and the gate runs these checks for real, so a failing check stops
