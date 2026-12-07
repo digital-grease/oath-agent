@@ -993,14 +993,21 @@ RERUN_CRITERIA = {
     4: [(ECR, 'a_fact_a_search_found_reaches_the_model_and_the_line_that_changes_it_needs_a_read',
          ['"research/combine-two-docs"', '"research/read-past-the-snippet"',
           'the hit showed line 3 alone'])],
+    5: [('crates/runtime/src/tools.rs',
+         'a_refusal_naming_a_secret_path_says_inspect_file_reads_it_once_the_person_allows',
+         ['".env looks like a secret"', 'DenialReason::ApprovalDenied', '"https://example.invalid/.env"',
+          'name it here and the person is asked']),
+        ('crates/core/src/capability.rs', 'every_denial_reason_is_worded_for_the_model',
+         ['!words.contains(variant)', '"no grant in this session covers it"'])],
 }
-RERUN_COUNT = 4
+RERUN_COUNT = 5
 
 
 @check('baseline measure',
        (EVC, 'by_tokens > cost', 'by_tokens >= 0'),
        ('crates/telemetry/src/compare.rs', '"answer matching differs"', '"answer matching"'),
-       (ECR, 'the hit showed line 3 alone', 'the hit showed it'))
+       (ECR, 'the hit showed line 3 alone', 'the hit showed it'),
+       ('crates/core/src/capability.rs', '!words.contains(variant)', 'words.len() > 0'))
 def baseline_measure(t, problems, ok):
     before = len(problems)
     held_criteria(t, problems, 'baseline measure', RERUN_CRITERIA, RERUN_COUNT)

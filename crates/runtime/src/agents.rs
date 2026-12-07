@@ -1379,7 +1379,7 @@ impl AgentHost {
                 Err(_) if request.capabilities.is_empty() => {}
                 Err(reason) => {
                     return Err(refused(format!(
-                        "`{capability}` cannot be delegated: {reason:?}"
+                        "`{capability}` cannot be delegated: {reason}"
                     )));
                 }
             }
@@ -1448,7 +1448,7 @@ impl AgentHost {
                 }
                 Err(reason) => {
                     return Err(refused(format!(
-                        "`{}` cannot be handed: `{}` cannot be delegated: {reason:?}",
+                        "`{}` cannot be handed: `{}` cannot be delegated: {reason}",
                         item.name, item.capability
                     )));
                 }

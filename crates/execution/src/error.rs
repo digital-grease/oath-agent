@@ -27,7 +27,7 @@ pub enum CapabilityError {
     /// `ApprovalRequired` is deliberately no longer one of them: makes it an
     /// outcome rather than a reason, so it has its own variant below and a
     /// caller can route it without inspecting a refusal.
-    #[error("{capability} was refused: {reason:?}")]
+    #[error("{capability} was refused: {reason}")]
     Denied {
         /// What was asked for.
         capability: Capability,

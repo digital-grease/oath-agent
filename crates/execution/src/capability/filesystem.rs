@@ -270,6 +270,10 @@ pub struct PatchOutcome {
 /// journal `operation.authorized` in between. The one-step form does both, and
 /// is what every other caller uses. Either way authority is decided here, once.
 pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
+    /// The secret-path rules the file tools judge a path by now: what a
+    /// refusal names to the model as read only once a person allows it.
+    fn secret_rules(&self) -> Arc<crate::secret_paths::SecretRules>;
+
     /// Authorize reading or searching.
     ///
     /// # Errors
@@ -1071,6 +1075,10 @@ fn bounds(
 
 #[async_trait]
 impl FilesystemCapability for LocalFilesystem {
+    fn secret_rules(&self) -> Arc<crate::secret_paths::SecretRules> {
+        self.classified.secrets().rules()
+    }
+
     fn current_hash(&self, path: &str) -> Option<String> {
         let tree = self.tree().ok()?;
         let resolved = self.resolve(&tree, path).ok()?;

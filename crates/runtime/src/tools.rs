@@ -997,7 +997,9 @@ impl ToolCatalog {
                               that `patch` accepts as a precondition. A read shows whole lines, \
                               about 150 of ordinary code at most; one that stops before the \
                               lines asked for ends by saying which it showed and the \
-                              `first_line` to read on from."
+                              `first_line` to read on from. A file that looks like a secret \
+                              (an .env, a private key, a credentials file) is read only once \
+                              the person allows it: name it here and the person is asked."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -1842,7 +1844,7 @@ impl ToolCatalog {
                 authorization,
                 request,
             }),
-            Err(error) => Err(Box::new(failure(operation_id, call, &error))),
+            Err(error) => Err(Box::new(self.failed_call(operation_id, call, &error))),
         }
     }
 
@@ -1894,7 +1896,7 @@ impl ToolCatalog {
             Err(error) => {
                 // What a failure's answer still carried in, a private MCP
                 // server's error result, stays with its outcome.
-                let mut outcome = failure(operation_id, &call, &error);
+                let mut outcome = self.failed_call(operation_id, &call, &error);
                 outcome.taints = carried.taints;
                 outcome.artifacts = carried.artifacts;
                 // A command stopped part way: its failure's observation
@@ -1963,7 +1965,7 @@ impl ToolCatalog {
                 }
             }
             Err(error) => {
-                let mut outcome = failure(operation_id, &call, &error);
+                let mut outcome = self.failed_call(operation_id, &call, &error);
                 outcome.artifacts = stored;
                 outcome
             }
@@ -1999,6 +2001,22 @@ impl ToolCatalog {
         error: &CapabilityError,
     ) -> ToolOutcome {
         failure(operation_id, call, error)
+    }
+
+    /// A call's outcome that could not complete, a refusal naming a
+    /// secret-looking path saying how one is read ([`secret_path_note`]), by
+    /// the secret-path rules the file tools hold now.
+    fn failed_call(
+        &self,
+        operation_id: OperationId,
+        call: &ToolCall,
+        error: &CapabilityError,
+    ) -> ToolOutcome {
+        let mut outcome = failure(operation_id, call, error);
+        if let Some(note) = secret_path_note(call, error, &self.filesystem.secret_rules()) {
+            outcome.observation = truncate(&format!("{}\n{note}", render_error(&call.name, error)));
+        }
+        outcome
     }
 
     /// What a process's run shows the model.
@@ -3001,6 +3019,87 @@ pub(crate) fn publication_of(call: &ToolCall) -> Option<oath_execution::Publicat
         .then(|| parse::<PublishRequest>(&call.arguments).ok())
         .flatten()
         .map(|request| oath_execution::Publication::by_agent(request.changeset_id))
+}
+
+/// What a refusal of `call` adds for the model when its arguments name a
+/// secret-looking workspace path, as `rules` judge one: that `inspect.file`
+/// reads it once the person allows it. `None` for any other failure: one that
+/// is no refusal, the person's own refusal of it earlier in the task (they are
+/// not asked again), a refusal of `inspect.file` itself, or arguments naming
+/// no secret path. A model refused `exec` over `.env` for want of a grant read
+/// the refusal as its secret refused, never learning it could ask.
+fn secret_path_note(
+    call: &ToolCall,
+    error: &CapabilityError,
+    rules: &oath_execution::secret_paths::SecretRules,
+) -> Option<String> {
+    let CapabilityError::Denied { reason, .. } = error else {
+        return None;
+    };
+    if matches!(
+        reason,
+        oath_core::capability::DenialReason::ApprovalDenied { .. }
+    ) || call.name == "inspect.file"
+    {
+        return None;
+    }
+    let named = secret_paths_named(&call.arguments, rules);
+    let (last, rest) = named.split_last()?;
+    let paths = if rest.is_empty() {
+        format!("{last} looks like a secret")
+    } else {
+        format!("{} and {last} look like secrets", rest.join(", "))
+    };
+    Some(format!(
+        "{paths}: inspect.file reads one once the person allows it; name it to inspect.file \
+         and the person is asked"
+    ))
+}
+
+/// The secret-looking workspace paths `arguments` name, at most three, each as
+/// `rules` judge a workspace-relative path: every string the arguments hold,
+/// and every word of one, as a command line's words are. A path from the root
+/// or one leaving the workspace is no workspace path and is not named.
+fn secret_paths_named(
+    arguments: &str,
+    rules: &oath_execution::secret_paths::SecretRules,
+) -> Vec<String> {
+    fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+            serde_json::Value::Object(fields) => fields.values().for_each(|v| strings(v, out)),
+            _ => {}
+        }
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return Vec::new();
+    };
+    let mut texts = Vec::new();
+    strings(&value, &mut texts);
+    let mut named: Vec<String> = Vec::new();
+    for word in texts
+        .iter()
+        .flat_map(|text| text.split(|c: char| c.is_whitespace() || ";|&<>()'\"`=,".contains(c)))
+    {
+        let word = word.trim_start_matches("./");
+        if word.is_empty()
+            || word.starts_with('/')
+            || word.split('/').any(|part| part == "..")
+            || word.contains("://")
+        {
+            continue;
+        }
+        if let Some(secret) = rules.secret(word)
+            && !named.contains(&secret)
+        {
+            named.push(secret);
+            if named.len() == 3 {
+                break;
+            }
+        }
+    }
+    named
 }
 
 /// The outcome of a call that could not complete.
@@ -4050,6 +4149,85 @@ mod tests {
         ] {
             assert_eq!(search_shown(text), None, "{text:?}");
         }
+    }
+
+    // A refusal naming a secret-looking path says how one is read, by the
+    // secret-path rules: in any string the arguments hold or any word of one,
+    // never a path from the root, one leaving the workspace or a URL; and not
+    // for a failure that is no refusal, the person's own refusal of it earlier
+    // in the task, or a refusal of inspect.file itself. inspect.file's own
+    // description says it too.
+    #[test]
+    fn a_refusal_naming_a_secret_path_says_inspect_file_reads_it_once_the_person_allows() {
+        use oath_core::capability::DenialReason;
+        let rules = oath_execution::secret_paths::SecretRules::built_in();
+        let call = |name: &str, arguments: serde_json::Value| ToolCall {
+            call_id: "1".into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+        };
+        let denied = |reason| CapabilityError::Denied {
+            capability: "process.exec".parse().unwrap(),
+            reason,
+        };
+        let refused = denied(DenialReason::NoMatchingGrant);
+        let sed = call(
+            "exec",
+            serde_json::json!({"argv": ["sed", "-n", "p", ".env"]}),
+        );
+        let note = secret_path_note(&sed, &refused, &rules).unwrap();
+        assert!(note.starts_with(".env looks like a secret"), "{note}");
+        assert!(
+            note.contains("name it to inspect.file and the person is asked"),
+            "{note}"
+        );
+        let shell = call(
+            "exec",
+            serde_json::json!({"argv": ["sh", "-c", "grep TOKEN ./config/.env.local | head; cat id_rsa"]}),
+        );
+        assert_eq!(
+            secret_paths_named(&shell.arguments, &rules),
+            ["config/.env.local", "id_rsa"]
+        );
+        assert!(
+            secret_path_note(&shell, &refused, &rules)
+                .unwrap()
+                .starts_with("config/.env.local and id_rsa look like secrets")
+        );
+        for quiet in [
+            serde_json::json!({"argv": ["cat", "/home/someone/.env"]}),
+            serde_json::json!({"argv": ["cat", "../.env"]}),
+            serde_json::json!({"argv": ["cat", "src/lib.rs"]}),
+            serde_json::json!({"argv": ["curl", "https://example.invalid/.env"]}),
+        ] {
+            assert_eq!(
+                secret_path_note(&call("exec", quiet.clone()), &refused, &rules),
+                None,
+                "{quiet}"
+            );
+        }
+        let declined = denied(DenialReason::ApprovalDenied {
+            approval_id: oath_core::ids::ApprovalRequestId::generate(),
+        });
+        assert_eq!(secret_path_note(&sed, &declined, &rules), None);
+        let read = call("inspect.file", serde_json::json!({"path": ".env"}));
+        assert_eq!(secret_path_note(&read, &refused, &rules), None);
+        let failed = CapabilityError::UnsupportedOperation {
+            detail: "no".into(),
+        };
+        assert_eq!(secret_path_note(&sed, &failed, &rules), None);
+        assert!(render_error("exec", &refused).contains("no grant in this session covers it"));
+        let described = ToolCatalog::descriptors()
+            .into_iter()
+            .find(|d| d.name == "inspect.file")
+            .unwrap();
+        assert!(
+            described
+                .description
+                .contains("name it here and the person is asked"),
+            "{}",
+            described.description
+        );
     }
 
     #[test]

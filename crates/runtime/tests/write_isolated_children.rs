@@ -510,7 +510,7 @@ async fn a_projects_deny_reaches_a_childs_writes_in_its_view() {
     let refused = lab
         .outcome(session_id, child.id, "patch")
         .expect_err("the project denies creating files");
-    assert!(refused.contains("PolicyDenied"), "{refused}");
+    assert!(refused.contains("a policy rule denies it"), "{refused}");
 }
 
 // ── An implementer's change set ─────────────────────────

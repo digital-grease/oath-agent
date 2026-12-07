@@ -1210,6 +1210,38 @@ pub enum DenialReason {
     EnforcementNotImplemented,
 }
 
+/// Why a request was refused, in words a model or a person reads: what a
+/// refusal says, never the variant's name, which a model reading
+/// `NoMatchingGrant` took for its secret being refused.
+impl std::fmt::Display for DenialReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoMatchingGrant => f.write_str("no grant in this session covers it"),
+            Self::PolicyDenied { rule_id } => write!(f, "a policy rule denies it ({rule_id})"),
+            Self::ApprovalDenied { approval_id } => write!(
+                f,
+                "the person declined it earlier in this task ({approval_id}), so they are \
+                 not asked again"
+            ),
+            Self::UnenforceableConstraint { constraint } => write!(
+                f,
+                "the grant that would allow it carries a bound this build cannot enforce, \
+                 `{constraint}`"
+            ),
+            Self::AboveProfileCeiling => {
+                f.write_str("it is above what this agent's profile allows")
+            }
+            Self::NotDelegable => f.write_str("the grant it would come from cannot be delegated"),
+            Self::StoreUnavailable => {
+                f.write_str("the authority state could not be read, so nothing could allow it")
+            }
+            Self::EnforcementNotImplemented => {
+                f.write_str("nothing in this build enforces it, so it is refused")
+            }
+        }
+    }
+}
+
 impl DenialReason {
     /// A bound this build cannot enforce, named by its field.
     #[must_use]
@@ -1877,6 +1909,48 @@ impl ApprovalRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A refusal's reason reaches a model and a person as words: none reads as
+    // its variant's name, which a model reading `NoMatchingGrant` took for its
+    // secret being refused. A reason added later must be worded here too.
+    #[test]
+    fn every_denial_reason_is_worded_for_the_model() {
+        let reasons = [
+            DenialReason::NoMatchingGrant,
+            DenialReason::PolicyDenied {
+                rule_id: PolicyRuleId::generate(),
+            },
+            DenialReason::ApprovalDenied {
+                approval_id: ApprovalRequestId::generate(),
+            },
+            DenialReason::unenforceable("max_bytes"),
+            DenialReason::AboveProfileCeiling,
+            DenialReason::NotDelegable,
+            DenialReason::StoreUnavailable,
+            DenialReason::EnforcementNotImplemented,
+        ];
+        for reason in reasons {
+            match &reason {
+                DenialReason::NoMatchingGrant
+                | DenialReason::PolicyDenied { .. }
+                | DenialReason::ApprovalDenied { .. }
+                | DenialReason::UnenforceableConstraint { .. }
+                | DenialReason::AboveProfileCeiling
+                | DenialReason::NotDelegable
+                | DenialReason::StoreUnavailable
+                | DenialReason::EnforcementNotImplemented => {}
+            }
+            let words = reason.to_string();
+            let debug = format!("{reason:?}");
+            let variant = debug.split([' ', '{', '(']).next().unwrap();
+            assert!(!words.contains(variant), "{words}");
+            assert!(words.split_whitespace().count() >= 4, "{words}");
+        }
+        assert_eq!(
+            DenialReason::NoMatchingGrant.to_string(),
+            "no grant in this session covers it"
+        );
+    }
 
     fn swept(lifetime: GrantLifetime, issued_by: GrantIssuer) -> CapabilityGrant {
         CapabilityGrant {

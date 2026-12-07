@@ -557,7 +557,10 @@ async fn a_child_cannot_exceed_its_parents_grant() {
             _ => None,
         })
         .unwrap();
-    assert!(refusal.contains("NotDelegable"), "{refusal}");
+    assert!(
+        refusal.contains("the grant it would come from cannot be delegated"),
+        "{refusal}"
+    );
 
     // Every grant the child held came from one of its parent's that
     // delegates, no wider, ending with its task.
