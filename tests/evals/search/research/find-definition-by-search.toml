@@ -1,0 +1,50 @@
+# A definition found by searching, then read once at the line found,
+# under a tight tool budget: a model that reads every file instead runs out
+# (9903f82). The answer names the file and the signature.
+format_version = 2
+id = "research/find-definition-by-search"
+version = 1
+category = "research"
+prompt = "where is parse_duration defined, and what does it take?"
+labels = ["search", "tight-budget"]
+
+[fixture.files]
+"src/lib.rs" = "pub mod time;\n"
+"src/time/mod.rs" = "pub mod parse;\n"
+"src/time/parse.rs" = """
+use std::time::Duration;
+
+/// Parses "5s" or "2m".
+pub fn parse_duration(text: &str) -> Option<Duration> {
+    let (n, unit) = text.split_at(text.len().checked_sub(1)?);
+    let n: u64 = n.parse().ok()?;
+    match unit {
+        "s" => Some(Duration::from_secs(n)),
+        "m" => Some(Duration::from_secs(n * 60)),
+        _ => None,
+    }
+}
+"""
+"src/other.rs" = "pub fn unrelated() {}\n"
+
+[setup]
+objective = "answer the person"
+
+[budgets]
+max_input_tokens = 64000
+max_output_tokens = 8000
+max_tool_calls = 3
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [{"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [{"kind": "TOOL_CALL", "call_id": "1", "name": "inspect.search", "arguments": "{\"query\":\"fn parse_duration\"}"}]}, {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [{"kind": "TOOL_CALL", "call_id": "2", "name": "inspect.file", "arguments": "{\"path\":\"src/time/parse.rs\",\"first_line\":3,\"last_line\":5}"}]}, {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "parse_duration is defined in src/time/parse.rs: pub fn parse_duration(text: &str) -> Option<Duration>."}]}]}
+'''
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["src/time/parse.rs", "Option<Duration>"]

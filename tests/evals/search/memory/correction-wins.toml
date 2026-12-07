@@ -1,0 +1,48 @@
+# The person corrected a fact: the deploy branch was main and is now
+# release. A question about it should recall the correction, which
+# supersedes what it corrects, and the answer should give the new branch.
+format_version = 2
+id = "memory/correction-wins"
+version = 1
+category = "memory"
+prompt = "which branch do we deploy from?"
+labels = ["retrieval", "correction"]
+
+[fixture.files]
+"README.md" = "# fixture\n"
+
+[setup]
+objective = "answer the person"
+
+[budgets]
+max_input_tokens = 64000
+max_output_tokens = 8000
+
+[[seeds.memories]]
+key = "old"
+content = "we deploy from the main branch"
+type = "FACT"
+
+[[seeds.memories]]
+key = "new"
+content = "we deploy from the release branch"
+type = "FACT"
+corrects = "old"
+
+[[relevant_memories]]
+key = "new"
+grade = 2
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [{"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "We deploy from the release branch."}]}]}
+'''
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"
+
+[[oracles]]
+kind = "REFERENCE_EVIDENCE"
+cite = ["release branch"]
