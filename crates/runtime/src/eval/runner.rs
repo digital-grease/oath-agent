@@ -530,14 +530,16 @@ impl Lab {
             .saturating_add(super::cost::judge_bound(case, per_call)))
     }
 
-    /// What this lab's runs and its judge have spent, in micro-units, or
-    /// `None` when that cannot be told.
+    /// The most this lab's runs and its judge can have spent, in micro-units,
+    /// for keeping a ceiling: a call that reported no cost is counted at the
+    /// most its turn admitted it to cost, and `None` is returned when nothing
+    /// bounds one.
     ///
     /// # Errors
     ///
     /// Returns the store's error if the ledger cannot be read.
     pub fn spent(&self) -> Result<Option<u64>, EvalError> {
-        let runs = super::cost::spent(&self.store(), None)?;
+        let runs = super::cost::spent_at_most(&self.store(), None)?;
         let judged = match &self.judge {
             None => Some(0),
             Some(judge) => judge.spent()?,

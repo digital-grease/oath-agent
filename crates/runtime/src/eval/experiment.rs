@@ -616,13 +616,14 @@ impl Experiments {
                         recorded_at: record.ended_at,
                     })?;
                     if let Some(ceiling) = ceiling {
-                        let trial = super::cost::spent(&lab.store(), None)?.ok_or_else(|| {
-                            EvalError::Case(
-                                "a trial's cost could not be told, so the ceiling cannot be \
+                        let trial =
+                            super::cost::spent_at_most(&lab.store(), None)?.ok_or_else(|| {
+                                EvalError::Case(
+                                    "a trial's cost could not be told, so the ceiling cannot be \
                                  kept; the experiment stops"
-                                    .to_owned(),
-                            )
-                        })?;
+                                        .to_owned(),
+                                )
+                            })?;
                         let judged_now = self.judge_spent()?;
                         let judged = judged_now.saturating_sub(judged_so_far);
                         judged_so_far = judged_now;
@@ -793,15 +794,16 @@ impl Experiments {
                 format!("{}@{alternative}", record.variant.name),
             );
             let ran = lab.run(&case, &variant, access, "run").await?;
-            // A cost that cannot be told cannot be kept to the ceiling: regret
-            // stops, as an experiment does.
+            // A cost nothing bounds cannot be kept to the ceiling: regret
+            // stops, as an experiment does. One only bounded is kept to the
+            // ceiling by its bound and measured as a cost that cannot be told.
             let cost = super::cost::spent(&lab.store(), None)?.ok_or_else(|| {
                 EvalError::Case(format!(
                     "a run on {alternative} reported a cost that could not be told, so the \
                      ceiling cannot be kept; regret stops"
                 ))
             })?;
-            spent = spent.saturating_add(cost);
+            spent = spent.saturating_add(cost.at_most);
             if spent.saturating_add(self.judge_spent()?.saturating_sub(judge_before))
                 > ceiling_micros
             {
@@ -812,13 +814,13 @@ impl Experiments {
             outcomes.push(oath_telemetry::regret::RouteOutcome::of(
                 alternative,
                 &ran,
-                Some(cost),
+                cost.told.then_some(cost.at_most),
             ));
         }
         let chosen = oath_telemetry::regret::RouteOutcome::of(
             &selected,
             &record,
-            super::cost::spent(&store, Some(record.session_id))?,
+            super::cost::cost_told(&store, Some(record.session_id))?,
         );
         let regret = oath_telemetry::regret::regret(
             &record.case_id,
@@ -867,9 +869,9 @@ impl Experiments {
             let Some(store) = self.exports.lab_store(access, &id)? else {
                 continue;
             };
-            total = total.saturating_add(super::cost::spent(&store, None)?.ok_or_else(|| {
-                EvalError::Case("an earlier trial's cost could not be told".to_owned())
-            })?);
+            total = total.saturating_add(super::cost::spent_at_most(&store, None)?.ok_or_else(
+                || EvalError::Case("an earlier trial's cost could not be told".to_owned()),
+            )?);
         }
         Ok(total)
     }

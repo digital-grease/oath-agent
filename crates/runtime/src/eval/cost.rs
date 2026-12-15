@@ -6,9 +6,11 @@
 //! deployment beyond this host's network with no price, cannot be bounded,
 //! so a live experiment over it is refused rather than guessed at. While it
 //! runs, what each trial spent is read back from its lab, and the experiment
-//! stops once the ceiling is reached.
+//! stops once the ceiling is reached; a call that reported no cost is counted
+//! at the most its turn admitted it to cost, and stops it only where nothing
+//! bounded that.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oath_core::event::DomainEvent;
 use oath_core::inference::{PolicyTag, ProviderKind};
@@ -199,9 +201,33 @@ pub(crate) fn judge_bound(case: &EvalCase, per_call: u64) -> u64 {
     per_call.saturating_mul(u64::try_from(judged).unwrap_or(u64::MAX))
 }
 
-/// What the model calls recorded in `store` cost, in micro-units, those of
-/// `session` alone when it is named: `None` when a call reported no cost on a
-/// deployment the bound does not count free, so the spend cannot be told.
+/// What the model calls recorded in a store cost, in micro-units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Spent {
+    /// The most they can have cost: each call that reported its cost at that
+    /// cost, and each that reported none at the most its turn admitted it to
+    /// cost.
+    pub(crate) at_most: u64,
+    /// Whether every call reported its cost or was free, so that `at_most` is
+    /// what they cost and not only a bound on it.
+    pub(crate) told: bool,
+}
+
+/// What the model calls recorded in `store` cost, those of `session` alone
+/// when it is named: `None` when a call reported no cost and nothing bounds
+/// what it cost.
+///
+/// A call that reported no cost is free where every route the store took was
+/// one the bound counts free. Otherwise it is counted at the most it can have
+/// cost, as far as the host's estimate of its input goes: a turn admits a call
+/// on a priced deployment only where its cost, every token at its dearest,
+/// fits in what the turn's cost limit has left after the turn's calls before
+/// it, so that is what it is counted at, and the spend is then a bound and not
+/// told. A response lost to the network reports no cost though the provider
+/// may have charged for it, and counted so, a ceiling is kept without ending
+/// the study. A call whose turn names no budget (a child's turn does not),
+/// whose budget has no cost limit, or whose deployment has no price was
+/// admitted within no cost, and nothing bounds the spend.
 ///
 /// # Errors
 ///
@@ -209,43 +235,119 @@ pub(crate) fn judge_bound(case: &EvalCase, per_call: u64) -> u64 {
 pub(crate) fn spent(
     store: &ReadOnlyStore,
     session: Option<oath_core::ids::SessionId>,
-) -> Result<Option<u64>, EvalError> {
+) -> Result<Option<Spent>, EvalError> {
     let query = session.map_or_else(EventQuery::default, EventQuery::for_session);
     let events = store.events().read(&query)?;
+    let reader = store.database().reader()?;
     // A call left uncosted is free only where every route the store took
     // was one the bound counts free: scripted, or on this host's network
     // with no price.
-    let free_only = {
-        let reader = store.database().reader()?;
-        let mut all = true;
-        for envelope in &events {
-            if let DomainEvent::RouteSelected(selected) = &envelope.payload {
+    let mut free_only = true;
+    // The routes taken on a priced deployment, each call's route, and each
+    // turn's budget, for bounding a call left uncosted.
+    let mut priced_routes = BTreeSet::new();
+    let mut route_of = BTreeMap::new();
+    let mut budget_of = BTreeMap::new();
+    for envelope in &events {
+        match &envelope.payload {
+            DomainEvent::RouteSelected(selected) => {
                 let deployment = oath_store::repository::catalog::get_deployment(
                     &reader,
                     selected.selected_deployment_id,
                 )?;
-                all &= deployment.is_some_and(|d| {
+                free_only &= deployment.as_ref().is_some_and(|d| {
                     d.pricing.is_none()
                         && (d.provider == ProviderKind::Scripted
                             || d.policy_tags
                                 .iter()
                                 .any(|t| matches!(t, PolicyTag::Local | PolicyTag::Lan)))
                 });
+                if deployment.is_some_and(|d| d.pricing.is_some()) {
+                    priced_routes.insert(selected.route_decision_id);
+                }
             }
-        }
-        all
-    };
-    let mut total = 0u64;
-    for envelope in &events {
-        if let DomainEvent::InferenceInvocationCompleted(completed) = &envelope.payload {
-            match completed.usage.cost_micros {
-                Some(cost) => total = total.saturating_add(cost),
-                None if free_only => {}
-                None => return Ok(None),
+            DomainEvent::InferenceInvocationStarted(started) => {
+                route_of.insert(started.invocation_id, started.route_decision_id);
             }
+            DomainEvent::TurnStarted(started) => {
+                if let Some(budget) = started.budget_id {
+                    budget_of.insert(started.turn_id, budget);
+                }
+            }
+            _ => {}
         }
     }
-    Ok(Some(total))
+    let mut total = 0u64;
+    let mut told = true;
+    // What each turn's calls reported, as its budget counted them when it
+    // admitted the next: a call left uncosted adds nothing there either.
+    let mut turn_spent: BTreeMap<oath_core::ids::TurnId, u64> = BTreeMap::new();
+    for envelope in &events {
+        let DomainEvent::InferenceInvocationCompleted(completed) = &envelope.payload else {
+            continue;
+        };
+        let cost = match completed.usage.cost_micros {
+            Some(cost) => cost,
+            None if free_only => 0,
+            None => {
+                let priced = route_of
+                    .get(&completed.invocation_id)
+                    .is_some_and(|route| priced_routes.contains(route));
+                let limit = match envelope.turn_id.and_then(|turn| budget_of.get(&turn)) {
+                    Some(budget) => oath_store::repository::budget::get(&reader, *budget)?
+                        .and_then(|b| b.limits.max_cost_micros),
+                    None => None,
+                };
+                match (priced, limit, envelope.turn_id) {
+                    (true, Some(limit), Some(turn)) => {
+                        let before = turn_spent.get(&turn).copied().unwrap_or(0);
+                        total = total.saturating_add(limit.saturating_sub(before));
+                        told = false;
+                        continue;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+        total = total.saturating_add(cost);
+        if let Some(turn) = envelope.turn_id {
+            let spent = turn_spent.entry(turn).or_insert(0);
+            *spent = spent.saturating_add(cost);
+        }
+    }
+    Ok(Some(Spent {
+        at_most: total,
+        told,
+    }))
+}
+
+/// The most the model calls recorded in `store` can have cost, those of
+/// `session` alone when it is named, for keeping a ceiling: `None` when
+/// nothing bounds it ([`spent`]).
+///
+/// # Errors
+///
+/// Returns the store's error if the ledger cannot be read.
+pub(crate) fn spent_at_most(
+    store: &ReadOnlyStore,
+    session: Option<oath_core::ids::SessionId>,
+) -> Result<Option<u64>, EvalError> {
+    Ok(spent(store, session)?.map(|s| s.at_most))
+}
+
+/// What the model calls recorded in `store` cost, those of `session` alone
+/// when it is named, for measuring a run by: `None` when a call reported no
+/// cost and was not free, though a bound on it may be known ([`spent`]), so
+/// that a run whose cost is only bounded is never measured by its bound.
+///
+/// # Errors
+///
+/// Returns the store's error if the ledger cannot be read.
+pub(crate) fn cost_told(
+    store: &ReadOnlyStore,
+    session: Option<oath_core::ids::SessionId>,
+) -> Result<Option<u64>, EvalError> {
+    Ok(spent(store, session)?.filter(|s| s.told).map(|s| s.at_most))
 }
 
 /// Whether `case`'s requirements hold of `deployment` as `declarations`

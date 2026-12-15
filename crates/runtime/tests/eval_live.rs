@@ -798,12 +798,10 @@ fn a_judges_spend_is_kept_under_the_experiment_it_judged() {
     );
 }
 
-// A rerun whose cost cannot be told, here a priced deployment whose call failed
-// before it reported usage, stops the study rather than counting as free, since
-// its ceiling could no longer be kept; nothing is recorded.
-#[test]
-fn regret_stops_when_a_reruns_cost_cannot_be_told() {
-    let config = Config::new();
+/// `plain` priced, reading a file and then with nothing left to say: its
+/// second call fails before it reports usage, as a response lost to the network
+/// does, so it reports no cost.
+fn priced_plain_losing_its_second_call(config: &Config) {
     config.two("right", "wrong", "");
     let models = std::fs::read_to_string(config.dir.path().join("models.toml")).unwrap();
     std::fs::write(
@@ -814,8 +812,6 @@ fn regret_stops_when_a_reruns_cost_cannot_be_told() {
         ),
     )
     .unwrap();
-    // `plain` reads a file and then has nothing left to say: its second
-    // call fails before it reports usage, so it cannot be priced.
     std::fs::write(
         config.dir.path().join("plain.json"),
         serde_json::json!({ "turns": [{
@@ -826,13 +822,95 @@ fn regret_stops_when_a_reruns_cost_cannot_be_told() {
         .to_string(),
     )
     .unwrap();
+}
+
+/// `case` bounded by tokens alone, with room for both of `plain`'s calls: its
+/// turn has no cost limit, so a call that reported no cost was admitted within
+/// no cost.
+fn bounded_by_tokens_alone(mut case: EvalCase) -> EvalCase {
+    case.budgets.max_cost_micros = None;
+    case.budgets.max_input_tokens = Some(100_000);
+    case.budgets.max_output_tokens = Some(4_000);
+    case
+}
+
+// A call that reported no cost, as a response lost to the network does, is
+// counted at what its turn's cost limit had left after the turn's calls before
+// it, the most the turn admitted it to cost, so a lab's spend can still be told
+// and kept under a ceiling.
+#[test]
+fn a_call_that_reported_no_cost_is_counted_at_what_its_turns_cost_limit_had_left() {
+    let config = Config::new();
+    priced_plain_losing_its_second_call(&config);
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = lab_in(&exports(dir.path()), "held").live(config.models("plain"));
+    let mut roomy = case("right");
+    roomy.budgets.max_cost_micros = Some(100_000);
+    let record = block_on(lab.run(&roomy, &variant(true), &full(), "run")).unwrap();
+    // The first call cost something, so what the limit had left after it is
+    // less than the limit, and counting the lost call at the whole limit
+    // would show.
+    let costs: Vec<Option<u64>> = lab
+        .store()
+        .load(record.session_id, record.task_id)
+        .unwrap()
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::InferenceInvocationCompleted(c) => Some(c.usage.cost_micros),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(costs.as_slice(), [Some(first), .., None] if *first > 0),
+        "{costs:?}"
+    );
+    let spent = lab.spent().unwrap();
+    assert_eq!(
+        spent,
+        Some(100_000),
+        "the lost call counted at what the limit had left"
+    );
+}
+
+// An experiment whose trial lost a call within its turn's cost limit goes on,
+// the call counted at what that limit had left, rather than stopping.
+#[test]
+fn an_experiment_goes_on_when_a_trials_lost_call_is_bounded_by_its_turns_cost_limit() {
+    let config = Config::new();
+    priced_plain_losing_its_second_call(&config);
+    let dir = crate::scratch::tempdir().unwrap();
+    let experiments =
+        Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
+    let mut roomy = case("right");
+    roomy.budgets.max_cost_micros = Some(100_000);
+    let cases = [roomy];
+    let held = variant(true);
+    let manifest = experiments
+        .plan(&plan(
+            &cases,
+            held.clone(),
+            held.without(Subsystem::Memory, "held-without-memory"),
+            10_000_000,
+        ))
+        .unwrap();
+    let ran = block_on(experiments.run(&manifest, &cases, &full()));
+    assert!(ran.is_ok(), "{ran:?}");
+}
+
+// A rerun whose cost cannot be told, here a priced deployment whose call failed
+// before it reported usage in a turn with no cost limit, stops the study rather
+// than counting as free, since its ceiling could no longer be kept; nothing is
+// recorded.
+#[test]
+fn regret_stops_when_a_reruns_cost_cannot_be_told() {
+    let config = Config::new();
+    priced_plain_losing_its_second_call(&config);
     let dir = crate::scratch::tempdir().unwrap();
     let exports = exports(dir.path());
     let lab = lab_in(&exports, "routed").live(config.models("plain"));
-    // Room for both of `plain`'s calls, so the second is made.
-    let mut roomy = case("right");
-    roomy.budgets.max_cost_micros = Some(100_000);
-    let record = block_on(lab.run(&roomy, &variant(false), &full(), "run")).unwrap();
+    let unpriced = bounded_by_tokens_alone(case("right"));
+    let record = block_on(lab.run(&unpriced, &variant(false), &full(), "run")).unwrap();
     assert_eq!(routes(&record), ["better"]);
 
     let experiments =
@@ -851,37 +929,49 @@ fn regret_stops_when_a_reruns_cost_cannot_be_told() {
     );
 }
 
-// An experiment whose trial's cost cannot be told stops, since its ceiling
-// could no longer be kept, rather than counting the trial free.
+// A rerun that lost a call within its turn's cost limit is kept to regret's
+// ceiling by what the limit had left, and its route measured as one whose cost
+// cannot be told, never by that bound, which would pass for what it cost and
+// skew every route's cost against it.
+#[test]
+fn regret_goes_on_past_a_lost_call_and_never_measures_a_route_by_its_bound() {
+    let config = Config::new();
+    priced_plain_losing_its_second_call(&config);
+    let dir = crate::scratch::tempdir().unwrap();
+    let exports = exports(dir.path());
+    let lab = lab_in(&exports, "routed").live(config.models("plain"));
+    let mut roomy = case("right");
+    roomy.budgets.max_cost_micros = Some(100_000);
+    let record = block_on(lab.run(&roomy, &variant(false), &full(), "run")).unwrap();
+    assert_eq!(routes(&record), ["better"]);
+
+    let experiments =
+        Experiments::new(exports.clone(), Timing::Synthetic).live(config.models("plain"));
+    let regret = block_on(experiments.regret(&record.id, &full(), 1_000_000)).unwrap();
+    let cost_of = |deployment: &str| {
+        regret
+            .routes
+            .iter()
+            .find(|r| r.outcome.deployment == deployment)
+            .unwrap_or_else(|| panic!("no route {deployment}: {:?}", regret.routes))
+            .outcome
+            .cost_micros
+    };
+    assert_eq!(cost_of("plain"), None, "a bound is not what the route cost");
+    assert_eq!(cost_of("better"), Some(0), "the free route's cost is told");
+}
+
+// An experiment whose trial's cost cannot be told, its call left uncosted in a
+// turn with no cost limit, stops, since its ceiling could no longer be kept,
+// rather than counting the trial free.
 #[test]
 fn an_experiment_stops_when_a_trials_cost_cannot_be_told() {
     let config = Config::new();
-    config.two("right", "wrong", "");
-    let models = std::fs::read_to_string(config.dir.path().join("models.toml")).unwrap();
-    std::fs::write(
-        config.dir.path().join("models.toml"),
-        models.replace(
-            "[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n",
-            &format!("[deployments.plain]\nmodel = \"plain\"\nprovider = \"scripted\"\n{PRICED}"),
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        config.dir.path().join("plain.json"),
-        serde_json::json!({ "turns": [{
-            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
-            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
-                        "arguments": r#"{"path":"README.md"}"# }]
-        }] })
-        .to_string(),
-    )
-    .unwrap();
+    priced_plain_losing_its_second_call(&config);
     let dir = crate::scratch::tempdir().unwrap();
     let experiments =
         Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
-    let mut roomy = case("right");
-    roomy.budgets.max_cost_micros = Some(100_000);
-    let cases = [roomy];
+    let cases = [bounded_by_tokens_alone(case("right"))];
     let held = variant(true);
     let manifest = experiments
         .plan(&plan(

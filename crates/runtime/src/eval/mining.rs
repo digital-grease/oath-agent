@@ -935,7 +935,7 @@ pub(crate) fn last_answer(
     failure: Option<crate::RuntimeError>,
 ) -> Result<(String, u64), (String, u64)> {
     let store = ReadOnlyStore::open_lab(root).map_err(|e| (e.to_string(), bound))?;
-    let spent = match super::cost::spent(&store, Some(session)) {
+    let spent = match super::cost::cost_told(&store, Some(session)) {
         Ok(Some(spent)) => spent,
         _ => bound,
     };

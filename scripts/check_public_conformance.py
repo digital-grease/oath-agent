@@ -910,6 +910,7 @@ def eval_toolchain(t, problems, ok):
 # Each acceptance criterion of how an evaluation measures what a run was given,
 # the tests that hold it, and what each test's body must hold.
 ECR = 'crates/runtime/tests/eval_critical_reads.rs'
+ELV = 'crates/runtime/tests/eval_live.rs'
 MEASURE_CRITERIA = {
     1: [(ECR, 'a_critical_tool_result_is_the_same_call_however_its_arguments_are_written',
          ['"path": "src/consts.rs"', 'src\\/consts.rs', 'Verdict::Fail']),
@@ -1027,8 +1028,18 @@ RERUN_CRITERIA = {
          ['"a completed task meets a completed turn"', 'r.outcome_match, 2']),
         ('crates/telemetry/src/compare.rs', 'runs_judged_under_different_turn_outcome_matching_are_not_compared',
          ['"turn outcome matching differs"', 'written.get("outcome_match").is_none()'])],
+    9: [(ELV, 'a_call_that_reported_no_cost_is_counted_at_what_its_turns_cost_limit_had_left',
+         ['Some(100_000)', '*first > 0']),
+        (ELV, 'an_experiment_goes_on_when_a_trials_lost_call_is_bounded_by_its_turns_cost_limit',
+         ['ran.is_ok()']),
+        (ELV, 'an_experiment_stops_when_a_trials_cost_cannot_be_told',
+         ['bounded_by_tokens_alone', '"could not be told"']),
+        (ELV, 'regret_stops_when_a_reruns_cost_cannot_be_told',
+         ['bounded_by_tokens_alone', '.is_empty()']),
+        (ELV, 'regret_goes_on_past_a_lost_call_and_never_measures_a_route_by_its_bound',
+         ['cost_of("plain"), None', 'cost_of("better"), Some(0)'])],
 }
-RERUN_COUNT = 8
+RERUN_COUNT = 9
 
 
 @check('baseline measure',
@@ -1037,7 +1048,8 @@ RERUN_COUNT = 8
        (ECR, 'the hit showed line 3 alone', 'the hit showed it'),
        ('crates/core/src/capability.rs', '!words.contains(variant)', 'words.len() > 0'),
        ('crates/runtime/tests/agent_loop.rs', '"the third was never run"', '"the third ran"'),
-       ('crates/telemetry/src/compare.rs', '"turn outcome matching differs"', '"turn outcome matching"'))
+       ('crates/telemetry/src/compare.rs', '"turn outcome matching differs"', '"turn outcome matching"'),
+       (ELV, '*first > 0', '*first >= 0'))
 def baseline_measure(t, problems, ok):
     before = len(problems)
     held_criteria(t, problems, 'baseline measure', RERUN_CRITERIA, RERUN_COUNT)

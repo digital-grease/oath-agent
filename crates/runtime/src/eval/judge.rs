@@ -219,7 +219,7 @@ impl Judge for LiveJudge {
     }
 
     fn spent(&self) -> Result<Option<u64>, EvalError> {
-        super::cost::spent(&self.store, None)
+        super::cost::spent_at_most(&self.store, None)
     }
 }
 
