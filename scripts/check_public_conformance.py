@@ -1038,8 +1038,14 @@ RERUN_CRITERIA = {
          ['bounded_by_tokens_alone', '.is_empty()']),
         (ELV, 'regret_goes_on_past_a_lost_call_and_never_measures_a_route_by_its_bound',
          ['cost_of("plain"), None', 'cost_of("better"), Some(0)'])],
+    10: [('crates/store/tests/released_migrations.rs',
+          'no_operational_migration_changes_once_a_store_may_have_applied_it',
+          ['holds_to(Schema::Operational, OPERATIONAL)']),
+         ('crates/store/tests/released_migrations.rs',
+          'no_evaluation_migration_changes_once_a_store_may_have_applied_it',
+          ['holds_to(Schema::Evaluation, EVALUATION)'])],
 }
-RERUN_COUNT = 9
+RERUN_COUNT = 10
 
 
 @check('baseline measure',

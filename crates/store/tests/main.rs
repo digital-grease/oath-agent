@@ -13,6 +13,7 @@ mod event_ledger;
 mod host_files;
 mod instruction_writers;
 mod migration_copies;
+mod released_migrations;
 mod repository_agent_operation;
 mod repository_authority;
 mod repository_child_agents;
