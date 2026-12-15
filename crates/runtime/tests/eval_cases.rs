@@ -2518,6 +2518,46 @@ fn every_search_case_bounds_each_turn_by_cost_below_its_token_ceilings() {
     }
 }
 
+// A search case limits its turns' tool calls or model calls only where how few
+// calls the work takes is what it asks; elsewhere its cost bounds it, with the
+// runtime's own limits for a turn nobody watches. A count fitted to a case's
+// script stops a live model, which may take more calls to do the same work, and
+// the case then fails for the measure, not for the work: a first rerun of the
+// baseline found a turn that kept its constraint and answered right on its last
+// call ended stopped by its limit. A case added here says in its notes that the
+// count is its question.
+#[test]
+fn a_search_case_limits_calls_only_where_the_count_is_its_question() {
+    // The search found, and the file read once at its line, under a tool
+    // budget a model reading every file runs out of.
+    const COUNT_IS_THE_QUESTION: &[&str] = &["research/find-definition-by-search"];
+    let search: Vec<EvalCase> = project_corpus()
+        .into_iter()
+        .filter(|c| c.set == CaseSet::Search)
+        .collect();
+    for id in COUNT_IS_THE_QUESTION {
+        let case = search.iter().find(|c| c.id == *id).unwrap();
+        assert!(
+            case.budgets.max_tool_calls.is_some() || case.budgets.max_model_calls.is_some(),
+            "{id} limits no calls, so it need not be listed"
+        );
+    }
+    for case in &search {
+        let b = &case.budgets;
+        assert!(
+            (b.max_tool_calls.is_none() && b.max_model_calls.is_none())
+                || COUNT_IS_THE_QUESTION.contains(&case.id.as_str()),
+            "{}@{} limits its turns to {:?} tool calls and {:?} model calls, though how few \
+             calls it takes is not its question; its cost bounds it, with the runtime's limits \
+             for a turn nobody watches",
+            case.id,
+            case.version,
+            b.max_tool_calls,
+            b.max_model_calls
+        );
+    }
+}
+
 // The run's code is linked into its case's check, so the check is decided by
 // the digest of what it printed, never by its exit status or by an equality the
 // code could define. Code that ends the process with 0, a type equal to

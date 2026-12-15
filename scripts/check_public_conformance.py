@@ -1018,8 +1018,10 @@ RERUN_CRITERIA = {
         ('crates/runtime/tests/structured_output.rs',
          'a_schema_bearing_turn_past_its_tool_call_limit_ends_there_without_a_last_call',
          ['"no last call was made"', 'InferenceOutputRejected'])],
+    7: [(EVC, 'a_search_case_limits_calls_only_where_the_count_is_its_question',
+         ['COUNT_IS_THE_QUESTION', '"research/find-definition-by-search"', 'a turn nobody watches'])],
 }
-RERUN_COUNT = 6
+RERUN_COUNT = 7
 
 
 @check('baseline measure',

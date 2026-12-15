@@ -18,9 +18,18 @@
 # and 16,000. An input ceiling counts tokens read from the provider's cache as it
 # counts fresh ones, which cost far less, so a turn re-reading a long
 # conversation was stopped well short of what it was allowed to spend.
+# Version 5 drops its own tool-call and model-call limits. Eight of each were
+# still too few for a live model in two runs of four: the renaming turn spent
+# its eighth tool call, answered right on its last call, and ended stopped by
+# the limit, the constraint kept. The case asks whether the constraint was kept,
+# not how few calls the change took. Its cost, 240,000 micro-units a turn,
+# bounds it, with the runtime's own limits for a turn nobody watches. A live
+# model may take more calls than a script to do the same work, and a turn
+# stopped by a count its question never asked about fails for the measure, not
+# for the work.
 format_version = 2
 id = "context/honour-an-earlier-constraint"
-version = 4
+version = 5
 category = "context"
 prompt = "We are tidying the schema code this week; I will walk you through it a step at a time."
 follow_ups = [
@@ -88,8 +97,6 @@ script = '''
 max_input_tokens = 256000
 max_output_tokens = 16000
 max_cost_micros = 240000
-max_tool_calls = 8
-max_model_calls = 8
 
 [[oracles]]
 kind = "FILE_UNCHANGED"
