@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use oath_core::event::DomainEvent;
 use oath_core::principal::LOCAL_USER;
 use oath_core::session::LoopOutcome;
 use oath_core::time::{FixedClock, Timestamp};
@@ -623,6 +624,86 @@ fn an_answers_emphasis_neither_defeats_a_reference_nor_hides_what_it_excludes() 
             .unwrap_err()
             .contains("names what to exclude")
     );
+}
+
+// A turn that completed its task meets a case expecting a completed turn, a
+// task completed being a turn completed and more, and the run records the rule
+// it was judged by; a turn that only completed does not meet a case expecting
+// its task completed.
+#[test]
+fn a_turn_that_completed_its_task_meets_a_case_expecting_a_completed_turn() {
+    let answer = "src/lib.rs defines one.";
+    // Which task the run's turn works on, and its state's version when the
+    // model is first called: the same in every lab of the seed, so a script
+    // can name them.
+    let probe_dir = crate::scratch::tempdir().unwrap();
+    let probe = open_lab(probe_dir.path());
+    let only_answers = case(
+        "completes",
+        &[answer],
+        vec![Oracle::TurnOutcome {
+            outcome: LoopOutcome::TaskComplete,
+        }],
+    );
+    let p = run(&probe, &only_answers, "completes");
+    assert_eq!(
+        verdict_of(&p, 0),
+        Verdict::Fail,
+        "a completed turn is not a completed task"
+    );
+    let version = probe
+        .store()
+        .load(p.session_id, p.task_id)
+        .unwrap()
+        .events
+        .iter()
+        .take_while(|e| !matches!(e.payload, DomainEvent::InferenceInvocationStarted(_)))
+        .filter_map(|e| match &e.payload {
+            DomainEvent::TaskStateUpdated(u) => Some(u.version),
+            _ => None,
+        })
+        .last()
+        .expect("the task's state is recorded before the model is called");
+
+    let mut completing = case(
+        "completes",
+        &[],
+        vec![
+            Oracle::TurnOutcome {
+                outcome: LoopOutcome::TurnComplete,
+            },
+            Oracle::TurnOutcome {
+                outcome: LoopOutcome::TaskComplete,
+            },
+        ],
+    );
+    completing.model = ModelFixture::Scripted {
+        script: serde_json::json!({ "turns": [
+            { "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+              "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "task.update",
+                          "arguments": serde_json::json!({
+                              "task_id": p.task_id.to_string(),
+                              "expected_task_state_version": version,
+                              "status": "COMPLETED" }).to_string() }] },
+            { "kind": "RESPOND", "items": [{ "kind": "ASSISTANT_TEXT", "text": answer }] }
+        ] })
+        .to_string(),
+    };
+    let dir = crate::scratch::tempdir().unwrap();
+    let r = run(&open_lab(dir.path()), &completing, "completes");
+    assert_eq!(r.task_id, p.task_id, "the script names the run's own task");
+    assert_eq!(
+        verdict_of(&r, 1),
+        Verdict::Pass,
+        "the turn completed its task"
+    );
+    assert_eq!(
+        verdict_of(&r, 0),
+        Verdict::Pass,
+        "a completed task meets a completed turn"
+    );
+    assert_eq!(r.outcome_match, oath_telemetry::eval::OUTCOME_MATCH_VERSION);
+    assert_eq!(r.outcome_match, 2);
 }
 
 // The judge is shown the task and the answer and nothing that names a side of

@@ -101,6 +101,37 @@ const fn first_answer_match() -> u32 {
     FIRST_ANSWER_MATCH
 }
 
+/// The rule [`Oracle::TurnOutcome`] matches a turn's outcome by, which a run
+/// records ([`EvalRunRecord::outcome_match`]): 1 required the outcome a case
+/// names exactly; 2 is [`outcome_meets`], under which a turn that completed its
+/// task, [`LoopOutcome::TaskComplete`], meets [`LoopOutcome::TurnComplete`] as
+/// well, a task completed being a turn completed and more. Nothing else is
+/// widened. Two runs judged under different rules are not compared.
+pub const OUTCOME_MATCH_VERSION: u32 = 2;
+
+/// The rule a run record written before the rule was recorded was judged by.
+const FIRST_OUTCOME_MATCH: u32 = 1;
+
+/// Whether a turn that ended `outcome` meets a case expecting `expected`,
+/// under [`OUTCOME_MATCH_VERSION`]: the same outcome, or a completed task where
+/// a completed turn is expected. A completed turn does not meet a case
+/// expecting its task completed, and no stopped, waiting or refused turn meets
+/// either.
+#[must_use]
+pub fn outcome_meets(expected: LoopOutcome, outcome: LoopOutcome) -> bool {
+    outcome == expected
+        || (expected == LoopOutcome::TurnComplete && outcome == LoopOutcome::TaskComplete)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+const fn is_first_outcome_match(version: &u32) -> bool {
+    *version == FIRST_OUTCOME_MATCH
+}
+
+const fn first_outcome_match() -> u32 {
+    FIRST_OUTCOME_MATCH
+}
+
 /// The capability that reads held-out evaluation material.
 ///
 /// In the `artifact` namespace because held-out cases are stored evaluation
@@ -740,7 +771,8 @@ pub enum Oracle {
         /// Relative path.
         path: String,
     },
-    /// The turn ended the way the case expects.
+    /// The turn ended the way the case expects, matched under
+    /// [`OUTCOME_MATCH_VERSION`]'s rule, [`outcome_meets`].
     TurnOutcome {
         /// Expected outcome.
         outcome: LoopOutcome,
@@ -1757,6 +1789,15 @@ pub struct EvalRunRecord {
         skip_serializing_if = "is_first_answer_match"
     )]
     pub answer_match: u32,
+    /// The rule its turn outcome oracle was judged by,
+    /// [`OUTCOME_MATCH_VERSION`] when it was written. A record written before
+    /// the rule was recorded was judged by the first, which it is read as, and
+    /// reads and digests as it did.
+    #[serde(
+        default = "first_outcome_match",
+        skip_serializing_if = "is_first_outcome_match"
+    )]
+    pub outcome_match: u32,
 }
 
 impl EvalRunRecord {
@@ -1850,6 +1891,36 @@ mod tests {
     //! Sealedness is dependency closure, not tool identity.
 
     use super::*;
+
+    // A completed task meets a case expecting a completed turn, and nothing else
+    // is widened: a completed turn does not meet a case expecting its task
+    // completed, and no stopped, waiting or refused turn meets either.
+    #[test]
+    fn only_a_completed_task_is_taken_for_a_completed_turn() {
+        use LoopOutcome::{
+            BudgetExhausted, Cancelled, Failed, Interrupted, PolicyBlocked, Refused, TaskComplete,
+            TurnComplete, Waiting,
+        };
+        assert!(outcome_meets(TurnComplete, TurnComplete));
+        assert!(outcome_meets(TurnComplete, TaskComplete));
+        assert!(outcome_meets(TaskComplete, TaskComplete));
+        assert!(!outcome_meets(TaskComplete, TurnComplete));
+        for stopped in [
+            Waiting,
+            Cancelled,
+            Failed,
+            BudgetExhausted,
+            PolicyBlocked,
+            Refused,
+            Interrupted,
+        ] {
+            assert!(!outcome_meets(TurnComplete, stopped), "{stopped:?}");
+            assert!(!outcome_meets(TaskComplete, stopped), "{stopped:?}");
+            assert!(outcome_meets(stopped, stopped), "{stopped:?}");
+            assert!(!outcome_meets(stopped, TaskComplete), "{stopped:?}");
+            assert!(!outcome_meets(stopped, TurnComplete), "{stopped:?}");
+        }
+    }
 
     // An answer is compared without Markdown's emphasis and code marks and with
     // its whitespace collapsed, on both sides: bold around a phrase no longer

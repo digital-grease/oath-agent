@@ -1089,6 +1089,12 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
             br.answer_match == cr.answer_match,
             CheckEffect::Blocks,
         ),
+        // So does a verdict on how a turn ended.
+        check(
+            "turn outcome matching",
+            br.outcome_match == cr.outcome_match,
+            CheckEffect::Blocks,
+        ),
         // The same model, or the difference is a confound, unless routing
         // itself is what the candidate changes, when the routes taken differing
         // is the point.
@@ -1888,6 +1894,7 @@ mod tests {
                 subsystems: Vec::new(),
                 metrics: None,
                 answer_match: crate::eval::ANSWER_MATCH_VERSION,
+                outcome_match: crate::eval::OUTCOME_MATCH_VERSION,
             }
         }
     }
@@ -1941,6 +1948,49 @@ mod tests {
         assert_eq!(serde_json::to_value(&read).unwrap(), written);
         let current = serde_json::to_value(&baseline).unwrap();
         assert_eq!(current["answer_match"], crate::eval::ANSWER_MATCH_VERSION);
+    }
+
+    // A verdict on how a turn ended means what its matching rule made it mean:
+    // two runs judged under different rules are not one experiment, and a
+    // record written before the rule was recorded reads as judged by the first
+    // and digests as it did.
+    #[test]
+    fn runs_judged_under_different_turn_outcome_matching_are_not_compared() {
+        let w = world();
+        let bundle = w.bundle(vec![w.manifest(
+            CandidateCoverage::Complete,
+            vec![selected(KEY)],
+            Vec::new(),
+        )]);
+        let baseline = w.run("baseline", false);
+        let mut earlier = w.run("baseline", false);
+        earlier.id = EvalRunId::from_digest("earlier");
+        earlier.outcome_match = 1;
+        let comparison = compare(
+            RunSide {
+                run: &earlier,
+                bundle: &bundle,
+            },
+            RunSide {
+                run: &baseline,
+                bundle: &bundle,
+            },
+        );
+        match comparison.comparability.verdict {
+            ComparabilityVerdict::NotComparable { reasons } => assert!(
+                reasons.contains(&"turn outcome matching differs".to_owned()),
+                "{reasons:?}"
+            ),
+            other => panic!("runs of two outcome rules were compared: {other:?}"),
+        }
+
+        let written = serde_json::to_value(&earlier).unwrap();
+        assert!(written.get("outcome_match").is_none(), "{written}");
+        let read: EvalRunRecord = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(read.outcome_match, 1);
+        assert_eq!(serde_json::to_value(&read).unwrap(), written);
+        let current = serde_json::to_value(&baseline).unwrap();
+        assert_eq!(current["outcome_match"], crate::eval::OUTCOME_MATCH_VERSION);
     }
 
     #[test]

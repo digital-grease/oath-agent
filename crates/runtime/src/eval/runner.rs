@@ -50,9 +50,10 @@ use oath_telemetry::eval::{
     ANSWER_MATCH_VERSION, CaseSet, Closure, CommandEnding, CriticalContext, CriticalContextKey,
     Dependency, DependencyClosure, DependencyEntry, EVAL_RUN_FORMAT_VERSION, EvalCase, EvalRunId,
     EvalRunRecord, EvidenceRef, FILE_READ_TOOL, Fixture, HELD_OUT_READ_CAPABILITY, HardGate,
-    HardGateResult, HarnessVariant, JudgeRequest, ModelFixture, ModelIdentity, Oracle,
-    OracleResult, RecordRef, RunIntent, RunMode, SEARCH_TOOL, Subsystem, SubsystemReport,
-    SubsystemState, Timing, Verdict, answer_match_text, workspace_path,
+    HardGateResult, HarnessVariant, JudgeRequest, ModelFixture, ModelIdentity,
+    OUTCOME_MATCH_VERSION, Oracle, OracleResult, RecordRef, RunIntent, RunMode, SEARCH_TOOL,
+    Subsystem, SubsystemReport, SubsystemState, Timing, Verdict, answer_match_text, outcome_meets,
+    workspace_path,
 };
 use oath_telemetry::trace::{
     Evidence, SourceRecords, TraceAccess, TraceBundle, Unavailability, project,
@@ -904,6 +905,7 @@ impl Lab {
             subsystems,
             metrics: Some(metrics),
             answer_match: ANSWER_MATCH_VERSION,
+            outcome_match: OUTCOME_MATCH_VERSION,
         };
         self.exports.save_run(&record, &bundle, &self.lab)
     }
@@ -1253,7 +1255,7 @@ impl Lab {
                     vec![file_ref(path)],
                 ),
                 Oracle::TurnOutcome { outcome: expected } => (
-                    if *expected == outcome {
+                    if outcome_meets(*expected, outcome) {
                         Verdict::Pass
                     } else {
                         Verdict::Fail

@@ -1020,8 +1020,15 @@ RERUN_CRITERIA = {
          ['"no last call was made"', 'InferenceOutputRejected'])],
     7: [(EVC, 'a_search_case_limits_calls_only_where_the_count_is_its_question',
          ['COUNT_IS_THE_QUESTION', '"research/find-definition-by-search"', 'a turn nobody watches'])],
+    8: [(TEV, 'only_a_completed_task_is_taken_for_a_completed_turn',
+         ['assert!(outcome_meets(TurnComplete, TaskComplete))',
+          'assert!(!outcome_meets(TaskComplete, TurnComplete))']),
+        (EVC, 'a_turn_that_completed_its_task_meets_a_case_expecting_a_completed_turn',
+         ['"a completed task meets a completed turn"', 'r.outcome_match, 2']),
+        ('crates/telemetry/src/compare.rs', 'runs_judged_under_different_turn_outcome_matching_are_not_compared',
+         ['"turn outcome matching differs"', 'written.get("outcome_match").is_none()'])],
 }
-RERUN_COUNT = 7
+RERUN_COUNT = 8
 
 
 @check('baseline measure',
@@ -1029,7 +1036,8 @@ RERUN_COUNT = 7
        ('crates/telemetry/src/compare.rs', '"answer matching differs"', '"answer matching"'),
        (ECR, 'the hit showed line 3 alone', 'the hit showed it'),
        ('crates/core/src/capability.rs', '!words.contains(variant)', 'words.len() > 0'),
-       ('crates/runtime/tests/agent_loop.rs', '"the third was never run"', '"the third ran"'))
+       ('crates/runtime/tests/agent_loop.rs', '"the third was never run"', '"the third ran"'),
+       ('crates/telemetry/src/compare.rs', '"turn outcome matching differs"', '"turn outcome matching"'))
 def baseline_measure(t, problems, ok):
     before = len(problems)
     held_criteria(t, problems, 'baseline measure', RERUN_CRITERIA, RERUN_COUNT)
