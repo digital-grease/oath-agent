@@ -162,8 +162,19 @@ impl CompatibleAdapter {
     }
 
     /// As [`Self::render`], its images written as their call prepared them
-    /// or, to be measured, left empty.
+    /// or, to be measured, left empty. A request it cannot render is never
+    /// sent.
     fn render_with(
+        &self,
+        request: &InferenceRequest,
+        images: Images<'_>,
+    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        self.rendered_with(request, images)
+            .map_err(ProviderError::not_sent)
+    }
+
+    /// [`Self::render_with`]'s rendering, its failures not yet marked.
+    fn rendered_with(
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
@@ -334,9 +345,9 @@ impl CompatibleAdapter {
         let Some(binding) = &self.deployment.binding else {
             return Ok(headers);
         };
-        let secret = binding
-            .resolve(self.resolver.as_ref())
-            .map_err(|e| ProviderError::new(ErrorClass::Authentication, e.to_string()))?;
+        let secret = binding.resolve(self.resolver.as_ref()).map_err(|e| {
+            ProviderError::new(ErrorClass::Authentication, e.to_string()).not_sent()
+        })?;
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
             .map_err(|_| {
                 ProviderError::new(
@@ -346,6 +357,7 @@ impl CompatibleAdapter {
                         binding.name
                     ),
                 )
+                .not_sent()
             })?;
         bearer.set_sensitive(true);
         headers.push((http::header::AUTHORIZATION, bearer));
@@ -358,8 +370,9 @@ impl CompatibleAdapter {
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
         let headers = self.headers()?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let body = serde_json::to_vec(&body).map_err(|e| {
+            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+        })?;
         let response = self
             .transport
             .post(
@@ -401,7 +414,9 @@ fn normalize(
         usage,
         Ended::Whole,
     )
-    .map_err(|error| error.with_usage(usage))
+    // The answer arrived whole, and its usage, where the server gives one,
+    // is the whole.
+    .map_err(|error| error.with_usage(usage).reported())
 }
 
 /// How an answer's message came to be read whole.
@@ -615,7 +630,9 @@ impl ChatStream {
             usage,
             ended,
         )
-        .map_err(|error| error.with_usage(usage))
+        // The answer ended as its server ended it, and its usage, where the
+        // server gives one, is the whole.
+        .map_err(|error| error.with_usage(usage).reported())
     }
 
     /// The call a delta belongs: by its `index`; without one, by its call's
@@ -691,6 +708,12 @@ fn frame_error(data: &Value) -> Option<ProviderError> {
 }
 
 impl crate::sse::Assembler for ChatStream {
+    fn usage_so_far(&self) -> Option<Usage> {
+        self.usage["prompt_tokens"]
+            .is_u64()
+            .then(|| usage_of(&self.usage))
+    }
+
     fn event(
         &mut self,
         event: crate::sse::SseEvent,
@@ -855,7 +878,13 @@ const fn status_class(status: u16, overflow: bool) -> ErrorClass {
 
 /// An unsuccessful response, normalized. Servers differ in where they put the
 /// message: the format's `error.message`, a bare `message`, or a `detail`.
+/// An error status, which the server does not bill.
 fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
+    error_said(response, request_id).reported()
+}
+
+/// [`error_from`]'s error, its billing not yet marked.
+fn error_said(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
     let error = if body["error"].is_object() {
         &body["error"]
@@ -986,8 +1015,9 @@ impl ProviderAdapter for CompatibleAdapter {
         body["stream"] = Value::Bool(true);
         body["stream_options"] = json!({ "include_usage": true });
         let headers = self.headers()?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let body = serde_json::to_vec(&body).map_err(|e| {
+            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+        })?;
         let mut response = self
             .transport
             .post_streaming(
@@ -1002,7 +1032,12 @@ impl ProviderAdapter for CompatibleAdapter {
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("x-request-id").map(str::to_owned);
         if !(200..300).contains(&response.status) {
-            let whole = response.collect().await.map_err(transport_error)?;
+            // An error status, which no server bills, though its body is
+            // lost.
+            let whole = response
+                .collect()
+                .await
+                .map_err(|e| transport_error(e).reported())?;
             return Err(error_from(&whole, request_id).with_reached(reached));
         }
         if !crate::sse::is_event_stream(&mut response).await {

@@ -222,6 +222,22 @@ pub(crate) trait Assembler: Send + 'static {
     ///
     /// Returns a [`ProviderError`] when the stream was cut short.
     fn ended(self) -> Result<InferenceResult, ProviderError>;
+
+    /// What the provider has reported of the call's usage so far, which a
+    /// stream lost before its end keeps: the provider may have billed it,
+    /// and more. Nothing where this adapter does not track it.
+    fn usage_so_far(&self) -> Option<oath_core::inference::Usage> {
+        None
+    }
+}
+
+/// `error`, a stream's failure before its end, carrying what `assembler` has
+/// of the call's usage where it carries none of its own.
+fn lost<A: Assembler>(assembler: &A, error: ProviderError) -> ProviderError {
+    match (&error.usage, assembler.usage_so_far()) {
+        (None, Some(usage)) => error.with_usage(usage),
+        _ => error,
+    }
 }
 
 /// What one event came to.
@@ -359,7 +375,10 @@ pub(crate) fn drive<A: Assembler>(
             let chunk = tokio::select! {
                 chunk = tokio::time::timeout_at(deadline.min(quiet_until), body.next()) => chunk,
                 _ = &mut stop => {
-                    break 'read Err(ProviderError::new(ErrorClass::Cancelled, "cancelled by the runtime"));
+                    break 'read Err(lost(
+                        &assembler,
+                        ProviderError::new(ErrorClass::Cancelled, "cancelled by the runtime"),
+                    ));
                 }
             };
             let comments = reader.comments();
@@ -375,14 +394,18 @@ pub(crate) fn drive<A: Assembler>(
                              bound between its answer's events; a comment or a ping does not count"
                         ),
                     };
-                    break 'read Err(
-                        ProviderError::new(ErrorClass::Timeout, said).with_stall(bound)
-                    );
+                    break 'read Err(lost(
+                        &assembler,
+                        ProviderError::new(ErrorClass::Timeout, said).with_stall(bound),
+                    ));
                 }
                 Err(_) => {
-                    break 'read Err(ProviderError::new(
-                        ErrorClass::Timeout,
-                        format!("the provider's stream did not finish within {timeout:?}"),
+                    break 'read Err(lost(
+                        &assembler,
+                        ProviderError::new(
+                            ErrorClass::Timeout,
+                            format!("the provider's stream did not finish within {timeout:?}"),
+                        ),
                     ));
                 }
                 Ok(None) => {
@@ -401,20 +424,22 @@ pub(crate) fn drive<A: Assembler>(
                                     break 'read Ok(done);
                                 }
                             }
-                            Err(error) => break 'read Err(error),
+                            Err(error) => break 'read Err(lost(&assembler, error)),
                         }
                     }
                     break 'read assembler.ended();
                 }
-                Ok(Some(Err(error))) => break 'read Err(crate::wire::transport_error(error)),
+                Ok(Some(Err(error))) => {
+                    break 'read Err(lost(&assembler, crate::wire::transport_error(error)));
+                }
                 Ok(Some(Ok(chunk))) => {
                     read += chunk.len();
                     if read > MAX_RESPONSE_BYTES {
-                        break 'read Err(too_large());
+                        break 'read Err(lost(&assembler, too_large()));
                     }
                     match reader.push(&chunk) {
                         Ok(events) => events,
-                        Err(error) => break 'read Err(error),
+                        Err(error) => break 'read Err(lost(&assembler, error)),
                     }
                 }
             };
@@ -435,7 +460,7 @@ pub(crate) fn drive<A: Assembler>(
                             break 'read Ok(done);
                         }
                     }
-                    Err(error) => break 'read Err(error),
+                    Err(error) => break 'read Err(lost(&assembler, error)),
                 }
             }
         };

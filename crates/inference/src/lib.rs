@@ -219,7 +219,7 @@ pub use contract::{
     InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ModelConstraints,
     ProviderAdapter, SemanticContext, SemanticMessage, StreamEvent, ToolCall, ToolDescriptor,
 };
-pub use error::{ErrorClass, ProviderError, Retryability};
+pub use error::{Billed, ErrorClass, ProviderError, Retryability};
 pub use routing::{Router, RoutingError, RoutingPermissions, output_mechanism};
 pub use script::{ScriptFile, ScriptedTurnFile};
 pub use scripted::{ScriptedModel, ScriptedResponse, ScriptedTurn};

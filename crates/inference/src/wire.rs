@@ -15,7 +15,7 @@ use oath_core::context::SemanticRole;
 use oath_core::inference::{Modality, ModelConstraints};
 
 use crate::contract::{InferenceRequest, InferenceResult, ToolDescriptor};
-use crate::error::{ErrorClass, ProviderError};
+use crate::error::{Billed, ErrorClass, ProviderError};
 use crate::http::{HttpResponse, Reach, TransportError};
 
 /// How much of a provider's error message is kept.
@@ -676,17 +676,28 @@ pub(crate) fn bounded(text: &str) -> String {
 /// resolves only outside it is a request that cannot be met, and is where it
 /// resolves: `CLOUD`, which the host records, so that the next decision under a
 /// denied `inference.routing.cloud` does not choose it again.
+///
+/// What was billed follows from how far the request got: refused, outside
+/// this network or a connection never made sent nothing; a connection that
+/// failed once made, a response that could not be read and an exchange that
+/// ran out of time may each have been billed, and are not known.
 pub(crate) fn transport_error(error: TransportError) -> ProviderError {
-    let (class, reached) = match &error {
-        TransportError::Refused(_) => (ErrorClass::InvalidRequest, None),
+    let (class, reached, billed) = match &error {
+        TransportError::Refused(_) => (ErrorClass::InvalidRequest, None, Billed::NotSent),
         TransportError::OutsideThisNetwork(_) => (
             ErrorClass::InvalidRequest,
             Some(oath_core::inference::PolicyTag::Cloud),
+            Billed::NotSent,
         ),
-        TransportError::Connect(_) | TransportError::Read(_) => (ErrorClass::Network, None),
-        TransportError::Timeout(_) => (ErrorClass::Timeout, None),
+        TransportError::Connect(_) => (ErrorClass::Network, None, Billed::NotSent),
+        TransportError::Interrupted(_) | TransportError::Read(_) => {
+            (ErrorClass::Network, None, Billed::Unknown)
+        }
+        TransportError::Timeout(_) => (ErrorClass::Timeout, None, Billed::Unknown),
     };
-    ProviderError::new(class, error.to_string()).with_reached(reached)
+    ProviderError::new(class, error.to_string())
+        .with_reached(reached)
+        .with_billed(billed)
 }
 
 /// Where a call to a deployment that may connect as `own` permits may

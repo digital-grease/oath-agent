@@ -24,7 +24,7 @@ use oath_inference::contract::{
 use oath_inference::credential::{
     CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
 };
-use oath_inference::error::ErrorClass;
+use oath_inference::error::{Billed, ErrorClass};
 use oath_inference::http::HyperTransport;
 use oath_inference::openai::{OpenaiAdapter, OpenaiDeployment};
 use serde_json::{Value, json};
@@ -753,6 +753,76 @@ async fn a_rate_limit_carries_the_providers_retry_hint() {
         .await
         .unwrap_err();
     assert_eq!(error.retry_after_ms, Some(7_000));
+}
+
+// What a failed call was billed is known by how far it got: a call that never
+// left the host was billed nothing, an error status nothing, a response that
+// arrived whole and failed what it reported, and a stream lost mid-answer
+// perhaps anything.
+#[tokio::test]
+async fn what_a_failed_call_was_billed_is_known_by_how_far_it_got() {
+    use futures_util::StreamExt as _;
+    let unsent = Server::start(Reply::ok(answer(json!([said("ok")])))).await;
+    let error = adapter_at(&unsent.url, None)
+        .invoke(request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.billed, Billed::NotSent);
+    assert!(unsent.requests().is_empty());
+
+    let refused = Server::start(Reply::error(
+        429,
+        "requests",
+        Some("rate_limit_exceeded"),
+        "slow down",
+    ))
+    .await;
+    let error = adapter_at(&refused.url, Some(KEY))
+        .invoke(request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, ErrorClass::RateLimit);
+    assert_eq!(error.billed, Billed::Reported);
+    let error = adapter_at(&refused.url, Some(KEY))
+        .stream(request())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.billed, Billed::Reported);
+
+    let mut body = answer(json!([]));
+    body["status"] = json!("failed");
+    body["error"] = json!({ "code": "server_error", "message": "the model failed" });
+    let failed = Server::start(Reply::ok(body)).await;
+    let error = adapter_at(&failed.url, Some(KEY))
+        .invoke(request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.billed, Billed::Reported);
+
+    let lost = Server::start(
+        support::Reply::events(&[
+            json!({ "type": "response.created",
+                    "response": { "id": "resp_1", "status": "in_progress" } }),
+            json!({ "type": "response.output_text.delta", "output_index": 0,
+                    "delta": "Half an" }),
+        ])
+        .cut_off(),
+    )
+    .await;
+    let mut stream = adapter_at(&lost.url, Some(KEY))
+        .stream(request())
+        .await
+        .unwrap();
+    let mut failed = None;
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            failed = Some(error);
+        }
+    }
+    let failed = failed.expect("the stream fails");
+    assert_eq!(failed.class, ErrorClass::Network, "{}", failed.message);
+    assert_eq!(failed.billed, Billed::Unknown);
 }
 
 #[tokio::test]

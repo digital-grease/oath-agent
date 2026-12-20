@@ -1272,6 +1272,7 @@ pub(crate) async fn prepare_off_executor(
                 ErrorClass::InvalidRequest,
                 format!("the call's images could not be prepared: {e}"),
             )
+            .not_sent()
         })
 }
 

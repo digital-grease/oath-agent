@@ -51,7 +51,9 @@ pub enum ErrorClass {
     InvalidToolSchema,
     /// The provider failed internally.
     ProviderInternal,
-    /// The call did not reach the provider.
+    /// The call's connection failed: never made, or lost before its answer
+    /// was whole. [`ProviderError::billed`] says which, as far as it is
+    /// known.
     Network,
     /// The call reached the provider but did not return in time.
     Timeout,
@@ -390,6 +392,33 @@ pub struct ProviderError {
     /// [`Self::message`]; the bound alone is kept here, a byte, since this
     /// error is carried by value through the deepest futures a turn polls.
     pub stalled: Option<StreamBound>,
+    /// What is known of what the provider billed for the call: what a turn
+    /// charges its budget for a call that failed. [`Billed::Unknown`] unless
+    /// whoever made the error knew better, so a failure no one placed is
+    /// charged rather than free.
+    pub billed: Billed,
+}
+
+/// What is known of what a provider billed for a call that failed.
+///
+/// Kept beside the [`ErrorClass`], never folded into it: routing, health and
+/// retry read the class, and one class is billed either way. `NETWORK` is a
+/// connection never made and a stream cut off mid-answer alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Billed {
+    /// The provider answered, and [`ProviderError::usage`] is what it billed,
+    /// nothing where it reported none: an error status, which no provider
+    /// bills, or an answer that arrived whole and was refused.
+    Reported,
+    /// The request never left the host: refused before it was sent, or a
+    /// connection never made. Nothing was billed.
+    NotSent,
+    /// The request was sent, or may have been, and its answer was lost, cut
+    /// short, stalled, timed out or cancelled: the provider may have billed
+    /// more than [`ProviderError::usage`] says, up to the most the call could
+    /// cost.
+    Unknown,
 }
 
 /// Which of a stream's two bounds it passed.
@@ -427,7 +456,31 @@ impl ProviderError {
             reported_input_tokens: None,
             reached: None,
             stalled: None,
+            billed: Billed::Unknown,
         }
+    }
+
+    /// Mark this as a failure before the request left the host, which
+    /// nothing was billed for.
+    #[must_use]
+    pub const fn not_sent(mut self) -> Self {
+        self.billed = Billed::NotSent;
+        self
+    }
+
+    /// Mark this as the provider's answer, which billed what
+    /// [`Self::usage`] says, or nothing.
+    #[must_use]
+    pub const fn reported(mut self) -> Self {
+        self.billed = Billed::Reported;
+        self
+    }
+
+    /// Mark what is known of what this call was billed.
+    #[must_use]
+    pub const fn with_billed(mut self, billed: Billed) -> Self {
+        self.billed = billed;
+        self
     }
 
     /// Mark this timeout as a stream's stall past `bound`.
@@ -519,6 +572,13 @@ pub(crate) fn not_json(
             },
         ),
     )
+    // An error status is not billed; a success that cannot be read may have
+    // been.
+    .with_billed(if (200..300).contains(&response.status) {
+        Billed::Unknown
+    } else {
+        Billed::Reported
+    })
 }
 
 #[cfg(test)]

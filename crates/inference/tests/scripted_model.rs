@@ -13,7 +13,7 @@ use oath_inference::contract::{
     InferenceOutputItem, InferenceRequest, ModelConstraints, ProviderAdapter, SemanticContext,
     SemanticMessage, StreamEvent, ToolDescriptor,
 };
-use oath_inference::error::{ErrorClass, ProviderError, Retryability};
+use oath_inference::error::{Billed, ErrorClass, ProviderError, Retryability};
 use oath_inference::scripted::{ScriptedModel, ScriptedResponse, ScriptedTurn};
 
 fn request(text: &str) -> InferenceRequest {
@@ -94,6 +94,8 @@ async fn an_unplanned_extra_call_fails_loudly() {
     let err = model.invoke(request("again")).await.unwrap_err();
     assert_eq!(err.class, ErrorClass::InvalidRequest);
     assert!(err.message.contains("ran out of turns"));
+    // No provider was asked: nothing was billed.
+    assert_eq!(err.billed, Billed::NotSent);
 }
 
 #[tokio::test]
@@ -253,6 +255,8 @@ async fn an_unsupported_reasoning_level_is_rejected_not_approximated() {
         1,
         "a rejected request consumes no scripted turn"
     );
+    // Refused as a real adapter refuses it, before anything is sent.
+    assert_eq!(err.billed, Billed::NotSent);
 }
 
 #[tokio::test]

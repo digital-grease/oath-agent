@@ -25,7 +25,7 @@ use oath_inference::contract::{
 use oath_inference::credential::{
     CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
 };
-use oath_inference::error::ErrorClass;
+use oath_inference::error::{Billed, ErrorClass};
 use oath_inference::http::HyperTransport;
 use serde_json::{Value, json};
 
@@ -1073,6 +1073,83 @@ async fn a_streamed_not_found_error_is_a_missing_model() {
         }
     }
     assert_eq!(failed.map(|e| e.class), Some(ErrorClass::NotFound));
+}
+
+// What a failed call was billed is known by how far it got: a call that never
+// left the host was billed nothing, an error status what the provider says,
+// nothing, and a stream lost mid-answer perhaps more than the provider had
+// reported, which the failure keeps.
+#[tokio::test]
+async fn what_a_failed_call_was_billed_is_known_by_how_far_it_got() {
+    use futures_util::StreamExt as _;
+    let unsent = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
+    let error = adapter_at(&unsent.url, None)
+        .invoke(request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.billed, Billed::NotSent);
+    let error = adapter_at(&unsent.url, Some(KEY))
+        .stream(request().with_output_schema(json!({
+            "type": "object",
+            "properties": { "count": { "type": "integer", "minimum": 0 } },
+            "additionalProperties": false
+        })))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.billed, Billed::NotSent);
+    assert!(unsent.requests().is_empty());
+
+    for (status, kind) in [(429, "rate_limit_error"), (529, "overloaded_error")] {
+        let refused = Server::start(Reply::error(status, kind, "not now")).await;
+        let error = adapter_at(&refused.url, Some(KEY))
+            .invoke(request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.billed, Billed::Reported, "{status}");
+        let error = adapter_at(&refused.url, Some(KEY))
+            .stream(request())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.billed, Billed::Reported, "{status}, streamed");
+    }
+
+    let lost = Server::start(
+        support::Reply::events(&[
+            json!({ "type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "content": [],
+                "usage": { "input_tokens": 120, "output_tokens": 1 }
+            }}),
+            json!({ "type": "content_block_start", "index": 0,
+                    "content_block": { "type": "text", "text": "" } }),
+            json!({ "type": "content_block_delta", "index": 0,
+                    "delta": { "type": "text_delta", "text": "Half an" } }),
+        ])
+        .cut_off(),
+    )
+    .await;
+    let mut stream = adapter_at(&lost.url, Some(KEY))
+        .stream(request())
+        .await
+        .unwrap();
+    let mut failed = None;
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            failed = Some(error);
+        }
+    }
+    let failed = failed.expect("the stream fails");
+    // Its body failed to read, not merely ended early: the usage is the
+    // stream's so far, kept past a transport's failure.
+    assert!(
+        failed.message.contains("could not be read"),
+        "{}",
+        failed.message
+    );
+    assert_eq!(failed.class, ErrorClass::Network, "{}", failed.message);
+    assert_eq!(failed.billed, Billed::Unknown);
+    assert_eq!(failed.usage.map(|usage| usage.input_tokens), Some(120));
 }
 
 // Past twenty images none past 3,000 pixels a side is sent. One past it that

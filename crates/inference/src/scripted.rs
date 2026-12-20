@@ -51,7 +51,8 @@ pub enum ScriptedTurn {
     ///
     /// Provoking a `RATE_LIMIT` or a `SAFETY_REFUSAL` against a live provider is
     /// unreliable; here it is one line, which is what makes the fallback paths
-    /// testable at all.
+    /// testable at all. Billed as the error says: [`ProviderError::new`]'s
+    /// unknown, unless it is marked reported or not sent.
     Fail(ProviderError),
     /// Stream part of an answer, then fail.
     ///
@@ -357,19 +358,26 @@ impl ScriptedModel {
     }
 
     fn next_turn(&self) -> Result<ScriptedTurn, ProviderError> {
-        self.script.lock().unwrap_or_else(|e| e.into_inner()).pop_front().ok_or_else(|| {
+        /// What a call past the script's end is told.
+        const RAN_OUT: &str = "the scripted model ran out of turns: the runtime made more model \
+                               calls than the test scripted";
+        self.script
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
             // An exhausted script means the runtime made an unplanned call. That
             // is a test failure, so it must be loud rather than a default answer.
-            ProviderError::new(
-                ErrorClass::InvalidRequest,
-                "the scripted model ran out of turns: the runtime made more model calls than the \
-                 test scripted",
-            )
-        })
+            .ok_or_else(|| ProviderError::new(ErrorClass::InvalidRequest, RAN_OUT).not_sent())
     }
 
-    /// Validate a request the way a real adapter would, before answering.
+    /// Validate a request the way a real adapter would, before answering:
+    /// a request refused here was never sent.
     fn precheck(&self, request: &InferenceRequest) -> Result<(), ProviderError> {
+        self.checked(request).map_err(ProviderError::not_sent)
+    }
+
+    /// [`Self::precheck`]'s checks, their failures not yet marked.
+    fn checked(&self, request: &InferenceRequest) -> Result<(), ProviderError> {
         if !self.constraints.supports_reasoning(request.reasoning) {
             return Err(ProviderError::new(
                 ErrorClass::UnsupportedParameter,

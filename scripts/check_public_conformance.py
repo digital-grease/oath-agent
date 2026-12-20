@@ -1044,8 +1044,33 @@ RERUN_CRITERIA = {
          ('crates/store/tests/released_migrations.rs',
           'no_evaluation_migration_changes_once_a_store_may_have_applied_it',
           ['holds_to(Schema::Evaluation, EVALUATION)'])],
+    11: [('crates/inference/tests/transport_failures.rs',
+          'a_connection_lost_once_made_is_not_told_as_never_made',
+          ['TransportError::Interrupted(_)']),
+         ('crates/inference/tests/transport_failures.rs',
+          'a_transports_cause_reaches_the_adapters_error_as_a_network_failure',
+          ['Billed::NotSent', 'Billed::Unknown']),
+         ('crates/inference/tests/transport_failures.rs',
+          'a_call_out_of_time_before_a_connection_took_it_was_never_sent',
+          ['"no connection was made within"', 'Billed::NotSent', 'Billed::Unknown']),
+         ('crates/inference/tests/openai_plan.rs',
+          'an_account_without_access_sends_nothing',
+          ['outage.billed, Billed::NotSent']),
+         ('crates/inference/tests/anthropic_adapter.rs',
+          'what_a_failed_call_was_billed_is_known_by_how_far_it_got',
+          ['Billed::NotSent', 'Billed::Reported', 'Billed::Unknown', 'Some(120)',
+           'could not be read']),
+         ('crates/inference/tests/openai_adapter.rs',
+          'what_a_failed_call_was_billed_is_known_by_how_far_it_got',
+          ['Billed::NotSent', 'Billed::Reported', 'Billed::Unknown']),
+         ('crates/inference/tests/compatible_adapter.rs',
+          'what_a_failed_call_was_billed_is_known_by_how_far_it_got',
+          ['Billed::NotSent', 'Billed::Reported', 'Billed::Unknown', 'Some(50)']),
+         ('crates/inference/src/script.rs',
+          'a_failure_turn_is_billed_as_reported_unless_it_says_otherwise',
+          ['Billed::Reported', '"billed":"UNKNOWN"', '"billed":"NOT_SENT"'])],
 }
-RERUN_COUNT = 10
+RERUN_COUNT = 11
 
 
 @check('baseline measure',
@@ -1055,7 +1080,9 @@ RERUN_COUNT = 10
        ('crates/core/src/capability.rs', '!words.contains(variant)', 'words.len() > 0'),
        ('crates/runtime/tests/agent_loop.rs', '"the third was never run"', '"the third ran"'),
        ('crates/telemetry/src/compare.rs', '"turn outcome matching differs"', '"turn outcome matching"'),
-       (ELV, '*first > 0', '*first >= 0'))
+       (ELV, '*first > 0', '*first >= 0'),
+       ('crates/inference/tests/transport_failures.rs', 'TransportError::Interrupted(_)',
+        'TransportError::Read(_)'))
 def baseline_measure(t, problems, ok):
     before = len(problems)
     held_criteria(t, problems, 'baseline measure', RERUN_CRITERIA, RERUN_COUNT)

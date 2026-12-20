@@ -330,8 +330,19 @@ impl OpenaiAdapter {
 
     /// As [`Self::render`], its images written as their call prepared them
     /// or, to be measured, left empty, and reasoning state kept and carried
-    /// where `carry`.
+    /// where `carry`. A request it cannot render is never sent.
     fn render_with(
+        &self,
+        request: &InferenceRequest,
+        images: Images<'_>,
+        carry: bool,
+    ) -> Result<Rendering, ProviderError> {
+        self.rendered_with(request, images, carry)
+            .map_err(ProviderError::not_sent)
+    }
+
+    /// [`Self::render_with`]'s rendering, its failures not yet marked.
+    fn rendered_with(
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
@@ -554,7 +565,13 @@ impl OpenaiAdapter {
     }
 
     /// The bearer this call sends: the binding's key, or the plan's access.
+    /// A call without one is never sent.
     async fn credential(&self) -> Result<Secret, ProviderError> {
+        self.bearer().await.map_err(ProviderError::not_sent)
+    }
+
+    /// [`Self::credential`]'s bearer, its failures not yet marked.
+    async fn bearer(&self) -> Result<Secret, ProviderError> {
         Ok(match &self.access {
             Access::Key(resolver) => self
                 .deployment
@@ -583,6 +600,7 @@ impl OpenaiAdapter {
                         self.deployment.binding.name
                     ),
                 )
+                .not_sent()
             })?;
         // Kept out of any debug rendering of the request, and out of HPACK's
         // dynamic table on HTTP/2.
@@ -633,8 +651,9 @@ impl OpenaiAdapter {
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
         let headers = self.headers().await?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let body = serde_json::to_vec(&body).map_err(|e| {
+            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+        })?;
         let response = self
             .transport
             .post(
@@ -803,7 +822,8 @@ fn normalize(
         .map_err(|e| crate::error::not_json(response, request_id.as_deref(), &e))?;
 
     // Read first: a 200 response this adapter refuses was still billed, and
-    // the refusal carries what it cost.
+    // the refusal carries what it cost, the whole of it, since the response
+    // arrived whole.
     let usage = usage_of(&body["usage"], plan);
     normalize_answer(
         request,
@@ -814,7 +834,7 @@ fn normalize(
         usage,
         kept,
     )
-    .map_err(|error| error.with_usage(usage))
+    .map_err(|error| error.with_usage(usage).reported())
 }
 
 /// The provider's usage, in [`Usage`]'s terms: cached input apart from the
@@ -1162,6 +1182,10 @@ struct ResponsesStream {
 }
 
 impl crate::sse::Assembler for ResponsesStream {
+    fn usage_so_far(&self) -> Option<Usage> {
+        self.usage.provider_reported.then_some(self.usage)
+    }
+
     fn event(
         &mut self,
         event: crate::sse::SseEvent,
@@ -1240,7 +1264,8 @@ impl crate::sse::Assembler for ResponsesStream {
                         usage,
                         &self.kept,
                     )
-                    .map_err(|error| error.with_usage(usage))?,
+                    // The response arrived whole, and its usage is the whole.
+                    .map_err(|error| error.with_usage(usage).reported())?,
                 );
             }
             "error" => return Err(failed(&data).with_usage(self.usage)),
@@ -1299,8 +1324,14 @@ fn counted_prompt(message: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// A non-200 response, normalized.
+/// A non-200 response, normalized: an error status, which the provider does
+/// not bill.
 fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
+    error_said(response, request_id).reported()
+}
+
+/// [`error_from`]'s error, its billing not yet marked.
+fn error_said(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
     let error = &body["error"];
     let code = error["code"].as_str().unwrap_or_default().to_owned();
@@ -1515,8 +1546,9 @@ impl OpenaiAdapter {
         let secret = self.credential().await?;
         let headers = self.headers_with(&secret)?;
         let plan = self.on_a_plan();
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let body = serde_json::to_vec(&body).map_err(|e| {
+            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+        })?;
         let mut response = self
             .transport
             .post_streaming(
@@ -1531,7 +1563,12 @@ impl OpenaiAdapter {
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("x-request-id").map(str::to_owned);
         if response.status != 200 {
-            let whole = response.collect().await.map_err(transport_error)?;
+            // An error status, which no provider bills, though its body is
+            // lost.
+            let whole = response
+                .collect()
+                .await
+                .map_err(|e| transport_error(e).reported())?;
             let error = error_from(&whole, request_id).with_reached(reached);
             // A plan's access refused: the next call renews it first.
             if let (Access::Plan(plan), ErrorClass::Authentication) = (&self.access, error.class) {

@@ -13,7 +13,7 @@ use oath_inference::contract::{
     InferenceOutputItem, InferenceRequest, ProviderAdapter, ToolDescriptor,
 };
 use oath_inference::credential::{CredentialBinding, Secret, TokenError, TokenSource};
-use oath_inference::error::ErrorClass;
+use oath_inference::error::{Billed, ErrorClass};
 use oath_inference::http::HyperTransport;
 use oath_inference::openai::{OpenaiAdapter, OpenaiDeployment, PLAN_NAMESPACE};
 use serde_json::{Value, json};
@@ -557,6 +557,7 @@ async fn an_account_without_access_sends_nothing() {
     .unwrap_err();
     assert_eq!(signed_out.class, ErrorClass::Authentication);
     assert!(signed_out.to_string().contains("oath model login"));
+    assert_eq!(signed_out.billed, Billed::NotSent);
     let outage = adapter(
         &server.url,
         Plan::failing(TokenError::Unavailable("the issuer is down".into())),
@@ -565,5 +566,8 @@ async fn an_account_without_access_sends_nothing() {
     .await
     .unwrap_err();
     assert_eq!(outage.class, ErrorClass::Network);
+    // A network failure, and billed nothing: it was the renewal, never the
+    // call, that failed.
+    assert_eq!(outage.billed, Billed::NotSent);
     assert!(server.requests().is_empty(), "nothing was sent");
 }

@@ -509,8 +509,20 @@ impl AnthropicAdapter {
     /// or, to be measured, left empty, and its pairs and thinking as its
     /// server takes them: `stateful` unless the server refused them once,
     /// or the call is sent again without them, and thinking turned off as `off`
-    /// says (there).
+    /// says (there). A request it cannot render is never sent.
     fn render_with(
+        &self,
+        request: &InferenceRequest,
+        images: Images<'_>,
+        stateful: bool,
+        off: Off,
+    ) -> Result<Rendering, ProviderError> {
+        self.rendered_with(request, images, stateful, off)
+            .map_err(ProviderError::not_sent)
+    }
+
+    /// [`Self::render_with`]'s rendering, its failures not yet marked.
+    fn rendered_with(
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
@@ -799,7 +811,9 @@ impl AnthropicAdapter {
             .deployment
             .binding
             .resolve(self.resolver.as_ref())
-            .map_err(|e| ProviderError::new(ErrorClass::Authentication, e.to_string()))?;
+            .map_err(|e| {
+                ProviderError::new(ErrorClass::Authentication, e.to_string()).not_sent()
+            })?;
         let mut key = HeaderValue::from_str(secret.expose_to_send()).map_err(|_| {
             ProviderError::new(
                 ErrorClass::Authentication,
@@ -808,6 +822,7 @@ impl AnthropicAdapter {
                     self.deployment.binding.name
                 ),
             )
+            .not_sent()
         })?;
         // Kept out of any debug rendering of the request, and out of HPACK's
         // dynamic table on HTTP/2.
@@ -879,8 +894,9 @@ impl AnthropicAdapter {
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
         let headers = self.headers(carrying)?;
-        let body = serde_json::to_vec(&rendered)
-            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let body = serde_json::to_vec(&rendered).map_err(|e| {
+            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+        })?;
         let sent = Sent::of(&rendered, body.len());
         let response = self
             .transport
@@ -921,8 +937,9 @@ impl AnthropicAdapter {
         } = rendering;
         rendered["stream"] = Value::Bool(true);
         let headers = self.headers(carrying)?;
-        let body = serde_json::to_vec(&rendered)
-            .map_err(|e| ProviderError::new(ErrorClass::InvalidRequest, e.to_string()))?;
+        let body = serde_json::to_vec(&rendered).map_err(|e| {
+            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+        })?;
         let sent = Sent::of(&rendered, body.len());
         let mut response = self
             .transport
@@ -938,7 +955,12 @@ impl AnthropicAdapter {
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("request-id").map(str::to_owned);
         if response.status != 200 {
-            let whole = response.collect().await.map_err(transport_error)?;
+            // An error status, which no provider bills, though its body is
+            // lost.
+            let whole = response
+                .collect()
+                .await
+                .map_err(|e| transport_error(e).reported())?;
             return Err(error_from(&whole, request_id, Some(sent)).with_reached(reached));
         }
         let schema_requested = request.output_schema.is_some();
@@ -1144,7 +1166,8 @@ fn normalize_body(
     kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     // Read first: a 200 response this adapter refuses was still billed, and
-    // the refusal carries what it cost.
+    // the refusal carries what it cost, the whole of it, since the message
+    // arrived whole.
     let usage_body = &body["usage"];
     let usage = Usage {
         input_tokens: usage_body["input_tokens"].as_u64().unwrap_or(0),
@@ -1165,7 +1188,7 @@ fn normalize_body(
         usage,
         kept,
     )
-    .map_err(|error| error.with_usage(usage))
+    .map_err(|error| error.with_usage(usage).reported())
 }
 
 /// An error type the Messages API names, as a class, where its status does
@@ -1304,6 +1327,10 @@ impl MessagesStream {
 }
 
 impl crate::sse::Assembler for MessagesStream {
+    fn usage_so_far(&self) -> Option<Usage> {
+        (!self.usage.is_empty()).then(|| self.usage_now())
+    }
+
     fn event(
         &mut self,
         event: crate::sse::SseEvent,
@@ -1790,7 +1817,8 @@ fn error_from(
     {
         error = error.with_retry_after_ms(seconds.saturating_mul(1_000));
     }
-    error
+    // An error status, which the provider does not bill.
+    error.reported()
 }
 
 #[async_trait]

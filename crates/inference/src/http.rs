@@ -179,9 +179,13 @@ pub enum TransportError {
     /// The request was refused before it was sent.
     #[error("refused before sending: {0}")]
     Refused(String),
-    /// The connection could not be made, or failed.
+    /// The connection could not be made: nothing was sent.
     #[error("connection failed: {0}")]
     Connect(String),
+    /// The connection was made and then failed before a response arrived:
+    /// the request may have been sent, and billed.
+    #[error("connection failed once made: {0}")]
+    Interrupted(String),
     /// The exchange did not finish in time.
     #[error("timed out after {0:?}")]
     Timeout(Duration),
@@ -314,6 +318,7 @@ pub struct HyperTransport {
     >,
 }
 
+use hyper_util::client::legacy::connect::CaptureConnection;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 
 /// Why a name was not resolved for a request confined to this host's
@@ -554,18 +559,64 @@ impl HyperTransport {
         Ok(made)
     }
 
-    /// Send `request` through the client `reach` names.
+    /// Send `request` through the client `reach` names, `captured` saying
+    /// whether a connection took it.
     async fn send(
         &self,
         request: hyper::Request<Full<Bytes>>,
         reach: Reach,
+        captured: &CaptureConnection,
     ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
         let sent = match reach {
             Reach::Anywhere => self.client.request(request).await,
             Reach::ThisNetwork { .. } => self.this_network.request(request).await,
             Reach::Public { also } => self.public_client(also)?.request(request).await,
         };
-        sent.map_err(|e| connect_error(&e))
+        // A request no connection took was never sent: the connector failed,
+        // or the connection failed its handshake. Once one took it, it may
+        // have been written before the failure.
+        sent.map_err(|e| {
+            if e.is_connect() || captured.connection_metadata().is_none() {
+                connect_error(&e)
+            } else {
+                TransportError::Interrupted(said_of(&e))
+            }
+        })
+    }
+}
+
+/// A POST of `body` to `url` with `headers`, refused where `reach` does not
+/// permit `url`.
+fn post_request(
+    url: &str,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    body: Vec<u8>,
+    reach: Reach,
+) -> Result<hyper::Request<Full<Bytes>>, TransportError> {
+    let uri = check_reach(url, reach)?;
+    let mut request = hyper::Request::post(uri);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    request
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|e| TransportError::Refused(e.to_string()))
+}
+
+/// `request`, watched for the connection that takes it: one connected and
+/// ready, about to write it. Nothing is captured for a request no connection
+/// took, which was never sent.
+fn watched(request: &mut hyper::Request<Full<Bytes>>) -> CaptureConnection {
+    hyper_util::client::legacy::connect::capture_connection(request)
+}
+
+/// An exchange that ran out of `timeout`: a connection never made, so a
+/// request never sent, where no connection took it, and a timeout otherwise.
+fn timed_out(captured: &CaptureConnection, timeout: Duration) -> TransportError {
+    if captured.connection_metadata().is_none() {
+        TransportError::Connect(format!("no connection was made within {timeout:?}"))
+    } else {
+        TransportError::Timeout(timeout)
     }
 }
 
@@ -762,9 +813,11 @@ impl HttpTransport for HyperTransport {
         timeout: Duration,
         reach: Reach,
     ) -> Result<StreamingResponse, TransportError> {
-        let response = tokio::time::timeout(timeout, self.head(url, headers, body, reach))
+        let mut request = post_request(url, headers, body, reach)?;
+        let captured = watched(&mut request);
+        let response = tokio::time::timeout(timeout, self.send(request, reach, &captured))
             .await
-            .map_err(|_| TransportError::Timeout(timeout))??;
+            .map_err(|_| timed_out(&captured, timeout))??;
         Ok(streamed(response))
     }
 }
@@ -788,12 +841,13 @@ impl HyperTransport {
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        let request = request
+        let mut request = request
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| TransportError::Refused(e.to_string()))?;
+        let captured = watched(&mut request);
 
         let exchange = async {
-            let response = self.send(request, reach).await?;
+            let response = self.send(request, reach, &captured).await?;
             let peer = response
                 .extensions()
                 .get::<hyper_util::client::legacy::connect::HttpInfo>()
@@ -829,25 +883,7 @@ impl HyperTransport {
         };
         tokio::time::timeout(timeout, exchange)
             .await
-            .map_err(|_| TransportError::Timeout(timeout))?
-    }
-
-    async fn head(
-        &self,
-        url: &str,
-        headers: Vec<(HeaderName, HeaderValue)>,
-        body: Vec<u8>,
-        reach: Reach,
-    ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
-        let uri = check_reach(url, reach)?;
-        let mut request = hyper::Request::post(uri);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        let request = request
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|e| TransportError::Refused(e.to_string()))?;
-        self.send(request, reach).await
+            .map_err(|_| timed_out(&captured, timeout))?
     }
 }
 

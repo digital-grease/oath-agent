@@ -14,7 +14,7 @@ use oath_core::inference::FinishReason;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::InferenceOutputItem;
-use crate::error::{ErrorClass, ProviderError};
+use crate::error::{Billed, ErrorClass, ProviderError};
 use crate::scripted::{ScriptedResponse, ScriptedTurn};
 
 /// A whole script.
@@ -71,6 +71,10 @@ pub enum ScriptedTurnFile {
         /// For an overflow, the input tokens the provider counted, if it said.
         #[serde(default)]
         input_tokens: Option<u64>,
+        /// What the provider billed: as it reported, nothing, unless the
+        /// script says the answer was lost (`UNKNOWN`) or never sent.
+        #[serde(default = "reported", skip_serializing_if = "is_reported")]
+        billed: Billed,
     },
     /// Stream some output, then fail with a normalized error class: a
     /// provider's stream cut short. Called rather than streamed, it fails at
@@ -82,11 +86,28 @@ pub enum ScriptedTurnFile {
         class: ErrorClass,
         /// What to say about it.
         message: String,
+        /// What the provider billed, as for a failure.
+        #[serde(default = "reported", skip_serializing_if = "is_reported")]
+        billed: Billed,
     },
 }
 
 const fn default_finish_reason() -> FinishReason {
     FinishReason::Stop
+}
+
+/// A scripted failure's billing unless it says otherwise: as the provider
+/// reported, as an error status is.
+const fn reported() -> Billed {
+    Billed::Reported
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_reported(billed: &Billed) -> bool {
+    *billed == Billed::Reported
 }
 
 impl ScriptFile {
@@ -124,8 +145,9 @@ impl ScriptFile {
                     message,
                     retry_after_ms,
                     input_tokens,
+                    billed,
                 } => {
-                    let mut error = ProviderError::new(class, message);
+                    let mut error = ProviderError::new(class, message).with_billed(billed);
                     if let Some(ms) = retry_after_ms {
                         error = error.with_retry_after_ms(ms);
                     }
@@ -138,6 +160,7 @@ impl ScriptFile {
                     items,
                     class,
                     message,
+                    billed,
                 } => ScriptedTurn::PartialThenFail {
                     partial: Box::new(ScriptedResponse {
                         items,
@@ -148,7 +171,7 @@ impl ScriptFile {
                         provider_request_id: None,
                         provider_response_id: None,
                     }),
-                    error: ProviderError::new(class, message),
+                    error: ProviderError::new(class, message).with_billed(billed),
                 },
             })
             .collect()
@@ -211,6 +234,39 @@ mod tests {
             }
             other => panic!("expected a failure, got {other:?}"),
         }
+    }
+
+    // A scripted failure is billed as an error status is, what the provider
+    // reported, unless the script says its answer was lost or never sent.
+    #[test]
+    fn a_failure_turn_is_billed_as_reported_unless_it_says_otherwise() {
+        let json = r#"{"turns":[
+            {"kind":"FAIL","class":"RATE_LIMIT","message":"slow down"},
+            {"kind":"FAIL","class":"NETWORK","message":"lost","billed":"UNKNOWN"},
+            {"kind":"PARTIAL_THEN_FAIL","items":[],"class":"NETWORK","message":"cut",
+             "billed":"UNKNOWN"},
+            {"kind":"FAIL","class":"NETWORK","message":"refused","billed":"NOT_SENT"}
+        ]}"#;
+        let billed: Vec<Billed> = ScriptFile::parse(json)
+            .unwrap()
+            .into_turns()
+            .into_iter()
+            .map(|turn| match turn {
+                ScriptedTurn::Fail(error) | ScriptedTurn::PartialThenFail { error, .. } => {
+                    error.billed
+                }
+                ScriptedTurn::Respond(_) => panic!("a failure was scripted"),
+            })
+            .collect();
+        assert_eq!(
+            billed,
+            [
+                Billed::Reported,
+                Billed::Unknown,
+                Billed::Unknown,
+                Billed::NotSent
+            ]
+        );
     }
 
     #[test]

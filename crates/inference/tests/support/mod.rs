@@ -21,6 +21,9 @@ pub(crate) struct Reply {
     /// A body sent as it is, with its content type, in place of `body`:
     /// a stream of server-sent events.
     pub(crate) raw: Option<(&'static str, String)>,
+    /// Whether the connection closes before the body its length promises
+    /// is sent, as a response lost mid-answer is.
+    pub(crate) cut: bool,
 }
 
 impl Reply {
@@ -33,6 +36,7 @@ impl Reply {
             body,
             delay: Duration::ZERO,
             raw: None,
+            cut: false,
         }
     }
 
@@ -53,7 +57,14 @@ impl Reply {
             body: Value::Null,
             delay: Duration::ZERO,
             raw: Some(("text/event-stream", stream)),
+            cut: false,
         }
+    }
+
+    /// This reply with its connection closed before its body ends.
+    pub(crate) fn cut_off(mut self) -> Self {
+        self.cut = true;
+        self
     }
 
     /// The same events, sent with no content type, as a ChatGPT plan's
@@ -147,10 +158,11 @@ impl Server {
                     } else {
                         format!("content-type: {content_type}\r\n")
                     };
+                    // A reply cut off promises more than it sends.
                     let mut response = format!(
                         "HTTP/1.1 {} X\r\n{typed}content-length: {}\r\nconnection: close\r\n",
                         reply.status,
-                        payload.len()
+                        payload.len() + if reply.cut { 64 } else { 0 }
                     );
                     for (name, value) in &reply.headers {
                         response.push_str(&format!("{name}: {value}\r\n"));

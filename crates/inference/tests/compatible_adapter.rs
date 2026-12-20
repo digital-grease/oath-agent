@@ -24,13 +24,72 @@ use oath_inference::contract::{
 use oath_inference::credential::{
     CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
 };
-use oath_inference::error::ErrorClass;
+use oath_inference::error::{Billed, ErrorClass};
 use oath_inference::http::{HyperTransport, Reach};
 use serde_json::{Value, json};
 
 const KEY: &str = "local-server-token-0123";
 
 const PATH: &str = "/v1/chat/completions";
+
+// What a failed call was billed is known by how far it got: a call that never
+// left the host was billed nothing, an error status nothing, and a stream lost
+// mid-answer perhaps more than the usage its server had sent, which the
+// failure keeps.
+#[tokio::test]
+async fn what_a_failed_call_was_billed_is_known_by_how_far_it_got() {
+    use futures_util::StreamExt as _;
+    let unsent = support::Server::start(ok(json!({})), PATH).await;
+    let error = plain(&unsent.url)
+        .invoke(with_tool(request(ReasoningIntensity::Off)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, ErrorClass::UnsupportedParameter);
+    assert_eq!(error.billed, Billed::NotSent);
+    assert!(unsent.requests().is_empty());
+
+    let refused = support::Server::start(
+        failing(503, json!({ "error": { "message": "loading the model" } })),
+        PATH,
+    )
+    .await;
+    let error = plain(&refused.url)
+        .invoke(request(ReasoningIntensity::Off))
+        .await
+        .unwrap_err();
+    assert_eq!(error.billed, Billed::Reported, "{}", error.message);
+    let error = plain(&refused.url)
+        .stream(request(ReasoningIntensity::Off))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.billed, Billed::Reported, "{}", error.message);
+
+    let lost = support::Server::start(
+        support::Reply::events(&[json!({
+            "id": "chatcmpl-1", "object": "chat.completion.chunk",
+            "choices": [{ "index": 0, "delta": { "content": "Half an" } }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 2 }
+        })])
+        .cut_off(),
+        PATH,
+    )
+    .await;
+    let mut stream = plain(&lost.url)
+        .stream(request(ReasoningIntensity::Off))
+        .await
+        .unwrap();
+    let mut failed = None;
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            failed = Some(error);
+        }
+    }
+    let failed = failed.expect("the stream fails");
+    assert_eq!(failed.class, ErrorClass::Network, "{}", failed.message);
+    assert_eq!(failed.billed, Billed::Unknown);
+    assert_eq!(failed.usage.map(|usage| usage.input_tokens), Some(50));
+}
 
 fn ok(body: Value) -> support::Reply {
     support::Reply::new(200, body, "x-request-id", "req_0001")
