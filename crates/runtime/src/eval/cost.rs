@@ -6,14 +6,14 @@
 //! deployment beyond this host's network with no price, cannot be bounded,
 //! so a live experiment over it is refused rather than guessed at. While it
 //! runs, what each trial spent is read back from its lab, and the experiment
-//! stops once the ceiling is reached; a call that reported no cost is counted
-//! at the most its turn admitted it to cost, and stops it only where nothing
-//! bounded that.
+//! stops once the ceiling is reached; a call that may have been billed more
+//! than it reported is counted at the most it was admitted, and stops it only
+//! where nothing bounded that.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use oath_core::event::DomainEvent;
-use oath_core::inference::{PolicyTag, ProviderKind};
+use oath_core::inference::{Billing, PolicyTag, ProviderKind};
 use oath_inference::configuration::{self, Declarations};
 use oath_store::{EventQuery, EventStore as _};
 use oath_telemetry::eval::{EvalCase, Oracle};
@@ -214,20 +214,25 @@ pub(crate) struct Spent {
 }
 
 /// What the model calls recorded in `store` cost, those of `session` alone
-/// when it is named: `None` when a call reported no cost and nothing bounds
-/// what it cost.
+/// when it is named: `None` when a call may have cost more than it reported
+/// and nothing bounds what it cost.
 ///
-/// A call that reported no cost is free where every route the store took was
-/// one the bound counts free. Otherwise it is counted at the most it can have
-/// cost, as far as the host's estimate of its input goes: a turn admits a call
-/// on a priced deployment only where its cost, every token at its dearest,
-/// fits in what the turn's cost limit has left after the turn's calls before
-/// it, so that is what it is counted at, and the spend is then a bound and not
-/// told. A response lost to the network reports no cost though the provider
-/// may have charged for it, and counted so, a ceiling is kept without ending
-/// the study. A call whose turn names no budget (a child's turn does not),
-/// whose budget has no cost limit, or whose deployment has no price was
-/// admitted within no cost, and nothing bounds the spend.
+/// A call's completion says what is known of its billing. One billed as
+/// reported, or never sent, cost what it reported, nothing where it reported
+/// none. One that may have been billed more, its answer lost, is counted at
+/// the most it was admitted, as its turn's budget charged it, and the spend is
+/// then a bound and not told.
+///
+/// A completion written before billing was recorded says neither, and a call
+/// of one that reported no cost is read as before: free where every route the
+/// store took was one the bound counts free, and otherwise counted at the most
+/// it can have cost, as far as the host's estimate of its input goes: a turn
+/// admits a call on a priced deployment only where its cost, every token at its
+/// dearest, fits in what the turn's cost limit has left after the turn's calls
+/// before it, so that is what it is counted at, as a bound. A call whose turn
+/// names no budget (a child's turn does not), whose budget has no cost limit,
+/// or whose deployment has no price was admitted within no cost, and nothing
+/// bounds the spend.
 ///
 /// # Errors
 ///
@@ -246,8 +251,12 @@ pub(crate) fn spent(
     // The routes taken on a priced deployment, each call's route, and each
     // turn's budget, for bounding a call left uncosted.
     let mut priced_routes = BTreeSet::new();
+    // The routes taken that the bound counts free, for a lost call on one.
+    let mut free_routes = BTreeSet::new();
     let mut route_of = BTreeMap::new();
     let mut budget_of = BTreeMap::new();
+    // What each call was admitted, where its start says.
+    let mut admitted_of = BTreeMap::new();
     for envelope in &events {
         match &envelope.payload {
             DomainEvent::RouteSelected(selected) => {
@@ -255,19 +264,26 @@ pub(crate) fn spent(
                     &reader,
                     selected.selected_deployment_id,
                 )?;
-                free_only &= deployment.as_ref().is_some_and(|d| {
+                let free = deployment.as_ref().is_some_and(|d| {
                     d.pricing.is_none()
                         && (d.provider == ProviderKind::Scripted
                             || d.policy_tags
                                 .iter()
                                 .any(|t| matches!(t, PolicyTag::Local | PolicyTag::Lan)))
                 });
+                free_only &= free;
+                if free {
+                    free_routes.insert(selected.route_decision_id);
+                }
                 if deployment.is_some_and(|d| d.pricing.is_some()) {
                     priced_routes.insert(selected.route_decision_id);
                 }
             }
             DomainEvent::InferenceInvocationStarted(started) => {
                 route_of.insert(started.invocation_id, started.route_decision_id);
+                if let Some(admitted) = started.admitted {
+                    admitted_of.insert(started.invocation_id, admitted);
+                }
             }
             DomainEvent::TurnStarted(started) => {
                 if let Some(budget) = started.budget_id {
@@ -279,17 +295,44 @@ pub(crate) fn spent(
     }
     let mut total = 0u64;
     let mut told = true;
-    // What each turn's calls reported, as its budget counted them when it
-    // admitted the next: a call left uncosted adds nothing there either.
+    // What each turn's calls cost, as its budget counted them when it
+    // admitted the next: a call left uncosted, written before billing was
+    // recorded, adds nothing there either.
     let mut turn_spent: BTreeMap<oath_core::ids::TurnId, u64> = BTreeMap::new();
     for envelope in &events {
         let DomainEvent::InferenceInvocationCompleted(completed) = &envelope.payload else {
             continue;
         };
-        let cost = match completed.usage.cost_micros {
-            Some(cost) => cost,
-            None if free_only => 0,
-            None => {
+        // As its completion says it was billed, where it says.
+        let recorded = match completed.billing {
+            Some(Billing::Reported | Billing::NotSent) => {
+                Some((completed.usage.cost_micros.unwrap_or(0), true))
+            }
+            // At its bound; or nothing, told, on a route the bound counts
+            // free, which has no price to bound it by.
+            Some(Billing::AtMost) => oath_core::inference::charged(
+                &completed.usage,
+                completed.billing,
+                admitted_of.get(&completed.invocation_id),
+            )
+            .cost_micros
+            .map(|bound| (bound, false))
+            .or_else(|| {
+                route_of
+                    .get(&completed.invocation_id)
+                    .is_some_and(|route| free_routes.contains(route))
+                    .then_some((0, true))
+            }),
+            None => None,
+        };
+        let cost = match (recorded, completed.usage.cost_micros) {
+            (Some((cost, as_told)), _) => {
+                told &= as_told;
+                cost
+            }
+            (None, Some(cost)) => cost,
+            (None, None) if free_only => 0,
+            (None, None) => {
                 let priced = route_of
                     .get(&completed.invocation_id)
                     .is_some_and(|route| priced_routes.contains(route));

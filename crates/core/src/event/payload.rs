@@ -1253,6 +1253,11 @@ pub struct InferenceInvocationStarted {
     /// Why the retried attempt ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_reason: Option<crate::inference::RetryReason>,
+    /// The most it was admitted to spend, as its record's `admitted` holds
+    /// it: what its turn charges where what it was billed is not known.
+    /// Additive, and absent on every start written before 2026-12-20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted: Option<crate::inference::AdmittedSpend>,
 }
 
 /// A model invocation finished.
@@ -1286,6 +1291,12 @@ pub struct InferenceInvocationCompleted {
     /// 2026-11-26.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_carried: Option<crate::inference::ReasoningCarriedCounts>,
+    /// What is known of what the invocation was billed, as its record's
+    /// `billing` holds it: an `AT_MOST` invocation is charged what its start
+    /// says it was admitted. Additive, and absent on every completion written
+    /// before 2026-12-20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<crate::inference::Billing>,
 }
 
 /// The model asked for a tool.
@@ -4681,6 +4692,7 @@ mod tests {
                 attempt_index: 1,
                 retry_of_invocation_id: None,
                 retry_reason: None,
+                admitted: None,
             }),
             DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
                 invocation_id: InvocationId::generate(),
@@ -4689,6 +4701,7 @@ mod tests {
                 structured_output_mechanism: None,
                 error_class: None,
                 reasoning_carried: None,
+                billing: None,
             }),
             DomainEvent::ToolCallRequested(ToolCallRequested {
                 operation_id: OperationId::generate(),

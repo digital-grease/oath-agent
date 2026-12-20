@@ -669,6 +669,7 @@ mod tests {
                         structured_output_mechanism: None,
                         error_class: None,
                         reasoning_carried: carried,
+                        billing: None,
                     },
                 ),
                 Sensitivity::Normal,

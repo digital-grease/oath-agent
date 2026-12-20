@@ -24,9 +24,9 @@ use oath_core::event::{
 use oath_core::ids::ArtifactId;
 use oath_core::ids::{DeploymentId, InvocationId, ModelId, RouteDecisionId, TurnId};
 use oath_core::inference::{
-    CandidateScore, FinishReason, InferenceInvocation, InvocationStatus, Modality,
-    ProviderStateRef, ReasoningIntensity, RouteDecision, RouteExclusion, StructuredOutputMechanism,
-    Usage,
+    AdmittedSpend, Billing, CandidateScore, FinishReason, InferenceInvocation, InvocationStatus,
+    Modality, ProviderStateRef, ReasoningIntensity, RouteDecision, RouteExclusion,
+    StructuredOutputMechanism, Usage,
 };
 use oath_store::artifact::{ArtifactCatalog, ArtifactStore, PutRequest, SqliteArtifactCatalog};
 use oath_store::repository::{inference, projection};
@@ -205,6 +205,8 @@ fn an_invocation(
         retry_reason: None,
         error_class: None,
         reasoning_carried: None,
+        admitted: None,
+        billing: None,
     }
 }
 
@@ -301,6 +303,7 @@ fn commit_invocation(
                 attempt_index: 1,
                 retry_of_invocation_id: None,
                 retry_reason: None,
+                admitted: None,
             }),
         )
         .id(h.world.next_id())
@@ -335,6 +338,7 @@ fn commit_completion(
                 structured_output_mechanism: None,
                 error_class: None,
                 reasoning_carried: None,
+                billing: None,
             }),
         )
         .id(h.world.next_id())
@@ -349,6 +353,7 @@ fn commit_completion(
             structured_output_mechanism: None,
             error_class: None,
             reasoning_carried: None,
+            billing: None,
         }],
     )
 }
@@ -894,6 +899,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                     structured_output_mechanism: None,
                     error_class: None,
                     reasoning_carried: None,
+                    billing: None,
                 }),
             )
             .id(h.world.next_id())
@@ -908,6 +914,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                 structured_output_mechanism: None,
                 error_class: None,
                 reasoning_carried: None,
+                billing: None,
             }],
         )
         .expect("commit the completion");
@@ -943,6 +950,105 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
         stored.provider_state_ref, pass.invocation.provider_state_ref,
         "completing an invocation leaves the non-authoritative handle alone"
     );
+}
+
+// What an invocation was admitted is kept from its start, and what it was
+// billed from its end, each read back as recorded: the admission's cost absent
+// where its deployment was unpriced, and an invocation recorded with neither
+// reading both absent.
+#[test]
+fn an_invocations_admission_and_billing_round_trip() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    // A pass's route and manifest, which each invocation here shares.
+    let Pass {
+        route, manifest, ..
+    } = commit_pass(&h, &b, turn_id, None);
+    let reader = || h.db.reader().expect("open a reader");
+    for (admitted, billing) in [
+        (
+            Some(AdmittedSpend {
+                input_tokens: 12_000,
+                output_tokens: 4_096,
+                cost_micros: Some(97_440),
+            }),
+            Billing::AtMost,
+        ),
+        (
+            Some(AdmittedSpend {
+                input_tokens: 800,
+                output_tokens: 1_000,
+                cost_micros: None,
+            }),
+            Billing::NotSent,
+        ),
+        (None, Billing::Reported),
+    ] {
+        let invocation = InferenceInvocation {
+            admitted,
+            ..an_invocation(&h, &route, &manifest, None)
+        };
+        commit_invocation(&h, &b, &invocation).expect("commit the start");
+        let started = inference::get_invocation(&reader(), invocation.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(started.admitted, admitted, "kept from its start");
+        assert_eq!(started.billing, None, "not known while it runs");
+        h.writer
+            .commit(
+                NewEvent::builder(
+                    StreamRef::inference(invocation.id),
+                    h.now(),
+                    DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
+                        invocation_id: invocation.id,
+                        finish_reason: FinishReason::Error,
+                        usage: Usage::default(),
+                        structured_output_mechanism: None,
+                        error_class: None,
+                        reasoning_carried: None,
+                        billing: Some(billing),
+                    }),
+                )
+                .id(h.world.next_id())
+                .session(b.session_id)
+                .agent(b.agent_id)
+                .build(),
+                vec![StateMutation::CompleteInferenceInvocation {
+                    invocation_id: invocation.id,
+                    status: InvocationStatus::Failed,
+                    usage: Usage::default(),
+                    finish_reason: Some(FinishReason::Error),
+                    structured_output_mechanism: None,
+                    error_class: None,
+                    reasoning_carried: None,
+                    billing: Some(billing),
+                }],
+            )
+            .expect("commit the end");
+        let ended = inference::get_invocation(&reader(), invocation.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.billing, Some(billing));
+        assert_eq!(
+            ended.admitted, admitted,
+            "its end leaves its admission alone"
+        );
+    }
+    let before = an_invocation(&h, &route, &manifest, None);
+    commit_invocation(&h, &b, &before).expect("commit the start");
+    commit_completion(
+        &h,
+        &b,
+        before.id,
+        InvocationStatus::Completed,
+        FinishReason::Stop,
+    )
+    .expect("commit the end");
+    let read = inference::get_invocation(&reader(), before.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((read.admitted, read.billing), (None, None));
 }
 
 #[test]
@@ -992,6 +1098,7 @@ fn the_structured_output_contract_survives_a_round_trip() {
                         attempt_index: 1,
                         retry_of_invocation_id: None,
                         retry_reason: None,
+                        admitted: None,
                     },
                 ),
             )
@@ -1060,6 +1167,7 @@ fn every_structured_output_mechanism_survives_a_round_trip() {
                             attempt_index: 1,
                             retry_of_invocation_id: None,
                             retry_reason: None,
+                            admitted: None,
                         },
                     ),
                 )
@@ -1273,6 +1381,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                     structured_output_mechanism: None,
                     error_class: None,
                     reasoning_carried: None,
+                    billing: None,
                 }),
             )
             .id(h.world.next_id())
@@ -1286,6 +1395,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                 structured_output_mechanism: None,
                 error_class: None,
                 reasoning_carried: None,
+                billing: None,
             }],
         )
         .expect_err("there is nothing to complete");
@@ -1559,6 +1669,7 @@ fn record_invocation_with_schema(
                         attempt_index: 1,
                         retry_of_invocation_id: None,
                         retry_reason: None,
+                        admitted: None,
                     },
                 ),
             )
@@ -1705,6 +1816,7 @@ fn commit_closing(
                 structured_output_mechanism: None,
                 error_class: None,
                 reasoning_carried: None,
+                billing: None,
             }),
         )
         .id(h.world.next_id())
@@ -1719,6 +1831,7 @@ fn commit_closing(
             structured_output_mechanism: None,
             error_class,
             reasoning_carried: None,
+            billing: None,
         }],
     )
 }
@@ -1829,6 +1942,7 @@ fn commit_carrying(
                 structured_output_mechanism: None,
                 error_class: None,
                 reasoning_carried: counts,
+                billing: None,
             }),
         )
         .id(h.world.next_id())
@@ -1843,6 +1957,7 @@ fn commit_carrying(
             structured_output_mechanism: None,
             error_class: None,
             reasoning_carried: counts,
+            billing: None,
         }],
     )
 }

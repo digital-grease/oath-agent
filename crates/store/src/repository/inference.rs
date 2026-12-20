@@ -35,8 +35,8 @@ use oath_core::ids::{
     TurnId,
 };
 use oath_core::inference::{
-    FinishReason, InferenceInvocation, InvocationStatus, ReasoningCarriedCounts, RetryReason,
-    RouteDecision, StructuredOutputMechanism, Usage,
+    AdmittedSpend, Billing, FinishReason, InferenceInvocation, InvocationStatus,
+    ReasoningCarriedCounts, RetryReason, RouteDecision, StructuredOutputMechanism, Usage,
 };
 
 use super::{
@@ -525,7 +525,8 @@ const INVOCATION_COLUMNS: &str = "id, route_decision_id, context_manifest_id, st
                                   output_schema_artifact_ref, output_schema_digest, \
                                   attempt_index, retry_of_invocation_id, retry_reason, \
                                   error_class, reasoning_items_carried, \
-                                  reasoning_items_withheld";
+                                  reasoning_items_withheld, admitted_input_tokens, \
+                                  admitted_output_tokens, admitted_cost_micros, billing";
 
 /// Insert an invocation as it starts.
 ///
@@ -560,9 +561,11 @@ pub(crate) fn insert_invocation(
                                             output_schema_artifact_ref, output_schema_digest,
                                             attempt_index, retry_of_invocation_id, retry_reason,
                                             error_class, reasoning_items_carried,
-                                            reasoning_items_withheld)
+                                            reasoning_items_withheld, admitted_input_tokens,
+                                            admitted_output_tokens, admitted_cost_micros,
+                                            billing)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             invocation.id.to_string(),
             invocation.route_decision_id.to_string(),
@@ -596,6 +599,28 @@ pub(crate) fn insert_invocation(
             invocation
                 .reasoning_carried
                 .map(|counts| i64::from(counts.withheld())),
+            invocation
+                .admitted
+                .map(|admitted| u64_to_sql(
+                    INVOCATION_TABLE,
+                    "admitted_input_tokens",
+                    admitted.input_tokens
+                ))
+                .transpose()?,
+            invocation
+                .admitted
+                .map(|admitted| u64_to_sql(
+                    INVOCATION_TABLE,
+                    "admitted_output_tokens",
+                    admitted.output_tokens
+                ))
+                .transpose()?,
+            invocation
+                .admitted
+                .and_then(|admitted| admitted.cost_micros)
+                .map(|cost| u64_to_sql(INVOCATION_TABLE, "admitted_cost_micros", cost))
+                .transpose()?,
+            invocation.billing.map(|b| enum_to_sql(&b)).transpose()?,
         ],
     );
     match result {
@@ -618,6 +643,8 @@ pub(crate) fn insert_invocation(
 /// state is not part of the outcome, and a caller that has already discarded it
 /// must not have that discard undone here. How much of its turn's reasoning
 /// state it carried is recorded, as counts: what the state was is never written.
+/// What it was billed is recorded; what it was admitted, written as it
+/// started, is left as it is.
 ///
 /// # Errors
 ///
@@ -633,12 +660,13 @@ pub(crate) fn complete_invocation(
     structured_output_mechanism: Option<StructuredOutputMechanism>,
     error_class: Option<RetryReason>,
     reasoning_carried: Option<ReasoningCarriedCounts>,
+    billing: Option<Billing>,
 ) -> StoreResult<()> {
     let changed = tx.execute(
         "UPDATE inference_invocations
          SET status = ?1, completed_at = ?2, usage = ?3, finish_reason = ?4,
              structured_output_mechanism = ?5, error_class = ?7,
-             reasoning_items_carried = ?8, reasoning_items_withheld = ?9
+             reasoning_items_carried = ?8, reasoning_items_withheld = ?9, billing = ?10
          WHERE id = ?6",
         params![
             enum_to_sql(&status)?,
@@ -652,6 +680,7 @@ pub(crate) fn complete_invocation(
             error_class.map(|r| enum_to_sql(&r)).transpose()?,
             reasoning_carried.map(|counts| i64::from(counts.items())),
             reasoning_carried.map(|counts| i64::from(counts.withheld())),
+            billing.map(|b| enum_to_sql(&b)).transpose()?,
         ],
     )?;
     if changed == 0 {
@@ -724,7 +753,7 @@ pub fn list_invocations_for_turn(
     let mut rows = statement.query([turn_id.to_string()])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let limit = u64_from_sql(MANIFEST_TABLE, "context_limit", column::<i64>(row, 20)?)?;
+        let limit = u64_from_sql(MANIFEST_TABLE, "context_limit", column::<i64>(row, 24)?)?;
         out.push((invocation_from_row(row)?, limit));
     }
     Ok(out)
@@ -783,7 +812,37 @@ fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocati
             .map(|raw| enum_from_sql(INVOCATION_TABLE, "error_class", &raw))
             .transpose()?,
         reasoning_carried: reasoning_carried_from_row(row, 18)?,
+        admitted: admitted_from_row(row, 20)?,
+        billing: opt_text(row, 23)?
+            .map(|raw| enum_from_sql(INVOCATION_TABLE, "billing", &raw))
+            .transpose()?,
     })
+}
+
+/// What an invocation was admitted to spend, from the three columns starting
+/// at `at`: none where its tokens are NULL, damage where one count is and the
+/// other is not, or where a count is negative, which the table's checks also
+/// hold.
+fn admitted_from_row(row: &rusqlite::Row<'_>, at: usize) -> StoreResult<Option<AdmittedSpend>> {
+    let count = |name: &'static str, value: i64| u64_from_sql(INVOCATION_TABLE, name, value);
+    let input = column::<Option<i64>>(row, at)?;
+    let output = column::<Option<i64>>(row, at + 1)?;
+    let cost = column::<Option<i64>>(row, at + 2)?;
+    match (input, output) {
+        (None, None) if cost.is_none() => Ok(None),
+        (Some(input), Some(output)) => Ok(Some(AdmittedSpend {
+            input_tokens: count("admitted_input_tokens", input)?,
+            output_tokens: count("admitted_output_tokens", output)?,
+            cost_micros: cost
+                .map(|cost| count("admitted_cost_micros", cost))
+                .transpose()?,
+        })),
+        _ => Err(StoreError::corrupt(
+            INVOCATION_TABLE,
+            "admitted_output_tokens",
+            "recorded without the count it is part of",
+        )),
+    }
 }
 
 /// The counts of the reasoning an invocation carried, from the two columns

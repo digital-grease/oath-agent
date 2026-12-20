@@ -4442,6 +4442,31 @@ impl From<oath_core::session::Priced> for Priced {
     }
 }
 
+/// What is known of what a provider billed for a model call, as the wire
+/// describes it. A deliberate copy, for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Billing {
+    /// Its usage is what the provider billed, nothing where it reported none.
+    Reported,
+    /// Its request never left the host: nothing was billed.
+    NotSent,
+    /// It may have been billed more than its usage says, up to what it was
+    /// admitted to spend, its answer lost or its host stopped while it ran.
+    AtMost,
+}
+
+impl From<oath_core::inference::Billing> for Billing {
+    fn from(billing: oath_core::inference::Billing) -> Self {
+        use oath_core::inference::Billing as B;
+        match billing {
+            B::Reported => Self::Reported,
+            B::NotSent => Self::NotSent,
+            B::AtMost => Self::AtMost,
+        }
+    }
+}
+
 /// Why a provider call failed, as the wire describes it. A deliberate copy, for
 /// the reason given on [`SessionState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -4469,7 +4494,8 @@ pub enum ProviderErrorClass {
     InvalidToolSchema,
     /// The provider failed internally.
     ProviderInternal,
-    /// The call did not reach the provider.
+    /// The call's connection failed: never made, or lost before its answer
+    /// was whole.
     Network,
     /// The call did not return in time.
     Timeout,

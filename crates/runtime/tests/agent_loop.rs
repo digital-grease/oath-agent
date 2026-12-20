@@ -3088,3 +3088,120 @@ fn an_answer_between_two_empty_ones_clears_the_count() {
         assert_eq!(outcome.assistant_message.as_deref(), Some("here it is"));
     }
 }
+
+// --------------------------------------------------------------------------------
+// What a failed call is charged
+// --------------------------------------------------------------------------------
+
+/// `harness`'s model calls as each began and ended: what it was admitted, and
+/// what its completion says it was billed.
+fn billed(
+    harness: &Harness,
+) -> Vec<(
+    Option<oath_core::inference::AdmittedSpend>,
+    Option<oath_core::inference::Billing>,
+)> {
+    let events = harness.all_events();
+    events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            oath_core::event::DomainEvent::InferenceInvocationCompleted(c) => Some(c),
+            _ => None,
+        })
+        .map(|completed| {
+            let admitted = events.iter().find_map(|e| match &e.payload {
+                oath_core::event::DomainEvent::InferenceInvocationStarted(s)
+                    if s.invocation_id == completed.invocation_id =>
+                {
+                    s.admitted
+                }
+                _ => None,
+            });
+            (admitted, completed.billing)
+        })
+        .collect()
+}
+
+/// Limits a call is admitted within, its output held to what is left of 900
+/// tokens, the first call taking all of it.
+fn nine_hundred_output_tokens() -> TurnLimits {
+    TurnLimits {
+        resources: oath_core::budget::ResourceLimits {
+            max_output_tokens: Some(900),
+            ..oath_core::budget::ResourceLimits::default()
+        },
+        ..TurnLimits::default()
+    }
+}
+
+// A call whose answer was lost may have been billed for all it was admitted,
+// and is charged that, so a turn's limit holds though the call reported
+// nothing: here the lost call was admitted every output token the turn had
+// left, so the turn ends on its output limit rather than retrying.
+#[test]
+fn a_lost_answer_is_charged_what_it_was_admitted_and_its_turn_ends_on_the_limit_it_reaches() {
+    let harness = Harness::configured(
+        &script(&[
+            serde_json::json!({
+                "kind": "FAIL", "class": "NETWORK",
+                "message": "the response could not be read", "billed": "UNKNOWN"
+            }),
+            text("answered on a retry the turn could not afford"),
+        ]),
+        tool_capabilities(),
+        nine_hundred_output_tokens(),
+    );
+    let session = open(&harness, "say something");
+    let outcome = run(&harness, session, "say something");
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    assert_eq!(outcome.model_calls, 1, "no retry was made");
+    let calls = billed(&harness);
+    assert_eq!(calls.len(), 1);
+    let (admitted, billing) = calls[0];
+    let admitted = admitted.expect("recorded as it started");
+    assert_eq!(admitted.output_tokens, 900, "all the turn had left");
+    assert_eq!(admitted.cost_micros, None, "the scripted model is unpriced");
+    assert_eq!(billing, Some(oath_core::inference::Billing::AtMost));
+}
+
+// A call whose provider answered with an error billed what it said, nothing,
+// and one refused before it was sent billed nothing: neither is charged what
+// it was admitted, and the turn retries and answers within the same limit.
+#[test]
+fn a_call_answered_with_an_error_or_never_sent_is_charged_nothing() {
+    for (failure, billing) in [
+        (
+            serde_json::json!({ "kind": "FAIL", "class": "OVERLOADED", "message": "busy" }),
+            oath_core::inference::Billing::Reported,
+        ),
+        (
+            serde_json::json!({
+                "kind": "FAIL", "class": "NETWORK",
+                "message": "the connection was refused", "billed": "NOT_SENT"
+            }),
+            oath_core::inference::Billing::NotSent,
+        ),
+    ] {
+        let harness = Harness::configured(
+            &script(&[failure, text("answered")]),
+            tool_capabilities(),
+            nine_hundred_output_tokens(),
+        );
+        let session = open(&harness, "say something");
+        let outcome = run(&harness, session, "say something");
+        assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+        assert_eq!(outcome.model_calls, 2);
+        let calls = billed(&harness);
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(_, billing)| *billing)
+                .collect::<Vec<_>>(),
+            [Some(billing), Some(oath_core::inference::Billing::Reported)]
+        );
+        assert!(
+            calls.iter().all(|(admitted, _)| admitted.is_some()),
+            "each call's admission is recorded as it starts"
+        );
+    }
+}

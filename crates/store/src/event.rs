@@ -365,6 +365,8 @@ pub enum StateMutation {
         /// How much of its turn's reasoning state it carried, and how much
         /// of that its provider set aside. Known only once the answer is in.
         reasoning_carried: Option<oath_core::inference::ReasoningCarriedCounts>,
+        /// What is known of what it was billed.
+        billing: Option<oath_core::inference::Billing>,
     },
     /// Record a model as declared, its `DECLARED` claims replacing those of
     /// an earlier declaration. Commits with `inference.model.recorded`.
@@ -1976,6 +1978,7 @@ fn apply_mutation(
             structured_output_mechanism,
             error_class,
             reasoning_carried,
+            billing,
         } => {
             inference::complete_invocation(
                 tx,
@@ -1987,6 +1990,7 @@ fn apply_mutation(
                 *structured_output_mechanism,
                 *error_class,
                 *reasoning_carried,
+                *billing,
             )?;
         }
         StateMutation::RecordModel(m) => catalog::record_model(tx, m)?,

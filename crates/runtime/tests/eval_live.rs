@@ -798,10 +798,19 @@ fn a_judges_spend_is_kept_under_the_experiment_it_judged() {
     );
 }
 
-/// `plain` priced, reading a file and then with nothing left to say: its
-/// second call fails before it reports usage, as a response lost to the network
-/// does, so it reports no cost.
-fn priced_plain_losing_its_second_call(config: &Config) {
+/// How `plain`'s second call ends, after its first reads a file.
+#[derive(Clone, Copy)]
+enum Second {
+    /// Its answer is lost mid-stream: billed perhaps anything up to what it
+    /// was admitted.
+    Lost,
+    /// Its script has run out, so it is refused before anything is sent.
+    NeverSent,
+}
+
+/// `plain` priced, reading a file, and then its second call ending as
+/// `second` says, reporting no cost either way.
+fn priced_plain_whose_second_call(config: &Config, second: Second) {
     config.two("right", "wrong", "");
     let models = std::fs::read_to_string(config.dir.path().join("models.toml")).unwrap();
     std::fs::write(
@@ -812,21 +821,26 @@ fn priced_plain_losing_its_second_call(config: &Config) {
         ),
     )
     .unwrap();
+    let mut turns = vec![serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
+                    "arguments": r#"{"path":"README.md"}"# }]
+    })];
+    if let Second::Lost = second {
+        turns.push(serde_json::json!({
+            "kind": "FAIL", "class": "NETWORK",
+            "message": "the response could not be read", "billed": "UNKNOWN"
+        }));
+    }
     std::fs::write(
         config.dir.path().join("plain.json"),
-        serde_json::json!({ "turns": [{
-            "kind": "RESPOND", "finish_reason": "TOOL_CALL",
-            "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file",
-                        "arguments": r#"{"path":"README.md"}"# }]
-        }] })
-        .to_string(),
+        serde_json::json!({ "turns": turns }).to_string(),
     )
     .unwrap();
 }
 
 /// `case` bounded by tokens alone, with room for both of `plain`'s calls: its
-/// turn has no cost limit, so a call that reported no cost was admitted within
-/// no cost.
+/// turn has no cost limit.
 fn bounded_by_tokens_alone(mut case: EvalCase) -> EvalCase {
     case.budgets.max_cost_micros = None;
     case.budgets.max_input_tokens = Some(100_000);
@@ -834,57 +848,203 @@ fn bounded_by_tokens_alone(mut case: EvalCase) -> EvalCase {
     case
 }
 
-// A call that reported no cost, as a response lost to the network does, is
-// counted at what its turn's cost limit had left after the turn's calls before
-// it, the most the turn admitted it to cost, so a lab's spend can still be told
-// and kept under a ceiling.
+/// What `events` cost, each call as its completion says it was billed: what it
+/// reported, or, billed at most what it was admitted, that; and how many were
+/// billed so.
+fn as_billed(events: &[oath_core::event::EventEnvelope]) -> (u64, usize) {
+    use oath_core::inference::Billing;
+    let mut admitted = std::collections::HashMap::new();
+    let (mut cost, mut bounded) = (0, 0);
+    for event in events {
+        match &event.payload {
+            DomainEvent::InferenceInvocationStarted(s) => {
+                admitted.insert(s.invocation_id, s.admitted.expect("recorded as it starts"));
+            }
+            DomainEvent::InferenceInvocationCompleted(c) => match c.billing {
+                Some(Billing::AtMost) => {
+                    bounded += 1;
+                    cost += admitted[&c.invocation_id]
+                        .cost_micros
+                        .expect("a priced call's bound");
+                }
+                Some(Billing::Reported | Billing::NotSent) => {
+                    cost += c.usage.cost_micros.unwrap_or(0);
+                }
+                None => panic!("every completion is billed: {c:?}"),
+            },
+            _ => {}
+        }
+    }
+    (cost, bounded)
+}
+
+/// The lab `name` under `dir` as one written before a call's admission and
+/// billing were recorded: both taken from every start and completion.
+fn as_written_before_billing(dir: &Path, name: &str) {
+    let db = rusqlite::Connection::open(dir.join("labs").join(name).join("state.db")).unwrap();
+    db.execute(
+        "UPDATE events SET payload = json_remove(payload, '$.billing')
+         WHERE type = 'inference.invocation.completed'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE events SET payload = json_remove(payload, '$.admitted')
+         WHERE type = 'inference.invocation.started'",
+        [],
+    )
+    .unwrap();
+}
+
+// A call whose answer was lost reports no cost though its provider may have
+// billed it, and is counted at the most it was admitted, as its turn's budget
+// charged it: a lab's spend is then a bound, kept under a ceiling, and tighter
+// than what the turn's cost limit had left.
 #[test]
-fn a_call_that_reported_no_cost_is_counted_at_what_its_turns_cost_limit_had_left() {
+fn a_call_whose_answer_was_lost_is_counted_at_the_most_it_was_admitted() {
     let config = Config::new();
-    priced_plain_losing_its_second_call(&config);
+    priced_plain_whose_second_call(&config, Second::Lost);
     let dir = crate::scratch::tempdir().unwrap();
     let lab = lab_in(&exports(dir.path()), "held").live(config.models("plain"));
     let mut roomy = case("right");
     roomy.budgets.max_cost_micros = Some(100_000);
     let record = block_on(lab.run(&roomy, &variant(true), &full(), "run")).unwrap();
-    // The first call cost something, so what the limit had left after it is
-    // less than the limit, and counting the lost call at the whole limit
-    // would show.
-    let costs: Vec<Option<u64>> = lab
+    let events = lab
         .store()
         .load(record.session_id, record.task_id)
         .unwrap()
-        .events
-        .iter()
-        .filter_map(|e| match &e.payload {
-            DomainEvent::InferenceInvocationCompleted(c) => Some(c.usage.cost_micros),
-            _ => None,
-        })
-        .collect();
+        .events;
+    let (cost, bounded) = as_billed(&events);
+    assert!(bounded >= 1, "the lost call is billed at most its bound");
+    assert_eq!(lab.spent().unwrap(), Some(cost));
+    assert!(cost < 100_000, "{cost}: not the turn's whole limit");
+}
+
+// A call refused before it was sent was billed nothing, and is counted so, as
+// what it cost: no bound stands in for it.
+#[test]
+fn a_call_never_sent_is_counted_at_nothing() {
+    let config = Config::new();
+    priced_plain_whose_second_call(&config, Second::NeverSent);
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = lab_in(&exports(dir.path()), "held").live(config.models("plain"));
+    let unbounded = bounded_by_tokens_alone(case("right"));
+    let record = block_on(lab.run(&unbounded, &variant(true), &full(), "run")).unwrap();
+    let events = lab
+        .store()
+        .load(record.session_id, record.task_id)
+        .unwrap()
+        .events;
+    let (cost, bounded) = as_billed(&events);
+    assert_eq!(bounded, 0);
+    assert!(cost > 0, "the first call cost something");
+    assert_eq!(lab.spent().unwrap(), Some(cost));
+}
+
+// A call lost on a route the bound counts free, here a scripted one with no
+// price, cost nothing whatever it was admitted, and is counted so, told,
+// though the lab also ran a priced route: its spend is still told.
+#[test]
+fn a_call_lost_on_a_free_route_is_counted_at_nothing_beside_a_priced_one() {
+    let config = Config::new();
+    priced_plain_whose_second_call(&config, Second::NeverSent);
+    std::fs::write(
+        config.dir.path().join("plain.json"),
+        serde_json::json!({ "turns": [{
+            "kind": "RESPOND", "items": [{ "kind": "ASSISTANT_TEXT", "text": "right" }]
+        }] })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        config.dir.path().join("better.json"),
+        serde_json::json!({ "turns": [
+            { "kind": "FAIL", "class": "NETWORK",
+              "message": "the response could not be read", "billed": "UNKNOWN" },
+            { "kind": "RESPOND", "items": [{ "kind": "ASSISTANT_TEXT", "text": "right" }] }
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = lab_in(&exports(dir.path()), "both").live(config.models("plain"));
+    let mut roomy = case("right");
+    roomy.budgets.max_cost_micros = Some(100_000);
+    let priced = block_on(lab.run(&roomy, &variant(true), &full(), "run")).unwrap();
+    assert_eq!(routes(&priced), ["plain"]);
+    let free = block_on(lab.run(&roomy, &variant(false), &full(), "rerun")).unwrap();
     assert!(
-        matches!(costs.as_slice(), [Some(first), .., None] if *first > 0),
-        "{costs:?}"
+        routes(&free).contains(&"better".to_owned()),
+        "{:?}",
+        routes(&free)
     );
-    let spent = lab.spent().unwrap();
+    let mut told = 0;
+    let mut lost = 0;
+    for record in [&priced, &free] {
+        for event in lab
+            .store()
+            .load(record.session_id, record.task_id)
+            .unwrap()
+            .events
+        {
+            if let DomainEvent::InferenceInvocationCompleted(c) = &event.payload {
+                match c.billing {
+                    Some(oath_core::inference::Billing::AtMost) => lost += 1,
+                    _ => told += c.usage.cost_micros.unwrap_or(0),
+                }
+            }
+        }
+    }
+    assert_eq!(lost, 1, "better's first call was lost");
+    assert!(told > 0, "plain's call cost something");
+    assert_eq!(lab.spent().unwrap(), Some(told));
+}
+
+// A call recorded before billing was, which reported no cost, is counted at
+// what its turn's cost limit had left after the turn's calls before it, the
+// most the turn admitted it to cost, whether it was sent or not, since its
+// record does not say; and, in a turn with no cost limit, nothing bounds it, so
+// the spend cannot be told.
+#[test]
+fn a_call_recorded_before_billing_was_is_counted_at_what_its_turns_cost_limit_had_left() {
+    let config = Config::new();
+    priced_plain_whose_second_call(&config, Second::NeverSent);
+    let dir = crate::scratch::tempdir().unwrap();
+    let lab = lab_in(&exports(dir.path()), "held").live(config.models("plain"));
+    let mut roomy = case("right");
+    roomy.budgets.max_cost_micros = Some(100_000);
+    block_on(lab.run(&roomy, &variant(true), &full(), "run")).unwrap();
+    as_written_before_billing(dir.path(), "held");
     assert_eq!(
-        spent,
+        lab.spent().unwrap(),
         Some(100_000),
         "the lost call counted at what the limit had left"
     );
+
+    // The same case without a cost limit, so in exports of its own.
+    let other = crate::scratch::tempdir().unwrap();
+    let unlimited = lab_in(&exports(other.path()), "held").live(config.models("plain"));
+    block_on(unlimited.run(
+        &bounded_by_tokens_alone(case("right")),
+        &variant(true),
+        &full(),
+        "run",
+    ))
+    .unwrap();
+    as_written_before_billing(other.path(), "held");
+    assert_eq!(unlimited.spent().unwrap(), None);
 }
 
-// An experiment whose trial lost a call within its turn's cost limit goes on,
-// the call counted at what that limit had left, rather than stopping.
+// An experiment whose trial lost a call goes on, the call counted at the most it
+// was admitted, though the trial's turn has no cost limit.
 #[test]
-fn an_experiment_goes_on_when_a_trials_lost_call_is_bounded_by_its_turns_cost_limit() {
+fn an_experiment_goes_on_when_a_trials_answer_was_lost() {
     let config = Config::new();
-    priced_plain_losing_its_second_call(&config);
+    priced_plain_whose_second_call(&config, Second::Lost);
     let dir = crate::scratch::tempdir().unwrap();
     let experiments =
         Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
-    let mut roomy = case("right");
-    roomy.budgets.max_cost_micros = Some(100_000);
-    let cases = [roomy];
+    let cases = [bounded_by_tokens_alone(case("right"))];
     let held = variant(true);
     let manifest = experiments
         .plan(&plan(
@@ -898,51 +1058,19 @@ fn an_experiment_goes_on_when_a_trials_lost_call_is_bounded_by_its_turns_cost_li
     assert!(ran.is_ok(), "{ran:?}");
 }
 
-// A rerun whose cost cannot be told, here a priced deployment whose call failed
-// before it reported usage in a turn with no cost limit, stops the study rather
-// than counting as free, since its ceiling could no longer be kept; nothing is
-// recorded.
-#[test]
-fn regret_stops_when_a_reruns_cost_cannot_be_told() {
-    let config = Config::new();
-    priced_plain_losing_its_second_call(&config);
-    let dir = crate::scratch::tempdir().unwrap();
-    let exports = exports(dir.path());
-    let lab = lab_in(&exports, "routed").live(config.models("plain"));
-    let unpriced = bounded_by_tokens_alone(case("right"));
-    let record = block_on(lab.run(&unpriced, &variant(false), &full(), "run")).unwrap();
-    assert_eq!(routes(&record), ["better"]);
-
-    let experiments =
-        Experiments::new(exports.clone(), Timing::Synthetic).live(config.models("plain"));
-    let stopped = block_on(experiments.regret(&record.id, &full(), 1_000_000));
-    assert!(
-        matches!(&stopped, Err(EvalError::Case(why)) if why.contains("could not be told")),
-        "{stopped:?}"
-    );
-    assert!(
-        exports
-            .index()
-            .regrets(Some(record.id.as_str()))
-            .unwrap()
-            .is_empty()
-    );
-}
-
-// A rerun that lost a call within its turn's cost limit is kept to regret's
-// ceiling by what the limit had left, and its route measured as one whose cost
-// cannot be told, never by that bound, which would pass for what it cost and
-// skew every route's cost against it.
+// A rerun that lost a call is kept to regret's ceiling by the most it was
+// admitted, and its route measured as one whose cost cannot be told, never by
+// that bound, which would pass for what it cost and skew every route's cost
+// against it.
 #[test]
 fn regret_goes_on_past_a_lost_call_and_never_measures_a_route_by_its_bound() {
     let config = Config::new();
-    priced_plain_losing_its_second_call(&config);
+    priced_plain_whose_second_call(&config, Second::Lost);
     let dir = crate::scratch::tempdir().unwrap();
     let exports = exports(dir.path());
     let lab = lab_in(&exports, "routed").live(config.models("plain"));
-    let mut roomy = case("right");
-    roomy.budgets.max_cost_micros = Some(100_000);
-    let record = block_on(lab.run(&roomy, &variant(false), &full(), "run")).unwrap();
+    let unlimited = bounded_by_tokens_alone(case("right"));
+    let record = block_on(lab.run(&unlimited, &variant(false), &full(), "run")).unwrap();
     assert_eq!(routes(&record), ["better"]);
 
     let experiments =
@@ -959,31 +1087,4 @@ fn regret_goes_on_past_a_lost_call_and_never_measures_a_route_by_its_bound() {
     };
     assert_eq!(cost_of("plain"), None, "a bound is not what the route cost");
     assert_eq!(cost_of("better"), Some(0), "the free route's cost is told");
-}
-
-// An experiment whose trial's cost cannot be told, its call left uncosted in a
-// turn with no cost limit, stops, since its ceiling could no longer be kept,
-// rather than counting the trial free.
-#[test]
-fn an_experiment_stops_when_a_trials_cost_cannot_be_told() {
-    let config = Config::new();
-    priced_plain_losing_its_second_call(&config);
-    let dir = crate::scratch::tempdir().unwrap();
-    let experiments =
-        Experiments::new(exports(dir.path()), Timing::Synthetic).live(config.models("plain"));
-    let cases = [bounded_by_tokens_alone(case("right"))];
-    let held = variant(true);
-    let manifest = experiments
-        .plan(&plan(
-            &cases,
-            held.clone(),
-            held.without(Subsystem::Memory, "held-without-memory"),
-            10_000_000,
-        ))
-        .unwrap();
-    let stopped = block_on(experiments.run(&manifest, &cases, &full()));
-    assert!(
-        matches!(&stopped, Err(EvalError::Case(why)) if why.contains("could not be told")),
-        "{stopped:?}"
-    );
 }

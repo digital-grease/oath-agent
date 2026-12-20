@@ -224,6 +224,10 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 "items": counts.items(),
                 "withheld": counts.withheld(),
             })),
+            // What is known of what the call was billed: `AT_MOST` where it
+            // may have cost more than its usage says. Absent on a call
+            // recorded before billing was.
+            "billing": completed.billing.map(crate::dto::Billing::from),
         })),
         DomainEvent::ToolCallRequested(requested) => Some(json!({
             "operation_id": requested.operation_id,
@@ -810,6 +814,7 @@ mod tests {
                     structured_output_mechanism: None,
                     error_class: class,
                     reasoning_carried: None,
+                    billing: None,
                 },
             )
         };
@@ -862,6 +867,7 @@ mod tests {
                     structured_output_mechanism: None,
                     error_class: None,
                     reasoning_carried: None,
+                    billing: None,
                 },
             )
         };
@@ -888,6 +894,7 @@ mod tests {
                     structured_output_mechanism: None,
                     error_class: None,
                     reasoning_carried: carried,
+                    billing: None,
                 },
             )
         };
@@ -901,6 +908,35 @@ mod tests {
         );
         let none = body(&completed(None)).unwrap();
         assert!(none["reasoning_carried"].is_null(), "{none}");
+    }
+
+    // A call's frame says what is known of what it was billed, in the wire's
+    // words, and is silent on a call recorded before billing was.
+    #[test]
+    fn a_calls_frame_says_what_it_was_billed() {
+        let completed = |billing| {
+            DomainEvent::InferenceInvocationCompleted(
+                oath_core::event::InferenceInvocationCompleted {
+                    invocation_id: oath_core::ids::InvocationId::generate(),
+                    finish_reason: oath_core::inference::FinishReason::Error,
+                    usage: oath_core::inference::Usage::default(),
+                    structured_output_mechanism: None,
+                    error_class: None,
+                    reasoning_carried: None,
+                    billing,
+                },
+            )
+        };
+        for (billing, said) in [
+            (oath_core::inference::Billing::Reported, "REPORTED"),
+            (oath_core::inference::Billing::NotSent, "NOT_SENT"),
+            (oath_core::inference::Billing::AtMost, "AT_MOST"),
+        ] {
+            let frame = body(&completed(Some(billing))).unwrap();
+            assert_eq!(frame["billing"], json!(said));
+        }
+        let before = body(&completed(None)).unwrap();
+        assert!(before["billing"].is_null(), "{before}");
     }
 
     #[test]
@@ -918,6 +954,7 @@ mod tests {
                     structured_output_mechanism: mechanism,
                     error_class: None,
                     reasoning_carried: None,
+                    billing: None,
                 },
             )
         };

@@ -775,10 +775,12 @@ fn between_a_models_answer_and_its_call_the_answer_stands_and_the_call_is_cancel
     assert!(!sent(&lab));
 }
 
-// Killed while the model was asked, the call's answer is unknown and it charges
-// nothing; the task continues with a new call.
+// Killed while the model was asked, the call's answer is unknown, its usage
+// not known, and, since it may have been billed while in flight, it is billed
+// at most what it was admitted as it started; the task continues with a new
+// call.
 #[test]
-fn during_a_model_call_the_invocation_is_unknown_and_charges_nothing() {
+fn during_a_model_call_the_invocation_is_unknown_and_billed_at_most_what_it_was_admitted() {
     let lab = Lab::new();
     let session = lab.session();
     lab.prompt(session, &[answer("never heard")], Some("inference.calling"));
@@ -803,6 +805,11 @@ fn during_a_model_call_the_invocation_is_unknown_and_charges_nothing() {
     assert_eq!(recorded.status, InvocationStatus::Unknown);
     assert_eq!(recorded.usage.input_tokens, 0);
     assert_eq!(recorded.usage.output_tokens, 0);
+    assert!(recorded.admitted.is_some(), "recorded as it started");
+    assert_eq!(
+        recorded.billing,
+        Some(oath_core::inference::Billing::AtMost)
+    );
     assert_eq!(lab.outcome(turn.id), LoopOutcome::Interrupted);
     continues(&lab, session, turn.id);
 }

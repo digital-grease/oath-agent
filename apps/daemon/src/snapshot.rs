@@ -629,6 +629,7 @@ mod tests {
             structured_output_mechanism: None,
             error_class: None,
             reasoning_carried: None,
+            billing: None,
         }
     }
 

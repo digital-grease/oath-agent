@@ -1618,6 +1618,14 @@ pub struct InferenceInvocation {
     /// without an answer to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_carried: Option<ReasoningCarriedCounts>,
+    /// The most it was admitted to spend. Absent on an invocation started
+    /// before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted: Option<AdmittedSpend>,
+    /// What is known of what it was billed, once it ended. Absent while it
+    /// runs, and on one ended before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<Billing>,
 }
 
 /// How much of a turn's reasoning state an invocation carried, counted,
@@ -1690,6 +1698,89 @@ impl ReasoningCarriedCounts {
     #[must_use]
     pub const fn kept(self) -> u32 {
         self.items - self.withheld
+    }
+}
+
+/// The most an invocation was admitted to spend, decided before it was made:
+/// what its turn's budget charges for it where what it was billed is not
+/// known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AdmittedSpend {
+    /// The input tokens the host estimated it sends.
+    pub input_tokens: u64,
+    /// The most output it was allowed.
+    pub output_tokens: u64,
+    /// Both at the dearest of its deployment's prices, each input token at
+    /// the dearest input price and each output token at the dearest output
+    /// price; absent where the deployment has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<u64>,
+}
+
+impl AdmittedSpend {
+    /// A call of `input` tokens allowed `output` more, at `pricing`, each
+    /// input token at the dearest input price and each output token at the
+    /// dearest output price, a part of a micro-unit charged whole, as a turn
+    /// admits a call. No cost without prices.
+    #[must_use]
+    pub fn at(input: u64, output: u64, pricing: Option<&Pricing>) -> Self {
+        let cost_micros = pricing.map(|pricing| {
+            let millionths = u128::from(input)
+                * u128::from(pricing.dearest_input_micros_per_mtok())
+                + u128::from(output) * u128::from(pricing.dearest_output_micros_per_mtok());
+            u64::try_from(millionths.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        });
+        Self {
+            input_tokens: input,
+            output_tokens: output,
+            cost_micros,
+        }
+    }
+}
+
+/// What is known of what a provider billed for an invocation, as it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Billing {
+    /// Its usage is what the provider billed, nothing where it reported
+    /// none: every answer, and every error the provider answered.
+    Reported,
+    /// Its request never left the host: nothing was billed.
+    NotSent,
+    /// It was sent, or may have been, and its answer was lost, cut short,
+    /// stalled, timed out or cancelled, or its host stopped while it was in
+    /// flight: billed perhaps more than its usage says, up to what it was
+    /// admitted to spend.
+    AtMost,
+}
+
+/// What a budget counts for an invocation that reported `usage`, ended as
+/// `billing` says, and was admitted `admitted`: its usage, or, where it was
+/// billed at most its admitted spend, each of the input, the output and the
+/// cost the larger of that and what was reported. Input is counted as every
+/// token sent, as [`Usage::sent_input_tokens`] does.
+///
+/// An invocation whose billing or admission was not recorded, one written
+/// before either was, counts its usage alone, as it always did.
+#[must_use]
+pub fn charged(usage: &Usage, billing: Option<Billing>, admitted: Option<&AdmittedSpend>) -> Usage {
+    match (billing, admitted) {
+        (Some(Billing::AtMost), Some(admitted)) => Usage {
+            input_tokens: usage.sent_input_tokens().max(admitted.input_tokens),
+            output_tokens: usage.output_tokens.max(admitted.output_tokens),
+            reasoning_tokens: usage.reasoning_tokens,
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            cost_micros: match (usage.cost_micros, admitted.cost_micros) {
+                (Some(told), Some(most)) => Some(told.max(most)),
+                (told, most) => told.or(most),
+            },
+            cost_source: usage.cost_source,
+            provider_reported: usage.provider_reported,
+        },
+        _ => *usage,
     }
 }
 
@@ -2356,6 +2447,93 @@ mod tests {
         );
         assert_ne!(RetryReason::NotFound, RetryReason::InvalidRequest);
         assert_ne!(RetryReason::NotFound, RetryReason::Authorization);
+    }
+
+    // What a call was admitted is its input and its allowed output, each token
+    // at the dearest its class can be, a part of a micro-unit charged whole;
+    // without prices, tokens alone.
+    #[test]
+    fn a_calls_admitted_spend_prices_every_token_at_its_dearest() {
+        let pricing = super::Pricing {
+            effective_from: crate::time::Timestamp::UNIX_EPOCH,
+            input_micros_per_mtok: 3_000_000,
+            output_micros_per_mtok: 15_000_000,
+            cached_input_micros_per_mtok: Some(300_000),
+            cache_write_micros_per_mtok: Some(3_750_000),
+            reasoning_micros_per_mtok: None,
+        };
+        let admitted = super::AdmittedSpend::at(1_000, 101, Some(&pricing));
+        // 1,000 at the cache-write price, 3.75, and 101 at 15: 3,750 + 1,515.
+        assert_eq!(admitted.cost_micros, Some(5_265));
+        assert_eq!(
+            (admitted.input_tokens, admitted.output_tokens),
+            (1_000, 101)
+        );
+        assert_eq!(
+            super::AdmittedSpend::at(1, 0, Some(&pricing)).cost_micros,
+            Some(4),
+            "3.75 micro-units charged as 4"
+        );
+        assert_eq!(super::AdmittedSpend::at(1_000, 101, None).cost_micros, None);
+    }
+
+    // A call billed at most what it was admitted is charged that, each of its
+    // input, output and cost the larger of the bound and what it reported, so a
+    // partial usage never adds to the bound; a call billed as reported, never
+    // sent, or recorded before billing was, is charged its usage alone.
+    #[test]
+    fn a_call_billed_at_most_its_admission_is_charged_the_larger_of_that_and_its_usage() {
+        use super::{AdmittedSpend, Billing, Usage, charged};
+        let admitted = AdmittedSpend {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cost_micros: Some(9_000),
+        };
+        let partial = Usage {
+            input_tokens: 200,
+            output_tokens: 40,
+            cached_input_tokens: Some(1_100),
+            cost_micros: Some(700),
+            provider_reported: true,
+            ..Usage::default()
+        };
+        let lost = charged(&partial, Some(Billing::AtMost), Some(&admitted));
+        assert_eq!(
+            lost.sent_input_tokens(),
+            1_300,
+            "more was sent than estimated"
+        );
+        assert_eq!(lost.output_tokens, 500);
+        assert_eq!(lost.cost_micros, Some(9_000));
+        let nothing = charged(&Usage::default(), Some(Billing::AtMost), Some(&admitted));
+        assert_eq!(
+            (
+                nothing.sent_input_tokens(),
+                nothing.output_tokens,
+                nothing.cost_micros
+            ),
+            (1_000, 500, Some(9_000))
+        );
+        for billing in [Some(Billing::Reported), Some(Billing::NotSent), None] {
+            assert_eq!(
+                charged(&partial, billing, Some(&admitted)),
+                partial,
+                "{billing:?}"
+            );
+        }
+        assert_eq!(
+            charged(&partial, Some(Billing::AtMost), None),
+            partial,
+            "nothing says what it was admitted"
+        );
+        let unpriced = AdmittedSpend {
+            cost_micros: None,
+            ..admitted
+        };
+        assert_eq!(
+            charged(&Usage::default(), Some(Billing::AtMost), Some(&unpriced)).cost_micros,
+            None
+        );
     }
 
     // Counts of the reasoning an invocation carried hold at least one item and

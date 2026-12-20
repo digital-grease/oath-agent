@@ -362,6 +362,12 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "verification_evidence",
         sql: include_str!("migrations/0049_verification_evidence.sql"),
         rebuilds_tables: false,
+    }, // What an invocation was admitted to spend, and what it was billed
+    Migration {
+        version: 50,
+        name: "invocation_billing",
+        sql: include_str!("migrations/0050_invocation_billing.sql"),
+        rebuilds_tables: false,
     },
 ];
 
@@ -3108,6 +3114,78 @@ mod tests {
                 )
                 .is_err(),
             "a check's position counts from 0"
+        );
+    }
+
+    // Migration 0050 adds what an invocation was admitted and what it was
+    // billed, NULL on every row before it, and keeps every other column and
+    // row; no table is rebuilt. Its checks hold the admission's counts
+    // together, a cost only with them, and an `AT_MOST` billing only with an
+    // admission to say what it was billed at most.
+    #[test]
+    fn migration_0050_adds_an_invocations_admission_and_billing_null_on_every_row_before() {
+        let connection = store_before(Schema::Operational, 50);
+        plant_everywhere(&connection);
+        // SQLite holds every row to its table's checks when a column with a
+        // check is added, as a real row always meets them; the planted one,
+        // written with checks off, is made to meet the table's.
+        connection
+            .execute("UPDATE inference_invocations SET error_class = NULL", [])
+            .unwrap();
+        let before = every_row(&connection);
+        let migration = MIGRATIONS.iter().find(|m| m.version == 50).unwrap();
+        assert!(!migration.rebuilds_tables, "no table is rebuilt");
+        migrate_between(&connection, Schema::Operational, 50, 51);
+        let after = every_row(&connection);
+        assert_eq!(after.len(), before.len(), "no table is added");
+        for ((table, columns, rows), (_, columns_before, rows_before)) in after.iter().zip(&before)
+        {
+            assert!(!rows.is_empty(), "{table} was planted");
+            if table != "inference_invocations" {
+                assert_eq!(columns, columns_before, "{table} kept every column");
+                assert_eq!(rows, rows_before, "{table} kept every row");
+                continue;
+            }
+            assert_eq!(&columns[..columns_before.len()], &columns_before[..]);
+            assert_eq!(
+                &columns[columns_before.len()..],
+                [
+                    "admitted_input_tokens",
+                    "admitted_output_tokens",
+                    "admitted_cost_micros",
+                    "billing"
+                ]
+            );
+            for (row, row_before) in rows.iter().zip(rows_before) {
+                assert_eq!(&row[..row_before.len()], &row_before[..], "kept as it was");
+                assert_eq!(
+                    &row[row_before.len()..],
+                    ["Null", "Null", "Null", "Null"],
+                    "recorded nothing"
+                );
+            }
+        }
+        let set = |columns: &str, values: &str| {
+            connection.execute(
+                &format!("UPDATE inference_invocations SET ({columns}) = ({values})"),
+                [],
+            )
+        };
+        let all = "admitted_input_tokens, admitted_output_tokens, admitted_cost_micros, billing";
+        assert!(set(all, "1000, 500, 9000, 'AT_MOST'").is_ok());
+        assert!(set(all, "1000, 500, NULL, 'AT_MOST'").is_ok(), "unpriced");
+        assert!(set(all, "NULL, NULL, NULL, 'REPORTED'").is_ok());
+        assert!(set(all, "NULL, NULL, NULL, 'NOT_SENT'").is_ok());
+        assert!(
+            set(all, "NULL, NULL, NULL, 'AT_MOST'").is_err(),
+            "at most what was never recorded"
+        );
+        assert!(set(all, "1000, NULL, NULL, NULL").is_err(), "a count alone");
+        assert!(set(all, "NULL, NULL, 9000, NULL").is_err(), "a cost alone");
+        assert!(set(all, "-1, 500, NULL, NULL").is_err(), "a negative count");
+        assert!(
+            set(all, "1000, 500, NULL, 'LOST'").is_err(),
+            "no such billing"
         );
     }
 

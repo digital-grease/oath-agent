@@ -203,7 +203,13 @@ impl Lab {
     }
 
     fn runtime(&self) -> InProcessSessionRuntime {
+        self.runtime_within(oath_runtime::TurnLimits::default())
+    }
+
+    /// The runtime, its turns held to `limits`.
+    fn runtime_within(&self, limits: oath_runtime::TurnLimits) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(self.dir.path().join("workspace"), ModelSource::Configured)
+            .with_limits(limits)
             .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
             .unwrap()
@@ -325,6 +331,131 @@ async fn a_prompt_cut_short_without_saying_so_is_an_overflow_and_never_acted_on(
     assert_eq!(
         invocations[1].retry_of_invocation_id,
         Some(invocations[0].id)
+    );
+}
+
+// A prompt cut short without saying so came back whole, its usage what the
+// server billed: it is charged that, never the most it was admitted, so a turn
+// whose limit the call's admission took whole still moves to a larger route
+// and is answered, rather than stopping on that limit.
+#[tokio::test]
+async fn a_prompt_cut_short_without_saying_so_is_charged_what_was_reported() {
+    let lab = Lab::new();
+    let narrow = serve(|_, _| {
+        Reply::Whole(whole(
+            json!({ "role": "assistant", "content": "an answer to half a prompt" }),
+            "stop",
+            Some(500),
+        ))
+    })
+    .await;
+    let wide = serve(|_, _| Reply::Whole(said("answered whole"))).await;
+    lab.declare(&[("narrow", &narrow, 90, ""), ("wide", &wide, 50, "")]);
+    // Every output token the declared model may give, so the first call is
+    // admitted all of it.
+    let rt = lab.runtime_within(oath_runtime::TurnLimits {
+        resources: oath_core::budget::ResourceLimits {
+            max_output_tokens: Some(4_096),
+            ..oath_core::budget::ResourceLimits::default()
+        },
+        ..oath_runtime::TurnLimits::default()
+    });
+    let session = rt.create_session("read it").await.unwrap();
+    let long = "Keep this in mind as you read. ".repeat(400);
+    let outcome = rt
+        .prompt(
+            session,
+            &format!("{long}What does src/lib.rs hold?"),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    let invocations = lab.invocations(session);
+    assert_eq!(
+        invocations[0].error_class,
+        Some(RetryReason::ContextOverflow)
+    );
+    assert_eq!(
+        invocations[0].billing,
+        Some(oath_core::inference::Billing::Reported)
+    );
+}
+
+/// Until `done` holds, asking every ten milliseconds, for five seconds at
+/// most.
+async fn until(mut done: impl FnMut() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(5), "waited too long");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// A call cancelled while it waited for its deployment's one slot was never
+// made, and billed nothing; one cancelled once made, its request sent and its
+// answer not yet come, may have been billed up to what it was admitted.
+#[tokio::test]
+async fn a_cancelled_call_is_billed_by_whether_it_was_made() {
+    let lab = Lab::new();
+    let quiet = serve(|_, _| Reply::Stall(Vec::new())).await;
+    lab.declare(&[("quiet", &quiet, 90, "slots = 1\n")]);
+    let rt = lab.runtime();
+    let holding = rt.create_session("hold the slot").await.unwrap();
+    let waiting = rt.create_session("wait for it").await.unwrap();
+    let (hold, wait) = (Cancellation::new(), Cancellation::new());
+    let started = |session| {
+        lab.events(session)
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::InferenceInvocationStarted(_)))
+    };
+    let ended = |session| {
+        lab.events(session)
+            .iter()
+            .any(|e| matches!(e.payload, DomainEvent::TurnCompleted(_)))
+    };
+    let (held, waited, ()) = tokio::join!(
+        rt.prompt(holding, "go", hold.clone()),
+        async {
+            until(|| quiet.bodies().len() == 1).await;
+            rt.prompt(waiting, "go", wait.clone()).await
+        },
+        async {
+            until(|| quiet.bodies().len() == 1 && started(waiting)).await;
+            // Long enough to be waiting on the slot, which the first call holds.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait.cancel();
+            until(|| ended(waiting)).await;
+            hold.cancel();
+        },
+    );
+    assert_eq!(held.unwrap().outcome, LoopOutcome::Cancelled);
+    assert_eq!(waited.unwrap().outcome, LoopOutcome::Cancelled);
+    assert_eq!(quiet.bodies().len(), 1, "the waiting call was never made");
+    let billing = |session| {
+        lab.invocations(session)
+            .iter()
+            .map(|i| (i.status, i.billing))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        billing(holding),
+        [(
+            InvocationStatus::Cancelled,
+            Some(oath_core::inference::Billing::AtMost)
+        )]
+    );
+    assert_eq!(
+        billing(waiting),
+        [(
+            InvocationStatus::Cancelled,
+            Some(oath_core::inference::Billing::NotSent)
+        )]
     );
 }
 

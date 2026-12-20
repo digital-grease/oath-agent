@@ -68,6 +68,7 @@ const OPERATIONAL: &[(i64, &str, &str)] = &[
     (47, "reasoning_carried", "31e365d88593ee02d28a1ed6dedd8ca59b78c787ed360737bac12c45ac5cbe3e"),
     (48, "turn_allocations", "f7e18a094dd1a6eef30d6d08e830444324f36d108067b824a3fbba5a8db6bc29"),
     (49, "verification_evidence", "2311e300ea193b10d70e3802e389fc61cfb727dca99043b16ada9a0fd42b5d0a"),
+    (50, "invocation_billing", "1a4dbbd9c8e014ca95dd55103c350cf2096678f1f13ab55a29904e193550b83d"),
 ];
 
 /// The evaluation store's migrations: version, name, checksum.

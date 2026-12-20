@@ -1532,3 +1532,64 @@ async fn a_turn_past_its_tool_call_limit_that_waits_resumes_to_its_last_call() {
         "the resumed turn's last call is told the limit is reached"
     );
 }
+
+// A turn that waits after a call whose answer was lost, charged the most it was
+// admitted, resumes still charged it: the call after the wait is admitted what
+// the turn's limit has left after that charge, not what it would have left had
+// the lost call cost nothing.
+#[tokio::test]
+async fn a_turn_resumed_after_a_lost_answer_is_still_charged_what_that_call_was_admitted() {
+    let lab = Lab::new();
+    // The scripted model's whole output, and a hundred tokens more.
+    let limits = oath_runtime::TurnLimits {
+        resources: oath_core::budget::ResourceLimits {
+            max_output_tokens: Some(8_192 + 100),
+            ..oath_core::budget::ResourceLimits::default()
+        },
+        ..oath_runtime::TurnLimits::default()
+    };
+    let lost = serde_json::json!({
+        "kind": "FAIL", "class": "NETWORK",
+        "message": "the response could not be read", "billed": "UNKNOWN"
+    });
+    let first = lab.host_within(
+        &[lost, ask("Which branch?", &["main", "dev"])],
+        Some(limits),
+    );
+    let session_id = first.create_session("look after the server").await.unwrap();
+    let waited = first
+        .prompt(session_id, "open the pull request", Cancellation::new())
+        .await
+        .unwrap();
+    let question_id = waited.waiting_on_question.expect("it waits on a question");
+    first.shutdown().await;
+    drop(first);
+
+    let restarted = lab.host_within(&[text("opened it on dev")], Some(limits));
+    restarted
+        .answer_question(lab.person(session_id), question_id, "dev")
+        .unwrap();
+    let resumed = restarted
+        .resume(session_id, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(resumed.turn_id, waited.turn_id);
+    let admitted: Vec<u64> = lab
+        .events(session_id)
+        .iter()
+        .filter_map(|e| match &e.payload {
+            DomainEvent::InferenceInvocationStarted(s) => s.admitted.map(|a| a.output_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(admitted.len(), 3, "{admitted:?}");
+    assert_eq!(
+        admitted[0], 8_192,
+        "the lost call, admitted all it could produce"
+    );
+    assert!(admitted[1] <= 100, "{admitted:?}: what the charge left");
+    assert!(
+        admitted[2] <= 100,
+        "{admitted:?}: the resumed turn still counts the lost call"
+    );
+}

@@ -32,8 +32,8 @@ use oath_core::ids::{
     RouteDecisionId,
 };
 use oath_core::inference::{
-    FallbackStep, FinishReason, InferenceIntent, InferenceInvocation, InferenceRequirements,
-    InvocationStatus, RetryReason, Usage, WorkloadClass,
+    Billing, FallbackStep, FinishReason, InferenceIntent, InferenceInvocation,
+    InferenceRequirements, InvocationStatus, RetryReason, Usage, WorkloadClass,
 };
 use oath_core::memory::{CurationAction, MemoryProposal};
 use oath_core::time::Clock;
@@ -524,6 +524,23 @@ impl ModelCurator {
                 retry.map_or(oath_core::inference::first_attempt(), |(_, _, index)| index);
             let retry_of_invocation_id = retry.map(|(id, _, _)| id);
             let retry_reason = retry.map(|(_, reason, _)| reason);
+            // With the cloud denied, the call connects only on this host's
+            // network, as an agent's does. A model that reasons is told none at
+            // the `OFF` a curator asks for.
+            let request =
+                InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort)
+                    .within_this_network(!permissions.cloud)
+                    .reasoning_by_default(adapter.constraints().reasons());
+            let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
+            // The most the call may cost, recorded as it starts, as an
+            // agent's call's is.
+            let admitted = oath_core::inference::AdmittedSpend::at(
+                estimated_input,
+                request
+                    .max_output_tokens
+                    .unwrap_or(adapter.constraints().output_limit),
+                entry.deployment.pricing.as_ref(),
+            );
             last = Some(
                 self.record(
                     origin,
@@ -536,6 +553,7 @@ impl ModelCurator {
                             attempt_index,
                             retry_of_invocation_id,
                             retry_reason,
+                            admitted: Some(admitted),
                         },
                     ),
                     last,
@@ -560,20 +578,14 @@ impl ModelCurator {
                             retry_reason,
                             error_class: None,
                             reasoning_carried: None,
+                            admitted: Some(admitted),
+                            billing: None,
                         },
                     ))],
                 )
                 .map_err(failed)?,
             );
 
-            // With the cloud denied, the call connects only on this host's
-            // network, as an agent's does. A model that reasons is told none at
-            // the `OFF` a curator asks for.
-            let request =
-                InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort)
-                    .within_this_network(!permissions.cloud)
-                    .reasoning_by_default(adapter.constraints().reasons());
-            let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
             // How long it took is timed from the slot's grant, as an agent's
             // call is.
             let mut began = None;
@@ -661,6 +673,7 @@ impl ModelCurator {
                         priced(result.usage, pricing.as_ref()),
                         result.finish_reason,
                         None,
+                        Billing::Reported,
                         last,
                     )
                     .map_err(failed)?;
@@ -684,6 +697,7 @@ impl ModelCurator {
                             FinishReason::Refusal
                         },
                         None,
+                        Billing::Reported,
                         last,
                     )
                     .map_err(failed)?;
@@ -713,6 +727,12 @@ impl ModelCurator {
                     ),
                     FinishReason::Error,
                     Some(RetryReason::from(error.class)),
+                    // A call timed out waiting for a slot was never made.
+                    if began.is_none() {
+                        Billing::NotSent
+                    } else {
+                        error.billed.into()
+                    },
                     last,
                 )
                 .map_err(failed)?,
@@ -768,6 +788,7 @@ impl ModelCurator {
         usage: Usage,
         finish_reason: FinishReason,
         error_class: Option<RetryReason>,
+        billing: Billing,
         caused_by: Option<EventId>,
     ) -> RuntimeResult<EventId> {
         self.record(
@@ -782,6 +803,7 @@ impl ModelCurator {
                     error_class,
                     // The curator's calls keep no reasoning, so carry none.
                     reasoning_carried: None,
+                    billing: Some(billing),
                 },
             ),
             caused_by,
@@ -793,6 +815,7 @@ impl ModelCurator {
                 structured_output_mechanism: None,
                 error_class,
                 reasoning_carried: None,
+                billing: Some(billing),
             }],
         )
     }

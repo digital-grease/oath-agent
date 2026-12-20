@@ -251,6 +251,7 @@ impl Lab {
                                 attempt_index: 1,
                                 retry_of_invocation_id: None,
                                 retry_reason: None,
+                                admitted: None,
                             },
                         ),
                     )
@@ -1111,10 +1112,12 @@ fn a_question_is_left_while_its_turn_waits_and_withdrawn_when_its_turn_was_inter
     assert_eq!(withdrawn.causation_id, Some(interrupted.id));
 }
 
-// An invocation its host stopped is `UNKNOWN`, and charges nothing, since what
-// it used is not known.
-#[test]
-fn an_invocation_its_host_stopped_is_unknown_and_charges_nothing() {
+/// An invocation left in flight in a running turn, `admitted` what its start
+/// says, ended by the next host's start: what it was billed, and the output
+/// tokens its turn's spend counts after the call ended over before.
+fn stopped_in_flight(
+    admitted: Option<oath_core::inference::AdmittedSpend>,
+) -> (Option<oath_core::inference::Billing>, u64) {
     let lab = Lab::new();
     let session = lab.session();
     let turn = lab.running_turn(&session);
@@ -1134,6 +1137,8 @@ fn an_invocation_its_host_stopped_is_unknown_and_charges_nothing() {
     invocation.status = InvocationStatus::Started;
     invocation.completed_at = None;
     invocation.finish_reason = None;
+    invocation.admitted = admitted;
+    invocation.billing = None;
     lab.writer
         .commit(
             NewEvent::builder(
@@ -1147,6 +1152,7 @@ fn an_invocation_its_host_stopped_is_unknown_and_charges_nothing() {
                         attempt_index: 1,
                         retry_of_invocation_id: None,
                         retry_reason: None,
+                        admitted,
                     },
                 ),
             )
@@ -1162,6 +1168,15 @@ fn an_invocation_its_host_stopped_is_unknown_and_charges_nothing() {
         )
         .unwrap();
 
+    let spent = || {
+        oath_runtime::agents::spend_of(
+            lab.events(&EventQuery::for_session(session.id))
+                .iter()
+                .filter(|e| e.turn_id == Some(turn)),
+        )
+        .output_tokens
+    };
+    let before = spent();
     let (_, recovered) = lab.start(HostKind::Embedded);
 
     let ended = inference::get_invocation(&lab.db.reader().unwrap(), invocation.id)
@@ -1195,6 +1210,45 @@ fn an_invocation_its_host_stopped_is_unknown_and_charges_nothing() {
         "recorded under the call's own turn"
     );
     assert_eq!(completion.causation_id, Some(lab.recovery_started()[0]));
+    match &completion.payload {
+        DomainEvent::InferenceInvocationCompleted(done) => {
+            assert_eq!(
+                done.billing, ended.billing,
+                "the event says as the row does"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    (ended.billing, spent() - before)
+}
+
+// An invocation its host stopped is `UNKNOWN`, its usage not known, and, since
+// it may have been billed while in flight, billed at most what its start
+// recorded it was admitted, which its turn's spend counts.
+#[test]
+fn an_invocation_its_host_stopped_is_unknown_and_billed_at_most_what_it_was_admitted() {
+    let admitted = oath_core::inference::AdmittedSpend {
+        input_tokens: 2_000,
+        output_tokens: 1_000,
+        cost_micros: Some(21_000),
+    };
+    assert_eq!(
+        stopped_in_flight(Some(admitted)),
+        (Some(oath_core::inference::Billing::AtMost), 1_000),
+        "its turn's spend counts what it was admitted"
+    );
+}
+
+// An invocation its host stopped whose start recorded nothing of what it was
+// admitted, one started before admission was recorded, charges nothing, since
+// nothing says what it could have cost.
+#[test]
+fn an_invocation_its_host_stopped_with_no_admission_recorded_charges_nothing() {
+    assert_eq!(
+        stopped_in_flight(None),
+        (None, 0),
+        "its turn's spend counts nothing of it"
+    );
 }
 
 // Interrupting a turn does not end its task, which continues in a new turn;

@@ -69,9 +69,9 @@ use oath_core::ids::{
     RouteDecisionId, TurnId,
 };
 use oath_core::inference::{
-    FallbackStep, InferenceIntent, InferenceInvocation, InferenceRequirements, InvocationStatus,
-    OutputRejectionReason, RetryReason, StructuredOutputMechanism, Usage, WorkloadClass,
-    first_attempt,
+    Billing, FallbackStep, InferenceIntent, InferenceInvocation, InferenceRequirements,
+    InvocationStatus, OutputRejectionReason, RetryReason, StructuredOutputMechanism, Usage,
+    WorkloadClass, first_attempt,
 };
 use oath_core::operation::{Operation, OperationStatus};
 use oath_core::session::{LoopOutcome, Turn, TurnStatus};
@@ -2811,6 +2811,15 @@ impl TurnRunner<'_> {
                 request.max_output_tokens =
                     Some(request.max_output_tokens.map_or(most, |m| m.min(most)));
             }
+            // The most the call may cost, recorded as it starts: what the
+            // turn charges for it where what it was billed is not known.
+            let admitted = oath_core::inference::AdmittedSpend::at(
+                estimated_input,
+                request
+                    .max_output_tokens
+                    .unwrap_or(adapter.constraints().output_limit),
+                pricing_now.as_ref(),
+            );
             progress.last_event = self
                 .commit(
                     NewEvent::builder(
@@ -2824,6 +2833,7 @@ impl TurnRunner<'_> {
                                 attempt_index,
                                 retry_of_invocation_id,
                                 retry_reason,
+                                admitted: Some(admitted),
                             },
                         ),
                     )
@@ -2867,6 +2877,8 @@ impl TurnRunner<'_> {
                             // Known only once the answer is in: set by
                             // `close_invocation`.
                             reasoning_carried: None,
+                            admitted: Some(admitted),
+                            billing: None,
                         },
                     ))],
                 )?
@@ -2898,12 +2910,13 @@ impl TurnRunner<'_> {
 
             if self.cancellation.is_cancelled() {
                 let _ = adapter.cancel(invocation_id).await;
+                // Cancelled before the call was made: nothing was sent.
                 self.close_invocation(
                     handle,
                     turn_id,
                     progress,
                     invocation_id,
-                    InvocationCompletion::cancelled(),
+                    InvocationCompletion::cancelled(Billing::NotSent),
                 )?;
                 return Ok(LoopOutcome::Cancelled);
             }
@@ -2977,12 +2990,21 @@ impl TurnRunner<'_> {
                 self.router
                     .health()
                     .release_trial(route.selected_deployment_id);
+                // Cancelled in flight, once its slots were granted and the call
+                // made: its request may have been sent, and billed, up to what
+                // it was admitted. Cancelled while it waited for a slot, it was
+                // never made. The turn ends here, so the record says which, for
+                // whatever counts the turn's spend.
                 self.close_invocation(
                     handle,
                     turn_id,
                     progress,
                     invocation_id,
-                    InvocationCompletion::cancelled(),
+                    InvocationCompletion::cancelled(if began.is_some() {
+                        Billing::AtMost
+                    } else {
+                        Billing::NotSent
+                    }),
                 )?;
                 return Ok(LoopOutcome::Cancelled);
             };
@@ -3012,21 +3034,29 @@ impl TurnRunner<'_> {
                 self.router
                     .health()
                     .release_trial(route.selected_deployment_id);
-                if let Ok(result) = &answered {
-                    budget
-                        .record_usage(&result.usage)
-                        .map_err(StopReason::Budget)?;
-                }
+                // Closed before anything is charged, so a charge that stops
+                // the turn never leaves the call open for recovery to end.
                 self.close_invocation(
                     handle,
                     turn_id,
                     progress,
                     invocation_id,
                     InvocationCompletion::cancelled_after(
-                        answered.as_ref().map_or(Usage::default(), |r| r.usage),
+                        answered.as_ref().map_or_else(
+                            |error| error.usage.as_deref().copied().unwrap_or_default(),
+                            |r| r.usage,
+                        ),
+                        answered
+                            .as_ref()
+                            .map_or_else(|error| error.billed.into(), |_| Billing::Reported),
                     )
                     .carrying(answered.as_ref().ok().and_then(carried_counts)),
                 )?;
+                if let Ok(result) = &answered {
+                    budget
+                        .record_usage(&result.usage)
+                        .map_err(StopReason::Budget)?;
+                }
                 return Ok(LoopOutcome::Cancelled);
             }
             let result = match answered {
@@ -3073,17 +3103,30 @@ impl TurnRunner<'_> {
                         &error,
                     );
                     // A refused answer the provider billed is still accounted
-                    // for, on the record and against the budget.
+                    // for, on the record and against the budget; and a call
+                    // that may have been billed more than it reported, its
+                    // answer lost, is charged the most it was admitted.
                     let spent = error.usage.as_deref().cloned();
+                    let billing = Billing::from(error.billed);
                     self.close_invocation(
                         handle,
                         turn_id,
                         progress,
                         invocation_id,
-                        InvocationCompletion::failed_after(spent, RetryReason::from(error.class)),
+                        InvocationCompletion::failed_after(
+                            spent,
+                            RetryReason::from(error.class),
+                            billing,
+                        ),
                     )?;
-                    if let Some(spent) = &spent {
-                        budget.record_usage(spent).map_err(StopReason::Budget)?;
+                    if spent.is_some() || billing == Billing::AtMost {
+                        budget
+                            .record_usage(&oath_core::inference::charged(
+                                &spent.unwrap_or_default(),
+                                Some(billing),
+                                Some(&admitted),
+                            ))
+                            .map_err(stopped)?;
                     }
                     // A provider that reports an overflow the estimate did not
                     // predict corrects the route's estimate by what it counted,
@@ -3563,10 +3606,12 @@ impl TurnRunner<'_> {
             oath_core::text::reveal(&entry.deployment.name)
         );
         tracing::warn!(deployment = %entry.deployment.name, declared, served, "{said}");
+        // The answer arrived whole, so its usage is what it was billed.
         Err(
             oath_inference::ProviderError::new(oath_inference::ErrorClass::ContextOverflow, said)
                 .with_usage(result.usage)
-                .with_reached(result.reached),
+                .with_reached(result.reached)
+                .reported(),
         )
     }
 
@@ -6091,6 +6136,7 @@ impl TurnRunner<'_> {
             structured_output_mechanism,
             error_class,
             reasoning_carried,
+            billing,
         } = completion;
         progress.last_event = self
             .commit(
@@ -6111,6 +6157,7 @@ impl TurnRunner<'_> {
                             structured_output_mechanism,
                             error_class,
                             reasoning_carried,
+                            billing: Some(billing),
                         },
                     ),
                 )
@@ -6128,6 +6175,7 @@ impl TurnRunner<'_> {
                     structured_output_mechanism,
                     error_class,
                     reasoning_carried,
+                    billing: Some(billing),
                 }],
             )?
             .id;
@@ -7548,6 +7596,8 @@ struct InvocationCompletion {
     /// How much of the turn's reasoning state the call carried, and how
     /// much its provider set aside, where an answer says.
     reasoning_carried: Option<oath_core::inference::ReasoningCarriedCounts>,
+    /// What is known of what the call was billed.
+    billing: Billing,
 }
 
 impl InvocationCompletion {
@@ -7559,6 +7609,7 @@ impl InvocationCompletion {
             structured_output_mechanism: None,
             error_class: None,
             reasoning_carried: None,
+            billing: Billing::Reported,
         }
     }
 
@@ -7590,12 +7641,14 @@ impl InvocationCompletion {
         }
     }
 
-    /// Cancelled before the provider answered.
+    /// Cancelled before the provider answered, billed as `billing` says:
+    /// nothing where its request was never sent, at most what it was
+    /// admitted where it was in flight.
     ///
     /// No usage and no finish reason: provider abstraction partial output is
     /// not treated as final, and reporting usage for a response nobody received
     /// would be worse than reporting none.
-    const fn cancelled() -> Self {
+    const fn cancelled(billing: Billing) -> Self {
         Self {
             status: InvocationStatus::Cancelled,
             usage: Usage {
@@ -7612,12 +7665,13 @@ impl InvocationCompletion {
             structured_output_mechanism: None,
             error_class: None,
             reasoning_carried: None,
+            billing,
         }
     }
 
-    /// Cancelled after the provider answered: the answer is not final, but
-    /// what it cost is real.
-    const fn cancelled_after(usage: Usage) -> Self {
+    /// Cancelled after the provider answered or failed: the answer is not
+    /// final, but what it cost is real, billed as `billing` says.
+    const fn cancelled_after(usage: Usage, billing: Billing) -> Self {
         Self {
             status: InvocationStatus::Cancelled,
             usage,
@@ -7625,14 +7679,16 @@ impl InvocationCompletion {
             structured_output_mechanism: None,
             error_class: None,
             reasoning_carried: None,
+            billing,
         }
     }
 
     /// The provider failed with `class`, having billed `usage` if it
-    /// reported any.
-    fn failed_after(usage: Option<Usage>, class: RetryReason) -> Self {
+    /// reported any, and perhaps more where `billing` says so.
+    fn failed_after(usage: Option<Usage>, class: RetryReason, billing: Billing) -> Self {
         let failed = Self {
             error_class: Some(class),
+            billing,
             ..Self::failed()
         };
         match usage {
@@ -7659,6 +7715,7 @@ impl InvocationCompletion {
             structured_output_mechanism: None,
             error_class: None,
             reasoning_carried: None,
+            billing: Billing::Reported,
         }
     }
 }

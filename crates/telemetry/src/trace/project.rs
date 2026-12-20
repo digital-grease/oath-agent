@@ -1173,6 +1173,7 @@ mod tests {
                         attempt_index: 1,
                         retry_of_invocation_id: None,
                         retry_reason: None,
+                        admitted: None,
                     }),
                 ),
                 envelope(
@@ -1187,6 +1188,7 @@ mod tests {
                         structured_output_mechanism: None,
                         error_class: None,
                         reasoning_carried: carried,
+                        billing: None,
                     }),
                 ),
             ]

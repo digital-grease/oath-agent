@@ -531,9 +531,9 @@ impl Lab {
     }
 
     /// The most this lab's runs and its judge can have spent, in micro-units,
-    /// for keeping a ceiling: a call that reported no cost is counted at the
-    /// most its turn admitted it to cost, and `None` is returned when nothing
-    /// bounds one.
+    /// for keeping a ceiling: a call that may have been billed more than it
+    /// reported is counted at the most it was admitted, and `None` is returned
+    /// when nothing bounds one.
     ///
     /// # Errors
     ///

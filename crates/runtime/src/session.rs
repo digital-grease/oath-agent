@@ -6271,6 +6271,8 @@ impl InProcessSessionRuntime {
         // Which of the turn's model calls asked each question to its
         // person, counted alike: its answer is sent with that call.
         let mut question_asked_by = std::collections::HashMap::new();
+        // What each of the turn's calls was admitted, by its start.
+        let mut admitted = std::collections::HashMap::new();
         // The turn's operations running as each call is requested: a call
         // requested while one runs is its code's, an execution's or a skill
         // runner's, never the model's, whose calls run one at a time, and
@@ -6551,16 +6553,29 @@ impl InProcessSessionRuntime {
                             .unwrap_or(u32::MAX),
                     );
                 }
-                E::InferenceInvocationStarted(_) => history.spend.model_calls += 1,
+                E::InferenceInvocationStarted(started) => {
+                    history.spend.model_calls += 1;
+                    if let Some(bound) = started.admitted {
+                        admitted.insert(started.invocation_id, bound);
+                    }
+                }
                 E::InferenceInvocationCompleted(completed) => {
                     // Its images went with that call, and no later one.
                     for observation in &mut history.observations {
                         observation.image = None;
                     }
+                    // As the turn's budget charged it: the most it was
+                    // admitted, where it may have been billed more than it
+                    // reported.
+                    let charged = oath_core::inference::charged(
+                        &completed.usage,
+                        completed.billing,
+                        admitted.get(&completed.invocation_id),
+                    );
                     // Every token sent.
-                    history.spend.input_tokens += completed.usage.sent_input_tokens();
-                    history.spend.output_tokens += completed.usage.output_tokens;
-                    history.spend.cost_micros += completed.usage.cost_micros.unwrap_or(0);
+                    history.spend.input_tokens += charged.sent_input_tokens();
+                    history.spend.output_tokens += charged.output_tokens;
+                    history.spend.cost_micros += charged.cost_micros.unwrap_or(0);
                 }
                 E::TaskDeliverableProduced(_) => history.delivered = true,
                 _ => {}

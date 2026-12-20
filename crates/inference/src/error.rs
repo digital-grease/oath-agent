@@ -421,6 +421,18 @@ pub enum Billed {
     Unknown,
 }
 
+impl From<Billed> for oath_core::inference::Billing {
+    /// What a failed call's record says of its billing: an unknown billing
+    /// is billed at most what the call was admitted.
+    fn from(billed: Billed) -> Self {
+        match billed {
+            Billed::Reported => Self::Reported,
+            Billed::NotSent => Self::NotSent,
+            Billed::Unknown => Self::AtMost,
+        }
+    }
+}
+
 /// Which of a stream's two bounds it passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

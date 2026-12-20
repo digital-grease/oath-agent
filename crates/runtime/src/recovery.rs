@@ -837,12 +837,18 @@ impl HostRecovery {
         Ok(())
     }
 
-    /// Step 10: end every invocation still `STARTED` `UNKNOWN`, charging
-    /// nothing, since what it used is not known (rule). Whatever was waiting
-    /// for it asks again, as a new invocation.
+    /// Step 10: end every invocation still `STARTED` `UNKNOWN`. Whatever was
+    /// waiting for it asks again, as a new invocation. A call in flight when
+    /// its host stopped may have been billed, so one whose start recorded what
+    /// it was admitted is billed at most that, which the turn resumed counts;
+    /// one started before admission was recorded charges nothing, as before,
+    /// since nothing says what it could have cost.
     fn end_invocations(&mut self) -> RuntimeResult<()> {
         let events = SqliteEventStore::from_writer(&self.writer);
         for invocation in inference_repo::list_started_invocations(&self.db.reader()?)? {
+            let billing = invocation
+                .admitted
+                .map(|_| oath_core::inference::Billing::AtMost);
             let started = events
                 .read(&EventQuery::for_stream(StreamRef::inference(invocation.id)).limit(1))?
                 .into_iter()
@@ -871,6 +877,7 @@ impl HostRecovery {
                     error_class: None,
                     // No answer, so nothing says what it carried.
                     reasoning_carried: None,
+                    billing,
                 }),
             );
             if let Some(started) = &started {
@@ -889,6 +896,7 @@ impl HostRecovery {
                     structured_output_mechanism: None,
                     error_class: None,
                     reasoning_carried: None,
+                    billing,
                 }],
             )?;
             self.counts.invocations_unknown += 1;

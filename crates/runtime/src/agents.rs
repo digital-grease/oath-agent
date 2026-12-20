@@ -1761,7 +1761,8 @@ pub fn root_running_ms<'a>(
 
 /// What the root turn `turn` spent, its children's charges with it: what a
 /// continuation of it is carved from. A call its host's death left `UNKNOWN`
-/// counts as a call, and its unreported tokens are not charged.
+/// counts as a call, charged the most it was admitted where its start
+/// recorded that, and nothing of its unreported tokens where it did not.
 ///
 /// # Errors
 ///
@@ -1958,9 +1959,12 @@ fn carve(
     Ok(limits)
 }
 
-/// What `events` spent, counted from the ledger.
+/// What `events` spent, counted from the ledger: each call as its turn's
+/// budget charged it, the most it was admitted where it may have been billed
+/// more than it reported.
 pub fn spend_of<'a>(events: impl Iterator<Item = &'a EventEnvelope>) -> TurnSpend {
     let mut spend = TurnSpend::default();
+    let mut admitted = std::collections::HashMap::new();
     for event in events {
         match &event.payload {
             DomainEvent::ToolCallRequested(_) => spend.tool_calls += 1,
@@ -1968,18 +1972,26 @@ pub fn spend_of<'a>(events: impl Iterator<Item = &'a EventEnvelope>) -> TurnSpen
             DomainEvent::OperationStarted(started) if is_external_send(started) => {
                 spend.external_calls += 1;
             }
-            DomainEvent::InferenceInvocationStarted(_) => spend.model_calls += 1,
+            DomainEvent::InferenceInvocationStarted(started) => {
+                spend.model_calls += 1;
+                if let Some(bound) = started.admitted {
+                    admitted.insert(started.invocation_id, bound);
+                }
+            }
             DomainEvent::InferenceInvocationCompleted(completed) => {
+                let charged = oath_core::inference::charged(
+                    &completed.usage,
+                    completed.billing,
+                    admitted.get(&completed.invocation_id),
+                );
                 // Every token sent.
                 spend.input_tokens = spend
                     .input_tokens
-                    .saturating_add(completed.usage.sent_input_tokens());
-                spend.output_tokens = spend
-                    .output_tokens
-                    .saturating_add(completed.usage.output_tokens);
+                    .saturating_add(charged.sent_input_tokens());
+                spend.output_tokens = spend.output_tokens.saturating_add(charged.output_tokens);
                 spend.cost_micros = spend
                     .cost_micros
-                    .saturating_add(completed.usage.cost_micros.unwrap_or(0));
+                    .saturating_add(charged.cost_micros.unwrap_or(0));
             }
             _ => {}
         }
@@ -3531,6 +3543,94 @@ pub(crate) fn resolves_in_ledger(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What a turn or a child spent, counted from the ledger, counts each call
+    // as its turn's budget charged it: one billed at most what it was admitted
+    // at that, the larger of it and its usage; one billed as reported, never
+    // sent, or recorded before billing was, at its usage alone.
+    #[test]
+    fn a_ledgers_spend_counts_a_lost_call_at_what_it_was_admitted() {
+        use oath_core::event::{InferenceInvocationCompleted, InferenceInvocationStarted};
+        use oath_core::ids::{EventId, InvocationId};
+        use oath_core::inference::{AdmittedSpend, Billing, FinishReason, Usage};
+        let world = oath_core::testing::DeterministicWorld::new(7);
+        let envelope = |seq: u64, payload: DomainEvent| EventEnvelope {
+            id: world.next_id::<EventId>(),
+            global_seq: oath_core::event::GlobalSeq::new(seq),
+            stream: oath_core::event::StreamRef::session(world.next_id()),
+            stream_seq: oath_core::event::StreamSeq::new(seq),
+            event_type: payload.event_type(),
+            schema_version: oath_core::event::SchemaVersion::new(1),
+            occurred_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            recorded_at: oath_core::time::Timestamp::UNIX_EPOCH,
+            principal_id: None,
+            session_id: None,
+            turn_id: None,
+            task_id: None,
+            agent_id: None,
+            workspace_id: None,
+            causation_id: None,
+            correlation_id: None,
+            payload,
+            artifact_refs: Vec::new(),
+            sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+        };
+        let admitted = AdmittedSpend {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cost_micros: Some(9_000),
+        };
+        let told = Usage {
+            input_tokens: 300,
+            output_tokens: 20,
+            cost_micros: Some(1_200),
+            provider_reported: true,
+            ..Usage::default()
+        };
+        let mut events = Vec::new();
+        for (seq, billing) in [
+            Some(Billing::AtMost),
+            Some(Billing::Reported),
+            Some(Billing::NotSent),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let invocation_id: InvocationId = world.next_id();
+            let seq = 2 * u64::try_from(seq).unwrap();
+            events.push(envelope(
+                seq + 1,
+                DomainEvent::InferenceInvocationStarted(InferenceInvocationStarted {
+                    invocation_id,
+                    route_decision_id: world.next_id(),
+                    context_manifest_id: world.next_id(),
+                    attempt_index: 1,
+                    retry_of_invocation_id: None,
+                    retry_reason: None,
+                    admitted: Some(admitted),
+                }),
+            ));
+            events.push(envelope(
+                seq + 2,
+                DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
+                    invocation_id,
+                    finish_reason: FinishReason::Error,
+                    usage: told,
+                    structured_output_mechanism: None,
+                    error_class: None,
+                    reasoning_carried: None,
+                    billing,
+                }),
+            ));
+        }
+        let spent = spend_of(events.iter());
+        assert_eq!(spent.model_calls, 4);
+        // The lost call at its bound, and three at what they reported.
+        assert_eq!(spent.input_tokens, 1_000 + 3 * 300);
+        assert_eq!(spent.output_tokens, 500 + 3 * 20);
+        assert_eq!(spent.cost_micros, 9_000 + 3 * 1_200);
+    }
 
     // The schema a verifier delivers against and the domain's record of its
     // verdict say the same: every value the schema offers is one the record
