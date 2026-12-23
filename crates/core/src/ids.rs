@@ -108,13 +108,27 @@ impl IdSource for SeededIds {
         let n = self
             .counter
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut bytes = [0u8; 16];
-        bytes[..8].copy_from_slice(&n.wrapping_add(1).to_be_bytes());
-        bytes[8..].copy_from_slice(&self.seed.to_be_bytes());
-        bytes[6] = (bytes[6] & 0x0f) | 0x70;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        Uuid::from_bytes(bytes)
+        seeded_uuid(self.seed, n.wrapping_add(1))
     }
+}
+
+/// The `n`th identifier of a seeded source: a well-formed version-7 UUID that
+/// sorts as `n` does, its last eight bytes the seed's.
+///
+/// `n` fills the 48 bits a version-7 UUID keeps for its time and the 12 bits
+/// after its version, the version taking the four bits between them, so no two
+/// values of `n` below 2^60 make one identifier. Below 4,096 the layout is the
+/// one these sources always had; before it skipped the version's bits, the
+/// version overwrote the counter's bits 12 to 15, and the 4,097th identifier
+/// repeated the first.
+pub(crate) fn seeded_uuid(seed: u64, n: u64) -> Uuid {
+    let spread = ((n >> 12) << 16) | (n & 0x0fff);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&spread.to_be_bytes());
+    bytes[8..].copy_from_slice(&seed.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 pub(crate) fn parse_prefixed(prefix: &'static str, s: &str) -> Result<Uuid, IdParseError> {
@@ -587,6 +601,47 @@ impl WrittenId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A seeded source's identifiers stay distinct and sort as they were minted
+    // past the 4,096th, where the version's four bits once overwrote the
+    // counter's and the 4,097th repeated the first; the first 4,095 are laid
+    // out as before, so what a seeded run recorded reads back the same; a
+    // source started past another's mints none of its identifiers; and a
+    // deterministic world mints a seeded source's sequence.
+    #[test]
+    fn a_seeded_sources_identifiers_stay_distinct_and_ordered_past_its_4096th() {
+        let ids = SeededIds::new(7);
+        let minted: Vec<Uuid> = (0..20_000).map(|_| ids.next_uuid()).collect();
+        assert!(minted.windows(2).all(|w| w[0] < w[1]), "ordered as minted");
+        assert!(
+            minted
+                .iter()
+                .all(|id| id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122)
+        );
+        for (i, id) in minted.iter().take(4_095).enumerate() {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            bytes[8..].copy_from_slice(&7u64.to_be_bytes());
+            bytes[6] = (bytes[6] & 0x0f) | 0x70;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            assert_eq!(
+                *id,
+                Uuid::from_bytes(bytes),
+                "identifier {} as before",
+                i + 1
+            );
+        }
+        let later = SeededIds::starting_at(7, 20_000);
+        let next: Vec<Uuid> = (0..5_000).map(|_| later.next_uuid()).collect();
+        assert!(next[0] > minted[minted.len() - 1]);
+        let all: std::collections::BTreeSet<Uuid> = minted.iter().chain(&next).copied().collect();
+        assert_eq!(all.len(), 25_000);
+
+        let world = crate::testing::DeterministicWorld::new(7);
+        for id in minted.iter().take(5_000) {
+            assert_eq!(world.next_id::<SessionId>().as_uuid(), *id);
+        }
+    }
 
     // A short id is the UUID's last eight digits, the random ones, and six or
     // more trailing digits name an identifier, with or without its prefix;

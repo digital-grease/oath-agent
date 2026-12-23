@@ -7,8 +7,6 @@
 //! This module is compiled unconditionally because no crate in this workspace is
 //! published; nothing here should be used on a live path.
 
-use uuid::Uuid;
-
 use crate::ids::TypedId;
 use crate::time::{FixedClock, Timestamp};
 
@@ -50,15 +48,9 @@ impl DeterministicWorld {
     pub fn next_id<T: TypedId>(&self) -> T {
         let n = self.counter.get();
         self.counter.set(n + 1);
-        // Lay the counter out in the high bits so the ordering matches v7's,
-        // and stamp the version/variant nibbles so the value is a well-formed
-        // version-7 UUID.
-        let mut bytes = [0u8; 16];
-        bytes[..8].copy_from_slice(&(n.wrapping_add(1)).to_be_bytes());
-        bytes[8..].copy_from_slice(&self.seed.to_be_bytes());
-        bytes[6] = (bytes[6] & 0x0f) | 0x70;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        T::from_uuid(Uuid::from_bytes(bytes))
+        // The counter in the high bits, so the ordering matches v7's, laid out
+        // as a seeded source lays it.
+        T::from_uuid(crate::ids::seeded_uuid(self.seed, n.wrapping_add(1)))
     }
 
     /// Rewind the world so a test can replay from the start.
