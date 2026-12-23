@@ -72,7 +72,7 @@
 //! [`RESTART_TO_APPLY`]. Its log, at [`config::log_path`], is `oath daemon
 //! run`'s, opened before anything else it does.
 //!
-//! Its tenth's second half (10b) runs the person's notifier, `[notify] command`,
+//! It runs the person's notifier, `[notify] command`,
 //! while serving ([`Daemon::notify_with`]): once per question raised and once
 //! per root turn's end, with the fixed environment ([`environment::fixed`]) and
 //! none of the variables kept for credential bindings; the snapshot's usage says

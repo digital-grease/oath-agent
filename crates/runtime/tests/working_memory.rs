@@ -317,7 +317,7 @@ async fn a_note_is_held_apart_and_shown_to_its_agent_in_a_later_process_at_the_l
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].0.content, words);
     assert_eq!(items[0].1, *artifact_id);
-    // Item 16: the item is caused by the event its operation was authorized
+    // The item is caused by the event its operation was authorized
     // under, which is how a host that stopped before the call's outcome was
     // recorded finds that it was made.
     let events = lab.events();

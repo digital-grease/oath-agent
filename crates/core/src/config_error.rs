@@ -52,9 +52,9 @@ pub const MAX_KEY_CHARS: usize = 64;
 /// **Provisional**, bound on a policy file's path: for the absolute path, which
 /// every file of the system's and the person's own directories is shown as
 /// whole; a project's deep folder is shortened as it was, so a repository's
-/// file still cannot fill a terminal with its path. **Judgment**: where the two
-/// memos meet, the later one's whole path for the person's own files, and the
-/// earlier one's bound where a repository chose the path.
+/// file still cannot fill a terminal with its path. The two rules meet so: the
+/// whole path for the system's and the person's own files, and the bound where
+/// a repository chose the path.
 pub const MAX_SHOWN_PATH_CHARS: usize = 80;
 
 /// The longest reason a refusal gives, in characters, past which it is cut.

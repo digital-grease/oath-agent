@@ -22,8 +22,7 @@ class ApprovalRequired(OathError):
     host with no person to ask, an evaluation lab's, or from an executable
     skill's runner. Everywhere else a call that needs an approval asks the
     person and waits for the answer inside its execution, and raises
-    `CapabilityDenied` if they deny it
-(item 3)."""
+    `CapabilityDenied` if they deny it."""
 
     kind = "approval_required"
 

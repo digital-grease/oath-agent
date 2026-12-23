@@ -36,9 +36,8 @@ pub enum ProtocolErrorCode {
     /// Ordinary capability information, not a defect: the protocol declares its
     /// whole command vocabulary and a build serves the part of it that exists.
     // Kept out of the generated schema, which clients read: the vocabulary is
-    // `crate::command::Method`, fixed at so the wire names are stable, and most
-    // of it is answered with this until the milestone that implements each
-    // lands.
+    // `crate::command::Method`, fixed so the wire names are stable, and a
+    // method this build does not serve is answered with this.
     NotImplemented,
 }
 
@@ -64,7 +63,7 @@ impl ProtocolError {
         }
     }
 
-    /// A `NOT_IMPLEMENTED` error naming the milestone that will implement it.
+    /// A `NOT_IMPLEMENTED` error for `method`, saying when it arrives.
     #[must_use]
     pub fn not_implemented(method: &str, milestone: &str) -> Self {
         Self::new(

@@ -5,7 +5,7 @@
     mine = await task.current()
     await mine.update(unresolved=["whether add is tested"])
 
-Python holds no authoritative state (invariant 2): what `current` returns is a
+Python holds no authoritative state: what `current` returns is a
 copy, and changing it changes nothing until `update` commits a validated
 change, which the model's next context then shows.
 """

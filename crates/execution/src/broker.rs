@@ -124,7 +124,7 @@ pub use oath_core::capability::DenialReason;
 /// Four outcomes, not two with the other two folded into a refusal. They are
 /// outcomes rather than reasons: a `Denied` carries a [`DenialReason`], while
 /// `ApprovalRequired` and `Unsupported` are answers in their own right and
-/// deliberately have no reason to carry. This is the split draws between a
+/// deliberately have no reason to carry. This is the split between a
 /// status and an outcome, one layer down, and it lets a caller route "ask a
 /// person" without pattern-matching a refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +144,7 @@ pub enum AuthorizationDecision {
     ApprovalRequired,
     /// This build cannot enforce the capability on this platform at all.
     ///
-    /// Invariant 8: an unsupported platform capability must not become
+    /// An unsupported platform capability must not become
     /// implicitly allowed. Distinct from a grant whose quantitative bound this
     /// build cannot account for, which is a refusal with a reason
     /// ([`DenialReason::UnenforceableConstraint`]).
@@ -306,10 +306,9 @@ mod tests {
 
     #[test]
     fn an_answer_that_is_not_yes_is_not_automatically_a_refusal() {
-        // Four outcomes. `ApprovalRequired` is the one that was folded into
-        // `DenialReason` before the pre-Milestone-3 reconciliation, and folding
-        // it back would turn "ask the user" into "no" for every caller that
-        // only checks whether it got a `Denied`.
+        // Four outcomes. `ApprovalRequired` is the one most easily folded into
+        // `DenialReason`, and folding it in would turn "ask the user" into
+        // "no" for every caller that only checks whether it got a `Denied`.
         assert!(!AuthorizationDecision::ApprovalRequired.is_allowed());
         assert!(!AuthorizationDecision::Unsupported.is_allowed());
         assert!(!matches!(
@@ -324,7 +323,7 @@ mod tests {
 
     #[test]
     fn an_unenforceable_bound_is_a_refusal_not_an_unsupported_platform() {
-        // Invariant 8 is about a capability this build cannot enforce at all. A
+        // `Unsupported` is for a capability this build cannot enforce at all. A
         // grant whose ceiling needs bookkeeping that has not landed is a
         // different fact, and it stays a denial with a reason: if it answered
         // `Unsupported`, a platform-capability check could be satisfied by a

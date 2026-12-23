@@ -1143,8 +1143,8 @@ fn a_backup_takes_the_restore_store_with_the_store_or_leaves_both_out_together()
     let kept = ["events", "sessions", "workspaces", "turns"].map(|t| count(&backup, t));
     assert!(RESTORE_TABLES.iter().any(|t| count(&backup, t) > 0));
 
-    // An unsettled restore in the copy, `OPEN` or `ROLLING_BACK` (the
-    // milestone's): left out, it could be settled by no one, its staging
+    // An unsettled restore in the copy, `OPEN` or `ROLLING_BACK`, is
+    // refused: left out, it could be settled by no one, its staging
     // directories named nowhere.
     backup.pragma_update(None, "foreign_keys", "OFF").unwrap();
     for (status, reason) in [("OPEN", None), ("ROLLING_BACK", Some("a path changed"))] {

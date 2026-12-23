@@ -316,7 +316,7 @@ impl ExtensionHost {
     }
 
     /// Authorize an invocation of the selected export `local_name` with
-    /// `arguments`, checked against its input schema first (invariant 6).
+    /// `arguments`, checked against its input schema first.
     ///
     /// # Errors
     ///

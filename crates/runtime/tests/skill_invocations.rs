@@ -411,7 +411,7 @@ async fn an_export_is_found_selected_and_invoked_with_what_its_invocation_holds(
     assert_eq!(record.dispatched_at, None, "a read is never marked");
 }
 
-// Roadmap acceptance criterion: an executable skill cannot exceed its caller's
+// An executable skill cannot exceed its caller's
 // grant, nor its own ceiling. A write the ceiling allows succeeds only when the
 // caller holds it; a write the caller holds is refused when the ceiling does
 // not allow it.
@@ -614,7 +614,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-// Invariant 6: arguments are checked against the export's input schema before
+// Arguments are checked against the export's input schema before
 // anything runs, a result against its output schema after, and a failure is
 // typed, its traceback stored as an artifact and never shown.
 #[tokio::test(flavor = "multi_thread")]
@@ -768,7 +768,7 @@ async fn a_kernel_reaches_an_export_through_its_proxy_and_the_same_manager() {
     );
 }
 
-// Invariant 11: an implementer is handed an export, and invokes it under a
+// An implementer is handed an export, and invokes it under a
 // grant over that export alone; the invocation holds no more than the child
 // does, so it is shown none of the person's folder, which the child's own
 // grants, over its view, never cover. An explorer is never handed an export.

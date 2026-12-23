@@ -278,7 +278,7 @@ fn answer(text: &str) -> Value {
     })
 }
 
-// Invariant 13: a person adds a folder's package at their terminal, and the
+// A person adds a folder's package at their terminal, and the
 // kernel of a session working there, on a command-line host, imports it.
 // Nothing else installs one: the repository's own `requirements.txt` and
 // `pyproject.toml` naming another are never read; the agent's code, running

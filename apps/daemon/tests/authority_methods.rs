@@ -136,8 +136,8 @@ fn code(error: ClientError) -> ProtocolErrorCode {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_approval_answered_over_the_socket_records_who_answered() {
-    // Roadmap: "an approval answered over the protocol records who answered
-    // it". The answerer is the principal the socket identified, and the request
+    // An approval answered over the protocol records who answered it. The
+    // answerer is the principal the socket identified, and the request
     // carries no field that could say otherwise.
     let harness = Harness::start().await;
     let (client, _events) = harness.client().await;
@@ -891,7 +891,7 @@ async fn prompt_to_read(client: &Client, session_id: SessionId) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_answered_while_no_daemon_ran_is_resumed_when_one_starts() {
-    // Sweep findings R1-3 and R5-6: an answer given while the daemon was down
+    // Before this was fixed, an answer given while the daemon was down
     // stranded the turn, because the daemon resumed only straight after an
     // answer it received.
     let harness = Harness::start_with(&read_then_answer()).await;
@@ -984,8 +984,8 @@ async fn session_resume_is_served_and_refused_while_a_question_is_pending() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_a_waiting_session_over_the_socket_withdraws_its_question() {
-    // (owner, 2026-10-01), sweep findings R3-3 and R5-5: a cancel reached
-    // nothing, and a later answer resumed the cancelled work.
+    // Before this was fixed, a cancel reached nothing, and a later answer
+    // resumed the cancelled work.
     let harness = Harness::start_with(&read_then_answer()).await;
     std::fs::write(harness.workspace().join("notes.txt"), "hello\n").unwrap();
     let (client, _events) = harness.client().await;

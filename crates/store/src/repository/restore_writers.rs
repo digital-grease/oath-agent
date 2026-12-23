@@ -33,7 +33,7 @@
 //! started and never marked are not enough: the span closes by a scan after the turn's end, so a
 //! person who saves a file the agent just patched does so inside the span, and their content is not
 //! the mark's. Such a path falls through to the session's publish, its processes, or `NONE`, and is
-//! left and listed unless named. **Judgment**, each failing toward leaving a path as it is: a person's
+//! left and listed unless named. Three rules, each failing toward leaving a path as it is: a person's
 //! publish in the span wins over the session's own mark, since a mark written after it would otherwise
 //! put back, unnamed, the content the person published over; a session deleted in the span names every
 //! path, since its marks went with it; and another session's kernel, and a writable process of no
@@ -515,7 +515,7 @@ fn activity(connection: &Connection, span: &Span) -> StoreResult<Activity> {
         .optional()?
         .is_some();
 
-    // Each directory mode the quarantine gave back in the span (M17).
+    // Each directory mode the quarantine gave back in the span.
     let mut quarantine = connection.prepare(
         "SELECT payload FROM events WHERE type = 'workspace.protected_path.attempted'
            AND global_seq > ?1 AND global_seq <= ?2",

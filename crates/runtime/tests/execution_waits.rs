@@ -1,4 +1,4 @@
-//! Waiting inside an execution ('s), in a real kernel in a real sandbox: a call
+//! Waiting inside an execution, in a real kernel in a real sandbox: a call
 //! from Python that needs its person's approval asks and waits for the answer
 //! inside its execution, the time waited not counted against the execution's
 //! timeout, one question at a time; a denial raises; an execution that ends
@@ -563,7 +563,7 @@ fn a_process_wait_from_python_waits_inside_its_execution() {
     );
 }
 
-// ("Other waits"), invariant 8: a join from Python waits inside its execution
+// A join from Python waits inside its execution
 // while the child it names runs, as a child runs while its parent waits, and
 // answers with its result; the turn never waits, and the loop's own join at its
 // end has nothing left to wait for. A group's block, left normally, joins its
@@ -905,7 +905,7 @@ fn a_join_from_code_in_a_woken_turn_counts_the_paused_children_against_its_slots
         .expect("the join counted its paused children");
 }
 
-// 's "As built": the deepest path the suite has, the join above, runs within
+// The deepest path the suite has, the join above, runs within
 // half the stack a host gives every thread of its async runtime
 // (`HOST_THREAD_STACK_BYTES`), so a host keeps at least that margin on it. A
 // change that grows it past half overflows here, and is the one to box a future
@@ -917,7 +917,7 @@ fn the_deepest_path_runs_within_half_the_stack_a_hosts_threads_are_given() {
     assert_eq!(
         half,
         4 << 20,
-        "provisional, the fifth unit's: 8 MiB a thread"
+        "provisional: the host gives each thread 8 MiB"
     );
     std::thread::Builder::new()
         .name("half-the-host-stack".to_owned())
@@ -1028,7 +1028,7 @@ async fn pending_question(lab: &Lab, session_id: SessionId) -> ApprovalRequestId
     }
 }
 
-// 's adversarial suite, ("Ending first"): a person restarts the kernel while a call
+// A person restarts the kernel while a call
 // from its code waits for their answer. The question is withdrawn and the call ends
 // `CANCELLED`, never authorized; the execution ends `UNKNOWN`, its turn told the
 // person restarted the kernel; the kernel ends `REQUESTED`, naming who asked; and the
@@ -1236,8 +1236,7 @@ fn a_restart_while_code_joins_a_child_mid_turn_still_saves_the_namespace() {
     );
 }
 
-// 's adversarial suite, ("A method is a direct tool"), ("Not offered"),
-// invariant 7: while a call from code waits for its person, a thread of the
+// While a call from code waits for its person, a thread of the
 // same code writes frames straight to the channel's descriptor, naming the
 // execution running, that would answer its own question (`approvals.resolve`,
 // `approval.resolve`), ask the person itself (`person.ask`), or reach
@@ -1332,7 +1331,7 @@ print('said=' + json.dumps(said, sort_keys=True))
     assert_eq!(minted_by_answers(&lab), 0, "nothing minted");
 }
 
-// 's adversarial suite: a question withdrawn while its answer comes in, in each
+// A question withdrawn while its answer comes in, in each
 // of the two orders the store can put them. Withdrawn first, by someone else,
 // the person's "allow" that follows is refused, mints nothing, and the call is
 // refused `CapabilityDenied`, never run. Answered first, the withdrawal that

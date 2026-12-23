@@ -6,7 +6,7 @@
 //! did; a secret's other name never stored; the host's temporary names
 //! never hiding a file; an unchanged file never read again; what Git
 //! ignores kept within the set bounds, judged by the enclosing repository, by a
-//! nested one's own rules in a folder in none **[Q3]**, and never stored
+//! nested one's own rules in a folder in none, and never stored
 //! unjudged; the person's `include` and `exclude`; each bound; and the folder's
 //! locks. Swaps at an exact moment, and counts at a failpoint, are in
 //! `handle_races`.
@@ -515,7 +515,7 @@ fn a_folder_within_a_repository_is_judged_by_the_enclosing_repositorys_rules() {
     assert!(kept(&scan, "build/out.o"), "within its bound, kept whole");
 }
 
-// **[Q3]**: a folder in no repository keeps everything within its bounds,
+// A folder in no repository keeps everything within its bounds,
 // however a repository would ignore it; the person's `exclude` narrows it; what
 // did not fit the folder's bound is named with the directory holding it; and a
 // repository nested in it is judged by its own rules from its own top.
@@ -1189,9 +1189,9 @@ fn launch_in(lab: &Lab, script: &str) {
     assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
 }
 
-// **[Q3]**, and the defect the milestone's found: a sandbox launched in a
-// folder with no repository leaves an empty `.git` (and `.oath`) there as its
-// mount point, which Git ignores when it looks for a repository. The scan's
+// A sandbox launched in a folder with no repository leaves an empty `.git`
+// (and `.oath`) there as its mount point, which Git ignores when it looks
+// for a repository. The scan's
 // look agrees: the folder is still in no repository, scanned whole, every
 // untracked path kept, nothing `IGNORE_UNANSWERED`.
 #[test]
@@ -1220,7 +1220,7 @@ fn a_folder_a_sandbox_ran_in_is_still_in_no_repository() {
     assert_eq!(scan.ignore, IgnoreJudgment::NoRepository);
 }
 
-// **[Q3]**: an empty `.git` and an invalid one (a `.git` file naming nothing, a
+// An empty `.git` and an invalid one (a `.git` file naming nothing, a
 // `.git` directory missing what makes one) each leave the folder in no
 // repository, kept whole, and a repository nested in a folder in none is judged
 // by its own rules only where its `.git` makes it one; a valid `.git` makes the

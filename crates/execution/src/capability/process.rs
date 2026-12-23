@@ -14,7 +14,7 @@
 //!
 //! A host that cannot build the sandbox runs nothing. The refusal is recorded
 //! as `sandbox.denied` and returned as [`CapabilityError::SandboxDenied`];
-//! there is no unconfined fallback (invariant 7).
+//! there is no unconfined fallback.
 //!
 //! # A process's own grants and secret references
 //!

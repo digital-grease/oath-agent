@@ -10,11 +10,11 @@
 //! ([`oath_core::session::Priced::and`]). The context's fill is the last
 //! turn's end's, its colour changing at [`FILL_WARN`] and [`FILL_ALARM`].
 //!
-//! **What the running turn names.** The design has the bar name the outstanding
-//! call's deployment; no frame names one, since a client is shown a
+//! **What the running turn names.** The bar would name the outstanding call's
+//! deployment, but no frame names one, since a client is shown a
 //! deployment's configured model and never its identity, so the bar names the
-//! route the snapshot gave, its model, until the next snapshot (**Judgment**,
-//! 10b: the reading that adds nothing to the wire for a layout).
+//! route the snapshot gave, its model, until the next snapshot: a choice that
+//! adds nothing to the wire for a layout.
 
 use oath_core::session::Priced;
 use oath_protocol::dto::SessionSnapshot;

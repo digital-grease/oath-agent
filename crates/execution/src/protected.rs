@@ -163,7 +163,7 @@ const OWNER_READ_SEARCH: u32 = 0o500;
 /// ([`ProtectedPathKind::EditorConfiguration`]): each a name one component of a
 /// path is matched against, in any case and in its 8.3 short form, as a `.git`
 /// is. `.vscode`, `.zed` and `.idea` are named; `.devcontainer` and
-/// `*.code-workspace` are a **judgment** open to correction, since each runs on
+/// `*.code-workspace` are a choice open to correction, since each runs on
 /// the host from the same act of opening the folder (a `devcontainer.json`'s
 /// `initializeCommand`, a workspace file's tasks).
 pub const EDITOR_CONFIGURATIONS: &[&str] = &[
@@ -1610,7 +1610,7 @@ impl<'a> Walk<'a> {
         let judged = config.and_then(|config| {
             let stat = rustix::fs::fstat(&config).ok()?;
             if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-                // A FIFO or a socket: a channel, the fourth unit's.
+                // A FIFO or a socket: a channel, masked as one.
                 return Some((identity(&stat), 1, GitConfig::Clean));
             }
             let mut bytes = Vec::new();
@@ -2215,7 +2215,7 @@ fn renamed_in_place(leaf: &OsStr, process_id: ProcessId, walk: u32) -> Option<Os
 /// read-only mount's walk finds nothing protected from writing, and enters what
 /// a writable one would bind.
 ///
-/// Since the milestone's it finds too, whatever the mount, every socket and
+/// It also finds, whatever the mount, every socket and
 /// FIFO it lists, and git's own sockets in each `.git` and each directory git
 /// takes as a repository, which it does not enter, returned apart with whether
 /// a spec can name each; and an editor's settings under a writable mount, found
@@ -2431,8 +2431,7 @@ pub struct ProtectedLaunch {
 }
 
 /// One path a launch masks, relative to the workspace's root, and how: a secret
-/// path's, and since the milestone's a socket's or a FIFO's, found by the same
-/// walk.
+/// path's, a socket's or a FIFO's, found by the same walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mask {
     /// Where, relative to the workspace's root.

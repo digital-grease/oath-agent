@@ -1,5 +1,4 @@
-//! `oath doctor` through the installed executable
-//! (items 9 and 20).
+//! `oath doctor` through the installed executable.
 //!
 //! A store a session left behind cleanly has no defect. A store whose host
 //! stopped mid-turn has defects, each named with what recovery would do;
@@ -284,7 +283,7 @@ fn a_store_a_session_left_cleanly_has_no_defect() {
     assert_eq!(report["defects"], 0, "{report}");
 }
 
-// Item 9: a stopped host's leavings are defects, each with what recovery would
+// A stopped host's leavings are defects, each with what recovery would
 // do; `doctor` records nothing; `--repair` runs the ordinary recovery, and what
 // nobody can know stays, listed. Doctor says, for information, that the running
 // kernel offers no Landlock restriction on connecting to a named socket exactly

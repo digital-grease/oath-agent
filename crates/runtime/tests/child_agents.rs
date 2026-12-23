@@ -673,8 +673,8 @@ impl Lab {
     }
 }
 
-// 's adversarial suite, ("Children"), invariant 8: a child's `artifact.view` is
-// decided by the `artifact.read` its parent delegated it, never by its parent's own.
+// A child's `artifact.view` is decided by the `artifact.read` its parent
+// delegated it, never by its parent's own.
 // A child delegated without it is refused the view of an image of its session, as a
 // denial, and shown nothing; a child delegated it views the same image, its next
 // model call alone carrying it. A defect it would catch: the view decided as the

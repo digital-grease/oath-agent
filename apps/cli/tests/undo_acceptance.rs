@@ -1,5 +1,5 @@
 //! The undo acceptance through the installed executable and the clients a
-//! person uses (on 2026-11-01 and 2026-11-04).
+//! person uses.
 //!
 //! Each test is a person's story of undo where they meet it: at their
 //! terminal, through the daemon's socket, or in an editor through the

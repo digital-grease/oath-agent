@@ -5,8 +5,7 @@
 //!
 //! The variants here are catalog from event model, which owns the single event catalog. The
 //! `#[serde(rename)]` on each variant is the durable identifier written to the ledger; the Rust
-//! variant name is a display form that maps to it (`adr/ -durable-event-identifiers.md`). Security,
-//! workspace, and memory events expand afterward, with the milestones that own them.
+//! variant name is a display form that maps to it.
 //!
 //! # Serialization
 //!
@@ -744,7 +743,7 @@ pub struct IntegrationCatalogUpdated {
 impl IntegrationCatalogUpdated {
     /// The most tools `changed` names.
     ///
-    /// **Provisional** ('s note): a tool's remote name is a server's, at most
+    /// **Provisional**: a tool's remote name is a server's, at most
     /// the 64 characters its local name allows and so at most 256 bytes, and
     /// the event writer refuses a payload past 64 KiB, which would refuse the
     /// listing itself. 64 names are at most 16 KiB, a quarter of the bound, and
@@ -1062,8 +1061,8 @@ pub struct SessionArchived {
     /// The restore whose archive this is, which ends what the session held
     /// and learns nothing, its owed consolidation ending at that restore's
     /// checkpoint cut. Additive and absent when absent, so an archive recorded
-    /// before reads back byte for byte; written by a restore's archive since
-    /// the milestone's.
+    /// before this field existed reads back byte for byte; written by a
+    /// restore's archive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_id: Option<crate::ids::RestoreId>,
 }
@@ -1281,7 +1280,8 @@ pub struct InferenceInvocationCompleted {
     /// The class a `FAILED` invocation ended with, as its record's
     /// `error_class` holds it, so a client can tell a retried call by its class
     /// rather than see several completions. Additive, and absent for an
-    /// invocation that did not fail and on every one written (10b).
+    /// invocation that did not fail and on every one written before the field
+    /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_class: Option<crate::inference::RetryReason>,
     /// How much of its turn's reasoning state the invocation carried, and
@@ -1431,7 +1431,7 @@ impl DispatchedFile {
     /// target, a mark written or a file no one path names, and otherwise when
     /// its target is `path`.
     ///
-    /// **Judgment** (widened): the two are compared component by component as
+    /// The two are compared component by component as
     /// [`names_may_coincide`] compares them, since on a folder whose filesystem
     /// folds case, ignores a name's trailing dots or keeps short names the
     /// target the capability resolved is spelled as the patch named it, not as
@@ -1453,8 +1453,8 @@ impl DispatchedFile {
 }
 
 /// Whether `written` and `named`, one path component each, may name one
-/// entry of a folder on some filesystem a folder may sit on ('s judgment,
-/// widened), failing toward yes:
+/// entry of a folder on some filesystem a folder may sit on, failing toward
+/// yes:
 ///
 /// - equal once each is lowercased and stripped of trailing dots and
 ///   spaces, which vfat and exfat ignore in a name;
@@ -1564,15 +1564,15 @@ pub struct AssistantMessageCompleted {
     pub content: ContentRef,
     /// Whether the provider cut the answer off at its output limit, so its
     /// text is kept as said and marked, and none of its tool calls ran.
-    /// Additive and absent when false, as it is on every message written and on
-    /// every message until the milestone's reads the finish.
+    /// Additive and absent when false, as it is on every message recorded
+    /// before this field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_off: bool,
 }
 
 /// A continuation cycle ended.
 ///
-/// Carries both axes (`adr/ -loop-termination-outcome.md`): the status is which
+/// Carries both axes: the status is which
 /// lifecycle state the turn reached, the outcome is why the loop stopped. A
 /// turn stopped by a resource ceiling and a turn that simply failed share the
 /// first and differ in the second, which is what keeps them distinguishable in
@@ -1590,12 +1590,12 @@ pub struct TurnCompleted {
     /// Why it ended, in the person's words, the attempts a failure in the
     /// provider made, and for a turn its host's stop or death interrupted
     /// that host's last sign of life. Additive and absent for a turn that
-    /// completed, as on every turn written and on every turn until the
-    /// milestone's writes it.
+    /// completed, as on every turn recorded before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ending: Option<crate::session::TurnEnding>,
-    /// What it used, summed over its invocations. Additive and absent on every
-    /// turn until the milestone's (10b) computes it.
+    /// What it used, summed over its invocations. Additive and absent on a
+    /// turn recorded before this field existed, or whose usage could not be
+    /// read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::session::TurnUsage>,
 }
@@ -1618,9 +1618,9 @@ impl TurnCompleted {
     /// outcome other than `FAILED`, a host's last sign of life for one not
     /// `INTERRUPTED`, or an ending or a usage that does not hold.
     ///
-    /// **Judgment**: a refusal and every stopped outcome may say why in words;
-    /// only a turn that completed or completed its task has nothing to explain,
-    /// "absent for a turn that completed" says.
+    /// A refusal and every stopped outcome may say why in words; only a turn
+    /// that completed or completed its task has nothing to explain, so its
+    /// ending is absent.
     ///
     /// # Errors
     ///
@@ -1663,10 +1663,9 @@ impl TurnCompleted {
 
 // ── Authority ─────────────────────────────────────────────────
 //
-// Seven of the security rows gave identifiers to in the second round of the
-// pre-Milestone-3 reconciliation: the ones whose state they describe is written
-// in the same commit. The broker's two decision events, `capability.denied` and
-// `capability.approval_required`, arrive with the broker that emits them.
+// The security events whose state they describe is written in the same
+// commit, and the broker's two decision events, `capability.denied` and
+// `capability.approval_required`.
 //
 // Each payload spells its fields out rather than embedding the domain record.
 // An embedded record would make every later change to `CapabilityGrant` or
@@ -1776,8 +1775,7 @@ pub struct CapabilityGrantExpired {
     pub grant_id: GrantId,
 }
 
-/// A grant's bound ended, and the grant sweep marked it `INVALID`
-/// (item 4).
+/// A grant's bound ended, and the grant sweep marked it `INVALID`.
 ///
 /// A grant whose task has ended, whose operation is settled, or whose parent
 /// is no longer active. Persisted grants are not trusted merely because they
@@ -1825,9 +1823,9 @@ pub struct CapabilityGrantReleased {
 pub struct RecoveryStarted {
     /// The last sign of life of the host whose death this recovery settles:
     /// the later of the heartbeat its `host.lock` record held and the latest
-    /// event before this one. Additive and absent on every recovery written,
-    /// and on every one until the milestone's, so a recovery written before
-    /// reads back with its own bytes.
+    /// event before this one. Additive: absent where no turn was left running,
+    /// and on every recovery written before this field existed, which reads
+    /// back with its own bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_host_last_alive_at: Option<Timestamp>,
 }
@@ -2586,7 +2584,7 @@ pub struct InferenceOutputRejected {
 
 // ── Workspaces and change sets ───────────────────────────────
 //
-// Rows, on 2026-09-30. One event per act. A change set's files and a journal's
+// One event per act. A change set's files and a journal's
 // backups are rows of their own tables, inserted in the same commit, rather
 // than payload: a change set can touch more files than an event may be large.
 
@@ -3250,7 +3248,7 @@ pub struct TaskTainted {
 /// task held. Names the task, the interrupted turn, why it was held, how
 /// long its host was down where that was measured, and how many of its
 /// latest turns were interrupted in a row. Exposed to clients, a person's to
-/// see on their session. Payload only until the milestone's.
+/// see on their session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TaskContinuationHeld {
@@ -3311,7 +3309,7 @@ pub struct WorkspaceInstructionAccepted {
 
 /// A project instruction file was read changed while an agent of this host
 /// could have written it, and is not followed until a person accepts its
-/// digest (item 12).
+/// digest.
 ///
 /// On the folder's root workspace's stream, as an acceptance is, and
 /// attributed to no one: the host read it. Inserts or updates the
@@ -3417,9 +3415,8 @@ pub struct AcceptedTool {
 ///
 /// On the integration's extension's stream, attributed to the person.
 /// Withheld from clients, as signing in is: the person who accepted is told by
-/// the command that did it. Emitted since the milestone's by a person's
-/// acceptance, committed with the mutation that accepts each tool only at the
-/// digest listed now.
+/// the command that did it. Emitted by a person's acceptance, committed with
+/// the mutation that accepts each tool only at the digest listed now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct IntegrationToolsAccepted {
@@ -3459,7 +3456,7 @@ impl IntegrationToolsAccepted {
 /// withdrew, never an account. Withheld from clients, as signing in is: the
 /// person is told by the command that signed in, and at the shell and the
 /// editor by the next question about one of the integration's calls. Emitted
-/// since the milestone's, which compares accounts.
+/// by a sign-in, which compares its account with the last one recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct IntegrationAccountChanged {
@@ -3480,8 +3477,7 @@ pub struct IntegrationAccountChanged {
 /// scan's, before the span's first operation starts. Names identities and
 /// counts, never a path's content or digest. Exposed to clients, so a person is
 /// told as the turn begins when a restore point is partial, holds nothing, or
-/// leaves a large ignored directory out. Payload only until the milestone's
-/// takes restore points.
+/// leaves a large ignored directory out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct RestorePointTaken {
@@ -3515,7 +3511,7 @@ pub struct RestorePointTaken {
 ///
 /// On the session's stream, committed with the closing scan and the
 /// restore point's change list. Exposed to clients, so a client says how many
-/// files a span changed. Payload only until the milestone's.
+/// files a span changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct RestorePointClosed {
@@ -3539,7 +3535,7 @@ pub struct RestorePointClosed {
 /// [`Self::POINTS_NAMED`] of the restore points it undoes, `points` counting
 /// them all, since the journal holds every one. Exposed to clients with a body
 /// naming identities and counts, never the plan's digest or its artifact.
-/// Emitted since the milestone's, by a person's restore (`oath_runtime`'s
+/// Emitted by a person's restore (`oath_runtime`'s
 /// `InProcessSessionRuntime::restore`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -3620,8 +3616,8 @@ impl RestoreStarted {
 /// [`Self::INSTRUCTION_FILES_NAMED`] instruction files it wrote, each path
 /// kept as a protected path's listing keeps one, `instruction_files_written`
 /// counting them all. Exposed to clients, the one restore event whose body
-/// names an artifact, its difference. Emitted since the milestone's, by a
-/// redo's completion; an undo's, which commits its fork, from the ninth.
+/// names an artifact, its difference. Emitted by a restore's completion, a
+/// redo's or an undo's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct WorkspaceRestored {
@@ -3742,8 +3738,7 @@ impl RestoreRolledBack {
 /// On the `SYSTEM` stream with no principal, committed with the rows it
 /// marks `EXPIRED` and removes, its blobs unlinked after. Counts and bytes
 /// alone, never a folder, a path or a digest. Withheld from clients, as
-/// `artifact.collected` is: it describes the host. Payload only until the
-/// milestone's.
+/// `artifact.collected` is: it describes the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct RestorePointsExpired {
@@ -4606,7 +4601,7 @@ impl DomainEvent {
             }
             // A restore's plan and its difference, the two artifacts undo
             // stores, each named by its event and so kept by the reference
-            // walk (item 4).
+            // walk.
             Self::RestoreStarted(e) => return vec![e.plan_artifact_id],
             Self::WorkspaceRestored(e) => return e.diff_artifact_id.into_iter().collect(),
             _ => None,
@@ -6278,7 +6273,7 @@ mod tests {
         }
     }
 
-    // 's judgment: on a folder whose filesystem folds case or keeps 8.3 short
+    // On a folder whose filesystem folds case or keeps 8.3 short
     // names, the target is spelled as the patch named it, so it is compared
     // without regard to case and a short name stands for any; each counts more,
     // never less.
@@ -6390,7 +6385,7 @@ mod tests {
         // a runtime checkpoint and three person-question rows; namespace
         // discard and display rows; protected path, two egress rows and a
         // secret's reveal; kernel environment; sign-in and sign-out, a task's
-        // taint and an instruction file's acceptance, 's instruction file read
+        // taint and an instruction file's acceptance, an instruction file read
         // changed; held sign-in, its decline and the collection; tools accepted
         // and an account changed; restore point taken, closed and expired, and
         // a restore started, completed and rolled back; task held for its
@@ -6695,9 +6690,7 @@ mod tests {
                         // A runtime checkpoint is a durable object of the session's
                         // runtime, not a context checkpoint.
                         | "runtime"
-                        // The egress gateway's audit and a secret's reveal;
-                        // fixed `secret.*`'s identifier before it had a
-                        // milestone.
+                        // The egress gateway's audit and a secret's reveal.
                         | "egress"
                         | "secret"
                         // The collection at start of the artifacts nothing
@@ -7093,7 +7086,7 @@ mod tests {
     // written before reads back as it was and is written back without them; a
     // taint's event carries its record's fields.
     #[test]
-    fn milestone_19s_additions_are_additive_and_a_taint_carries_its_record() {
+    fn the_integration_fields_are_additive_and_a_taint_carries_its_record() {
         let turn = crate::ids::TurnId::generate();
         let older = serde_json::json!({"turn_id": turn, "approval_ids": []});
         let waiting: TurnWaiting = serde_json::from_value(older.clone()).unwrap();
@@ -7320,8 +7313,8 @@ mod tests {
 
     // A restore's record names the backup by its manifest's account alone, its
     // version a person's file's words kept short and free of control
-    // characters; a hold recorded before the milestone reads back with no
-    // backup's time.
+    // characters; a hold recorded before a hold named its backup reads back
+    // with no backup's time.
     #[test]
     fn a_restores_record_keeps_the_backups_version_bounded_and_a_hold_names_its_backup() {
         let taken = Timestamp::parse_rfc3339("2026-11-01T09:30:00Z").unwrap();

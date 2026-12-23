@@ -266,7 +266,7 @@ impl Asker {
 /// Where the person's configuration is, refused when it lies inside the
 /// current folder or a repository the folder is.
 ///
-/// **Judgment**: the current folder counts unless it is the home or holds it, a
+/// The current folder counts unless it is the home or holds it, a
 /// folder no session works, so `oath setup` run at the home writes
 /// `~/.config/oath`; a repository the folder is in counts wherever it is, the
 /// home among them.
@@ -800,7 +800,7 @@ fn compatible_endpoint() -> Option<(String, bool)> {
 /// refuses, naming them and the flag. None where none is kept or the person
 /// declines, and the flow asks for a key as setup does.
 ///
-/// **Judgment**: a key is offered only to a deployment of its own
+/// A key is offered only to a deployment of its own
 /// deployment's provider at the same address (scheme, host and port), so
 /// accepting the default never sends a key to a server it was not given
 /// for; `--credential` naming one elsewhere is refused for the same reason.

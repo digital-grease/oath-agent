@@ -266,7 +266,7 @@ async fn an_open_restore_point_closes_rightly_after_expiry() {
     assert_eq!(lab.writer_of(&closed, "notes.md"), Some(ChangeWriter::None));
 }
 
-// Item 4: expiry deletes no record an event names. After turns, an undo and
+// Expiry deletes no record an event names. After turns, an undo and
 // turns past what is kept, every restore point, scan and journal an event names
 // resolves to its row, and every artifact one names, a plan and a difference,
 // is there, though restore points and scans stand `EXPIRED`.

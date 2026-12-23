@@ -375,7 +375,7 @@ pub struct AnthropicDeployment {
 ///
 /// `Debug` is written by hand: it shows the deployment and nothing of the
 /// resolver, so no implementation of a credential source can leak material
-/// through a log line about the adapter (invariant 5).
+/// through a log line about the adapter.
 pub struct AnthropicAdapter {
     deployment: AnthropicDeployment,
     resolver: Arc<dyn CredentialResolver>,

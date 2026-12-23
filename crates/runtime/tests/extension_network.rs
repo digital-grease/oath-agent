@@ -1377,8 +1377,8 @@ async fn a_persons_disable_stops_a_running_server_and_revokes_its_own_grants() {
     rt.shutdown().await;
 }
 
-// Item 35 ("a disabled integration's servers are stopped at once, their grants
-// revoked first"): a person's disable that lands while a call's server is still
+// A disabled integration's servers are stopped at once, their grants revoked
+// first: a person's disable that lands while a call's server is still
 // starting, its `initialize` not yet answered, is not skipped. The starting
 // server is never kept: it is stopped, its own `network.connect`, `secrets.use`
 // and `secrets.reveal` grants revoked, and the call that needed it fails with
@@ -1870,9 +1870,9 @@ async fn a_skills_host_call_carrying_its_stand_in_or_revealed_value_is_refused_a
     assert_eq!(report["clean"], 1, "{report}");
 }
 
-// Item 35 (choice 12 for an `exec`): a running server whose own grant a person
-// revokes is not reached again under it: the next call stops it and starts it
-// again, asking again, its new process holding grants of its own.
+// A running server whose own grant a person revokes is not reached again
+// under it: the next call stops it and starts it again, asking again, its
+// new process holding grants of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_whose_own_grant_is_revoked_is_started_again_at_its_next_call_and_asked_again() {
     let lab = Lab::new(&[("net", NETWORKED)]);
@@ -1925,7 +1925,7 @@ async fn a_server_whose_own_grant_is_revoked_is_started_again_at_its_next_call_a
     rt.shutdown().await;
 }
 
-// Item 33: a change to the person's own server's declaration takes effect at
+// A change to the person's own server's declaration takes effect at
 // its next launch: the server running under the old declaration is not reached
 // under it again; the next call stops it and starts it under the new one, which
 // is asked for. The person's own file needs no enable, so nothing is disabled.

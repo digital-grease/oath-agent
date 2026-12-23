@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn text_and_tool_calls_can_arrive_together() {
-        // 20: "A single response may contain multiple compatible items."
+        // "A single response may contain multiple compatible items."
         let interpreted = interpret(&result(vec![
             InferenceOutputItem::AssistantText {
                 text: "let me look".into(),
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn several_tool_calls_keep_their_order() {
-        // 20: the runtime decides ordering, but it can only do that if the
+        // The runtime decides ordering, but it can only do that if the
         // model's order survives interpretation.
         let interpreted = interpret(&result(vec![
             InferenceOutputItem::ToolCall(call("inspect.file")),

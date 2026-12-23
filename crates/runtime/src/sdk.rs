@@ -14,7 +14,7 @@
 //! - [`result_authority`]: the evidence authority a call's result carries
 //!   back into the code, so an execution's observation carries the weakest
 //!   of them and Python cannot raise a third party's words into a direct
-//!   observation (invariant 10);
+//!   observation;
 //! - [`TaskView`]: what `oath.task.current()` returns, the one method with no
 //!   tool, a copy of what the turn's context already shows;
 //! - [`naming_operation`]: each result names the operation it was, so code
@@ -103,7 +103,7 @@ impl SdkMethod {
 ///
 /// `proc.wait` is `ProcessHandle.wait()`: a wait for a process that still
 /// runs, which holds a direct call's turn, waits inside its execution from
-/// code (item 2).
+/// code.
 pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("fs", "read", "inspect.file"),
     SdkMethod::tool("fs", "search", "inspect.search"),
@@ -466,7 +466,7 @@ pub fn naming_operation(
 /// What `oath.task.current()` returns: the agent's own task, its contract and
 /// its execution state as the turn holds them, version included. A copy of what
 /// the turn's context shows, so it asks no capability, and changing it changes
-/// nothing (invariant 2). What only the host keeps, the events behind the
+/// nothing. What only the host keeps, the events behind the
 /// state, its budget's identity and the context the contract offers, is not in
 /// it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -587,7 +587,7 @@ mod tests {
         );
     }
 
-    // Item 2: `ProcessHandle.wait()` is `process.wait`, which waits inside its
+    // `ProcessHandle.wait()` is `process.wait`, which waits inside its
     // execution.
     #[test]
     fn a_process_wait_is_the_process_wait_tool() {
@@ -724,7 +724,7 @@ mod tests {
         assert!(said.contains("EXTERNAL_SOURCE"), "{said}");
     }
 
-    // ('s judgment call 8): what the code's join read is named for the model,
+    // What the code's join read is named for the model,
     // each child's and remote task's ending and each message it showed the code
     // by its identity, with the sender's words cut to a bound, each once
     // however often the code joined.

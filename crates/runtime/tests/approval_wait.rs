@@ -1,10 +1,10 @@
 //! A call that needs an approval waits, and the turn resumes it.
 //!
-//! Roadmap criterion: "a call that needs approval waits without holding a model
-//! slot, and runs once approved, without the model asking again". A user rule
-//! requires approval to read a file; the scripted model asks once. The tests
-//! count what each side spent: one request for the call, and no model call
-//! while the turn waited.
+//! The call waits without holding a model slot, and runs once approved,
+//! without the model asking again. A user rule requires approval to read a
+//! file; the scripted model asks once. The tests count what each side
+//! spent: one request for the call, and no model call while the turn
+//! waited.
 
 use std::sync::Arc;
 
@@ -231,7 +231,6 @@ fn text(message: &str) -> serde_json::Value {
 
 #[test]
 fn a_held_call_waits_without_a_model_slot_and_runs_once_approved() {
-    // Roadmap, the milestone acceptance criterion.
     let lab = Lab::new();
     let runtime = lab.runtime(&[read_call(), text("it returns 42")]);
     let session_id = block_on(runtime.create_session("read the answer")).unwrap();
@@ -350,7 +349,7 @@ fn a_waiting_turn_resumes_after_the_host_restarts() {
 
 #[test]
 fn a_wait_is_not_an_ending_so_a_turn_completes_once() {
-    // (owner, 2026-10-01): a turn that stops to wait writes `turn.waiting`,
+    // A turn that stops to wait writes `turn.waiting`,
     // naming the question, and `turn.completed` is written once, when it ends.
     let lab = Lab::new();
     let runtime = lab.runtime(&[read_call(), text("42")]);
@@ -444,8 +443,8 @@ fn a_held_call_whose_task_ended_is_refused_rather_than_asked_again() {
 
 #[test]
 fn cancelling_a_waiting_session_ends_the_turn_and_withdraws_its_question() {
-    // (owner, 2026-10-01), sweep findings R5-5 and R3-3: a cancel reached
-    // nothing, and the next answer resumed the cancelled work.
+    // Before this was fixed, a cancel reached nothing, and the next answer
+    // resumed the cancelled work.
     let lab = Lab::new();
     let runtime = lab.runtime(&[read_call(), text("should never be said")]);
     let session_id = block_on(runtime.create_session("read")).unwrap();
@@ -552,7 +551,7 @@ fn a_hosts_stop_never_cancels_a_turn_and_one_about_to_wait_waits() {
 
 #[test]
 fn a_question_past_its_time_is_expired_and_the_call_refused() {
-    // (owner, 2026-10-01): a request is answerable for `APPROVAL_LIFETIME`;
+    // A request is answerable for `APPROVAL_LIFETIME`;
     // after it, an answer is refused, and the turn resumes with the call
     // refused rather than run.
     let lab = Lab::new();

@@ -814,7 +814,7 @@ fn during_a_model_call_the_invocation_is_unknown_and_billed_at_most_what_it_was_
     continues(&lab, session, turn.id);
 }
 
-// Item 3: a patch is settled from what its file holds. Its mark, committed
+// A patch is settled from what its file holds. Its mark, committed
 // before the host was killed, names the file its write reaches, its target; the
 // mark is committed while the handles of the path's one resolution are held,
 // and names the file that resolution reached.
@@ -961,7 +961,7 @@ fn last_standing(
         .map(|f| f.context_authority)
 }
 
-// Item 2: a person's refusal is committed with their answer, so a host killed
+// A person's refusal is committed with their answer, so a host killed
 // as the refused turn asks its model what next finds it at the next start. The
 // task continues, and its next call compiles the refusal at `USER_CONSTRAINT`.
 #[test]
@@ -1072,7 +1072,7 @@ fn a_patch_through_a_link_killed_after_its_write_holds_back_the_file_it_reached(
     }
 }
 
-// ── An external effect ('s first criterion) ────────────────
+// ── An external effect ──────────────────────────────────
 
 /// A session whose turn waits for the person to allow closing issue 7 on
 /// the tracker.
@@ -1617,7 +1617,7 @@ fn a_host_killed_while_a_call_waits_for_a_sign_in_keeps_the_wait_and_sends_it_on
 // running turn: a sign-in the person gives before any host starts is no one's
 // to wake, finds nothing to send and leaves nothing to decline; the next host
 // finds the execution `UNKNOWN`, as a lost kernel's is, and the call
-// `CANCELLED`, never authorized nor sent (invariant 12).
+// `CANCELLED`, never authorized nor sent.
 #[test]
 fn a_host_killed_while_a_call_from_python_waits_for_a_sign_in_leaves_it_cancelled_and_unsent() {
     let signing = Signing::start(|_| {});
@@ -1711,7 +1711,7 @@ for line in sys.stdin:
     sys.stdout.flush()
 "#;
 
-// Item 32: a local server that declares the network is granted it for each
+// A local server that declares the network is granted it for each
 // launch, the grants minted for the process its launch starts when the call
 // that starts it is authorized. A host killed then, before the call started and
 // so before the server was started under them, leaves grants no process will
@@ -1911,7 +1911,7 @@ fn killed_admitting_a_child_admits_nothing_and_cancels_the_delegation() {
     );
 }
 
-// 's fifth criterion: killed during a child's turn, the child is `LOST` and its
+// Killed during a child's turn, the child is `LOST` and its
 // delegation `COMPLETED`, which the registry and the operation agree on; the
 // parent, resumed, restarts it as a new task that continues the lost one, and
 // the restart finishes.
@@ -2019,7 +2019,7 @@ fn a_message_killed_at(failpoint: &'static str) -> (Lab, Operation, usize) {
     (lab, message, stored)
 }
 
-// Item 16: a message is settled from the message table: one killed before it
+// A message is settled from the message table: one killed before it
 // was committed is `CANCELLED` and absent, one killed after `COMPLETED` and
 // there.
 #[test]
@@ -2210,7 +2210,7 @@ fn notes(lab: &Lab) -> Option<String> {
     std::fs::read_to_string(lab.repo().join("notes.txt")).ok()
 }
 
-// 's fourth criterion: a host killed during a publish leaves its journal
+// A host killed during a publish leaves its journal
 // `OPEN`, which `doctor` reports before any recovery; the next host finishes
 // the publish, and its operation is `COMPLETED`, at each step.
 #[test]
@@ -3721,8 +3721,7 @@ fn a_redo_killed_before_its_archive_archives_the_fork() {
     }
 }
 
-// Fourth criterion: a catalog row whose content was removed is reported
-// missing.
+// A catalog row whose content was removed is reported missing.
 #[test]
 fn doctor_reports_an_artifact_whose_content_was_removed() {
     let lab = Lab::new();
@@ -3744,7 +3743,7 @@ fn doctor_reports_an_artifact_whose_content_was_removed() {
     );
 }
 
-// ── A remote agent (fourth criterion) ───────
+// ── A remote agent ──────────────────────────
 
 /// How the fake remote agent goes on once it has a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4025,7 +4024,7 @@ fn a_remote_send_killed_before_its_dispatch_left_nothing_and_was_not_taken() {
     assert!(agent.calls("SendMessage").is_empty(), "and never sent");
 }
 
-// Fourth criterion: dispatched and killed before the request left, a delegation
+// Dispatched and killed before the request left, a delegation
 // is `UNKNOWN`; the remote agent saw nothing, and is never sent it.
 #[test]
 fn a_remote_send_killed_after_its_dispatch_is_unknown_and_never_sent() {
@@ -4058,7 +4057,7 @@ fn a_remote_send_killed_after_its_dispatch_is_unknown_and_never_sent() {
     );
 }
 
-// Fourth criterion: killed after the remote agent took the task and before its
+// Killed after the remote agent took the task and before its
 // answer was recorded, the delegation is `UNKNOWN` and was sent exactly once,
 // before and after the task continues; the host never learned the remote
 // agent's task, so it follows nothing, and a person settles it, by the send's
@@ -4100,7 +4099,7 @@ fn a_remote_send_killed_after_the_agent_took_it_is_unknown_and_was_sent_once() {
     );
 }
 
-// Fourth criterion: a host killed while it followed a remote task the remote
+// A host killed while it followed a remote task the remote
 // agent took leaves its root waiting; the next host follows it again, never
 // sending it again, and what comes back is the remote agent's assertion, its
 // findings hypotheses, never fact.
@@ -4581,7 +4580,7 @@ fn an_add_killed_after_its_environment_is_in_place_records_nothing_and_the_next_
     );
 }
 
-// Item 7: a kernel's death is the kernel's, not the host's: the host goes on,
+// A kernel's death is the kernel's, not the host's: the host goes on,
 // and the execution the kernel died in is `UNKNOWN`.
 #[test]
 fn a_kernels_death_leaves_its_host_running_and_its_execution_unknown() {
@@ -4860,7 +4859,7 @@ fn a_skills_export_killed_after_its_dispatch_is_unknown_and_never_run_again() {
     assert!(!sent(&lab), "killed before it ran, and never run again");
 }
 
-// ── A daemon ('s second criterion) ───────────────────
+// ── A daemon ─────────────────────────────────────────
 
 /// A daemon serving `lab` over `turns`, stopped when dropped.
 struct Daemon(std::process::Child);
@@ -5066,7 +5065,7 @@ fn a_daemon_continues_a_task_whose_child_waited_on_its_interrupted_root() {
     assert_eq!(lab.outcome(root_turn), LoopOutcome::Interrupted);
 }
 
-// Second criterion: a host killed mid-turn, started again as a daemon,
+// A host killed mid-turn, started again as a daemon,
 // continues the task by itself in a new turn that is told what was interrupted.
 #[test]
 fn a_daemon_continues_a_task_a_killed_host_left_and_tells_its_model_what_stopped() {
@@ -5345,7 +5344,7 @@ fn a_daemon_stopped_and_started_within_the_hour_continues_the_task() {
     assert!(lab.holds().is_empty());
 }
 
-// 's test: a daemon killed while a turn runs; an in-process command run an hour
+// A daemon killed while a turn runs; an in-process command run an hour
 // later by its clock, which takes the host lock, overwrites its record and
 // recovers the turn; and a daemon started a minute after that holds the task
 // `DOWN_TOO_LONG`, measured from the dead daemon's last sign of life, which the
@@ -5875,7 +5874,7 @@ fn a_daemon_killed_after_answering_its_stop_leaves_its_turn_to_be_continued() {
     until("the dead host's command is ended", || !marked());
 }
 
-// ── A runtime plugin (first and second criteria) ───
+// ── A runtime plugin ───────────────────────────────
 
 /// An exporter that echoes each batch it is given as its body. Started with
 /// `hold`, it keeps a batch that records no process's end, never answering,
@@ -6102,7 +6101,7 @@ fn gaps(records: &[u64], from: u64, to: u64) -> Vec<u64> {
         .collect()
 }
 
-// Second criterion: a daemon killed after a batch was accepted and before its
+// A daemon killed after a batch was accepted and before its
 // watermark moved leaves the watermark behind; the next daemon sends the batch
 // again, so delivery is at least once and nothing is lost, and what reaches the
 // destination stays at the visibility enabled.
@@ -6167,7 +6166,7 @@ fn exporting(package: &std::path::Path) -> Option<i32> {
         })
 }
 
-// First and second criteria: a plugin killed mid-export is the plugin's
+// A plugin killed mid-export is the plugin's
 // failure, not the host's: the daemon goes on serving, marks the run unhealthy
 // and launches it again, and the batch it was given is given again, so nothing
 // is lost.
@@ -6226,7 +6225,7 @@ fn a_plugin_killed_mid_export_leaves_its_host_serving_and_loses_nothing() {
     drop(daemon);
 }
 
-// ── Grants (item 4, third criterion) ──────────────
+// ── Grants ────────────────────────────────────────
 
 // A host killed holding its task's grants and a time-bound grant marks at
 // start the one whose time passed, and keeps the task's, which resumes.
@@ -7171,10 +7170,9 @@ const CALLED_ONLY: &[&str] = &["restore_point.file_read"];
 
 /// The points placed with the code that reaches them whose rows come with
 /// the unit that drives them through the `oath` binary, each named with
-/// that unit. `restore_point.stored` left with the milestone's, and the
-/// restore's engine's eight with the eighth, which makes a restore of the
-/// runtime the binary can be killed. Each leaves this list when its row is
-/// written.
+/// that unit. None waits: every point, `restore_point.stored` and the
+/// restore engine's among them, has its row. Each leaves this list when its
+/// row is written.
 const AWAITING_ROW: &[&str] = &[];
 
 // The list of points is the code's, and the matrix drives each.
@@ -8749,7 +8747,7 @@ fn a_host_killed_while_its_gateway_serves_leaves_no_socket_and_no_planted_git_on
     quarantined_by_recovery(&lab, &operation);
 }
 
-// Item 5: a process's end is recorded only once its workspace has been walked
+// A process's end is recorded only once its workspace has been walked
 // again, so a host killed during that walk, with a `.git` the process planted
 // found and not yet moved, leaves the process unended. The next host's recovery
 // ends it lost and walks its workspace, judging by what its recorded spec

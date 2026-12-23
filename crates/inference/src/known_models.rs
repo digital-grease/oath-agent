@@ -10,7 +10,7 @@
 //! `oath model discover` draft a `[models.<name>]` entry from one; the
 //! person accepting the draft makes it their `DECLARED` claim, and the probe
 //! records what it finds. Routing never reads the catalog, and it names no
-//! model for any profile (invariant 15): it is not the router's registry,
+//! model for any profile: it is not the router's registry,
 //! [`crate::catalog`].
 //!
 //! It is refreshed by hand, as the public suffix list is, and

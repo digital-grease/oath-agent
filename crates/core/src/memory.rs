@@ -6,8 +6,6 @@
 //! established only through a [`MemoryProposal`] that a curator decided
 //! ([`MemoryCuration`]): the agent proposes, and evidence and curation
 //! establish.
-//!
-//! On 2026-10-04, and settled in writing.
 
 use serde::{Deserialize, Serialize};
 

@@ -1,9 +1,8 @@
 //! The basic shell: attach, watch, prompt, leave.
 //!
-//! Roadmap for a "basic TUI shell" Phase A says not to begin with a
-//! sophisticated one. What is not optional is the behaviour criterion checks:
-//! closing this and reopening it leaves the session exactly where it was, and
-//! the second run picks up the history the first one missed.
+//! It is deliberately simple. What it must not get wrong: closing this and
+//! reopening it leaves the session exactly where it was, and the second run
+//! picks up the history the first one missed.
 //!
 //! The shell is generic over its input and its renderer so that behaviour can be
 //! tested without a terminal. A test drives it with a byte slice and reads back

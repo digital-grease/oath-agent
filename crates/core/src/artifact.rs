@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_carries_its_algorithm_so_open_008_stays_open() {
+    fn a_digest_names_its_algorithm_so_a_later_algorithm_keeps_references_valid() {
         // The stored form must name the algorithm, so resolving later does not
         // invalidate references written today.
         assert!(digest().to_string().contains(':'));

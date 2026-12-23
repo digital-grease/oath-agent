@@ -447,7 +447,7 @@ struct Scanning<'a> {
     look: bool,
     /// The directories to pass by, by their paths in the folder: every
     /// staging directory of the folder's restores and its overlaps' that
-    /// may still stand, by record and never by name (the milestone's), and any
+    /// may still stand, by record and never by name, and any
     /// a plan's walk asks besides.
     pass_by: &'a BTreeSet<String>,
     /// Each `.git` and `.oath` the walk passed by, by its path.
@@ -1128,7 +1128,7 @@ impl Visitor for Scanning<'_> {
                 .any(|name| name.as_bytes() == wanted.as_bytes())
         };
         // A repository nested in a folder in none, judged by its own rules
-        // from its own top (**[Q3]**): where its `.git` makes it one as Git
+        // from its own top: where its `.git` makes it one as Git
         // decides, never an empty one a sandbox left as a mount point
         // (`judge::holds_git`).
         if !directory.is_empty()

@@ -1,7 +1,7 @@
 # Workspace manifest.
 #
 # Crate boundaries follow and baseline decision. Dependency direction is
-# enforced by `scripts/check_dependency_direction.py` (`LOCKED`).
+# enforced by `scripts/check_dependency_direction.py`.
 #
 # Package names use the `oath-` prefix. Nothing here is published.
 

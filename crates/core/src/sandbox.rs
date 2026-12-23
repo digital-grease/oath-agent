@@ -104,21 +104,21 @@ pub enum MountSource {
     /// An empty read-only file bound over a Unix socket or a FIFO found in
     /// a mounted workspace at launch, so a process can neither connect to
     /// nor open a channel to a program outside its sandbox. Its target names
-    /// the path inside the sandbox; no host path is recorded. Placed since the
-    /// milestone's, git's own sockets inside a `.git` among them.
+    /// the path inside the sandbox; no host path is recorded. Placed over git's
+    /// own sockets inside a `.git` too.
     ChannelMask,
     /// A toolchain folder a person declared in their own or the system's
     /// `config.toml`, such as `~/.rustup`, always read-only. Its target is the
     /// declared form's place inside, `~/` mapped to the sandbox's home, so the
     /// spec records the declared form and never the expanded host path. Placed
-    /// since the milestone's, in every sandbox that runs a command or a kernel;
-    /// a spec naming one the host binds none for is refused.
+    /// in every sandbox that runs a command or a kernel; a spec naming one the
+    /// host binds none for is refused.
     Toolchain,
     /// The person's build cache, the one writable mount outside a workspace,
     /// at a place under the sandbox's home and never at or under a workspace
     /// mount. Symbolic: where the cache is on the host is not recorded. Placed
-    /// since the milestone's, at `/home/agent/.cache/oath-build`; a spec naming
-    /// one the host binds none for is refused.
+    /// at `/home/agent/.cache/oath-build`; a spec naming one the host binds
+    /// none for is refused.
     BuildCache,
     /// A host system path, such as `/usr`. The only source with a host path.
     HostSystem,
@@ -341,9 +341,9 @@ pub struct SandboxSpec {
     /// socket that appears in the folder after launch, or the kernel cannot
     /// refuse one.
     ///
-    /// Absent from every spec recorded, and left out of the serialization when
-    /// absent, so such a spec reads back with its own digest. Since the
-    /// milestone's the host names it from its start's probe of the kernel:
+    /// Absent from every spec recorded before this field existed, and left out
+    /// of the serialization when absent, so such a spec reads back with its own
+    /// digest. The host names it from its start's probe of the kernel:
     /// `APPLIED` where a step inside the sandbox applied the restriction before
     /// the command, and `UNAVAILABLE` where the kernel offers none; absent
     /// where the kernel offers it but the host names no step, as a library's
@@ -478,14 +478,13 @@ pub enum ProtectedPathKind {
     /// and, as a judgment open to correction, a `*.code-workspace` file and a
     /// `.devcontainer` directory: an editor's settings, which run on the host
     /// when the person opens the folder. A fourth fixed kind, treated as a
-    /// classified path is. Recorded since the milestone's, by the walk that
-    /// sets one aside.
+    /// classified path is. Recorded by the walk that sets one aside.
     EditorConfiguration,
     /// A path a policy file's `protected_paths` names.
     Classified,
     /// A path a secret glob names, read only with a person's answer
     /// (`workspace.secret_path_read`), and never carried by a copy, a view
-    /// or a change set. Recorded from the milestone's.
+    /// or a change set.
     Secret,
     /// A directory the host's user owns whose contents the walk afterwards
     /// cannot judge, so it is set aside whole: one a process made
@@ -654,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_recorded_before_milestone_17s_records_reads_back_with_its_own_digest() {
+    fn a_spec_recorded_before_limits_secrets_and_a_gateway_reads_back_with_its_own_digest() {
         // The cgroup's limits, the secret references and the gateway are
         // optional, absent from a spec recorded before them, and left out of
         // the serialization when absent, so such a spec, filter and all, reads
@@ -676,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn the_spec_digest_covers_landlock_and_milestone_21s_mount_sources_absent_before() {
+    fn the_spec_digest_covers_landlock_and_the_mask_mount_sources_absent_before() {
         // `landlock?` is absent from every spec recorded before, which keeps
         // its bytes (the test above); named, it and each new mount source are
         // part of the confinement, spelled spells them.
@@ -764,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn the_spec_digest_covers_every_milestone_17_record() {
+    fn the_spec_digest_covers_cgroup_limits_destinations_secret_forms_and_mount_sources() {
         // Two sandboxes differing in a cgroup limit, a destination, a
         // reference's form or a mount's source are different confinements, so
         // they serialize differently.

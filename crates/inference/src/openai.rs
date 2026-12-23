@@ -217,7 +217,7 @@ pub struct OpenaiDeployment {
 ///
 /// `Debug` is written by hand: it shows the deployment and nothing of the
 /// resolver, so no credential source can leak material through a log line
-/// about the adapter (invariant 5).
+/// about the adapter.
 pub struct OpenaiAdapter {
     deployment: OpenaiDeployment,
     access: Access,

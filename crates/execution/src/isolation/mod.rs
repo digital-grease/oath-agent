@@ -7,7 +7,7 @@
 //! ([`WorkspaceService::open_root`]). A **view** is an isolated copy of a root
 //! or of another view ([`WorkspaceService::create_view`]): a Git worktree when
 //! its parent is a Git repository with a commit and host Git is installed, and
-//! a copy otherwise (as amended). A view is materialized, its content manifest
+//! a copy otherwise. A view is materialized, its content manifest
 //! stored, and only then recorded, so a record never names a directory that
 //! does not exist. A copy is made in a staging directory; a worktree is made at
 //! its final path, where Git registers it, and recovery removes the
@@ -396,8 +396,7 @@ impl WorkspaceService {
         };
         // Every staging directory of the folder's restores, and of every
         // recorded folder overlapping it, that may still stand: nothing at
-        // or under one is recorded as the folder's own (as the milestone's
-        // amends the scan).
+        // or under one is recorded as the folder's own.
         let pass_by = self.staging_passed_by(request.workspace_id, &folder)?;
         restore::run(
             &host,

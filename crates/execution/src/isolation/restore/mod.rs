@@ -61,16 +61,16 @@
 //! (`oath_store::restore::RestoreStore::commit_naming`), and then tells the
 //! host's cache of what each file was which scan it recorded
 //! (`super::WorkspaceService::remember_scan`). Taking and closing restore
-//! points is the runtime's (the milestone's).
+//! points is the runtime's.
 //!
 //! # The plan and the restore
 //!
 //! [`plan`] computes what a restore would do with each path, from the spans'
-//! change lists and a walk of the folder now that stores nothing (the
-//! milestone's); [`engine`] makes it, the folder half of a person's restore:
+//! change lists and a walk of the folder now that stores nothing;
+//! [`engine`] makes it, the folder half of a person's restore:
 //! its staging directories, each write looked at and done as one through the
 //! folder's handles, its rollback, and the judgment of what a host killed at
-//! any point leaves (the seventh). Every scan and the plan's walk pass by the
+//! any point leaves. Every scan and the plan's walk pass by the
 //! staging directories a journal of the folder, or of a recorded folder
 //! overlapping it, records while they may stand.
 
@@ -98,8 +98,8 @@ pub(crate) use scan::{Host, Walking, run};
 /// The prefix of a restore's staging directories' names,
 /// `.oath-restore.<journal>` ([`oath_core::restore::STAGING_PREFIX`]): a file
 /// under it a scan records as `OTHER_KIND`, as it records a publish's
-/// temporary; a directory under it is passed by only where a journal records it
-/// (the milestone's), and recorded as any otherwise.
+/// temporary; a directory under it is passed by only where a journal records it,
+/// and recorded as any otherwise.
 pub(crate) const RESTORE_TEMPORARY_PREFIX: &str = oath_core::restore::STAGING_PREFIX;
 
 /// A folder's present content in the restore store, past which a scan
@@ -478,8 +478,8 @@ impl RestoreScan {
 /// listing may not have finished. A path one scan of a span did not reach is
 /// never taken for one the span added or deleted.
 ///
-/// **Amended by the milestone's **, from a defect the plan's tests found: the
-/// first build judged an absent path by its parent alone, so a directory a span
+/// **Why the nearest ancestor**, a defect the plan's tests found: a first
+/// build judged an absent path by its parent alone, so a directory a span
 /// made, or removed, with anything in it was a change of the directory and of
 /// nothing under it, its contents in no change list, and a file turned into a
 /// directory listed nothing within it; an undo would have made the directory
@@ -701,7 +701,7 @@ mod tests {
         taker.join().unwrap();
     }
 
-    // "Neither scan, no change", as the milestone's amended it: a path absent
+    // "Neither scan, no change", judged by the nearest ancestor: a path absent
     // from a scan's state is reached where its nearest recorded ancestor is a
     // directory listed whole, however deep below it, or anything that is no
     // directory; never under a directory the scan did not enter; and at the

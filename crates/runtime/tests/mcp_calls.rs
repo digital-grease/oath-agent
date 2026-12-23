@@ -595,7 +595,7 @@ async fn a_refused_call_sends_nothing() {
     assert!(!seen.lock().unwrap().iter().any(|(m, _)| m == "tools/call"));
 }
 
-// Invariant 10: Python is not a way to raise a third party's words into a
+// Python is not a way to raise a third party's words into a
 // direct observation. An execution that called a selected MCP tool, under the
 // session's own answer, gets the tool's content items and its media as
 // artifacts, and its own result carries the tool's `EXTERNAL_SOURCE` authority:

@@ -586,8 +586,8 @@ impl HostRecovery {
         }
     }
 
-    /// Step 8: end every turn still `RUNNING` `INTERRUPTED`, beside `FAILED`
-    /// (item 17). Its task is not ended: it continues in a new turn. Its ending
+    /// Step 8: end every turn still `RUNNING` `INTERRUPTED`, beside `FAILED`.
+    /// Its task is not ended: it continues in a new turn. Its ending
     /// says why, and names the dead host's last sign of life, which a daemon
     /// continuing the task measures.
     fn interrupt_turns(&self) -> RuntimeResult<()> {
@@ -686,7 +686,7 @@ impl HostRecovery {
             }
             // A question its call raised waits for a turn that is gone: it
             // is withdrawn, and its grant, if one was answered and unspent,
-            // stays for the resumed turn's equivalent request (item 1).
+            // stays for the resumed turn's equivalent request.
             if operation.status == OperationStatus::Requested {
                 self.withdraw_questions(runtime, operation.id)?;
             }
@@ -976,7 +976,7 @@ pub fn foresee(
             )
         } else if settlement == Settlement::Leave {
             match held_for_sign_in(db, &events, &operation, &found)? {
-                // Item 10: what doctor says of a call a sign-in holds is that
+                // What doctor says of a call a sign-in holds is that
                 // it was never sent and what lets it go on.
                 Some(name) => format!(
                     "{described} waits for its person to sign in to integration {name} and was \
@@ -1250,7 +1250,7 @@ impl Found {
 
 /// The events a store-local tool's call commits with its effect, by which a
 /// host that stopped before its outcome was recorded tells whether it took
-/// effect (item 16). Each is committed in the same transaction as the record it
+/// effect. Each is committed in the same transaction as the record it
 /// describes, and caused by the call's request.
 fn recorded_by(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {

@@ -26,7 +26,7 @@
 //! * [`delegation`] — child-grant derivation: the parent's delegable authority, intersected with the child's profile ceiling,
 //!   lifetime table. The broker checks a derived grant's whole chain at use;
 //! * [`SupportedCapabilities`] — what this build can enforce. Anything else
-//!   is `UNSUPPORTED` (invariant 8);
+//!   is `UNSUPPORTED`;
 //! * [`capability`] — the SDK: filesystem, process and artifact families that authorize *inside* the shared implementation,
 //!   which is what means by a direct action and a Python action converging; a patch's dispatch mark names, for each file it
 //!   changes, the file its write reaches through the folder's links, resolved before it writes, and `artifact.view` refuses an
@@ -162,7 +162,7 @@
 //! as the host's walks are; a cargo configuration at a folder's top judged by its content,
 //! [`secret_paths::judge_cargo_config`]; `PATH` the person's entries and then the constant; and one writable build cache, never
 //! at or under a workspace mount. And a host keeping copies binds a private copy of its running build once an install renames
-//! another over it, checked against its descriptor's digest ([`sandbox::executable`]). 's [`sandbox::environment`] asks again,
+//! another over it, checked against its descriptor's digest ([`sandbox::executable`]). [`sandbox::environment`] asks again,
 //! on its own, what the backend asks before every launch, so `oath doctor` can say which part is missing: bubblewrap, its shell
 //! and `prlimit` in the system directories under a given root, the host's delegated cgroup, the kernel's settings for user
 //! namespaces, and a trivial sandbox, the backend's own probe, its failure told apart as a refused user namespace; and runs a

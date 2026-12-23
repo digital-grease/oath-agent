@@ -261,7 +261,7 @@ fn open(harness: &Harness, objective: &str) -> SessionId {
 
 #[test]
 fn a_final_answer_completes_the_turn_and_not_the_task() {
-    // 20: "A final message does not automatically mark the task complete." The
+    // "A final message does not automatically mark the task complete." The
     // distinction in the outcome vocabulary.
     let h = Harness::with(&script(&[text("add subtracts instead of adding")]));
     let session = open(&h, "explain what add does");
@@ -471,7 +471,7 @@ fn one_tool_call_becomes_an_operation_and_comes_back_as_context() {
 
 #[test]
 fn several_tool_calls_in_one_response_all_run() {
-    // 20: read-only independent operations may execute together, and the
+    // Read-only independent operations may execute together, and the
     // runtime records each child operation.
     let h = Harness::with(&script(&[
         tools(&[
@@ -501,7 +501,7 @@ fn several_tool_calls_in_one_response_all_run() {
 
 #[test]
 fn a_tool_failure_is_fed_back_rather_than_ending_the_turn() {
-    // 22: typed errors so the model can act on them. A failure the model never
+    // Typed errors so the model can act on them. A failure the model never
     // sees is a failure it repeats.
     let h = Harness::with(&script(&[
         tool(
@@ -854,7 +854,7 @@ fn an_exec_runs_as_a_registered_process_inside_its_operation() {
 
 #[test]
 fn a_host_that_cannot_confine_a_process_fails_the_operation_and_says_why() {
-    // Invariant 7: nothing runs, the operation fails rather than ending
+    // Nothing runs, the operation fails rather than ending
     // ambiguous (it definitely did not happen), and the refusal names the
     // operation.
     let h = Harness::with(&script(&[
@@ -966,7 +966,7 @@ fn a_refused_operation_never_starts_and_its_denial_names_it() {
 
 #[test]
 fn a_session_can_start_with_an_initial_task_whose_constraints_are_the_persons() {
-    // 02: the terms agreed at assignment are part of the task contract, fixed
+    // The terms agreed at assignment are part of the task contract, fixed
     // before the first turn, and rendered at the person's standing. Not on the
     // session, and not runtime `TaskConstraint` records.
     let h = Harness::with(&script(&[text("noted")]));
@@ -1159,7 +1159,7 @@ fn a_valid_proposal_advances_execution_state() {
     assert_eq!(state.current, vec!["reading the failing test".to_owned()]);
     assert_eq!(state.active_files, vec!["src/lib.rs".to_owned()]);
 
-    // 14: one event carries the change, and its payload says what moved.
+    // One event carries the change, and its payload says what moved.
     let updated: Vec<_> = h
         .all_events()
         .into_iter()
@@ -1267,7 +1267,7 @@ fn a_proposal_that_reaches_for_the_contract_is_rejected() {
 
 #[test]
 fn a_stale_proposal_is_refused_and_told_why() {
-    // 20: optimistic versioning stops late model output overwriting newer
+    // Optimistic versioning stops late model output overwriting newer
     // execution state.
     let h = Harness::with(&script(&[text("starting")]));
     let session = open(&h, "work");
@@ -1317,7 +1317,7 @@ fn a_stale_proposal_is_refused_and_told_why() {
 
 #[test]
 fn a_model_failure_ends_the_turn_as_failed_and_says_so() {
-    // 20: a provider failure is retried on its route twice; with no other route
+    // A provider failure is retried on its route twice; with no other route
     // to fall back to, the turn fails and says what the provider said.
     let down = serde_json::json!({ "kind": "FAIL", "class": "PROVIDER_INTERNAL", "message": "upstream is down" });
     let failing = serde_json::json!({ "turns": [down.clone(), down.clone(), down] }).to_string();
@@ -1671,7 +1671,7 @@ fn an_overflow_that_will_not_fit_gives_up_rather_than_looping() {
 
 #[test]
 fn a_runaway_loop_stops_on_its_budget() {
-    // 20: "The runtime must bound runaway loops": "Do not silently burn
+    // "The runtime must bound runaway loops": "Do not silently burn
     // unlimited budget."
     let never_finishes: Vec<serde_json::Value> = (0..20)
         .map(|i| {
@@ -2109,7 +2109,7 @@ fn a_task_update_that_changes_nothing_is_not_progress() {
 
 #[test]
 fn a_cancelled_turn_stops_and_says_it_was_cancelled() {
-    // 20: cancellation is durable. It is not a failure and not a budget stop.
+    // Cancellation is durable. It is not a failure and not a budget stop.
     let h = Harness::with(&script(&[text("never reached")]));
     let session = open(&h, "anything");
 

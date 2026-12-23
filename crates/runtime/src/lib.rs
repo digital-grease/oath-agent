@@ -308,7 +308,7 @@
 //!
 //! # What a turn used, and the person told
 //!
-//! 's second half, 10b. Every `turn.completed` the runtime writes carries `usage`, [`usage::of_turn`] summing the
+//! Every `turn.completed` the runtime writes carries `usage`, [`usage::of_turn`] summing the
 //! turn's invocations as the store holds them, its price decided by `Priced::and` (a call with no price leaves the
 //! turn with none, never a partial sum as its cost); a cancel and a refusal carry their words too
 //! ([`turn::CANCELLED_DETAIL`], [`turn::REFUSED_DETAIL`]). `[notify]` is read with the other daily settings
@@ -614,7 +614,7 @@ pub use error::{RuntimeError, RuntimeResult};
 pub use kernels::{KernelRestarted, KernelSaved};
 
 /// The stack every thread of a host's async runtime is given, its workers
-/// and its blocking pool's ('s "As built"): a host binary builds its runtimes
+/// and its blocking pool's: a host binary builds its runtimes
 /// with it.
 ///
 /// **Provisional**: 8 MiB, the bound Linux gives a process's main thread by
@@ -654,8 +654,8 @@ pub const TEST_BUILD_VARIABLES: &[&str] = &[
 /// The variable that, in a build with the `fault-injection` feature alone,
 /// moves the clock a host binary keeps time by ([`host_clock`]) by its whole
 /// number of seconds, so a row of the fault injection matrix can start a
-/// daemon as if an hour or two had passed since the host before it died
-/// ('s rows "with a fixed clock"). A build that serves a person never reads it.
+/// daemon as if an hour or two had passed since the host before it died. A
+/// build that serves a person never reads it.
 pub const CLOCK_OFFSET_FOR_TESTS_VARIABLE: &str = "OATH_TEST_CLOCK_OFFSET";
 
 /// The clock a host binary keeps time by, a daemon's and an in-process
@@ -696,8 +696,8 @@ impl oath_core::time::Clock for OffsetClock {
 /// The variable that, in a build with the `test-in-process` feature alone,
 /// puts a daemon's log under its data directory: the command line's tests
 /// always name a data directory of their own, and a test never writes the
-/// machine's state directory. Whatever `XDG_STATE_HOME` says: since 2026-11-12
-/// every test's command is given a state directory that does not exist, so that
+/// machine's state directory. Whatever `XDG_STATE_HOME` says: every test's
+/// command is given a state directory that does not exist, so that
 /// none reads the person's, and a log there could not be opened; a test of
 /// where a log goes clears the variable. A build that serves a person never
 /// reads it.

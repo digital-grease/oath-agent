@@ -1,7 +1,7 @@
 //! Adversarial suite where two of its units meet.
 //!
-//! Each unit's own adversarial tests hold its subsystem; these hold the
-//! seams between them, each a path the units' tests reach only one side of:
+//! Each subsystem's own adversarial tests hold it; these hold the seams
+//! between them, each a path those tests reach only one side of:
 //!
 //! - taint and sign-in waits: a tainted task's write held for its person's
 //!   sign-in is asked on the taint's account once, and sent once after the
@@ -221,7 +221,7 @@ async fn a_private_resource_held_for_a_sign_in_is_read_once_after_it_and_taints_
     rt.shutdown().await;
 }
 
-// 's judgment: a prompt is its person's act, so a server that needs its person
+// A prompt is its person's act, so a server that needs its person
 // to sign in refuses the invocation, naming the sign-in and how to make it,
 // rather than holding the person's message on a wait no operation stands for.
 // Nothing of the message is recorded and nothing is asked of the server.

@@ -81,7 +81,7 @@ pub struct TokenBudget {
     /// What is left for context.
     pub input_budget: u64,
     /// The most optional fragments, P3 to P6, may cost within
-    /// [`Self::input_budget`] ('s `optional_budget`).
+    /// [`Self::input_budget`].
     pub optional_budget: u64,
 }
 
@@ -1725,7 +1725,7 @@ mod tests {
 
     #[test]
     fn compiled_messages_carry_their_role_and_authority() {
-        // 53: a renderer must not promote a tool observation into a directive
+        // A renderer must not promote a tool observation into a directive
         // role. It can only be held to that if the compiler said what the role
         // and the authority were.
         let bench = Bench::new();

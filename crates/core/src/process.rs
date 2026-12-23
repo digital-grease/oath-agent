@@ -464,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn a_process_recorded_before_milestone_17_applied_no_filter_and_reached_no_limit() {
+    fn a_process_recorded_before_filters_and_limits_reads_back_with_neither() {
         // Absent means no filter was applied, which is what every process
         // launched before delivery ran with, and the two fields are left out
         // when absent.

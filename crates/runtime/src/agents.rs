@@ -574,7 +574,7 @@ impl AgentHost {
     }
 
     /// Restart a child its host's death lost, as a new task that continues
-    /// the lost one (items 11 to 13), or say why not.
+    /// the lost one, or say why not.
     ///
     /// Admitted as a delegation is, under the same capability and the same
     /// limits on children, from the lost task's delegation copied whole: its

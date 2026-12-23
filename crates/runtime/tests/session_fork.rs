@@ -1388,7 +1388,7 @@ async fn working_memory_and_children_are_not_carried() {
     );
 }
 
-// Invariant 3: a fork copies no event. Everything the ledger gains is the
+// A fork copies no event. Everything the ledger gains is the
 // fork's own: its creation, its task's, and its root's grants; none of the
 // parent's events is written again.
 #[tokio::test]

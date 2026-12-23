@@ -245,8 +245,7 @@ impl UpcasterRegistry {
     /// [`Value`] directly: the same JSON, but the derived serializer of an
     /// enum of this many variants into a `Value` takes a stack frame of
     /// some 78 KiB in a debug build, which the writer's does not, and an
-    /// event is committed from deep within a turn's polled future
-    /// ('s note).
+    /// event is committed from deep within a turn's polled future.
     pub fn encode(event: &DomainEvent) -> Result<Value, EventDecodeError> {
         let malformed = |e: serde_json::Error| EventDecodeError::MalformedPayload {
             event_type: event.event_type(),

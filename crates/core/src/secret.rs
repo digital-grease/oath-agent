@@ -673,7 +673,7 @@ mod tests {
         );
     }
 
-    // Invariant 5: logs do not persist raw credentials.
+    // Logs do not persist raw credentials.
     #[test]
     fn a_secret_never_prints_its_value() {
         let secret = Secret::new(format!("{}{}", "sk-", "very-secret"));

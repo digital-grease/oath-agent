@@ -1,6 +1,6 @@
 //! The task contract and task execution state.
 //!
-//! (`LOCKED`, amended by `adr/ -task-contract-and-execution-state.md`) keeps two records apart:
+//! keeps two records apart:
 //! `tasks` is the durable responsibility contract, and `task_state` is mutable execution
 //! progress against it.
 //!

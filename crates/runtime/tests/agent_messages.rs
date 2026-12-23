@@ -347,7 +347,7 @@ async fn a_childs_message_is_recorded_on_its_parents_stream_caused_by_the_call()
         })
         .unwrap();
     assert_eq!(event.causation_id, Some(requested.id), "caused by the call");
-    // Item 16: and by the event its operation was authorized under, which a
+    // And by the event its operation was authorized under, which a
     // host that stopped before the call's outcome was recorded reads to find
     // that it was made. A delegation's admission likewise.
     let authorized_under = |tool: &str| {

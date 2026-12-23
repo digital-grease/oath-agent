@@ -273,10 +273,10 @@ fn a_rename_onto_or_away_from_a_file_counts_as_its_writer() {
     assert_eq!(ledger.writer(onto, "AGENTS.md"), None);
 }
 
-// A mark written no target, so what its patch wrote is not known and it counts
-// for every file of its folder, rule counted every patch.
+// A mark that names no target, as one written before marks named theirs, leaves
+// what its patch wrote unknown, so it counts for every file of its folder.
 #[test]
-fn a_mark_written_before_milestone_20_names_no_target_and_counts_for_every_file() {
+fn a_mark_naming_no_target_counts_for_every_file_of_its_folder() {
     let ledger = Ledger::new();
     let folder = ledger.folder("/home/user/repo");
     ledger.patched(folder, vec![file("notes.md", None)]);
@@ -337,9 +337,9 @@ fn a_started_patch_counts_until_its_mark_and_one_that_ended_unmarked_never() {
     }
 }
 
-// 's judgment: a patch completes unmarked only wrote marks, and an operation
-// that was running when migration ran was given its row's mark with none in the
-// ledger; what either wrote is not known, so each counts.
+// A patch that completed unmarked ran before the host wrote marks, and an
+// operation that was running when migration ran was given its row's mark with
+// none in the ledger; what either wrote is not known, so each counts.
 #[test]
 fn a_patch_from_before_marks_were_written_counts_for_every_file() {
     let ledger = Ledger::new();

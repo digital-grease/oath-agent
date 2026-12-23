@@ -1,4 +1,4 @@
-//! Native memory's host side (`cognition/10`).
+//! Native memory's host side.
 //!
 //! [`MemoryHost`] is where a proposal becomes a record and a curation becomes
 //! memory, through the ledger: every change it makes commits with the event

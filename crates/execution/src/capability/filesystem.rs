@@ -349,7 +349,7 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
     /// Apply a patch to one file, under an authorization, marking it
     /// dispatched through `mark` once its result is computed and before its
     /// first file is written, with each file's digest before and after
-    /// (item 3) and the file its write reaches through the root's links, its
+    /// and the file its write reaches through the root's links, its
     /// target.
     ///
     /// # Errors

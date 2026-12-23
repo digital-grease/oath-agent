@@ -803,7 +803,7 @@ fn a_patch_its_host_stopped_is_settled_by_what_its_files_hold() {
     }
 }
 
-// The design items 15, 16: what this host's own store records is read from the
+// What this host's own store records is read from the
 // store, and a person is never asked what the store can answer.
 #[test]
 fn a_call_that_records_in_the_store_is_settled_by_whether_its_record_is_there() {
@@ -2082,7 +2082,7 @@ impl Lab {
     }
 }
 
-// 's second disagreement: a process's own grant, minted by a policy rule, names
+// A process's own grant, minted by a policy rule, names
 // no approval and no skill invocation; the sweep finds it by the operation it
 // was minted for, which it names in `held_for_operation_id`, and by its
 // process. It lasts while either runs, a `process.start`'s process outliving
@@ -2409,7 +2409,7 @@ fn a_recovery_that_finds_nothing_running_records_no_last_sign_of_life() {
     assert_eq!(lab.previous_host_last_alive_at(), None);
 }
 
-// 's test: a host dies; an in-process command recovers the store an hour later,
+// A host dies; an in-process command recovers the store an hour later,
 // overwriting the lock's record; a daemon started a minute after that holds the
 // task `DOWN_TOO_LONG`, measured from the dead host's recorded last sign of
 // life and not from the in-process recovery, records the hold once however

@@ -2716,7 +2716,7 @@ async fn a_verifier_routes_as_verification_preferring_another_family() {
 // ── Private-data taint ────────────────────
 
 /// `task` read private data from an integration its person marked private,
-/// as the eighth unit's implementer handed an MCP tool would: the
+/// as an implementer child handed an MCP tool would: the
 /// integration recorded, and the taint as the runtime records it.
 fn taint(lab: &Lab, task: oath_core::ids::TaskId) {
     use oath_core::event::{NewEvent, StreamRef};

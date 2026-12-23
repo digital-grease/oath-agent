@@ -995,7 +995,7 @@ fn a_question_asked_for_a_taint_says_so_and_no_other_does() {
 
 #[test]
 fn a_sign_in_a_sign_out_and_an_instruction_files_acceptance_and_change_are_withheld() {
-    // Item 7: none is on a session's stream, and which events of other streams
+    // None is on a session's stream, and which events of other streams
     // a client receives is left open, so each is withheld and its state reaches
     // a client through the snapshot.
     let extension_id = oath_core::ids::ExtensionId::generate();
@@ -1022,7 +1022,7 @@ fn a_sign_in_a_sign_out_and_an_instruction_files_acceptance_and_change_are_withh
             .unwrap(),
             accepted_by: None,
         }),
-        // 's: a read found it changed while an agent could have written it.
+        // A read found it changed while an agent could have written it.
         DomainEvent::WorkspaceInstructionChanged(oath_core::event::WorkspaceInstructionChanged {
             workspace_id: oath_core::ids::WorkspaceId::generate(),
             path: "AGENTS.md".into(),

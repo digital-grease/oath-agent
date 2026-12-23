@@ -9,7 +9,7 @@
 //! in the folder sees the environment read-only, after the runtime's own
 //! packages on its path.
 //!
-//! Never an agent's act and never a repository's file's alone (invariant 13):
+//! Never an agent's act and never a repository's file's alone:
 //! no tool, SDK method or client method adds one, and a requirements file
 //! installs something only when a person points `oath python add -r` at it.
 //!
@@ -382,7 +382,7 @@ pub struct FileRefusal {
 /// The requirements in a file a person named with `oath python add -r`.
 ///
 /// Read as `pip` writes one: blank lines and comments skipped, a line ending
-/// in `\` continued on the next. **Judgment:** a requirement's `--hash`
+/// in `\` continued on the next. A requirement's `--hash`
 /// options are dropped, since the host locks every hash itself and a file
 /// `uv` or `pip` compiled carries them; every other option, `-r`, `-e` and
 /// `--index-url` among them, refuses its line, so a file can neither name

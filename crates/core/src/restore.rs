@@ -161,7 +161,7 @@ pub enum EntryKind {
     /// alone, never kept.
     Other,
     /// A secret path: its path and identity alone, never its content or its
-    /// digest (M21).
+    /// digest.
     Secret,
 }
 
@@ -1012,9 +1012,8 @@ impl RestoreJournal {
                 return fail("only a redo brings a session back");
             }
         }
-        // A redo's journal is the original's, the session it brings back
-        // (as the milestone's amends it), so only a fork must be another
-        // session.
+        // A redo's journal is the original's, the session it brings back, so
+        // only a fork must be another session.
         if self.fork_session_id == Some(self.session_id) {
             return fail("a fork is another session");
         }
@@ -1274,7 +1273,7 @@ impl RestorePlan {
     /// plan is listed, nor its notes, its difference or what it says cannot be
     /// undone, which describe it and decide nothing it writes.
     ///
-    /// **Judgment**: an entry is digested whole, its identity among it, so
+    /// An entry is digested whole, its identity among it, so
     /// a file replaced since with the same content and bits is a folder
     /// changed since the plan, and the restore is refused rather than made
     /// over it; failing closed.

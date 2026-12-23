@@ -81,10 +81,9 @@ pub struct CopyFirst<'a> {
 /// any ordinary table but its migrations' bookkeeping (`schema_migrations`,
 /// `schema_meta`) and SQLite's own.
 ///
-/// **Judgment** ("a store that holds any event"): an event is a row, so every
-/// store rule copies is copied, and so is an evaluation store, which holds no
-/// events, and an operational one holding rows no event wrote; a store just
-/// made holds none and is not.
+/// An event is a row, so every store holding an event is copied, and so is
+/// an evaluation store, which holds no events, and an operational one holding
+/// rows no event wrote; a store just made holds none and is not.
 ///
 /// # Errors
 ///

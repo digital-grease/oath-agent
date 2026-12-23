@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn a_pid_reused_by_a_process_started_at_another_time_is_a_dead_host() {
-        // Invariant 6: a pid alone is not a process's identity.
+        // A pid alone is not a process's identity.
         let slice = tempfile::tempdir().unwrap();
         scope(slice.path(), "oath-host-300-7000.scope");
         let reused = Table([(300, 7001)].into());

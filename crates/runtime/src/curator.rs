@@ -1,4 +1,4 @@
-//! The model curator (`cognition/11`).
+//! The model curator.
 //!
 //! When a deployment is configured for it, a model decides what the rules
 //! hand over: an inference an agent proposed. Its call is a host workload's

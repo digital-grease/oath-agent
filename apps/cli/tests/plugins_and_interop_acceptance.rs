@@ -659,7 +659,7 @@ fn gaps(records: &BTreeSet<u64>, from: u64, to: u64) -> Vec<u64> {
 
 // ── 1. A plugin cannot stop, corrupt or exceed its host ─────────────────────
 
-// First criterion: beside a person's session, plugins that crash, hang, answer
+// Beside a person's session, plugins that crash, hang, answer
 // with garbage, flood their output, claim an interface they never declared and
 // probe their sandbox all run in the daemon at once. The session's turn
 // completes, the daemon goes on serving, each failure is the plugin's own and
@@ -821,7 +821,7 @@ fn a_plugin_that_crashes_hangs_or_misbehaves_never_stops_the_host_or_reaches_pas
     );
 }
 
-// First criterion: a plugin's launch is an argument vector inside its package,
+// A plugin's launch is an argument vector inside its package,
 // never a command line; a program named with spaces and shell metacharacters is
 // one path, so an install refuses one that is not in the package, and one that
 // is runs as itself, its arguments reaching it as written.
@@ -887,7 +887,7 @@ fn a_plugins_launch_is_never_a_command_line_and_never_leaves_its_package() {
 
 // ── 2. Telemetry, at its visibility, and none lost ──────────────────────────
 
-// Second criterion: an exporter enabled at `METADATA` is given every event from
+// An exporter enabled at `METADATA` is given every event from
 // its enabling, and its destination receives no content: no tool's argument, no
 // file's words, no model's answer. Its first batch kills it, and the daemon is
 // killed after a session's turn and a turn taken with no daemon at all; the
@@ -1091,7 +1091,7 @@ fn write_notes(text: &str) -> Value {
     )
 }
 
-// Third criterion: an editor launches `oath acp` beside a running daemon and
+// An editor launches `oath acp` beside a running daemon and
 // opens a session on its folder, whose policy asks before a write. It prompts,
 // and sees the answer as it streams; it is asked, and answers once, which the
 // host records as the person's answer given through the editor. Asked again, it
@@ -1361,7 +1361,7 @@ fn delegated(lab: &Lab, after: &[Value]) -> SessionId {
     session
 }
 
-// Fourth criterion: what a remote agent returns is its assertion: its result
+// What a remote agent returns is its assertion: its result
 // carries `EXTERNAL_AGENT_ASSERTION`, each finding is a hypothesis, the root is
 // told it is unverified, and a memory the root proposes citing it rests on the
 // root's own inference, never on the remote agent's word.
@@ -1446,7 +1446,7 @@ fn a_remote_agents_work_comes_back_as_evidence_never_as_fact() {
     );
 }
 
-// Fourth criterion: a send whose answer was lost may have reached the remote
+// A send whose answer was lost may have reached the remote
 // agent; it is `UNKNOWN`, the remote task with it, and it is never sent again,
 // however the session goes on; a person settles it.
 #[test]

@@ -585,7 +585,7 @@ async fn a_child_its_host_stopped_mid_turn_is_lost_and_its_parent_resumes_with_t
         lab.turns_of(session_id, child)[0].status,
         TurnStatus::Failed
     );
-    // Item 17: beside `FAILED`, the outcome says its host stopped, where wrote
+    // Beside `FAILED`, the outcome says its host stopped, where wrote
     // a plain `FAILED`.
     let ended = oath_store::SqliteEventStore::from_writer(&lab.writer)
         .read(&oath_store::EventQuery::for_stream(StreamRef::turn(
@@ -1075,7 +1075,7 @@ async fn a_restarted_childs_terms_keep_the_origins_the_lost_task_held() {
     );
 }
 
-// The design items 11 and 12: a parent restarts a child its host's death lost,
+// A parent restarts a child its host's death lost,
 // as a new instance with a new task that continues the lost one, the lost
 // task's delegation copied whole, a fresh view, and a budget no larger than the
 // lost one's; the lost task stays FAILED; and the same lost child is restarted
@@ -1237,7 +1237,7 @@ fn lose_mid_turn(lab: &Lab, session_id: SessionId, child: AgentId) {
         .unwrap();
 }
 
-// Item 12: a chain of losses is restarted at most twice, counted along the
+// A chain of losses is restarted at most twice, counted along the
 // links each restart's task keeps: a loss that recurs twice is not transient.
 #[tokio::test]
 async fn a_chain_of_lost_children_is_restarted_at_most_twice() {

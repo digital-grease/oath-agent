@@ -58,7 +58,7 @@ pub enum OpenWorldSend {
     /// configuration or manifest names, and those of the stand-ins its `env`
     /// names.
     ///
-    /// **Judgment**: asked while the task is tainted even of a server whose
+    /// Asked while the task is tainted even of a server whose
     /// person keeps it private ([`oath_core::extension::keeps_private`]),
     /// whose writes are not: that marking vouches for the integration as a
     /// destination of the agent's writes, and says nothing of the hosts its

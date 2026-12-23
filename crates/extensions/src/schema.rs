@@ -27,7 +27,7 @@
 //! 200 characters too, refused past it, since its meaning would change if it
 //! were cut; acceptance that every string of a tool's schema be bounded.
 //!
-//! **Judgment** ('s note): the walk counts characters as it keeps them, before
+//! The walk counts characters as it keeps them, before
 //! the split every adapter renders through strips what no person can see
 //! ([`oath_core::text::strip_invisible`]), so each bound holds of what reaches
 //! a model and an invisible character counts against it as any other: what the
@@ -348,8 +348,8 @@ mod tests {
         assert_eq!(walk(&mixed), Err(SchemaRefusal::TooWordy));
     }
 
-    // The seventh unit's note: the bound holds of what reaches a model, so a
-    // character no person can see counts against it as any other.
+    // The bound holds of what reaches a model, so a character no person can
+    // see counts against it as any other.
     #[test]
     fn an_invisible_character_counts_against_the_bounds() {
         let tagged = "\u{E0041}".repeat(150);

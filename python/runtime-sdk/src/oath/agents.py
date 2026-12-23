@@ -15,7 +15,7 @@
 Each function is the direct tool it names, decided as the model's call of it
 is: a child is admitted with the same attenuation, within the session's
 bound on children running at once, its budget allocated from this agent's, and
-never reached but by its parent (invariant 8). A child's result is its
+never reached but by its parent. A child's result is its
 inference, and a remote agent's its assertion, never this host's evidence. A
 child runs while its parent waits, and a join from code is its parent waiting:
 the children run, and remote tasks are followed, while the join waits inside

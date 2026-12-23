@@ -15,7 +15,7 @@
 //! nothing more, each its own bounded commit, since no close in the folder may
 //! follow to run the next.
 //!
-//! **Judgment:** a pass after a close is the closed point's folder's alone.
+//! A choice: a pass after a close is the closed point's folder's alone.
 //! The bounds that move at a close, a session's count and a folder's bytes,
 //! are that folder's; one whose restore points only age is passed over at
 //! each start. A pass that fails is logged and changes nothing: what it

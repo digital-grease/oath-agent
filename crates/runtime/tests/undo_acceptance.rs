@@ -1,7 +1,7 @@
-//! The undo acceptance: undo of the main agent's edits on 2026-11-01 and 2026-11-04.
+//! The undo acceptance: undo of the main agent's edits.
 //!
 //! Each test here is named `criteria_N_<what it protects>` and tells the
-//! story where the units left a seam untested apart: the session's kernel's code and a local server's writes undone, each in its own sandbox with the folder writable; the agent's publish of a child's change set undone and redone; and two sessions in one folder, each undoing only its own. The installed binary, the daemon and an editor are exercised in `apps/cli/tests/undo_acceptance.rs`. This comment is the map from every criterion to the tests that hold it end to end, wherever they are; a unit's test that already proves a criterion at the boundary a person uses is cited here rather than written twice.
+//! story where the focused tests left a seam untested: the session's kernel's code and a local server's writes undone, each in its own sandbox with the folder writable; the agent's publish of a child's change set undone and redone; and two sessions in one folder, each undoing only its own. The installed binary, the daemon and an editor are exercised in `apps/cli/tests/undo_acceptance.rs`. This comment is the map from every criterion to the tests that hold it end to end, wherever they are; a focused test that already proves a criterion at the boundary a person uses is cited here rather than written twice.
 //!
 //! # The map
 //!

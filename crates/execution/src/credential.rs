@@ -96,7 +96,7 @@ pub const SECRET_SERVICE_NAME: &str = "org.freedesktop.secrets";
 /// Connected lazily, on the first read, so a host with no Secret Service pays
 /// nothing until a binding asks, and then passes to the fallback.
 ///
-/// **Judgment**: the session bus is the one [`SESSION_BUS_VARIABLE`] names, and
+/// The session bus is the one [`SESSION_BUS_VARIABLE`] names, and
 /// with it unset the keyring is not reached at all, for reading as for writing,
 /// rather than at a socket guessed from the runtime directory, so that what
 /// [`Keyring::reachable`] judges is what a read and a write then use.
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn the_keyring_is_tried_first_and_wins() {
-        // Decided 2026-09-30: keyring first. A stale variable must not shadow
+        // Keyring first: a stale variable must not shadow
         // the entry the operator stored.
         let secret = resolver(
             keyring_with("from-keyring"),

@@ -502,7 +502,6 @@ fn two_structured_answers_cut_off_fail_for_being_cut_off_and_never_as_missing() 
 
 #[test]
 fn a_schema_bearing_turn_that_finishes_without_a_value_fails_as_missing() {
-    // Decided 2026-09-30.
     let h = Harness::new(&[text("There are three files.")], true);
     let session = h.open();
     let outcome = h.run(session);

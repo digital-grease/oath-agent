@@ -1,11 +1,14 @@
-//! The Python SDK and kernel acceptance: the Python SDK and kernel on 2026-10-29 (2.1 A, 2.2 C,
-//! 2.3 B, 2.4 B).
+//! The Python SDK and kernel acceptance.
 //!
-//! One test or a few per criterion here, each named `criterion_N_<what it
-//! protects>`, each the story its criterion tells, end to end through a
-//! real kernel in a real sandbox, the store and the runtime's public
-//! surface; the focused tests the detail. This comment is the map from every criterion to the
-//! tests that hold it, wherever they are.
+//! Each test here tells one story end to end through a real kernel in a
+//! real sandbox, the store and the runtime's public surface: one kernel
+//! reaching every module, each call its direct tool; frames forged in a
+//! kernel reaching nothing its agent could not; an executable skill's
+//! runner refusing every call but `fs` and `artifacts`; every kind of
+//! handle surviving a person's restart where valid and no other; and the
+//! model seeing a display's image once when it asks. Focused tests hold
+//! the detail. This comment is the map from every criterion to the tests
+//! that hold it, wherever they are.
 //!
 //! # The map
 //!
@@ -55,11 +58,11 @@
 //!   `a_kernel_restart_killed_between_its_interrupt_and_the_kernels_end_is_settled_at_start`; a
 //!   display killed before its event, a clean restart killed between its discard and the
 //!   kernel's end, and a person's `oath python add` killed before or after its environment is in
-//!   place. The adversarial suite is the units' adversarial tests 's, across the units:
+//!   place. The adversarial suite is each subsystem's adversarial tests and, across them:
 //!   `execution_waits.rs`' restart while a call waits, frames forged while a call waits, and a
 //!   question withdrawn as its answer comes in; `kernel_environments.rs`' packages changed while
 //!   a call waits and a package's own code at its import; `child_agents.rs`' child's view; and
-//!   the other session's display test here. The two sweeps are, not tests.
+//!   the other session's display test here.
 //!
 //! Identities are seeded and time is fixed, as `sdk_host`'s labs make them.
 //! Every sandboxed process a test starts, a kernel included, ends before
@@ -140,7 +143,7 @@ fn second_implementer(lab: &Lab, seeded: &Seeded) -> AgentId {
     implementers[1].id
 }
 
-// Invariant 7. In one session's kernel, one execution reaches memory, history,
+// In one session's kernel, one execution reaches memory, history,
 // a child, the extensions catalog, a change set and its task through
 // `oath.memory`, `oath.history`, `oath.agents`, `oath.integrations`,
 // `oath.workspace` and `oath.task`, and is answered with typed records naming
@@ -467,7 +470,7 @@ fn version(lab: &Lab, task_id: oath_core::ids::TaskId) -> u64 {
         .version
 }
 
-// Invariant 8. Nothing in Python decides authority. Hostile code in one
+// Nothing in Python decides authority. Hostile code in one
 // session's kernel writes host calls to the channel itself, through
 // `oath._channel`'s sender and, past it, straight to the descriptor, each frame
 // claiming another session's identity, its root's, its person's and its

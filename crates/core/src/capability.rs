@@ -222,10 +222,8 @@ impl schemars::JsonSchema for Capability {
 
 /// What a grant applies to.
 ///
-/// The design is explicit that resource scopes are capability-specific typed
-/// matchers "not one universal string pattern if avoidable". The design defines
-/// the two shapes with settled semantics and leaves the rest to the milestones
-/// that implement their enforcement.
+/// Resource scopes are capability-specific typed matchers, not one universal
+/// string pattern, and each shape arrives with the enforcement that reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
@@ -656,8 +654,8 @@ pub const BUILT_IN_PROTECTED_PATH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
 /// `REQUIRE_APPROVAL` for `workspace.secret_path_read` at the profile layer, as
 /// [`BUILT_IN_PROTECTED_PATH_RULE`] is for a protected path's write, so a
 /// person's standing answer for the path waives it and a policy file's `DENY`
-/// still denies. As built in the milestone's the capability is unsupported, so
-/// nothing reaches the rule until secret paths ask for it.
+/// still denies. The file tools ask it before reading a secret path, and a
+/// process asks it among its own grants.
 pub const BUILT_IN_SECRET_PATH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
     0x6f61_7468_0000_4000_8000_7370_6174_0001,
 ));
@@ -721,8 +719,7 @@ pub const BUILT_IN_EVIDENCE_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::U
 
 /// The capabilities a process holds of its own and no agent does: what an
 /// `exec`'s or a `process.start`'s `grants` and `env_refs` ask for, held by
-/// the [`GrantSubject::Process`] subject for one operation
-/// (item 3).
+/// the [`GrantSubject::Process`] subject for one operation.
 pub const PROCESS_ONLY_CAPABILITIES: &[&str] =
     &["network.connect", "secrets.use", "secrets.reveal"];
 
@@ -1006,8 +1003,7 @@ pub struct CapabilityGrant {
     pub status: GrantStatus,
 }
 
-/// What the grant sweep found of the record a grant's lifetime binds it to
-/// (item 4).
+/// What the grant sweep found of the record a grant's lifetime binds it to.
 ///
 /// Found by the host, since no grant names a task, an operation or a
 /// session: a task through the approval that minted the grant or its holder
@@ -1035,7 +1031,7 @@ pub enum GrantSweep {
     Invalidate(&'static str),
 }
 
-/// How the grant sweep judges one grant (item 4). `None` leaves it as it is.
+/// How the grant sweep judges one grant. `None` leaves it as it is.
 ///
 /// Only an `ACTIVE` grant moves; one already `REVOKED`, `CONSUMED`,
 /// `EXPIRED` or `INVALID` is left. A grant past its time is `EXPIRED` before
@@ -2372,11 +2368,10 @@ mod tests {
 
     #[test]
     fn a_session_approval_outlives_the_task_that_asked() {
-        // In the second round of the pre-Milestone-3 reconciliation. The point
-        // of the variant is that it is NOT the task lifetime: if this ever
-        // mints `Task`, the widest non-policy choice silently becomes the
-        // middle one and a decider who chose "for this session" gets something
-        // narrower than they were shown.
+        // The point of the variant is that it is NOT the task lifetime: if
+        // this ever mints `Task`, the widest non-policy choice silently becomes
+        // the middle one and a decider who chose "for this session" gets
+        // something narrower than they were shown.
         assert_eq!(
             ApprovalResolution::AllowedSession.minted_lifetime(),
             Some(GrantLifetime::Session)

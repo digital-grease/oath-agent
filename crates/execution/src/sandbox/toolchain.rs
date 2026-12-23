@@ -32,8 +32,8 @@
 //! each as a `TOOLCHAIN` mount by its target alone, the declared form's
 //! place inside, never the host path. A folder refused is left out of every sandbox, the
 //! host's log saying why: nothing it would have shown is shown, so nothing widens
-//! (**Judgment**: "refused to sandboxes" read as not bound, rather than every launch refused,
-//! which would leave a person who declared a folder too large unable to run anything). Since
+//! (a choice: a folder refused is left unbound rather than every launch refused, which would
+//! leave a person who declared a folder too large unable to run anything). Since
 //! 2026-11-26 each launch says what it left out ([`Placed::left_out`], the folders refused at
 //! the start among them), and the result of the command or background process it runs tells it
 //! ([`left_out_notice`]), since a program missing its toolchain does not say why; `oath

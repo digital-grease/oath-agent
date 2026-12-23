@@ -135,9 +135,9 @@ const fn first_outcome_match() -> u32 {
 /// The capability that reads held-out evaluation material.
 ///
 /// In the `artifact` namespace because held-out cases are stored evaluation
-/// material already names reading artifacts; a new namespace would amend a
-/// `LOCKED` list for no gain. The agent under evaluation must never hold it,
-/// and nothing passes it on by delegation.
+/// material already names reading artifacts; a new namespace would widen the
+/// closed list of namespaces for no gain. The agent under evaluation must
+/// never hold it, and nothing passes it on by delegation.
 pub const HELD_OUT_READ_CAPABILITY: &str = "artifact.read_heldout";
 
 pub use oath_core::eval::CaseSet;

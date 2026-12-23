@@ -401,8 +401,8 @@ impl InProcessSessionRuntime {
         let planned = points.workspaces().plan_folder(
             &FolderPlanRequest {
                 look: points.request(folder, false),
-                // The journals' staging directories, which the milestone's:
-                // none until then.
+                // None beyond the journals' staging directories, which the
+                // walk passes by itself.
                 pass_by: Vec::new(),
                 spans,
                 names: ask.names.clone(),

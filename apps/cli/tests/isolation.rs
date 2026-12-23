@@ -3,7 +3,7 @@
 //! Every test runs the binary through `scratch::oath_command`, or
 //! `scratch::oath_routed`, which give each of the person's directories a
 //! path under `scratch::ABSENT`, a directory that does not exist and that no
-//! test can make. Until 2026-11-12 a command whose test named no
+//! test can make. Before this was fixed, a command whose test named no
 //! configuration directory read the person's own, and `daemon_client` began
 //! failing the day a person first ran `oath setup` on the machine the tests run
 //! on. These tests hold that no command a test runs can name the person's own

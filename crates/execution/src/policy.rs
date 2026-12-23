@@ -407,9 +407,9 @@ mod tests {
 
     #[test]
     fn an_untrusted_project_cannot_allow_itself_anything() {
-        // Roadmap acceptance criterion "project cannot self-grant network", at
-        // the policy layer. The allow is ignored, and a rule set with nothing
-        // honoured in it is not an allow.
+        // A project cannot grant itself network, at the policy layer. The
+        // allow is ignored, and a rule set with nothing honoured in it is not
+        // an allow.
         let f = Fixture::new();
         let project_allow = f.rule(PolicyLayer::Workspace, PolicyEffect::Allow, false);
         let evaluation = evaluate(std::slice::from_ref(&project_allow), &f.subject());
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn deny_dominates_allow_in_every_rule_set() {
-        // Invariant 2: if any honoured rule denies, the verdict is a denial,
+        // If any honoured rule denies, the verdict is a denial,
         // whatever else is present and in whatever order.
         for_every_rule_set(|f, rules| {
             let honoured_deny = rules.iter().any(|r| r.effect == PolicyEffect::Deny);
@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn an_allow_is_never_produced_by_untrusted_rules_alone() {
-        // Invariant 1: project text cannot self-authorize.
+        // Project text cannot self-authorize.
         for_every_rule_set(|f, rules| {
             if let PolicyVerdict::Allow { rule_id, .. } = evaluate(rules, &f.subject()).verdict {
                 let decisive = rules.iter().find(|r| r.id == rule_id).unwrap();

@@ -6,7 +6,7 @@
 //! recorded as, and what a stop leaves.
 //!
 //! **These tests need bubblewrap, a delegated cgroup and `/usr/bin/python3`,
-//! and fail without them**, as the sandbox's adversarial suite fails without
+//! and fail without them**, as the tests of `sandbox_adversarial` fail without
 //! bubblewrap: a skip would let a host that cannot bound a sandbox report
 //! that it does. On a desktop the delegated cgroup is a transient scope the
 //! user's systemd manager makes for each test process, and removes once the

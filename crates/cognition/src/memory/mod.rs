@@ -1,4 +1,4 @@
-//! Memory policy (`cognition/10`).
+//! Memory policy.
 //!
 //! The deterministic half of native memory, with no storage and no model:
 //!

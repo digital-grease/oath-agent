@@ -14,7 +14,7 @@
 //! remote agent, which is the root's to send; the catalog; and Python, which no
 //! child runs. An MCP resource is not named in a delegation: its content
 //! reaches a child as the artifacts its parent's read stored, offered in the
-//! delegation's `artifacts` (a **judgment**).
+//! delegation's `artifacts`.
 
 use oath_core::capability::{Capability, IntegrationItem, ResourceScope};
 use oath_core::event::{DomainEvent, NewEvent, SkillActivated, StreamRef};
@@ -170,7 +170,7 @@ pub fn resolve(
             ))
         })?;
         // A local server that mounts a workspace sees the person's folder,
-        // never the child's view (invariant 11).
+        // never the child's view.
         if config.transport == IntegrationTransport::Stdio
             && config.workspace != WorkspaceRequest::None
         {

@@ -7,7 +7,7 @@
 //! # The order of the questions
 //!
 //! 1. **Can this build enforce the capability at all?** If not, the answer is
-//!    `UNSUPPORTED`, before policy or grants are looked at (invariant 8). Which
+//!    `UNSUPPORTED`, before policy or grants are looked at. Which
 //!    capabilities count is [`SupportedCapabilities`].
 //! 2. **What does policy say?** The restrictive merge of every stored rule for
 //!    the capability ([`crate::policy::evaluate`]).
@@ -453,8 +453,7 @@ impl PolicyBroker {
                 }
             }
             // A rule's grant for a process's request is the process's, for
-            // that operation alone, and never the agent's standing one
-            // ('s second disagreement).
+            // that operation alone, and never the agent's standing one.
             PolicyVerdict::Allow {
                 rule_id,
                 constraints,
@@ -695,7 +694,7 @@ impl PolicyBroker {
 
     /// Mint a grant under an `ALLOW` for exactly what was requested.
     ///
-    /// Narrow by construction (invariant 3): the grant covers the requested
+    /// Narrow by construction: the grant covers the requested
     /// resource, not the rule's matcher, is not delegable, and carries the
     /// intersection of every honoured allow's constraints.
     fn mint(
@@ -1305,7 +1304,7 @@ impl CapabilityBroker for PolicyBroker {
         if !self.supported.contains(&request.capability) {
             return AuthorizationDecision::Unsupported;
         }
-        // No agent holds a process's own capabilities (item 3): asked for no
+        // No agent holds a process's own capabilities: asked for no
         // process, there is nothing that could hold what would be minted.
         if is_process_only(&request.capability) && request.process.is_none() {
             return AuthorizationDecision::Unsupported;

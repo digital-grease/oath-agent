@@ -328,9 +328,10 @@ impl Consent {
     /// What a person is told, in a few lines: the integration, the issuer,
     /// the host their browser opens and the host the code is exchanged at,
     /// each said plainly when it is not on the issuer's own origin, the
-    /// scopes, and that the host acts as them there. **Judgment:** named rather
-    /// than refused, since honest issuers keep their endpoints on other
-    /// origins; the person opens the browser, and is told before they do.
+    /// scopes, and that the host acts as them there. An endpoint off the
+    /// issuer's origin is named rather than refused, since honest issuers
+    /// keep their endpoints on other origins; the person opens the browser,
+    /// and is told before they do.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
         let not_the_issuers = |url: &str| {
@@ -469,7 +470,7 @@ pub fn account_of(issuer: &str, subject: &str) -> String {
 /// Whether a sign-in naming `now` changes the account of the integration
 /// whose last record is `last`: never at a first sign-in, which has no record;
 /// otherwise whenever the two differ or either is unknown, the server naming no
-/// account. **Judgment**, failing closed: a server that does not say who is
+/// account. This fails closed: a server that does not say who is
 /// signed in cannot say it is the same person.
 #[must_use]
 pub fn account_changed(last: Option<&McpSessionRecord>, now: Option<&str>) -> bool {
@@ -743,7 +744,7 @@ pub async fn sign_in(
     };
     // Who is signed in: `openid` asked beside the scopes it needs wherever
     // the server's metadata lists it and publishes the keys its ID token is
-    // checked. **Judgment:** a server listing it with no keys is asked nothing
+    // checked. A server listing it with no keys is asked nothing
     // more, and names no account, rather than failing a sign-in its ID token
     // could not be checked for.
     let mut scopes = scopes;

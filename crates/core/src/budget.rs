@@ -1,6 +1,6 @@
 //! Hierarchical resource budgets.
 //!
-//! (both `LOCKED`): agents cannot mint money, tokens, wall time, concurrency,
+//! Agents cannot mint money, tokens, wall time, concurrency,
 //! external-call budget, or child budget. A child allocation must be a subset
 //! of what the parent still has available.
 

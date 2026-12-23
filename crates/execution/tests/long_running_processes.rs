@@ -726,7 +726,7 @@ impl Lab {
 
 #[test]
 fn a_process_is_marked_dispatched_once_registered_and_before_it_runs() {
-    // Item 6: the supervisor's record comes first, so a record says the process
+    // The supervisor's record comes first, so a record says the process
     // may have started; the mark comes next, the last commit before the spawn.
     let lab = Lab::with(EVERYTHING);
     runtime().block_on(async {

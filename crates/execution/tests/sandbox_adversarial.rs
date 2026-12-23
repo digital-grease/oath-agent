@@ -830,7 +830,7 @@ fn a_process_and_its_sandbox_are_recorded_as_they_ran() {
 
 #[test]
 fn a_host_that_cannot_build_the_sandbox_runs_nothing() {
-    // Invariant 7: backend failure fails closed. Recorded as `sandbox.denied`,
+    // Backend failure fails closed. Recorded as `sandbox.denied`,
     // with no process registered, and no unconfined fallback: the command would
     // have left a mark in the workspace.
     let lab = Lab::new();
@@ -1660,7 +1660,7 @@ fn with_landlocks_right_a_socket_made_after_launch_is_refused() {
 
 #[test]
 fn a_step_bound_from_its_descriptor_runs_the_hosts_build_and_never_another() {
-    // Item 1: the installed bubblewrap binds a regular file from a descriptor.
+    // The installed bubblewrap binds a regular file from a descriptor.
     // The host's executable, held by the descriptor opened at its start, is
     // bound so: moved aside and another build put at the path it started from,
     // the sandbox runs the host's own build as its step, which a bind by path
@@ -1860,7 +1860,7 @@ for path in sys.argv[1:]:
     print(path, 'changed' if changed else errno)
 "#;
 
-// 's carried item: a sandbox with no network that binds the host's binary as
+// A sandbox with no network that binds the host's binary as
 // its Landlock step, at `/opt/oath/bin/oath-landlock`, where the kernel offers
 // the restriction, and the managed Python runtime, at `/opt/oath/python`, as a
 // kernel's does, changes neither: each is refused by its read-only mount, and

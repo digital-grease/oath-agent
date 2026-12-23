@@ -443,7 +443,7 @@ fn a_renames_mark_names_the_file_it_empties_and_the_one_it_fills_where_each_land
     );
 }
 
-// 's judgment: a file written in place that has another hard link shows the
+// A file written in place that has another hard link shows the
 // write under every name it has, which no one path names, so its mark names no
 // target and the patch counts as a writer of every file. A file with one link
 // is named; removing one name of a file with two unlinks that name alone, so it

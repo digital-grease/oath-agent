@@ -23,7 +23,7 @@ use oath_execution::{AuthorizationDecision, CapabilityBroker, DenialReason};
 
 #[test]
 fn a_capability_this_build_cannot_enforce_is_unsupported_whatever_else_is_true() {
-    // Invariant 8: an unsupported platform capability does not become
+    // An unsupported platform capability does not become
     // implicitly allowed, not by a grant and not by a rule.
     let w = World::new();
     w.rule(
@@ -98,8 +98,8 @@ fn a_denying_rule_overrides_a_grant_already_held() {
 
 #[test]
 fn an_untrusted_project_cannot_grant_itself_a_capability() {
-    // Roadmap: "project cannot self-grant". The design discounts the allow, so
-    // nothing is minted and nothing authorizes.
+    // A project cannot grant itself a capability: the policy discounts its
+    // allow, so nothing is minted and nothing authorizes.
     let w = World::new();
     w.rule(
         "filesystem.write",
@@ -117,7 +117,7 @@ fn an_untrusted_project_cannot_grant_itself_a_capability() {
 #[test]
 fn an_allow_mints_one_narrow_grant_and_reuses_it() {
     // A persistent choice lets future requests mint ordinary grants. The grant
-    // covers exactly what was asked (invariant 3), is not delegable, names the
+    // covers exactly what was asked, is not delegable, names the
     // rule, and is minted once rather than per request.
     let w = World::new();
     let allow = w.rule(

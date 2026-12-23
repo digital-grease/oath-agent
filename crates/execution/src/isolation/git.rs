@@ -4,8 +4,8 @@
 //!
 //! A repository can configure Git to run programs: hooks, filter drivers, an
 //! fsmonitor, a pager. Any of them would be repository text executing on the
-//! host, outside every sandbox, which and invariant 10 forbid. So every Git
-//! command here:
+//! host, outside every sandbox, and repository text never gains authority.
+//! So every Git command here:
 //!
 //! - runs with an emptied environment and no system or global configuration,
 //!   so nothing but the repository's own configuration is read at all;
@@ -1112,7 +1112,7 @@ impl CheckIgnore {
             }
             // Every ignore file Git reads for the path judged, the request
             // not yet written: where a test swaps one for a FIFO, the
-            // residual the deadline ends (item 9).
+            // residual the deadline ends.
             oath_core::failpoint!(
                 "git.ignore_asked",
                 at = self.top.join(path).to_string_lossy()

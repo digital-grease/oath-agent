@@ -648,7 +648,7 @@ async fn a_hosts_start_past_the_grace_removes_what_nothing_names_as_doctor_fores
     assert_eq!(lab.events(&EventQuery::default()).len(), before);
 }
 
-// 's judgment: a collection that fails, here a stored list the walk cannot
+// A collection that fails, here a stored list the walk cannot
 // read, removes nothing and leaves its cursor, and the host still starts: it
 // settles nothing a later step or a served request reads.
 #[tokio::test(flavor = "multi_thread")]

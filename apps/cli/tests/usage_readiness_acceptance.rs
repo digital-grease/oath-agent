@@ -1,7 +1,7 @@
-//! The usage readiness acceptance, usage readiness, through the installed executable (on 2026-11-01 and 2026-11-09).
+//! The usage readiness acceptance, usage readiness, through the installed executable.
 //!
-//! Each test here is named `criterion_N_<what it protects>` and closes a
-//! clause of a criterion no unit's test held whole: the four kinds of first
+//! The tests here check end to end, at the boundary a person uses, what no
+//! narrower test of the host's parts held whole: the four kinds of first
 //! run asking one set of questions in one order, and `oath` answering in
 //! the folder after it; the same placed error told to the shell and to the
 //! editor when a daemon refuses its start; a daemon started through the
@@ -11,7 +11,7 @@
 //! the editor's adapter starts. The seams are in
 //! `crates/runtime/tests/usage_readiness_acceptance.rs`. This comment is the
 //! map from every criterion to the tests that hold it end to end, wherever
-//! they are; a unit's test that already proves a clause at the boundary a
+//! they are; a narrower test that already proves a clause at the boundary a
 //! person uses is cited rather than written twice.
 //!
 //! # The map

@@ -327,7 +327,7 @@ fn call(name: &str, arguments: Value) -> Value {
     })
 }
 
-// Roadmap: the model is shown one bounded catalog fragment naming the server,
+// The model is shown one bounded catalog fragment naming the server,
 // never a hundred schemas. A search names at most eight tools and shows no
 // schema; a selected tool's schema is offered as a tool definition, one, and is
 // held back from the context budget as one; no fragment ever carries a schema.
@@ -420,7 +420,7 @@ async fn a_hundred_tool_catalog_does_not_inject_a_hundred_schemas() {
     rt.shutdown().await;
 }
 
-// Roadmap: a local MCP server runs in a sandbox of its own, with no network and
+// A local MCP server runs in a sandbox of its own, with no network and
 // no workspace it did not ask for, as an attached process of the root agent,
 // its directory read-only; a call of its tool is asked about first and answered
 // from inside it.
@@ -501,7 +501,7 @@ async fn a_local_mcp_server_is_sandboxed() {
     rt.shutdown().await;
 }
 
-// Roadmap: an executable skill cannot exceed its caller's grant, nor its own
+// An executable skill cannot exceed its caller's grant, nor its own
 // ceiling. A write the ceiling allows is refused when the caller does not hold
 // it; a write the caller holds is refused when the ceiling does not allow it;
 // and the invocation's grants were derived from the caller's and revoked with

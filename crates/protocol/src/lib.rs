@@ -77,8 +77,8 @@
 //! `reach[]` ([`dto::ApprovalReach`]); `turn.completed`'s `ending` and `usage` on
 //! its body and the new `task.continuation.held`, exposed; and four wire
 //! vocabularies, [`dto::ProviderErrorClass`], [`dto::Priced`],
-//! [`dto::ContinuationHeldReason`] and [`dto::ReachLifetime`]; its tenth's second
-//! half (10b) gave `inference.invocation.completed`'s body its `error_class` and its
+//! [`dto::ContinuationHeldReason`] and [`dto::ReachLifetime`]; a later change
+//! gave `inference.invocation.completed`'s body its `error_class` and its
 //! usage's `priced`, and the snapshot's [`dto::UsageSummary`] its `priced?`, so a
 //! client tells a retry by its class and sums a session's cost as a turn's is. Its
 //! second gave `config.inspect` its shape, [`command::ConfigInspectResult`]: each

@@ -878,7 +878,7 @@ fn a_sandbox_restricted_by_landlock_still_reaches_its_gateway() {
     );
 }
 
-// 's carried item: inside a networked sandbox the host's own binary, bound
+// Inside a networked sandbox the host's own binary, bound
 // read-only as the forwarder at `/opt/oath/bin/oath` and, where the kernel
 // offers Landlock's restriction, as the Landlock step at
 // `/opt/oath/bin/oath-landlock`, is written through neither place, nor through

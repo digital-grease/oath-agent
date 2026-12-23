@@ -323,7 +323,7 @@ async fn a_turns_calls_go_as_function_calls_and_their_outputs_after_the_user_inp
     assert!(input.iter().all(|item| item["type"] != "reasoning"));
 }
 
-// As amended: `OFF` to a model that reasons is `none`, never the model's own
+// `OFF` to a model that reasons is `none`, never the model's own
 // default left to apply; `MINIMAL` is a level this provider has, which the
 // first does not.
 #[tokio::test]
@@ -495,7 +495,7 @@ async fn a_call_confined_to_this_network_connects_nowhere_else_and_says_where_it
 
 #[tokio::test]
 async fn the_key_appears_in_no_error_and_no_debug_rendering() {
-    // Invariant 5.
+    // A key is a secret, and an error or a debug rendering can reach a log.
     let server = Server::start(Reply::error(
         401,
         "invalid_request_error",

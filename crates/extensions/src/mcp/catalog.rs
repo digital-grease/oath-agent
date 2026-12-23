@@ -26,7 +26,7 @@
 //! ([`crate::schema::walk`]), and one breaking a rule that cutting cannot meet is
 //! refused as an oversized one is. The first listing an integration ever records
 //! is accepted as it stands: trust on first use, a person having configured or
-//! enabled the server just before (a **judgment**). From then on a tool whose
+//! enabled the server just before. From then on a tool whose
 //! definition is not the one accepted, changed or newly listed, is held back
 //! ([`IntegrationTool::held_back`]): the runtime offers it to no model, unselects
 //! it, and refuses its call before any rule or question is consulted, so no
@@ -423,7 +423,7 @@ pub fn record_listing(
     }
     // Every tool the integration ever listed, offered now or not: an
     // accepted digest survives a listing that drops the tool and one that
-    // lists it again ('s note).
+    // lists it again.
     let stored: BTreeMap<String, IntegrationTool> = extension::tools(&reader, extension.id, false)?
         .into_iter()
         .map(|t| (t.remote_name.clone(), t))
@@ -439,10 +439,10 @@ pub fn record_listing(
 
     // Trust on first use: the first listing an integration ever records, or the
     // first after migration 0041 gave its tools digests, is accepted as it
-    // stands. **Judgment**, stricter than "none of its tools has a digest": an
-    // integration listed before with no tools has none either, and a tool it
-    // lists later is held back, not taken on first use, since its first listing
-    // was the one a person enabled it for.
+    // stands. An integration listed before with no tools is not taken so,
+    // though none of its tools has a digest: a tool it lists later is held
+    // back, not taken on first use, since its first listing was the one a
+    // person enabled it for.
     let first = integration.catalog_version == 0
         || (!stored.is_empty() && stored.values().all(|t| t.definition_digest.is_none()));
     let mut changed = Vec::new();

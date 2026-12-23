@@ -43,7 +43,7 @@
 //! **After the runtime on the path.** A kernel's path gains the
 //! environment's `site` at its end, after the runtime's `site` and the
 //! standard library, so no package in it can stand in for `oath`, IPython,
-//! or anything the runtime or the standard library holds. **Judgment:** the
+//! or anything the runtime or the standard library holds. The
 //! directory is put on the path as it is, never through `site.addsitedir`,
 //! so no `.pth` file in it runs at the kernel's start.
 //!
@@ -89,7 +89,7 @@ pub enum PackageSource {
     /// `uv`'s default index.
     Index,
     /// A directory of wheels a person named, and nothing else: no index is
-    /// asked. **Judgment:** for a host with no network, or wheels a person
+    /// asked. For a host with no network, or wheels a person
     /// built; a person's act, as the requirements are.
     Wheels(PathBuf),
 }
@@ -334,7 +334,7 @@ impl KernelEnvironments {
         }
         // Compiled now, because a kernel's view of its environment is
         // read-only, and recorded under the path it is seen at.
-        // **Judgment:** a file that does not compile is not a reason to
+        // A file that does not compile is not a reason to
         // refuse the environment: bytecode only saves time, and the file
         // could not be imported either way.
         if let Err(error) = run(
@@ -744,7 +744,7 @@ mod tests {
         assert!(root.join("abcd").is_dir(), "an environment stays");
     }
 
-    // Item 18 (Judgment): the runtime's own locked packages constrain a
+    // The runtime's own locked packages constrain a
     // folder's list and are left out of it (`--no-emit-package`), since the
     // kernel imports the runtime's first; but only those the runtime holds on
     // this host, so a locked package whose marker is false here is resolved

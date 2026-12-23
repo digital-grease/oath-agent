@@ -1,7 +1,7 @@
 //! The follow-up acceptance.
 //!
 //! Each test is named `criteria_N_<what it protects>` and tells the story
-//! where two units meet; the units' focused tests hold the detail, and the
+//! where two subsystems meet; their focused tests hold the detail, and the
 //! installed binary, the daemon and an editor are exercised in
 //! `apps/cli/tests/follow_ups_acceptance.rs`. This comment is the map
 //! from every criterion to the tests that hold it, wherever they are.
@@ -47,7 +47,7 @@
 //!   `a_daemons_start_removes_what_nothing_references_as_doctor_said_it_would`;
 //!   `crates/store/tests/artifact_collection.rs` and `artifact_collection.rs` here (every store path,
 //!   doctor, a failing collection).
-//! - The adversarial suite is the units' adversarial tests and the seams in the two acceptance files;
+//! - The adversarial suite is each subsystem's adversarial tests and the seams in the two acceptance files;
 //!   the fault matrix (`apps/cli/tests/fault_matrix.rs`) holds rows: a call from Python killed while
 //!   held for a sign-in,
 //!   `a_host_killed_while_a_call_from_python_waits_for_a_sign_in_leaves_it_cancelled_and_unsent`; an
@@ -62,10 +62,10 @@
 //!   target. Beside them, a person's refusal and a patch through a link each across a killed host,
 //!   `a_persons_refusal_committed_before_a_host_was_killed_stands_at_their_standing_after` and
 //!   `a_patch_through_a_link_killed_after_its_write_holds_back_the_file_it_reached`. Each guard
-//!   removed in turn is caught; the two sweeps are, not tests.
+//!   removed in turn is caught.
 //!
-//! Identities are the store's, and time is fixed, as the units' labs make
-//! them.
+//! Identities are the store's, and time is fixed, as the focused tests' labs
+//! make them.
 
 use std::sync::Arc;
 

@@ -596,7 +596,7 @@ fn packages_made_for_another_runtime_are_not_given_and_the_result_says_so() {
     assert!(seen.contains("oath python add"), "{seen}");
 }
 
-// Adversarial, invariant 13: no tool, no SDK method and no call from code adds
+// No tool, no SDK method and no call from code adds
 // a folder's packages: the catalogue offers none, a model that names one is
 // refused, a frame code forges is `unsupported`, and the folder still has none.
 #[test]
@@ -661,7 +661,7 @@ fn no_tool_sdk_method_or_forged_call_reaches_a_folders_packages() {
     );
 }
 
-// 's adversarial suite: a package a person adds runs with the kernel's authority and
+// A package a person adds runs with the kernel's authority and
 // no more. Its own code, at its import, can write nothing of the folder's environment
 // or the runtime, both read-only, and reach no network. And nothing in the
 // environment runs before code imports it: a package named as a module the runtime's
@@ -731,7 +731,7 @@ fn a_folders_package_runs_only_when_code_imports_it_and_then_with_the_kernels_au
     assert!(!dir.join("site/planted_more.py").exists());
 }
 
-// 's adversarial suite: the person changes the folder's packages while a call
+// The person changes the folder's packages while a call
 // from a session's code waits for their answer. The kernel is not replaced
 // under the waiting call: answered, the call runs once in the execution and the
 // kernel it began in, whose packages are those it started with, the new one not

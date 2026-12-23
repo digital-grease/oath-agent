@@ -610,7 +610,7 @@ async fn a_kernel_that_does_not_finish_in_time_is_stopped_unsaved_and_the_latest
     assert!(said.contains("result: 42"), "the latest save stood: {said}");
 }
 
-// Invariant 7: every `ATTACHED` process the kernel's code started with
+// Every `ATTACHED` process the kernel's code started with
 // `proc.start` goes on across a restart and is still its code's to read through
 // the rebound handle, while a raw subprocess, an ephemeral descendant of the
 // kernel, ends with it.
@@ -857,7 +857,7 @@ async fn a_restart_during_the_save_after_an_execution_interrupts_nothing_and_wai
     assert_eq!(ends[0].requested_by, Some(lab.person(session_id)));
 }
 
-// Item 9: a kernel that ends itself on the restart's own interrupt had not
+// A kernel that ends itself on the restart's own interrupt had not
 // ended when the restart reached it, so it is the restart's act, ended
 // `REQUESTED` naming who asked, never `CRASHED`; and the execution it
 // interrupted ends `UNKNOWN`, named in the answer.

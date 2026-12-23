@@ -1,8 +1,8 @@
 //! The capability SDK exercised end to end, through a real broker.
 //!
-//! The design asks for authorization tests and fixture-backed tests on every
-//! capability implementation, makes "direct tools do not bypass the broker"
-//! invariant 1. These tests are how that is checked rather than asserted: every
+//! Every capability implementation needs authorization tests and
+//! fixture-backed tests, and direct tools must not bypass the broker. These
+//! tests are how that is checked rather than asserted: every
 //! one of them runs the real [`LocalFilesystem`] and [`LocalProcess`] against a
 //! real [`PolicyBroker`](oath_execution::PolicyBroker), so removing an
 //! authorization call would fail them.
@@ -169,7 +169,7 @@ fn runtime() -> tokio::runtime::Runtime {
 
 #[test]
 fn reading_without_a_grant_is_refused() {
-    // 22: direct tools do not bypass the broker. With no grant there is no
+    // Direct tools do not bypass the broker. With no grant there is no
     // authority, and the file is never opened.
     let f = Fixture::with(&[]);
     let error = runtime()
@@ -439,7 +439,7 @@ fn a_patch_edits_the_file_and_produces_a_diff_artifact() {
 
 #[test]
 fn a_stale_precondition_refuses_the_write() {
-    // 22: hash preconditions prevent stale writes, the error carries what the
+    // Hash preconditions prevent stale writes, the error carries what the
     // caller needs to recover.
     let f = Fixture::with(&["filesystem.read", "filesystem.write"]);
     let error = runtime()
@@ -1038,7 +1038,7 @@ fn git_metadata_cannot_be_mutated_through_the_filesystem_capability() {
 #[test]
 fn the_file_tools_cannot_write_a_projects_policy_files() {
     // A policy file the agent wrote for itself would be repository text
-    // granting authority (invariant 10). The patch tool created
+    // granting authority. The patch tool created
     // `.oath/policies/x.toml`.
     let f = Fixture::with(&[
         "filesystem.create",

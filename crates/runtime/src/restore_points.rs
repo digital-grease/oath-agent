@@ -73,8 +73,8 @@ use crate::error::{RuntimeError, RuntimeResult};
 
 /// How many turns and restores of a session undo keeps by default
 /// (`[undo] keep_turns`). **Provisional**: undo that reaches back days of work,
-/// and a bound a long session does not outgrow. Read here; applied by expiry,
-/// the milestone's.
+/// and a bound a long session does not outgrow. Read here; applied by expiry's
+/// passes.
 pub const KEEP_TURNS: u32 = 50;
 
 /// How many days undo keeps by default (`[undo] keep_days`). **Provisional**: a

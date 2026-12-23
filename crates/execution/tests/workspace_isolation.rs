@@ -268,8 +268,8 @@ fn status(lab: &Lab, id: oath_core::ids::ChangeSetId) -> ChangeSetStatus {
 
 #[test]
 fn two_isolated_workers_edit_the_same_file_independently() {
-    // Roadmap: "two isolated workers edit same file independently". Neither
-    // sees the other, and the parent sees neither until a change set is
+    // Two isolated workers edit the same file independently: neither sees
+    // the other, and the parent sees neither until a change set is
     // published.
     let lab = Lab::new();
     let service = lab.service();
@@ -321,7 +321,7 @@ fn two_isolated_workers_edit_the_same_file_independently() {
 
 #[test]
 fn a_parent_edit_makes_a_publish_conflict_rather_than_be_overwritten() {
-    // Roadmap: "parent edit causes publish conflict rather than overwrite"..
+    // A parent's edit makes a publish conflict rather than be overwritten.
     let lab = Lab::new();
     let service = lab.service();
     let root = lab.root(&service);
@@ -403,7 +403,7 @@ fn interrupt_after(
 
 #[test]
 fn a_crash_mid_publish_is_completed_on_recovery() {
-    // Roadmap: "crash mid-publish recovers". Every file not yet written still
+    // A crash mid-publish recovers: every file not yet written still
     // matches its base, so the publish is finished.
     let lab = Lab::new();
     let (root, changeset) = three_file_changeset(&lab);
@@ -887,10 +887,10 @@ fn hostile_repository(lab: &Lab) -> PathBuf {
 
 #[test]
 fn a_worktree_view_runs_nothing_a_repository_configures() {
-    // Invariant 10, as amended: host Git is asked for a worktree of a
-    // repository whose hooks, filter driver and fsmonitor would each run a
-    // program. None runs, and the view holds the committed blobs exactly,
-    // unfiltered.
+    // Repository text never runs on the host: host Git is asked for a
+    // worktree of a repository whose hooks, filter driver and fsmonitor would
+    // each run a program. None runs, and the view holds the committed blobs
+    // exactly, unfiltered.
     let git_tool = Git::find().expect("host Git is installed where the backend looks");
     let lab = Lab::new();
     let marker = hostile_repository(&lab);

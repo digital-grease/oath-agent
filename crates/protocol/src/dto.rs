@@ -686,13 +686,13 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     /// What it is for, its objective, which is its title: the person's
-    /// first prompt cut to 200 characters. Additive and absent until the
-    /// milestone's fills it.
+    /// first prompt cut to 200 characters. Additive and absent for a session
+    /// with no task yet or whose records could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
     /// Why its records could not be read, for a session a listing names
     /// without stopping the rest. Additive and absent for every session whose
-    /// records read, and on every listing until the milestone's.
+    /// records read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,
     /// The hold its task is under, when a daemon at its start did not
@@ -5246,8 +5246,8 @@ pub struct Vocabularies {
 //
 // What `session.restore_points` and `session.undo` answer with, and the wire
 // vocabularies they carry, each a copy of `oath_core::restore`'s converted by
-// an exhaustive `From`, as every vocabulary crossing this boundary is. Declared
-// from the milestone's; the daemon serves them from its eleventh.
+// an exhaustive `From`, as every vocabulary crossing this boundary is. The
+// daemon serves both.
 
 /// How much of the folder a restore point holds, as a client is shown it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -5873,7 +5873,7 @@ pub const MAX_PLAN_ENTRY_BYTES: usize = 768 * 1024;
 /// The most bytes of turns and restores `session.restore_points`' answer
 /// lists, newest first, the rest counted in
 /// [`RestorePointListing::unlisted_turns`] and
-/// [`RestorePointListing::unlisted_restores`] (the milestone's).
+/// [`RestorePointListing::unlisted_restores`].
 ///
 /// **Provisional**, a plan's bound for the same reason: an answer is one
 /// frame, [`crate::transport::MAX_FRAME_BYTES`], 1 MiB, the rest of it

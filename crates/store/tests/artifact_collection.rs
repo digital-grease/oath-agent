@@ -1,5 +1,5 @@
 //! The one reference walk and the collection at a host's start of the
-//! artifacts nothing references (item 9).
+//! artifacts nothing references.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

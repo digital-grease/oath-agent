@@ -192,7 +192,7 @@ async fn changing(path: &Path) -> bool {
     before != std::fs::read_to_string(path).unwrap_or_default()
 }
 
-// Invariant 7. A person restarts their session's kernel over the socket while
+// A person restarts their session's kernel over the socket while
 // an execution runs. Its answer names the kernel it ended, the namespace saved
 // and the execution it interrupted. That execution ends `UNKNOWN`, and its turn
 // is told why, the reason the model reads saying the person restarted the

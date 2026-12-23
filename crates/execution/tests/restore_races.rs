@@ -50,7 +50,7 @@ struct Job {
 /// What the helper makes.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 enum Mode {
-    /// The act, as the eighth unit makes it.
+    /// The act, as the runtime makes it.
     Act,
     /// A settling, as a host's start makes it.
     Settle,
@@ -276,8 +276,8 @@ fn next_start(lab: &Lab, undo: &Undo) -> Settled {
 // A host killed during the probe, or after the staging directories, or after
 // the own point, leaves a restore with nothing written; the next start removes
 // the probe and completes it, every path written once. Row 2 through its
-// failpoint; rows 3 and 4, whose points are 's archive and none, by the act
-// stopped at that step, which leaves the state a kill there leaves.
+// failpoint; rows 3 and 4, whose points are the archive's and none, by the
+// act stopped at that step, which leaves the state a kill there leaves.
 #[test]
 fn a_restore_killed_before_its_first_write_is_completed() {
     let (lab, undo, before) = two_files();
@@ -776,7 +776,7 @@ fn directories_left_with_their_owners_bits_are_given_their_modes() {
 // ── Kill points 13 and 14: after the own point's close ─────────────────────
 
 /// The act made in this process to its writes' end, its own point closed,
-/// nothing recorded of its outcome: what a host killed at the eighth unit's
+/// nothing recorded of its outcome: what a host killed at the runtime's
 /// `restore.forking`, after the own point's close and before the completion
 /// commit, leaves.
 fn written_and_closed(lab: &Lab, undo: &Undo) {

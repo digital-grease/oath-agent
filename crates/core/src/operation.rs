@@ -137,7 +137,7 @@ pub enum Evidence {
     Files(FilesFound),
     /// Whether the record its call commits, a child's admission, a message,
     /// a note, a proposal, or a cancelled child's end, is in this host's
-    /// store (items 15 and 16).
+    /// store.
     Recorded(bool),
     /// Whether the supervisor recorded the process it would have launched.
     ProcessRecorded(bool),
@@ -200,8 +200,7 @@ impl Settlement {
     }
 }
 
-/// How a host settles an operation it found unsettled at start
-/// (items 1, 3, 6, 14 to 16).
+/// How a host settles an operation it found unsettled at start.
 ///
 /// `held` says that the operation's turn waits durably, on an approval or a
 /// join, and will resume it. `dispatched` says that it was marked before its
@@ -443,8 +442,8 @@ mod tests {
         }
     }
 
-    // The design items 3 and 14: a publish by its journal, a patch by its
-    // files, and anything unreadable UNKNOWN.
+    // A publish is settled by its journal, a patch by its files, and anything
+    // unreadable UNKNOWN.
     #[test]
     fn a_journaled_effect_is_settled_by_its_journal_or_its_files() {
         let settle = |evidence| {
@@ -483,8 +482,8 @@ mod tests {
         assert_eq!(settle(Evidence::Nothing), Settlement::Unknown);
     }
 
-    // The design items 6, 15, 16: what the store records is read from the
-    // store; a process record means a process may have run.
+    // What the store records is read from the store; a process record means a
+    // process may have run.
     #[test]
     fn a_recorded_effect_is_settled_by_its_record_and_a_process_by_the_supervisor() {
         let settle = |strategy, evidence| {

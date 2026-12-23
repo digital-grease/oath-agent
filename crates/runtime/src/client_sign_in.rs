@@ -1,5 +1,4 @@
-//! A remote MCP server's sign-in, started by a client through the daemon
-//! (item 4).
+//! A remote MCP server's sign-in, started by a client through the daemon.
 //!
 //! The shell and an editor start a sign-in with `integration.sign_in`; the
 //! host runs it with the sign-in a person runs at their terminal
@@ -15,7 +14,7 @@
 //! flight is given the same address and consent, not a second attempt: the
 //! person may have closed the tab, or a second client may want to show it,
 //! and a second listener would leave one of two browsers coming back to
-//! nothing ('s judgment). The listener waits [`crate::sign_in::SIGN_IN_WAIT`],
+//! nothing. The listener waits [`crate::sign_in::SIGN_IN_WAIT`],
 //! bound, and closes after the one callback it reads, a forged or stale one
 //! included, which ends the attempt refused; the person may start another.
 //!

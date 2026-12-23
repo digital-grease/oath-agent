@@ -90,7 +90,7 @@ const PROBE_B: &str = "probe.b";
 /// into is given while it writes, where its mode refuses any of them, and the
 /// mode a directory it makes is made at until the end.
 ///
-/// **Judgment**: read beside write and search, since a directory is synced
+/// Read beside write and search, since a directory is synced
 /// through a handle opened to read it, which a held handle cannot be
 /// ([`handles::sync_held`]); they are the three bits the quarantine gives back
 /// to a directory a process closed.

@@ -1,4 +1,4 @@
-//! What `oath doctor` checks of the store (items 9 and 20).
+//! What `oath doctor` checks of the store.
 //!
 //! The checks read the store as a stopped host left it, under the host
 //! lock, so nothing they see is in flight: the database's own integrity,
@@ -375,7 +375,7 @@ impl FindingKind {
     }
 }
 
-/// What `--repair` does about a finding (item 9).
+/// What `--repair` does about a finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repair {
     /// Removes the temporary.
@@ -1661,7 +1661,7 @@ pub struct RestoreBounds {
 const POINTS_NAMED: usize = 5;
 
 /// The most directories `restore_points_held` names for a folder, the
-/// largest first ('s ten).
+/// largest first.
 const LEFT_OUT_NAMED: usize = 10;
 
 /// The restore store's three checks, of the store rooted at `restore_root`,

@@ -219,9 +219,9 @@ fn print_pins(lock: &str) {
 /// `HOST_LOST` when its predecessor left one, so the rows are the running
 /// host's alone; read only while the data directory's lock names a running
 /// host, and with the bounds the person's and the system's `config.toml` give.
-/// No client protocol method lists a daemon's kernels, adds none: the store's
-/// current state is what a person is shown (**Judgment**). Each line's label is
-/// padded to `width`, as the command's other lines are.
+/// No client protocol method lists a daemon's kernels, and this adds none, a
+/// choice: the store's current state is what a person is shown. Each line's
+/// label is padded to `width`, as the command's other lines are.
 pub(crate) fn live_kernel_lines(data_dir: &Path, width: usize) -> Vec<String> {
     let label = format!("{:width$}", "kernels");
     let indent = " ".repeat(width);

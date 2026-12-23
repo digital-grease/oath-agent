@@ -18,8 +18,8 @@
 //!   answers, once or for its task, is carried.
 //! - **The person's pin**, copied, recorded on the fork's stream as a pin is.
 //! - **Its parent task's taint at the cut**, copied, naming the parent's
-//!   task and keeping its source and read
-//!   (item 13): the history to the cut is in its context, and the fork asks
+//!   task and keeping its source and read:
+//!   the history to the cut is in its context, and the fork asks
 //!   before each send outward as its parent would.
 //! - **The same folder**, as it is now, not as it was at the cut; its first
 //!   turn is told so ([`fork_notice`]).
@@ -505,7 +505,7 @@ impl InProcessSessionRuntime {
                 ],
             ),
         ];
-        // The parent task's taint at the cut, copied (item 13): what the fork's
+        // The parent task's taint at the cut, copied: what the fork's
         // history holds of the parent's reads up to the cut is in its context,
         // so a taint the parent's task held by then passes, naming that task
         // and keeping its source and read.

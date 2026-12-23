@@ -405,7 +405,7 @@ async fn a_change_found_at_a_hosts_start_names_the_file() {
     rt.shutdown().await;
 }
 
-// (S12): a project's server reads its program as its launch's check digested it
+// A project's server reads its program as its launch's check digested it
 // for as long as it runs. A pinned source the server reads again at each call,
 // changed in the folder after the server started, is not what the server reads:
 // its copy, kept as it was hashed, is bound over it.
@@ -428,7 +428,7 @@ async fn a_pinned_file_changed_while_its_server_runs_is_never_what_it_reads() {
     rt.shutdown().await;
 }
 
-// (S14): a server run as the host's Python given a script through the sandbox's
+// A server run as the host's Python given a script through the sandbox's
 // workspace, with no `directory`, has that script digested: changed in the
 // folder after the person enabled it, it refuses the next launch naming it, and
 // nothing of the changed script runs.

@@ -102,7 +102,7 @@ pub struct AgentProfile {
     // `memory_policy`, and `context_policy`. Skills for a profile are not: it
     // offers skills to the root agent from the host's catalog, never through a
     // profile; and a child's come from its delegation's `ContextSpec`, never its
-    // profile (item 6), so `skill_refs` stays unbuilt. Delegation is already
+    // profile, so `skill_refs` stays unbuilt. Delegation is already
     // expressed, inside `capability_ceiling`, because delegability is an
     // authority question rather than a behavioural one. Memory and context
     // policy are the host's, and `HarnessPolicy`'s where a person adopted one,

@@ -153,7 +153,7 @@ fn a_context_manifest_cannot_predate_its_route() {
 
 #[test]
 fn a_manifest_written_before_coverage_existed_reads_as_unknown_not_complete() {
-    // 02: `excluded_candidates_coverage` exists so that absence from the
+    // `excluded_candidates_coverage` exists so that absence from the
     // excluded list proves something only when the list says it is whole. A row
     // written before the column existed says nothing, and migration 0006 must
     // give it UNKNOWN rather than a default that would let a missing record pass
@@ -640,7 +640,7 @@ fn an_extension_record_carries_no_authority() {
 
 #[test]
 fn a_deleted_session_s_tombstone_holds_nothing_the_session_held() {
-    // Item 7: what is left of a deleted session is its identity, who deleted
+    // What is left of a deleted session is its identity, who deleted
     // it, when and the ledger ranges removed, each range a row of its own as
     // built. A column beyond those is a place for what the person asked to have
     // removed to survive its removal, and a foreign key to `sessions` would

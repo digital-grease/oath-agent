@@ -338,11 +338,11 @@ impl Database {
     /// effort, returning those removed: what a session's deletion does once
     /// it commits, since each copy holds what the deletion removed.
     ///
-    /// **Judgment**: a copy before a migration is a record naming the deleted
-    /// session, which a person's deletion removes with every other, so the
-    /// reading that keeps nothing the person asked to have forgotten removes
-    /// the copies, and with them the way back to the build before; a person's
-    /// own `oath backup` is theirs and is not touched.
+    /// A copy before a migration is a record naming the deleted session,
+    /// which a person's deletion removes with every other, so the copies are
+    /// removed, keeping nothing the person asked to have forgotten, and with
+    /// them the way back to the build before; a person's own `oath backup` is
+    /// theirs and is not touched.
     pub(crate) fn remove_migration_copies(&self) -> Vec<PathBuf> {
         let store = self
             .path

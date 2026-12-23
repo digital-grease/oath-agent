@@ -1,4 +1,4 @@
-//! The grant sweep (item 4).
+//! The grant sweep.
 //!
 //! A host sweeps the stored grants at start, as step 11 of its recovery,
 //! and a daemon again every few minutes while it serves. Each `ACTIVE` grant

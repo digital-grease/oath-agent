@@ -1,5 +1,5 @@
 //! A session's history as undo sees it, through real sessions driven by
-//! the scripted model (`session.restore_points`, the milestone's): each turn
+//! the scripted model (`session.restore_points`): each turn
 //! newest first with its position, the session holding it, the first line of
 //! the person's words and what it changed; an expired turn read as expired and
 //! how far back undo reaches; and through an undo and its redo, the turns the

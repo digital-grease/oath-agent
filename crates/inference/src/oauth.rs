@@ -69,8 +69,8 @@ pub const OPENID: &str = "openid";
 /// general over a profile's own members, which OpenAI's has.
 pub type Standard = serde::de::IgnoredAny;
 
-/// An authorization server's endpoints, as a profile fixes them or, from
-/// the third unit, its metadata gives them (RFC 8414).
+/// An authorization server's endpoints, as a profile fixes them or as its
+/// metadata gives them ([`discovery`], RFC 8414).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationServer {
     /// The `iss` an ID token must carry.
@@ -255,7 +255,8 @@ pub enum ClientAuthentication {
 }
 
 /// A client of an authorization server: issued by OpenAI's registration,
-/// and from the third unit configured or registered by RFC 7591.
+/// named in a binding's configuration, or registered by [`discovery`]
+/// (RFC 7591).
 #[derive(Debug)]
 pub struct Client {
     /// Its identifier.

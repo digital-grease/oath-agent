@@ -1,8 +1,8 @@
-//! The host's side of the SDK (item 2), in a real kernel in a real sandbox:
+//! The host's side of the SDK, in a real kernel in a real sandbox:
 //! each method is its direct tool, reached through the same preparation,
 //! authorization, journal and outcome as the model's call of it; the harness
 //! actions run by the loop's own handlers; `task.current` reads the turn's
-//! task; and nothing Python says authorizes anything (invariant 7).
+//! task; and nothing Python says authorizes anything.
 //!
 //! # The parity frame
 //!
@@ -1426,7 +1426,7 @@ macro_rules! parity_on {
         /// Every case run on a host beyond the plain one.
         const PATH_CASES: &[(&str, &str)] = &[$(($service, $method)),*];
         $(
-            // Item 3: the method is its direct tool on a host where the tool
+            // The method is its direct tool on a host where the tool
             // succeeds, decided, recorded and shown alike.
             #[test]
             fn $name() {
@@ -1648,7 +1648,7 @@ fn model_arguments(case: &(&str, &str), arguments: &Value) -> Value {
     }
 }
 
-// Item 2: the frame covers every method the host's table maps, with a parity
+// The frame covers every method the host's table maps, with a parity
 // case or a test of its own, so a method the table gains is a method the frame
 // must check.
 #[test]
@@ -1957,7 +1957,7 @@ fn nothing_code_writes_reaches_the_persons_standing() {
     }
 }
 
-// Invariant 7: under the same grants and the same rule, a call through Python
+// Under the same grants and the same rule, a call through Python
 // is refused exactly when its direct tool is, with the same refusal recorded by
 // the broker; and allowed exactly when it is.
 #[test]
@@ -2502,7 +2502,7 @@ fn what_an_unknown_executions_join_read_is_in_its_reason_and_its_message_stays_u
     );
 }
 
-// Invariant 10: an execution that read the session's history, which holds a
+// An execution that read the session's history, which holds a
 // child's result, carries no more than the agent's inference, as the same read
 // made directly does; and a memory citing that execution rests on it as the
 // agent's inference, never as a tool's direct observation.

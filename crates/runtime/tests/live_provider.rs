@@ -259,7 +259,7 @@ async fn a_turn_is_answered_through_the_live_adapter_with_a_brokered_credential(
         .unwrap();
     assert_eq!(route.selected_credential_binding_id, Some(binding));
 
-    // Invariant 5: the material is in no event, no row, no artifact and no file
+    // The material is in no event, no row, no artifact and no file
     // the host keeps.
     let kept = everything_kept(host.dir.path());
     assert!(

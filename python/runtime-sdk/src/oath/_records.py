@@ -4,7 +4,7 @@ Each fronted tool gives its value beside the observation the model reads, and
 a value says what its observation says, under the same bounds of disclosure.
 A record holds that value's fields by name, and `operation_id`, the operation
 the call was, which `oath.memory.propose` can cite. A record is a copy:
-changing it changes nothing the host holds (invariant 5).
+changing it changes nothing the host holds.
 """
 
 

@@ -1,9 +1,9 @@
 //! The follow-up acceptance through the installed executable and the clients a
 //! person uses.
 //!
-//! Each test is a criterion's story where it crosses a boundary the units'
-//! own tests stop at: the person's terminal, the daemon's socket, an
-//! editor through `oath acp`, or a seam between two units. What each
+//! Each test is a criterion's story where it crosses a boundary the
+//! narrower tests stop at: the person's terminal, the daemon's socket, an
+//! editor through `oath acp`, or a seam between two subsystems. What each
 //! criterion is held by, wherever it is, is mapped in
 //! `crates/runtime/tests/follow_ups_acceptance.rs`.
 //!

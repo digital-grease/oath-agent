@@ -312,7 +312,7 @@ pub fn key_status(directories: &ExtensionDirectories) -> (Vec<KeyStatus>, Vec<(S
 /// A key already kept for a deployment, which `oath model add` offers to
 /// another deployment of the same provider at the same address.
 ///
-/// **Judgment** (a key given once is not asked for again): a binding is for
+/// A key given once is not asked for again. A binding is for
 /// the one deployment it names, and a deployment naming a binding declared
 /// for another refuses the host, so that a key never goes where it was not
 /// meant to go. The new deployment therefore takes a binding of its own,

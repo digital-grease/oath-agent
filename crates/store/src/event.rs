@@ -313,7 +313,7 @@ pub enum StateMutation {
     /// Record a folder's instruction file as last read, or what changed in
     /// it. Commits with `workspace.instruction.accepted` when its content is
     /// accepted, and with `workspace.instruction.changed` when a read found
-    /// it changed while an agent of this host could have written it (item 12).
+    /// it changed while an agent of this host could have written it.
     RecordInstructionFile(oath_core::workspace::InstructionFile),
     /// Record a tool's selection, or its use again. Commits with the
     /// operation that selected or called it.
@@ -697,15 +697,14 @@ pub enum StateMutation {
     /// with `runtime.checkpoint.created`.
     InsertRuntimeCheckpoint(Box<oath_core::checkpoint::RuntimeCheckpoint>),
     /// Record one scan of a folder's sequence, with the restore point it takes
-    /// or closes. Nothing commits one until the milestone's takes restore
-    /// points.
+    /// or closes. The runtime commits one as it takes or closes a restore
+    /// point.
     InsertWorkspaceScan(Box<oath_core::restore::WorkspaceScan>),
-    /// Record a restore point. Commits with `workspace.restore_point.taken`,
-    /// from the milestone's.
+    /// Record a restore point. Commits with `workspace.restore_point.taken`.
     InsertRestorePoint(Box<oath_core::restore::RestorePoint>),
     /// Record a restore's journal with the restore points it undoes and the
     /// paths it may write, each once. Commits with
-    /// `workspace.restore.started`, from the milestone's.
+    /// `workspace.restore.started`.
     InsertRestoreJournal {
         /// The journal.
         journal: Box<oath_core::restore::RestoreJournal>,
@@ -726,8 +725,7 @@ pub enum StateMutation {
     },
     /// Move what a folder's latest state holds of each content by a scan's
     /// difference, each digest by how many paths came to hold it or let it
-    /// go, released at the scan `seq` once none does. Commits with the scan,
-    /// from the milestone's.
+    /// go, released at the scan `seq` once none does. Commits with the scan.
     HoldRestoreContents {
         /// The folder, by its root workspace.
         workspace_id: WorkspaceId,
@@ -738,7 +736,7 @@ pub enum StateMutation {
     },
     /// Close an open restore point with its counts, its change list and
     /// the contents that list needs. Commits with
-    /// `workspace.restore_point.closed`, from the milestone's.
+    /// `workspace.restore_point.closed`.
     CloseRestorePoint(Box<crate::repository::restore::RestorePointClose>),
     /// Record a deleted session's tombstone. Commits with `session.deleted`,
     /// after the deletion's own mutations have removed the session's row;

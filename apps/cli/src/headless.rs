@@ -44,8 +44,8 @@
 //! left waiting and the command ends: with `6` under `--no-wait`, and `0`
 //! otherwise, as before this table, saying how to answer.
 //!
-//! **Judgment**: `0` for an in-process wait without `--no-wait`. The design gives `6` to a wait "with
-//! `--no-wait`"; without it the command waits, which a host that ends with the command cannot do. Every
+//! A choice: `0` for an in-process wait without `--no-wait`. `6` is for a wait with `--no-wait`;
+//! without it the command would wait, which a host that ends with the command cannot do. Every
 //! test that drives an approval in process relies on the `0`; the daemon, the default, waits.
 
 use std::io::{IsTerminal as _, Read as _};
@@ -345,8 +345,8 @@ pub(crate) struct Ended {
     pub(crate) outcome: Option<TurnOutcome>,
     /// Why it ended, as the wire carries it.
     pub(crate) ending: Option<Value>,
-    /// What it used, as the wire carries it: present from the milestone's
-    /// (10b), which computes it, and `null` before.
+    /// What it used, as the wire carries it; `None` where the frame has none:
+    /// a turn whose usage could not be read, or one an older host recorded.
     pub(crate) usage: Option<Value>,
 }
 

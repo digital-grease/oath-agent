@@ -44,7 +44,7 @@ fn setting_rule(
 #[test]
 fn silence_answers_what_each_setting_declares() {
     // Fallback parsing is never assumed; automatic Python provisioning is on
-    // unless denied (owner, 2026-10-03).
+    // unless denied.
     let world = World::new();
     assert!(
         !permits(

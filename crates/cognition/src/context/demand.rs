@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn the_mandatory_floor_is_p0_p1_and_p2() {
-        // 13: "If mandatory P0/P1/P2 information cannot fit, it returns
+        // "If mandatory P0/P1/P2 information cannot fit, it returns
         // ContextUnsatisfied." Stated once, here, so planning and compilation
         // cannot drift apart on which classes are the floor.
         assert_eq!(

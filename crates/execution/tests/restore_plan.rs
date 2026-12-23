@@ -1,10 +1,11 @@
 //! A restore's plan, over recorded spans and folders built for each.
 //!
-//! Each span is recorded as the milestone's one: a scan of the folder before it
-//! and one after, each stored, and its change list the paths both reached that
-//! differ, each with the writer the test says. The plan is then made from the
-//! spans and a walk of the folder now: every disposition and each rule across
-//! spans, what is left and said, and that computing it writes nothing.
+//! Each span is recorded as the runtime records one: a scan of the folder
+//! before it and one after, each stored, and its change list the paths both
+//! reached that differ, each with the writer the test says. The plan is then
+//! made from the spans and a walk of the folder now: every disposition and
+//! each rule across spans, what is left and said, and that computing it
+//! writes nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
@@ -40,7 +41,7 @@ fn seen(lab: &Lab) -> Seen {
     seen_within(lab, bounds())
 }
 
-/// A span's change list, as the fifth unit computes one: each path both
+/// A span's change list, as the runtime computes one: each path both
 /// scans reached whose entry differs or stands in one alone, its writer
 /// as `writer` says.
 fn span(label: &str, found: &Seen, left: &Seen, writer: &dyn Fn(&str) -> ChangeWriter) -> PlanSpan {
@@ -1241,10 +1242,10 @@ fn a_plans_walk_holds_its_own_folders_locks() {
     );
 }
 
-// As the milestone's amends the plan: an entry of another kind standing at a
-// path now (a FIFO) is `NOT_REDOABLE` whatever `--overwrite` names, the plan
-// saying an overwrite cannot reach it, since a scan records one by its kind
-// alone, with no identity or mode a look before a write could judge it by.
+// An entry of another kind standing at a path now (a FIFO) is `NOT_REDOABLE`
+// whatever `--overwrite` names, the plan saying an overwrite cannot reach it,
+// since a scan records one by its kind alone, with no identity or mode a look
+// before a write could judge it by.
 #[test]
 fn an_entry_of_another_kind_is_never_overwritten() {
     let lab = Lab::new(|folder| write(folder, "pipe", "a file before the turn\n"));

@@ -1,6 +1,6 @@
 //! The approval flow, end to end through the broker.
 //!
-//! Roadmap acceptance criterion "approval creates scoped grant": allow once
+//! An approval creates a scoped grant: allow once
 //! mints a one-use grant, allow for task a task grant, and a persistent choice
 //! creates policy rather than an immortal grant. Each test starts from the
 //! broker answering `APPROVAL_REQUIRED` and checks what the broker answers

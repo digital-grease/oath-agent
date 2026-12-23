@@ -19,8 +19,8 @@
 //! A value must also stay one value: its percent-decoding holds no `/` or
 //! `\`, and it is not `.` or `..`, so a template such as `file:///notes/{name}`
 //! cannot be made to name a path outside the place it describes, whatever
-//! a server does with what it is sent (a **judgment** beyond RFC 6570,
-//! which allows them).
+//! a server does with what it is sent (stricter than RFC 6570, which
+//! allows them).
 
 /// One part of a template.
 #[derive(Debug, Clone, PartialEq, Eq)]

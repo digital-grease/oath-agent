@@ -163,7 +163,7 @@ fn the_vertical_slice_runs_end_to_end_through_the_binary() {
         ran.contains("add was subtracting"),
         "and the user got an answer: {ran}"
     );
-    // 30: what was authorized is visible to the person who authorized it.
+    // What was authorized is visible to the person who authorized it.
     assert!(ran.contains("granted: filesystem.read"), "{ran}");
     assert!(ran.contains("process.exec"), "{ran}");
 

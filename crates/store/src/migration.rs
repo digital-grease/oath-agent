@@ -232,15 +232,15 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0033_session_lifecycle.sql"),
         rebuilds_tables: false,
     },
-    // Numbered 0034 because was built, whose had planned to take it; renumbers.
-    // Both are unreleased.
+    // Numbered 0034 because it was built first, though `sandbox_completion`
+    // had planned to take that number. Both are unreleased.
     Migration {
         version: 34,
         name: "python_sdk_and_kernel",
         sql: include_str!("migrations/0034_python_sdk_and_kernel.sql"),
         rebuilds_tables: true,
     },
-    // The pre-Milestone-17 reconciliation's "0034", renumbered.
+    // Planned as 0034, and renumbered once `python_sdk_and_kernel` took it.
     Migration {
         version: 35,
         name: "sandbox_completion",
@@ -273,7 +273,7 @@ pub const MIGRATIONS: &[Migration] = &[
         rebuilds_tables: true,
     },
     // Private-data taint: the taint a question was asked for, and a task's
-    // taint naming no operation for a prompt a person invoked (item 22). Its
+    // taint naming no operation for a prompt a person invoked. Its
     // own number rather than an amendment of 0038, whose checksum a development
     // store that applied it has recorded.
     Migration {
@@ -282,8 +282,8 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0039_private_data_taint.sql"),
         rebuilds_tables: true,
     },
-    // 's records: each task's contract terms given their origins, a demand's
-    // locality, and the collection's cursor and window.
+    // Each task's contract terms given their origins, a demand's locality,
+    // and the collection's cursor and window.
     Migration {
         version: 40,
         name: "owners_review",
@@ -1805,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_0038_keeps_every_binding_and_holds_milestone_19s_records() {
+    fn migration_0038_keeps_every_binding_and_constrains_resources_taints_and_instructions() {
         // 0038 rebuilds `credential_bindings`, keeping every row, so an OAUTH
         // binding is read from its own integration's session alone and a
         // session for an OAUTH binding alone; and adds an MCP server's
@@ -2074,7 +2074,7 @@ mod tests {
 
     #[test]
     fn migration_0039_keeps_every_taint_lets_a_prompt_name_no_read_and_holds_a_questions_taint() {
-        // Item 22: 0039 rebuilds `task_taints`, keeping every row column for
+        // 0039 rebuilds `task_taints`, keeping every row column for
         // column, so a taint may name no operation, as a prompt its person
         // invoked names none; and a question records the taint it was asked
         // for, which is answered once, for its task, or no.

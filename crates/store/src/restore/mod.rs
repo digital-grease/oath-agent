@@ -10,7 +10,7 @@
 //! is one: what history names is a restore point's and a scan's rows, which
 //! outlive their content.
 //!
-//! **Durable before its row**, as an artifact's blob is (M21): written to
+//! **Durable before its row**, as an artifact's blob is: written to
 //! `restore/tmp`, synced, renamed into place, its shard directory synced and a
 //! new shard directory's parent synced too, and only then its row committed.
 //! **Off the writer, in batches:** the costly part, hashing, compressing,
@@ -88,8 +88,7 @@ const TEMPORARIES: &str = "tmp";
 /// (`RestoreStore::observed`), in the order they happen.
 ///
 /// Not failpoints: a failpoint is a name the fault matrix drives through
-/// the `oath` binary, and no host stores in the restore store until the
-/// milestone's takes restore points; the scan's own point,
+/// the `oath` binary as a host takes restore points; the scan's own point,
 /// `restore_point.stored`, comes with the scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -942,7 +941,8 @@ impl RestoreStore {
     /// [`rows::removable_contents`] judges it, and each blob no row names
     /// after that: its row first, in the transaction, and its file after
     /// the commit, under the writer still, only while no row names the
-    /// digest. Expiry, the milestone's, calls it.
+    /// digest. Expiry applies the same rule within its own pass (`expiry`)
+    /// rather than calling this.
     ///
     /// # Errors
     ///
@@ -1080,8 +1080,8 @@ pub const RESTORE_TABLES: &[&str] = &[
 /// # Errors
 ///
 /// Returns [`StoreError::InvalidTransition`] while a restore journal is
-/// unsettled, `OPEN` or `ROLLING_BACK` (the milestone's), and the store's error
-/// if the rows cannot be removed.
+/// unsettled, `OPEN` or `ROLLING_BACK`, and the store's error if the rows
+/// cannot be removed.
 pub fn leave_out_of_backup(connection: &mut Connection) -> StoreResult<usize> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let unsettled: Option<(String, String)> = rusqlite::OptionalExtension::optional(tx.query_row(

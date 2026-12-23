@@ -194,7 +194,7 @@ fn a_sessions_image_is_viewed_whole_with_what_its_bytes_are() {
     );
 }
 
-// Invariant 7: the capability is `artifact.read`, decided by the same broker as
+// The capability is `artifact.read`, decided by the same broker as
 // every direct tool's; without it nothing is read.
 #[test]
 fn viewing_an_image_needs_artifact_read() {
@@ -205,7 +205,7 @@ fn viewing_an_image_needs_artifact_read() {
     assert!(error.is_denial(), "{error}");
 }
 
-// Item 11: only an artifact of the calling session. One another session's
+// Only an artifact of the calling session. One another session's
 // events reference is not found, as `artifact.read` has it, so nothing says it
 // exists.
 #[test]
@@ -274,7 +274,7 @@ fn an_oversized_or_purged_image_is_refused() {
     assert!(error.to_string().contains("no longer held"), "{error}");
 }
 
-// Invariant 8: a child views only under the `artifact.read` its parent
+// A child views only under the `artifact.read` its parent
 // delegated it, never under the parent's own: a child given none is refused
 // though its parent holds one, and one given it views what the session's events
 // reference, as its parent would.

@@ -199,7 +199,7 @@ impl Lab {
     }
 
     /// `task` read private data from `source`, as a child handed an MCP
-    /// tool would (the eighth unit's): recorded as the runtime records it.
+    /// tool would: recorded as the runtime records it.
     fn taint(&self, task: TaskId, source: ExtensionId) {
         let taint = TaskTaint {
             task_id: task,
@@ -487,7 +487,7 @@ async fn a_private_integrations_error_answer_taints_its_task_as_its_result_would
     }
 }
 
-// Item 22: a resource read from a private integration taints with its read's
+// A resource read from a private integration taints with its read's
 // outcome; a prompt its person invoked taints with their message, which no
 // operation stands for, caused by it and in its commit; one from an unmarked
 // integration taints nothing.
@@ -851,7 +851,7 @@ async fn a_message_from_a_tainted_task_taints_the_task_that_reads_it() {
     assert_eq!(tainted.global_seq.get(), read.global_seq.get() + 1);
 }
 
-// Item 13: a fork of a tainted task copies its taint at the cut, in the commit
+// A fork of a tainted task copies its taint at the cut, in the commit
 // that makes the fork, naming the parent's task and keeping the source and the
 // read; a new session is clean; and deleting a tainted session removes its
 // taint.

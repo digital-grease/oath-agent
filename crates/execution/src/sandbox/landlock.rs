@@ -28,7 +28,7 @@
 //! command runs, so a preflight refuses the spec rather than run it
 //! unrestricted.
 //!
-//! **Judgment:** the restriction is handled for the sandbox's whole view,
+//! The restriction is handled for the sandbox's whole view,
 //! not the workspace's tree alone: Landlock's rules only allow, so a
 //! workspace mounted beneath `/` cannot be refused while `/` is allowed,
 //! and nothing else a sandbox is shown is a channel a host program made,
@@ -180,7 +180,7 @@ impl Landlock {
     /// host names a step; `UNAVAILABLE` where the kernel does not; and
     /// nothing, as a spec recorded, where the kernel offers it but the host
     /// names no step, as a library's tests and `oath-bench` name none
-    /// (**Judgment**: a spec never says the kernel lacks what it has, nor that
+    /// (a spec never says the kernel lacks what it has, nor that
     /// what was not applied was).
     #[must_use]
     pub fn restriction(&self) -> Option<oath_core::sandbox::LandlockRestriction> {

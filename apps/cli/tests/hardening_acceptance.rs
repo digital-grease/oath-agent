@@ -1,5 +1,5 @@
 //! The security and correctness hardening acceptance through the installed
-//! executable and the clients a person uses (on 2026-11-01 and 2026-11-02).
+//! executable and the clients a person uses.
 //!
 //! Each test is a criterion's story where a person meets it and no unit's
 //! own test already does: at their terminal, through the daemon's socket,

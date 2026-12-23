@@ -344,7 +344,7 @@ pub fn shown_host(url: &str) -> String {
 ///
 /// A `named` URL on another origin is never fetched: the host falls back to
 /// the well-known location at the resource's own origin (RFC 9728).
-/// **Judgment** (RFC 9728 does not require it): the host fetches nothing a
+/// A choice RFC 9728 does not require: the host fetches nothing a
 /// person did not configure on a server's word alone, and what it fetches must
 /// still name the resource.
 ///

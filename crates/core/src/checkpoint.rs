@@ -1,6 +1,6 @@
 //! Historical position, context checkpoints and runtime checkpoints.
 //!
-//! (`LOCKED`, amended by `adr/ -ledger-cursor.md`): a historical position is a
+//! A historical position is a
 //! [`LedgerCursor`], never a per-stream sequence.
 
 use serde::{Deserialize, Serialize};

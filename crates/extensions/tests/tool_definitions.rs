@@ -247,9 +247,9 @@ fn a_listing_that_reorders_or_repeats_records_nothing_new() {
     assert!(text.get("changed").is_none() && text.get("changed_unnamed").is_none());
 }
 
-// The first unit's note: an accepted digest survives a listing that drops
-// the tool and one that lists it again; the same definition listed again
-// is not held back, a changed one is.
+// An accepted digest survives a listing that drops the tool and one that
+// lists it again; the same definition listed again is not held back, a
+// changed one is.
 #[test]
 fn a_tool_dropped_and_listed_again_keeps_what_was_accepted() {
     let lab = lab();
@@ -314,7 +314,7 @@ fn a_change_a_model_is_never_shown_still_holds_the_tool_back() {
     assert_eq!(example.held_back, ["a"], "an example changed");
 }
 
-// 's judgment: an integration listed before with no tools has no digest to
+// An integration listed before with no tools has no digest to
 // judge by, as a first listing has none, and a tool it lists later is held
 // back, not taken on first use.
 #[test]
@@ -390,7 +390,7 @@ fn the_first_listing_after_the_upgrade_is_accepted_as_it_stands() {
     assert!(!stored(&lab, &github, "a").held_back());
 }
 
-// 's note: `changed[]` is bounded under the event's 64 KiB, naming at most 64
+// `changed[]` is bounded under the event's 64 KiB, naming at most 64
 // tools, in name order, and counting the rest, so a listing of a large server's
 // changed tools is recorded rather than refused, and reads as no fewer than it
 // was.
@@ -646,7 +646,7 @@ fn every_held_back_tool_is_accepted_at_the_digest_of_the_set_shown() {
     assert!(none.tools.is_empty());
 }
 
-// (S5): accepting every held-back tool of a server listing as many tools as a
+// Accepting every held-back tool of a server listing as many tools as a
 // listing holds, each with a long name, commits whole, every tool accepted and
 // each named with its digest, the acceptance told by as many
 // `integration.tools.accepted` as it takes, each within what the event writer

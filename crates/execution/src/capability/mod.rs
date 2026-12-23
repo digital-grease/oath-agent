@@ -99,7 +99,7 @@ pub struct Authorization {
     /// is it or a directory it lies within, as resolved when it acts, and a
     /// process's sandbox leaves these unmasked. Boxed, and absent for most
     /// calls: an authorization is held inside a turn's future, which a debug
-    /// build polls deep in its stack ('s note on the stack).
+    /// build polls deep in its stack.
     #[allow(clippy::box_collection)] // One word where a `Vec` is three.
     secret_paths: Option<Box<Vec<String>>>,
 }

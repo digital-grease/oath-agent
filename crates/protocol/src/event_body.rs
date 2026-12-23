@@ -581,8 +581,8 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         // a client says when a turn's folder is kept in part or not at all,
         // or a large ignored directory left out, and never a path's content
         // or digest: how many it did not keep, and those by why, so a client
-        // says why a point is partial (the milestone's). Which directories it
-        // left out is in `session.restore_points`.
+        // says why a point is partial. Which directories it left out is in
+        // `session.restore_points`.
         DomainEvent::RestorePointTaken(taken) => {
             let mut body = json!({
                 "restore_point_id": taken.restore_point_id,

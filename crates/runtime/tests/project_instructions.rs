@@ -493,7 +493,7 @@ async fn an_untrusted_folders_files_are_named_in_a_notice_and_trust_applies_next
     assert!(instructions(&lab.manifests(session, 2)[0]).is_empty());
 }
 
-// Item 12: a root agent's patch of the file makes it, from the next turn,
+// A root agent's patch of the file makes it, from the next turn,
 // evidence marked as changed by an agent and not followed, recorded with
 // `workspace.instruction.changed`; a person's acceptance at its current digest
 // makes it followed again, and one at a digest that is no longer current is

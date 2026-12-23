@@ -1,15 +1,17 @@
-//! The extensions and MCP acceptance: extensions and MCP on 2026-10-29 (2.1 A, 2.2 A, 2.3 A, 2.4 C, 2.5 B, 2.6
-//! A).
+//! The extensions and MCP acceptance.
 //!
-//! One test or a few per criterion, each named `criterion_N_<what it
-//! protects>`, each the story its criterion tells end to end: here through
-//! the store, the runtime's public surface, real sandboxes and loopback
-//! servers; through the daemon and its socket in
+//! Each test here tells one story end to end: no token, code or secret
+//! kept anywhere; text from outside the person changing no authority; a
+//! trusted folder's instruction files and an agent's change to them; a
+//! child reaching exactly what it was handed; and each server and skill
+//! reaching only its own declaration. Here through the store, the
+//! runtime's public surface, real sandboxes and loopback servers; through
+//! the daemon and its socket in
 //! `apps/daemon/tests/extensions_acceptance.rs`; and through the installed
 //! binary, its terminal commands and an editor, in
-//! `apps/cli/tests/extensions_acceptance.rs`. The units' focused tests
-//! hold the detail. This comment is the map from every criterion to the
-//! tests that hold it, wherever they are.
+//! `apps/cli/tests/extensions_acceptance.rs`. Focused tests hold the
+//! detail. This comment is the map from every criterion to the tests
+//! that hold it, wherever they are.
 //!
 //! # The map
 //!
@@ -44,7 +46,7 @@
 //!   `handed_extensions.rs`; `crates/execution/tests/handed_items.rs`.
 //! - Declared network and references: `each_server_and_skill_reaches_only_its_own_declaration` here;
 //!   `extension_network.rs`; `crates/execution/tests/egress_gateway.rs`.
-//! - The adversarial suite is the units' adversarial tests and, where two units meet, `extensions_seams.rs`;
+//! - The adversarial suite is each subsystem's adversarial tests and, where two meet, `extensions_seams.rs`;
 //!   the fault matrix's rows (`apps/cli/tests/fault_matrix.rs`) are a renewal killed after its issuer rotated
 //!   and before the session was written,
 //!   `a_renewal_of_an_mcp_session_killed_before_it_was_written_asks_a_sign_in_and_reuses_nothing`; a host
@@ -54,10 +56,10 @@
 //!   `a_host_killed_after_a_tainting_read_committed_finds_its_taint_at_the_next_start`; and a host killed
 //!   after a declared server's launch was granted,
 //!   `a_host_killed_after_a_declared_servers_launch_was_granted_leaves_no_grant_standing`. Each guard removed
-//!   in turn is caught; the two sweeps are, not tests.
+//!   in turn is caught.
 //!
-//! Identities are the store's, and time is fixed, as the units' labs make
-//! them. Every sandboxed process a test starts ends before its host stops.
+//! Identities are the store's, and time is fixed, as the focused tests' labs
+//! make them. Every sandboxed process a test starts ends before its host stops.
 
 use std::sync::Arc;
 

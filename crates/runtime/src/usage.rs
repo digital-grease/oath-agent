@@ -14,13 +14,13 @@
 //! priced calls together cost the priced ones' sum; only calls all on a
 //! plan are the plan's. A turn none of whose invocations contributed has
 //! no price it can name, so it is `UNPRICED`, its cost absent, never a
-//! cost of zero (**Judgment**, the reading that claims nothing).
+//! cost of zero: a choice, the reading that claims nothing.
 //!
 //! **The context's fill** is the last contributing invocation's input
 //! against its manifest's window, its input being everything it sent: the
 //! input tokens, those served from the provider's cache and those written
-//! to it, since each held a place in the window (**Judgment**: a provider
-//! counts its cached input apart from the rest, and the window holds both).
+//! to it, since each held a place in the window: a provider counts its
+//! cached input apart from the rest, and the window holds both.
 
 use oath_core::ids::TurnId;
 use oath_core::session::{ContextFill, Priced, TurnUsage};

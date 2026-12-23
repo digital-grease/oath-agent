@@ -1,6 +1,6 @@
 //! Tasks, task state, constraints, and plans (–).
 //!
-//! (`LOCKED`, amended by `adr/ -task-contract-and-execution-state.md`) keeps three things
+//! keeps three things
 //! apart:
 //!
 //! * [`Task`] — the durable responsibility **contract**: what was assigned and
@@ -582,10 +582,10 @@ pub struct TaskState {
     pub updated_at: Timestamp,
     /// The events that produced this state.
     pub source_events: Vec<EventId>,
-    // Domain model also lists `shared_hypotheses`, `decisions`, and
-    // `verification_state`, and says explicitly that their shapes are defined by
-    // the milestones that consume them. They are absent rather than stubbed so
-    // nothing starts depending on a guess.
+    // A task's shared hypotheses, decisions and verification state are not
+    // held yet: their shapes are left to the code that will consume them.
+    // They are absent rather than stubbed so nothing starts depending on a
+    // guess.
 }
 
 impl TaskState {

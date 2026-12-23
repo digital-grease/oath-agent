@@ -1358,7 +1358,7 @@ impl Adapter {
     ) {
         // A wait learned from its frame names the integration by its
         // extension alone; the person is asked by the name they configured
-        // it under, read from the host's listing ('s acceptance), and the name
+        // it under, read from the host's listing, and the name
         // is kept for a later presentation.
         if ask.integration.is_none()
             && let Ok(Response::ExtensionList(listed)) = client

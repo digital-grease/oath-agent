@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_replacement_worker_has_a_later_generation() {
-        // 70: generation is what distinguishes a live worker from the one it
+        // Generation is what distinguishes a live worker from the one it
         // replaced, so a stale message cannot be taken for a current one.
         let registry = registry();
         let session = SessionId::generate();

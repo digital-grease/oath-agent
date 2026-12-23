@@ -1313,7 +1313,7 @@ mod tests {
 
     #[test]
     fn a_field_is_withheld_by_its_record_s_classification_not_by_the_level_alone() {
-        // 80: SAFE is redacted summaries and no sensitive bodies. The same
+        // SAFE is redacted summaries and no sensitive bodies. The same
         // level shows a NORMAL request's fingerprint and withholds a SENSITIVE
         // failure's text.
         let f = fixture();
@@ -1367,7 +1367,7 @@ mod tests {
 
     #[test]
     fn a_later_reader_never_sees_more_than_the_export_held() {
-        // 85: access is re-applied at read time, and a bundle holds no value it
+        // Access is re-applied at read time, and a bundle holds no value it
         // withheld, so a more privileged reader cannot recover one.
         let f = fixture();
         let safe = at(&f, TraceVisibility::Safe);

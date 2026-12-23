@@ -1154,8 +1154,7 @@ fn a_deletion_is_refused_while_a_restore_of_it_is_open_or_another_restore_names_
             [],
         )
         .unwrap();
-        // The same restore point as the one around a rollback (the
-        // milestone's).
+        // The same restore point as the one around a rollback.
         if own.is_some() {
             raw.execute(
                 "INSERT INTO restore_journals (id, session_id, workspace_id, requested_by,
@@ -1257,7 +1256,7 @@ fn a_deletion_is_refused_while_a_restore_of_it_is_open_or_another_restore_names_
 }
 
 /// A restore's own span's restore point, recorded with its journal's change
-/// in the point's own commit, as the eighth unit's `take` records one.
+/// in the point's own commit, as the runtime's `take` records one.
 fn take_for(
     h: &Harness,
     journal: &RestoreJournal,
@@ -1299,8 +1298,8 @@ fn take_for(
         .map(|_| point)
 }
 
-// As the milestone's amends the journal: its staging directories are recorded
-// before any is made, each once and named for it; its own point is set once
+// A journal's staging directories are recorded before any is made, each once
+// and named for it; its own point is set once
 // from `OPEN` in that point's own commit, and only a point of the restore's own
 // span; its rollback is decided once, `ROLLING_BACK` with its reason, from
 // `OPEN` alone; a restore point around it from `ROLLING_BACK`, after the own;
@@ -1612,7 +1611,7 @@ fn each_unsettled_journals_rule_is_held_by_the_table_too() {
     .expect_err("a folder put back with no rollback recorded");
 }
 
-// Amends the readers of a journal's state: a session's deletion is refused
+// The readers of a journal's state: a session's deletion is refused
 // while a restore of it is `ROLLING_BACK` as while it is `OPEN`, and a fork's
 // while a redo reversing the restore that made it is unsettled, so the redo's
 // rollback can still unarchive it; and an instruction file a rolling-back

@@ -278,7 +278,7 @@ pub enum DelegationError {
     ParentNotFound(GrantId),
     /// The receiving agent is not a child of the grant's holder: no agent
     /// may claim unrelated lineage, so a grant passes only to its holder's own
-    /// children (carried finding R5-5).
+    /// children.
     #[error("agent {child} is not a child of the holder of grant {parent}")]
     NotTheHoldersChild {
         /// The grant.

@@ -6,7 +6,7 @@
 //! typed identities, domain enums, durable domain records, and the event
 //! envelope. It is the bottom of the dependency graph.
 //!
-//! # Forbidden dependencies (`LOCKED`)
+//! # Forbidden dependencies
 //!
 //! `core` MUST NOT depend on SQLite, provider SDKs, UI libraries, sandbox
 //! backends, or interoperability protocols. `scripts/check_dependency_direction.py`
@@ -18,7 +18,7 @@
 //!   and MUST NOT be reused as the internal domain model.
 //! * It is not persistence. Table layout and migrations live in `oath-store`.
 //! * It does not hold large content. Bulk data is referenced by
-//!   [`ids::ArtifactId`] (`LOCKED`).
+//!   [`ids::ArtifactId`].
 //!
 //! # Milestone status
 //!
@@ -97,7 +97,7 @@
 //! `previous_host_last_alive_at?`; `NOT_FOUND` among the persisted error classes and `PROTECTED_FILE`
 //! among a binding's sources in [`inference`]; `IDLE` and `EVICTED` among a kernel's end reasons in
 //! [`kernel`]; the mount sources `TOOLCHAIN` and `BUILD_CACHE` in [`sandbox`]; and three benchmarks in
-//! [`eval`]. ('s second half, 10b, gave [`session::Priced`] how one call and calls together are priced,
+//! [`eval`]. (A later change gave [`session::Priced`] how one call and calls together are priced,
 //! `Priced::of` and `Priced::and`, `Usage::contributed`, and `inference.invocation.completed` its
 //! `error_class?`.) Each later unit builds what writes and reads them; are placed by the units that
 //! reach them. Added [`config_error`]: one shape for every configuration file's refusal,

@@ -12,7 +12,7 @@
 //! `question.answer`, `oath session answer`, or their next prompt to the
 //! session, and resumes the turn the same way.
 //!
-//! An answer grants nothing (invariant 10): it is recorded as the person's
+//! An answer grants nothing: it is recorded as the person's
 //! words, and the turn's model reads it as the call's result.
 
 use oath_core::event::{DomainEvent, NewEvent, PersonQuestionAnswered, StreamRef, TurnWaiting};
@@ -109,7 +109,7 @@ impl InProcessSessionRuntime {
     /// the turn, which a paused session's does not do until its person resumes
     /// it.
     ///
-    /// The answer grants nothing (invariant 10).
+    /// The answer grants nothing.
     ///
     /// # Errors
     ///

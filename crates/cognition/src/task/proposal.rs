@@ -254,8 +254,8 @@ impl TaskStateProposal {
     /// Fourth rejection rule: a proposal must not advance `current_plan_ref` to
     /// a plan version that does not exist. `known_plans` is what the host says
     /// exists; an empty slice means no plan has been recorded, which is every
-    /// task until the milestone that adds a plan store, so any plan reference is
-    /// refused and told why.
+    /// task while the host keeps no plan store, as it does not yet, so any plan
+    /// reference is refused and told why.
     ///
     /// # Errors
     ///
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn a_proposal_naming_a_contract_field_is_rejected_by_name() {
-        // 20: rejected rather than partially applied, and the model is told
+        // Rejected rather than partially applied, and the model is told
         // what it did wrong rather than having the field silently dropped.
         for field in [
             "objective",
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_stale_proposal_is_a_concurrency_failure() {
-        // 20: late model output must not overwrite newer execution state.
+        // Late model output must not overwrite newer execution state.
         let state = state();
         let mut late = proposal(&state);
         late.expected_task_state_version = state.version - 1;

@@ -2460,7 +2460,7 @@ pub struct KernelRestartParams {
 
 /// Parameters for [`Method::IntegrationSignIn`].
 ///
-/// The person's act, refused on a connection with no peer identity (item 4).
+/// The person's act, refused on a connection with no peer identity.
 /// The host runs the sign-in a person runs at their terminal with `oath
 /// extension login`, listening on `127.0.0.1` for the one callback, and answers
 /// once the address is known; the browser's return, the session kept and
@@ -2536,7 +2536,7 @@ pub struct IntegrationSignInDeclineResult {
 /// `root`, at `digest`, the digest of the content `instructions.show` gave. Read
 /// again through no-follow handles, and refused when `digest` is not the content the
 /// host recorded, which is what was shown, or not the file's content now. **A
-/// breaking change ** (item 9): `path` and `digest` are both required, so a client
+/// breaking change **: `path` and `digest` are both required, so a client
 /// can no longer accept every held-back file of a folder at once, nor one at a
 /// digest it never showed; the host's own clients alone call it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

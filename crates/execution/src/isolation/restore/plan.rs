@@ -13,7 +13,7 @@
 //! oldest span's `found`: `RESTORE`, or `ALREADY` where it is there now,
 //! or `CHANGED_SINCE` where someone changed it since. A path no change list
 //! names is never in a plan, whatever it is now: a change list never names
-//! a path one of its span's scans did not reach ('s contract), so what a span
+//! a path one of its span's scans did not reach, so what a span
 //! did not reach is never put back, nor taken for one it added or deleted.
 //!
 //! # What else each path is judged
@@ -416,9 +416,9 @@ fn judge_path(
         return entry;
     }
     // An entry of another kind (a FIFO, a socket, a device) is never
-    // written, whatever is named (as the milestone's amends the plan): a scan
-    // records one by its kind alone, with no identity and no mode, so no look
-    // before a write could tell it from one put there after the plan.
+    // written, whatever is named: a scan records one by its kind alone, with
+    // no identity and no mode, so no look before a write could tell it from
+    // one put there after the plan.
     if now.entry().is_some_and(|now| now.kind == EntryKind::Other) {
         entry.not_kept = Some(NotKept::OtherKind);
         leave(
@@ -633,7 +633,7 @@ pub struct FolderPlanRequest {
     /// More directories the walk passes by, by their paths in the folder,
     /// beside every staging directory of the folder's restores and its
     /// overlaps' that may still stand, which the walk passes by whatever is
-    /// asked (as the milestone's builds it).
+    /// asked.
     pub pass_by: Vec<String>,
     /// The target's spans, newest first.
     pub spans: Vec<PlanSpan>,
@@ -797,8 +797,7 @@ impl super::super::WorkspaceService {
             cache_dir: &self.restore_cache,
         };
         // The directories asked for, and every staging directory of the
-        // folder's restores and its overlaps' that may still stand (as the
-        // milestone's amends the walk).
+        // folder's restores and its overlaps' that may still stand.
         let mut pass_by: BTreeSet<String> = pass_by.iter().cloned().collect();
         pass_by.extend(self.staging_passed_by(request.workspace_id, &folder)?);
         let scan = super::run(
@@ -1041,9 +1040,9 @@ mod tests {
         );
     }
 
-    // As the milestone's amends it: what stands at a path now that the
-    // restore's own restore point could not keep makes writing over it
-    // NOT_REDOABLE, an entry of another kind among them. The plan leaves such
+    // What stands at a path now that the restore's own restore point could
+    // not keep makes writing over it NOT_REDOABLE, an entry of another kind
+    // among them. The plan leaves such
     // an entry before it asks, so this holds the rule where moving that check
     // would leave it alone.
     #[test]

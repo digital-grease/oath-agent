@@ -545,7 +545,7 @@ async fn called_after_the_server_changed(
     (lab, seen, session_id, (!ok).then_some(why))
 }
 
-// (S11): a call is judged again once its connection is made, since a new
+// A call is judged again once its connection is made, since a new
 // connection lists the server's tools first. The person accepted the tracker's
 // tools and gave `get_issue` a standing answer; between host runs the server
 // changed it. The task still selects it, so the next host's first call prepares
@@ -586,7 +586,7 @@ async fn a_tool_held_back_by_its_calls_own_connection_is_refused_before_it_is_se
     );
 }
 
-// (S11): a tool its call's own connection finds no longer listed is not called
+// A tool its call's own connection finds no longer listed is not called
 // either, whatever the stored catalog said when it was prepared.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_its_calls_own_connection_finds_unlisted_is_refused_before_it_is_sent() {
@@ -606,9 +606,9 @@ async fn a_tool_its_calls_own_connection_finds_unlisted_is_refused_before_it_is_
     );
 }
 
-// (S11): a call is sent only at the definition it was prepared at. A tracker
+// A call is sent only at the definition it was prepared at. A tracker
 // recorded, with no digest, is listed first by the call's own connection, which
-// takes the server's tools on first use after the upgrade (judgment),
+// takes the server's tools on first use after the upgrade,
 // `get_issue`'s schema among them as the server changed it. The call's
 // arguments were checked against the schema stored before, so it is refused
 // before its request leaves.

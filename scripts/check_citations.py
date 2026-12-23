@@ -39,16 +39,52 @@ ALLOWED_FILES = {
 }
 ALLOWED_PREFIXES = ("scripts/licence-texts/",)
 
+# Released migrations, whose comments a store's recorded checksum covers:
+# rewording one would leave every store that applied it unopenable. Each
+# directory's migrations up to the last released are held as they are; one
+# added after them is checked as any other file is.
+RELEASED_MIGRATIONS = {
+    "crates/store/src/migrations/": 50,
+    "crates/store/src/migrations/eval/": 12,
+}
+
+
+def released_migration(path: str) -> bool:
+    directory, _, name = path.rpartition("/")
+    last = RELEASED_MIGRATIONS.get(directory + "/")
+    number = re.match(r"(\d{4})_", name)
+    return last is not None and number is not None and int(number.group(1)) <= last
+
 SHAPES = [
     ("a section sign", re.compile("§")),
     ("a design document's number", re.compile(r"`\d{2}`")),
     ("a design document's file name", re.compile(r"\b(?:[A-Z]+-){2,}[A-Z0-9-]*\d+\.md\b|\b\d{2}-[a-z]+(?:-[a-z]+)+\.md\b")),
     ("a decision identifier", re.compile(r"\b(?:PA-)?[A-Z]{2,5}-\d{3}\b(?<!SHA-256)")),
     ("a memo", re.compile(r"\b[Mm]emo\s+\d")),
-    ("a milestone by its number", re.compile(r"\bMilestones?\s+\d")),
+    ("a milestone by its number", re.compile(r"\bMilestones?[\s-]+\d|\(M\d{1,2}\)")),
+    ("a milestone in a name", re.compile(r"milestone_\d")),
+    ("a milestone without its number", re.compile(r"\b[Mm]ilestone['’]s\b|\b[Tt]he milestones? (?:that|which)\b")),
+    ("a criterion by its place", re.compile(r"(?i)\b(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last)\s+(?:acceptance\s+)?criteri(?:on|a)\b|criterion_N")),
+    ("a work unit", re.compile(r"\bunits['’]|\ba unit['’]s\b|\(\d{1,2}[a-z]\)")),
+    ("a possessive whose owner was cut", re.compile(r"(?:^\s*(?://[/!]?|#|--)\s*|[\s(])['’]s\b(?!['’])")),
+    ("who decided, and when", re.compile(r"\bowner, 20\d\d|\bsweep findings?\b|\bfindings? R\d+-\d+|\btwo sweeps\b|\bquestions of the sweep\b")),
+    ("a dated note", re.compile(r"(?i)\b(?:decided|until|since|as of)\s+20(?:25|26)-\d\d-\d\d\b|\bon 20(?:25|26)-\d\d-\d\d\b")),
+    ("a work unit by its place", re.compile(r"(?i)\b(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth)\s+unit(?:['’]s|s)?\b(?!\s+of\b)")),
+    ("a review's label", re.compile(r"\(S\d{1,2}\)|\b[Jj]udgment call \d+")),
+    ("a design judgment", re.compile(r"\*\*Judgment[*:]|(?i:\(\s*(?:a\s+)?\**judgment\**\s*\)|\*\*judgment\*\*)|\*\*\[Q\d+\]\*\*")),
+    ("the roadmap", re.compile(r"\bRoadmap\b")),
+    ("a review by its name", re.compile(r"['’]s adversarial (?:suite|sweep)")),
     ("a criterion by its number", re.compile(r"\b[Cc]riteri(?:on|a)\s+\d|\bcriteri(?:on|a)_\d")),
     ("a review's finding", re.compile(r"\bsweep['’]s\s+(?:finding|[a-z]+-\d)")),
     ("who decided", re.compile(r"\b[Tt]he owner['’]s\s+(?:choice|ask|decision|answer|review|ruling)s?\b")),
+    ("a design document's number opening a comment", re.compile(r"^\s*(?://[/!]?|#)\s*\d{2}:\s")),
+    ("a design document's path", re.compile(r"`(?:[a-z-]+/\d{2}|adr/[^`]*)`")),
+    ("a review item by its number", re.compile(r"\([Ii]tems? \d|\b(?:design|review)\s+items?\s+\d|^\s*(?://[/!]?|#)\s*Item \d+\b")),
+    ("an invariant by its number", re.compile(r"\b[Ii]nvariants?\s+\d+\b")),
+    ("a decision's status", re.compile(r"`LOCKED`|\(`(?:DEFAULT|OPEN)`\)")),
+    ("a design identifier in a name", re.compile(r"_(?:open|inv|imp|evt|adr)_0\d\d(?:_|\b)")),
+    ("a memo's answer", re.compile(r"\b\d+\.\d+\s+[A-F]\b(?=\s*[,)])")),
+    ("the design suite's version", re.compile(r"\bv0\.4\.\d+\b")),
 ]
 
 
@@ -78,7 +114,7 @@ def tracked() -> list[str]:
 def check() -> int:
     problems = []
     for path in tracked():
-        if path in ALLOWED_FILES or path.startswith(ALLOWED_PREFIXES):
+        if path in ALLOWED_FILES or path.startswith(ALLOWED_PREFIXES) or released_migration(path):
             continue
         full = ROOT / path
         if not full.is_file() or full.is_symlink():
@@ -113,6 +149,43 @@ def self_test() -> int:
         "the sweep's images-1",
         "the owner's choice of a theme",
         "the role it plays (`53`)",
+        "the pre-Milestone-3 reconciliation",
+        "fn a_demand_written_before_milestone_20_reads_back() {",
+        "present from the milestone's",
+        "the milestone that adds approvals",
+        "Retried at most once (M21).",
+        "// 85: sealed replay and live reenactment differ",
+        "//! Memory policy (`cognition/10`).",
+        "(`LOCKED`, amended by `adr/ -ledger-cursor.md`)",
+        "derived indexes rebuilt (item 9).",
+        "The design items 3 and 14 hold",
+        "// Item 3: a range",
+        "never authorized nor sent (invariant 12).",
+        "// Invariant 13: a repository's file installs nothing",
+        "Context priority class (`LOCKED`).",
+        "fn digest_carries_its_algorithm_so_open_008_stays_open() {",
+        "on 2026-10-29 (2.1 A, 2.2 C, 2.3 B).",
+        "the system's policy (as v0.4.9 amends it)",
+        "a hold recorded before the milestone's",
+        "Roadmap, second criterion: Python is not authoritative",
+        "Each test here is named `criterion_N_<what it protects>`",
+        "**Judgment** ('s note): the walk counts characters",
+        "a call it was refused (Judgment).",
+        "**[Q3]**, and the defect found",
+        "from the fifth unit's walk",
+        "'s adversarial suite, a child's view",
+        "the host's listing ('s acceptance), and the name",
+        "// 's test: a daemon killed while a turn runs",
+        "(owner, 2026-10-01), sweep findings R3-3 and R5-5: a cancel",
+        "accepted as it stands (judgment). One with",
+        "are a **judgment** open to correction",
+        "Until 2026-11-12 a command whose test named no",
+        "through the clients a person uses (on 2026-11-01 and 2026-11-02).",
+        "(third acceptance criterion).",
+        "where it crosses a boundary the units' tests",
+        "Its tenth's second half (10b) runs the notifier",
+        "// (S12): a file the program names is digested",
+        "// (judgment call 8): a join from code",
     ]
     plain = [
         "its SHA-256 and its version",
@@ -129,8 +202,39 @@ def self_test() -> int:
         "RUSTSEC-2026-0429",
         "| `10` | the model declined to answer |",
         "| `[python] idle_minutes` | `30` | a kernel unused |",
+        "a milestone of the project",
+        "the milestones a roadmap names",
+        "// 10 seconds: long enough for a slow disk",
+        "the item it names, and the items after it",
+        "a loop invariant the code holds",
+        "the `OPEN` state and the `DEFAULT` profile",
+        "version 0.4.9 of a dependency",
+        "a ratio of 2.5 to 1",
+        "an `extensions/` folder",
+        "a judgment a reviewer makes",
+        "the first unit of work a scheduler runs",
+        "a roadmap of its own",
+        "an adversarial test of the sandbox",
+        "chords: &[&[Chord::plain(KeyCode::Char('s'))]],",
+        "let (owner, _owner_events) = harness.client().await;",
+        "a grant its death leaves to the sweep",
+        "the acceptance criteria a person sets",
+        "a token issued at 2026-11-12T10:00:00Z",
+        "a unit test of the parser",
+        "the session's owner and the host's",
     ]
     failed = 0
+    for path, held in [
+        ("crates/store/src/migrations/0036_stand_in_injection.sql", True),
+        ("crates/store/src/migrations/0050_invocation_billing.sql", True),
+        ("crates/store/src/migrations/0051_next.sql", False),
+        ("crates/store/src/migrations/eval/0012_x.sql", True),
+        ("crates/store/src/migrations/eval/0013_x.sql", False),
+        ("crates/store/src/lib.rs", False),
+    ]:
+        if released_migration(path) != held:
+            print(f"released migration wrongly judged: {path}")
+            failed += 1
     for line in cited:
         if not findings("t", line):
             print(f"not caught: {line!r}")

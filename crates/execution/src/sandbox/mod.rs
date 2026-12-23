@@ -16,7 +16,7 @@
 //!
 //! *Enforcement* is a backend's ([`SandboxBackend`]). A backend either enforces
 //! a spec or refuses to launch; there is no third answer, and in particular no
-//! fallback to an unconfined process (invariant 7).
+//! fallback to an unconfined process.
 //!
 //! Every sandbox also runs under the syscall filter its spec names
 //! ([`syscall_filter`]) and in a cgroup of its own, with the memory, task and
@@ -307,7 +307,7 @@ impl WorkspaceAccess {
     /// This access, for a workspace that is an `EPHEMERAL` view when
     /// `ephemeral`: a view that is never finalized or published is mounted
     /// read-write whenever it is mounted at all, so a verifier that holds no
-    /// write capability can still build and test in it (as amended). What is
+    /// write capability can still build and test in it. What is
     /// hidden stays hidden: the rule changes how a visible workspace is mounted,
     /// never whether it is.
     #[must_use]
@@ -652,9 +652,8 @@ pub fn with_protected(
 /// empty read-only file or directory, `SECRET_PATH`, or a copy without its
 /// credential, `SECRET_REDACTED`. The spec names each by its target inside the
 /// sandbox alone, recording no host path and no content; the backend binds it
-/// from the host's [`MaskFiles`]. Since the milestone's the masks over a socket
-/// or a FIFO are laid here too, `CHANNEL_MASK`, the same empty read-only file
-/// over each.
+/// from the host's [`MaskFiles`]. The masks over a socket or a FIFO are laid
+/// here too, `CHANNEL_MASK`, the same empty read-only file over each.
 #[must_use]
 pub fn with_masked(
     mut spec: SandboxSpec,
@@ -942,7 +941,7 @@ pub fn derive_spec(
         }
         // The project's policy files, the same way and for a stronger reason:
         // a policy file a process could write would be repository text
-        // granting authority (invariant 10). Nothing reads one from a read-only
+        // granting authority. Nothing reads one from a read-only
         // workspace that it could have changed.
         if workspace == MountAccess::ReadWrite {
             mounts.push(SandboxMount {
@@ -1552,7 +1551,7 @@ mod tests {
         }
     }
 
-    // (S12): a project's server's program file bound through the workspace lies
+    // A project's server's program file bound through the workspace lies
     // over the workspace and beneath every mask, so a mask over the same place
     // still covers it; any other extension mount still lies over the rest.
     #[test]

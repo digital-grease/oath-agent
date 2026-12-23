@@ -579,7 +579,7 @@ async fn a_paused_sessions_wait_is_answered_and_its_turn_goes_on_at_resume() {
     rt.shutdown().await;
 }
 
-// Item 17: a server that refuses the call itself for more scope refused it
+// A server that refuses the call itself for more scope refused it
 // before acting, so its operation ends definitely and, never back to
 // `REQUESTED`, the call is asked again as a new operation held unsent; the
 // scopes the server asked are kept for the next sign-in, which asks for them;
@@ -658,7 +658,7 @@ async fn a_call_refused_for_more_scope_is_held_again_and_sent_once_after_consent
     rt.shutdown().await;
 }
 
-// 's judgment: a search names an integration whose person has not signed in, by
+// A search names an integration whose person has not signed in, by
 // the name the person configured and in the host's own words, so the agent
 // knows it exists; nothing its server says reaches the agent.
 #[tokio::test(flavor = "multi_thread")]
@@ -887,7 +887,7 @@ fn the_child(lab: &Lab, session_id: SessionId) -> oath_core::agent::AgentInstanc
     children.into_iter().next().unwrap()
 }
 
-// C, ('s carried case): a child handed a remote server's tool calls it while
+// A child handed a remote server's tool calls it while
 // its person is signed out; the call is held unsent, the child's turn waiting
 // durably on the integration and its parent joined on it, listed as the
 // person's pending sign-in naming the child; the person's sign-in wakes it, and

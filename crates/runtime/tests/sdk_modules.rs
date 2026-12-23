@@ -1,4 +1,4 @@
-//! The six SDK modules (item 3), in a real kernel in a real sandbox:
+//! The six SDK modules, in a real kernel in a real sandbox:
 //! `oath.memory`, `oath.history`, `oath.agents`, `oath.integrations`,
 //! `oath.workspace` and `oath.task`, each method a typed front over the tool it
 //! names, taking that tool's arguments; their handles kept across a kernel's
@@ -244,7 +244,7 @@ print("h=" + json.dumps([any(e.id == MESSAGE for e in found), type(page[0]).__na
     assert_ne!(h[4], h[5]);
 }
 
-// Invariant 2: `task.current()` is a `TaskRef`, a copy, and changing it changes
+// `task.current()` is a `TaskRef`, a copy, and changing it changes
 // nothing; its `update` proposes against the version it holds, through the
 // tool, and the turn's own state follows.
 #[test]
@@ -277,7 +277,7 @@ print("t=" + json.dumps({"kind": type(mine).__name__, "id": mine.id, "before": b
     assert_eq!(state.version, before + 1);
 }
 
-// Invariant 8: a join from code answers with each child's result as the host
+// A join from code answers with each child's result as the host
 // composed it, a child's inference, its handle the child's; a cancel and a
 // message are answered typed; and the execution says its result is no more than
 // a subagent's inference, and names what its join read.
@@ -525,7 +525,7 @@ print("k=" + json.dumps([type(h).__name__ for h in kept] + [kept[0].id == m.id])
     );
 }
 
-// Invariant 8: a handle of another session's, its child, its task, a memory
+// A handle of another session's, its child, its task, a memory
 // only that session may see, or of something gone, a memory the person forgot,
 // is dropped `HANDLE_INVALID` at a restore, however the code came by its
 // identity: rebuilding a handle reaches nothing its agent could not.
@@ -660,7 +660,7 @@ print("p=" + json.dumps({"kind": type(out).__name__, "status": out.status,
     assert!(lab.dir.path().join("workspace/more-notes.txt").exists());
 }
 
-// Invariant 4 (provenance): a proposal from code naming no citation cites what
+// Provenance: a proposal from code naming no citation cites what
 // its execution read, each call named in the proposal's recorded arguments and
 // its outcome among the proposal's sources, and never a memory tool's call, a
 // note least of all; and it is a proposal, an unverified shadow item, never a
@@ -717,7 +717,7 @@ print("p=" + json.dumps({"kind": type(made).__name__, "outcome": made.outcome,
     );
 }
 
-// Invariant 10 (provenance): a memory resting on an MCP tool's words, cited
+// Provenance: a memory resting on an MCP tool's words, cited
 // from code by default, rests on them at `EXTERNAL_SOURCE`, never as a direct
 // observation, even once a curator promotes it.
 #[test]
@@ -912,7 +912,7 @@ print("s=" + json.dumps([said.count("ok"), said[-1]]))
     assert_eq!(oath_runtime::sdk::MAX_PROPOSALS_PER_EXECUTION, 16);
 }
 
-// Invariant 4 (hallucination): what code proposes, even against what the person
+// Hallucination: what code proposes, even against what the person
 // said, is recalled only as an unverified shadow item, never as a memory, and
 // the person's memory stands as they stated it.
 #[test]
@@ -947,7 +947,7 @@ print("r=" + json.dumps({"outcome": made.outcome,
     assert!(kept.forgotten_at.is_none());
 }
 
-// (judgment call 8): a join from code that a child's question ends early marks
+// A join from code that a child's question ends early marks
 // the question read, as the model's join would, so the model's next context no
 // longer shows it; the execution's observation names the message, its sender,
 // type and words, so the model never misses a question its code consumed, and
@@ -955,7 +955,7 @@ print("r=" + json.dumps({"outcome": made.outcome,
 //
 // A child runs only while its parent waits, which an execution does only; so
 // here the question arrives as a child's `agents.message` records it, while the
-// code runs and after the model's context was compiled, the moment at which 's
+// code runs and after the model's context was compiled, the moment at which
 // children will ask.
 #[test]
 fn a_question_the_codes_join_read_is_named_to_the_model() {
@@ -1061,7 +1061,7 @@ print("j=" + json.dumps(seen))
     );
 }
 
-// Item 5: a group is convenience, not ownership. Leaving its block by an
+// A group is convenience, not ownership. Leaving its block by an
 // exception cancels the children it delegated and raises the block's own error;
 // each child is recorded as any delegation's, its parent the root, and no group
 // is recorded.
@@ -1102,7 +1102,7 @@ except ValueError as e:
     );
 }
 
-// Item 5: leaving a group's block joins its children, the join waiting inside
+// Leaving a group's block joins its children, the join waiting inside
 // the execution while they run, as a child runs while its parent waits; nothing
 // is cancelled, and `joined` holds each child's result.
 #[test]
@@ -1245,7 +1245,7 @@ print("t=" + json.dumps({"kinds": [type(by_proxy).__name__, type(by_call).__name
     );
 }
 
-// 's as built (amended after the sweep): `memory.as_of` sends an instant. An
+// `memory.as_of` sends an instant. An
 // aware `datetime` is sent as UTC; a naive one names no instant and is refused
 // `InvalidArguments`, saying so, before anything is sent.
 #[test]

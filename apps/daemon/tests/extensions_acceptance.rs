@@ -1,5 +1,5 @@
 //! The extensions and MCP acceptance over the real socket, for the criteria a
-//! client and a host's restart decide (2.4 C, 2.5 B).
+//! client and a host's restart decide.
 //!
 //! - A call to a server that asks for a sign-in, its person having revoked the
 //!   host's access at the server, and then one that asks for more consent, each

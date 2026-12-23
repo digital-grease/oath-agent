@@ -1015,7 +1015,7 @@ mod tests {
 
     #[test]
     fn the_default_policy_describes_working_rather_than_permitting() {
-        // 13: prompt semantics and runtime authority stay separate. A policy
+        // Prompt semantics and runtime authority stay separate. A policy
         // fragment that reads like a grant invites a model to treat it as one.
         let policy = DEFAULT_SYSTEM_POLICY.to_lowercase();
         for granting in [

@@ -528,7 +528,7 @@ pub struct Reader {
 /// A message from a tainted task taints its recipient's, in the same commit
 /// as its read, caused by it: a child's to its parent, a parent's to its child,
 /// and a private remote agent's question, whose task is tainted from its
-/// delegation. **Judgment:** the sender's task as it is when the message is
+/// delegation. It is the sender's task as it is when the message is
 /// read, not as it was when the message was sent, so a message sent just before
 /// its sender was tainted still taints, erring toward the question rather than
 /// a clock's order.

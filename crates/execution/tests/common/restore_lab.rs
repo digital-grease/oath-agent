@@ -1,5 +1,5 @@
 //! A restore point's scan's fixture: a folder, a host over it with a restore
-//! store, and recording a scan as the milestone's will, shared by
+//! store, and recording a scan as the runtime does, shared by
 //! `restore_scan` and `handle_races`.
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -165,7 +165,7 @@ impl Lab {
         self.scan_within(bounds(), UndoPaths::none())
     }
 
-    /// Record `scan` as the milestone's will: its state stored, whole or a
+    /// Record `scan` as the runtime does: its state stored, whole or a
     /// difference, its row and what it holds committed in one last commit that
     /// checks again every content it reused, and the host's cache told; then
     /// its locks let go.

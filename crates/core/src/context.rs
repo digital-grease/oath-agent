@@ -161,7 +161,7 @@ pub enum ContextAuthority {
     /// The constraints the person set for a task, the terms they gave and
     /// what they refused, decided by where each came from and never by its
     /// words: above a trusted project's instructions and below the person's
-    /// current words and the system's policy (as v0.4.9 amends it). Nothing the
+    /// current words and the system's policy. Nothing the
     /// agent or a repository writes reaches it, and it grants nothing.
     UserConstraint,
     /// What the user is asking for right now.
@@ -188,7 +188,7 @@ impl ContextAuthority {
     }
 }
 
-/// Context priority class (`LOCKED`).
+/// Context priority class.
 ///
 /// Pressure must reduce lower-priority fidelity before higher-priority
 /// correctness-critical information. `Ord` places the *most* protected class
@@ -1018,7 +1018,7 @@ mod tests {
     // A demand written nothing of locality and reads back as not requiring a
     // local route.
     #[test]
-    fn a_demand_written_before_milestone_20_reads_back_as_not_requiring_a_local_route() {
+    fn a_demand_written_without_locality_reads_back_as_not_requiring_a_local_route() {
         let demand = ContextDemand {
             id: ContextDemandId::generate(),
             session_id: SessionId::generate(),
@@ -1112,7 +1112,7 @@ mod tests {
 
     #[test]
     fn a_semantic_message_keeps_its_authority_separate_from_its_role() {
-        // 53: a renderer must not turn memory evidence into a system message.
+        // A renderer must not turn memory evidence into a system message.
         // That rule is only checkable because the two travel together.
         let memory = SemanticMessage::text(
             SemanticRole::MemoryEvidence,

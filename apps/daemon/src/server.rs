@@ -27,7 +27,7 @@
 //!
 //! # A slow client cannot block the runtime
 //!
-//! And its invariant 3. The queue is bounded, so a client that stops reading backs up
+//! The queue is bounded, so a client that stops reading backs up
 //! its own fan-out task, which then falls behind the event bus. The bus drops for a
 //! lagging subscriber rather than blocking the writer, and the fan-out task notices
 //! and catches up **from the ledger**. Durable events are never lost by a slow
@@ -227,7 +227,8 @@ pub struct Daemon {
     /// process holds it and beats each minute.
     host_lock: std::sync::Mutex<Option<HostLock>>,
     /// Whether a client's `daemon.stop` asked for the stop, answered before
-    /// the wind-down began ('s `daemon.stop_requested`).
+    /// the wind-down began; only such a stop passes the failpoint
+    /// `daemon.stop_requested`.
     stop_asked: AtomicBool,
     /// Where its deployments are declared, when its model is what
     /// `models.toml` declares: a session is created only while one is. `None`
@@ -2075,8 +2076,7 @@ impl Daemon {
                 // as a pause is, so a person answers whatever the session is
                 // doing; the turn that waits on it resumes behind that, as
                 // after an answered approval, and a paused session's only
-                // once its person resumes it. The answer grants nothing
-                // (invariant 10).
+                // once its person resumes it. The answer grants nothing.
                 let answered = self.runtime.answer_question(by, question_id, &answer)?;
                 self.resume_in_background(answered.session_id);
                 Ok((

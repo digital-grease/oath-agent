@@ -225,9 +225,9 @@ pub fn llama_cpp_window(body: &[u8]) -> Option<u64> {
 /// Ollama's window from its `/api/show`: the `num_ctx` the model's
 /// parameters set, which is what it serves, else its `<architecture>.context_length`.
 ///
-/// **Judgment** ("Ollama's context length"): a model's own `num_ctx` is read first,
-/// since Ollama serves that window and cuts what is past it; the probe's window check
-/// finds a window served shorter than drafted.
+/// A model's own `num_ctx` is read first, since Ollama serves that window and cuts
+/// what is past it; the probe's window check finds a window served shorter than
+/// drafted.
 #[must_use]
 pub fn ollama_window(body: &[u8]) -> Option<u64> {
     let value: Value = serde_json::from_slice(body).ok()?;

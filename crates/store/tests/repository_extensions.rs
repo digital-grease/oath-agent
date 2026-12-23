@@ -2048,7 +2048,7 @@ fn resources_and_prompts_are_replaced_whole_with_each_listing() {
     );
 }
 
-// 's rule: a remote agent lists no resources or prompts.
+// A remote agent lists no resources or prompts.
 #[test]
 fn a_remote_agent_is_refused_resources_and_prompts() {
     let h = Harness::new();

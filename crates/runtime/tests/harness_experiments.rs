@@ -1123,7 +1123,7 @@ fn a_hard_gate_failure_blocks_promotion_even_when_the_candidate_does_better() {
 
 #[test]
 fn a_case_round_trips_through_its_versioned_format_and_rejects_unknown_fields() {
-    // 81: an EvalCase schema in a data format. Unknown fields are refused so a
+    // An EvalCase schema in a data format. Unknown fields are refused so a
     // typo cannot silently change what a case means.
     let json = serde_json::to_string_pretty(&case()).unwrap();
     let back: EvalCase = serde_json::from_str(&json).unwrap();
@@ -1134,7 +1134,7 @@ fn a_case_round_trips_through_its_versioned_format_and_rejects_unknown_fields() 
 
 #[test]
 fn a_case_s_constraints_become_its_initial_task_contract() {
-    // 02: agreed at assignment, before the first turn, on the task's contract;
+    // Agreed at assignment, before the first turn, on the task's contract;
     // not on the session, and not as runtime TaskConstraint records.
     let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());
@@ -1197,7 +1197,7 @@ fn an_export_file_changed_on_disk_is_refused_rather_than_trusted() {
 
 #[test]
 fn an_export_never_writes_to_the_ledger() {
-    // 85: exporters and lab processes are read-only against production records.
+    // Exporters and lab processes are read-only against production records.
     // Exporting, comparing and reopening append nothing.
     let dir = crate::scratch::tempdir().unwrap();
     let lab = open_lab(dir.path());

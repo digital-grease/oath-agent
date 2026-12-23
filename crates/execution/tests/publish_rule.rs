@@ -167,9 +167,8 @@ fn a_processs_network_is_asked_at_the_profile_layer_and_a_value_at_the_compiled_
 
 // The host's built-in rule for a secret path's read, `REQUIRE_APPROVAL` for
 // `workspace.secret_path_read` at the profile layer, as a classified path's
-// write's is: since the milestone's enforces it, asked about with no rule
-// stored, a policy file's plain `ALLOW` does not waive it, and its `DENY`
-// denies.
+// write's is: enforced, asked about with no rule stored, a policy file's
+// plain `ALLOW` does not waive it, and its `DENY` denies.
 #[test]
 fn a_secret_paths_read_is_asked_at_the_profile_layer_and_a_plain_allow_does_not_waive_it() {
     use oath_core::capability::BUILT_IN_SECRET_PATH_RULE;

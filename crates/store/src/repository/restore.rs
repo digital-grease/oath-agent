@@ -8,17 +8,18 @@
 //! restore point's change list needs; and `restore_journals` with
 //! `restore_journal_points` and `restore_journal_paths`, a person's restore.
 //!
-//! As built in the milestone's, the bare repositories: each table's rows
-//! written and read whole, each record validated as it is written. Added what
-//! the restore store ([`crate::restore`]) writes and judges by: a blob's row,
+//! The bare repositories: each table's rows written and read whole, each
+//! record validated as it is written. And what the restore store
+//! ([`crate::restore`]) writes and judges by: a blob's row,
 //! written under the writer in a batch's transaction, and removed only when no
 //! row names its digest ([`names_blob`]); what a folder's latest state holds of
 //! each content, `holders` and `released_seq?`, moved by each scan's difference
 //! (`hold`); a restore point's close with its counts, its change list and the
 //! contents that list needs ([`RestorePointClose`]); a folder's sequence of
 //! scans read in order; and which contents a folder may let go
-//! ([`removable_contents`]), the rule expiry, the milestone's, applies. Taking
-//! and closing restore points at a turn's spans is 's; a restore the eighth's.
+//! ([`removable_contents`]), the rule expiry applies. Taking and closing
+//! restore points at a turn's spans, and a person's restore, are the
+//! runtime's.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -280,7 +281,7 @@ fn scan_from_row(row: &rusqlite::Row<'_>) -> StoreResult<WorkspaceScan> {
 }
 
 /// Record a restore point, validated first. Commits with
-/// `workspace.restore_point.taken`, from the milestone's.
+/// `workspace.restore_point.taken`.
 ///
 /// # Errors
 ///
@@ -455,7 +456,7 @@ pub fn point_contents(
 
 /// Record a restore's journal, validated first, with the restore points it
 /// undoes and the paths it may write, each once. Commits with
-/// `workspace.restore.started`, from the milestone's.
+/// `workspace.restore.started`.
 ///
 /// # Errors
 ///
@@ -1091,7 +1092,7 @@ pub fn missing_blobs<'a>(
 /// its latest state holds it, no kept restore point of the folder needs it, and
 /// it was released before the oldest restore point still open on the folder was
 /// taken, so a content an open restore point found, and another session's close
-/// let go of, is never removed under it. Expiry, the milestone's, applies it;
+/// let go of, is never removed under it. Expiry applies it;
 /// the restore store re-judges each under the writer before it removes one
 /// ([`crate::restore::RestoreStore::remove_contents`]).
 ///
@@ -1370,7 +1371,7 @@ pub fn unnamed_blobs(connection: &Connection) -> StoreResult<Vec<(ContentDigest,
 /// how, its changes counted by kind and by writer, its change list in the
 /// restore store, the contents that list needs, which `restore_point_contents`
 /// names, and the sessions whose turns overlapped its span. Commits with
-/// `workspace.restore_point.closed`, from the milestone's.
+/// `workspace.restore_point.closed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePointClose {
     /// The restore point.
@@ -1481,8 +1482,7 @@ pub fn open_points(
 
 /// Every restore point still open, in any folder, oldest first: what a
 /// host's start reads at its step 8, closing a turn's span's and passing by a
-/// restore's own, which only the settling of its restore's journal closes (the
-/// milestone's 's).
+/// restore's own, which only the settling of its restore's journal closes.
 ///
 /// # Errors
 ///
@@ -1737,7 +1737,7 @@ fn opt_digest_from_sql(
 }
 
 /// The folders `workspace_id`, and every recorded folder that holds it or
-/// that it holds, quoted for an `IN` list ('s whole set).
+/// that it holds, quoted for an `IN` list.
 fn folder_set(connection: &Connection, workspace_id: WorkspaceId) -> StoreResult<String> {
     let mut folders = super::instruction::overlapping_folders(connection, workspace_id)?;
     folders.push(workspace_id);

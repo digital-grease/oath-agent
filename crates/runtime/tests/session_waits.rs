@@ -1178,7 +1178,7 @@ async fn an_answer_to_a_paused_session_is_recorded_and_its_turn_waits_for_the_re
     assert_eq!(resumed.assistant_message.as_deref(), Some("on dev"));
 }
 
-// Invariant 10: an answer grants nothing. The person saying yes to reading a
+// An answer grants nothing. The person saying yes to reading a
 // file is their words; the read still asks for its approval, as policy says it
 // must.
 #[tokio::test]

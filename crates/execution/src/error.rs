@@ -66,7 +66,7 @@ pub enum CapabilityError {
 
     /// This build cannot enforce the capability on this platform at all.
     ///
-    /// Invariant 8: an unsupported platform capability must not become
+    /// An unsupported platform capability must not become
     /// implicitly allowed. Distinct from [`Self::Denied`] carrying
     /// [`DenialReason::UnenforceableConstraint`], which is a grant whose bound
     /// this build cannot yet account for.
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn a_denial_carries_no_recovery_hint() {
-        // 22: hints are not instructions overriding policy. Suggesting a retry
+        // Hints are not instructions overriding policy. Suggesting a retry
         // after a refusal would be exactly that.
         let denied = CapabilityError::Denied {
             capability: "process.exec".parse().unwrap(),

@@ -3,7 +3,7 @@
 //! A process given a secret's value may print it, and what it prints
 //! becomes an `exec`'s preview, an artifact, an observation the model reads
 //! and the events that carry it. Each of those is a record, and a record
-//! never holds a credential (invariant 5), so every byte a process holding a
+//! never holds a credential, so every byte a process holding a
 //! value prints passes through a [`Scrubber`] before anything keeps it: the
 //! exact bytes of each value, and their base64 forms, are replaced by
 //! [`REDACTED`].

@@ -1360,7 +1360,7 @@ fn instruction_path(path: &str) -> RuntimeResult<String> {
 /// whose root workspace is `workspace_id`, at `digest`, the digest of the
 /// content `oath instructions show` printed: the person's act on authority,
 /// recorded as `workspace.instruction.accepted` naming them. One file at a
-/// time, its path and digest both given. **Judgment:** no acceptance of every
+/// time, its path and digest both given. A choice: no acceptance of every
 /// file at once, since the hold is persistence defence and its review the one
 /// release. The content accepted is kept as what a later change is shown
 /// against, the content shown, copied from the record's `read_artifact_id`.

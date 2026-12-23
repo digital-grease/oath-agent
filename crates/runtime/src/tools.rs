@@ -590,8 +590,8 @@ impl ToolCatalog {
     /// first, and return those ended. The turn calls it once the task is tainted,
     /// before a call runs, and before a result that taints it is read.
     ///
-    /// **Judgment**: a process's destinations are fixed at its launch (choice 12),
-    /// so a network granted before the taint would carry out whatever reached the
+    /// A process's destinations are fixed at its launch, so a network
+    /// granted before the taint would carry out whatever reached the
     /// process after it, through `process.stdin` or the workspace it reads, though a
     /// launch now would be asked on the taint's account. It is ended, as a local
     /// server whose grant no longer answers is, and starting it again asks; asking
@@ -1465,7 +1465,7 @@ impl ToolCatalog {
                 ))
             }),
             // Under `artifact.read`, as `artifact.read` is, through the same
-            // broker (invariant 7). Whether the route takes an image, and
+            // broker. Whether the route takes an image, and
             // reaches its model on this host's network, is the loop's to say,
             // before it runs ([`PreparedCall::on_route`]); until it says,
             // neither.
@@ -3331,7 +3331,7 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         // with a result has ended, and cancelling it again changes nothing.
         // Admitting one, sending a message, and a memory's proposal or a
         // note are settled the same way, by whether this host's own store
-        // committed it (item 16): a person is not asked what the store can
+        // committed it: a person is not asked what the store can
         // answer.
         "agents.cancel" | "agents.delegate" | "agents.restart" | "agents.message"
         | "memory.propose" | "memory.note" => RecoveryStrategy::ReconcileAgentRegistry,
@@ -3425,9 +3425,9 @@ const READ_CLOSING_BYTES: usize = 256;
 /// `first_line` to read on from. A first line longer than a read shows is
 /// shown cut, and said to be.
 ///
-/// Until 2026-11-17 every read not of the whole file ended "truncated; ask
-/// for a line range", a read of a range that reached the file's end
-/// included, and one past 2 KiB was cut part way through a line by
+/// Before this was fixed, every read not of the whole file ended
+/// "truncated; ask for a line range", a read of a range that reached the
+/// file's end included, and one past 2 KiB was cut part way through a line by
 /// [`truncate`], which kept neither that line whole nor where to read on.
 fn read_observation(
     content: &oath_execution::capability::filesystem::FileContent,
@@ -3731,8 +3731,8 @@ mod tests {
 
     #[test]
     fn the_catalogue_offers_exactly_the_tools_that_exist() {
-        // Roadmap four; `task.update` joins them because 20 makes it the only
-        // route to a task-state proposal; adds process tools artifact tools.
+        // The four basic tools, the process tools, the artifact tools, and
+        // `task.update`, the only route to a task-state proposal.
         let names: Vec<String> = ToolCatalog::descriptors()
             .into_iter()
             .map(|tool| tool.name)
@@ -3840,7 +3840,7 @@ mod tests {
 
     #[test]
     fn a_descriptor_carries_no_security_metadata() {
-        // 22: required capabilities and risk metadata stay host-side. Sending
+        // Required capabilities and risk metadata stay host-side. Sending
         // them would put security metadata into a prompt where a model could
         // reason about it.
         for tool in ToolCatalog::descriptors() {
@@ -3971,7 +3971,7 @@ mod tests {
         );
     }
 
-    // Item 16: what this host's own store records is reconciled from it, so a
+    // What this host's own store records is reconciled from it, so a
     // person is never asked to resolve whether a child was admitted, a message
     // sent or a note kept.
     #[test]

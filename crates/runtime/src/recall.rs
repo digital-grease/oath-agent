@@ -1,5 +1,4 @@
-//! Recall: which memories reach a model, and how they are shown
-//! (`cognition/12`).
+//! Recall: which memories reach a model, and how they are shown.
 //!
 //! Three paths, one procedure. Candidates are eligible by scope first, which
 //! the store's query enforces; each channel that runs proposes candidates,

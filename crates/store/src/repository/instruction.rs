@@ -547,8 +547,8 @@ pub fn writers_since(
 /// - With no mark, one started and not yet marked counts, its targets not
 ///   yet known, failing closed, until its mark is written. One that ended
 ///   `FAILED` or `CANCELLED` unmarked wrote nothing and does not count.
-///   **Judgment**: one that ended any other way unmarked counts: a patch has
-///   completed unmarked only wrote marks, and what it wrote is not known.
+///   One that ended any other way unmarked counts, failing closed: what it
+///   wrote is not known.
 pub(crate) fn patch_may_have_written(
     status: &str,
     marked: bool,

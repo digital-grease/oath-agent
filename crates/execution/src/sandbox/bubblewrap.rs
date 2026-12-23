@@ -815,7 +815,7 @@ impl BubblewrapBackend {
 }
 
 /// A spec naming a record this build does not yet enforce is refused, as
-/// `RESTRICTION_UNAVAILABLE`, rather than launched without it (invariant 7).
+/// `RESTRICTION_UNAVAILABLE`, rather than launched without it.
 ///
 /// The records arrive and their enforcement in the units after it: the cgroup's
 /// limits in the second, protected paths in the fourth, a secret reference's
@@ -2658,7 +2658,7 @@ mod tests {
 
     #[test]
     fn a_stand_in_is_delivered_only_into_a_sandbox_whose_network_goes_through_its_gateway() {
-        // Invariant 7: a stand-in is useless but through its gateway, so a spec
+        // A stand-in is useless but through its gateway, so a spec
         // naming one with no network is malformed, BACKEND_FAILED, whatever
         // made it. Every other record, the cgroup's limits, the protected
         // paths, a value and the gateway, is enforced.
@@ -2731,7 +2731,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_channel_is_masked_by_the_empty_file_and_one_unwritten_or_changed_since_is_refused() {
-        // Invariant 7: a socket and a FIFO in the workspace at launch are each
+        // A socket and a FIFO in the workspace at launch are each
         // named CHANNEL_MASK by their target alone, after the workspace, and
         // bound over by the empty read-only file; a spec naming one the host
         // wrote nothing for is refused as unenforced, and one over a path no
@@ -2890,7 +2890,7 @@ mod tests {
         );
     }
 
-    // Item 1: the host's own executable, held by the descriptor it opened at
+    // The host's own executable, held by the descriptor it opened at
     // its start, is bound from that descriptor at the step's and the
     // forwarder's places, each on a descriptor of its own, and never by the
     // path it was opened at; a launch maps both.
@@ -2986,7 +2986,7 @@ mod tests {
 
     #[test]
     fn a_spec_restricted_by_landlock_is_refused_without_the_hosts_step_or_its_mount_whole() {
-        // Invariant 7: APPLIED with no step bound is refused
+        // APPLIED with no step bound is refused
         // RESTRICTION_UNAVAILABLE; APPLIED without its mount, or with two, or a
         // writable one, and a spec not restricted that names the step, are
         // refused as malformed; UNAVAILABLE, or nothing, is launched with no
@@ -3201,7 +3201,7 @@ mod tests {
 
     #[test]
     fn a_secret_mask_with_no_files_written_or_over_a_path_changed_since_is_refused() {
-        // Invariant 7: a spec naming a mask the host wrote nothing for is
+        // A spec naming a mask the host wrote nothing for is
         // refused as unenforced, and one over a path that is no longer what the
         // walk judged, a link now, or gone, is refused rather than masking what
         // was not judged.

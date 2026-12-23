@@ -5718,8 +5718,8 @@ async fn wait_for_stop() {
 ///
 /// The daemon and the shell both need one: a turn does synchronous SQLite work
 /// inside an async call, and on a single-threaded runtime that would stall every
-/// other connection while it ran — which is exactly what and its invariant 3
-/// forbid. Its workers and its blocking pool are given
+/// other connection while it ran, and no connection may stall another. Its
+/// workers and its blocking pool are given
 /// [`oath_runtime::HOST_THREAD_STACK_BYTES`] each, since a daemon runs a
 /// session's turn on a worker.
 fn block_on_multi<T>(

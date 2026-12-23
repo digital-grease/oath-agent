@@ -267,7 +267,7 @@ pub enum Launching<'a> {
     Call(&'a oath_execution::capability::Authorization),
     /// A search's listing, a person's prompt, or a sign-in's check: what
     /// runs is reused, and a server not running is started holding nothing
-    /// of its own, as every local server was before (a **judgment**: no
+    /// of its own, as every local server was before (a choice: no
     /// question is asked where nothing the agent asked for is sent).
     Listing,
 }
@@ -600,7 +600,7 @@ impl McpGateway {
     /// A connection to an integration that no longer takes part is
     /// refused, and one its integration was disabled while it was being
     /// made is not kept: its server is stopped, its own grants revoked
-    /// first, and nothing of the call that needed it is sent (item 35).
+    /// first, and nothing of the call that needed it is sent.
     ///
     /// # Errors
     ///
@@ -619,7 +619,7 @@ impl McpGateway {
     ) -> Result<Arc<Connection>, CapabilityError> {
         // A local server that mounts the session's workspace sees the
         // person's folder, never a child's view, so no child reaches it,
-        // whatever was handed (invariant 11).
+        // whatever was handed.
         if config.transport == IntegrationTransport::Stdio
             && config.workspace != WorkspaceRequest::None
             && self.delegators_root(context)?.is_some()
@@ -1452,7 +1452,7 @@ impl McpGateway {
     /// A listing of resources or of prompts that fails, or passes its bound,
     /// records none of that kind and leaves the tools standing: a URI is
     /// then read only through a link, and no prompt is offered, until the
-    /// next listing (a **judgment**: a server's broken resources must not
+    /// next listing (a choice: a server's broken resources must not
     /// cost the person its tools).
     async fn list(
         &self,

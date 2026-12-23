@@ -277,7 +277,7 @@ pub enum PersonQuestionStatus {
 /// waits durably to have answered (`USER_INPUT`).
 ///
 /// The question and the answer are words between the agent and the person,
-/// bounded and inline. An answer grants nothing (invariant 10): an effect still
+/// bounded and inline. An answer grants nothing: an effect still
 /// needs its grant and, where policy says so, an approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -421,8 +421,8 @@ pub enum TurnIntent {
 
 /// Why an agent-loop continuation stopped.
 ///
-/// this list is closed, and `adr/ -loop-termination-outcome.md` decides its
-/// shape: an outcome is recorded **beside** a [`TurnStatus`], never as one.
+/// This list is closed, and an outcome is recorded **beside** a
+/// [`TurnStatus`], never as one.
 ///
 /// The two answer different questions. [`TurnStatus`] says which lifecycle state
 /// the turn reached; `LoopOutcome` says why the loop stopped. Collapsing them
@@ -460,7 +460,7 @@ pub enum LoopOutcome {
     /// The model declined to answer.
     ///
     /// A semantic outcome of inference, not an availability failure and not a
-    /// runtime failure (`LOCKED`). The provider answered, the invocation is
+    /// runtime failure. The provider answered, the invocation is
     /// `COMPLETED`, and the turn reached [`TurnStatus::Completed`]: nothing
     /// malfunctioned, and the answer was a declining to answer.
     ///
@@ -597,8 +597,8 @@ pub struct Turn {
 /// interrupted, when that host last showed it was alive. Absent for a turn
 /// that completed. Explanatory, never authorizing.
 ///
-/// As built, the record alone: the runtime writes its detail and attempts from
-/// the milestone's, and its `host_last_alive_at?` from its fourteenth.
+/// The record alone: the runtime writes its detail, its attempts and its
+/// `host_last_alive_at?`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TurnEnding {
@@ -626,7 +626,7 @@ pub struct TurnAttempt {
     /// The deployment tried.
     pub deployment_id: DeploymentId,
     /// Its configured name, as `models.toml` gives it, which the person's
-    /// words name. **Judgment**: recorded beside the identity, since a client is
+    /// words name. Recorded beside the identity, since a client is
     /// shown the name and never a deployment's identity.
     pub deployment: String,
     /// The endpoint's host, never its path, query or credential; absent for
@@ -644,8 +644,7 @@ pub struct TurnAttempt {
 /// What a turn used, summed over its invocations, carried by
 /// `turn.completed` as `usage?`.
 ///
-/// As built, the record alone: the runtime computes it from the milestone's
-/// (10b).
+/// The record alone: the runtime computes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TurnUsage {
@@ -726,12 +725,11 @@ impl Priced {
 
     /// Whether calls of `self` and of `other`, together, have a price.
     ///
-    /// **Judgment** (10b), deciding how a turn mixing a plan, priced and
-    /// unpriced calls is classed, left it: one call with no price leaves the
-    /// whole with none, so a sum missing a part is never shown as the cost;
-    /// calls on a plan and calls with a cost together have one, the plan's
-    /// share being zero, which is what it cost; only calls all on a plan are
-    /// the plan's.
+    /// A turn mixing a plan, priced and unpriced calls is classed so: one
+    /// call with no price leaves the whole with none, so a sum missing a part
+    /// is never shown as the cost; calls on a plan and calls with a cost
+    /// together have one, the plan's share being zero, which is what it cost;
+    /// only calls all on a plan are the plan's.
     #[must_use]
     pub const fn and(self, other: Self) -> Self {
         match (self, other) {

@@ -3,8 +3,8 @@
 //!
 //! **A person's act, at their terminal.** Nothing here is a tool, an SDK
 //! method or a client protocol method: the CLI calls it in its own process,
-//! as the local user by being that process, and an agent can reach none of it
-//! (invariant 13). A daemon that serves the folder is not told: it reads the
+//! as the local user by being that process, and an agent can reach none of it.
+//! A daemon that serves the folder is not told: it reads the
 //! folder's record at each execution, so the next execution of every session
 //! working there sees the change ([`crate::kernels`]). A repository's file
 //! installs nothing: the CLI reads a requirements file only when the person

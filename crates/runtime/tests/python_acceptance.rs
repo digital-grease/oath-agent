@@ -211,7 +211,7 @@ const CRASH: &str = "import os\nos._exit(1)";
 
 #[test]
 fn a_python_variable_survives_model_turns() {
-    // Roadmap, first criterion. Two prompts are two turns, each with its own
+    // Two prompts are two turns, each with its own
     // model calls; the namespace is the session's, not the turn's.
     let lab = Lab::new();
     let runtime = lab.runtime(&[
@@ -244,7 +244,7 @@ fn a_python_variable_survives_model_turns() {
 
 #[test]
 fn the_kernel_restarts_while_task_state_survives() {
-    // Roadmap, second criterion: Python is not authoritative state, so losing
+    // Python is not authoritative state, so losing
     // the kernel loses nothing the task depends on, and the next kernel is
     // restored from the last save.
     let lab = Lab::new();
@@ -300,7 +300,7 @@ fn the_kernel_restarts_while_task_state_survives() {
 
 #[test]
 fn a_process_handle_is_rebound_where_valid_and_dropped_where_not() {
-    // Roadmap, third criterion: a process handle comes back if the process
+    // A process handle comes back if the process
     // exists and this agent started it; any other is dropped `HANDLE_INVALID`,
     // saying so.
     let lab = Lab::new();
@@ -360,7 +360,7 @@ fn a_process_handle_is_rebound_where_valid_and_dropped_where_not() {
 
 #[test]
 fn python_cannot_read_a_host_path_outside_its_sandbox() {
-    // Roadmap, fourth criterion. The file exists on the host, beside the
+    // The file exists on the host, beside the
     // workspace. Neither the interpreter nor the SDK reaches it.
     let lab = Lab::new();
     let code = format!(
@@ -399,7 +399,7 @@ fn python_cannot_read_a_host_path_outside_its_sandbox() {
 
 #[test]
 fn python_cannot_write_a_workspace_it_may_only_read_nor_see_one_it_may_not() {
-    // Roadmap, fourth criterion: the kernel's view is derived from its grants
+    // The kernel's view is derived from its grants
     // as `exec`'s is.
     let lab = Lab::new();
     let attempt = "import os\n\
@@ -468,7 +468,7 @@ fn python_cannot_change_repository_metadata_even_with_every_grant() {
 
 #[test]
 fn python_cannot_reach_the_network() {
-    // Roadmap, fourth criterion: network off, as for `exec`. Neither a
+    // Network off, as for `exec`. Neither a
     // connection nor a name lookup leaves the sandbox, nor does a subprocess
     // the kernel starts.
     let lab = Lab::new();

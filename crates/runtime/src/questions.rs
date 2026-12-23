@@ -10,7 +10,7 @@
 //! `question.answer`, `oath session answer`, or their next prompt to the
 //! session, and goes on with the answer as the call's result.
 //!
-//! **An answer grants nothing** (invariant 10): the person's words are evidence
+//! **An answer grants nothing**: the person's words are evidence
 //! the agent reads, as a prompt is, and an effect the answer agrees to still
 //! needs its grant and, where policy says so, an approval. Nothing here mints,
 //! widens or waives authority.
@@ -149,7 +149,7 @@ pub fn checked_answer(answer: &str) -> Result<String, String> {
 
 /// What the asking turn's model is told when it goes on: the answer, as the
 /// call's result, and who gave it. The answer is the person's words; it
-/// authorizes nothing (invariant 10).
+/// authorizes nothing.
 #[must_use]
 pub fn answered(question: &PersonQuestion) -> String {
     format!(

@@ -165,8 +165,8 @@ capability = "process.exec"
 
 #[test]
 fn a_project_file_can_deny_but_not_allow_until_its_root_is_trusted() {
-    // Roadmap: "a project's policy file can deny but not allow until its root
-    // is trusted"..
+    // A project's policy file can deny but not allow until its root is
+    // trusted.
     let lab = Lab::new();
     lab.write(
         "project/.oath/policies/project.toml",
@@ -562,8 +562,8 @@ fn no_directories_reads_nothing() {
 
 #[test]
 fn an_unknown_constraint_refuses_the_file_rather_than_widening_the_allow() {
-    // (owner, 2026-10-01). `readonly` for `read_only` was ignored, and the
-    // allow minted a writable, unbounded grant.
+    // Before this was fixed, `readonly` for `read_only` was ignored, and
+    // the allow minted a writable, unbounded grant.
     let lab = Lab::new();
     let message = refusal(
         &lab,

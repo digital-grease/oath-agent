@@ -19,7 +19,7 @@ against the tool's, which stays the source of truth. A tool is reached only
 once it is selected for the task with `use`, by the model or by code; one
 not selected is refused `NotFound`, as its direct call would be. What a tool
 returns is its server's words, external evidence and never this host's
-observation, and the execution that read it says so (invariant 10).
+observation, and the execution that read it says so.
 
 `read_resource` reads a resource its server offered, as
 `integrations.read_resource` does: a URI a search found, one a template it

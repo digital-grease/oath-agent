@@ -376,7 +376,7 @@ fn a_pin_without_a_directory_is_refused() {
     assert!(refused.contains("names none"), "{refused}");
 }
 
-// (S14): a script an interpreter under `/usr` is given through the sandbox's
+// A script an interpreter under `/usr` is given through the sandbox's
 // workspace, `/workspace/<path>`, is the project's file it runs, and is
 // digested whether or not the integration names a `directory`; a change to it
 // refuses the next launch naming it. One that climbs out of the workspace names

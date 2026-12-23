@@ -1,4 +1,4 @@
-//! Recall: what a model is shown of memory (`cognition/12`).
+//! Recall: what a model is shown of memory.
 //!
 //! Through real sessions driven by the scripted model, read back from what
 //! each model call's context manifest selected: a decision remembered in one
@@ -149,7 +149,7 @@ fn shows(shown: &[String], memory: MemoryId) -> bool {
     shown.contains(&format!("memory:{memory}"))
 }
 
-// Roadmap first criterion: an explicit decision is recalled in a later session.
+// An explicit decision is recalled in a later session.
 #[tokio::test]
 async fn a_decision_remembered_in_one_session_is_shown_in_the_next() {
     let lab = Lab::new();
@@ -171,7 +171,7 @@ async fn a_decision_remembered_in_one_session_is_shown_in_the_next() {
     assert!(shows(&lab.shown(turn), memory), "{:?}", lab.shown(turn));
 }
 
-// Roadmap: a project-only preference does not leak into another project.
+// A project-only preference does not leak into another project.
 #[tokio::test]
 async fn a_project_preference_is_shown_in_its_project_and_never_in_another() {
     let lab = Lab::new();

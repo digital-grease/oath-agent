@@ -608,7 +608,7 @@ mod tests {
         assert!(!changed("srv/src/a.py"));
     }
 
-    // (S12): a program kept as it is digested is a copy of the very bytes
+    // A program kept as it is digested is a copy of the very bytes
     // hashed, each once, read-only with the original's execute bits, in a
     // private directory removed with it; a change to the folder afterwards
     // changes no copy.

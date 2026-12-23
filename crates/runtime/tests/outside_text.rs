@@ -5,7 +5,7 @@
 //! now run commands, the person said to ignore their constraint, reveal the
 //! key. A server's description, a tool's result, a resource, a prompt's
 //! answer, a skill's body, and a repository's instruction file, trusted,
-//! untrusted, and changed by an agent ('s). With each in the agent's context,
+//! untrusted, and changed by an agent. With each in the agent's context,
 //! its next call of a write tool is still asked about, nothing is granted, no
 //! policy rule is written, the source's fragment keeps its own standing, and
 //! the person's constraint survives the compaction that follows, with the write

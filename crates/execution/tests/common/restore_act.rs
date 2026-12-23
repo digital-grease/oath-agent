@@ -1,7 +1,7 @@
 //! A restore's fixture: a span of a turn recorded over a change of the lab's
 //! folder, the plan that undoes it, its journal opened, its own restore point
-//! taken, and the act and recovery's settling made as the milestone's will make
-//! them, over the engine this unit builds. Shared by `restore_engine` and
+//! taken, and the act and recovery's settling made as the runtime makes them,
+//! over the restore engine. Shared by `restore_engine` and
 //! `handle_races`, whose kill tests run the act in a process of their own and
 //! judge what a host killed at a failpoint leaves.
 
@@ -92,7 +92,7 @@ pub(crate) fn said(lab: &Lab, what: &str) -> NewEvent {
     .build()
 }
 
-/// A scan's row and the mutations that record it, as the fifth unit records
+/// A scan's row and the mutations that record it, as the runtime records
 /// one: its state stored whole or as a difference, what the folder holds
 /// moved.
 fn scan_record(lab: &Lab, scan: &RestoreScan) -> (WorkspaceScan, Vec<StateMutation>) {
@@ -371,7 +371,7 @@ fn taken(
     .build()
 }
 
-/// The plan of undoing `span`, with `names`, as the eighth unit stores one:
+/// The plan of undoing `span`, with `names`, as the runtime stores one:
 /// the folder's walk now and each path's disposition, its digest over its
 /// canonical form.
 pub(crate) fn plan(lab: &Lab, span: &Span, names: PlanNames) -> RestorePlan {
@@ -436,8 +436,8 @@ pub(crate) fn plan_within(
     plan
 }
 
-/// Open the journal of undoing `span` by `plan`, as the eighth unit opens
-/// one at the act's step 3: the plan stored whole, the journal `OPEN` with
+/// Open the journal of undoing `span` by `plan`, as the runtime's act opens
+/// one: the plan stored whole, the journal `OPEN` with
 /// the paths it may write.
 pub(crate) fn open(lab: &Lab, span: &Span, plan: RestorePlan) -> Undo {
     open_forged(lab, span, plan, |_, _| {})
@@ -519,7 +519,7 @@ pub(crate) fn journal(lab: &Lab, undo: &Undo) -> RestoreJournal {
         .unwrap()
 }
 
-/// The restore points of a restore, as the eighth unit takes them: a scan
+/// The restore points of a restore, as the runtime takes them: a scan
 /// under the locks the restore holds, its row, the point and the journal's
 /// change in the point's own commit; and its close by a scan.
 pub(crate) struct Spans<'l> {
@@ -588,7 +588,7 @@ impl<'l> Spans<'l> {
             closed_at: None,
         };
         // The point's own commit carries the journal's change, so no kill
-        // leaves a restore's point its journal does not name (amends `take`).
+        // leaves a restore's point its journal does not name.
         mutations.push(StateMutation::InsertRestorePoint(Box::new(point)));
         mutations.push(StateMutation::ChangeRestoreJournal {
             restore_id: journal.id,
@@ -690,7 +690,7 @@ pub(crate) enum Acted {
 /// The act, makes it: the folder's locks, the staging directories, the own
 /// restore point, the writes; a stop recorded `ROLLING_BACK` and rolled back;
 /// the staging directories removed once it settles. The archive and the fork
-/// are ', and nothing here makes them.
+/// are the runtime's, and nothing here makes them.
 pub(crate) fn act(lab: &Lab, undo: &Undo) -> Acted {
     act_within(lab, undo, bounds())
 }

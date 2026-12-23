@@ -1,7 +1,6 @@
-//! The restored work and images acceptance, restored work held and images scaled, through the installed executable (on 2026-11-11 and the five questions of the sweep).
+//! The restored work and images acceptance, restored work held and images scaled, through the installed executable.
 //!
-//! Each test here is named `criterion_N_<what it protects>` and closes a
-//! clause of a criterion no unit's or fix group's test held whole: both
+//! The tests here check end to end what no narrower test held whole: both
 //! terminal clients saying a restored task waits and how to continue it,
 //! from a daemon's snapshot; a task its person resumed after the restore,
 //! then left by a host that died, continued by itself; and the codec's

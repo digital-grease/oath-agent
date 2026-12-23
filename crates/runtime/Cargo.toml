@@ -15,8 +15,7 @@ autotests = false
 workspace = true
 
 [features]
-# Named failpoints for the fault injection matrix, for tests only
-# (item 19).
+# Named failpoints for the fault injection matrix, for tests only.
 fault-injection = ["oath-core/fault-injection", "oath-store/fault-injection", "oath-execution/fault-injection"]
 # A fake ChatGPT issuer for the command line's tests; never in a build that
 # serves a person.

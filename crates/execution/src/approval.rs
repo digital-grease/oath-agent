@@ -16,8 +16,8 @@
 //! ALLOWED_POLICY    no grant; an ALLOW rule recording the approval
 //! ```
 //!
-//! Everything minted covers exactly the capability and resource asked about
-//! (invariant 3), for the agent that asked, and is not delegable.
+//! Everything minted covers exactly the capability and resource asked about,
+//! for the agent that asked, and is not delegable.
 //!
 //! # One commit, the answer first in it
 //!

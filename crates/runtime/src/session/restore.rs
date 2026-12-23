@@ -85,7 +85,7 @@ pub struct RestoreMade {
 }
 
 /// The folders a restore is being made in by this process, each with every
-/// recorded folder overlapping it ('s whole set): no prompt of a session
+/// recorded folder overlapping it: no prompt of a session
 /// working in one starts, and no second restore of one is made, while one is
 /// there.
 #[derive(Debug, Default)]

@@ -147,9 +147,9 @@ impl Region {
 pub(super) const MAX_GITFILE_BYTES: u64 = 4096 + 16;
 
 /// Whether the `.git` in the directory `dir` makes it a repository, as
-/// Git's own discovery decides one (the milestone's, from a defect its fifth
-/// found): a `.git` directory only when it is a valid repository's directory, a
-/// `HEAD` in it with `objects` and `refs`, or with a `commondir` (the names the
+/// Git's own discovery decides one: a `.git` directory only when it is a
+/// valid repository's directory, a `HEAD` in it with `objects` and `refs`,
+/// or with a `commondir` (the names the
 /// file tools judge a repository by,
 /// `super::super::handles::holds_repository`); a `.git` file only when it names
 /// a repository's directory, `gitdir: ` and a path. Read through the handle
@@ -161,7 +161,7 @@ pub(super) const MAX_GITFILE_BYTES: u64 = 4096 + 16;
 /// Nor is a link, a `.git` file that names nothing, or anything else: Git
 /// refuses an invalid `.git` file outright, where this judgment goes on as
 /// though none stood there, the folder then judged by what lies above it or
-/// as in no repository **[Q3]**.
+/// as in no repository.
 pub(super) fn holds_git(dir: &OwnedFd) -> bool {
     match rustix::fs::openat(dir, c".git", DIRECTORY, Mode::empty()) {
         Ok(git) => {
@@ -460,9 +460,9 @@ mod tests {
         .unwrap()
     }
 
-    // **[Q3]**, and the defect the milestone's found: a `.git` makes a
-    // directory a repository only as Git's own discovery takes one. An empty
-    // `.git`, which a sandbox's launch leaves as its mount point, is none; nor
+    // A `.git` makes a directory a repository only as Git's own discovery
+    // takes one. An empty `.git`, which a sandbox's launch leaves as its
+    // mount point, is none; nor
     // is an invalid `.git` directory, a `.git` file that names no directory, a
     // link or a FIFO. A valid directory, a linked worktree's `commondir` form
     // among them, and a `.git` file naming one, are.
@@ -569,7 +569,7 @@ mod tests {
         );
     }
 
-    // **[Q3]**: a repository nested in a folder in none is judged by Git from
+    // A repository nested in a folder in none is judged by Git from
     // its own top, which Git opens by its name: only where that name still
     // reaches the directory the walk holds. One swapped since, the name now
     // another directory's, has no judgment.

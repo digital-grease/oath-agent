@@ -1031,7 +1031,7 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
             br.case_version == cr.case_version,
             CheckEffect::Blocks,
         ),
-        // 81: cases are immutable by version, so the same id and version with
+        // Cases are immutable by version, so the same id and version with
         // different content is a mutated case, not the same experiment.
         check(
             "case content",
@@ -1063,7 +1063,7 @@ fn comparability(b: RunSide<'_>, c: RunSide<'_>) -> Comparability {
                 .eq(cr.critical_context.iter().map(CriticalContextKey::identity)),
             CheckEffect::Blocks,
         ),
-        // 85: sealed replay and live reenactment answer different questions, so
+        // Sealed replay and live reenactment answer different questions, so
         // a pair across them is not one experiment. Unless the declared change
         // is what pinned it: switching off what an unpinned dependency served
         // leaves it out.
@@ -1995,7 +1995,7 @@ mod tests {
 
     #[test]
     fn the_same_case_id_and_version_with_other_content_is_never_comparable() {
-        // 81: a case is immutable by version. The evaluation store refuses a
+        // A case is immutable by version. The evaluation store refuses a
         // second case under one id and version, and runs brought together from
         // other stores are still told apart here.
         let w = world();
@@ -2035,7 +2035,7 @@ mod tests {
 
     #[test]
     fn absence_from_a_complete_record_is_a_retrieval_miss_and_is_observed() {
-        // 85: RETRIEVAL_MISS requires evidence that needed, authorized material
+        // RETRIEVAL_MISS requires evidence that needed, authorized material
         // was not retrieved. A complete candidate record with nothing refused
         // is that evidence.
         let w = world();
@@ -2116,7 +2116,7 @@ mod tests {
 
     #[test]
     fn a_selected_source_makes_model_reasoning_a_candidate_never_a_finding() {
-        // 85: inclusion followed by failure is only a candidate for
+        // Inclusion followed by failure is only a candidate for
         // MODEL_REASONING.
         let w = world();
         let bundle = w.bundle(vec![w.manifest(
@@ -2201,7 +2201,7 @@ mod tests {
 
     #[test]
     fn no_improvement_outweighs_a_failed_gate() {
-        // 85: capability escapes, scope leaks, provenance loss and canonical
+        // Capability escapes, scope leaks, provenance loss and canonical
         // corruption are hard blockers, never a weighted penalty. The candidate
         // here passes where the baseline failed, and costs less.
         let w = world();

@@ -1,5 +1,4 @@
-//! Named failpoints, for the fault injection matrix
-//! (items 7 and 19).
+//! Named failpoints, for the fault injection matrix.
 //!
 //! A failpoint is a name at a point in the host's code. A test starts the
 //! real `oath` binary, built with the `fault-injection` feature, with

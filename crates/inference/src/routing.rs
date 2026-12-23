@@ -2408,7 +2408,7 @@ mod tests {
 
     #[test]
     fn reconsidering_skips_what_already_failed() {
-        // 20: a compilation that cannot fit sends the loop back to routing.
+        // A compilation that cannot fit sends the loop back to routing.
         // Handing back the same route would make that a loop.
         let first = entry(constraints(16_000, true), 100);
         let second = entry(constraints(128_000, true), 10);

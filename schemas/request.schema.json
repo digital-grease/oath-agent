@@ -2810,7 +2810,7 @@
       ]
     },
     "IntegrationSignInParams": {
-      "description": "Parameters for [`Method::IntegrationSignIn`].\n\nThe person's act, refused on a connection with no peer identity (item 4).\nThe host runs the sign-in a person runs at their terminal with `oath\nextension login`, listening on `127.0.0.1` for the one callback, and answers\nonce the address is known; the browser's return, the session kept and\n`integration.signed_in` follow, and wake every call waiting on the\nintegration. **The host opens nothing itself**: the client shows its person\nthe consent and the address. One sign-in at a time per integration: a second\nrequest while one is in flight is given the same address. Refused for an\nintegration that does not sign in: a local or an editor's server, a\nproject's not enabled, or one whose credential is not an `OAUTH` binding of\nit.",
+      "description": "Parameters for [`Method::IntegrationSignIn`].\n\nThe person's act, refused on a connection with no peer identity.\nThe host runs the sign-in a person runs at their terminal with `oath\nextension login`, listening on `127.0.0.1` for the one callback, and answers\nonce the address is known; the browser's return, the session kept and\n`integration.signed_in` follow, and wake every call waiting on the\nintegration. **The host opens nothing itself**: the client shows its person\nthe consent and the address. One sign-in at a time per integration: a second\nrequest while one is in flight is given the same address. Refused for an\nintegration that does not sign in: a local or an editor's server, a\nproject's not enabled, or one whose credential is not an `OAUTH` binding of\nit.",
       "type": "object",
       "properties": {
         "integration_id": {
@@ -2847,7 +2847,7 @@
       ]
     },
     "InstructionsAcceptParams": {
-      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, the digest of the content `instructions.show` gave. Read\nagain through no-follow handles, and refused when `digest` is not the content the\nhost recorded, which is what was shown, or not the file's content now. **A\nbreaking change ** (item 9): `path` and `digest` are both required, so a client\ncan no longer accept every held-back file of a folder at once, nor one at a\ndigest it never showed; the host's own clients alone call it.",
+      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, the digest of the content `instructions.show` gave. Read\nagain through no-follow handles, and refused when `digest` is not the content the\nhost recorded, which is what was shown, or not the file's content now. **A\nbreaking change **: `path` and `digest` are both required, so a client\ncan no longer accept every held-back file of a folder at once, nor one at a\ndigest it never showed; the host's own clients alone call it.",
       "type": "object",
       "properties": {
         "root": {

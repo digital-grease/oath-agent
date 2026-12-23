@@ -5,8 +5,8 @@
 //! held and left out. None of them is canonical state: losing a kernel costs a
 //! restore, and a snapshot is a recovery optimization, never a source of truth.
 //!
-//! On 2026-10-03. The design adds a restart a person asks for, the handles of
-//! its SDK modules and what an execution displays.
+//! They also record a restart a person asks for, the handles of its SDK
+//! modules and what an execution displays.
 
 use serde::{Deserialize, Serialize};
 
@@ -41,8 +41,7 @@ pub enum KernelEndReason {
     /// Its host or session stopped it.
     Shutdown,
     /// It was replaced: the workspace view its session's grants give changed,
-    /// or its folder's packages did
-    /// (item 7).
+    /// or its folder's packages did.
     Restarted,
     /// An interrupt, a save or a restore was not answered in time.
     Unresponsive,
@@ -54,11 +53,11 @@ pub enum KernelEndReason {
     /// A person asked for it to be restarted. `kernel.ended` names who asked.
     Requested,
     /// It was idle for the host's idle bound, saved and ended; its session's
-    /// next execution restores it. Written from the milestone's.
+    /// next execution restores it.
     Idle,
     /// The host's bound on live kernels was reached, and it was the least
     /// recently used one that could be ended, saved and ended for another
-    /// session's execution. Written from the milestone's.
+    /// session's execution.
     Evicted,
 }
 

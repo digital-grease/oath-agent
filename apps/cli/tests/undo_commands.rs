@@ -1,6 +1,6 @@
 //! `oath session restore-points`, `undo` and `redo` through the installed
-//! executable, in process and through a daemon
-//! (the milestone's): the listing, the plan printed before anything is made,
+//! executable, in process and through a daemon:
+//! the listing, the plan printed before anything is made,
 //! the exact command printed where there is no terminal to ask at, `--yes`, a
 //! stale plan refused, the session the conversation continues in printed and
 //! listed, a prompt to the archived original refused naming it, the redo, and

@@ -21,7 +21,7 @@
 //! as linked, failing closed: making an environment again changes nothing
 //! it holds.
 //!
-//! **Made again from what it holds.** **Judgment**: an environment is made
+//! **Made again from what it holds.** An environment is made
 //! again by copying every one of its files into a new directory beside it,
 //! files of their own, and exchanging the two in one step, the old one set
 //! aside under a `.retired-` name a host's start removes, as `kernel_env`'s
@@ -877,8 +877,8 @@ mod tests {
             .unwrap();
     }
 
-    // And the test host's build cache restored on 2026-11-16 holding a runtime
-    // without its mark: a build is put in place whole whatever stands there.
+    // And a restored build cache may hold a runtime without its mark: a build
+    // is put in place whole whatever stands there.
     // Renamed where nothing does; where another's made whole does, that is as
     // good and this one removed; and where one never made whole does, exchanged
     // for it in one step and that set aside for a host's start to remove, never

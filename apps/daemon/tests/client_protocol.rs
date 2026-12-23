@@ -3,8 +3,8 @@
 //! The design lists what a client protocol implementation has to be checked
 //! against. Each test below is named for one of its rows. Two rows are answered
 //! elsewhere: `schema generation` by the drift check `oath schema check` runs in
-//! CI, and `approval` by the milestone that adds approvals, which this build
-//! reports as `NOT_IMPLEMENTED` rather than pretending to serve.
+//! CI, and `approval` by the tests of a person's acts about authority, which
+//! answer one over the socket.
 
 use crate::common;
 
@@ -135,9 +135,8 @@ async fn a_declared_but_unserved_method_is_not_implemented_rather_than_unknown()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kernel_restart_is_served_and_names_the_session_it_restarts() {
-    // Declared in the milestone's and served from its fourth, so a request
-    // without the session it restarts is an invalid one, no longer a method
-    // this build has not implemented.
+    // Served, so a request without the session it restarts is an invalid
+    // one, never a method this build has not implemented.
     let harness = Harness::start().await;
     let response = harness.raw_call("kernel.restart", 1).await;
     let error = response
@@ -988,7 +987,7 @@ async fn a_method_not_yet_served_says_when_it_arrives() {
     harness.stop().await;
 }
 
-// The two undo methods are served from the milestone's. A host that keeps no
+// The two undo methods are served. A host that keeps no
 // restore points says so in its listing, `enabled` false, and refuses a preview
 // and an act `CONFLICT`, saying why: never a pretence of a plan, and nothing
 // restored. A malformed undo is refused as one.
@@ -1038,7 +1037,8 @@ async fn a_host_that_keeps_no_restore_points_says_so_and_undoes_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_never_reads_cannot_stall_the_runtime() {
-    // 's invariant 3. The silent client is a raw connection with its read half
+    // A client that stops reading must not hold up a turn another client
+    // runs. The silent client is a raw connection with its read half
     // dropped: a `Client` would not do, because its reader task drains the
     // socket continuously and only its own channel fills, which is a different
     // thing being slow.

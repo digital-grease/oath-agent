@@ -1015,7 +1015,7 @@ async fn a_childs_instructions_come_from_the_persons_folder_at_its_parents_stand
     }
 }
 
-// Invariant 11: a child's calls reach the session's connection; a local server
+// A child's calls reach the session's connection; a local server
 // a child's call starts is the root's, for the task that delegated it, and one
 // that asks for no workspace shows it none.
 #[tokio::test(flavor = "multi_thread")]
@@ -1191,7 +1191,7 @@ async fn a_handed_skill_is_mounted_in_a_childs_processes_and_no_other() {
     rt.shutdown().await;
 }
 
-// Invariant 11 (adversarial): a child whose records were forged to reach a
+// A child whose records were forged to reach a
 // local server that mounts the workspace, a selection and a grant no delegation
 // would make, is still never connected to it: the gateway refuses a child's
 // call to such a server, whatever it holds.

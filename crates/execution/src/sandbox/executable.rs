@@ -1,5 +1,4 @@
-//! The host's own executable, as a sandbox binds it
-//! (item 1).
+//! The host's own executable, as a sandbox binds it.
 //!
 //! Two of a sandbox's mounts are the host's own build: the Landlock step
 //! ([`super::landlock::TARGET`]) and the egress forwarder
@@ -31,9 +30,9 @@
 //!
 //! # A private copy of the running build
 //!
-//! Since the milestone's, a host told where to keep them
-//! ([`HostExecutable::copying_into`]) binds a private copy instead, once the
-//! name it opened no longer names the open file: one copy of the running build,
+//! A host told where to keep copies ([`HostExecutable::copying_into`]) binds
+//! a private copy instead, once the name it opened no longer names the open
+//! file: one copy of the running build,
 //! read from the open descriptor itself, never by a name, into a `0700`
 //! directory under the host's state directory, named by its content's digest
 //! (`oath-<blake3>`), `0500`, synced, and checked byte for byte against the

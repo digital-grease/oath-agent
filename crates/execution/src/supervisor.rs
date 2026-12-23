@@ -578,7 +578,7 @@ impl ProcessSupervisor {
     pub async fn run(&self, mut launch: Launch<'_>) -> CapabilityResult<Supervised> {
         let context = launch.context;
         // Boxed: a launch's future is held inside a turn's, polled deep in
-        // a debug build's two-megabyte stack ('s note on the stack), and
+        // a debug build's two-megabyte stack, and
         // registering grew with the walk's masks.
         let Registered {
             prepared,
@@ -677,7 +677,7 @@ impl ProcessSupervisor {
             });
         }
         // Boxed: a launch's future is held inside a turn's, polled deep in
-        // a debug build's two-megabyte stack ('s note on the stack), and
+        // a debug build's two-megabyte stack, and
         // registering grew with the walk's masks.
         let Registered {
             prepared,
@@ -789,7 +789,7 @@ impl ProcessSupervisor {
     ) -> CapabilityResult<crate::background::Channelled> {
         let context = launch.context;
         // Boxed: a launch's future is held inside a turn's, polled deep in
-        // a debug build's two-megabyte stack ('s note on the stack), and
+        // a debug build's two-megabyte stack, and
         // registering grew with the walk's masks.
         let Registered {
             prepared,

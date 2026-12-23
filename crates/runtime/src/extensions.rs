@@ -99,7 +99,7 @@ pub struct ExtensionHost {
     /// URI no listing names may still be read from the same server in the
     /// same task. Held in this process alone, as an editor's headers are: a
     /// host that restarts has reached none, and a read of one is refused until
-    /// a tool links it again, which fails closed (a **judgment**: no record of
+    /// a tool links it again, which fails closed (a choice: no record of
     /// a link outlives the host).
     pub(crate) links: Links,
     /// The checks a person requires of a folder's pass, which every broker
@@ -1670,7 +1670,7 @@ impl ExtensionHost {
     /// of the call is sent, built-in rules, and under the taint rule while the
     /// task is tainted.
     ///
-    /// **Judgment**: a child agent's call reaches such a server while it
+    /// A child agent's call reaches such a server while it
     /// runs, started by its root's call, and never starts one, since only a
     /// root agent asks for a process's own grants; refused, saying so, before
     /// anything is asked.
@@ -1842,7 +1842,7 @@ impl ExtensionHost {
         }
         // Not at the definition prepared: accepted again since at another,
         // or, for a row recorded with no digest, taken on first use by the
-        // listing after the upgrade (judgment). Its arguments were checked
+        // listing after the upgrade. Its arguments were checked
         // against a schema that is no longer the tool's, and the model chose it
         // by words no longer its.
         let changed = match (&call.tool.definition_digest, &now.definition_digest) {
@@ -2073,8 +2073,7 @@ impl ExtensionHost {
         };
         // The integrations whose person has not signed in, by the names the
         // person configured: the host's own words, never the server's, so
-        // the agent knows they exist and may ask its person to sign in
-        // ('s judgment).
+        // the agent knows they exist and may ask its person to sign in.
         let mut waiting = Vec::new();
         for name in signed_out {
             text.push_str(&format!(
@@ -2856,10 +2855,10 @@ fn withdraw_for_account_change(
     kept_files.dedup();
     // The grants a person gave for it: each a person's answer minted, each
     // minted under a standing answer withdrawn here, and each delegated from
-    // one of those. **Judgment** ("every answer and grant a person gave for
-    // it"): a grant the host minted from its configuration, the connection's
-    // `secrets.use` under the built-in credential rule, and one minted under a
-    // policy file's rule, are not a person's answer and stay, as the file does.
+    // one of those, and nothing else: a grant the host minted from its
+    // configuration, the connection's `secrets.use` under the built-in
+    // credential rule, and one minted under a policy file's rule, are not a
+    // person's answer and stay, as the file does.
     let withdrawn_rules: std::collections::BTreeSet<_> =
         answers.iter().map(|rule| rule.id).collect();
     let scoped: Vec<oath_core::capability::CapabilityGrant> = grants

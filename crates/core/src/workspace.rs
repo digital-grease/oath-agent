@@ -1144,7 +1144,7 @@ pub struct InstructionFile {
 }
 
 /// What of this host could have written a folder's instruction file since it
-/// was last accepted, when a read finds it changed (item 12): the first found,
+/// was last accepted, when a read finds it changed: the first found,
 /// in this order.
 ///
 /// Instruction writers, a closed list.
@@ -1174,8 +1174,7 @@ pub enum InstructionWriter {
     /// its journal's paths name it. A restored file whose content is the one
     /// last accepted is followed whatever wrote it since, which the runtime's
     /// judgment decides; one whose content was never accepted is held back, as
-    /// an agent's write is. Written by nothing until the milestone's restores a
-    /// folder, and found by the store's judgment from its third.
+    /// an agent's write is. Found by the store's judgment.
     Restore,
 }
 

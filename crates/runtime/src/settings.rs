@@ -54,8 +54,8 @@
 //! gives: absent, the whole tool set as before; `default = []`, no tool at
 //! all, since an empty list a person wrote is a narrowing and never a grant
 //! of everything. A file set aside whole would drop a narrowing it held and widen what a session is granted, so a file set aside that
-//! names `grants` refuses the host's start instead ([`crate::instructions::Loaded::refusal`]): **Judgment**, the reading that fails
-//! closed, such a file aside as `[undo]`'s is and did not foresee the widening.
+//! names `grants` refuses the host's start instead ([`crate::instructions::Loaded::refusal`]): a choice that fails
+//! closed rather than setting the file aside, as a file with a bad `[undo]` is.
 //!
 //! **`[sandbox]` narrows nothing and widens what a sandbox shows**: the person's toolchain folders, read-only, and their build cache. Read
 //! from the system's and the person's file alone, never a project's, each value's form checked as it is read

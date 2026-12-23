@@ -171,8 +171,8 @@ impl WorkspaceRoot {
     /// configuration, `.oath`.
     ///
     /// Protected as `.git` is, and for a stronger reason: a policy file the
-    /// agent could write would be repository text granting authority
-    /// (invariant 10). Only the root's `.oath` is read, and every depth is
+    /// agent could write would be repository text granting authority.
+    /// Only the root's `.oath` is read, and every depth is
     /// refused, as for `.git`, so that the rule is the same wherever a root
     /// happens to be.
     #[must_use]

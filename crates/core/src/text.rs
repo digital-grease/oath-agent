@@ -18,7 +18,7 @@
 //!   renders through calls it (`oath-inference`'s `wire`), so no source can
 //!   be missed.
 //!
-//! **Judgment**: the zero-width joiners (U+200C, U+200D), the left-to-right and
+//! The zero-width joiners (U+200C, U+200D), the left-to-right and
 //! right-to-left marks (U+200E, U+200F) and the basic variation selectors
 //! (U+FE00 to U+FE0F) are kept by both, since Persian, the Indic scripts and
 //! emoji need them and none reorders or hides text by itself.
@@ -72,10 +72,10 @@ pub fn is_revealed(c: char) -> bool {
 /// escapes but `Cc`'s tab and line breaks, line feed, line tabulation, form
 /// feed, carriage return and next line.
 ///
-/// **Judgment:** "`Cc`'s line breaks and tabs"; these are the `Cc` characters
-/// Unicode's line breaking classes as mandatory breaks (`BK`, `CR`, `LF`, `NL`)
-/// and the tab. A form feed is still a page break in old source files, and none
-/// of them reorders or hides text.
+/// `Cc`'s line breaks are the `Cc` characters Unicode's line breaking classes
+/// as mandatory breaks (`BK`, `CR`, `LF`, `NL`). A form feed is still a page
+/// break in old source files, and none of them, nor the tab, reorders or hides
+/// text.
 #[must_use]
 pub fn is_stripped(c: char) -> bool {
     is_revealed(c) && !matches!(c, '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | '\u{85}')
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(code_point('\u{AD}'), "U+00AD");
     }
 
-    // Item 3: a path is shortened from its middle, its last component whole,
+    // A path is shortened from its middle, its last component whole,
     // within the bound.
     #[test]
     fn a_shortened_path_keeps_its_file_name_whole() {

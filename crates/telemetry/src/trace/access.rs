@@ -103,9 +103,8 @@ struct HeldOutScope {
 /// evaluation run.
 ///
 /// The evaluator boundary behind [`crate::eval::HELD_OUT_READ_CAPABILITY`],
-/// decided by the maintainer on 2026-09-29 to stay a host-only token until
-/// evaluation crosses the local-host trust boundary, when a first-class
-/// principal grant replaces it. Until then it is:
+/// a host-only token until evaluation crosses the local-host trust boundary,
+/// when a first-class principal grant replaces it. Until then it is:
 ///
 /// * **host-only**: constructed by host code, as [`TraceAccess`] is, never by a
 ///   request or anything a model produced;
@@ -361,7 +360,7 @@ mod tests {
 
     #[test]
     fn attenuation_never_widens_visibility_or_scope() {
-        // 85: scope attenuation applies to subagents and offline proposers.
+        // Scope attenuation applies to subagents and offline proposers.
         let parent = TraceAccess::new(principal(1))
             .at(TraceVisibility::Safe)
             .attenuate(

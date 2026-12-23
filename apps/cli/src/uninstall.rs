@@ -21,7 +21,7 @@
 //! directory that is the home, holds it, or is `/`, is refused and
 //! nothing is removed, whatever named it.
 //!
-//! **Judgment**: `--keep-data` keeps the state directory and the keyring's
+//! `--keep-data` keeps the state directory and the keyring's
 //! entries beside the data directory, since a person who keeps their sessions
 //! keeps the sign-ins and keys they ran with; `--keep-config` keeps the
 //! configuration directory alone. The runtime directory and the cache are

@@ -1,5 +1,5 @@
 //! The extensions and MCP acceptance through the installed executable and the
-//! clients a person uses (2.4 C).
+//! clients a person uses.
 //!
 //! - A person signs in at their terminal to a remote MCP server whose
 //!   authorization server it names; the host discovers it, registers itself,

@@ -93,7 +93,7 @@ impl ExtensionHost {
     /// [`MAX_PROMPT_ANSWER_BYTES`] of text.
     ///
     /// A server that needs its person to sign in refuses the invocation,
-    /// naming the sign-in and how to make it (a **judgment**: a person's
+    /// naming the sign-in and how to make it (a choice: a person's
     /// invocation is theirs to send again once they have signed in, and
     /// their message is not held on a wait that no operation stands for).
     ///
@@ -263,7 +263,7 @@ impl ExtensionHost {
 
 /// The refusal of an invocation whose server needs its person to sign in
 /// first, `detail` the need as the server's session said it: how to sign
-/// in, and that the prompt is invoked again after ('s judgment).
+/// in, and that the prompt is invoked again after.
 fn needs_sign_in(name: &str, detail: &str) -> RuntimeError {
     refused(format!(
         "integration {name} needs its person to sign in before its prompts are read: \

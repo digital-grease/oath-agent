@@ -501,7 +501,7 @@ struct TurnProgress {
     /// start and for each directory its work reaches, each held for the rest
     /// of the turn. A child's turn reads its own the same way, from the
     /// person's folder at its parent's standing: the root's, those of the paths
-    /// its delegation offered, and those its own work reaches (item 27). Some
+    /// its delegation offered, and those its own work reaches. Some
     /// for every turn once `TurnRunner::begin_instructions` has run, root or
     /// child; None only before it.
     instructions: Option<crate::instructions::Held>,
@@ -1098,7 +1098,7 @@ impl TurnRunner<'_> {
             *ended = Some(waited.id);
             if !progress.held_sign_ins.is_empty() {
                 // The wait on a sign-in is committed, its held calls still
-                // `REQUESTED` and nothing of them sent (item 10).
+                // `REQUESTED` and nothing of them sent.
                 oath_core::failpoint!("sign_in.waiting");
             }
         } else {
@@ -1867,7 +1867,7 @@ impl TurnRunner<'_> {
             budget = budget.with_running(history.ran_ms, self.clock.now());
         }
         // The person's answers to its questions are the calls' results. They
-        // are their words, and authorize nothing (invariant 10).
+        // are their words, and authorize nothing.
         for answer in person_answers {
             let fragment = situation::observation_fragment(crate::questions::TOOL, &answer.text);
             progress.observations.push(match answer.call {
@@ -3426,7 +3426,7 @@ impl TurnRunner<'_> {
                     }
                     continue;
                 }
-                // Decided 2026-09-30: a schema-bearing turn that finishes must
+                // A schema-bearing turn that finishes must
                 // have delivered a value that validated.
                 if progress.output_contract.is_some() && !progress.delivered {
                     let detail = "the turn finished without a structured value that satisfies \
@@ -4122,7 +4122,7 @@ impl TurnRunner<'_> {
                     progress.held_waits.push((operation_id, process_ids));
                     return Ok(None);
                 }
-                // Code waits inside its execution until one ends (item 2).
+                // Code waits inside its execution until one ends.
                 if origin.inside().is_some() {
                     match self
                         .wait_for_processes(
@@ -5313,7 +5313,7 @@ impl TurnRunner<'_> {
     }
 
     /// Wait inside an execution until one of the processes a wait from its
-    /// code names ends (item 2), heard from the supervisor's record of its end;
+    /// code names ends, heard from the supervisor's record of its end;
     /// counted against the execution's timeout.
     ///
     /// `None` when the wait is to be prepared again and run; otherwise its
@@ -6334,7 +6334,7 @@ impl TurnRunner<'_> {
     }
 
     /// What `handle`'s agent's profile requires of a model, its
-    /// `[inference]` (`LOCKED`: a profile expresses requirements such as
+    /// `[inference]` (a profile expresses requirements such as
     /// reasoning strength, tool support, a context minimum, modalities and
     /// structured output); none where the agent has no profile. The built-in
     /// profiles state none but a verifier's preference for another family, so
@@ -6659,7 +6659,7 @@ impl TurnRunner<'_> {
     /// refused with an observation and record nothing, as an unavailable action
     /// is. Returns whether it asked.
     ///
-    /// The answer, when it comes, grants nothing (invariant 10): it is
+    /// The answer, when it comes, grants nothing: it is
     /// shown to the model as the call's result, and authority is decided as
     /// it always is.
     fn ask_person(
@@ -8010,7 +8010,7 @@ fn turn_completed(
 
 /// Why a turn ended `outcome`, in the person's words, where the loop gave
 /// no words of its own: a cancel and a model's refusal, which every client
-/// says in the same words. **Judgment** (10b): a cancel's words name no one,
+/// says in the same words. A cancel's words name no one,
 /// since a person, a parent agent and a host's wind-down all cancel; a
 /// refusal's quote nothing of the model's, which the transcript shows. `None`
 /// for an outcome with nothing to explain or whose words the loop gives.

@@ -16,7 +16,7 @@
 //! `credentials.toml` names where material is, and its bindings are not values
 //! here.
 //!
-//! Since the milestone's it lists the files a daemon's start read beyond those,
+//! It also lists the files a daemon's start read beyond those,
 //! each profile, integration and runtime plugin's manifest and `plugins.toml`,
 //! and the directories name the daemon's log. A serving daemon looks again
 //! ([`Watch`]) every [`WATCH_EVERY`] and whenever a client asks, a `stat` of

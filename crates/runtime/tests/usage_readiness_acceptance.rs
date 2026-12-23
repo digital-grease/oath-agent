@@ -1,9 +1,9 @@
 //! The usage readiness acceptance at the runtime's seams, usage readiness.
 //!
-//! Each test here is named `criterion_N_<what it protects>` and closes a
-//! clause no unit's test held whole where it is decided, below the
-//! command line. What each criterion is held by, wherever it is, is mapped
-//! in `apps/cli/tests/usage_readiness_acceptance.rs`, whose tests prove the
+//! Its test checks, below the command line where it is decided, that no
+//! daily setting is read from a project's file. What each criterion is
+//! held by, wherever it is, is mapped in
+//! `apps/cli/tests/usage_readiness_acceptance.rs`, whose tests prove the
 //! rest at the terminal, through the daemon and from empty directories.
 //!
 //! Every directory a test uses is its own and is removed whole.

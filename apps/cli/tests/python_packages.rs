@@ -323,7 +323,7 @@ fn a_refused_requirement_names_why_and_nothing_is_recorded() {
     assert!(lab.environments().is_empty());
 }
 
-// Invariant 13: a repository's file naming packages installs nothing: a session
+// A repository's file naming packages installs nothing: a session
 // working in the folder has none until the person points `-r` at the file,
 // whose hashes are dropped and relocked.
 #[test]

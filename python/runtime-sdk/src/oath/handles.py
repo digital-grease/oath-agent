@@ -202,7 +202,7 @@ nothing here is authority over it, and a memory is never made by making one.
 
 class AgentHandle:
     """A child agent this kernel's agent delegated: its identity, its task and its
-profile. A child is reached only by its parent (invariant 8), so a handle of
+profile. A child is reached only by its parent, so a handle of
 another agent's child reaches nothing.
     """
 
@@ -261,7 +261,7 @@ another agent's child reaches nothing.
 class TaskRef:
     """A task: its identity and, when `oath.task.current()` made it, its contract and
 its execution state as the turn held them, version included. A copy: changing
-it changes nothing until `update` commits a validated change (invariant 2).
+it changes nothing until `update` commits a validated change.
     """
 
     __slots__ = (

@@ -13,7 +13,7 @@
 //!
 //! Host Git too: an ignore file swapped for a FIFO between the host's judgement of it
 //! on its handle and Git's read of it by name, at `git.ignore_asked`, which the
-//! deadline ends (item 9).
+//! deadline ends.
 //!
 //! An armed function runs at every reach of its point in this process, so
 //! each acts only on a subject naming its own temporary directory.
@@ -1152,7 +1152,7 @@ fn a_walk_opens_a_directory_it_let_go_again_only_as_the_same_directory() {
 
 // ── A project's server's program kept as digested ──────────────────
 
-// (S12): a file the program names and a pin names again is digested and kept
+// A file the program names and a pin names again is digested and kept
 // once, the first time it is hashed. A process rewrites it between the two
 // reads; what is kept is the copy whose digest is the one recorded, so the
 // launch binds what was checked.

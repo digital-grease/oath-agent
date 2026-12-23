@@ -1,5 +1,4 @@
-//! What references an artifact: the one walk
-//! (item 9).
+//! What references an artifact: the one walk.
 //!
 //! Every place in the store that can name an artifact is read here and
 //! nowhere else, so the catalog's refusal to forget a referenced record,
@@ -308,7 +307,7 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("processes", "command", "argv"),
     // Migration 0044: a restore point's counts, the directories it left out and
     // the sessions that overlapped it, a scan's counts, and a journal's staging
-    // directories, its paths in the folder (the milestone's); the restore
+    // directories, its paths in the folder; the restore
     // store's content is named by digest in its own rows, never by an artifact.
     ("restore_journals", "staging", "staging directories' paths"),
     ("restore_points", "changes", "counts by kind and by writer"),

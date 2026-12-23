@@ -1000,7 +1000,7 @@ fn a_reveal_answer_released_by_recovery_answers_no_other_process() {
     );
 }
 
-// Item 3: no agent holds a process's capabilities, so an agent asking for one
+// No agent holds a process's capabilities, so an agent asking for one
 // for itself is answered unsupported, whatever a policy file or a grant says.
 #[test]
 fn an_agent_asking_for_a_processs_capability_for_itself_is_answered_unsupported() {

@@ -520,9 +520,9 @@ pub const CARGO_GLOBAL_PROVIDERS: &str = "global-credential-providers";
 ///
 /// The copy has each such key removed and each URL's user part dropped, its
 /// comments and order kept, and a comment at its top naming the keys the
-/// host removed (**Judgment**: "a comment in its place" is written once at
-/// the top, since a key removed from a dotted key or an inline table has no
-/// line of its own). The copy is read again and judged clean before it is
+/// host removed (one comment at the top, not one in each key's place, since
+/// a key removed from a dotted key or an inline table has no line of its
+/// own). The copy is read again and judged clean before it is
 /// used, a string written with escapes that hide a user part among what
 /// that finds; one that is not is masked whole.
 #[must_use]

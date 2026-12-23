@@ -517,7 +517,7 @@ fn a_process_records_the_filter_its_launch_applied_and_none_when_none_was() {
 }
 
 #[test]
-fn a_spec_recorded_before_milestone_17s_records_reads_back_with_its_own_digest() {
+fn a_spec_recorded_without_limits_secrets_or_gateway_reads_back_with_its_own_digest() {
     // A spec stored before the cgroup's limits, the secret references and the
     // gateway were recorded names none of them, reads back with none, and
     // serializes to the bytes it was stored as, so no recorded digest changes.
@@ -548,7 +548,7 @@ fn a_spec_recorded_before_milestone_17s_records_reads_back_with_its_own_digest()
 }
 
 #[test]
-fn a_spec_naming_milestone_17s_records_round_trips_and_its_digest_covers_them() {
+fn a_spec_naming_limits_secrets_and_a_gateway_round_trips_and_its_digest_covers_them() {
     // The cgroup's limits, a gateway's destinations, a secret reference and the
     // new mount sources are stored in the spec's JSON and read back whole, and
     // the digest over the spec's bytes moves with each.

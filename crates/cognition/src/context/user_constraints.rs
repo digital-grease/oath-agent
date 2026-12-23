@@ -24,7 +24,7 @@
 //! words say where the constraints stand and that they grant nothing; then
 //! the terms, then the refusals, each one quoted line under a heading
 //! saying what it is, so a name an agent's call put inside a refusal's
-//! sentence reads as what was refused (a judgment). A heading follows each
+//! sentence reads as what was refused. A heading follows each
 //! line's origin: a term `PERSON` gave at creation is under the terms; a
 //! refusal the host carried into a child's or a fork's contract,
 //! `PERSON_REFUSAL`, is under the refusals with the task's own, never shown as

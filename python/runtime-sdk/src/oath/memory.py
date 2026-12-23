@@ -9,11 +9,10 @@
                          rationale="the release notes say so")
 
 Each function is the direct tool it names, decided as the model's call of it
-is (invariant 7). Only memory eligible in this session's scope is reached; one
+is. Only memory eligible in this session's scope is reached; one
 outside it is `NotFound`, saying nothing of it. A proposal is a proposal: the
-curator decides whether it becomes a memory, and making one never does
-(invariant 4). Where the host keeps no memory, every function raises
-`Unsupported`.
+curator decides whether it becomes a memory, and making one never does.
+Where the host keeps no memory, every function raises `Unsupported`.
 """
 
 import datetime
@@ -253,7 +252,7 @@ async def propose(content, type, entities=None, rationale=None, scope=None, cite
     """Propose something worth remembering beyond this session, as
     `memory.propose` does. It is this agent's inference, curated as any
     proposal is, and stays an unverified shadow item until it is
-established; it never becomes a memory by being made (invariant 4). Never
+established; it never becomes a memory by being made. Never
 propose credentials.
 
     `type` is one of FACT, DECISION, CONSTRAINT, PREFERENCE, OBSERVATION,

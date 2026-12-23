@@ -684,7 +684,7 @@ fn a_context_manifest_round_trips_what_was_kept_and_what_was_dropped() {
         stored.excluded_candidates[0].reason, "below the input budget cut line at P5",
         "why a candidate was dropped is kept, not just that it was"
     );
-    // 02: an exclusion names what was dropped, and the manifest says whether its
+    // An exclusion names what was dropped, and the manifest says whether its
     // excluded list is whole. Both survive storage, or absence from the list
     // could never be read as "not a candidate".
     assert_eq!(

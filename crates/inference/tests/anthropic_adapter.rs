@@ -658,7 +658,7 @@ async fn a_call_confined_to_this_network_connects_nowhere_else_and_says_where_it
 
 #[tokio::test]
 async fn the_key_appears_in_no_error_and_no_debug_rendering() {
-    // Invariant 5.
+    // A key is a secret, and an error or a debug rendering can reach a log.
     let server = Server::start(Reply::error(
         401,
         "authentication_error",

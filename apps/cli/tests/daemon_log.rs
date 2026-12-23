@@ -460,7 +460,7 @@ fn a_credential_in_a_failing_call_never_reaches_the_daemons_log() {
     );
 }
 
-// Item 1: the oath on disk replaced while a daemon serves is said by `oath
+// The oath on disk replaced while a daemon serves is said by `oath
 // status` and `oath daemon status`, and the daemon's sandboxes keep binding the
 // build it started from, its Landlock step bound from the descriptor it opened
 // at its start: moved aside and another file put at its path, a command runs

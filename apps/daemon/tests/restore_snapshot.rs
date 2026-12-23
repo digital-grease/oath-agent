@@ -1,7 +1,8 @@
 //! A session's snapshot names the session its conversation continues in
 //! once a restore archived it (`continued_in?`): the snapshot the daemon
 //! builds, read from the restore journals through the line. The undo is made in
-//! process, since the daemon serves `session.undo` only from the milestone's.
+//! process and the snapshot built directly; `session.undo` over the socket has
+//! tests of its own.
 
 use std::path::Path;
 use std::sync::Arc;

@@ -603,7 +603,7 @@ pub fn list_open_journals(connection: &Connection) -> StoreResult<Vec<PublishJou
 }
 
 /// The journal an operation opened, if it opened one: what settles a
-/// publish its host's death interrupted (item 14). One operation opens at most
+/// publish its host's death interrupted. One operation opens at most
 /// one.
 ///
 /// # Errors

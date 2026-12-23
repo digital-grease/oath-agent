@@ -289,7 +289,7 @@ const POINTS_REMOVED: &str = "SELECT id FROM restore_points
 /// redo reverses; a turn or a checkpoint of it, as an undo of an inherited
 /// turn names its ancestor's; or the session itself, to bring back.
 ///
-/// **Judgment**, failing closed: refused rather than removing another session's
+/// Failing closed: refused rather than removing another session's
 /// record of what it undid, so a session's undo history is never cut by
 /// another's deletion.
 fn restored_by_others(connection: &Connection, session: &str) -> StoreResult<Vec<String>> {

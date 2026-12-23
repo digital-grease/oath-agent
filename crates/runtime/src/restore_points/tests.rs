@@ -114,7 +114,7 @@ fn a_span_changes_only_what_both_its_scans_reached() {
     );
 }
 
-// 's amendment of `reached`: a directory a span made, or removed, is a change
+// A directory a span made, or removed, is a change
 // with everything it holds, however deep, and a file the span turned into a
 // directory a change with what that directory holds, so an undo removes or
 // makes again each of them and never a directory alone.
@@ -296,8 +296,9 @@ fn patch_other() -> serde_json::Value {
 // In a restore's own span, a path its journal names is `RESTORE` only at the
 // entry the restore wrote; a write of the same path to anything else, and
 // another session's write while the restore runs, are judged as in any span, so
-// a concurrent write is never booked to the restore. (The seam the milestone's
-// takes a restore's own point through; nothing in this unit makes a restore.)
+// a concurrent write is never booked to the restore. The test opens the span
+// through the seam a restore takes its own point through, from a journal it
+// writes itself, rather than making a restore.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_concurrent_write_during_a_restore_is_never_booked_to_it() {
     let lab = Lab::new(&[text("one"), patch_other(), text("patched")]);

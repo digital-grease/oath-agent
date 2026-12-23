@@ -1,5 +1,4 @@
-//! An editor running a session through ACP
-//! (third acceptance criterion).
+//! An editor running a session through ACP.
 //!
 //! The adapter is driven as an editor drives it, one JSON-RPC message a line,
 //! against a real daemon on a real socket: it prompts, sees the answer stream,
@@ -555,7 +554,7 @@ async fn an_editor_sees_an_image_display_as_an_image_and_html_as_a_link() {
     host.stop().await;
 }
 
-// Third criterion: the editor prompts and sees the answer as it streams, once,
+// The editor prompts and sees the answer as it streams, once,
 // and the prompt ends with the turn its message started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_editor_prompts_and_sees_its_answer_stream() {
@@ -802,7 +801,7 @@ async fn an_answer_that_does_not_settle_a_question_puts_it_to_the_editor_again()
     host.stop().await;
 }
 
-// Third criterion: the editor closing while a question waits leaves the
+// The editor closing while a question waits leaves the
 // question waiting and the session running; the person answers it elsewhere and
 // the turn goes on to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

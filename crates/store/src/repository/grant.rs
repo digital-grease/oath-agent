@@ -246,7 +246,7 @@ pub(crate) fn expire(tx: &Transaction<'_>, grant_id: GrantId) -> StoreResult<()>
 }
 
 /// Mark an active grant whose bound has ended `INVALID`, as the grant sweep
-/// does (item 4).
+/// does.
 ///
 /// # Errors
 ///
@@ -351,7 +351,7 @@ pub fn list_active_for_subject(
 
 /// Every grant derived directly from `parent`, oldest first, in any status.
 ///
-/// Revocation propagates down this relation (invariant 6), and a revoker needs
+/// Revocation propagates down this relation, and a revoker needs
 /// the children that are already spent or revoked too, to know that there is
 /// nothing left to do for them.
 ///

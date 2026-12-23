@@ -1128,14 +1128,14 @@
           ]
         },
         "objective": {
-          "description": "What it is for, its objective, which is its title: the person's\nfirst prompt cut to 200 characters. Additive and absent until the\nmilestone's fills it.",
+          "description": "What it is for, its objective, which is its title: the person's\nfirst prompt cut to 200 characters. Additive and absent for a session\nwith no task yet or whose records could not be read.",
           "type": [
             "string",
             "null"
           ]
         },
         "unreadable": {
-          "description": "Why its records could not be read, for a session a listing names\nwithout stopping the rest. Additive and absent for every session whose\nrecords read, and on every listing until the milestone's.",
+          "description": "Why its records could not be read, for a session a listing names\nwithout stopping the rest. Additive and absent for every session whose\nrecords read.",
           "type": [
             "string",
             "null"

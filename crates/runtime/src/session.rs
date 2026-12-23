@@ -90,9 +90,9 @@ use crate::config::{ModelSource, RuntimeConfig};
 /// [`oath_core::principal::LOCAL_USER`](oath_core::principal::LOCAL_USER), a
 /// fixed identity, which is why the primary key enforces the singleton and this
 /// string does not have to. Renaming it changes what a person is shown and
-/// nothing else, which is what means by a display name that is "never used for
-/// authorization". The milestone that adds peer identity replaces the label with
-/// something the operating system says.
+/// nothing else: a display name is never used for authorization. The label is
+/// fixed: unlike a connection's peer identity, it is not yet read from the
+/// operating system.
 pub(crate) const LOCAL_PRINCIPAL: &str = "local";
 
 /// The name and version of the profile every root agent runs under.
@@ -662,7 +662,7 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     /// principal answers, only a pending question, and the answer is bounded.
     /// The caller then resumes the session's turn, as an answered approval's is
     /// resumed; a paused session's goes on only once its person resumes it. The
-    /// answer grants nothing (invariant 10).
+    /// answer grants nothing.
     ///
     /// # Errors
     ///
@@ -3003,7 +3003,7 @@ impl InProcessSessionRuntime {
     /// child waiting on an approval or on its parent's answer is not lost: its
     /// wait is in the records, and it resumes as a root turn does. And an ended
     /// child whose view its host stopped before discarding has it discarded
-    /// now. Each change is caused by `cause`, the host's recovery (item 17).
+    /// now. Each change is caused by `cause`, the host's recovery.
     ///
     /// Run before any session does, as the other recoveries are; a host
     /// running a session's children is the only one that may.

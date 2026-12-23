@@ -27,7 +27,7 @@ use crate::ids::{
 };
 use crate::time::Timestamp;
 
-/// Normalized reasoning effort (`LOCKED`).
+/// Normalized reasoning effort.
 ///
 /// Adapters map only to the levels a provider actually supports. Unsupported
 /// levels are **not** silently invented unless policy explicitly permits
@@ -88,7 +88,7 @@ impl ReasoningIntensity {
     }
 }
 
-/// What a model invocation is for (`LOCKED`).
+/// What a model invocation is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -134,7 +134,7 @@ pub enum Modality {
     Document,
 }
 
-/// How much a capability claim can be trusted (`LOCKED`).
+/// How much a capability claim can be trusted.
 ///
 /// A deployment advertises [`CapabilityClaimSource::Verified`] only after the
 /// mandatory provider contract suite passes.
@@ -631,7 +631,7 @@ impl DeploymentDescriptor {
 
 /// A stable host-side reference to one credential or identity source.
 ///
-/// (both `LOCKED`): the actual secret material stays out of ordinary config and
+/// The actual secret material stays out of ordinary config and
 /// session state. This record holds only a reference to where the host
 /// credential subsystem keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -907,7 +907,7 @@ impl CredentialBinding {
     /// one environment variable, in that order, and is no subscription and no
     /// OAuth binding, whose one source is their own.
     ///
-    /// **Judgment**: the order is the resolver's, held by the record as well as
+    /// The order is the resolver's, held by the record as well as
     /// by the store's check, so a binding's sources say the order its material
     /// is read in; and the third source a binding may now hold is the file's
     /// alone, so a binding without one keeps bound of two.
@@ -1010,8 +1010,7 @@ pub enum CredentialSource {
     /// never the material: a binding that names a keyring entry has it as its
     /// next source, read before its environment variable. A keyring's next
     /// source alone, never a subscription's or an OAuth binding's
-    /// ([`CredentialBinding::validate`]). Read from the milestone's; until then
-    /// the host's resolver refuses it.
+    /// ([`CredentialBinding::validate`]).
     ProtectedFile,
 }
 
@@ -1151,8 +1150,8 @@ pub enum CredentialStatus {
 ///
 /// Rotation is attempted *within* an eligible pool before cross-provider
 /// fallback, where policy permits. Nothing builds or stores one yet: a
-/// deployment one binding, and leaves pools, and which side of a pool
-/// references the other, to the milestone that builds them.
+/// deployment has one binding, and which side of a pool references the other
+/// is left open until pools are built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CredentialPool {
@@ -1819,8 +1818,7 @@ pub enum RetryReason {
     InvalidRequest,
     /// The provider said the model or the endpoint does not exist: the
     /// deployment's fault, often passing, so the chain falls back and the
-    /// deployment is held out for a while. Recorded from the milestone's, which
-    /// classes a `404` so.
+    /// deployment is held out for a while. Recorded for a provider's `404`.
     NotFound,
     /// A tool schema was rejected.
     InvalidToolSchema,

@@ -554,7 +554,7 @@ async fn said_when_swapped_at_the_check(script: &str, keys: &str) -> String {
     said.join("\n")
 }
 
-// (S12): a project's server runs the program its launch's check digested. A
+// A project's server runs the program its launch's check digested. A
 // process with the folder writable swaps `srv/server.py` after the check hashed
 // it, while the check still walks the server's pinned sources, and before the
 // interpreter opens it. The server that runs is the enabled one, its copy kept

@@ -1355,7 +1355,7 @@ async fn every_adapter_sends_no_invisible_character_and_says_how_many_it_removed
             ContextAuthority::ExternalEvidence,
             format!("OBSERVATION-55d0 {hidden}tail"),
         ),
-        // The person's current message too (judgment).
+        // The person's current message too.
         SemanticMessage::text(
             SemanticRole::CurrentUser,
             ContextAuthority::CurrentUserInstruction,

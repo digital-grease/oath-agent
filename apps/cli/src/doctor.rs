@@ -1,5 +1,5 @@
-//! `oath doctor`: the report of what a stopped host left
-//! (items 9 and 20), and of the machine a host runs on.
+//! `oath doctor`: the report of what a stopped host left,
+//! and of the machine a host runs on.
 //!
 //! An embedded command. Its store check takes the data directory's host
 //! lock, so it waits for a serving daemon to stop, and it runs no recovery:
@@ -498,7 +498,7 @@ fn examine(
 }
 
 /// `--repair`: the ordinary recovery at a host's start, then memory's
-/// derived indexes rebuilt (item 9).
+/// derived indexes rebuilt.
 fn repair(cli: &Cli, data_dir: &Path) -> Result<Repaired, CliError> {
     // Counted before recovery removes them, which it does not count.
     let temporaries = std::fs::read_dir(paths::artifact_root(data_dir).join("tmp"))

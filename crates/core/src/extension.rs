@@ -1,5 +1,5 @@
 //! Extensions: declarative skills, executable skills and external
-//! integrations (`extensions/60`).
+//! integrations.
 //!
 //! An extension's text and annotations are a third party's words and never
 //! grant authority; its records say what it is, where it came from and whether
@@ -384,7 +384,7 @@ pub fn stored_sensitivity(data: Option<DataClass>) -> crate::sensitivity::Sensit
 /// taint's account: only one the system's or the person's own configuration
 /// marks private.
 ///
-/// **Judgment** ("saying so only restricts"): a project's `data = "private"`
+/// A project's `data = "private"`
 /// taints what reads from it, as the person enabled it, and never makes the
 /// project's destination one a tainted task's writes reach unasked, since that
 /// would be a repository's file loosening a question; an editor's server is
@@ -502,7 +502,7 @@ impl IntegrationTool {
     /// accepted, because its server changed it since or listed it after its
     /// integration's tools were first accepted. A tool last listed, with
     /// neither digest, is not: it was offered as it stands, and the first
-    /// listing after the upgrade is accepted as it stands (judgment). One with
+    /// listing after the upgrade is accepted as it stands. One with
     /// a digest accepted and none listed cannot be judged and is held back.
     #[must_use]
     pub fn held_back(&self) -> bool {

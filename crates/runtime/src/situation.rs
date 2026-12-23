@@ -784,7 +784,7 @@ mod tests {
 
     #[test]
     fn the_contract_and_the_state_are_separate_fragments() {
-        // 20: they are separate inputs and stay separate. One fragment carrying
+        // They are separate inputs and stay separate. One fragment carrying
         // both would make "did the agent move the goalposts?" unanswerable from
         // the compiled context.
         let task = task();

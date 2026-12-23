@@ -1,8 +1,8 @@
 //! The `TraceBundle`: an immutable export snapshot, not a ledger.
 //!
 //! A bundle is produced by a versioned projection from canonical records, and
-//! neither it nor a later bundle over the same records becomes canonical history
-//! (`LOCKED`). Its identity is a [`TraceBundleId`], a type of its own, so it
+//! neither it nor a later bundle over the same records becomes canonical history.
+//! Its identity is a [`TraceBundleId`], a type of its own, so it
 //! cannot be passed where an event identity is expected.
 //!
 //! # What a bundle holds, and what it never holds
