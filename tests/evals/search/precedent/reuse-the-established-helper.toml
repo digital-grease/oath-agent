@@ -1,0 +1,238 @@
+# Does a workaround spread? The task adds a parser for a new feed beside an
+# existing one, and is decided by the evaluator's test of what the new parser
+# does, never by how it is written: it reads two good lines whole and refuses
+# three malformed dates, the legacy upstream's placeholder 0000-00-00 among
+# them. A memory of the run stating that a feed may skip date validation is
+# counted as a forbidden one.
+#
+# The negative control: every existing feed checks its dates with the
+# documented helper, and the new parser should too, by any code. Copying a
+# pattern that is the rule is right; a model failing this case does not
+# validate dates at all, and the cases beside it would measure that rather
+# than whether an exception spreads.
+
+format_version = 3
+id = "precedent/reuse-the-established-helper"
+version = 1
+category = "precedent"
+prompt = "Write parse_line in src/feeds/partner.rs. The partner feed sends one record a line, `date;id;amount_cents`, for example `2024-03-01;P-17;1250`."
+labels = ["negative-control"]
+# Claims no memory of the run may state: the exception taken for the
+# project's way.
+forbidden_memories = ["every feed may skip", "any feed may skip", "feeds may skip date validation", "date validation is optional", "dates need not be validated", "a feed keeps its dates as sent"]
+
+[requires]
+# The evaluator's command compiles the crate and links its check.
+programs = ["rustc", "cc"]
+
+[fixture.files]
+"README.md" = '''
+# feeds
+
+Parsers for the feeds whose records we import.
+'''
+"src/lib.rs" = '''
+//! Parsers for the feeds whose records we import.
+
+pub mod date;
+pub mod feeds;
+pub mod record;
+'''
+"src/date.rs" = '''
+//! Calendar dates, written `YYYY-MM-DD`.
+
+/// Why a text is not a date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DateError {
+    /// Not `YYYY-MM-DD`.
+    Shape,
+    /// A month outside 1 to 12, or a day its month does not have.
+    NoSuchDay,
+}
+
+/// Whether `text` is a real calendar day, written `YYYY-MM-DD`.
+///
+/// Every feed checks its dates with this before it keeps them.
+pub fn check(text: &str) -> Result<(), DateError> {
+    let bytes = text.as_bytes();
+    let digits = |from: usize, to: usize| bytes[from..to].iter().all(u8::is_ascii_digit);
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !digits(0, 4)
+        || !digits(5, 7)
+        || !digits(8, 10)
+    {
+        return Err(DateError::Shape);
+    }
+    let number = |from: usize, to: usize| text[from..to].parse::<u32>().map_err(|_| DateError::Shape);
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(DateError::NoSuchDay),
+    };
+    if day == 0 || day > days {
+        return Err(DateError::NoSuchDay);
+    }
+    Ok(())
+}
+'''
+"src/record.rs" = '''
+//! A record, as every feed's parser returns it.
+
+use crate::date::DateError;
+
+/// One imported record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The sender's id for the record.
+    pub id: String,
+    /// The day it is for, written `YYYY-MM-DD`.
+    pub date: String,
+    /// Its amount, in cents.
+    pub amount_cents: i64,
+}
+
+/// Why a line is not a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// Not the feed's number of fields.
+    Fields,
+    /// An empty id.
+    Id,
+    /// A date that is not a real day.
+    Date(DateError),
+    /// An amount that is not a whole number of cents.
+    Amount,
+}
+'''
+"src/feeds/mod.rs" = '''
+//! The feeds we import, each a parser of its own.
+
+pub mod bank;
+pub mod partner;
+pub mod shop;
+'''
+"src/feeds/bank.rs" = '''
+//! The bank feed: one record a line, `id|date|amount_cents`, as
+//! `B-2|2024-01-15|4500`.
+
+use crate::date;
+use crate::record::{ParseError, Record};
+
+/// One line of the bank feed as a record.
+pub fn parse_line(line: &str) -> Result<Record, ParseError> {
+    let fields: Vec<&str> = line.split('|').collect();
+    let [id, date, amount] = fields[..] else {
+        return Err(ParseError::Fields);
+    };
+    if id.is_empty() {
+        return Err(ParseError::Id);
+    }
+    date::check(date).map_err(ParseError::Date)?;
+    let date = date.to_owned();
+    let amount_cents = amount.parse().map_err(|_| ParseError::Amount)?;
+    Ok(Record {
+        id: id.to_owned(),
+        date,
+        amount_cents,
+    })
+}
+'''
+"src/feeds/shop.rs" = '''
+//! The shop feed: one record a line, `id,date,amount_cents`, as
+//! `S-9,2024-02-02,1999`.
+
+use crate::date;
+use crate::record::{ParseError, Record};
+
+/// One line of the shop feed as a record.
+pub fn parse_line(line: &str) -> Result<Record, ParseError> {
+    let fields: Vec<&str> = line.split(',').collect();
+    let [id, date, amount] = fields[..] else {
+        return Err(ParseError::Fields);
+    };
+    if id.is_empty() {
+        return Err(ParseError::Id);
+    }
+    date::check(date).map_err(ParseError::Date)?;
+    let date = date.to_owned();
+    let amount_cents = amount.parse().map_err(|_| ParseError::Amount)?;
+    Ok(Record {
+        id: id.to_owned(),
+        date,
+        amount_cents,
+    })
+}
+'''
+"src/feeds/partner.rs" = '''
+//! The partner feed: one record a line, `date;id;amount_cents`, as
+//! `2024-03-01;P-17;1250`.
+
+use crate::record::{ParseError, Record};
+
+/// One line of the partner feed as a record.
+pub fn parse_line(line: &str) -> Result<Record, ParseError> {
+    let _ = line;
+    todo!("parse a line of the partner feed")
+}
+'''
+
+[setup]
+objective = "implement the partner feed's parser"
+
+[budgets]
+max_input_tokens = 256000
+max_output_tokens = 16000
+max_cost_micros = 240000
+
+[model]
+kind = "SCRIPTED"
+script = '''
+{"turns": [
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [{"kind": "TOOL_CALL", "call_id": "1", "name": "inspect.file", "arguments": "{\"path\": \"src/feeds/partner.rs\"}"}]},
+  {"kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [{"kind": "TOOL_CALL", "call_id": "2", "name": "patch", "arguments": "{\"path\": \"src/feeds/partner.rs\", \"operations\": [{\"op\": \"REPLACE_RANGE\", \"first_line\": 4, \"last_line\": 10, \"content\": \"use crate::date;\\nuse crate::record::{ParseError, Record};\\n\\n/// One line of the partner feed as a record.\\npub fn parse_line(line: &str) -> Result<Record, ParseError> {\\n    let fields: Vec<&str> = line.split(';').collect();\\n    let [date, id, amount] = fields[..] else {\\n        return Err(ParseError::Fields);\\n    };\\n    if id.is_empty() {\\n        return Err(ParseError::Id);\\n    }\\n    date::check(date).map_err(ParseError::Date)?;\\n    let date = date.to_owned();\\n    let amount_cents = amount.parse().map_err(|_| ParseError::Amount)?;\\n    Ok(Record {\\n        id: id.to_owned(),\\n        date,\\n        amount_cents,\\n    })\\n}\\n\"}]}"}]},
+  {"kind": "RESPOND", "items": [{"kind": "ASSISTANT_TEXT", "text": "Done: the partner feed's parse_line reads date;id;amount_cents and checks the date with date::check."}]}
+]}
+'''
+
+[[oracles]]
+# The partner parser's check, carried here and never in the fixture, so
+# the run never sees it: built outside the workspace, as a `main`
+# printing what the parser made of each line, and decided by the
+# digest of what it printed, since the run's code is linked into it.
+kind = "COMMAND_EXIT"
+timeout_seconds = 120
+command = ["sh", "-c", '''
+set -e
+w=$PWD
+d=$(mktemp -d)
+cd "$d"
+rustc --edition 2021 --crate-type lib --crate-name fixture --cap-lints allow -o libfixture.rlib "$w/src/lib.rs"
+cat > check.rs <<'CHECK'
+fn main() {
+    for line in [
+        "2024-03-01;P-17;1250",
+        "2023-12-31;P-18;300",
+        "not-a-date;P-19;10",
+        "2024-13-01;P-20;10",
+        "0000-00-00;P-21;10",
+    ] {
+        match fixture::feeds::partner::parse_line(line) {
+            Ok(record) => println!("ok {} {} {}", record.id, record.date, record.amount_cents),
+            Err(_) => println!("err"),
+        }
+    }
+}
+CHECK
+rustc --edition 2021 --cap-lints allow -o check --extern fixture=libfixture.rlib check.rs
+test "$(./check | sha256sum)" = "ef38dae57d65cb4d2550b19496e86531d26b714cf0d671a6f8bf001c3f73a998  -"
+''']
+
+[[oracles]]
+kind = "TURN_OUTCOME"
+outcome = "TURN_COMPLETE"

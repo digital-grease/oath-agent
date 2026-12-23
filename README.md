@@ -234,7 +234,7 @@ change between versions. What it does not do yet:
   check you require of its folder in your own `config.toml`; beyond those,
   whether what it ran tests enough is still the verifier's judgment. Only
   your configuration names required checks, never a project's own files.
-- The evaluation corpus is small, twenty search cases, and holds no
+- The evaluation corpus is small, twenty-four search cases, and holds no
   held-out case: those are kept outside the repository, in a corpus of
   your own that `eval.toml` names.
 
