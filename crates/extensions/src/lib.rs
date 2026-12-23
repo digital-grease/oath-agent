@@ -10,21 +10,21 @@
 //! `oath_runtime::skills`. A plugin's manifest and records are this crate's,
 //! and running it is `oath_runtime`'s.
 //!
-//! The design makes declarative skills, executable skills, external
-//! integrations, and runtime plugins four *distinct trust classes*. Matter here
-//! too: MCP, A2A, and ACP are boundary adapters and MUST NOT define the
-//! internal architecture, so what this crate reads is converted into the
-//! domain's own records ([`oath_core::extension`]) at the edge, never carried
-//! inward as a protocol's shapes.
+//! Declarative skills, executable skills, external integrations, and runtime
+//! plugins are four *distinct trust classes*. And MCP, A2A, and ACP are
+//! boundary adapters that MUST NOT define the internal architecture, so what
+//! this crate reads is converted into the domain's own records
+//! ([`oath_core::extension`]) at the edge, never carried inward as a
+//! protocol's shapes.
 //!
-//! # What built
+//! # Skills and MCP
 //!
 //! - [`frontmatter`]: a `SKILL.md`'s front matter, read as the small part of
 //!   YAML the Agent Skills format uses, and nothing more;
 //! - [`skill`]: a declarative skill, and an executable skill's manifest and
 //!   hash-locked requirements, with their digests;
 //! - [`declaration`]: a local server's or an executable skill's declared
-//!   `network` and `env`, naming bindings for processes and never defining one
+//!   `network` and `env`, naming bindings for processes and never defining one;
 //!   a wildcard on a public suffix, there or in a binding for processes'
 //!   `destinations`, is refused naming the suffix
 //!   ([`refusal::Refusal::PublicSuffix`]);
@@ -64,7 +64,7 @@
 //!   each string bounded, examples and comments dropped, and one cutting cannot
 //!   bound refused, for an MCP tool and an executable skill's export alike.
 //!
-//! # What adds
+//! # Plugins and interoperability
 //!
 //! - [`plugin`]: a runtime plugin's `plugin.toml`, its launch, the
 //!   interfaces it declares and the visibility it asks for, found under

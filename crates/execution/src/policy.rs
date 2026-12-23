@@ -349,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn the_worked_example_of_31_section_5_is_a_denial() {
+    fn a_persons_deny_overrides_a_trusted_projects_allow_and_says_so() {
         // User policy denies network.connect; a trusted project allows
         // crates.io. Restrictive merge: DENY.
         let f = Fixture::new();
@@ -362,8 +362,8 @@ mod tests {
                 rule_id: user_deny.id
             }
         );
-        // And the explanation answers fourth question: which higher-level rule
-        // overrode workspace config.
+        // And the explanation says which higher-level rule overrode the
+        // project's.
         assert_eq!(
             standing_of(&evaluation, &project_allow),
             Standing::Overridden { by: user_deny.id }

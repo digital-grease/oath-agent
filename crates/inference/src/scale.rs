@@ -42,9 +42,8 @@
 //!   the process's decoding and scaling hold, not each call's; the copies
 //!   kept are bounded apart from it, by [`CACHE_BYTES`].
 //! - **Fails closed**: an image that does not decode is withheld, a line in
-//!   the host's words in its place saying why, as the many-image rule's
-//!   withheld image was, and so is one the host does not decode where the
-//!   provider's bound requires a copy.
+//!   the host's words in its place saying why, and so is one the host does
+//!   not decode where the provider's bound requires a copy.
 
 use std::collections::HashMap;
 use std::io::Cursor;

@@ -2086,7 +2086,7 @@
           ]
         },
         "reach": {
-          "description": "What each answer the host would take reaches, before it is chosen:\nthe grant or the standing rule it would make, read from what the\nhost would mint, one entry for each answer [`Self::offers`], in the\norder deny, once, task, session, policy ([`Self::with_reach`]).\nAdditive: empty, so absent, where the host could not read what a\nstanding rule would apply to, and from a host. A client offers its\nperson no answer whose reach it was not given, `deny` alone excepted,\nwhich makes nothing.",
+          "description": "What each answer the host would take reaches, before it is chosen: the\ngrant or the standing rule it would make, read from what the host would\nmint, one entry for each answer [`Self::offers`], in the order deny,\nonce, task, session, policy ([`Self::with_reach`]). Additive: empty, so\nabsent, where the host could not read what a standing rule would apply\nto, and from a host that predates this field. A client offers its person\nno answer whose reach it was not given, `deny` alone excepted, which\nmakes nothing.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ApprovalReach"
@@ -2177,7 +2177,7 @@
       ]
     },
     "ExtensionKind": {
-      "description": "What an extension is (converted). A runtime plugin has a wire value stores\none; the conversion stays fallible, so a class a later build adds is refused\nrather than invented.",
+      "description": "What an extension is (converted). A runtime plugin has a wire value, as the\nhost stores one; the conversion stays fallible, so a class a later build adds is refused\nrather than invented.",
       "oneOf": [
         {
           "description": "A `SKILL.md` and its files.",
@@ -6721,7 +6721,7 @@
           "minimum": 0
         },
         "optional_budget": {
-          "description": "The cap on optional fragments it was compiled under, absent for a\nmanifest written.",
+          "description": "The cap on optional fragments it was compiled under, absent for a\nmanifest written before manifests recorded that cap.",
           "type": [
             "integer",
             "null"
@@ -6758,7 +6758,7 @@
           "$ref": "#/$defs/ContextStanding"
         },
         "class": {
-          "description": "Its class (`priority`), absent for a manifest written.",
+          "description": "Its class (`priority`), absent for a manifest written before manifests\nrecorded each fragment's class.",
           "anyOf": [
             {
               "$ref": "#/$defs/ContextClass"
@@ -8294,7 +8294,7 @@
           "type": "boolean"
         },
         "definition_digest": {
-          "description": "The digest of its definition as its server last listed it, which a\nperson accepts it at. Additive, and absent for a tool last listed.",
+          "description": "The digest of its definition as its server last listed it, which a\nperson accepts it at. Additive, and absent for a tool last listed\nbefore the host recorded the digest of a tool's definition.",
           "type": [
             "string",
             "null"
@@ -8957,7 +8957,7 @@
           "type": "boolean"
         },
         "content": {
-          "description": "The content as last read; absent when the host kept none, a record, and\nthe file no longer holds it.",
+          "description": "The content as last read; absent when the host kept none, as for a\nrecord written before the host kept what it read, and the file no\nlonger holds it.",
           "type": [
             "string",
             "null"

@@ -1,15 +1,14 @@
 //! Reading historical events forward into the current representation.
 //!
-//! > Historical events remain stored in their original schema version. Readers
-//! > use upcasters into current domain representations.
+//! Historical events remain stored in their original schema version, and
+//! readers use upcasters into the current domain representations; the full
+//! ledger is never rewritten for a normal event-schema change. The ledger is
+//! append-only: migrating a payload happens on *read*, never by editing stored
+//! bytes.
 //!
-//! and event model: "Do not rewrite the full ledger for normal event-schema
-//! changes." The ledger is append-only; migrating a payload happens on *read*,
-//! never by editing stored bytes.
-//!
-//! At every event type is at v1, so the registry ships empty. The mechanism
+//! Every event type is still at v1, so the registry ships empty. The mechanism
 //! exists and is tested now because retrofitting it after the first schema
-//! change would mean rewriting history — exactly what the design forbids.
+//! change would mean rewriting history, which an append-only ledger forbids.
 
 use std::collections::BTreeMap;
 
@@ -114,7 +113,7 @@ pub struct UpcasterRegistry {
 impl UpcasterRegistry {
     /// The registry this build ships with.
     ///
-    /// Empty at: every event type is at v1, so no payload needs migrating.
+    /// Empty: every event type is still at v1, so no payload needs migrating.
     /// Adding a v2 of any event type means registering its upcaster here and
     /// raising that type's current version.
     #[must_use]
@@ -164,8 +163,9 @@ impl UpcasterRegistry {
     /// # Errors
     ///
     /// Returns [`EventDecodeError::FutureVersion`] when the stored version is
-    /// newer than this build understands, and
-    /// [`EventDecodeError::MissingUpcaster`] when the chain has a gap.
+    /// newer than this build understands, [`EventDecodeError::MissingUpcaster`]
+    /// when the chain has a gap, and [`EventDecodeError::UpcastFailed`] when an
+    /// upcaster cannot migrate the payload.
     pub fn upcast_to_current(
         &self,
         event_type: &EventType,

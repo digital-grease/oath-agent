@@ -32,90 +32,84 @@
 //!
 //! # Scope
 //!
-//! Built the schema skeleton: envelopes, version negotiation, the error taxonomy,
-//! the cursor, the command-name vocabulary, and typed shapes for the commands whose
-//! semantics the design settles, with deterministic schema generation and its CI
-//! drift check.
+//! The schema: envelopes, version negotiation, the error taxonomy, the cursor,
+//! the command-name vocabulary and a typed shape for each command the host
+//! serves, with deterministic schema generation and its CI drift check. A
+//! command declared without a shape is answered `NOT_IMPLEMENTED`.
 //!
-//! Added the wire itself: [`transport`] is where the protocol is spoken and how a
-//! frame is delimited, [`client`] is the client half, and [`event_name`] and
+//! The wire: [`transport`] is where the protocol is spoken and how a frame is
+//! delimited, [`client`] is the client half, and [`event_name`] and
 //! [`mod@event_body`] are what a durable event is called and what it says once it
-//! leaves the host. The *server* half is `oath-daemon`, because serving requires the
-//! runtime this crate no edge to it. That split is deliberate: a frontend links the
-//! client and cannot reach canonical state at all.
+//! leaves the host. The *server* half is `oath-daemon`, because serving requires
+//! the runtime, which this crate does not depend on. That split is deliberate: a
+//! frontend links the client and cannot reach canonical state at all. The client
+//! socket's directory is its user's alone: made `0700`, a link or another user's
+//! refused, never chmodded through a link.
 //!
-//! Added a session's pending sign-ins to its snapshot, with the methods that start
-//! and decline one; the instruction files held back, and their acceptance; and
-//! [`prompt_command`], how a person writes an MCP prompt's command, read alike by
-//! the shell and the editor adapter.
+//! What a client is shown and may do, beyond a session's own commands:
 //!
-//! Added a pending approval's `arguments`, what the call it stalls sends
-//! ([`dto::ApprovalArguments`]), absent joins them; an answer's `cut_off` on its
-//! message's frame; and the acceptance of an integration's tools and a change of
-//! account withheld. Its fifth made the client socket's directory its user's alone:
-//! made `0700`, a link or another user's refused, never chmodded through a link
-//! ([`transport`]). Its seventh joined the arguments: one rule,
-//! [`dto::ApprovalArguments::joined`], for the snapshot's question and
-//! `approval.requested`'s frame ([`event_body::join_arguments`]), which the daemon
-//! calls with what it reads from the ledger; added `approval.inspect`, a person's
-//! read of one of their questions and everything its call sends, bounded to
-//! [`command::ApprovalSends::MAX_BYTES`] with the rest counted; and `invisible`
-//! beside an unaccepted instruction file, an accepted one and an extension's entry,
-//! the code points of what each holds that no person can see. A question's resource
-//! shows those characters as their escapes. Its eighth added
-//! `integration.tools.accept`, a person's acceptance of an integration's held-back
-//! tools at the digest shown, an act on authority; an integration tool entry's
-//! `definition_digest` and `held_back`, what it is now and what was accepted, and an
-//! entry's `held_back_digest`; and the snapshot's `held_back_tools`
-//! ([`dto::HeldBackTool`]). Its ninth made `instructions.accept`'s `path` and
-//! `digest` required, a breaking change to the host's own clients, and added
-//! `instructions.show`, a read of an instruction file as the host read it, its
-//! hidden characters named and the version last accepted beside it. Declared
-//! `daemon.stop`, `policy.rules`, `policy.rule.revoke` and `grant.list` with no
-//! shape, answered `NOT_IMPLEMENTED` until the units that serve them;
-//! `SessionSummary`'s `objective?` and `unreadable?` and `PendingApproval`'s
-//! `reach[]` ([`dto::ApprovalReach`]); `turn.completed`'s `ending` and `usage` on
-//! its body and the new `task.continuation.held`, exposed; and four wire
-//! vocabularies, [`dto::ProviderErrorClass`], [`dto::Priced`],
-//! [`dto::ContinuationHeldReason`] and [`dto::ReachLifetime`]; a later change
-//! gave `inference.invocation.completed`'s body its `error_class` and its
-//! usage's `priced`, and the snapshot's [`dto::UsageSummary`] its `priced?`, so a
-//! client tells a retry by its class and sums a session's cost as a turn's is. Its
-//! second gave `config.inspect` its shape, [`command::ConfigInspectResult`]: each
-//! file looked for with its placed reasons ([`dto::ConfigErrorSummary`]), each value
-//! with its layers and the host's directories, and five wire vocabularies,
-//! [`dto::ConfigLayer`], [`dto::ConfigErrorKind`], [`dto::ConfigFileKind`],
-//! [`dto::ConfigFileState`] and [`dto::ValueSource`]. Its fifth gave `daemon.stop`
-//! its shape, [`command::DaemonStopParams`] and [`command::DaemonStopResult`], an
-//! act on the host answered with the daemon's pid and the sessions whose running
-//! turn it interrupts. Its sixth added a file's `changed` and the directories' `log`
-//! to `config.inspect`'s answer, four members of [`dto::ConfigFileKind`] for the
-//! profiles, integrations and plugins a start reads, and the transient frame
-//! `daemon.configuration_changed`, its body [`dto::ConfigurationChanged`]. Its
-//! fourteenth added `SessionSummary`'s `held?`, a [`dto::HeldTask`], the hold a
-//! daemon put a session's interrupted task under, which the listing and the
-//! snapshot's session carry while nothing has moved the task. Its tenth's first half
-//! filled `PendingApproval`'s `reach[]` ([`dto::PendingApproval::with_reach`],
-//! [`dto::ApprovalReach::of_each`]) and joined it to `approval.requested`'s frame
-//! ([`event_body::join_reach`]), the standing rule's scope given by the caller,
-//! which reads it as the approval desk does; and added [`client_commands`], the one
-//! table of every command a client offers, which the line shell, the full-screen
-//! client and the editor's adapter read. Declared `session.restore_points` and
-//! `session.undo` with their shapes, [`dto::RestorePointListing`],
-//! [`dto::RestorePlan`] and [`dto::RestoreOutcome`], and the snapshot's
-//! `continued_in?`; the seven wire vocabularies a restore carries, each the domain's
-//! converted; and the five restore events a client is sent, each body naming
-//! identities and counts, with an expiry withheld. The daemon serves the methods,
-//! which bounded the listing to one frame ([`dto::MAX_LISTING_BYTES`], its older
-//! turns and restores counted), gave an outcome that did not complete its `path?`
-//! and `reason?`, a restore point's frame its `not_kept_by`, and
-//! `changeset.publish`'s answer `waited`, whether the publish waited behind a scan,
-//! a restore or another publish of its folder.
-//!
-//! Withholds `store.restored` from clients as `recovery.started` is, adds `RESTORED`
-//! to [`dto::ContinuationHeldReason`], and gives a hold that reason names,
-//! [`dto::HeldTask`] and `task.continuation.held`'s body, the backup's time,
-//! `backup_taken_at?`.
+//! * **Questions.** A pending approval's `arguments`, what the call it stalls
+//!   sends ([`dto::ApprovalArguments`]), joined by one rule,
+//!   [`dto::ApprovalArguments::joined`], for the snapshot's question and for
+//!   `approval.requested`'s frame ([`event_body::join_arguments`]), which the
+//!   daemon calls with what it reads from the ledger; its `reach[]`, what each
+//!   answer would cover and how long it lasts ([`dto::ApprovalReach`],
+//!   [`dto::ReachLifetime`], [`dto::PendingApproval::with_reach`],
+//!   [`dto::ApprovalReach::of_each`]), joined to the same frame ([`event_body::join_reach`]), the standing rule's
+//!   scope given by the caller, which reads it as the approval desk does; and
+//!   `approval.inspect`, a person's read of one of their questions and everything
+//!   its call sends, bounded to [`command::ApprovalSends::MAX_BYTES`] with the
+//!   rest counted. A question's resource shows the characters no person can see as
+//!   their escapes.
+//! * **Sign-ins and extensions.** A session's pending sign-ins in its snapshot,
+//!   with the methods that start and decline one, a change of account withheld;
+//!   `integration.tools.accept`, a person's acceptance of an integration's
+//!   held-back tools at the digest shown, an act on authority; an integration tool
+//!   entry's `definition_digest` and `held_back`, what it is now and what was
+//!   accepted, and an entry's `held_back_digest`; the snapshot's `held_back_tools`
+//!   ([`dto::HeldBackTool`]); and [`prompt_command`], how a person writes an MCP
+//!   prompt's command, read alike by the shell and the editor adapter.
+//! * **Instruction files.** Those held back, `instructions.show`, a read of one as
+//!   the host read it, its hidden characters named and the version last accepted
+//!   beside it, and `instructions.accept`, whose `path` and `digest` are both
+//!   required. `invisible` beside an unaccepted file, an accepted one and an
+//!   extension's entry gives the code points of what each holds that no person can
+//!   see.
+//! * **A turn's end and what it used.** `turn.completed`'s `ending` and `usage`, an
+//!   answer's `cut_off` on its message's frame, `inference.invocation.completed`'s
+//!   `error_class` and its usage's `priced`, and the snapshot's
+//!   [`dto::UsageSummary`] with its `priced?`, so a client tells a retry by its
+//!   class and sums a session's cost as a turn's is
+//!   ([`dto::ProviderErrorClass`], [`dto::Priced`]).
+//! * **The host.** `config.inspect` ([`command::ConfigInspectResult`]): each file
+//!   looked for with its placed reasons ([`dto::ConfigErrorSummary`]) and whether
+//!   it changed since, each value with its layers, and the host's directories, its
+//!   log among them ([`dto::ConfigLayer`], [`dto::ConfigErrorKind`],
+//!   [`dto::ConfigFileKind`], [`dto::ConfigFileState`], [`dto::ValueSource`]); the
+//!   transient frame `daemon.configuration_changed`
+//!   ([`dto::ConfigurationChanged`]); and `daemon.stop`
+//!   ([`command::DaemonStopParams`], [`command::DaemonStopResult`]), an act on the
+//!   host answered with the daemon's pid and the sessions whose running turn it
+//!   interrupts.
+//! * **Standing authority.** `policy.rules`, `policy.rule.revoke` and `grant.list`.
+//! * **Sessions listed and held.** `SessionSummary`'s `objective?`, `unreadable?`
+//!   and `held?`, a [`dto::HeldTask`], the hold a daemon put a session's
+//!   interrupted task under, which the listing and the snapshot's session carry
+//!   while nothing has moved the task, and `task.continuation.held`
+//!   ([`dto::ContinuationHeldReason`]). A hold for a store restored from a backup
+//!   gives the backup's time, `backup_taken_at?`; `store.restored` itself is
+//!   withheld from clients as `recovery.started` is.
+//! * **Undo.** `session.restore_points` and `session.undo`
+//!   ([`dto::RestorePointListing`], [`dto::RestorePlan`],
+//!   [`dto::RestoreOutcome`]), the listing bounded to one frame
+//!   ([`dto::MAX_LISTING_BYTES`]) with its older turns and restores counted; the
+//!   snapshot's `continued_in?`; and the restore events a client is sent, each body
+//!   naming identities and counts, with an expiry withheld. `changeset.publish`'s
+//!   answer says in `waited` whether the publish waited behind a scan, a restore or
+//!   another publish of its folder.
+//! * **Commands.** [`client_commands`], the one table of every command a client
+//!   offers, which the line shell, the full-screen client and the editor's adapter
+//!   read.
 
 #![forbid(unsafe_code)]
 

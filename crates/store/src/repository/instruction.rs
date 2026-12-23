@@ -361,8 +361,9 @@ pub fn overlapping_folders(
 /// moved by the time the file is read, so what a patch names never says what it
 /// wrote; its dispatch mark records the file each write reaches, resolved
 /// before it wrote, and a patch counts when a target is the file's path in its
-/// folder, when its mark, written, names none, and while it is started and not
-/// yet marked (`patch_may_have_written`). A child's own writes are to its view,
+/// folder, when its mark names none, as one written before targets were
+/// recorded does, and while it is started and not yet marked
+/// (`patch_may_have_written`). A child's own writes are to its view,
 /// and reach the folder only in a published change set.
 ///
 /// # Errors
@@ -502,9 +503,9 @@ pub fn writers_since(
     }
     // A root agent's `patch` in any other folder whose mark names a file
     // with no target: a write in place to a file with another hard link,
-    // which may be this one wherever its other name is, or a mark written. A
-    // hard link leaves its folder, where a symbolic link a file tool follows
-    // does not. One not yet marked has written nothing anywhere: its mark
+    // which may be this one wherever its other name is, or a mark written
+    // before targets were recorded. A hard link leaves its folder, where a
+    // symbolic link a file tool follows does not. One not yet marked has written nothing anywhere: its mark
     // commits before its write.
     let mut elsewhere = connection.prepare(
         "SELECT m.payload FROM operations o
@@ -540,8 +541,9 @@ pub fn writers_since(
 ///
 /// - A mark counts it when one of its files may be `path`
 ///   ([`oath_core::event::DispatchedFile::may_have_written`]): its target
-///   is `path`, or it names no target, written, or a file no one path names. A
-///   mark naming no file at all says nothing, and counts it.
+///   is `path`, or it names no target, as a mark written before targets were
+///   recorded does, or one for a file no one path names. A mark naming no file
+///   at all says nothing, and counts it.
 /// - A row marked dispatched with no mark in the ledger, which migration gave
 ///   an operation started before it, counts it.
 /// - With no mark, one started and not yet marked counts, its targets not

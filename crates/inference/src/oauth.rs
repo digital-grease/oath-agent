@@ -1,6 +1,6 @@
-//! The provider-neutral OAuth client: what built for Sign in with ChatGPT, drawn out
-//! so that a remote MCP server's sign-in uses the same code. [`crate::chatgpt`] is
-//! OpenAI's profile of it.
+//! The provider-neutral OAuth client: what was built for Sign in with ChatGPT, drawn
+//! out so that a remote MCP server's sign-in uses the same code. [`crate::chatgpt`]
+//! is OpenAI's profile of it.
 //!
 //! What is here is the protocol and nothing about where its results are
 //! kept, nor about any one authorization server:

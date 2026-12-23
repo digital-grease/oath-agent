@@ -4,9 +4,9 @@
 //! A patch's dispatch mark names the file each of its writes reaches
 //! through the folder's links, its target, so a patch counts as a file's
 //! writer only when a target is that file, in its own folder or translated
-//! into one that overlaps it; a mark written none and counts for every file;
-//! and a patch started and not yet marked counts until its mark, while one that
-//! ended unmarked wrote nothing. Each ledger here is written by hand, so each
+//! into one that overlaps it; a mark written before marks named their targets
+//! names none and counts for every file; and a patch started and not yet marked
+//! counts until its mark, while one that ended unmarked wrote nothing. Each ledger here is written by hand, so each
 //! shape the rule reads is exactly the one under test.
 
 use crate::common;

@@ -1,10 +1,10 @@
 //! The security and correctness hardening acceptance through the installed
 //! executable and the clients a person uses.
 //!
-//! Each test is a criterion's story where a person meets it and no unit's
-//! own test already does: at their terminal, through the daemon's socket,
-//! or in an editor through the adapter. What each criterion is held by,
-//! wherever it is, is mapped in
+//! Each test tells its story where a person meets it and no narrower test
+//! already does: at their terminal, through the daemon's socket, or in an
+//! editor through the adapter. What holds each behaviour, wherever it is, is
+//! mapped in
 //! `crates/runtime/tests/hardening_acceptance.rs`.
 //!
 //! - **At the terminal**: in a person's folder holding a secret, a socket and a

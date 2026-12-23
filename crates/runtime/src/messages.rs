@@ -727,8 +727,8 @@ pub(crate) fn join_of(arguments: &oath_core::event::ContentRef) -> (Vec<AgentId>
 }
 
 /// What a join's record holds: the children and remote tasks it names, and,
-/// for the host's own at a turn's end, that it is. A record written reads the
-/// same.
+/// for the host's own at a turn's end, that it is. A record written before a
+/// field existed reads the same, the field it lacks taken as empty.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct RecordedJoin {
     /// The children.

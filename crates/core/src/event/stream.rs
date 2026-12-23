@@ -237,7 +237,6 @@ impl StreamRef {
             StreamKind::Capability => id.parse::<GrantId>().is_ok(),
             StreamKind::Inference => id.parse::<InvocationId>().is_ok(),
             StreamKind::System => id == SYSTEM_STREAM_ID,
-            // Named by an extension's opaque identity.
             StreamKind::Extension => id.parse::<crate::ids::ExtensionId>().is_ok(),
         };
         if !ok {

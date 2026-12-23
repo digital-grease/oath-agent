@@ -1,8 +1,8 @@
 //! Bounding a runaway loop.
 //!
 //! "The runtime must bound runaway loops." Budgets may limit model calls, tool
-//! calls, wall time, cost, and no-progress iterations, ends with the rule this
-//! module exists for: "Do not silently burn unlimited budget."
+//! calls, wall time, cost, and no-progress iterations, and the rule this
+//! module exists for is "Do not silently burn unlimited budget."
 //!
 //! Exhausting a bound is [`LoopOutcome::BudgetExhausted`] and not
 //! [`LoopOutcome::Failed`]: the work was not wrong, it was stopped, and the
@@ -21,11 +21,11 @@
 //! `in_force`): a person's `[turn]`, changed, holds every turn admitted after
 //! the change, never one a reload or a restart resumes, and a session stored
 //! under an earlier default of sixteen model calls is not held to them on a
-//! host that lifted them. A turn recorded before its allocation was runs within
-//! the host's limits now, as every turn did.
+//! host that lifted them. A turn recorded with no allocation, before turns
+//! recorded theirs, runs within the host's limits now.
 //!
 //! No-progress iterations have no `ResourceLimits` field and live here: the
-//! bound does not model it.
+//! durable vocabulary does not model them.
 
 use oath_core::budget::ResourceLimits;
 use oath_core::session::LoopOutcome;
@@ -49,13 +49,14 @@ pub struct TurnLimits {
 
 /// The most children one task may delegate over its life. **Provisional**:
 /// enough for a fan-out of a few, an implementer and a verifier or two. A
-/// session's root budget stored the four it was stored.
+/// session's root budget keeps the bound it was stored with: four, for one
+/// stored under the earlier default.
 pub const ROOT_MAX_CHILDREN: u32 = 6;
 
 /// The most children of one task running at once; more are queued in
 /// admission order. **Provisional**: enough for a fan-out of a few, and well
-/// below most model rate limits. A root budget stored the one it was stored
-/// with.
+/// below most model rate limits. A root budget keeps the bound it was stored
+/// with: one, for one stored under the earlier default.
 pub const ROOT_MAX_RUNNING_CHILDREN: u32 = 3;
 
 /// How many model invocations, of every agent of every session, the host
@@ -146,14 +147,14 @@ impl Default for TurnLimits {
     /// [`NO_PROGRESS_ITERATIONS`] iterations in a row have changed nothing.
     ///
     /// Made when the first real task, a look-edit-test fix of a small
-    /// repository, stopped at provisional sixteen model calls with its work
+    /// repository, stopped at the provisional sixteen model calls with its work
     /// half done. A person watches this turn and can stop it, and its spend is
     /// on their screen as it goes, so "do not silently burn unlimited budget"
-    /// holds; what bounds a loop that will not end is the no-progress stop, own
-    /// signal, which a loop repeating itself reaches. A turn that keeps making
-    /// progress of a kind is the person's to stop, or to bound with `[turn]`.
-    /// Wall time and cost stay unset, as before: an unset limit is honest where
-    /// a guessed one would look like policy.
+    /// holds; what bounds a loop that will not end is the no-progress stop,
+    /// which a loop repeating itself reaches. A turn that keeps making progress
+    /// of a kind is the person's to stop, or to bound with `[turn]`. Wall time
+    /// and cost stay unset, as before: an unset limit is honest where a guessed
+    /// one would look like policy.
     ///
     /// A turn no person watches runs within [`TurnLimits::unattended`].
     fn default() -> Self {
@@ -171,11 +172,11 @@ impl TurnLimits {
     /// that propose, mine and judge for it. Nobody is there to stop such a
     /// turn, so it is bounded on every axis it can be evaluated on.
     ///
-    /// **Provisional**, all of them, and unchanged defaults, so evaluation's
-    /// records stay comparable across the change that lifted a watched turn's
-    /// limits. Sixteen model calls is several rounds of look-edit-test with
-    /// room to recover from a mistake; sixty-four tool calls is more than any
-    /// of those rounds needs.
+    /// **Provisional**, all of them, and the defaults every turn once ran
+    /// within, unchanged, so evaluation's records stay comparable across the
+    /// change that lifted a watched turn's limits. Sixteen model calls is
+    /// several rounds of look-edit-test with room to recover from a mistake;
+    /// sixty-four tool calls is more than any of those rounds needs.
     #[must_use]
     pub fn unattended() -> Self {
         Self {

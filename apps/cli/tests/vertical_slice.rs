@@ -299,9 +299,9 @@ fn a_session_granted_nothing_cannot_touch_the_workspace() {
 
 #[test]
 fn session_new_takes_no_authority_because_it_would_not_outlive_the_command() {
-    // Grants are minted per invocation and not persisted, so a capability set
-    // named at `session new` would silently not apply to the next `session
-    // prompt`. The flag is absent rather than misleading.
+    // A root's grants follow the configuration of the host that runs its turn,
+    // so a capability set named at `session new` would silently not apply to the
+    // next `session prompt`. The flag is absent rather than misleading.
     let scenario = Scenario::new();
     let data = scenario.data();
     succeed(oath(&data, &["store", "init"]), "store init");

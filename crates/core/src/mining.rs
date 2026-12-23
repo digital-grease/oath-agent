@@ -60,10 +60,10 @@ impl MiningQuery {
 
     /// How many it takes for one subject to be a finding.
     ///
-    /// **Provisional** where give no number: two siblings sharing three files,
-    /// so a shared manifest or a shared entry point is not a finding by itself;
-    /// and any one shared search, claim or unused result, since those are
-    /// already the duplicate.
+    /// **Provisional** where a query's definition gives no number: two
+    /// siblings sharing three files, so a shared manifest or a shared entry
+    /// point is not a finding by itself; and any one shared search, claim or
+    /// unused result, since those are already the duplicate.
     #[must_use]
     pub const fn threshold(self) -> u32 {
         match self {

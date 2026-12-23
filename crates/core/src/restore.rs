@@ -11,8 +11,9 @@
 //! interruption, as a [`crate::workspace::PublishJournal`] is for a publish.
 //!
 //! These are the records and their closed vocabularies, and the rules that make
-//! a record hold together. Nothing here scans, stores, plans or restores: later
-//! units build each.
+//! a record hold together. Nothing here scans, stores, plans or restores:
+//! `oath-execution` scans, plans and restores, and `oath-store` keeps the
+//! state.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -165,7 +166,7 @@ pub enum EntryKind {
     Secret,
 }
 
-/// Why a path's content was not kept. Why not kept, a closed list.
+/// Why a path's content was not kept. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -210,7 +211,7 @@ impl NotKept {
 }
 
 /// Who could have made a change, judged for the restore point's own session at
-/// its close. Who could have made a change, a closed list.
+/// its close. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -721,7 +722,6 @@ impl RestorePoint {
                 reason,
             })
         };
-        // One span of a turn or of a restore.
         if self.turn_id.is_some() == self.restore_id.is_some() {
             return fail("a restore point records one span of a turn or of a restore");
         }
@@ -1350,11 +1350,10 @@ mod tests {
             .collect()
     }
 
-    // Each closed vocabulary spell it, which the conformance script compares
-    // with the documents; and a value outside it, or in another case, is never
-    // read.
+    // Each closed vocabulary is spelled exactly as listed here, and a value
+    // outside it, or in another case, is never read.
     #[test]
-    fn each_restore_vocabulary_is_spelled_as_02_closes_it_and_refuses_any_other() {
+    fn each_restore_vocabulary_is_closed_and_refuses_any_other_spelling() {
         fn check<T: Serialize + serde::de::DeserializeOwned>(values: &[T], spec: &[&str]) {
             assert_eq!(spelled(values), spec);
             for word in spec {
@@ -2116,8 +2115,7 @@ mod tests {
         let mut same = journal();
         same.fork_session_id = Some(same.session_id);
         assert!(same.validate().is_err());
-        // Amends `validate`: a redo's journal is the original's, the session it
-        // brings back.
+        // A redo's journal is the original's, the session it brings back.
         let original = RestoreJournal {
             unarchive_session_id: Some(redo.session_id),
             ..redo.clone()
@@ -2151,12 +2149,12 @@ mod tests {
         );
     }
 
-    // Step 9, amends the journal: `OPEN` and `ROLLING_BACK` are unsettled and
-    // open-ended; a rollback is recorded with its reason, which a journal never
-    // rolled back has none of; a rollback never stands with its folder written,
-    // nor a folder put back before a rollback is recorded; each staging
-    // directory is named for the restore and recorded once; and a restore point
-    // around a rollback is a rollback's, after the restore's own and another.
+    // `OPEN` and `ROLLING_BACK` are unsettled and open-ended; a rollback is
+    // recorded with its reason, which a journal never rolled back has none of;
+    // a rollback never stands with its folder written, nor a folder put back
+    // before a rollback is recorded; each staging directory is named for the
+    // restore and recorded once; and a restore point around a rollback is a
+    // rollback's, after the restore's own and another.
     #[test]
     fn a_rollback_is_recorded_with_its_reason_and_its_staging_named_for_it() {
         assert!(RestoreJournalStatus::Open.unsettled());
@@ -2272,7 +2270,6 @@ mod tests {
         );
     }
 
-    // Each record reads back as it was written.
     #[test]
     fn every_restore_record_round_trips() {
         let point = closed(point());
@@ -2477,7 +2474,6 @@ mod tests {
         assert_eq!(instructed.instruction_files(), vec!["a.txt"]);
     }
 
-    // The paths a person names are paths of the folder.
     #[test]
     fn a_name_given_for_a_restore_is_a_path_of_the_folder() {
         assert!(PlanNames::default().validate().is_ok());

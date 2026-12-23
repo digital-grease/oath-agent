@@ -12,9 +12,9 @@
 //! should be able to compile a final prompt against a model that has not been
 //! chosen yet.
 //!
-//! # What builds
+//! # What is built
 //!
-//! V1 list, minus the parts whose subsystems do not exist:
+//! The parts of the compiler's first version:
 //!
 //! ```text
 //! ContextFragment abstraction     built
@@ -29,11 +29,11 @@
 //!                                 by the runtime
 //! ```
 //!
-//! The design adds [`gist`], the one extractor every tool's output goes through.
+//! [`gist`] is the one extractor every tool's output goes through.
 //!
-//! The design ends "Do not block initial implementation on sophisticated optimization",
-//! permits deterministic greedy selection. That is what [`compile`] does, and it is
-//! deliberate rather than temporary-until-clever: leave ranking and optimization
+//! Initial implementation is not blocked on sophisticated optimization, and
+//! deterministic greedy selection is permitted. That is what [`compile`] does, and it is
+//! deliberate rather than temporary-until-clever: ranking and optimization are left
 //! unresolved, so a scoring formula invented here would be resolving an open decision
 //! for convenience.
 

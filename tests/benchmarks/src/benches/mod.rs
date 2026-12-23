@@ -34,8 +34,7 @@ mod world;
 
 /// The benchmarks named before the code that runs them, each refused by
 /// [`run`] and left out of a run of every benchmark until its runner is
-/// built. Three of long sessions joined `Benchmark` and were held here built
-/// their runners; none is held now.
+/// built. None is held now.
 pub const AWAITING_RUNNER: &[Benchmark] = &[];
 
 /// Every benchmark this build runs: `Benchmark::ALL` but

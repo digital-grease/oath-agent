@@ -3931,8 +3931,9 @@ mod tests {
 
     #[test]
     fn starting_a_process_is_never_blindly_retried_and_reading_one_is() {
-        // As for exec. A start is reconciled from the supervisor's record,
-        // which says only that it may have started, and that is never a retry.
+        // A start is never blindly retried, as an exec is not: it is reconciled
+        // from the supervisor's record, which says only that it may have
+        // started, and that is never a retry.
         assert_eq!(
             recovery_for("process.start"),
             RecoveryStrategy::ReconcileSupervisor

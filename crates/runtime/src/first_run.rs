@@ -139,8 +139,8 @@ pub fn discovery_target(
 
 /// The variable that, in a build with the `test-unconfigured` feature
 /// alone, lets `oath session new` record a session with no deployment
-/// declared, as it did: so the command line's tests that are not about a first
-/// run need no `models.toml`. A test of the refusal removes it.
+/// declared, so the command line's tests that are not about a first run need no
+/// `models.toml`. A test of the refusal removes it.
 pub const UNCONFIGURED_FOR_TESTS_VARIABLE: &str = "OATH_TEST_UNCONFIGURED";
 
 /// Whether a command naming no model refuses when no deployment is

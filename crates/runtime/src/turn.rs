@@ -158,8 +158,9 @@ pub struct TurnOutcome {
 /// the flag at its safe boundaries; what is in flight when it is raised waits
 /// on [`Cancellation:: watch`] instead: a provider call is abandoned and the
 /// provider asked to stop, and a running process tree is ended by the
-/// supervisor. Child agents, and the grace period before cleanup, belong to the
-/// orchestration.
+/// supervisor. Child agents are the session's: one running in this process is
+/// reached through its own cancellation, linked to its parent's, and any other
+/// is ended by the session.
 ///
 /// A host that is stopping raises it as [`Cancellation::interrupt`]: the loop
 /// stops at the same boundaries, and its turn ends `INTERRUPTED` rather than
@@ -8203,11 +8204,11 @@ async fn streamed(
 /// question's resource. A process's own authority says what it would approve,
 /// as the question's resource does: the value of a binding, named as the person
 /// declared it, for that process alone; the use of a binding's stand-in; the
-/// destinations a process would reach; the protected path a write would reach
-/// the secret path a read would reach, by a tool or a process. Anything else,
-/// the tool and the capability. What a question about integration `name`'s call
-/// adds when its last sign-in, as another account, withdrew `rules` standing
-/// answers and `grants` grants.
+/// destinations a process would reach; the protected path a write would reach;
+/// and the secret path a read would reach, by a tool or a process. Anything
+/// else, the tool and the capability. What a question about integration
+/// `name`'s call adds when its last sign-in, as another account, withdrew
+/// `rules` standing answers and `grants` grants.
 fn account_change_note(name: &str, rules: u32, grants: u32) -> String {
     format!(
         "; integration {} was last signed in as another account, or one its server does not \

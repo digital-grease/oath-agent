@@ -30,8 +30,8 @@ test-disk-floor = []
 # test that is not about routing starts no daemon; never in a build that serves
 # a person.
 test-in-process = []
-# `oath session new` records a session with no deployment declared, as it
-# did refused one, when `OATH_TEST_UNCONFIGURED` is set, so the command line's
+# `oath session new` records a session with no deployment declared, rather
+# than refusing it, when `OATH_TEST_UNCONFIGURED` is set, so the command line's
 # tests that are not about a first run need no `models.toml`; never in a build
 # that serves a person.
 test-unconfigured = []

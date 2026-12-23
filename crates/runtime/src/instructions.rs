@@ -1485,8 +1485,9 @@ pub struct Shown {
     pub digest: ContentDigest,
     /// Whether that content is accepted, and so followed.
     pub accepted: bool,
-    /// The content as last read; `None` when it was not kept, a record, and the
-    /// file no longer holds it.
+    /// The content as last read; `None` when it was not kept, as for a record
+    /// written before the host kept what it read, and the file no longer holds
+    /// it.
     pub content: Option<String>,
     /// The characters it holds that no person can see or that reorder what
     /// they see, each once.
@@ -1584,8 +1585,9 @@ pub fn show(
 /// or that reorder what they see, each once, read from the content the host
 /// kept when it held the file back, as `oath instructions show` prints it: what
 /// a listing of a held-back file names, so a person reviewing it before
-/// accepting is told. For a record, which kept no content, the file in `folder`
-/// read through its handles when its content is still the digest held back.
+/// accepting is told. For a record that kept no content, as one written
+/// before the host kept what it read, the file in `folder` read through its
+/// handles when its content is still the digest held back.
 /// None otherwise.
 #[must_use]
 pub fn invisible_in_held(

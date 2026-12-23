@@ -1,18 +1,18 @@
-//! Context demand, fragments, and manifests (–).
+//! Context demand, fragments, and manifests.
 //!
 //! The durable transcript and the active model context are different things. Memory is
 //! what could be recalled; context is the much smaller set given to one invocation.
 //!
-//! The design splits context into two phases:
+//! Context is compiled in two phases:
 //!
 //! ```text
 //! Context Demand / Preflight  →  Inference Requirements  →  Route  →  Final Compilation
 //! ```
 //!
-//! The two phases are separate types here — [`ContextDemand`] and
-//! [`ContextManifest`] — so that no code can accidentally compile a final prompt
+//! The two phases are separate types here, [`ContextDemand`] and
+//! [`ContextManifest`], so that no code can accidentally compile a final prompt
 //! against a model that has not been selected yet. The compiler that produces
-//! them lives in `oath-cognition` and arrives /7.
+//! them lives in `oath-cognition`.
 
 use serde::{Deserialize, Serialize};
 
@@ -138,8 +138,8 @@ pub enum SemanticRole {
 /// [`crate::authority::EvidenceAuthority`], which records where a *claim's evidence*
 /// came from. Conflating them would let a user-stated memory
 /// ([`crate::authority::EvidenceAuthority::UserExplicit`]) outrank a policy fragment,
-/// defeating ("retrieved memory is evidence, not instruction authority") ("instructions
-/// are not authority").
+/// defeating two rules: retrieved memory is evidence, not instruction authority, and
+/// instructions are not authority.
 ///
 /// `Ord` places the most authoritative layer greatest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -161,8 +161,8 @@ pub enum ContextAuthority {
     /// The constraints the person set for a task, the terms they gave and
     /// what they refused, decided by where each came from and never by its
     /// words: above a trusted project's instructions and below the person's
-    /// current words and the system's policy. Nothing the
-    /// agent or a repository writes reaches it, and it grants nothing.
+    /// current words and the system's policy. Nothing the agent or a
+    /// repository writes reaches it, and it grants nothing.
     UserConstraint,
     /// What the user is asking for right now.
     CurrentUserInstruction,
@@ -214,18 +214,16 @@ pub enum ContextPriority {
 }
 
 impl ContextPriority {
-    /// Whether dropping this class would violate.
+    /// Whether dropping this class would break the mandatory floor.
     ///
-    /// The floor is **P0, P1 and P2**. The design says so twice, in the same
-    /// words both times: "If mandatory P0/P1/P2 information cannot fit, it
-    /// returns `ContextUnsatisfied`", "If compiler cannot fit required P0/P1/P2:
-    /// return `ContextUnsatisfied`".
+    /// The floor is **P0, P1 and P2**: if mandatory P0, P1 or P2 material
+    /// cannot fit, compilation returns [`ContextUnsatisfied`] rather than
+    /// leave it out.
     ///
-    /// P2 is the anchors class — the objective, the plan, the active
-    /// constraints, the execution state. Leaving it out of the floor means a
-    /// model can be invoked without being told what it was asked to do, with the
-    /// omission recorded as an ordinary budget exclusion. An earlier version of
-    /// this function admitted only P0 and P1 while citing as its authority.
+    /// P2 is the anchors class: the objective, the plan, the active
+    /// constraints, the execution state. Leaving it out of the floor would mean
+    /// a model could be invoked without being told what it was asked to do,
+    /// with the omission recorded as an ordinary budget exclusion.
     #[must_use]
     pub const fn is_mandatory(self) -> bool {
         matches!(self, Self::Policy | Self::CurrentIntent | Self::Anchors)
@@ -236,13 +234,11 @@ impl ContextPriority {
 ///
 /// The compiler picks the cheapest level that preserves sufficient utility.
 ///
-/// **Open, not closed**. Both introduce their levels with "Examples:", and they
-/// name `SYMBOLS`, `OUTLINE`, `DIGEST`, `FAILURES_ONLY` and `RELEVANT_RANGES` —
-/// this set is not a superset of those, and `Relevant` deliberately covers both
-/// "failures only" and "relevant ranges" rather than splitting a distinction
-/// nothing yet consumes. `#[non_exhaustive]` records that the vocabulary is
+/// **Open, not closed**: `#[non_exhaustive]` records that the vocabulary is
 /// expected to grow, so no reader may assume these six are all there will ever
-/// be. The design does not yet own this vocabulary; record.
+/// be. Levels such as `SYMBOLS`, `OUTLINE` and `DIGEST` may join it; `Relevant`
+/// deliberately covers both "failures only" and "relevant ranges" rather than
+/// splitting a distinction nothing yet consumes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -300,7 +296,7 @@ pub struct ContextFragment {
     /// Where its content's support comes from, for fragments that carry a claim.
     ///
     /// `None` for fragments that are instructions rather than claims: policy has
-    /// no evidence, it has authority (vs).
+    /// no evidence, it has authority.
     pub evidence_authority: Option<EvidenceAuthority>,
     /// Which priority class protects it.
     pub priority: ContextPriority,
@@ -366,7 +362,7 @@ pub struct ContextDemand {
     /// a loopback or a private address: set when the context would carry an
     /// image artifact classed `SENSITIVE` or `SECRET_ADJACENT`, which
     /// reaches no other model. A narrowing of the route, never an
-    /// authorization. False on every demand written.
+    /// authorization. False on every demand written before this field existed.
     #[serde(default)]
     pub local_deployment_required: bool,
     /// Fingerprint of the stable prompt prefix, for provider cache affinity.
@@ -402,8 +398,8 @@ pub struct SelectedFragment {
     /// Whether it was current at compilation time.
     pub freshness: Freshness,
     /// The class it was, so a manifest says it without parsing
-    /// [`Self::reason`]. Absent from manifests written; a compiler writing
-    /// today always states it.
+    /// [`Self::reason`]. Absent from manifests written before this field
+    /// existed; a compiler writing today always states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<ContextPriority>,
 }
@@ -444,9 +440,8 @@ pub struct ExcludedCandidate {
 
 /// Whether a manifest's excluded list is the whole of what was left out.
 ///
-/// Closes this list. The design permits sampling the excluded list for storage,
-/// and a sampled list proves nothing by what it omits, so the record says which
-/// kind it is.
+/// Closed. The excluded list may be sampled for storage, and a sampled list
+/// proves nothing by what it omits, so the record says which kind it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -486,7 +481,7 @@ pub struct ContextManifest {
     pub context_demand_id: ContextDemandId,
     /// The route whose model constraints the compilation was made against.
     ///
-    /// Non-optional by design: final compilation to happen *after* routing, so
+    /// Non-optional by design: final compilation happens *after* routing, so
     /// a manifest without a route is not representable.
     pub route_decision_id: RouteDecisionId,
     /// Fingerprint of the model constraints used, so a manifest can be checked
@@ -507,7 +502,8 @@ pub struct ContextManifest {
     pub excluded_candidates_coverage: CandidateCoverage,
     /// The most the compiler would spend on optional fragments, P3 to P6, in
     /// this compilation. The number is provisional, so the manifest records the
-    /// one it was compiled under; absent from manifests written.
+    /// one it was compiled under; absent from manifests written before this
+    /// field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional_budget: Option<u64>,
     /// When the compilation happened.
@@ -517,16 +513,15 @@ pub struct ContextManifest {
 /// One unit of compiled context, ready to render.
 ///
 /// Carries its [`SemanticRole`] and [`ContextAuthority`] so a renderer cannot
-/// lose them. The design forbids promoting [`SemanticRole::MemoryEvidence`] into
+/// lose them. A renderer must not promote [`SemanticRole::MemoryEvidence`] into
 /// a provider system message merely because that format is convenient: authority
 /// is semantic, not an accident of which provider role a renderer reached for.
 ///
 /// This lives in `core` rather than in `oath-inference` because two crates on
 /// opposite sides of the dependency graph need it. The context compiler in
 /// `oath-cognition` produces it and the provider adapters in `oath-inference`
-/// consume it, those two no edge between them. Shared contracts therefore sit at
-/// the bottom, which is the resolution conformance record records for exactly
-/// this conflict.
+/// consume it, with no dependency edge between those two. Shared contracts
+/// therefore sit at the bottom.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SemanticMessage {
@@ -542,14 +537,15 @@ pub struct SemanticMessage {
     /// to the next while what it says holds: what a renderer keeps at the front
     /// of its user input and marks for a provider's prompt cache. A placement,
     /// never a standing: it moves nothing into the system content and grants
-    /// nothing. Omitted when false, so a message written before reads back as it
-    /// was.
+    /// nothing. Omitted when false, so a message written before this field
+    /// existed reads back as it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stable: bool,
     /// On a tool's result in the turn that made the call, the call it
     /// answers: what a renderer sends with it as its provider's own pair of
     /// a call and its output. A placement, never a standing. Omitted when
-    /// absent, so a message written before reads back as it was.
+    /// absent, so a message written before this field existed reads back as it
+    /// was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<AnsweredCall>,
 }
@@ -626,7 +622,7 @@ pub struct Attachment {
     /// How its artifact is classed, as its record says at compilation: above
     /// `NORMAL`, it reaches no model but one this host reaches at a loopback or
     /// a private address. Omitted when `NORMAL`, so an attachment written
-    /// before reads back as it was.
+    /// before this field existed reads back as it was.
     #[serde(default, skip_serializing_if = "is_normal")]
     pub sensitivity: crate::sensitivity::Sensitivity,
 }
@@ -675,7 +671,7 @@ impl SemanticContext {
 
 /// Why final compilation could not satisfy mandatory context.
 ///
-/// Returned instead of silently omitting P0/P1 material (context compiler).
+/// Returned instead of silently omitting mandatory P0, P1 or P2 material.
 /// Routing may then select a larger or otherwise compatible route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -910,9 +906,9 @@ mod tests {
 
     #[test]
     fn the_mandatory_floor_is_p0_p1_and_p2() {
-        // 13 both say P0/P1/P2. P2 is the anchors class, which carries the
-        // objective and the execution state — a model invoked without them does
-        // not know what it was asked to do.
+        // P2 is the anchors class, which carries the objective and the
+        // execution state: a model invoked without them does not know what it
+        // was asked to do.
         assert!(ContextPriority::Policy.is_mandatory());
         assert!(ContextPriority::CurrentIntent.is_mandatory());
         assert!(ContextPriority::Anchors.is_mandatory());
@@ -1015,8 +1011,8 @@ mod tests {
         );
     }
 
-    // A demand written nothing of locality and reads back as not requiring a
-    // local route.
+    // A demand written before demands recorded locality says nothing of it,
+    // and reads back as not requiring a local route.
     #[test]
     fn a_demand_written_without_locality_reads_back_as_not_requiring_a_local_route() {
         let demand = ContextDemand {
@@ -1056,8 +1052,8 @@ mod tests {
     }
 
     // An image classed `SENSITIVE` or `SECRET_ADJACENT` stays on the host's
-    // network, and a `NORMAL` one, or one written before, does not and reads
-    // back byte for byte.
+    // network, and a `NORMAL` one, or one written before attachments carried
+    // a class, does not and reads back byte for byte.
     #[test]
     fn only_an_attachment_classed_above_normal_stays_on_the_host() {
         use crate::sensitivity::Sensitivity;

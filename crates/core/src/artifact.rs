@@ -19,15 +19,15 @@ use crate::time::Timestamp;
 
 /// Content digest algorithm.
 ///
-/// The design is unresolved: BLAKE3 is "a strong default candidate but not yet
-/// architectural". The algorithm therefore travels *with* every digest so a
-/// later decision can be adopted without rewriting stored references.
+/// BLAKE3 is the default, not a settled choice. The algorithm therefore
+/// travels *with* every digest so a later choice can be adopted without
+/// rewriting stored references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum DigestAlgorithm {
-    /// BLAKE3, 256-bit output. The only algorithm implemented at.
+    /// BLAKE3, 256-bit output. The only algorithm implemented.
     Blake3,
 }
 
@@ -238,7 +238,7 @@ pub enum Compression {
     /// Stored verbatim.
     #[default]
     None,
-    /// Zstandard. Preferred for text, logs, JSON, and diffs (artifact store).
+    /// Zstandard. Preferred for text, logs, JSON, and diffs.
     Zstd,
 }
 
@@ -295,7 +295,7 @@ pub struct ArtifactEncryption {
 /// Catalog metadata for one immutable artifact.
 ///
 /// Once finalized an artifact is immutable; new content produces a new
-/// [`ArtifactId`] (artifact store).
+/// [`ArtifactId`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Artifact {
@@ -315,8 +315,7 @@ pub struct Artifact {
     pub sensitivity: Sensitivity,
     /// Which backend holds the bytes.
     pub storage_backend: StorageBackend,
-    /// Backend-private location. Never derived from an untrusted display name
-    /// (artifact store).
+    /// Backend-private location. Never derived from an untrusted display name.
     pub storage_key: String,
     /// How the bytes are protected at rest, when they are.
     pub encryption: Option<ArtifactEncryption>,
@@ -363,8 +362,7 @@ pub enum StorageBackend {
     LocalCas,
 }
 
-/// The role an artifact plays for the record that references it
-/// (artifact store).
+/// The role an artifact plays for the record that references it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -498,8 +496,8 @@ mod tests {
 
     #[test]
     fn a_digest_names_its_algorithm_so_a_later_algorithm_keeps_references_valid() {
-        // The stored form must name the algorithm, so resolving later does not
-        // invalidate references written today.
+        // The stored form must name the algorithm, so choosing a different
+        // algorithm later does not invalidate references written today.
         assert!(digest().to_string().contains(':'));
         assert!("sha256:00".parse::<ContentDigest>().is_err());
     }

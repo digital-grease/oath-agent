@@ -69,12 +69,12 @@
       "const": "session.delete"
     },
     {
-      "description": "A session's history as undo sees it: its turns, its own and those it\ninherited, what each changed and whether undo still reaches it, its\nrestores, and the session that continues it when a restore archived\nit. A read, of an identified connection's. Declared and served from its\neleventh.",
+      "description": "A session's history as undo sees it: its turns, its own and those it\ninherited, what each changed and whether undo still reaches it, its\nrestores, and the session that continues it when a restore archived\nit. A read, of an identified connection's.",
       "type": "string",
       "const": "session.restore_points"
     },
     {
-      "description": "Undo a turn of a session, every turn since a chosen one, or an undo:\nwithout a plan's digest a preview that changes nothing, with one the\nrestore of that plan, the folder put back and the conversation\ncontinued in a fork. The person's act on authority. Declared and served\nfrom its eleventh.",
+      "description": "Undo a turn of a session, every turn since a chosen one, or an undo:\nwithout a plan's digest a preview that changes nothing, with one the\nrestore of that plan, the folder put back and the conversation\ncontinued in a fork. The person's act on authority.",
       "type": "string",
       "const": "session.undo"
     },
@@ -224,17 +224,17 @@
       "const": "policy.explain"
     },
     {
-      "description": "The person's standing rules, each with where it came from and\nwhether it is withdrawn. A read, of an identified connection's, a person\nseeing their own. Declared, served from its eleventh.",
+      "description": "The person's standing rules, each with where it came from and\nwhether it is withdrawn. A read, of an identified connection's, a person\nseeing their own.",
       "type": "string",
       "const": "policy.rules"
     },
     {
-      "description": "Withdraw a standing rule, so the next identical call asks again: the\nperson's act on authority, recorded by `policy.rule.revoked`. Declared,\nserved from its eleventh.",
+      "description": "Withdraw a standing rule, so the next identical call asks again: the\nperson's act on authority, recorded by `policy.rule.revoked`.",
       "type": "string",
       "const": "policy.rule.revoke"
     },
     {
-      "description": "Trust a workspace's directory..",
+      "description": "Trust a workspace's directory.",
       "type": "string",
       "const": "workspace.trust"
     },
@@ -249,7 +249,7 @@
       "const": "grant.revoke"
     },
     {
-      "description": "The live grants, each with where it came from: an answer, a file or\nthe default set. A read, of an identified connection's. Declared, served\nfrom its eleventh.",
+      "description": "The live grants, each with where it came from: an answer, a file or\nthe default set. A read, of an identified connection's.",
       "type": "string",
       "const": "grant.list"
     },
@@ -274,7 +274,7 @@
       "const": "model.list"
     },
     {
-      "description": "Restart a session's Python kernel, saving its namespace first, or\nsetting it aside when the person asks for a clean one: the session's\nperson's act. Declared, and served from its fourth.",
+      "description": "Restart a session's Python kernel, saving its namespace first, or\nsetting it aside when the person asks for a clean one: the session's\nperson's act.",
       "type": "string",
       "const": "kernel.restart"
     },
@@ -309,7 +309,7 @@
       "const": "integration.tools.accept"
     },
     {
-      "description": "Stop the daemon: its running root turns interrupted at their next\nsafe boundary, never cancelled, its kernels saved, no sandbox left;\nanswered once the wind-down has begun. An act on the host by the local\nuser, sent only by an identified connection whose peer is the daemon's\nown user. Declared and served from its fifth.",
+      "description": "Stop the daemon: its running root turns interrupted at their next\nsafe boundary, never cancelled, its kernels saved, no sandbox left;\nanswered once the wind-down has begun. An act on the host by the local\nuser, sent only by an identified connection whose peer is the daemon's\nown user.",
       "type": "string",
       "const": "daemon.stop"
     }

@@ -362,11 +362,12 @@ pub struct ProcessSupervisor {
     masks: Option<PathBuf>,
     /// What the host's start found of Landlock's restriction on named
     /// sockets, and the step it applies it: `None` for a supervisor told
-    /// nothing, whose specs name no `landlock?`, as a spec named none.
+    /// nothing, whose specs name no `landlock?`, as a spec recorded before
+    /// specs could name one does not.
     landlock: Option<crate::sandbox::landlock::Landlock>,
     /// The person's toolchain, judged at the host's start, bound into each
     /// sandbox that runs a command or a kernel: `None` for a supervisor told of
-    /// none, whose sandboxes are as before.
+    /// none, whose sandboxes bind no toolchain.
     toolchain: Option<Arc<crate::sandbox::toolchain::Toolchain>>,
 }
 
@@ -1205,13 +1206,13 @@ impl ProcessSupervisor {
         self.held.shutdown_session(session).await;
     }
 
-    /// Derive, prepare and register a process and its sandbox, before
-    /// anything runs (the module documentation's steps 1 to 3). A mounted
-    /// workspace is walked first: a writable one's protected paths are bound
-    /// read-only over it, and what the walk found is watched from then until
-    /// the process ends; either one's secret paths the process was not granted
-    /// the read of are masked, from files written into a directory of the
-    /// process's own that its sandbox's child holds until it ends.
+    /// Derive, prepare and register a process and its sandbox, before anything
+    /// runs (the module documentation's steps 1 to 3). A mounted workspace is
+    /// walked first: a writable one's protected paths are bound read-only over
+    /// it, and what the walk found is watched from then until the process ends;
+    /// in either, the secret paths the process was not granted the read of are
+    /// masked, from files written into a directory of the process's own that
+    /// its sandbox's child holds until it ends.
     #[allow(clippy::too_many_arguments)]
     async fn register(
         &self,

@@ -607,11 +607,11 @@ async fn a_tool_its_calls_own_connection_finds_unlisted_is_refused_before_it_is_
 }
 
 // A call is sent only at the definition it was prepared at. A tracker
-// recorded, with no digest, is listed first by the call's own connection, which
-// takes the server's tools on first use after the upgrade,
-// `get_issue`'s schema among them as the server changed it. The call's
-// arguments were checked against the schema stored before, so it is refused
-// before its request leaves.
+// recorded with no digest, as a build that predates tool digests recorded one,
+// is listed first by the call's own connection, which takes the server's tools
+// on first use after the upgrade, `get_issue`'s schema among them as the server
+// changed it. The call's arguments were checked against the schema stored
+// before, so it is refused before its request leaves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_prepared_against_a_schema_its_connections_listing_replaced_is_refused() {
     let changed = vec![
@@ -633,7 +633,8 @@ async fn a_call_prepared_against_a_schema_its_connections_listing_replaced_is_re
         ],
         vec!["integration.catalog.read"],
     );
-    // Recorded as a build: the plain tracker's tools, with no digest.
+    // Recorded as a build that predates tool digests recorded it: the plain
+    // tracker's tools, with no digest.
     let id = lab.tracker();
     let reader = lab.db.reader().unwrap();
     let integration = extension::get_integration(&reader, id).unwrap().unwrap();

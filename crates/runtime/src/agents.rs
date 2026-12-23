@@ -58,8 +58,8 @@ pub const EXPLORER: &str = "explorer";
 pub const EXPLORER_VERSION: u32 = 2;
 
 /// The capabilities `explorer@2` may hold: the delegable read capabilities,
-/// proposing memory and noting its own working memory messaging its parent the
-/// read items a delegation hands it: declarative skills and MCP tools
+/// proposing memory and noting its own working memory, messaging its parent,
+/// and the read items a delegation hands it: declarative skills and MCP tools
 /// classified read, each over that item alone.
 pub const EXPLORER_CEILING: &[&str] = &[
     "filesystem.read",
@@ -106,8 +106,8 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
 
 /// The built-in verifier's name.
 pub const VERIFIER: &str = "verifier";
-/// Its version: 2, whose `verifier@2` prefers a model family other than its
-/// implementer's, and 3, whose `verifier@3` may be handed read items. A version
+/// Its version: 3, whose `verifier@3` prefers a model family other than its
+/// implementer's, as `verifier@2` did, and may be handed read items. A version
 /// is never changed once recorded, so each is a new one.
 pub const VERIFIER_VERSION: u32 = 3;
 

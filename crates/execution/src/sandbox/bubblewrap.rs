@@ -814,17 +814,16 @@ impl BubblewrapBackend {
     }
 }
 
-/// A spec naming a record this build does not yet enforce is refused, as
-/// `RESTRICTION_UNAVAILABLE`, rather than launched without it.
+/// A spec whose secret references cannot be held to is refused rather than
+/// launched without them: a stand-in in a sandbox with no gateway to swap it, a
+/// variable no process may be given, or one variable for two references.
 ///
-/// The records arrive and their enforcement in the units after it: the cgroup's
-/// limits in the second, protected paths in the fourth, a secret reference's
-/// value in the fifth, and the egress gateway and its mounts in the sixth's
-/// first half ([`check_gateway`]); a reference's stand-in, which only a gateway
-/// that terminates TLS can swap, in the sixth's second half, now built: a
-/// stand-in is delivered as a value is, and only to a process whose network
-/// goes through its gateway, so a spec never says a sandbox was asked for
-/// something it could not have had.
+/// This backend enforces the cgroup's limits, protected paths, a secret
+/// reference's value and the egress gateway with its mounts
+/// ([`check_gateway`]). A reference's stand-in, which only a gateway that
+/// terminates TLS can swap, is delivered as a value is, and only to a process
+/// whose network goes through its gateway, so a spec never says a sandbox was
+/// asked for something it could not have had.
 fn refuse_unenforced(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
     for reference in &spec.secrets {
         // A stand-in is useless but through its gateway, which only a
@@ -1298,8 +1297,8 @@ fn protected_relative(target: &str) -> Option<&str> {
 
 /// A spec must name every cgroup limit, each within what the kernel takes:
 /// every sandbox runs with its memory, task and CPU bounds, and a spec naming
-/// none, as one recorded does, is refused as `RESTRICTION_UNAVAILABLE` rather
-/// than launched with limits nobody asked for.
+/// none, as one recorded before specs named their limits does, is refused as
+/// `RESTRICTION_UNAVAILABLE` rather than launched with limits nobody asked for.
 fn require_cgroup_limits(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
     let limits = spec.limits;
     let (Some(memory), Some(_swap), Some(tasks), Some(weight)) = (
@@ -3676,7 +3675,8 @@ mod tests {
     #[test]
     fn every_spec_names_its_cgroup_limits_and_one_naming_none_is_refused() {
         // Every sandbox gets its memory, task and CPU bounds; a spec naming
-        // none, as one recorded does, is refused, not launched unbounded.
+        // none, as one recorded before specs named their limits does, is
+        // refused, not launched unbounded.
         let base = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         let limits = base.limits;
         assert_eq!(

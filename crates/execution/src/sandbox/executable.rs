@@ -24,9 +24,10 @@
 //! from a descriptor only while that name is on disk: a file moved or
 //! renamed is bound, its link following it, but one whose name was removed,
 //! or replaced by a rename over it as an install does, is not, though the
-//! file lives on under another name or none (bubblewrap 0.13.1, tested by
-//! this unit). A launch that needs such an executable was refused with the
-//! reason said of a replaced executable before the descriptor.
+//! file lives on under another name or none (found with bubblewrap 0.13.1).
+//! A launch that needs such an executable is refused with the reason: the
+//! build the host runs was replaced or removed on disk, and the host must be
+//! restarted to use the one there.
 //!
 //! # A private copy of the running build
 //!

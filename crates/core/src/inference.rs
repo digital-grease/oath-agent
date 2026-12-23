@@ -1,6 +1,6 @@
-//! Model, deployment, route, and credential identities (–).
+//! Model, deployment, route, and credential identities.
 //!
-//! The design keeps three identities apart:
+//! Three identities are kept apart:
 //!
 //! ```text
 //! Model      = reasoning system identity
@@ -13,8 +13,8 @@
 //! [`ProviderStateRef`], which is explicitly optional, route-specific, and
 //! non-authoritative.
 //!
-//! The provider-neutral *invocation* contract — request, streaming events,
-//! result, error classification, and the scripted test double — lives in
+//! The provider-neutral *invocation* contract (request, streaming events,
+//! result, error classification, and the scripted test double) lives in
 //! `oath-inference`. This module holds only the durable identities and the
 //! records the event ledger and current-state tables refer to.
 
@@ -639,7 +639,7 @@ impl DeploymentDescriptor {
 pub struct CredentialBinding {
     /// Stable identity.
     pub id: CredentialBindingId,
-    /// The unique name configuration refers to it.
+    /// The unique name configuration refers to it by.
     pub name: String,
     /// What kind of credential this is.
     pub credential_type: CredentialType,
@@ -661,8 +661,8 @@ pub struct CredentialBinding {
     /// For a `process:<name>` binding, the destinations its stand-in may be
     /// swapped at by the process's egress gateway, at most
     /// [`MAX_BINDING_DESTINATIONS`]. Empty for every other binding, and left
-    /// out of the serialization when empty, so a binding recorded reads back as
-    /// it was.
+    /// out of the serialization when empty, so a binding recorded before this
+    /// field existed reads back as it was.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub destinations: Vec<crate::egress::NetworkDestination>,
     /// For a `process:<name>` binding, whether it was declared for
@@ -675,9 +675,10 @@ pub struct CredentialBinding {
     /// egress gateway puts the credential into a request in place of the
     /// stand-in: a bearer token, basic authentication, or a named header.
     /// `None` for every other binding, and left out of the serialization when
-    /// so, so a binding recorded before reads back as it was. A binding for
-    /// processes recorded with destinations before migration 0036 has none, and
-    /// its stand-in is refused until its declaration is read again.
+    /// so, so a binding recorded before this field existed reads back as it
+    /// was. A binding for processes recorded with destinations before migration
+    /// 0036 has none, and its stand-in is refused until its declaration is read
+    /// again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection: Option<CredentialInjection>,
 }
@@ -807,10 +808,10 @@ impl CredentialBinding {
     /// ([`CredentialInjection`]), and no other binding declares any of the
     /// three.
     ///
-    /// **Provisional**: exactly one, where "`destinations` ... or `reveal =
-    /// true`". A binding that may be revealed would make its stand-in
-    /// pointless, since a process could ask for the value instead, so the two
-    /// are kept to separate bindings.
+    /// **Provisional**: exactly one, rather than either or both. A binding that
+    /// may be revealed would make its stand-in pointless, since a process
+    /// could ask for the value instead, so the two are kept to separate
+    /// bindings.
     ///
     /// # Errors
     ///
@@ -907,10 +908,10 @@ impl CredentialBinding {
     /// one environment variable, in that order, and is no subscription and no
     /// OAuth binding, whose one source is their own.
     ///
-    /// The order is the resolver's, held by the record as well as
-    /// by the store's check, so a binding's sources say the order its material
-    /// is read in; and the third source a binding may now hold is the file's
-    /// alone, so a binding without one keeps bound of two.
+    /// The order is the resolver's, held by the record as well as by the
+    /// store's check, so a binding's sources say the order its material is
+    /// read in; and the third source a binding may hold is the file's alone,
+    /// so a binding without one keeps its bound of two sources.
     fn validate_protected_file(&self) -> Result<(), crate::error::DomainError> {
         if !self
             .storage_ref
@@ -1150,8 +1151,8 @@ pub enum CredentialStatus {
 ///
 /// Rotation is attempted *within* an eligible pool before cross-provider
 /// fallback, where policy permits. Nothing builds or stores one yet: a
-/// deployment has one binding, and which side of a pool references the other
-/// is left open until pools are built.
+/// deployment has at most one binding, and which side of a pool references the
+/// other is left open until pools are built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CredentialPool {
@@ -1161,9 +1162,9 @@ pub struct CredentialPool {
     pub deployment_id: DeploymentId,
     /// The bindings in the pool, in preference order.
     ///
-    /// Order *is* the rotation policy at: rotation is attempted down this list
-    /// before cross-provider fallback. Domain model a separate `rotation_policy`
-    /// and `quota_policy`; both wait with pools.
+    /// Order *is* the rotation policy: rotation is attempted down this list
+    /// before cross-provider fallback. A pool's own `rotation_policy` and
+    /// `quota_policy` are not built, as pools are not.
     pub binding_ids: Vec<CredentialBindingId>,
     /// Whether the pool may currently be used.
     pub status: CredentialStatus,
@@ -1201,10 +1202,10 @@ pub struct InferenceIntent {
 
 /// One candidate that survived the hard filter, with its score.
 ///
-/// Domain model. Scores and exclusions are two lists rather than one list of
-/// optionally-scored candidates: eliminates before anything is scored, so a
-/// candidate is scored or excluded and never both, and a single list would make
-/// "scored and excluded" and "neither" representable.
+/// Scores and exclusions are two lists rather than one list of
+/// optionally-scored candidates: the hard filter eliminates before anything is
+/// scored, so a candidate is scored or excluded and never both, and a single
+/// list would make "scored and excluded" and "neither" representable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CandidateScore {
@@ -1274,8 +1275,8 @@ pub struct RouteDecision {
 ///
 /// It lives here rather than in `oath-inference` for the reason
 /// [`crate::context::SemanticMessage`] does: the compiler in `oath-cognition`
-/// must select fragments against these constraints, cognition no edge to
-/// inference.
+/// must select fragments against these constraints, and cognition has no
+/// dependency on inference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ModelConstraints {
@@ -1388,8 +1389,7 @@ pub struct ProviderStateRef {
 /// Normalized token and cost accounting for one invocation.
 ///
 /// Provider-reported and host-estimated figures are kept separately so that a
-/// provider that reports nothing is distinguishable from one that reports zero
-/// (provider abstraction).
+/// provider that reports nothing is distinguishable from one that reports zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Usage {
@@ -1499,8 +1499,8 @@ pub enum OutputRejectionReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-// Not `#[non_exhaustive]`: declares this list closed, and a closed vocabulary
-// that downstream crates must still match with a wildcard is closed in the
+// Not `#[non_exhaustive]`: this list is closed, and a closed vocabulary that
+// downstream crates must still match with a wildcard is closed in the
 // document only. The wildcard is what lets a variant added here reach the wire
 // without anyone deciding, so the compiler is left able to refuse.
 pub enum FinishReason {
@@ -1544,8 +1544,7 @@ pub enum InvocationStatus {
     Completed,
     /// The provider failed.
     Failed,
-    /// Stopped by request. Partial output is not treated as final
-    /// (provider abstraction).
+    /// Stopped by request. Partial output is not treated as final.
     Cancelled,
     /// The runtime cannot determine whether the invocation completed.
     ///
@@ -1590,7 +1589,7 @@ pub struct InferenceInvocation {
     /// The exact schema a structured value was validated against.
     ///
     /// Stored as an artifact rather than inline: a schema is bounded-but-large
-    /// content that out of records. Re-validating an old invocation needs the
+    /// content kept out of records. Re-validating an old invocation needs the
     /// schema itself, which is why a digest alone would not do.
     pub output_schema_artifact_ref: Option<ArtifactId>,
     /// The digest of that schema, for identity and integrity.
@@ -1609,7 +1608,7 @@ pub struct InferenceInvocation {
     pub retry_reason: Option<RetryReason>,
     /// The normalized error class a `FAILED` attempt ended with, so the last
     /// attempt of a chain, which no retry names, still says why. The classes
-    /// are [`RetryReason`]'s, which are.
+    /// are [`RetryReason`]'s.
     #[serde(default)]
     pub error_class: Option<RetryReason>,
     /// How much of its turn's reasoning state it carried, and how much of
@@ -1793,8 +1792,8 @@ pub const fn first_attempt() -> u32 {
 ///
 /// The normalized provider error classes, owned because a persisted field uses
 /// them. Closed. A reason here records why a retry happened; it does not make a
-/// retry permitted (still forbids retrying a safety refusal to obtain a different
-/// answer).
+/// retry permitted: a safety refusal is never retried to obtain a different
+/// answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -1914,7 +1913,7 @@ mod tests {
             ),
             binding(CredentialType::OAuth, "github", vec![key.clone()]),
             binding(CredentialType::OAuth, "github", Vec::new()),
-            // A deployment's or processes' binding.
+            // A deployment's binding.
             binding(
                 CredentialType::OAuth,
                 &deployment_binding_target("sonnet"),
@@ -2300,7 +2299,8 @@ mod tests {
             serde_json::to_value(CredentialInjection::Bearer).unwrap(),
             serde_json::json!({"kind": "BEARER"})
         );
-        // Left out when absent, so a binding recorded before reads back.
+        // Left out when absent, so a binding recorded before this field
+        // existed reads back.
         let mut plain = process_binding(None);
         plain.destinations.clear();
         plain.reveal = true;
@@ -2436,7 +2436,7 @@ mod tests {
     }
 
     // A model or an endpoint that does not exist is a class of its own, spelled
-    // spell it.
+    // `NOT_FOUND`.
     #[test]
     fn a_missing_model_is_a_class_of_its_own() {
         assert_eq!(

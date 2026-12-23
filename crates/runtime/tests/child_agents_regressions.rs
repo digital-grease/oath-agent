@@ -1,5 +1,5 @@
-//! Regressions for what found, each named after what it protects (conformance
-//! record lists them by finding).
+//! Regressions in child agents' behaviour, each test named after what it
+//! protects.
 
 #![allow(dead_code)]
 

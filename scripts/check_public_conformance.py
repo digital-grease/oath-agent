@@ -95,7 +95,7 @@ def wire_variants(path, enum, tree=HERE):
 
 
 def rust_record(path, name, tree=HERE):
-    """The struct's fields, as (field, kind) using 02's `?`/`[]` spelling."""
+    """The struct's fields, as (field, kind) `?` marking an optional one and `[]` a list."""
     src = tree.text(path)
     m = re.search(rf'pub struct {name} \{{(.*?)\n\}}', src, re.S)
     if not m:

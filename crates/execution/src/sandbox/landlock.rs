@@ -178,8 +178,9 @@ impl Landlock {
 
     /// What a spec says of it: `APPLIED` where the kernel offers it and the
     /// host names a step; `UNAVAILABLE` where the kernel does not; and
-    /// nothing, as a spec recorded, where the kernel offers it but the host
-    /// names no step, as a library's tests and `oath-bench` name none
+    /// nothing, as a spec recorded before specs named Landlock says, where the
+    /// kernel offers it but the host names no step, as a library's tests and
+    /// `oath-bench` name none
     /// (a spec never says the kernel lacks what it has, nor that
     /// what was not applied was).
     #[must_use]

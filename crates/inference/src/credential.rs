@@ -21,8 +21,8 @@ use oath_core::ids::CredentialBindingId;
 
 /// What kind of credential a binding names.
 ///
-/// Closes the list of credential types; these are the kinds an adapter uses: a
-/// static key, a ChatGPT plan's account, whose access a [`TokenSource`] gives.
+/// The kinds an adapter uses: a static key, or a plan's signed-in account, whose
+/// access a [`TokenSource`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CredentialKind {

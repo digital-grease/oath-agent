@@ -81,7 +81,7 @@ impl OperationResolution {
 
 /// How an interrupted operation may be recovered.
 ///
-/// Closed: nine cases. Which tool takes which is.
+/// Closed: nine cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

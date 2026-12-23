@@ -60,7 +60,9 @@ SHAPES = [
     ("a design document's number", re.compile(r"`\d{2}`")),
     ("a design document's file name", re.compile(r"\b(?:[A-Z]+-){2,}[A-Z0-9-]*\d+\.md\b|\b\d{2}-[a-z]+(?:-[a-z]+)+\.md\b")),
     ("a decision identifier", re.compile(r"\b(?:PA-)?[A-Z]{2,5}-\d{3}\b(?<!SHA-256)")),
-    ("a memo", re.compile(r"\b[Mm]emo\s+\d")),
+    ("a memo", re.compile(r"\b[Mm]emo\s+\d|_memos?_|\bMEMO_")),
+    ("a design document's number as its owner", re.compile(r"(?<![Ss]tep )(?<![Rr]ow )(?<![Rr]ows )(?<![\w.:-])\d{2}['’]s\b")),
+    ("a design document's number in a name", re.compile(r"_(?:as|by|per)_\d{2}_[a-z]|_\d{2}_section_\d")),
     ("a milestone by its number", re.compile(r"\bMilestones?[\s-]+\d|\(M\d{1,2}\)")),
     ("a milestone in a name", re.compile(r"milestone_\d")),
     ("a milestone without its number", re.compile(r"\b[Mm]ilestone['’]s\b|\b[Tt]he milestones? (?:that|which)\b")),
@@ -186,6 +188,10 @@ def self_test() -> int:
         "Its tenth's second half (10b) runs the notifier",
         "// (S12): a file the program names is digested",
         "// (judgment call 8): a join from code",
+        "so that when 91's loader lands it has something to produce",
+        "fn every_class_the_memo_names_is_refused() {",
+        "fn each_vocabulary_is_spelled_as_02_closes_it() {",
+        "fn the_worked_example_of_31_section_5_is_a_denial() {",
     ]
     plain = [
         "its SHA-256 and its version",
@@ -222,6 +228,10 @@ def self_test() -> int:
         "a token issued at 2026-11-12T10:00:00Z",
         "a unit test of the parser",
         "the session's owner and the host's",
+        "once step 12's expiry has run",
+        "row 11's rollback",
+        "fn a_memory_is_recalled_by_its_words() {",
+        "fn a_list_of_16_items_is_cut() {",
     ]
     failed = 0
     for path, held in [

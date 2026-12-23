@@ -27,7 +27,7 @@
 //! The line shell stays for input or output that is not a terminal, for
 //! `TERM=dumb` and for `--plain` ([`wanted`]).
 //!
-//! Built: the frame, the transcript, its scrolling, search, selection and copy, the
+//! It holds the frame, the transcript, its scrolling, search, selection and copy, the
 //! mouse, colour, the restore and the exit print. The input box ([`input`]), several
 //! lines edited as a line editor edits one, a paste and a prompt composed in the
 //! person's editor each one prompt; its history, kept across clients in the state

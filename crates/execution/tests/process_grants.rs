@@ -1989,8 +1989,8 @@ fn even_an_approved_allow_beside_the_reveal_rule_waives_nothing() {
 // ── Public suffixes ────────────────────────────────────────────────────────
 
 /// A `Network` scope naming `*.<suffix>:443` and the host
-/// `example.<suffix>:443`, as one stored refused the first: decoded, since its
-/// text form no longer parses.
+/// `example.<suffix>:443`, as one stored before the host refused the first
+/// could: decoded, since its text form no longer parses.
 fn stored_wildcard(suffix: &str) -> ResourceScope {
     serde_json::from_value(serde_json::json!({
         "kind": "NETWORK",
@@ -2051,11 +2051,11 @@ fn a_processs_wildcard_on_a_public_suffix_is_refused_naming_it_before_anything_i
 }
 
 // A person's answer for the session and their standing rule, each on a wildcard
-// on a public suffix and stored refused one, are no longer honoured: the broker
-// judges the scope unreadable rather than a match, as a whole, so a process
-// asking for a host beneath the suffix, even the one the same scope names
-// exactly, is asked about as if neither were there, and holds nothing. The same
-// answers one label further down are honoured as before.
+// on a public suffix and stored before the host refused one, are not honoured:
+// the broker judges the scope unreadable rather than a match, as a whole, so a
+// process asking for a host beneath the suffix, even the one the same scope
+// names exactly, is asked about as if neither were there, and holds nothing.
+// The same answers one label further down are honoured as before.
 #[test]
 fn a_stored_grant_or_standing_rule_on_a_public_suffix_is_never_honoured() {
     let lab = Lab::new();
@@ -2101,9 +2101,9 @@ fn a_stored_grant_or_standing_rule_on_a_public_suffix_is_never_honoured() {
 }
 
 // A request whose scope names a wildcard on a public suffix, which only a scope
-// built or stored can, is refused by the broker before policy: no rule mints
-// it, no person is asked it, and a grant on the very same scope does not answer
-// it. Its preview says so.
+// built in code or stored before the host refused one can, is refused by the
+// broker before policy: no rule mints it, no person is asked it, and a grant on
+// the very same scope does not answer it. Its preview says so.
 #[test]
 fn a_request_naming_a_public_suffix_wildcard_is_refused_before_policy_is_asked() {
     let lab = Lab::new();

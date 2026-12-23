@@ -2847,7 +2847,7 @@
       ]
     },
     "InstructionsAcceptParams": {
-      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, the digest of the content `instructions.show` gave. Read\nagain through no-follow handles, and refused when `digest` is not the content the\nhost recorded, which is what was shown, or not the file's content now. **A\nbreaking change **: `path` and `digest` are both required, so a client\ncan no longer accept every held-back file of a folder at once, nor one at a\ndigest it never showed; the host's own clients alone call it.",
+      "description": "Parameters for [`Method::InstructionsAccept`].\n\nThe person's act on authority: the instruction file at `path` in the folder\n`root`, at `digest`, the digest of the content `instructions.show` gave. Read\nagain through no-follow handles, and refused when `digest` is not the content the\nhost recorded, which is what was shown, or not the file's content now.\n`path` and `digest` are both required, so a client cannot accept every\nheld-back file of a folder at once, nor one at a digest it never showed: a\nbreaking change for a client written when both were optional, and the\nhost's own clients alone call it.",
       "type": "object",
       "properties": {
         "root": {

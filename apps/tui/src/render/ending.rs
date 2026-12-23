@@ -286,7 +286,7 @@ mod tests {
 
     // Own example, word for word.
     #[test]
-    fn a_turns_end_reads_as_the_memos_two_lines() {
+    fn a_turns_end_reads_as_two_lines() {
         let ending = TurnEndingSummary {
             detail: "the provider failed on box (127.0.0.1): connection refused; is the server \
                      running? oath model probe box"

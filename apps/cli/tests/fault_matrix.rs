@@ -814,10 +814,10 @@ fn during_a_model_call_the_invocation_is_unknown_and_billed_at_most_what_it_was_
     continues(&lab, session, turn.id);
 }
 
-// A patch is settled from what its file holds. Its mark, committed
-// before the host was killed, names the file its write reaches, its target; the
-// mark is committed while the handles of the path's one resolution are held,
-// and names the file that resolution reached.
+// A patch is settled from what its file holds. Its mark, committed before the
+// host was killed, names the file its write reaches, its target; the mark is
+// committed while the handles of the path's one resolution are held, and names
+// the file that resolution reached.
 #[test]
 fn a_patch_killed_before_its_write_is_cancelled_and_after_it_completed() {
     let before = Lab::new();
@@ -2239,11 +2239,11 @@ fn a_publish_killed_at_any_step_is_finished_at_start_and_doctor_sees_it_first() 
     }
 }
 
-// A person's publish went from `AUTHORIZED` straight to its journal, never
-// started or marked. A store an older host left so, its publish cut off with
-// its journal open, is finished at the first start of this build, and the
-// operation settled by its journal, `COMPLETED`, never `CANCELLED` as a call
-// that never ran.
+// A person's publish on an older host went from `AUTHORIZED` straight to its
+// journal, never started or marked. A store an older host left so, its publish
+// cut off with its journal open, is finished at the first start of this build,
+// and the operation settled by its journal, `COMPLETED`, never `CANCELLED` as a
+// call that never ran.
 #[test]
 fn an_older_builds_publish_left_authorized_is_settled_by_its_journal() {
     let (lab, names) = a_verified_change_set();

@@ -787,7 +787,7 @@ mod tests {
         assert!(cosine(&query[0], &passages[0]) > cosine(&query[0], &passages[1]) + 0.1);
     }
 
-    // Found: one long memory among short ones timed out the whole batch. Run
+    // One long memory among short ones once timed out the whole batch. Run
     // where the model is installed.
     #[test]
     #[ignore = "needs the pinned model's files; set OATH_EMBEDDER_DIR"]

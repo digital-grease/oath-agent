@@ -9,7 +9,7 @@ The design asks for first-class, reusable fixtures.
 | `adversarial/` | malicious-repository, MCP, and sandbox-escape fixtures |
 | `evals/`       | the evaluation case corpus: `search/` and sealed `heldout/` cases |
 
-`contracts/` is the provider contract suite, filled: a workspace crate,
+`contracts/` is the provider contract suite: a workspace crate,
 `oath-contracts`, that runs `oath-inference`'s `probe` checks against the
 scripted model and against a loopback server for each live wire format, and
 checks across them that errors normalize alike, that a context is handed from
@@ -19,8 +19,8 @@ only by hand, with a credential: `cargo test -p oath-contracts --test live --
 `tests/contracts/tests/live.rs` says. `oath model probe` runs the same checks
 against a configured deployment and records what they found.
 
-`evals/` is the project's evaluation case corpus, begun: one TOML case per
-file, reviewed like code. A case under `search/` may be read by anyone working
+`evals/` is the project's evaluation case corpus: one TOML case per file,
+reviewed like code. A case under `search/` may be read by anyone working
 on the harness, a proposer included; one under `heldout/` is sealed, run only
 when `oath eval run --held-out <purpose>` names why, and never shown to what it
 evaluates. The set is where the file is, and a case that says otherwise is
@@ -134,8 +134,8 @@ it, in `crates/execution/tests/sandbox_adversarial.rs`, until fixtures several
 suites share appear. A fixture with nothing to test against is a fixture that
 rots.
 
-The context compiler *did* arrive, and its constraint-preservation coverage
-lives beside it as a crate test rather than here:
+The context compiler's constraint-preservation coverage lives beside it as a
+crate test rather than here:
 `crates/cognition/src/context/compile.rs` asserts that mandatory context is
 never silently dropped.
 

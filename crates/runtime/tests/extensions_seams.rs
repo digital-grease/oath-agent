@@ -1,4 +1,4 @@
-//! Adversarial suite where two of its units meet.
+//! Adversarial tests of extensions where two subsystems meet.
 //!
 //! Each subsystem's own adversarial tests hold it; these hold the seams
 //! between them, each a path those tests reach only one side of:

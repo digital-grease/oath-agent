@@ -802,7 +802,7 @@ mod tests {
         assert!(!read(&top).unwrap_err().to_string().contains(&secret));
     }
 
-    // A binding names somewhere to read from; and, an `OAUTH` binding names no
+    // A binding names somewhere to read from; and an `OAUTH` binding names no
     // key's source.
     #[test]
     fn a_binding_without_a_source_or_of_another_type_is_refused() {

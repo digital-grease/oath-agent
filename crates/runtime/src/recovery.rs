@@ -1054,9 +1054,9 @@ fn assess(reads: &Reads<'_>, operation: &Operation) -> RuntimeResult<Assessed> {
             .is_some_and(|turn| turn.status == TurnStatus::Waiting),
         None => false,
     };
-    // A person's publish went from `AUTHORIZED` straight to its journal, never
-    // started or marked, so one an older host left with a journal was sent, and
-    // its journal says how it ended. This build marks a publish before its
+    // An older host took a person's publish from `AUTHORIZED` straight to its
+    // journal, never started or marked, so one it left with a journal was sent,
+    // and its journal says how it ended. This build marks a publish before its
     // journal opens, so only an older build's row is `AUTHORIZED` with one.
     let legacy_publish = operation.status == OperationStatus::Authorized
         && operation.kind == "changeset.publish"

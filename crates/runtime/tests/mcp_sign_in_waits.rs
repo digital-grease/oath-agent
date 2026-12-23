@@ -264,8 +264,8 @@ async fn a_clients_sign_in_listens_on_loopback_once_and_wakes_the_held_call() {
 // A request to the callback's path carrying another state, a forged one, or
 // none, is told it is not this sign-in's: nothing is kept or recorded, the
 // listener stays open and the call still waits; the browser's own callback then
-// completes the sign-in, and the held call goes on. The first such request
-// ended the sign-in, which any local process could do.
+// completes the sign-in, and the held call goes on. Were the first such request
+// to end the sign-in, any local process could end one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forged_callback_is_told_it_is_not_this_sign_in_and_the_wait_goes_on() {
     let lab = Lab::new(&["tracker"]).await;

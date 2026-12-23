@@ -10,30 +10,23 @@
 //!
 //! # What it does
 //!
-//! Gave it three subcommands that later milestones depend on: reporting the
-//! build's identity, emitting the protocol schemas CI checks for drift, and
-//! initialising or inspecting the state database.
+//! It reports the build's identity, emits the protocol schemas CI checks for
+//! drift, and initialises or inspects the state database. It creates a session,
+//! runs a turn against a workspace, and reads back the durable record.
 //!
-//! The design adds the vertical slice: creating a session, running a turn
-//! against a workspace, and reading back the durable record — which is
-//! acceptance scenario, driven by hand.
-//!
-//! The design adds the daemon and the client side of the boundary. `daemon run`
-//! serves the client protocol; `--socket` sends a session command through a
-//! running daemon instead of opening the database in this process; and `session
-//! attach` is the basic shell that watches a session and prompts it.
+//! It is also the daemon and its client. `daemon run` serves the client
+//! protocol; `--socket` sends a session command through the daemon serving
+//! there; and `session attach` is the basic shell that watches a session and
+//! prompts it.
 //!
 //! # Two paths, one meaning
 //!
-//! The design requires both an embedded runtime and a daemon-oriented one, the
-//! two to implement the same semantic contract. That is why the same subcommands
-//! serve both: a person types the same thing either way, and the flag decides
-//! which side of the socket the work happens on.
+//! An embedded runtime and a daemon's implement the same semantic contract, so
+//! the same subcommands serve both: a person types the same thing either way,
+//! and the work happens on one side of the socket or the other ([`daemon`]).
 //!
-//! `session show` and `events` deliberately read the database directly whichever
-//! mode is in use. Calls the CLI a thin runtime client "plus emergency/embedded
-//! commands", and being able to read durable state when no daemon is running is
-//! the point of those.
+//! `session show` and `events` read durable state whether or not a daemon is
+//! running, which is the point of them.
 //!
 //! # Every session says what it authorized
 //!
@@ -73,30 +66,29 @@
 //! its output limit, and `oath model probe` prints the window a Chat Completions
 //! deployment serves beside the one it declares.
 //!
-//! Adds `oath session restore-points`, `undo` and `redo` ([`undo`]): a plan
-//! printed before anything is made, asked about on a terminal, the exact command
-//! that makes it printed elsewhere, `--yes`, and the session the conversation
-//! continues in printed after. The fault injection matrix's hidden `oath session
-//! __undo` is gone, its rows run on these. `oath changeset publish` through a
-//! daemon says when it waited for its folder.
+//! `oath session restore-points`, `undo` and `redo` ([`undo`]): a plan printed
+//! before anything is made, asked about on a terminal, the exact command that
+//! makes it printed elsewhere, `--yes`, and the session the conversation
+//! continues in printed after. `oath changeset publish` through a daemon says
+//! when it waited for its folder.
 //!
-//! Adds a first run: `oath setup` ([`setup`]), one flow for the four kinds of
+//! A first run: `oath setup` ([`setup`]), one flow for the four kinds of
 //! provider by answers or flags, writing the person's `models.toml` and
 //! `credentials.toml` after a difference and a yes and probing to a shown
 //! answer; `oath model key set`, `remove` and `status` ([`keys`]), a key never
 //! an argument; `oath model discover` and `add`; and `oath session new`
 //! refusing, naming where the host looked, when nothing is configured.
 //!
-//! ([`daemon`]) makes the daemon the default: a command that runs or changes a
+//! The daemon is the default ([`daemon`]): a command that runs or changes a
 //! session's work goes through a serving daemon with no flag and starts one
 //! where none serves, from the installed binary with its fixed environment, or
 //! through the user service; a read uses a serving one and otherwise works in
 //! process; `--in-process` keeps a command here, refused while a daemon serves.
 //! `oath daemon stop`, `--signal`, `restart`, `install-service` and
-//! `uninstall-service` join `run` and `status`, which now names the daemon's
-//! pid, start, executable and log.
+//! `uninstall-service` stand beside `run` and `status`, which names the
+//! daemon's pid, start, executable and log.
 //!
-//! Makes `oath` with no command the shell on the folder's session ([`open`]):
+//! `oath` with no command is the shell on the folder's session ([`open`]):
 //! the folder's latest active one, or one made at the person's first prompt,
 //! `--new` and `oath <session>` beside it, with a recap of the last exchange;
 //! every session, approval and operation a command takes may be named by its
@@ -104,21 +96,20 @@
 //! ([`mod@reference`]); and `oath session list` lists the current folder's
 //! sessions, saying so, with each objective, `--all` for every folder's.
 //!
-//! Its eleventh adds `oath policy rules [--all]`, `oath policy withdraw <rule>`
-//! and `oath grant list [--session <s>]` ([`standing`]), a person's standing
-//! rules and live grants listed with where each came from, and a standing answer
-//! withdrawn; a rule and a grant are named by their short ids, resolved against
+//! `oath policy rules [--all]`, `oath policy withdraw <rule>` and `oath grant
+//! list [--session <s>]` ([`standing`]) list a person's standing rules and live
+//! grants with where each came from, and withdraw a standing answer; a rule and a grant are named by their short ids, resolved against
 //! those listings.
 //!
-//! Its sixteenth adds `oath uninstall` ([`uninstall`]), one list the dry run
-//! prints and the real run removes; `oath version`'s commit, target and profile
-//! (`build.rs`); and headless use ([`headless`]): a prompt or a resume through a
+//! `oath uninstall` ([`uninstall`]) keeps one list, which the dry run prints and
+//! the real run removes; `oath version` gives the commit, target and profile
+//! (`build.rs`); and there is headless use ([`headless`]): a prompt or a resume through a
 //! daemon waits for its turn's end and every command that runs a turn exits by
 //! one closed table, `--json` writes JSON lines ending in a result, `--no-wait`
 //! ends at a wait on the person with `6`, `--detach` returns once the prompt is
 //! recorded, and `-` or a standard input that is no terminal gives the prompt. A
-//! test walks every command's help for a design citation (`help_text`), which
-//! belongs in a code comment.
+//! test walks every command's help for a citation of a design document, which a
+//! person reading it does not have (`help_text`).
 //!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
 //! inside a sandbox (one installed executable).
@@ -1341,10 +1332,10 @@ enum DaemonCommand {
 
 /// What `session new` needs: somewhere to work, and nothing else.
 ///
-/// Deliberately carries no `--allow`. Grants are minted per invocation and are
-/// not persisted, so a capability set named here would have no effect on any
-/// later `session prompt` — a flag that looks like it constrains a session and
-/// does not is worse than no flag at all.
+/// Deliberately carries no `--allow`. A host stores, revokes or keeps a root's
+/// grants so they match its own configuration, so a capability set named here
+/// would have no effect on any later `session prompt`: a flag that looks like it
+/// constrains a session and does not is worse than no flag at all.
 #[derive(Debug, clap::Args)]
 struct NewArgs {
     /// The directory the agent works in: this one in process, and through
@@ -5337,10 +5328,10 @@ fn build_host(
     }
     secure_host_roots(&data_dir)?;
     let db = Arc::new(open_database(cli)?);
-    // 64 live-event slots. **Provisional**: and client protocol require a slow
-    // subscriber to miss frames rather than block the runtime, and durable
-    // replay is how it catches up. The CLI has no subscriber at all, so the
-    // number bounds a buffer nobody reads; it matters.
+    // 64 live-event slots. **Provisional**: a slow subscriber misses frames
+    // rather than blocking the runtime, and durable replay is how it catches
+    // up. A command in process has no subscriber at all, so here the number
+    // bounds a buffer nobody reads.
     let writer = EventWriter::new(Arc::clone(&db), clock.clone(), 64);
     let artifacts = LocalCasArtifactStore::open(
         paths::artifact_root(&data_dir),

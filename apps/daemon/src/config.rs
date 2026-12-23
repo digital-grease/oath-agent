@@ -7,9 +7,9 @@ use oath_runtime::RuntimeConfig;
 
 /// A daemon's configuration.
 ///
-/// The design owns layered configuration with provenance, and none of it exists
-/// yet. This is the flat set of things the host must supply, carried explicitly
-/// so that when 91's loader lands it has something concrete to produce.
+/// The flat set of things the host supplies, already resolved: the command line
+/// reads the layered configuration files and gives the daemon what they came
+/// to, with where each value came from in [`Self::configuration`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     /// Where clients connect.
@@ -18,13 +18,9 @@ pub struct DaemonConfig {
     pub data_dir: PathBuf,
     /// How sessions run.
     ///
-    /// **Provisional, and daemon-wide.** One directory and one model source for
-    /// every session this daemon hosts. The directory is one workspace root,
-    /// shared by every session on it; letting a client name a different
-    /// directory per session is not built yet, and per-session model choice is
-    /// routing's. Until then, a daemon-wide setting is the same host-supplied
-    /// configuration the CLI already takes, in the same place, rather than a
-    /// second way to say it.
+    /// Daemon-wide: one model source for every session this daemon hosts, which
+    /// deployment each agent uses being routing's choice, and the folder a
+    /// session works in where its client names none of its own.
     pub runtime: RuntimeConfig,
     /// How the server names itself during negotiation. Diagnostics only, never
     /// authority.

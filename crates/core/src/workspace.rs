@@ -75,10 +75,10 @@ pub enum WorkspaceStatus {
     Corrupt,
 }
 
-/// Which mechanism provides a workspace.
+/// Which mechanism provides a workspace. Closed.
 ///
-/// Closes the list. A root is the host directory itself; a view is a copy or a
-/// Git worktree of its parent, chosen by whether the root is a Git repository.
+/// A root is the host directory itself; a view is a copy or a Git worktree of
+/// its parent, chosen by whether the root is a Git repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -96,7 +96,7 @@ impl WorkspaceStatus {
     ///
     /// `DISCARDED`, `FAILED`, `LOST` and `CORRUPT` end a view. `PUBLISHED` is
     /// listed as a state a workspace may reach, and it is terminal too, though
-    /// the first implementation never enters it.
+    /// no view enters it: a change set carries publishing state, not its view.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(
@@ -461,7 +461,9 @@ pub struct WorkspaceChangeSet {
 }
 
 impl WorkspaceChangeSet {
-    /// Refuse a change set that names a path twice or holds a bad change.
+    /// Refuse a change set that names a path twice or holds a bad change,
+    /// that would be published where it was made, that excludes a bad path or
+    /// one it also changes, or whose reviewed revision contradicts its status.
     ///
     /// # Errors
     ///
@@ -922,9 +924,9 @@ pub struct PublishJournal {
 
 /// What a [`WorkspaceTrust`] is granted.
 ///
-/// Closes this list: they are three scopings. Each carries the value it is
-/// spelled after, so a revision trust names one revision and does not carry to
-/// a later one, which is the point of offering it.
+/// Closed: three scopings. Each carries the value it is spelled after, so a
+/// revision trust names one revision and does not carry to a later one, which
+/// is the point of offering it.
 ///
 /// Deserialization goes through [`WorkspaceTrustSubject::validate`], so a
 /// stored or transmitted subject the constructors would have refused is refused
@@ -1077,10 +1079,10 @@ pub struct WorkspaceTrust {
     pub subject: WorkspaceTrustSubject,
     /// Who trusted it.
     ///
-    /// **Provisional.** The field without typing it, trust is explicit user or
-    /// administrator state. A principal is the domain's name for whoever
-    /// authority is exercised on behalf, and an administrator acting as one is
-    /// a `SYSTEM` principal, so this is the reading that invents nothing.
+    /// **Provisional** in its type: trust is explicit user or administrator
+    /// state, and a principal is the domain's name for whoever authority is
+    /// exercised on behalf of. An administrator acting as one is a `SYSTEM`
+    /// principal, so this is the reading that invents nothing.
     pub granted_by: PrincipalId,
     /// When it was trusted.
     pub granted_at: Timestamp,
@@ -1107,8 +1109,8 @@ impl WorkspaceTrust {
 /// host could have written it since the last accepted read, or when a person
 /// accepted its digest; until then it is compiled as evidence, marked as
 /// changed by an agent, and never followed. Nothing is recorded for an
-/// untrusted folder, whose files are not compiled at all (there). Grants
-/// nothing either way: it decides only whose words a fragment carries.
+/// untrusted folder, whose files are not compiled at all. Grants nothing
+/// either way: it decides only whose words a fragment carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct InstructionFile {
@@ -1131,8 +1133,8 @@ pub struct InstructionFile {
     pub read_at: Timestamp,
     /// The content as last read, kept as an artifact whenever a read finds
     /// it changed, so `oath instructions show` prints what a person accepts,
-    /// never the file as it might be by then. Absent on a record kept, whose
-    /// content was not kept.
+    /// never the file as it might be by then. Absent on a record written
+    /// before this field existed, whose content was not kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_artifact_id: Option<crate::ids::ArtifactId>,
     /// The content last accepted, by a person or by the host on reading it,
@@ -1144,10 +1146,8 @@ pub struct InstructionFile {
 }
 
 /// What of this host could have written a folder's instruction file since it
-/// was last accepted, when a read finds it changed: the first found,
-/// in this order.
-///
-/// Instruction writers, a closed list.
+/// was last accepted, when a read finds it changed: the first found, in this
+/// order. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -1163,8 +1163,9 @@ pub enum InstructionWriter {
     /// the file, in the folder or in one that holds it: its dispatch mark
     /// names the file as a target, resolved through the links in its folder
     /// before it wrote, since the path it names does not tell which file it
-    /// wrote; or its mark names no target, one written, or it is started and
-    /// not yet marked, each failing closed.
+    /// wrote; or its mark names no target, as one written before marks named
+    /// their targets does, or it is started and not yet marked, each failing
+    /// closed.
     FileTool,
     /// A session of this host was deleted, and with it the record of what
     /// its agents did, so whether one wrote the file can no longer be told.

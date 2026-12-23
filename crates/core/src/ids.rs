@@ -61,7 +61,7 @@ impl dyn IdSource + '_ {
 }
 
 /// Time-ordered identifiers from the system clock and randomness: `UUIDv7`,
-/// default.
+/// the production default.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemIds;
 
@@ -352,7 +352,7 @@ define_id!(
     /// Large or detailed data referenced by identity.
     ///
     /// Deliberately independent of the content digest so the digest algorithm can
-    /// change without rewriting references (artifact store).
+    /// change without rewriting references.
     ArtifactId => "artifact"
 );
 define_id!(

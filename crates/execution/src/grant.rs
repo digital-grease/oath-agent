@@ -24,8 +24,8 @@ use crate::broker::{CapabilityRequest, DenialReason};
 ///
 /// **Provisional.** [`oath_core::capability::GrantConstraints::read_only`] is
 /// "the grant permits observation only", and deciding which of an open-ended
-/// action vocabulary counts as observation is a judgement the design suite does
-/// not make. An allowlist is the fail-closed reading: an action nobody has
+/// action vocabulary counts as observation is not settled. An allowlist is the
+/// fail-closed reading: an action nobody has
 /// classified is refused rather than assumed harmless.
 const READ_ONLY_CAPABILITIES: &[&str] =
     &["filesystem.read", "filesystem.metadata", "artifact.read"];

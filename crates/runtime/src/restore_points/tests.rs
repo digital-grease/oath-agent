@@ -168,11 +168,11 @@ fn a_size_is_bytes_or_whole_binary_units() {
     assert!(parse_size(&toml::Value::Boolean(true)).is_err());
 }
 
-// The settings with nothing given are, undo on; each key `[undo]` gives
+// With nothing given, undo is on, at these defaults; each key `[undo]` gives
 // replaces its own alone; and the scan's present content is
 // `keep_present_bytes`.
 #[test]
-fn the_hosts_undo_settings_are_the_memos_and_each_key_replaces_its_own() {
+fn the_hosts_undo_settings_have_fixed_defaults_and_each_key_replaces_its_own() {
     let host = UndoSettings::host();
     assert!(host.enabled);
     assert_eq!(

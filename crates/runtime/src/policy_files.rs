@@ -41,7 +41,8 @@
 //! Files are read when a host builds its runtime, when it opens another
 //! folder a session works in ([`crate::roots`]), and again when a person
 //! trusts or untrusts a root it has opened ([`crate::host_commands`]). Any
-//! other reload of a file a running host has already read waits for.
+//! other change to a file a running host has already read waits for the host's
+//! next start.
 
 use std::path::{Path, PathBuf};
 

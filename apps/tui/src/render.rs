@@ -1170,7 +1170,7 @@ pub fn session_line(session: &oath_protocol::dto::SessionSummary) -> String {
 
 /// Why a daemon held an interrupted task for its person, in words: its host
 /// down an hour or more, for how long where that is known, or its turns
-/// interrupted too many times in a row; or, the store restored from a backup,
+/// interrupted too many times in a row; or the store restored from a backup,
 /// named by when it was taken.
 #[must_use]
 pub fn held_reason(held: &oath_protocol::dto::HeldTask) -> String {

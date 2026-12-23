@@ -13,12 +13,12 @@
 //! - [`ToolPolicy`]: how many discovered, authorized tools are presented, and
 //!   in what order.
 //!
-//! Nothing here closes. They gain a measured way to choose their numbers, and
-//! every number stays provisional. The built-in policy,
+//! Nothing here settles a number for good: the numbers gain a measured way to
+//! be chosen, and every one stays provisional. The built-in policy,
 //! [`HarnessPolicy::BUILTIN`], is the numbers the code used before the policy
 //! existed, so a host with no `harness.toml` behaves as it did.
 //!
-//! What stays outside the policy is what authoritative: scope filtering,
+//! What stays outside the policy is what is authoritative: scope filtering,
 //! provenance, priority and constraint preservation, freshness, the capability
 //! broker, the sandbox and the output reserve. Bounds keep a value from
 //! reaching into them: no ranking penalty can be removed outright, and ambient

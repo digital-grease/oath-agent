@@ -1,10 +1,10 @@
 //! The OS sandbox: the second enforcement plane.
 //!
-//! The design requires two planes. The capability broker checks typed
+//! Authority is enforced on two planes. The capability broker checks typed
 //! operations; this module confines arbitrary code, which does not go through
-//! the broker for anything it does once it is running. "Capability checks
+//! the broker for anything it does once it is running. Capability checks
 //! authorize host operations; sandboxing constrains arbitrary code even when it
-//! does not use the host SDK."
+//! does not use the host SDK.
 //!
 //! # What is decided here and what is not
 //!
@@ -89,7 +89,7 @@ pub const ENVIRONMENT: &[(&str, &str)] = &[
 /// The resource limits every sandbox applies, but for its memory bound, which
 /// depends on the host ([`memory_max_bytes`]) and is filled in by [`limits`].
 ///
-/// **Provisional**, every number. What to bound and fixes none.
+/// **Provisional**, every number: what to bound is settled, and how much is not.
 ///
 /// The rlimits, applied inside the sandbox by `prlimit`: 256 processes is
 /// enough for a parallel build and stops a fork bomb long before it troubles

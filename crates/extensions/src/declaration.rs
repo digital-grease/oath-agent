@@ -8,8 +8,8 @@
 //! GITHUB_TOKEN = "gh-token"     # a `process:` binding, by its name
 //! ```
 //!
-//! `network` is destinations form; `env` maps each variable to the name of a
-//! binding for processes. A binding is declared by the system's or the person's
+//! `network` is destinations, written as a process's `network.connect` names
+//! them; `env` maps each variable to the name of a binding for processes. A binding is declared by the system's or the person's
 //! `credentials.toml` alone: a value here is a name and nothing else, so a
 //! configuration or a manifest, a project's above all, never defines one, and a
 //! table, a keyring entry or a value where a name goes is refused. The bounds
@@ -150,8 +150,9 @@ mod tests {
             .map_err(|why| why.into_refusal(Refusal::Manifest).to_string())
     }
 
-    // A declaration is destinations form and variables each naming a binding
-    // for processes; absent, it declares nothing.
+    // A declaration is destinations, as a process's `network.connect` names
+    // them, and variables each naming a binding for processes; absent, it
+    // declares nothing.
     #[test]
     fn a_declaration_is_destinations_and_variables_naming_bindings() {
         assert!(parse("").unwrap().is_empty());

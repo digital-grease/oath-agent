@@ -1,10 +1,10 @@
 //! Workspace isolation.
 //!
-//! Three acceptance criteria, each against real directories and a real store:
-//! two isolated workers edit the same file independently; a parent edit makes a
+//! Three behaviours, each against real directories and a real store: two
+//! isolated workers edit the same file independently; a parent edit makes a
 //! publish conflict instead of being overwritten; and a crash part way through
-//! a publish is recovered. Around them, list: an already applied change, a
-//! protected `.git`, a link, a publish that would write through a link the
+//! a publish is recovered. Around them: an already applied change, a protected
+//! `.git`, a link, a publish that would write through a link the
 //! target gained, and host Git asked to run what a repository configures.
 
 use crate::common;

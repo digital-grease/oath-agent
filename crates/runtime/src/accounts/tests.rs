@@ -613,7 +613,8 @@ async fn an_accounts_models_are_listed_with_its_access() {
 // A request to the callback's path without this attempt's state, or with
 // another, is answered as not this sign-in's and the wait goes on, through the
 // loop every sign-in shares; the browser's own callback then completes the
-// sign-in. The first such request ended the sign-in and closed the listener.
+// sign-in. It never ends the sign-in or closes the listener, as the first such
+// request once did.
 #[tokio::test]
 async fn a_stray_callback_is_told_it_is_not_this_sign_in_and_the_wait_goes_on() {
     let world = World::new();

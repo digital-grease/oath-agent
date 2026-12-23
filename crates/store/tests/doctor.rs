@@ -563,8 +563,8 @@ fn findings_writing_to_a_folder_are_counted_past_the_listing_bound() {
     );
 }
 
-/// A `Network` scope naming `*.<suffix>:443`, as one stored refused it:
-/// decoded, since its text form no longer parses.
+/// A `Network` scope naming `*.<suffix>:443`, as one stored before the host
+/// refused it could: decoded, since its text form no longer parses.
 fn wildcard_on(suffix: &str) -> oath_core::capability::ResourceScope {
     serde_json::from_value(serde_json::json!({
         "kind": "NETWORK",
@@ -666,9 +666,9 @@ fn network_rule(
 }
 
 // An active grant and a person's standing rule on a wildcard on a public
-// suffix, stored refused one, read back as they were stored and are each named,
-// `grant_public_suffix`, information with no repair, saying the suffix and that
-// the broker no longer honours it. A revoked grant, a withdrawn rule, and a
+// suffix, stored before the host refused one, read back as they were stored and
+// are each named, `grant_public_suffix`, information with no repair, saying the
+// suffix and that the broker does not honour it. A revoked grant, a withdrawn rule, and a
 // grant one label further down, are not named.
 #[test]
 fn a_grant_or_standing_rule_on_a_public_suffix_is_named_as_information() {

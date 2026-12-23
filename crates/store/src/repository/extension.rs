@@ -1,7 +1,7 @@
 //! The extension store.
 //!
 //! Owns `extensions`, `integrations`, `integration_tools`,
-//! `integration_selections` and `skill_activations`, and,
+//! `integration_selections` and `skill_activations`, and
 //! `integration_resources` and `integration_prompts`, listed with the tools and
 //! replaced whole with each listing. They are one module because an
 //! integration, its tools and an agent's selections of them are one aggregate:

@@ -23,10 +23,11 @@
 //! beneath one, `example.github.io:443`, and a wildcard one label further down,
 //! `*.example.co.uk:443`, are not refused.
 //!
-//! One stored still decodes, so a grant, a rule, a spec or an event naming it
-//! reads back as it was recorded; but it covers nothing and nothing covers it
-//! ([`NetworkDestination::covers`]), so no grant, rule, gateway or binding
-//! honours it, and a scope naming one is judged unreadable as a whole
+//! One stored before such wildcards were refused still decodes, so a grant, a
+//! rule, a spec or an event naming it reads back as it was recorded; but it
+//! covers nothing and nothing covers it ([`NetworkDestination::covers`]), so
+//! no grant, rule, gateway or binding honours it, and a scope naming one is
+//! judged unreadable as a whole
 //! ([`crate::capability::ResourceScope::contains`]).
 
 use std::fmt;
@@ -316,9 +317,10 @@ impl schemars::JsonSchema for AddressRange {
 /// `kind`.
 ///
 /// The text form refuses a wildcard on a public suffix; the typed form
-/// still decodes one, since a record or an event written may hold it and must
-/// read back as it was written. What reads one honours nothing by it:
-/// [`NetworkDestination::covers`] says it covers nothing.
+/// still decodes one, since a record or an event written before the text form
+/// refused it may hold it and must read back as it was written. What reads one
+/// honours nothing by it: [`NetworkDestination::covers`] says it covers
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind", deny_unknown_fields)]
@@ -399,7 +401,7 @@ impl NetworkDestination {
     /// The public suffix this destination is a wildcard on, if it is one:
     /// `github.io` for `*.github.io:443`, never for `example.github.io:443`
     /// or `*.example.co.uk:443`. Refused wherever a destination is parsed; one
-    /// stored before covers nothing.
+    /// stored before that refusal existed covers nothing.
     #[must_use]
     pub fn public_suffix_wildcard(&self) -> Option<&HostName> {
         match self {
@@ -409,7 +411,7 @@ impl NetworkDestination {
     }
 
     /// Whether a grant or binding naming `self` covers a request for
-    /// `requested` (typed matchers).
+    /// `requested`.
     ///
     /// The port must be the same. A name covers itself; a suffix covers each
     /// name below it and each narrower suffix, never the domain itself; a
@@ -536,10 +538,6 @@ impl FromStr for NetworkDestination {
 
 /// Why the egress gateway refused a connection, as `egress.denied` records
 /// it. Closed.
-///
-/// **Provisional**: the gateway that refuses is, which may amend this list
-/// before it emits the event. Its second half added `STAND_IN_REVOKED` and
-/// `SERVER_NOT_VERIFIED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -603,7 +601,7 @@ mod tests {
 
     #[test]
     fn a_destination_that_could_name_more_than_it_says_is_refused() {
-        // (provisional): a single label resolves through the host's search
+        // Each is refused: a single label resolves through the host's search
         // domains, `*.com` is a whole top-level domain, a port of 0 or none
         // names nothing, an IPv6 literal unbracketed is ambiguous, and a range
         // with host bits set is not canonical.
@@ -653,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_destination_covers_only_what_lies_within_it_on_the_same_port() {
-        // (attenuation): a narrower request is covered, a wider one or another
+        // Attenuation: a narrower request is covered, a wider one or another
         // port never is, and a suffix does not cover its own domain.
         let suffix = dest("*.example.com:443");
         assert!(suffix.covers(&dest("api.example.com:443")));
@@ -724,10 +722,10 @@ mod tests {
         }
     }
 
-    // A wildcard on a public suffix stored still decodes to the bytes it was
-    // stored as, and is never honoured: it covers nothing, itself included, and
-    // nothing covers it, not even a wider wildcard the list does not make a
-    // suffix.
+    // A wildcard on a public suffix stored before such wildcards were refused
+    // still decodes to the bytes it was stored as, and is never honoured: it
+    // covers nothing, itself included, and nothing covers it, not even a wider
+    // wildcard the list does not make a suffix.
     #[test]
     fn a_stored_wildcard_on_a_public_suffix_decodes_and_covers_nothing() {
         let json = r#"{"kind":"HOST_SUFFIX","suffix":"github.io","port":443}"#;

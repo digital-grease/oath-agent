@@ -20,106 +20,116 @@
 //! * It does not hold large content. Bulk data is referenced by
 //!   [`ids::ArtifactId`].
 //!
-//! # Milestone status
+//! # What it holds
 //!
-//! Defined the types listed ("Initial Schema Priority"); later milestones added their own records beside
-//! them. Added native memory's records in [`memory`]: memories and their evidence and relations,
-//! proposals and curation decisions, scope questions, episodes and embedding spaces. Added a delegated
-//! task's contract ([`task::ContextSpec`], [`task::WorkspaceSpec`], [`task::RequestedCapability`]),
-//! stored budgets, a child's [`agent::AgentResult`] and its findings, and the working-memory item. Added
-//! pure rules over them, [`operation::settle_at_start`] and the grant sweep's rule, beside the records
-//! they judge, and [`mod@failpoint`], the named points the fault injection matrix kills the host at,
-//! compiled in only under the `fault-injection` feature. Added [`plugin`]: the interfaces a runtime
-//! plugin implements, its runs, and what a telemetry exporter may; and [`remote_agent`]: an agent
-//! another host runs, its card, and the states a task it was given reports. Added [`eval`], evaluation's
-//! vocabularies and records: what the evaluation store indexes cases, runs and comparisons by, and its
-//! held-out audit, [`harness`]: the typed policy a measured experiment may tune and a person promotes,
-//! its tables and their bounds; and [`mining`]: what the daemon's mining queries find in the person's
-//! sessions, and the drafts made from it. Added [`egress`]: where a sandboxed process may connect, and
-//! what the egress gateway records of it, with the sandbox's cgroup limits, secret references and new
-//! mount sources in [`sandbox`], a process's limit reached and applied syscall filter in [`process`],
-//! and the `Network` and `Credential` scopes in [`capability`]. Added [`mod@image`]: which images a
-//! model may be shown by `artifact.view`, read from their bytes, and what one is estimated to cost in
-//! its context; and [`kernel_environment`]: what a requirement a person adds for a folder's kernels may
-//! be, and how their list changes. Added its records beside the ones they extend: a task's taint and a
-//! delegation's handed skills and tools in [`task`], a folder's instruction file in [`workspace`], an
-//! integration's resources and prompts and a person's prompt invocation in [`extension`], the
-//! integration scope's item in [`capability`], and the `OAUTH_SESSION` credential source in
-//! [`inference`]; and in [`extension`] too, an integration's data class and whose marking taints or
-//! exempts, and what a local server's or a skill's launch declares it may reach and hold. Moved address
-//! classes here, to [`address`], so the host's own fetches of an MCP server's metadata refuse what the
-//! egress gateway refuses. Added a contract term's origin, [`task::ContractConstraint`], and the
-//! person's own standing and role, `USER_CONSTRAINT`, in [`context`], and a patch's target on its
-//! dispatch mark, with the rule for whether the patch may have written a file,
-//! [`event::DispatchedFile::may_have_written`]; an attachment's class, read from its artifact's record,
-//! and whether it stays on the host, [`context::Attachment::stays_on_host`], with a demand's requirement
-//! of a local route; and what is stored from a private source's answer is classed `SENSITIVE`,
-//! [`extension::stored_sensitivity`]. Added security and correctness hardening's records beside the ones
-//! they extend: an editor's settings and the secret class among the protected path kinds, the secret and
-//! channel masks among the mount sources and a spec's Landlock restriction,
-//! [`sandbox::LandlockRestriction`], in [`sandbox`]; `workspace.secret_path_read`'s built-in rule,
-//! [`capability::BUILT_IN_SECRET_PATH_RULE`]; an answer cut off, a listing's changed tools, and the
-//! tools accepted and an account changed, in [`event`]; and the failpoint action `call`, a test's own
-//! function run at a point in its process, in [`mod@failpoint`]. Each later unit builds what reads them.
-//! Its fifth added the points between an artifact's rename and its record, and an injected full disk's
-//! error saying what the system would. Its sixth added [`public_suffix`]: the public suffix list, its
-//! ICANN and private sections vendored beside it and embedded at compile time, and a matcher of its
-//! rules, wildcards and exceptions, by which [`egress`] refuses a wildcard destination on a public
-//! suffix wherever one is parsed, naming it, and honours none stored before. Its seventh added [`text`]:
-//! the one table of the characters a person cannot see or that reorder what they see, and the two
-//! functions that read it, [`text::reveal`], every one of them and every control character written as
-//! its escape for a person, and [`text::strip_invisible`], the same removed for a model, the tab and the
-//! line breaks kept; and [`text::shorten_path`], a path bounded for a message from its middle, its
-//! file's name whole. Its eighth moved the secret gate's patterns into [`secret`]: [`secret::screen`],
-//! which refuses text holding credential material and names the pattern, and [`secret::redact`], which
-//! replaces each match with `[secret redacted: <pattern>]`, pure, so the memory gate, a call the host
-//! sends off it and every export share one list; and gave an MCP tool its definition's digest, the
-//! digest a person accepted and the definition accepted, [`extension::IntegrationTool::held_back`]
-//! saying whether its server changed or listed it. Its ninth gave an integration's configuration its
-//! `pin` and a stored integration its program, [`extension::ProgramFile`]; an instruction file its
-//! content as read and as accepted, `read_artifact_id` and `accepted_artifact_id`; and the failpoint
-//! `integration.account_changing`. Its tenth added [`session::AnswerFailure`], the two ways a `FAILED`
-//! turn's model gave no answer the loop could take, cut off or empty, which evaluation counts apart and
-//! `LoopOutcome` does not change for. Its eleventh added the failpoint `exec.stopped`, a command's
-//! sandbox ended for its timeout or a cancellation and its pipes read, its output and its end not yet
-//! recorded. Added [`restore`]: undo's records, a [`restore::RestorePoint`] for each span of a root
-//! agent's work in its folder, a folder's [`restore::WorkspaceScan`]s and a person's
-//! [`restore::RestoreJournal`], a scan state's and a change list's entries, and their closed
-//! vocabularies; the instruction writer `RESTORE` in [`workspace`]; and in [`event`] the six
-//! `workspace.*` events of a restore point and a restore, awaiting their emitters, and the restore a
-//! `session.archived` names. Each later unit builds what writes and reads them; the seventh gave the
-//! journal `ROLLING_BACK`, its staging directories, its rollback's reason and the restore point around a
-//! rollback, and the failpoints of the restore's engine in [`mod@failpoint`]. Added usage readiness's
-//! records: in [`session`] a turn's [`session::TurnEnding`], its attempts and its [`session::TurnUsage`]
-//! with [`session::Priced`], carried by `turn.completed` as `ending?` and `usage?`, and
-//! [`session::ContinuationHeldReason`]; in [`event`] the task held for its person,
-//! `task.continuation.held`, awaiting its emitter, and `recovery.started`'s
-//! `previous_host_last_alive_at?`; `NOT_FOUND` among the persisted error classes and `PROTECTED_FILE`
-//! among a binding's sources in [`inference`]; `IDLE` and `EVICTED` among a kernel's end reasons in
-//! [`kernel`]; the mount sources `TOOLCHAIN` and `BUILD_CACHE` in [`sandbox`]; and three benchmarks in
-//! [`eval`]. (A later change gave [`session::Priced`] how one call and calls together are priced,
-//! `Priced::of` and `Priced::and`, `Usage::contributed`, and `inference.invocation.completed` its
-//! `error_class?`.) Each later unit builds what writes and reads them; are placed by the units that
-//! reach them. Added [`config_error`]: one shape for every configuration file's refusal,
-//! [`config_error::ConfigError`], its path, layer, line and column, key, kind and nearest known key,
-//! which quotes no value; and [`config_error::ConfigFault`], what a reader finds before its caller says
-//! which file, placed by the TOML parser's spans. Added an identifier's short form, [`ids::short_form`],
-//! the last eight hexadecimal digits of its UUID, and [`ids::WrittenId`], how a person named one, whole
-//! or by six or more trailing digits, which matches and never chooses.
+//! Beside the domain's core records, each module holds the records of what the host does with
+//! them, each beside the ones it extends.
 //!
-//! Added a restore's record of itself: in [`event`] `store.restored`, [`event::StoreRestored`], the
-//! backup's time, version (bounded, no control character) and schema and whether credentials came with
-//! it, and `task.continuation.held`'s `backup_taken_at?`; `RESTORED` among
-//! [`session::ContinuationHeldReason`]'s members; and the failpoint `restore.recorded` in
-//! [`mod@failpoint`]. Its sweep added the failpoint `restore.renaming`, a restore staged, migrated and
-//! recorded with nothing of the data directory moved, and [`restore::SPAN_CLOSE_WAIT`], how long a host
-//! waits, for a plan or a restore asked just after a root turn ended, for the turn's span to be closed,
-//! the one home of the number the shell and the editor read.
+//! [`memory`] holds native memory's records: memories and their evidence and relations, proposals
+//! and curation decisions, scope questions, episodes and embedding spaces. [`task`] holds a
+//! delegated task's contract ([`task::ContextSpec`], [`task::WorkspaceSpec`],
+//! [`task::RequestedCapability`]), a delegation's handed skills and tools, a task's taint, and a
+//! contract term's origin, [`task::ContractConstraint`]; beside them sit stored budgets, a child's
+//! [`agent::AgentResult`] and its findings, and the working-memory item. Pure rules over them,
+//! [`operation::settle_at_start`] and the grant sweep's rule, sit beside the records they judge.
 //!
-//! After the first release, the measurement fixes before the first evaluation baseline added [`json`]:
-//! JSON's canonical form, every object's keys sorted, the one a digest of a JSON document is taken over
-//! where two encodings of it must digest alike, an extension's definitions and a tool call's arguments
-//! among them.
+//! [`plugin`] holds the interfaces a runtime plugin implements, its runs, and what a telemetry
+//! exporter may; and [`remote_agent`] an agent another host runs, its card, and the states a task
+//! it was given reports. [`eval`] holds evaluation's vocabularies and records: what the evaluation
+//! store indexes cases, runs and comparisons by, its held-out audit and its benchmarks;
+//! [`harness`] the typed policy a measured experiment may tune and a person promotes, its tables
+//! and their bounds; and [`mining`] what the daemon's mining queries find in the person's
+//! sessions, and the drafts made from it.
+//!
+//! [`egress`] holds where a sandboxed process may connect and what the egress gateway records of
+//! it, and refuses a wildcard destination on a public suffix wherever one is parsed, naming it, and
+//! honours none stored before such wildcards were refused. It judges a suffix by
+//! [`public_suffix`]: the public suffix list, its ICANN and private sections vendored beside it and
+//! embedded at compile time, and a matcher of its rules, wildcards and exceptions. [`address`]
+//! holds the address classes, so the host's own fetches of an MCP server's metadata refuse what the
+//! egress gateway refuses.
+//!
+//! [`sandbox`] holds a sandbox's cgroup limits, secret references and mount sources, the secret
+//! and channel masks, `TOOLCHAIN` and `BUILD_CACHE` among them; the protected path kinds, an
+//! editor's settings and the secret class among them; and a spec's Landlock restriction,
+//! [`sandbox::LandlockRestriction`]. [`process`] holds a process's limit reached and its applied
+//! syscall filter. [`capability`] holds the `Network` and `Credential` scopes, the integration
+//! scope's item, and `workspace.secret_path_read`'s built-in rule,
+//! [`capability::BUILT_IN_SECRET_PATH_RULE`].
+//!
+//! [`mod@image`] holds which images a model may be shown by `artifact.view`, read from their
+//! bytes, and what one is estimated to cost in its context; [`kernel_environment`] what a
+//! requirement a person adds for a folder's kernels may be, and how their list changes; and
+//! [`kernel`] a kernel's end reasons, `IDLE` and `EVICTED` among them.
+//!
+//! [`extension`] holds an integration's resources and prompts and a person's prompt invocation;
+//! an integration's data class and whose marking taints or exempts, and the rule that what is
+//! stored from a private source's answer is classed `SENSITIVE`, [`extension::stored_sensitivity`];
+//! what a local server's or a skill's launch declares it may reach and hold; an MCP tool's
+//! definition's digest, the digest a person accepted and the definition accepted, with
+//! [`extension::IntegrationTool::held_back`] saying whether its server changed or listed it; and an
+//! integration's configuration's `pin` and a stored integration's program,
+//! [`extension::ProgramFile`].
+//!
+//! [`workspace`] holds a folder's instruction file, its content as read and as accepted,
+//! `read_artifact_id` and `accepted_artifact_id`, and the instruction writer `RESTORE`.
+//! [`inference`] holds the `OAUTH_SESSION` and `PROTECTED_FILE` credential sources, `NOT_FOUND`
+//! among the persisted error classes, and `Usage::contributed`. [`context`] holds the person's own
+//! standing and role, `USER_CONSTRAINT`, and an attachment's class, read from its artifact's
+//! record, and whether it stays on the host, [`context::Attachment::stays_on_host`], with a
+//! demand's requirement of a local route.
+//!
+//! [`event`] holds a patch's target on its dispatch mark, with the rule for whether the patch may
+//! have written a file, [`event::DispatchedFile::may_have_written`]; an answer cut off, a
+//! listing's changed tools, and the tools accepted and an account changed; the `workspace.*`
+//! events of a restore point and a restore, and the restore a `session.archived` names; the task
+//! held for its person, `task.continuation.held`, and the backup time it names; the previous
+//! host's last sign of life on `recovery.started`; `inference.invocation.completed`'s error class;
+//! and a restore's record of itself, `store.restored`, [`event::StoreRestored`]: the backup's time,
+//! version (bounded, no control character) and schema and whether credentials came with it.
+//!
+//! [`mod@failpoint`] holds the named points the fault injection matrix kills the host at, compiled
+//! in only under the `fault-injection` feature: among them the points between an artifact's rename
+//! and its record, `integration.account_changing`, `exec.stopped`, a command's sandbox ended for
+//! its timeout or a cancellation and its pipes read, its output and its end not yet recorded, the
+//! points of the restore's engine, `restore.recorded`, and `restore.renaming`, a restore staged,
+//! migrated and recorded with nothing of the data directory moved. It also holds the action
+//! `call`, a test's own function run at a point in its process, and an injected full disk's error
+//! saying what the system would.
+//!
+//! [`text`] holds the one table of the characters a person cannot see or that reorder what they
+//! see, and the two functions that read it, [`text::reveal`], every one of them and every control
+//! character written as its escape for a person, and [`text::strip_invisible`], the same removed
+//! for a model, the tab and the line breaks kept; and [`text::shorten_path`], a path bounded for a
+//! message from its middle, its file's name whole. [`secret`] holds the secret gate's patterns:
+//! [`secret::screen`], which refuses text holding credential material and names the pattern, and
+//! [`secret::redact`], which replaces each match with `[secret redacted: <pattern>]`, pure, so the
+//! memory gate, a call the host sends off it and every export share one list.
+//!
+//! [`session`] holds [`session::AnswerFailure`], the two ways a `FAILED` turn's model gave no
+//! answer the loop could take, cut off or empty, which evaluation counts apart and `LoopOutcome`
+//! does not change for; a turn's [`session::TurnEnding`], its attempts, and its
+//! [`session::TurnUsage`] with [`session::Priced`], carried by `turn.completed`, and how one call
+//! and calls together are priced, `Priced::of` and `Priced::and`; and
+//! [`session::ContinuationHeldReason`], `RESTORED` among its members.
+//!
+//! [`restore`] holds undo's records: a [`restore::RestorePoint`] for each span of a root agent's
+//! work in its folder, a folder's [`restore::WorkspaceScan`]s and a person's
+//! [`restore::RestoreJournal`], with its `ROLLING_BACK` state, its staging directories, its
+//! rollback's reason and the restore point around a rollback; a scan state's and a change list's
+//! entries, and their closed vocabularies; and [`restore::SPAN_CLOSE_WAIT`], how long a host
+//! waits, for a plan or a restore asked just after a root turn ended, for the turn's span to be
+//! closed, the one home of the number the shell and the editor read.
+//!
+//! [`config_error`] holds one shape for every configuration file's refusal,
+//! [`config_error::ConfigError`], its path, layer, line and column, key, kind and nearest known
+//! key, which quotes no value; and [`config_error::ConfigFault`], what a reader finds before its
+//! caller says which file, placed by the TOML parser's spans. [`ids`] holds an identifier's short
+//! form, [`ids::short_form`], the last eight hexadecimal digits of its UUID, and
+//! [`ids::WrittenId`], how a person named one, whole or by six or more trailing digits, which
+//! matches and never chooses. [`json`] holds JSON's canonical form, every object's keys sorted,
+//! the one a digest of a JSON document is taken over where two encodings of it must digest alike,
+//! an extension's definitions and a tool call's arguments among them.
 
 #![forbid(unsafe_code)]
 

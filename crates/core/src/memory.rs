@@ -418,9 +418,10 @@ impl Memory {
     ///
     /// Returns [`DomainError::Empty`] for empty content,
     /// [`DomainError::TooLarge`] for content past [`MAX_CONTENT_BYTES`], and
-    /// [`DomainError::Malformed`] for a validity that ends before it begins,
-    /// a superseded memory with no end to its validity, or a retracted memory
-    /// with confidence.
+    /// [`DomainError::Malformed`] for a remote agent's assertion as its
+    /// authority, a forgotten memory that keeps content, entities or tags, a
+    /// validity that ends before it begins, a superseded memory with no end
+    /// to its validity, or a retracted memory with confidence.
     pub fn validate(&self) -> Result<(), DomainError> {
         refuse_remote_assertion("Memory.authority", self.authority)?;
         if self.forgotten_at.is_some() {
@@ -456,8 +457,8 @@ impl Memory {
         Ok(())
     }
 
-    /// Whether it is current: active, not retracted, and within its validity
-    /// at `now`.
+    /// Whether it is current: not forgotten, active, not retracted, and
+    /// within its validity at `now`.
     #[must_use]
     pub fn is_current_at(&self, now: Timestamp) -> bool {
         self.forgotten_at.is_none()
@@ -687,7 +688,8 @@ pub struct MemoryProposal {
     pub proposed_type: MemoryType,
     /// The claim proposed.
     pub proposed_content: String,
-    /// Where it would apply; absent only while the person is asked.
+    /// Where it would apply; absent only while the person is asked, or once
+    /// the proposal is rejected.
     pub proposed_scope: Option<MemoryScope>,
     /// The entities it is about.
     pub proposed_entities: Vec<String>,
@@ -712,9 +714,12 @@ impl MemoryProposal {
     ///
     /// # Errors
     ///
-    /// Returns the content's error, [`DomainError::Malformed`] for a decided
-    /// proposal with no decision time or an undecided one with one, or an
-    /// accepted or merged proposal naming no memory.
+    /// Returns the content's error, and [`DomainError::Malformed`] for a
+    /// remote agent's assertion as its authority, a forgotten proposal that
+    /// keeps content, entities or rationale, a decided proposal with no
+    /// decision time or an undecided one with one, an accepted or merged
+    /// proposal naming no memory, or a decided proposal other than a rejected
+    /// one with no scope.
     pub fn validate(&self) -> Result<(), DomainError> {
         refuse_remote_assertion("MemoryProposal.authority", self.authority)?;
         if self.forgotten_at.is_some() {
@@ -814,7 +819,8 @@ impl MemoryCuration {
     ///
     /// Returns [`DomainError::Malformed`] when the action and the memory do
     /// not agree: promoting, merging and superseding name a memory, and
-    /// rejecting or keeping as shadow name none.
+    /// rejecting or keeping as shadow name none; and [`DomainError::Empty`]
+    /// for an empty curator version.
     pub fn validate(&self) -> Result<(), DomainError> {
         let names = matches!(
             self.action,
@@ -1326,7 +1332,8 @@ mod tests {
 
     #[test]
     fn a_proposal_lacks_a_scope_only_while_undecided_or_rejected() {
-        // Absent only while the person is still being asked.
+        // Absent only while the person is still being asked, or once the
+        // proposal is rejected for want of an answer.
         let mut waiting = proposal();
         assert!(waiting.validate().is_ok());
         waiting.status = ProposalStatus::Shadow;

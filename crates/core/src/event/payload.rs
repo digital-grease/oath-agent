@@ -1,18 +1,15 @@
 //! Typed event payloads.
 //!
-//! "Payload is typed per event schema. Avoid generic arbitrary blobs as the primary schema. Rust
-//! domain event enums/typed structures should define current representation."
-//!
-//! The variants here are catalog from event model, which owns the single event catalog. The
-//! `#[serde(rename)]` on each variant is the durable identifier written to the ledger; the Rust
-//! variant name is a display form that maps to it.
+//! Each event's payload is a typed structure, never a generic blob. The
+//! `#[serde(rename)]` on each variant is the durable identifier written to the
+//! ledger; the Rust variant name is a display form that maps to it.
 //!
 //! # Serialization
 //!
 //! [`DomainEvent`] is adjacently tagged: `{"type": "...", "data": {...}}`. The
 //! tag values are exactly the [`EventType`] names stored in the ledger's `type`
-//! column, so the same derive serves both whole-envelope JSONL export
-//! (event model) and split type/payload storage.
+//! column, so the same derive serves both whole-envelope JSONL export and
+//! split type/payload storage.
 
 use serde::{Deserialize, Serialize};
 
@@ -62,9 +59,9 @@ use crate::workspace::{
 /// stored inline in event payloads. This bound turns that rule into something a
 /// test can check.
 ///
-/// **Provisional.** The design suite fixes the rule but not the number. 8 KiB is
-/// large enough for ordinary chat turns and small enough that a captured build
-/// log cannot slip through. Revisit with real workloads.
+/// **Provisional.** The rule is fixed but the number is not. 8 KiB is large
+/// enough for ordinary chat turns and small enough that a captured build log
+/// cannot slip through. Revisit with real workloads.
 pub const MAX_INLINE_CONTENT_BYTES: usize = 8 * 1024;
 
 /// Text that is either small enough to inline or held as an artifact.
@@ -183,13 +180,14 @@ pub struct UserMessageReceived {
     /// prompt and the arguments they gave, as their words. What the server
     /// answered is not here: it is stored as an artifact and compiled as the
     /// server's. Absent from a message that invoked none, and from every record
-    /// written.
+    /// written before a message could invoke one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_prompt: Option<crate::extension::IntegrationPromptInvocation>,
     /// What the server answered to [`Self::integration_prompt`], stored as
     /// artifacts this event names, so the server's words are kept apart
     /// from the person's and a deletion finds them. Present exactly with an
-    /// invocation; absent otherwise, and from every record written.
+    /// invocation; absent otherwise, and from every record written before this
+    /// field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_prompt_answer: Option<IntegrationPromptAnswer>,
 }
@@ -319,13 +317,13 @@ pub struct TaskCreated {
     pub parent_task_id: Option<crate::ids::TaskId>,
     /// The agent responsible for it.
     pub assigned_agent_id: Option<crate::ids::AgentId>,
-    /// The task it continues, a lost child's its parent restarted. Absent
-    /// otherwise, and on every event written before.
+    /// The task it continues: a lost child's, which its parent restarted.
+    /// Absent otherwise, and on every event written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues_task_id: Option<crate::ids::TaskId>,
     /// The task it was forked from, the parent session's root task whose
     /// contract a fork copied. Absent otherwise, and on every event written
-    /// before.
+    /// before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from_task_id: Option<crate::ids::TaskId>,
 }
@@ -354,7 +352,7 @@ pub struct AgentAdmitted {
     /// The workspace or view it works against.
     pub workspace_id: Option<WorkspaceId>,
     /// The lost instance it restarts. Absent otherwise, and on every event
-    /// written before.
+    /// written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_of: Option<crate::ids::AgentId>,
 }
@@ -383,7 +381,7 @@ pub struct AgentEnded {
     pub status: crate::agent::AgentResultStatus,
 }
 
-/// A child's result was recorded a remote task's.
+/// A child's or a remote task's result was recorded.
 ///
 /// A child's is on the agent's stream, caused by its `agent.ended`; a remote
 /// task's on its local task's, with its `remote_task.ended`. A joined parent
@@ -743,13 +741,13 @@ pub struct IntegrationCatalogUpdated {
 impl IntegrationCatalogUpdated {
     /// The most tools `changed` names.
     ///
-    /// **Provisional**: a tool's remote name is a server's, at most
-    /// the 64 characters its local name allows and so at most 256 bytes, and
-    /// the event writer refuses a payload past 64 KiB, which would refuse the
-    /// listing itself. 64 names are at most 16 KiB, a quarter of the bound, and
-    /// more than a listing of a large server's tools changes at once in
-    /// practice; past them the rest are counted in `changed_unnamed`, and `oath
-    /// extension tools` lists each held back.
+    /// **Provisional**: a tool's remote name is a server's, at most the 64
+    /// characters its local name allows and so at most 256 bytes, and the event
+    /// writer refuses a payload past 64 KiB, which would refuse the listing
+    /// itself. 64 names are at most 16 KiB, a quarter of the bound, and more
+    /// than a listing of a large server's tools changes at once in practice;
+    /// past them the rest are counted in `changed_unnamed`, and `oath extension
+    /// tools` lists each held back.
     pub const MAX_CHANGED_NAMED: usize = 64;
 }
 
@@ -1067,9 +1065,9 @@ pub struct SessionArchived {
     pub restore_id: Option<crate::ids::RestoreId>,
 }
 
-/// A person unarchived a session, restoring the status it was archived. On the
-/// session's stream, attributed to the person. Nothing the archive ended is
-/// restarted.
+/// A person unarchived a session, restoring the status it was archived from.
+/// On the session's stream, attributed to the person. Nothing the archive
+/// ended is restarted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SessionUnarchived {
@@ -1353,14 +1351,16 @@ pub struct OperationCompleted {
     pub observation: ContentRef,
     /// The files its result was sourced from, each with the hash its read
     /// observed, so a fragment built from it can be found stale later. Empty
-    /// for a result not sourced from files, and for events written.
+    /// for a result not sourced from files, and for events written before this
+    /// field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<crate::context::SourceFile>,
     /// The evidence authority its result carries, when it is weaker than a
     /// tool's direct observation: a Python execution's whose calls returned
     /// an MCP tool's answer, a child's result or a remote agent's words,
     /// the weakest of them. Absent for every other operation, whose result's
-    /// authority its tool says, and for events written.
+    /// authority its tool says, and for events written before this field
+    /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_authority: Option<crate::authority::EvidenceAuthority>,
 }
@@ -1419,8 +1419,8 @@ pub struct DispatchedFile {
     /// links are followed, as the filesystem capability resolved it before
     /// writing the mark, which refuses a path that leaves the folder: the file
     /// a patch writes, so an instruction file's writers count a patch only when
-    /// it wrote that file through any link. Absent on a mark written, which is
-    /// read under the coarse rule.
+    /// it wrote that file through any link. Absent on a mark written before
+    /// this field existed, which is read under the coarse rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
 }
@@ -1428,8 +1428,8 @@ pub struct DispatchedFile {
 impl DispatchedFile {
     /// Whether the patch whose mark names this file may have written the
     /// file at `path`, relative to the same folder: always when it names no
-    /// target, a mark written or a file no one path names, and otherwise when
-    /// its target is `path`.
+    /// target, as a mark written before targets were recorded does, or one for
+    /// a file no one path names, and otherwise when its target is `path`.
     ///
     /// The two are compared component by component as
     /// [`names_may_coincide`] compares them, since on a folder whose filesystem
@@ -1495,8 +1495,8 @@ fn may_be_short_name(name: &str) -> bool {
 ///
 /// Stopped before it was dispatched, by request or because its host stopped,
 /// or settled so by recovery from evidence that it never ran. A cancellation
-/// was written as `operation.failed` with a status of `CANCELLED`, which is
-/// still read as one.
+/// recorded before this event existed was written as `operation.failed` with a
+/// status of `CANCELLED`, which is still read as one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct OperationCancelled {
@@ -1510,8 +1510,9 @@ pub struct OperationCancelled {
 /// happened.
 ///
 /// Not a failure and not a success, and never retried blindly; only a person
-/// settles one, by `operation.resolved`. One was written as `operation.failed`
-/// with a status of `UNKNOWN`, which is still read as one.
+/// settles one, by `operation.resolved`. One recorded before this event
+/// existed was written as `operation.failed` with a status of `UNKNOWN`, which
+/// is still read as one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct OperationUnknown {
@@ -1572,11 +1573,10 @@ pub struct AssistantMessageCompleted {
 
 /// A continuation cycle ended.
 ///
-/// Carries both axes: the status is which
-/// lifecycle state the turn reached, the outcome is why the loop stopped. A
-/// turn stopped by a resource ceiling and a turn that simply failed share the
-/// first and differ in the second, which is what keeps them distinguishable in
-/// the ledger.
+/// Carries both axes: the status is which lifecycle state the turn reached,
+/// the outcome is why the loop stopped. A turn stopped by a resource ceiling
+/// and a turn that simply failed share the first and differ in the second,
+/// which is what keeps them distinguishable in the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TurnCompleted {
@@ -1601,7 +1601,8 @@ pub struct TurnCompleted {
 }
 
 impl TurnCompleted {
-    /// A turn's end with neither an ending nor a usage, as every turn written.
+    /// A turn's end with neither an ending nor a usage, as every turn written
+    /// before these fields existed records it.
     #[must_use]
     pub const fn plain(turn_id: TurnId, outcome: LoopOutcome) -> Self {
         Self {
@@ -1663,24 +1664,24 @@ impl TurnCompleted {
 
 // ── Authority ─────────────────────────────────────────────────
 //
-// The security events whose state they describe is written in the same
-// commit, and the broker's two decision events, `capability.denied` and
+// The security events, each written in the same commit as the state it
+// describes, and the broker's two decision events, `capability.denied` and
 // `capability.approval_required`.
 //
 // Each payload spells its fields out rather than embedding the domain record.
 // An embedded record would make every later change to `CapabilityGrant` or
-// `PolicyRule` a silent change to a v1 event's schema, versions event schemas
-// independently of the records they describe. The `From` conversions are what
-// keep the two from drifting in the other direction: an event and the row it
-// commits with are built from one value.
+// `PolicyRule` a silent change to a v1 event's schema, and event schemas are
+// versioned independently of the records they describe. The `From`
+// conversions are what keep the two from drifting in the other direction: an
+// event and the row it commits with are built from one value.
 //
-// **Provisional stream placement.** Every event one primary stream and no
-// document says which one these take. A grant's events go on its own
-// `CAPABILITY` stream, which `StreamRef::capability` already keys by grant. An
-// approval's go on its task's stream, because the task and an approval is part
-// of that task's history. A policy rule has no stream kind of its own, and
-// until one is decided `policy.rule.created` goes on the host's `SYSTEM`
-// stream, which is for events with no narrower subject.
+// **Provisional stream placement.** Every event has one primary stream. A
+// grant's events go on its own `CAPABILITY` stream, which
+// `StreamRef::capability` already keys by grant. An approval's go on its
+// task's stream, because an approval is part of that task's history. A policy
+// rule has no stream kind of its own, so `policy.rule.created` goes on the
+// host's `SYSTEM` stream, which is for events with no narrower subject, until
+// one is chosen.
 
 /// Host authority minted a grant.
 ///
@@ -1743,7 +1744,7 @@ impl From<&CapabilityGrant> for CapabilityGrantIssued {
 /// A one-use grant was spent.
 ///
 /// Consumption is atomic with the use it pays for: the operation that spent it
-/// is this event's causation, sixth invariant is that nothing spends it again.
+/// is this event's causation, and nothing spends it again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CapabilityGrantConsumed {
@@ -1759,9 +1760,9 @@ pub struct CapabilityGrantRevoked {
     pub grant_id: GrantId,
     /// Why, in the revoker's words. Audit only.
     ///
-    /// Free text rather than a vocabulary. Lists the causes of revocation in
-    /// open language ("may occur due to"), and a closed enum written here would
-    /// be this payload deciding what has not.
+    /// Free text rather than a vocabulary: the causes of revocation are an
+    /// open list, and a closed enum written here would be this payload
+    /// deciding what has not been decided.
     pub reason: String,
 }
 
@@ -1929,7 +1930,7 @@ pub struct CapabilityApprovalRequired {
 
 /// A policy rule came into force.
 ///
-/// That approval events link to what they produced. A rule created by an
+/// Approval events link to what they produced: a rule created by an
 /// `ALLOWED_POLICY` resolution is caused by that approval's `approval.granted`,
 /// and the envelope's `causation_id` is the link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2048,7 +2049,7 @@ impl From<&ApprovalRequest> for ApprovalRequested {
 /// `resolution` is one of the four allowing resolutions and says what was
 /// minted. The grant it produced names this approval as its issuer
 /// ([`GrantIssuer::Approval`]), and a rule it produced is caused by this
-/// event, which between them are the link for.
+/// event; between them they link the approval to what it produced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ApprovalGranted {
@@ -2125,7 +2126,7 @@ pub struct ApprovalPresented {
 // ── Workspace trust ───────────────────────────────────────────
 //
 // Two events, one per act: granting creates a record and revoking stamps
-// `revoked_at` on one (answered 2026-09-23).
+// `revoked_at` on one.
 //
 // **Provisional stream placement.** Trust is granted to a repository, which
 // has no stream kind, and it outlives every workspace view, so neither the
@@ -2191,9 +2192,9 @@ pub struct ProcessStarted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
     /// The syscall filter its launch applies, the `Process`'s
-    /// `applied_syscall_filter?`. Absent means none, which was every launch
-    /// before delivered the filter; additive, so an event written before
-    /// decodes unchanged.
+    /// `applied_syscall_filter`. Absent means none, as on every launch recorded
+    /// before the host applied a filter; additive, so an event written before
+    /// this field existed decodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_syscall_filter: Option<SyscallFilter>,
 }
@@ -2220,8 +2221,8 @@ pub struct ProcessEnded {
     pub stderr_artifact_id: Option<ArtifactId>,
     /// Which cgroup limit it reached, if any: `MEMORY` on a `FAILED` ending,
     /// `TASKS` on any. Absent when none was, and on every ending recorded
-    /// before gave a sandbox its cgroup; additive, so an event written before
-    /// decodes unchanged.
+    /// before sandboxes had a cgroup; additive, so an event written before
+    /// this field existed decodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_reached: Option<LimitReached>,
 }
@@ -2240,8 +2241,8 @@ pub struct ProcessEnded {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct SandboxDenied {
     /// The agent whose process was refused. Absent for a runtime plugin's
-    /// run; present on every refusal recorded, so the change is additive and an
-    /// older event decodes unchanged.
+    /// run; present on every refusal recorded before a plugin's run could be
+    /// refused, so the change is additive and an older event decodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<AgentId>,
     /// The task it was working on. Absent for a runtime plugin's run.
@@ -2283,10 +2284,9 @@ impl SandboxDenied {
 
 // ── Sandbox completion ──────────────────────────────────────
 //
-// Rows. Their records landed and each is emitted by the unit that built what it
-// records: a protected path a process created, the fourth; secret references,
-// the fifth; the egress gateway, the sixth. Each is withheld from clients, as
-// `sandbox.denied` is.
+// A protected path a process created, the connections a process's egress
+// gateway refused and carried, and a credential's value a process asked for.
+// Each is withheld from clients, as `sandbox.denied` is.
 
 /// A protected path one process created without authority, found when the
 /// host walked its workspace afterwards. Display form `ProtectedPathAttempt`.
@@ -2322,8 +2322,8 @@ pub struct ProtectedPathAttempt {
     /// Whether the walk could not look through the whole workspace, or left
     /// a protected path in place: the folder is not known to hold no other,
     /// and a later walk looks again (**Provisional**). False, and absent from
-    /// the record, for a walk that looked everywhere, as every one recorded
-    /// before it was.
+    /// the record, for a walk that looked everywhere, and on every one recorded
+    /// before this field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
 }
@@ -2547,7 +2547,7 @@ pub struct SecretRevealRequested {
 /// A structured value satisfied the task's `result_schema`.
 ///
 /// Changes no state itself. `task.state.updated`, caused by it, sets
-/// `TaskState.deliverable_ref?`, because every execution-state change goes
+/// `TaskState.deliverable_ref`, because every execution-state change goes
 /// through that event. On the task's stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -2584,9 +2584,9 @@ pub struct InferenceOutputRejected {
 
 // ── Workspaces and change sets ───────────────────────────────
 //
-// One event per act. A change set's files and a journal's
-// backups are rows of their own tables, inserted in the same commit, rather
-// than payload: a change set can touch more files than an event may be large.
+// One event per act. A change set's files and a journal's backups are rows of
+// their own tables, inserted in the same commit, rather than payload: a change
+// set can touch more files than an event may be large.
 
 /// A workspace exists and is `READY`.
 ///
@@ -2673,7 +2673,7 @@ pub struct ChangeSetCreated {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_artifact_ids: Vec<ArtifactId>,
     /// Paths Git ignores that were left out. Additive: a change set made before
-    /// has none.
+    /// this field existed has none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub excluded: u32,
 }
@@ -3268,7 +3268,7 @@ pub struct TaskContinuationHeld {
     /// When the backup the store was restored from was taken, as the
     /// `store.restored` its interrupted turn began before says: present
     /// exactly when `reason` is `RESTORED`, so a person is told which backup.
-    /// Additive, and absent on every hold recorded.
+    /// Additive, and absent on every hold recorded before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_taken_at: Option<Timestamp>,
 }
@@ -4314,8 +4314,9 @@ impl DomainEvent {
     /// `operation.cancelled` or `operation.unknown`.
     ///
     /// One reading for all three, so a reader that shows a call's result
-    /// treats an ending written, an `operation.failed` whose status is
-    /// `CANCELLED` or `UNKNOWN`, as the same ending written.
+    /// treats an ending written before the cancelled and unknown events
+    /// existed, an `operation.failed` whose status is `CANCELLED` or
+    /// `UNKNOWN`, as the same ending written now.
     #[must_use]
     pub fn operation_ending(&self) -> Option<(OperationId, OperationStatus, &str)> {
         match self {
@@ -4341,8 +4342,8 @@ impl DomainEvent {
     /// # Panics
     ///
     /// Never in practice: every name below is a compile-time literal that
-    /// satisfies [`EventType::new`], and `event_type_names_are_valid` proves it
-    /// for every variant.
+    /// satisfies [`EventType::new`], and `event_type_names_are_valid_and_unique`
+    /// proves it for every variant.
     #[must_use]
     pub fn event_type(&self) -> EventType {
         EventType::new(self.type_name()).expect("built-in event type names are valid")
@@ -4514,7 +4515,7 @@ impl DomainEvent {
     /// This payload's current schema version.
     ///
     /// Versions advance per event type, independently of the database schema.
-    /// Every type is at v1 at.
+    /// Every type is at v1.
     #[must_use]
     pub const fn schema_version(&self) -> SchemaVersion {
         SchemaVersion::V1
@@ -5741,8 +5742,8 @@ mod tests {
         )
     }
 
-    // An archive recorded no restore and reads back with its own bytes; one a
-    // restore made names it; no schema version moves.
+    // An archive recorded before archives named their restore reads back with
+    // its own bytes; one a restore made names it; no schema version moves.
     #[test]
     fn an_archive_recorded_before_reads_back_byte_for_byte_and_a_restores_names_it() {
         let session = SessionId::generate();
@@ -6150,9 +6151,9 @@ mod tests {
     }
 
     // A message that was not cut off and a listing that changed no definition,
-    // as every one written is, carry neither new field and read back with their
-    // own bytes; one that was cut off, or that changed a tool, names it; no
-    // schema version moves.
+    // as every one written before these fields existed is, carry neither new
+    // field and read back with their own bytes; one that was cut off, or that
+    // changed a tool, names it; no schema version moves.
     #[test]
     fn a_message_not_cut_off_and_a_listing_that_changed_nothing_keep_their_bytes() {
         let message = AssistantMessageCompleted {
@@ -6214,9 +6215,9 @@ mod tests {
         assert_eq!(serde_json::to_value(&more).unwrap()["changed_unnamed"], 3);
     }
 
-    // A patch's mark written no target and reads back with its own bytes; one
-    // written now names the file each write reached, and no event schema
-    // version moves.
+    // A patch's mark written before marks named their target names none and
+    // reads back with its own bytes; one written now names the file each write
+    // reached, and no event schema version moves.
     #[test]
     fn a_dispatch_mark_written_before_names_no_target_and_reads_back_byte_for_byte() {
         let older = format!(
@@ -6247,7 +6248,8 @@ mod tests {
 
     // A patch's mark says which file it wrote by its target, so it may have
     // written a file only when the target is that file's path; a mark with no
-    // target, written or naming a file no one path names, may have written any.
+    // target, written before targets were recorded or naming a file no one
+    // path names, may have written any.
     #[test]
     fn a_patch_may_have_written_only_its_target_and_any_file_when_it_names_none() {
         let file = |target: Option<&str>| DispatchedFile {
@@ -6273,10 +6275,9 @@ mod tests {
         }
     }
 
-    // On a folder whose filesystem folds case or keeps 8.3 short
-    // names, the target is spelled as the patch named it, so it is compared
-    // without regard to case and a short name stands for any; each counts more,
-    // never less.
+    // On a folder whose filesystem folds case or keeps 8.3 short names, the
+    // target is spelled as the patch named it, so it is compared without regard
+    // to case and a short name stands for any; each counts more, never less.
     #[test]
     fn a_target_spelled_in_another_case_or_as_a_short_name_still_counts() {
         let file = |target: &str| DispatchedFile {
@@ -6301,10 +6302,10 @@ mod tests {
         assert!(!file("AGENTS~1.LONG").may_have_written("AGENTS.md"));
     }
 
-    // A target spelled as a case-folding or vfat folder takes it to be the file
-    // counts: Unicode case folding (`ſ` folds to `s`), a name's trailing dots
-    // or spaces, which vfat and exfat ignore, and any name outside ASCII, which
-    // this host cannot fold; a different name still does not.
+    // A target spelled in any way a case-folding or vfat folder takes to be
+    // the file still counts: Unicode case folding (`ſ` folds to `s`), a name's
+    // trailing dots or spaces, which vfat and exfat ignore, and any name outside
+    // ASCII, which this host cannot fold; a different name still does not.
     #[test]
     fn a_target_a_folding_or_vfat_folder_takes_to_be_the_file_still_counts() {
         let file = |target: &str| DispatchedFile {
@@ -6371,33 +6372,16 @@ mod tests {
 
     #[test]
     fn the_emitted_event_set_is_complete() {
-        // Event model: the sixteen events, and the seventeen authority, trust,
-        // broker-decision, operation-authorization, process, sandbox and
-        // structured-output rows now writes, and the ten workspace, change-set,
-        // rule-withdrawal, turn-waiting and turn-resumption rows, the four
-        // kernel rows, the twenty-one memory and session-close rows context
-        // checkpoint, nine child-agent rows, verdict and two message rows, six
-        // extension rows and two credential-binding rows, seven routing rows,
-        // two pin rows and a verification's withdrawal, four operation rows,
-        // two grant-sweep rows, two recovery rows, and an answer's hold and
-        // release three plugin rows, an approval's presentation, a remote
-        // agent's card and five remote task rows; five session lifecycle rows,
-        // a runtime checkpoint and three person-question rows; namespace
-        // discard and display rows; protected path, two egress rows and a
-        // secret's reveal; kernel environment; sign-in and sign-out, a task's
-        // taint and an instruction file's acceptance, an instruction file read
-        // changed; held sign-in, its decline and the collection; tools accepted
-        // and an account changed; restore point taken, closed and expired, and
-        // a restore started, completed and rolled back; task held for its
-        // person; restore of the store from a backup; and a session's reasoning
-        // level.
+        // `all_variants` holds one of every event in the catalog; a new event
+        // joins it and raises the count.
         assert_eq!(all_variants().len(), 156);
     }
 
     #[test]
     fn every_durable_identifier_matches_the_naming_rule() {
-        // Event model: `family.subject.verb`, lowercase, dot-separated. The
-        // catalog is normative, so a typo here is a permanent ledger value.
+        // A durable identifier is two or more dot-separated segments of
+        // lowercase letters, digits and underscores, as `family.subject.verb`.
+        // The catalog is normative, so a typo here is a permanent ledger value.
         fn well_formed(name: &str) -> bool {
             let segments: Vec<&str> = name.split('.').collect();
             segments.len() >= 2
@@ -6472,9 +6456,8 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_the_specification_exactly() {
-        // Event model closes set and gives the security rows their identifiers.
-        // These strings are the durable `type` column values; changing one is a
-        // ledger migration, not a rename.
+        // The catalog is a closed set. These strings are the durable `type`
+        // column values; changing one is a ledger migration, not a rename.
         let mut names: Vec<&str> = all_variants().iter().map(DomainEvent::type_name).collect();
         names.sort_unstable();
         assert_eq!(
@@ -6649,7 +6632,8 @@ mod tests {
                 names.insert(ty.as_str().to_owned()),
                 "duplicate event type {ty}"
             );
-            // Namespaces come from event model.
+            // The namespaces an event type may use, a closed list: a new one
+            // is added here deliberately.
             assert!(
                 matches!(
                     ty.namespace(),
@@ -6669,8 +6653,8 @@ mod tests {
                         | "sandbox"
                         | "kernel"
                         | "memory"
-                        // List is open, and names `agent.*`; budgets and
-                        // working memory are durable objects of their own.
+                        // `agent.*`; budgets and working memory are durable
+                        // objects of their own.
                         | "agent"
                         | "budget"
                         | "working_memory"
@@ -6878,7 +6862,7 @@ mod tests {
 
     #[test]
     fn a_rule_created_before_approved_by_existed_still_decodes() {
-        // `policy.rule.created` was written without the field first batch. Those
+        // `policy.rule.created` was first written without `approved_by`. Those
         // payloads must read back as rules no approval made.
         let old = serde_json::json!({
             "type": "policy.rule.created",
@@ -7083,8 +7067,8 @@ mod tests {
 
     // `turn.waiting`'s `integration_id`, `integration.catalog.updated`'s counts
     // and a person's message's `integration_prompt` are additive, so a record
-    // written before reads back as it was and is written back without them; a
-    // taint's event carries its record's fields.
+    // written before they existed reads back as it was and is written back
+    // without them; a taint's event carries its record's fields.
     #[test]
     fn the_integration_fields_are_additive_and_a_taint_carries_its_record() {
         let turn = crate::ids::TurnId::generate();
@@ -7141,10 +7125,10 @@ mod tests {
         );
     }
 
-    // A turn's end written, with neither an ending nor a usage, and a
-    // recovery's start with no previous host's last sign of life, read back
-    // with their own bytes; the new fields are additive, and no schema version
-    // moves.
+    // A turn's end written before these fields existed, with neither an ending
+    // nor a usage, and a recovery's start with no previous host's last sign of
+    // life, read back with their own bytes; the new fields are additive, and no
+    // schema version moves.
     #[test]
     fn a_turns_end_and_a_recoverys_start_written_before_keep_their_bytes() {
         let turn = TurnId::generate();
@@ -7288,7 +7272,7 @@ mod tests {
 
     // A task held for its person names the task, the interrupted turn, why, how
     // long its host was down where measured, and how many in a row; its durable
-    // identifier is.
+    // identifier is `task.continuation.held`.
     #[test]
     fn a_held_task_names_why_and_how_long_its_host_was_down() {
         let held = TaskContinuationHeld {

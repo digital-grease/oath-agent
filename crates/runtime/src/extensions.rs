@@ -1841,10 +1841,10 @@ impl ExtensionHost {
             });
         }
         // Not at the definition prepared: accepted again since at another,
-        // or, for a row recorded with no digest, taken on first use by the
-        // listing after the upgrade. Its arguments were checked
-        // against a schema that is no longer the tool's, and the model chose it
-        // by words no longer its.
+        // or, for a row recorded with no digest by a build that predates tool
+        // digests, taken on first use by the listing after the upgrade. Its
+        // arguments were checked against a schema that is no longer the
+        // tool's, and the model chose it by words no longer its.
         let changed = match (&call.tool.definition_digest, &now.definition_digest) {
             (Some(prepared), Some(now)) => prepared != now,
             _ => {

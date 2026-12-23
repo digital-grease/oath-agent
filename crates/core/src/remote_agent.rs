@@ -49,7 +49,7 @@ pub struct RemoteAgentConfig {
     /// task send to it without being asked on the taint's account. A remote
     /// agent is configured by the system or the person alone. Unmarked when
     /// absent, and absent from a stored configuration that is unmarked, so one
-    /// recorded before reads back with its own bytes.
+    /// recorded before this field existed reads back with its own bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<crate::extension::DataClass>,
 }

@@ -78,8 +78,8 @@ pub struct Interruption {
     /// caused by.
     pub ended_by: EventId,
     /// The last sign of life of the host that ran the latest turn, as the
-    /// interruption recorded it; `None` for one recorded, or by a host that
-    /// could read none.
+    /// interruption recorded it; `None` for one recorded before interruptions
+    /// recorded it, or by a host that could read none.
     pub host_last_alive_at: Option<Timestamp>,
     /// When the backup was taken that the store was restored from, where
     /// the latest turn began before the latest `store.restored`

@@ -33,8 +33,8 @@
 //! place inside, never the host path. A folder refused is left out of every sandbox, the
 //! host's log saying why: nothing it would have shown is shown, so nothing widens
 //! (a choice: a folder refused is left unbound rather than every launch refused, which would
-//! leave a person who declared a folder too large unable to run anything). Since
-//! 2026-11-26 each launch says what it left out ([`Placed::left_out`], the folders refused at
+//! leave a person who declared a folder too large unable to run anything).
+//! Each launch says what it left out ([`Placed::left_out`], the folders refused at
 //! the start among them), and the result of the command or background process it runs tells it
 //! ([`left_out_notice`]), since a program missing its toolchain does not say why; `oath
 //! doctor` reports each as `toolchain_folder_unbound`.

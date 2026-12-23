@@ -191,7 +191,8 @@ pub struct FixedClock {
     ticks: AtomicI64,
     /// Time moved forward by [`FixedClock::advance`], beyond the ticks.
     advanced_nanos: AtomicI64,
-    // Guards `set` so a reset is observed atomically alongside the tick counter.
+    // Serialises resets. `now` does not take it, so a read racing a reset may
+    // see the ticks cleared before the advanced time.
     reset_lock: Mutex<()>,
 }
 
@@ -253,8 +254,6 @@ impl<T: Clock + ?Sized> Clock for std::sync::Arc<T> {
 mod tests {
     use super::*;
 
-    // A clock set back between two readings measures nothing, never a
-    // negative duration.
     #[test]
     fn a_duration_since_a_later_moment_is_none_of_it() {
         let earlier = Timestamp::from_unix_nanos(1_000).unwrap();

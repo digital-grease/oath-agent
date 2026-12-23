@@ -15,8 +15,8 @@ use crate::time::Timestamp;
 
 /// Lifecycle of a session.
 ///
-/// this list is closed as built. A deleted session has no status: its row is
-/// gone, and a [`SessionDeletion`] stands for it.
+/// Closed. A deleted session has no status: its row is gone, and a
+/// [`SessionDeletion`] stands for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -96,7 +96,7 @@ pub struct Session {
     pub status: SessionStatus,
     /// Who owns the session's lifetime. Host-owned unless explicitly opted out.
     pub lifecycle: SessionLifecycle,
-    /// The session this one was forked.
+    /// The session this one was forked from.
     ///
     /// Forking stores lineage rather than physically duplicating history.
     pub parent_session_id: Option<SessionId>,
@@ -124,7 +124,8 @@ pub struct Session {
     pub reasoning: Option<SessionReasoning>,
     /// The status an archived session was archived from, which an unarchive
     /// restores, since `ARCHIVED` overwrites it. Present exactly while the
-    /// session is `ARCHIVED`, and absent from every record written.
+    /// session is `ARCHIVED`, and absent from every record written before it
+    /// existed.
     #[serde(default)]
     pub archived_from: Option<SessionStatus>,
     /// Optimistic concurrency version.
@@ -134,8 +135,8 @@ pub struct Session {
 /// What is left of a deleted session: its identity, who deleted it, when,
 /// and the ranges of the ledger removed with it, and nothing it held.
 ///
-/// The "history explicitly and permanently deleted": the record goes with its
-/// history, and this tombstone is what lets `oath doctor` tell the gap a
+/// Deletion removes history explicitly and permanently: the record goes with
+/// its history, and this tombstone is what lets `oath doctor` tell the gap a
 /// deletion leaves in `global_seq` from corruption.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -384,8 +385,8 @@ pub struct SessionReasoning {
 
 /// Lifecycle of a turn.
 ///
-/// this list is closed. A turn has no pre-start state: a turn exists because a
-/// continuation was scheduled.
+/// Closed. A turn has no pre-start state: a turn exists because a continuation
+/// was scheduled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -427,8 +428,7 @@ pub enum TurnIntent {
 /// The two answer different questions. [`TurnStatus`] says which lifecycle state
 /// the turn reached; `LoopOutcome` says why the loop stopped. Collapsing them
 /// would make [`LoopOutcome::BudgetExhausted`] and [`LoopOutcome::PolicyBlocked`]
-/// indistinguishable from an ordinary failure, which the design forbids in as
-/// many words.
+/// indistinguishable from an ordinary failure, which they must never be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -467,8 +467,8 @@ pub enum LoopOutcome {
     /// Distinct from [`Self::PolicyBlocked`], which is *this host's* authority
     /// refusing an action, and from [`Self::Failed`], which is something not
     /// working. Collapsing any of the three into another would make a refusal
-    /// look like an outage, the consequence: cycling models to obtain a
-    /// different answer.
+    /// look like an outage, and invite cycling models to obtain a different
+    /// answer.
     ///
     /// A refused turn produces no successful task deliverable. What the task
     /// does next is task policy, not this outcome's business.
@@ -565,8 +565,9 @@ pub struct Turn {
     pub task_id: Option<TaskId>,
     /// The root agent driving this turn.
     pub root_agent_id: AgentId,
-    /// The agent whose loop this turn is: set on every turn written on, the
-    /// root's included, absent only on turns written before.
+    /// The agent whose loop this turn is: set on every turn written since
+    /// turns named their agent, the root's included, and absent only on turns
+    /// written before.
     #[serde(default)]
     pub agent_id: Option<AgentId>,
     /// Lifecycle state.
@@ -597,8 +598,8 @@ pub struct Turn {
 /// interrupted, when that host last showed it was alive. Absent for a turn
 /// that completed. Explanatory, never authorizing.
 ///
-/// The record alone: the runtime writes its detail, its attempts and its
-/// `host_last_alive_at?`.
+/// This crate holds the record alone: the runtime writes its detail, its
+/// attempts and its `host_last_alive_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TurnEnding {
@@ -644,7 +645,7 @@ pub struct TurnAttempt {
 /// What a turn used, summed over its invocations, carried by
 /// `turn.completed` as `usage?`.
 ///
-/// The record alone: the runtime computes it.
+/// This crate holds the record alone: the runtime computes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct TurnUsage {
@@ -1213,8 +1214,8 @@ mod tests {
     }
 
     // A turn has a cost exactly when it is priced, never a cost of zero for one
-    // that is not, and a route's window is more than nothing; the three
-    // spellings of `priced` and the two reasons a task is held are.
+    // that is not, and a route's window is more than nothing; `priced` and the
+    // reasons a task is held keep their three spellings each.
     #[test]
     fn a_turns_usage_has_a_cost_exactly_when_it_is_priced() {
         assert!(usage(Priced::Priced, Some(42)).validate().is_ok());

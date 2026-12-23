@@ -270,7 +270,7 @@ pub struct IntegrationConfig {
     /// Whether its server's resources and resource templates are listed,
     /// found and read; `resources = false` hides them. Shown by default, and
     /// absent from a stored configuration that shows them, so one recorded
-    /// reads back with its own bytes.
+    /// before this key existed reads back with its own bytes.
     #[serde(default = "shown", skip_serializing_if = "is_shown")]
     pub resources: bool,
     /// Whether its server's prompts are listed and offered to the person;
@@ -280,20 +280,22 @@ pub struct IntegrationConfig {
     /// What its person says of the data it holds: `data = "private"` makes
     /// it a private source, whose results taint the task that reads them.
     /// Unmarked when absent, and absent from a stored configuration that is
-    /// unmarked, so one recorded before reads back with its own bytes.
+    /// unmarked, so one recorded before this key existed reads back with its
+    /// own bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<DataClass>,
     /// A local server's declared network and secret references: asked for at
     /// each launch, and empty for a remote server, whose network is its own.
     /// Its two keys are absent from a stored configuration that declares
-    /// nothing, so one recorded before reads back with its own bytes.
+    /// nothing, so one recorded before these keys existed reads back with its
+    /// own bytes.
     #[serde(flatten)]
     pub declared: LaunchDeclaration,
     /// A local server's `pin`: globs, in `protected_paths`' syntax and
     /// relative to its `directory`, naming the files beside its program a
     /// project's integration's digest covers, a server's own sources. Absent
     /// from a stored configuration that pins nothing, so one recorded before
-    /// reads back with its own bytes.
+    /// this key existed reads back with its own bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pin: Vec<String>,
 }
@@ -313,9 +315,9 @@ pub struct ProgramFile {
 
 /// What a local MCP server's configuration or an executable skill's
 /// manifest declares its launched process may reach and hold: `network`,
-/// destinations form, and `env`, each variable mapped to the name of a
-/// `process:<name>` credential binding, which only the system's or the person's
-/// `credentials.toml` declares.
+/// destinations in [`crate::egress::NetworkDestination`]'s form, and `env`,
+/// each variable mapped to the name of a `process:<name>` credential binding,
+/// which only the system's or the person's `credentials.toml` declares.
 ///
 /// A declaration grants nothing: it is shown to a person when they enable or
 /// install the extension, covered by its digest, and each launch asks for what
@@ -337,7 +339,7 @@ pub struct LaunchDeclaration {
 
 impl LaunchDeclaration {
     /// Whether it declares nothing: a launch that asks for nothing of its
-    /// own, as every local server and skill.
+    /// own.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.network.is_empty() && self.env.is_empty()
@@ -470,7 +472,7 @@ pub struct IntegrationTool {
     /// The server's description, cut.
     pub description: String,
     /// Its input schema, as the server gave it, bounded as it is stored for
-    /// a model (walk).
+    /// a model.
     pub input_schema: serde_json::Value,
     /// The server's annotations: advisory, never a grant.
     pub annotations: serde_json::Value,
@@ -483,7 +485,7 @@ pub struct IntegrationTool {
     /// The digest of its definition as its server last listed it: BLAKE3
     /// over its remote name, its description and its input schema as the
     /// server sent them, canonically encoded, its annotations left out. `None`
-    /// for a tool last listed.
+    /// for a tool last listed before definitions were digested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition_digest: Option<ContentDigest>,
     /// The digest of the definition a person accepted it at, or the first
@@ -500,10 +502,11 @@ pub struct IntegrationTool {
 impl IntegrationTool {
     /// Whether the tool is held back: its definition is not the one a person
     /// accepted, because its server changed it since or listed it after its
-    /// integration's tools were first accepted. A tool last listed, with
-    /// neither digest, is not: it was offered as it stands, and the first
-    /// listing after the upgrade is accepted as it stands. One with
-    /// a digest accepted and none listed cannot be judged and is held back.
+    /// integration's tools were first accepted. A tool last listed before
+    /// definitions were digested, with neither digest, is not: it was offered
+    /// as it stands, and its first listing since is accepted as it stands. One
+    /// with a digest accepted and none listed cannot be judged and is held
+    /// back.
     #[must_use]
     pub fn held_back(&self) -> bool {
         match (&self.definition_digest, &self.accepted_digest) {
@@ -609,12 +612,14 @@ pub struct IntegrationPromptInvocation {
 
 /// The most arguments a prompt's invocation carries.
 ///
-/// **Provisional**: question bound, sixteen.
+/// **Provisional**: sixteen. An invocation past it is refused, and a listed
+/// prompt declaring more is left out of its integration's catalog.
 pub const MAX_PROMPT_ARGUMENTS: usize = 16;
 
 /// The most characters one argument's value carries.
 ///
-/// **Provisional**: question bound, 4,000.
+/// **Provisional**: 4,000, as long as a question put to the person may be.
+/// An invocation past it is refused.
 pub const MAX_PROMPT_ARGUMENT_CHARS: usize = 4_000;
 
 /// The most a resource's read may bring, its items' text and decoded bytes
@@ -840,7 +845,7 @@ mod tests {
 
     // A tool is offered only at the definition a person accepted; one changed
     // since, listed since, or that cannot be judged is held back, and one last
-    // listed before the milestone is not.
+    // listed before definitions were digested is not.
     #[test]
     fn a_tool_is_held_back_unless_its_definition_is_the_one_accepted() {
         let digest = |byte: u8| {
@@ -929,7 +934,6 @@ mod tests {
         assert!(!user.takes_part());
     }
 
-    // The record's rules.
     #[test]
     fn an_extension_record_keeps_its_rules() {
         assert!(
@@ -1085,8 +1089,9 @@ mod tests {
 
     // A local server's declaration is stored with its configuration, its
     // network as typed destinations and its env as variables naming bindings,
-    // and absent when it declares nothing, so one stored before reads back with
-    // its own bytes (the test above).
+    // and absent when it declares nothing, so one stored before declarations
+    // existed reads back with its own bytes, as the private marking's test
+    // shows.
     #[test]
     fn a_declaration_is_stored_with_its_configuration_and_absent_when_empty() {
         let stored = serde_json::json!({

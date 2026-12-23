@@ -1,15 +1,15 @@
 //! The command vocabulary and its typed shapes.
 //!
 //! The design lists the initial command families, and every variant below
-//! reproduces that list — with one exception, noted on
-//! [`Method::ConnectionHello`]. The whole list is declared here at so the wire
+//! reproduces that list, with one exception, noted on
+//! [`Method::ConnectionHello`]. The whole list is declared here so the wire
 //! names are settled once: renaming a method later is a breaking protocol
 //! change, whereas adding an implementation behind an already-declared name is
 //! not.
 //!
 //! Only the commands whose semantics the design settles get typed parameter and
 //! result shapes. The rest answer
-//! [`crate::error::ProtocolErrorCode::NotImplemented`] until their milestone,
+//! [`crate::error::ProtocolErrorCode::NotImplemented`] until they have one,
 //! which is honest about what exists rather than shipping a guessed schema that
 //! clients would then depend on.
 
@@ -107,15 +107,13 @@ pub enum Method {
     /// A session's history as undo sees it: its turns, its own and those it
     /// inherited, what each changed and whether undo still reaches it, its
     /// restores, and the session that continues it when a restore archived
-    /// it. A read, of an identified connection's. Declared and served from its
-    /// eleventh.
+    /// it. A read, of an identified connection's.
     #[serde(rename = "session.restore_points")]
     SessionRestorePoints,
     /// Undo a turn of a session, every turn since a chosen one, or an undo:
     /// without a plan's digest a preview that changes nothing, with one the
     /// restore of that plan, the folder put back and the conversation
-    /// continued in a fork. The person's act on authority. Declared and served
-    /// from its eleventh.
+    /// continued in a fork. The person's act on authority.
     #[serde(rename = "session.undo")]
     SessionUndo,
     /// End a session `COMPLETED` and consolidate it.
@@ -220,16 +218,15 @@ pub enum Method {
     PolicyExplain,
     /// The person's standing rules, each with where it came from and
     /// whether it is withdrawn. A read, of an identified connection's, a person
-    /// seeing their own. Declared, served from its eleventh.
+    /// seeing their own.
     #[serde(rename = "policy.rules")]
     PolicyRules,
     /// Withdraw a standing rule, so the next identical call asks again: the
-    /// person's act on authority, recorded by `policy.rule.revoked`. Declared,
-    /// served from its eleventh.
+    /// person's act on authority, recorded by `policy.rule.revoked`.
     #[serde(rename = "policy.rule.revoke")]
     PolicyRuleRevoke,
 
-    /// Trust a workspace's directory..
+    /// Trust a workspace's directory.
     #[serde(rename = "workspace.trust")]
     WorkspaceTrust,
     /// Withdraw trust in a workspace's directory.
@@ -239,8 +236,7 @@ pub enum Method {
     #[serde(rename = "grant.revoke")]
     GrantRevoke,
     /// The live grants, each with where it came from: an answer, a file or
-    /// the default set. A read, of an identified connection's. Declared, served
-    /// from its eleventh.
+    /// the default set. A read, of an identified connection's.
     #[serde(rename = "grant.list")]
     GrantList,
 
@@ -267,7 +263,7 @@ pub enum Method {
 
     /// Restart a session's Python kernel, saving its namespace first, or
     /// setting it aside when the person asks for a clean one: the session's
-    /// person's act. Declared, and served from its fourth.
+    /// person's act.
     #[serde(rename = "kernel.restart")]
     KernelRestart,
 
@@ -311,7 +307,7 @@ pub enum Method {
     /// safe boundary, never cancelled, its kernels saved, no sandbox left;
     /// answered once the wind-down has begun. An act on the host by the local
     /// user, sent only by an identified connection whose peer is the daemon's
-    /// own user. Declared and served from its fifth.
+    /// own user.
     #[serde(rename = "daemon.stop")]
     DaemonStop,
 }
@@ -1925,7 +1921,8 @@ pub struct IntegrationToolEntry {
     /// Whether the server still lists it.
     pub available: bool,
     /// The digest of its definition as its server last listed it, which a
-    /// person accepts it at. Additive, and absent for a tool last listed.
+    /// person accepts it at. Additive, and absent for a tool last listed
+    /// before the host recorded the digest of a tool's definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition_digest: Option<String>,
     /// Held back: its server changed it since a person accepted it, or
@@ -2209,7 +2206,7 @@ pub struct ContextBudget {
     /// What the kept fragments cost together.
     pub spent: u64,
     /// The cap on optional fragments it was compiled under, absent for a
-    /// manifest written.
+    /// manifest written before manifests recorded that cap.
     pub optional_budget: Option<u64>,
 }
 
@@ -2224,7 +2221,8 @@ pub struct ContextFragmentView {
     pub role: ContextRole,
     /// Its standing among fragments (`context_authority`).
     pub standing: ContextStanding,
-    /// Its class (`priority`), absent for a manifest written.
+    /// Its class (`priority`), absent for a manifest written before manifests
+    /// recorded each fragment's class.
     pub class: Option<ContextClass>,
     /// How much of it was rendered.
     pub fidelity: ContextFidelity,
@@ -2535,10 +2533,11 @@ pub struct IntegrationSignInDeclineResult {
 /// The person's act on authority: the instruction file at `path` in the folder
 /// `root`, at `digest`, the digest of the content `instructions.show` gave. Read
 /// again through no-follow handles, and refused when `digest` is not the content the
-/// host recorded, which is what was shown, or not the file's content now. **A
-/// breaking change **: `path` and `digest` are both required, so a client
-/// can no longer accept every held-back file of a folder at once, nor one at a
-/// digest it never showed; the host's own clients alone call it.
+/// host recorded, which is what was shown, or not the file's content now.
+/// `path` and `digest` are both required, so a client cannot accept every
+/// held-back file of a folder at once, nor one at a digest it never showed: a
+/// breaking change for a client written when both were optional, and the
+/// host's own clients alone call it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct InstructionsAcceptParams {
     /// The folder, an absolute path, as `workspace.trust` names one.
@@ -2569,8 +2568,9 @@ pub struct InstructionsShowResult {
     pub digest: String,
     /// Whether that content is accepted, and so followed.
     pub accepted: bool,
-    /// The content as last read; absent when the host kept none, a record, and
-    /// the file no longer holds it.
+    /// The content as last read; absent when the host kept none, as for a
+    /// record written before the host kept what it read, and the file no
+    /// longer holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
     /// The characters the content holds that no person can see or that
@@ -3534,11 +3534,10 @@ mod tests {
     // The two undo methods under their wire names, the listing a read and the
     // undo the person's act on authority; an undo names one target by one key,
     // its lists and flags absent when empty, and with no plan it is a preview;
-    // its answer is a plan or a restore, each by its own key. The four methods
-    // usage readiness adds are declared under their wire names and shaped by
-    // the units that serve them: `daemon.stop` by the fifth (below), the three
-    // about standing answers by the eleventh. The two listings are reads naming
-    // no principal, whose rules or grants being the connection's identified
+    // its answer is a plan or a restore, each by its own key. The three methods
+    // about standing answers and `daemon.stop` are declared under their wire
+    // names, each with its typed shape. The two listings are reads naming no
+    // principal, the rules or grants being the connection's identified
     // principal's; a withdrawal is an act on authority, so only an identified
     // connection sends it. Each list's count left out, a revocation's grants
     // and its reason, and a listing's session are absent when empty.

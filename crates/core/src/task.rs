@@ -1,13 +1,12 @@
-//! Tasks, task state, constraints, and plans (–).
+//! Tasks, task state, constraints, and plans.
 //!
-//! keeps three things
-//! apart:
+//! Three things are kept apart:
 //!
-//! * [`Task`] — the durable responsibility **contract**: what was assigned and
+//! * [`Task`], the durable responsibility **contract**: what was assigned and
 //!   what counts as done;
-//! * [`TaskState`] — mutable **execution progress** against that contract;
-//! * agent working memory — private, volatile cognition, which lives elsewhere
-//!   and may reference but never override either.
+//! * [`TaskState`], mutable **execution progress** against that contract;
+//! * agent working memory, private and volatile cognition, which lives
+//!   elsewhere and may reference but never override either.
 //!
 //! The split follows the lifetimes. A contract changes rarely, deliberately, and
 //! with authority behind it; execution state changes constantly and
@@ -54,7 +53,7 @@ pub struct Task {
     /// How completion is judged.
     pub success_criteria: Vec<String>,
     /// Contractual restrictions present at assignment or amendment, each
-    /// with where it came.
+    /// with where it came from.
     ///
     /// Distinct from [`TaskConstraint`], which is discovered at runtime: a
     /// capability denial adds a constraint, it does not rewrite the contract.
@@ -84,14 +83,15 @@ pub struct Task {
     /// When the contract was last amended.
     pub amended_at: Option<Timestamp>,
     /// The task this one continues: a lost child's, which its parent
-    /// restarted as this one. Absent on every task that continues none, and on every
-    /// one written.
+    /// restarted as this one. Absent on every task that continues none, and on
+    /// every one written before this field existed.
     #[serde(default)]
     pub continues_task_id: Option<TaskId>,
     /// The task this one was forked from: the parent session's root task,
     /// whose contract a fork copies with a new identity. Not
     /// [`Self::continues_task_id`], which a restart's chain counts along.
-    /// Absent on every task no fork made, and on every one written.
+    /// Absent on every task no fork made, and on every one written before this
+    /// field existed.
     #[serde(default)]
     pub forked_from_task_id: Option<TaskId>,
 }
@@ -122,7 +122,7 @@ pub struct ContextSpec {
     /// The declarative skills the delegation hands the child, by name, each
     /// one its parent may use, activated in the child from its first call. At
     /// most [`MAX_HANDED_SKILLS`]. Absent from a spec that hands none, and from
-    /// every one written.
+    /// every one written before skills could be handed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     /// The MCP tools and executable skill exports the delegation hands the
@@ -130,7 +130,7 @@ pub struct ContextSpec {
     /// `skill.<skill>.<export>`), each one its parent may use, offered to
     /// the child as if selected. At most the harness policy's
     /// `max_selected_tools`. Absent from a spec that hands none, and from every
-    /// one written.
+    /// one written before tools could be handed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
 }
@@ -311,9 +311,10 @@ impl Task {
     /// Whether `other` differs from this task in a way that requires a contract
     /// amendment rather than an ordinary update.
     ///
-    /// Domain model: a material change to the objective, deliverable, or
-    /// success criteria increments `contract_version` and stamps `amended_at`.
-    /// A model-produced task-state proposal cannot perform one.
+    /// A material change to the objective, deliverable, success criteria or
+    /// contractual constraints, their words or their origins, increments
+    /// `contract_version` and stamps `amended_at`. A model-produced task-state
+    /// proposal cannot perform one.
     #[must_use]
     pub fn is_contract_change(&self, other: &Self) -> bool {
         self.objective != other.objective
@@ -334,18 +335,19 @@ impl Task {
     }
 }
 
-/// One term of a task's contract: its words, and where they came.
+/// One term of a task's contract: its words, and where they came from.
 ///
 /// The origin is set by the host when it writes the term, from the act that
 /// wrote it, and never read back from the words: no tool, SDK method or
 /// delegation writes a contract term, so nothing the agent writes reaches
-/// the person's standing. A term with no origin, as every term written
-/// that migration 0040 could not attribute, stands where every term stood
-/// before, at `ACTIVE_TASK_STATE`: it fails closed.
+/// the person's standing. A term with no origin, such as one written before
+/// origins were recorded that migration 0040 could not attribute, stands
+/// where every term stood until then, at `ACTIVE_TASK_STATE`: it fails
+/// closed.
 ///
 /// Serialized as an object, `text` and `origin` when known. A bare string,
-/// as every task, checkpoint artifact and evaluation copy written, reads as a
-/// term with no origin.
+/// the form every task, checkpoint artifact and evaluation copy written
+/// before origins were recorded holds, reads as a term with no origin.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ContractConstraint {
@@ -366,7 +368,8 @@ impl ContractConstraint {
         }
     }
 
-    /// A term whose origin is not known, standing where every term stood.
+    /// A term whose origin is not known, standing where every term stood
+    /// before origins were recorded.
     #[must_use]
     pub fn unattributed(text: impl Into<String>) -> Self {
         Self {
@@ -397,8 +400,8 @@ impl ContractConstraint {
 }
 
 /// A term written without an origin: its words alone, standing where every
-/// term stood. A writer that knows where a term came from uses
-/// [`ContractConstraint::new`].
+/// term stood before origins were recorded. A writer that knows where a term
+/// came from uses [`ContractConstraint::new`].
 impl From<&str> for ContractConstraint {
     fn from(text: &str) -> Self {
         Self::unattributed(text)
@@ -414,8 +417,8 @@ impl From<String> for ContractConstraint {
 
 impl<'de> Deserialize<'de> for ContractConstraint {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        /// The two forms a stored term takes: an object, a bare string before
-        /// it.
+        /// The two forms a stored term takes: an object, or a bare string as
+        /// one written before origins were recorded holds.
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Stored {
@@ -433,7 +436,7 @@ impl<'de> Deserialize<'de> for ContractConstraint {
     }
 }
 
-/// Where a contract term came. Constraint origins, a closed list.
+/// Where a contract term came from. Closed.
 ///
 /// Decided by provenance, never by a term's words: the host sets it at the
 /// act that wrote the term.
@@ -475,9 +478,7 @@ impl ConstraintOrigin {
     }
 }
 
-/// Lifecycle of a task's execution.
-///
-/// this list is closed.
+/// Lifecycle of a task's execution. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -546,8 +547,9 @@ pub struct TaskState {
 
     /// The plan currently in force, by identity rather than embedded.
     ///
-    /// Domain model [`TaskPlan`] a standalone versioned object; a second
-    /// independently shaped plan here is exactly the drift exists to prevent.
+    /// [`TaskPlan`] is a standalone versioned object with one home; a second,
+    /// independently shaped plan here is exactly the drift that one home
+    /// prevents.
     pub current_plan_ref: Option<TaskPlanRef>,
     /// Runtime constraints currently binding.
     pub active_constraint_ids: Vec<TaskConstraintId>,
@@ -645,9 +647,9 @@ impl TaskState {
 
 /// One mutable coordination field of a [`TaskState`].
 ///
-/// this list is closed. The design routes every execution-state change through
-/// one event, `task.state.updated`, so the payload has to say *what* changed;
-/// this is the vocabulary it says it in.
+/// Closed. Every execution-state change goes through one event,
+/// `task.state.updated`, so the payload has to say *what* changed; this is the
+/// vocabulary it says it in.
 ///
 /// No contract-owned field appears here, and none can: [`TaskState`] does not
 /// have one to name.
@@ -946,7 +948,8 @@ mod tests {
 
     // A delegation hands skills and tools by name, each spelled as the record
     // allows, at most eight skills and the policy's tools, each once; and a
-    // spec written reads back handing none, written back without either list.
+    // spec written before either could be handed reads back handing none, and
+    // is written back without either list.
     #[test]
     fn a_handed_skill_or_tool_is_named_as_the_record_allows_and_bounded() {
         let older: ContextSpec = serde_json::from_str(r#"{"files":["a"]}"#).unwrap();
@@ -1033,8 +1036,8 @@ mod tests {
 
     #[test]
     fn a_context_spec_written_before_inputs_existed_still_decodes() {
-        // `tasks.context_spec` rows have no `inputs` or `sibling_reasoning`;
-        // they read as handing nothing on.
+        // `tasks.context_spec` rows written before inputs existed have no
+        // `inputs` or `sibling_reasoning`; they read as handing nothing on.
         let spec: ContextSpec = serde_json::from_str(r#"{"files":["src/lib.rs"]}"#).unwrap();
         assert!(spec.inputs.is_empty());
         assert_eq!(spec.sibling_reasoning, SiblingReasoning::Summary);
@@ -1047,7 +1050,6 @@ mod tests {
 
     #[test]
     fn an_input_is_a_kind_and_an_identity_and_counts_as_an_offer() {
-        // Each input is a kind and an identity.
         let changeset = ChangeSetId::generate();
         let result = AgentResultId::generate();
         let spec = ContextSpec {
@@ -1109,10 +1111,10 @@ mod tests {
         assert!(object.contains_key("contract_version"));
     }
 
-    // A term written is a bare string, read as its words with no origin,
-    // standing where every term stood before; a term is written as an object,
-    // its origin only when known; and the origins are a closed list, an unknown
-    // one refused rather than read as none.
+    // A term written before origins were recorded is a bare string, read as
+    // its words with no origin, standing where every term then stood; a term
+    // is now written as an object, its origin only when known; and the origins
+    // are a closed list, an unknown one refused rather than read as none.
     #[test]
     fn a_bare_string_term_reads_as_its_words_with_no_origin_and_fails_closed() {
         let older: Vec<ContractConstraint> =
@@ -1332,10 +1334,9 @@ mod tests {
 
     #[test]
     fn the_field_vocabulary_covers_every_mutable_field() {
-        // this list is closed, and it has to track TaskState:
-        // a field nothing can name is a change no event can report.
-        // Every optional field set, so a field skipped when absent is still
-        // seen here.
+        // The list is closed, and it has to track TaskState: a field nothing
+        // can name is a change no event can report. Every optional field is
+        // set, so a field skipped when absent is still seen here.
         let mut state = TaskState::initial(TaskId::generate(), Timestamp::UNIX_EPOCH);
         state.deliverable_ref = Some(ArtifactId::generate());
         let json = serde_json::to_value(state).unwrap();

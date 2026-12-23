@@ -27,8 +27,7 @@
 //! own calls follow the user message as the API's `tool_use` and
 //! `tool_result` pairs, with thinking on as off: the API takes an answer's
 //! calls without its thinking. A server that refused such pairs with thinking
-//! on is sent each result headed by its call in the user message instead
-//! (there).
+//! on is sent each result headed by its call in the user message instead.
 //!
 //! # Thinking carried through a turn
 //!
@@ -45,13 +44,13 @@
 //! change it. So a state is bound to a digest of its request's prefix
 //! (`Prefix`), and an answer's thinking is sent only where what precedes
 //! its calls is the same, never for an answer before one whose thinking is
-//! stale, which leaves the rest valid (there). For a change the digest does not
+//! stale, which leaves the rest valid. For a change the digest does not
 //! see, a request carrying thinking asks, under the beta
 //! [`THINKING_BINDING_BETA`], that a block whose prefix changed be dropped
 //! rather than refused; what the provider dropped, its `input_transformations`,
 //! is the result's [`ReasoningCarried`]. A server that refuses a call for its
 //! thinking or its pairs is sent it again without either, and once that is
-//! answered the adapter sends neither again (there).
+//! answered the adapter sends neither again.
 //!
 //! # Images
 //!
@@ -131,14 +130,14 @@ pub const API_VERSION: &str = "2023-06-01";
 ///
 /// **Provisional**: a beta, read 2026-11-26 from Anthropic's documentation
 /// of preserved thinking. A server that refuses it refuses the call, which
-/// is then sent again without the thinking it carried and any after it
-/// (there), so a beta that changes or ends costs a turn its carried thinking,
+/// is then sent again without the thinking it carried and any after it,
+/// so a beta that changes or ends costs a turn its carried thinking,
 /// never a call.
 pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
 /// What a request carrying thinking asks of a block whose prefix changed:
 /// that it be dropped, and every block after it, and the call answered,
-/// rather than the call refused (there).
+/// rather than the call refused.
 const DROP_BLOCK: &str = "drop_block";
 
 /// What the refusal of thinking turned off as `disabled` says where its
@@ -487,7 +486,7 @@ impl AnthropicAdapter {
 
     /// Where a call refused for `disabled` was answered sent again with
     /// `between_tools`, that is how its server turns thinking off, and every
-    /// later call turns it off so (there).
+    /// later call turns it off so.
     fn turned_off_between_tools<T>(&self, answered: &Result<T, ProviderError>) {
         if answered.is_ok() {
             self.off_between_tools.store(true, Ordering::Relaxed);
@@ -509,7 +508,7 @@ impl AnthropicAdapter {
     /// or, to be measured, left empty, and its pairs and thinking as its
     /// server takes them: `stateful` unless the server refused them once,
     /// or the call is sent again without them, and thinking turned off as `off`
-    /// says (there). A request it cannot render is never sent.
+    /// says. A request it cannot render is never sent.
     fn render_with(
         &self,
         request: &InferenceRequest,
@@ -535,7 +534,7 @@ impl AnthropicAdapter {
         // without its thinking, as Anthropic's own recovery from a refused
         // block strips every one and keeps the calls. A server that refused
         // them so is sent each result headed by its call in the user message
-        // instead (there).
+        // instead.
         let thinks = request.reasoning != ReasoningIntensity::Off;
         let pairing = if thinks && !stateful {
             Pairing::Text
@@ -556,7 +555,7 @@ impl AnthropicAdapter {
             .min(constraints.output_limit);
         let system = system.join("\n\n");
         // What a block's signature binds, as the API reads it: the system
-        // prompt, the tools and every message before it (there).
+        // prompt, the tools and every message before it.
         let mut prefix = Prefix::new(&system, &tools);
 
         // An image is a content block of the user message after the text
@@ -731,8 +730,8 @@ impl AnthropicAdapter {
         // `OFF` is the effort of its name with adaptive thinking, which a model
         // reasons under only where it is asked for. `OFF` is thinking turned
         // off for a model that reasons unless told not to, as `disabled`, or as
-        // `between_tools` where its server refused `disabled` naming that
-        // (there), with no effort, so the model's own default, and no other
+        // `between_tools` where its server refused `disabled` naming that,
+        // with no effort, so the model's own default, and no other
         // field, which `between_tools` refuses. A model that always reasons
         // refuses both, and the probe then records `OFF` absent; to a request
         // that says nothing of reasoning it sends no setting, so a probe's
@@ -766,7 +765,7 @@ impl AnthropicAdapter {
                 let mut thinking = json!({ "type": "adaptive" });
                 // A carried block whose prefix changed in a way the host did
                 // not see is dropped, with every block after it, rather than
-                // the call refused (there).
+                // the call refused.
                 if carried > 0 {
                     thinking["block_binding"] = json!({ "prefix_mismatch_behavior": DROP_BLOCK });
                 }

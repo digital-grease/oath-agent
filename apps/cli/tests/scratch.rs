@@ -67,8 +67,9 @@ pub(crate) fn oath_command() -> std::process::Command {
     }
     command.env(oath_runtime::disk::AMPLE_FOR_TESTS_VARIABLE, "1");
     command.env(oath_runtime::IN_PROCESS_FOR_TESTS_VARIABLE, "1");
-    // A session is recorded with no deployment declared; a test of the refusal
-    // removes it.
+    // A session is recorded with no deployment declared, so a test that is not
+    // about a first run needs no `models.toml`; a test of the refusal removes
+    // it.
     command.env(
         oath_runtime::first_run::UNCONFIGURED_FOR_TESTS_VARIABLE,
         "1",

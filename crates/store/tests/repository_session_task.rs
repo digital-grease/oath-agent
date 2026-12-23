@@ -1308,9 +1308,9 @@ fn a_task_contract_round_trips_every_field() {
     );
 }
 
-// A task stored s terms as bare strings; each reads back as the same words with
-// no origin, standing where every term stood before, and a term is written back
-// as an object, its origin only when known.
+// A task stored before terms kept their origin holds them as bare strings; each
+// reads back as the same words with no origin, standing where every term stood
+// before, and a term is written back as an object, its origin only when known.
 #[test]
 fn a_term_stored_as_a_bare_string_reads_back_as_its_words_with_no_origin() {
     let h = Harness::new();

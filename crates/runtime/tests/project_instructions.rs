@@ -847,8 +847,8 @@ async fn a_patch_refused_before_it_started_holds_nothing_back() {
 
 // What could have written a file is judged from that file's own last
 // acceptance: another file accepted since never clears it. A patch counts only
-// for the file its mark names, so, first read after a patch of `AGENTS.md`, is
-// accepted by the host after the patch, and `AGENTS.md` stays held back.
+// for the file its mark names, so `docs/AGENTS.md`, first read after a patch of
+// `AGENTS.md`, is accepted by the host, and `AGENTS.md` stays held back.
 #[tokio::test]
 async fn another_files_acceptance_never_clears_what_could_have_written_this_one() {
     let lab = Lab::new();

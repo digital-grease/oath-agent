@@ -908,8 +908,7 @@ async fn a_turn_answered_while_no_daemon_ran_is_resumed_when_one_starts() {
     // Answered by another process while no daemon serves: the daemon is
     // stopped before the answer and the next starts after it. (Answering
     // while a daemon served let that daemon resume the turn itself, on a
-    // script with nothing left in it, which is what made this test flaky;
-    // found.)
+    // script with nothing left in it, which is what made this test flaky.)
     let resolve = || {
         ApprovalDesk::new(
             Arc::clone(&store.db),

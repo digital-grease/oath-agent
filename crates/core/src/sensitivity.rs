@@ -30,8 +30,7 @@ pub enum Sensitivity {
 impl Sensitivity {
     /// The stricter of two classifications.
     ///
-    /// Derived records must never be *less* sensitive than their source
-    /// (artifact store).
+    /// Derived records must never be *less* sensitive than their source.
     #[must_use]
     pub fn inherit(self, other: Self) -> Self {
         self.max(other)

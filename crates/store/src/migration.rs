@@ -232,8 +232,9 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0033_session_lifecycle.sql"),
         rebuilds_tables: false,
     },
-    // Numbered 0034 because it was built first, though `sandbox_completion`
-    // had planned to take that number. Both are unreleased.
+    // Numbered 0034 because it was built before `sandbox_completion`, which
+    // had planned to take that number and was renumbered before either was
+    // released.
     Migration {
         version: 34,
         name: "python_sdk_and_kernel",
@@ -256,7 +257,7 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0036_stand_in_injection.sql"),
         rebuilds_tables: false,
     },
-    // Packages a person adds for a folder's kernels 0036.
+    // Packages a person adds for a folder's kernels.
     Migration {
         version: 37,
         name: "kernel_environments",

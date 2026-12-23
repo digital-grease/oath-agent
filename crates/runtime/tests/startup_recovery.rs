@@ -774,7 +774,8 @@ fn a_patch_its_host_stopped_is_settled_by_what_its_files_hold() {
             target: None,
         }]),
     );
-    // A mark written had no files: nothing to compare.
+    // A mark written before marks named their files has none: nothing to
+    // compare.
     let (unmarked, _) = lab.call(
         &session,
         turn,

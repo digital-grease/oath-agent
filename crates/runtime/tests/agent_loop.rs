@@ -2500,8 +2500,8 @@ fn an_ambiguous_effect_is_recorded_unknown_and_left_for_recovery() {
         );
     }
 
-    // A timeout is ambiguous, not a definite failure, so by an event of its
-    // own.
+    // A timeout is ambiguous, not a definite failure, so it is recorded by an
+    // event of its own.
     assert!(
         !events
             .iter()

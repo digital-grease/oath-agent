@@ -334,7 +334,7 @@ fn an_integration_first_listed_with_no_tools_holds_back_what_it_lists_later() {
 fn the_first_listing_after_the_upgrade_is_accepted_as_it_stands() {
     let lab = lab();
     let github = integration(&lab, "github", config(&["a"], &[]));
-    // Recorded as a build: no digest.
+    // Recorded as a build that kept no digests recorded it.
     let mut built = catalog::build(
         &extension::get_integration(&lab.db.reader().unwrap(), github.id)
             .unwrap()

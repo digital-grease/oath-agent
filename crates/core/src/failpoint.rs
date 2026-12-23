@@ -349,7 +349,7 @@ pub const POINTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Every action a point can take, lists them: the four `OATH_FAILPOINT` sets, and `call`,
+/// Every action a point can take: the four `OATH_FAILPOINT` sets, and `call`,
 /// which only a test in its own process arms (`call_at`, compiled under `fault-injection`).
 pub const ACTIONS: &[&str] = &["abort", "error", "full", "readonly", "call"];
 

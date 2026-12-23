@@ -56,8 +56,8 @@ pub enum KernelEndReason {
     /// next execution restores it.
     Idle,
     /// The host's bound on live kernels was reached, and it was the least
-    /// recently used one that could be ended, saved and ended for another
-    /// session's execution.
+    /// recently used one that could be ended, so it was saved and ended for
+    /// another session's execution.
     Evicted,
 }
 
@@ -548,8 +548,8 @@ mod tests {
     }
 
     // A kernel ended for idleness and one ended for the host's bound are two
-    // reasons of their own, spelled spells them, and either ends a kernel as
-    // every reason does.
+    // reasons of their own, each with its own spelling, and either ends a
+    // kernel as every reason does.
     #[test]
     fn idleness_and_the_hosts_bound_are_end_reasons_of_their_own() {
         for (reason, spelled) in [

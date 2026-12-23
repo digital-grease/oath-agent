@@ -245,9 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn every_class_the_memo_names_is_refused_in_both_families() {
-        // Loopback, unspecified, link-local and the metadata endpoints,
-        // private, multicast, broadcast and reserved.
+    fn every_refused_class_is_refused_in_both_families() {
         for (address, expected) in [
             ("127.0.0.1", RefusedClass::Loopback),
             ("127.255.255.254", RefusedClass::Loopback),
@@ -293,8 +291,8 @@ mod tests {
 
     #[test]
     fn an_ipv4_address_carried_in_ipv6_is_judged_as_itself() {
-        // "and their IPv4-mapped forms". NAT64's well-known prefix and 6to4
-        // carry an IPv4 address the same way.
+        // An IPv4 address in its IPv4-mapped form is judged as itself. NAT64's
+        // well-known prefix and 6to4 carry an IPv4 address the same way.
         for refused_form in [
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",

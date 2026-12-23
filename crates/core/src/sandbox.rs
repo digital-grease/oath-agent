@@ -1,13 +1,13 @@
 //! The OS confinement a registered process runs inside.
 //!
-//! The design requires two enforcement planes: the capability broker for typed
+//! Authority is enforced on two planes: the capability broker for typed
 //! operations, and an OS sandbox for arbitrary code. This module is the durable
 //! record of the second one. It says what a sandbox was asked to enforce, so
 //! "what confined this process" is answerable from the store rather than from a
 //! backend's memory.
 //!
-//! Nothing here enforces anything. The backends live in `oath-execution`, which
-//! is where puts them: `core` must not depend on a sandbox backend.
+//! Nothing here enforces anything. The backends live in `oath-execution`, since
+//! `core` must not depend on a sandbox backend.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +18,8 @@ use crate::time::Timestamp;
 
 /// The mechanism that enforced a sandbox.
 ///
-/// This as an open list with one member in this build. Another backend is a new
-/// member, added with the code that enforces it.
+/// An open list with one member in this build. Another backend is a new member,
+/// added with the code that enforces it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -61,9 +61,9 @@ pub enum MountSource {
     PythonRuntime,
     /// An extension's own files, always read-only: a local MCP server's
     /// install directory, an executable skill's package, or an active
-    /// declarative skill's directory; and, each file of a trusted project's
-    /// local server's program as its launch's check digested it, a copy bound
-    /// over the file's place.
+    /// declarative skill's directory; and a copy of each file of a trusted
+    /// project's local server's program, as its launch's check digested it,
+    /// bound over the file's place.
     ExtensionPackage,
     /// An executable skill's environment, always read-only.
     ExtensionEnvironment,
@@ -86,7 +86,7 @@ pub enum MountSource {
     /// directory is not recorded.
     EgressSocket,
     /// The installed `oath` binary, always read-only, for the forwarder it
-    /// starts inside the sandbox, at a place of its own, for the step that
+    /// starts inside the sandbox and, at a place of its own, for the step that
     /// applies Landlock's restriction on named sockets before the command.
     /// Symbolic, like the Python runtime.
     HostBinary,
@@ -158,15 +158,14 @@ pub struct SandboxMount {
 
 /// A sandbox's network policy. Closed.
 ///
-/// Raw network is off by default. `GATEWAY` is the member promised the egress
-/// work: the sandbox keeps a network namespace of its own with loopback alone,
-/// and reaches the destinations named, and nothing else, through the host's
-/// egress gateway.
+/// Raw network is off by default. Under `GATEWAY` the sandbox keeps a network
+/// namespace of its own with loopback alone, and reaches the destinations
+/// named, and nothing else, through the host's egress gateway.
 ///
-/// Serialized externally tagged, so `OFF` stays the bare string a spec
-/// recorded, and a gateway policy is `{"GATEWAY":{"destinations":[...]}}`; the
-/// spec digest covers the destinations. As built, no spec names `GATEWAY`: the
-/// gateway is its sixth.
+/// Serialized externally tagged, so `OFF` stays the bare string a spec recorded
+/// before the gateway existed holds, and a gateway policy is
+/// `{"GATEWAY":{"destinations":[...]}}`; the spec digest covers the
+/// destinations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -190,7 +189,7 @@ pub enum NetworkPolicy {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SyscallFilterName {
-    /// The filter describes: the host's own architecture only, and the calls a
+    /// The default filter: the host's own architecture only, and the calls a
     /// sandboxed process has no use for denied.
     Default,
 }
@@ -214,11 +213,10 @@ pub struct SyscallFilter {
 /// The resource limits a sandbox applies.
 ///
 /// The first four are rlimits, applied inside. The last four are the sandbox's
-/// cgroup's, each optional: absent from a spec recorded, whose sandbox had no
+/// cgroup's, each optional: absent from a spec recorded before sandboxes had a
 /// cgroup, and left out of the serialization when absent, so such a spec reads
-/// back with its own digest. As built no spec names them yet, since no cgroup is
-/// made; fills them with the values it applies, so a spec never names a limit
-/// nothing enforced.
+/// back with its own digest. The host fills them with the values it applies, so
+/// a spec never names a limit nothing enforced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ResourceLimits {
@@ -316,25 +314,25 @@ pub struct SandboxSpec {
     /// A spec built in this build names `DEFAULT` at version 1. The
     /// filter's program is built and checked before every launch, and a
     /// spec naming no filter, or one this host cannot build, is refused; the
-    /// program reaches bubblewrap through the trampoline (built), which applies
-    /// it to the command and everything it starts. What was applied to a
-    /// process is its own record's,
-    /// [`crate::process::Process::applied_syscall_filter`]: a spec recorded
-    /// between the filter's record and its delivery names a filter its process
-    /// did not run.
+    /// program reaches bubblewrap through the trampoline, which applies it to
+    /// the command and everything it starts. What was applied to a process is
+    /// its own record's, [`crate::process::Process::applied_syscall_filter`]:
+    /// a spec recorded between the filter's record and its delivery names a
+    /// filter its process did not run.
     ///
-    /// Absent from a spec recorded, whose process ran with no filter. Left out
-    /// of the serialization when absent, so such a spec reads back with none
-    /// and its recorded digest is still the digest of the spec read back.
+    /// Absent from a spec recorded before filters were named, whose process
+    /// ran with no filter. Left out of the serialization when absent, so such a
+    /// spec reads back with none and its recorded digest is still the digest of
+    /// the spec read back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syscall_filter: Option<SyscallFilter>,
     /// The secret references the process was given, in the order requested.
     /// Their variables are not repeated in [`Self::environment`], which names
     /// what the backend sets.
     ///
-    /// Empty for every spec recorded, and for a process that names no
-    /// reference. Left out of the serialization when empty, so such a spec
-    /// reads back with its own digest.
+    /// Empty for every spec recorded before secret references existed, and for
+    /// a process that names no reference. Left out of the serialization when
+    /// empty, so such a spec reads back with its own digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretReference>,
     /// Whether the sandbox's processes are refused a connection to a named
@@ -352,13 +350,14 @@ pub struct SandboxSpec {
     pub landlock: Option<LandlockRestriction>,
     /// The `PATH` entries a person declared for their toolchain, as they
     /// appear inside the sandbox, in the order given: `PATH` is these and
-    /// then the backend's constant (as amended). Each lies inside one of the
-    /// spec's `TOOLCHAIN` mounts; a value of the person's configuration, never
-    /// of the host's environment.
+    /// then the backend's constant. Each lies inside one of the spec's
+    /// `TOOLCHAIN` mounts; a value of the person's configuration, never of the
+    /// host's environment.
     ///
-    /// Empty for every spec recorded and for one whose person declared none,
-    /// whose `PATH` is exactly the constant; left out of the serialization when
-    /// empty, so such a spec reads back with its own digest.
+    /// Empty for every spec recorded before toolchains could be declared and
+    /// for one whose person declared none, whose `PATH` is exactly the
+    /// constant; left out of the serialization when empty, so such a spec reads
+    /// back with its own digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
 }
@@ -453,13 +452,12 @@ pub enum SandboxDenialReason {
 /// What made a path protected, as `workspace.protected_path.attempted`
 /// records it. Closed.
 ///
-/// The fixed kinds and the classified: no path beyond a `.git`, a `.oath`
-/// and a directory git would read as a repository without one, each at any
-/// depth, is protected unless a policy file says so (list is examples of what
-/// policy may guard). And one more, found only afterwards: a directory whose
-/// contents the walk cannot judge, set aside whole. The design adds a fourth
-/// fixed kind, an editor's settings, and the secret class, a path protected
-/// from reading.
+/// The fixed kinds and the classified: no path beyond a `.git`, a `.oath`, a
+/// directory git would read as a repository without one and an editor's
+/// settings, each at any depth, is protected unless a policy file says so.
+/// Beside them, the secret class, a path protected from reading. And one more,
+/// found only afterwards: a directory whose contents the walk cannot judge,
+/// set aside whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -467,8 +465,7 @@ pub enum ProtectedPathKind {
     /// A `.git` at any depth: a directory, a git file or a link. Also a
     /// directory git would read as a repository with no `.git` (a `HEAD` beside
     /// `objects` and `refs`, or beside `commondir`), set aside whole, and the
-    /// root's `HEAD` when a process makes the root one ("the fixed two" is
-    /// recorded there as a conflict).
+    /// root's `HEAD` when a process makes the root one.
     Git,
     /// A `.oath` at any depth: the root's holds its project's policy files,
     /// and a nested one would be read as the policy of a session opened on
@@ -498,7 +495,7 @@ pub enum ProtectedPathKind {
 /// What the host did with a protected path a process created, as
 /// `workspace.protected_path.attempted` records it. Closed.
 ///
-/// Never a deletion: moves it aside and keeps it.
+/// Never a deletion: the host moves it aside and keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -634,10 +631,10 @@ mod tests {
 
     #[test]
     fn a_spec_recorded_before_the_filter_was_named_reads_back_with_its_own_digest() {
-        // A spec recorded has no `syscall_filter`. It reads back with none,
-        // which is what its process ran with, and serializes to the bytes it
-        // was recorded as, so the digest recorded beside it is still its spec's
-        // digest.
+        // A spec recorded before the filter was named has no `syscall_filter`.
+        // It reads back with none, which is what its process ran with, and
+        // serializes to the bytes it was recorded as, so the digest recorded
+        // beside it is still its spec's digest.
         let recorded = concat!(
             r#"{"mounts":[{"target":"/workspace","source":"WORKSPACE","access":"READ_ONLY"}],"#,
             r#""network":"OFF","#,
@@ -676,9 +673,9 @@ mod tests {
 
     #[test]
     fn the_spec_digest_covers_landlock_and_the_mask_mount_sources_absent_before() {
-        // `landlock?` is absent from every spec recorded before, which keeps
-        // its bytes (the test above); named, it and each new mount source are
-        // part of the confinement, spelled spells them.
+        // `landlock` is absent from every spec recorded before it existed,
+        // which keeps its bytes (the test above); named, it and each new mount
+        // source are part of the confinement, in the record's own spelling.
         let base = completed();
         let mut applied = completed();
         applied.landlock = Some(LandlockRestriction::Applied);
@@ -715,8 +712,8 @@ mod tests {
 
     #[test]
     fn a_toolchain_and_the_build_cache_are_symbolic_mounts_the_digest_covers() {
-        // Each is spelled spells it, part of the confinement, and recorded by
-        // its place inside alone, never a host path.
+        // Each is in the record's own spelling, part of the confinement, and
+        // recorded by its place inside alone, never a host path.
         let base = completed();
         for (source, target, spelled) in [
             (MountSource::Toolchain, "/home/agent/.rustup", "TOOLCHAIN"),
@@ -746,7 +743,8 @@ mod tests {
     fn a_toolchains_path_entries_are_recorded_and_a_spec_without_them_keeps_its_bytes() {
         // `PATH` is the person's entries and then the constant, its spec
         // recording the entries; a spec naming none serializes as before, so
-        // one recorded before reads back with its own digest.
+        // one recorded before toolchain entries existed reads back with its
+        // own digest.
         let base = completed();
         let text = String::from_utf8(base.canonical_bytes()).unwrap();
         assert!(!text.contains(r#""path""#), "{text}");

@@ -1,7 +1,7 @@
 //! The agent-message store.
 //!
 //! Owns `agent_messages`: messages between a parent and one of its own
-//! children, between a remote task and the agent that delegated it, keyed by
+//! children, or between a remote task and the agent that delegated it, keyed by
 //! recipient, with their read state. A message is immutable once sent except
 //! for `read_at`, which is set once, when it first enters a context sent to its
 //! recipient's model.

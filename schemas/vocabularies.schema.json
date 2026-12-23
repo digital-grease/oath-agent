@@ -1891,7 +1891,7 @@
       ]
     },
     "ExtensionKind": {
-      "description": "What an extension is (converted). A runtime plugin has a wire value stores\none; the conversion stays fallible, so a class a later build adds is refused\nrather than invented.",
+      "description": "What an extension is (converted). A runtime plugin has a wire value, as the\nhost stores one; the conversion stays fallible, so a class a later build adds is refused\nrather than invented.",
       "oneOf": [
         {
           "description": "A `SKILL.md` and its files.",

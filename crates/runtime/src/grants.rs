@@ -11,11 +11,11 @@
 //! command-line `--allow`), so a session's stored host grants are brought into
 //! line with it as each turn starts: a configured grant not yet stored is
 //! issued, and a stored one no longer configured is revoked. Grants an
-//! approval issued are never touched. A session created gets its grants this way
-//! on its first turn after.
+//! approval issued are never touched. A session created before root grants were
+//! stored gets its grants this way on its next turn.
 //!
 //! The read capabilities, with `memory.propose` and `memory.note`, are
-//! delegable one level down so are every filesystem mutation and `process.exec`,
+//! delegable one level down; so are every filesystem mutation and `process.exec`,
 //! but only over a child's own view, which the derivation itself enforces
 //! (`oath_execution::delegation::VIEW_ONLY`). So are `integration.skill.read`,
 //! `integration.skill.invoke`, `integration.mcp.read` and

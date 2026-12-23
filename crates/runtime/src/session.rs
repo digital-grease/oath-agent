@@ -81,7 +81,7 @@ use crate::config::{ModelSource, RuntimeConfig};
 
 /// The label shown for the principal a host acts for.
 ///
-/// "a principal is not ... a session". A fresh principal per session would make
+/// A principal is not a session. A fresh principal per session would make
 /// the two one-to-one, so a principal could never own anything across sessions
 /// and `session.list --principal` could only ever return one row. There is one
 /// local user behind a `0600` socket, so there is one local principal.
@@ -97,11 +97,11 @@ pub(crate) const LOCAL_PRINCIPAL: &str = "local";
 
 /// The name and version of the profile every root agent runs under.
 ///
-/// One reusable definition, not one per session: makes a profile a "reusable,
+/// One reusable definition, not one per session: a profile is a "reusable,
 /// versioned behavioral definition", immutable once activated, whose changes
-/// create a new version. Minted a fresh row per session, which collided with
+/// create a new version. A fresh row minted per session would collide with
 /// the `(name, version)` uniqueness the schema enforces the moment a second
-/// session was created in one database. The built-in root profile's version.
+/// session is created in one database. The built-in root profile's version.
 pub(crate) const ROOT_PROFILE_VERSION: u32 = 1;
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::tools::ToolCatalog;

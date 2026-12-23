@@ -200,7 +200,7 @@ fn default_bytes() -> Vec<u8> {
 }
 
 #[test]
-fn the_deny_list_is_exactly_the_memos_eleven_classes() {
+fn the_deny_list_is_exactly_eleven_classes() {
     // The list, in its order. A class dropped from it, or one added without,
     // fails here before anything runs.
     let names: Vec<_> = DenyClass::ALL.iter().map(|c| c.name()).collect();
@@ -756,8 +756,9 @@ fn every_derived_spec_names_the_default_filter_and_its_program_builds() {
 #[test]
 fn a_spec_naming_no_filter_or_an_unknown_version_is_refused_before_anything_runs() {
     // A host that cannot give a sandbox its filter runs no process, recorded
-    // RESTRICTION_UNAVAILABLE. A spec read back none, and one naming a later
-    // version has no program here; neither is launched with none instead.
+    // RESTRICTION_UNAVAILABLE. A spec recorded before sandboxes had a filter
+    // names none, and one naming a later version has no program here; neither
+    // is launched with none instead.
     let backend = BubblewrapBackend::locate();
     let layout = SystemLayout::discover();
     let bindings = HostBindings {

@@ -598,7 +598,7 @@ fn a_command_naming_its_own_host_runs_here_and_is_refused_beside_a_daemon() {
 }
 
 // A command that reads, with no daemon serving, reads the store in process and
-// starts none: a listing of sessions, and, of grants and standing answers.
+// starts none: a listing of sessions, and of grants and standing answers.
 #[test]
 fn a_read_with_no_daemon_serving_starts_none() {
     let lab = Lab::new();

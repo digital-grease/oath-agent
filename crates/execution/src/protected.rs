@@ -11,7 +11,7 @@
 //! directory it lies within, matches one. A fourth fixed kind, an editor's
 //! settings ([`EDITOR_CONFIGURATIONS`]), is treated as a classified path is,
 //! whatever the policy files say. Nothing else is protected unless a policy
-//! file says so: list is examples.
+//! file says so.
 //!
 //! # Two planes
 //!
@@ -277,9 +277,9 @@ impl ClassifiedPaths {
     }
 
     /// Whether `relative`, a workspace-relative path, is classified: it or
-    /// a directory it lies within matches a glob, or, is an editor's settings,
-    /// the fourth fixed kind, which is treated as a classified path is whatever
-    /// the policy files say ([`editor_configuration`]).
+    /// a directory it lies within matches a glob, or it is an editor's
+    /// settings, the fourth fixed kind, which is treated as a classified path
+    /// is whatever the policy files say ([`editor_configuration`]).
     #[must_use]
     pub fn classifies(&self, relative: &str) -> bool {
         classified_by(&self.globs(), relative) || editor_configuration(relative).is_some()
@@ -2420,7 +2420,7 @@ const fn found_type(file_type: FileType) -> FoundType {
 }
 
 /// What a launch protected: the paths it binds read-only, what the walk
-/// afterwards judges by, the paths it masks.
+/// afterwards judges by, and the paths it masks.
 #[derive(Debug, Clone)]
 pub struct ProtectedLaunch {
     root: PathBuf,
@@ -2491,8 +2491,8 @@ impl ProtectedLaunch {
 
 /// Walk a workspace at `root` before its sandbox is built, for a process
 /// `context` runs under `protection`, mounted `writable` or read-only: a
-/// writable one's protected paths to bind read-only, either one's secret paths
-/// to mask.
+/// writable one's protected paths to bind read-only, and either one's secret
+/// paths to mask.
 ///
 /// # Errors
 ///

@@ -618,8 +618,8 @@ pub fn accept(
                     tool: name.to_owned(),
                 })?;
             let Some(now) = found.definition_digest.clone() else {
-                // Last listed: there is no digest to have shown, and nothing
-                // held back to accept.
+                // Last listed before the catalog kept digests: there is none
+                // to have shown, and nothing held back to accept.
                 return Ok(Accepted {
                     integration: integration.name,
                     tools: Vec::new(),

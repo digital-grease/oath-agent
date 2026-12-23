@@ -1,7 +1,6 @@
 //! Historical position, context checkpoints and runtime checkpoints.
 //!
-//! A historical position is a
-//! [`LedgerCursor`], never a per-stream sequence.
+//! A historical position is a [`LedgerCursor`], never a per-stream sequence.
 
 use serde::{Deserialize, Serialize};
 
@@ -74,10 +73,9 @@ pub struct RuntimeCheckpoint {
     pub memory_watermark: Option<GlobalSeq>,
     /// How far the child-agent registry had reached.
     pub child_registry_watermark: Option<GlobalSeq>,
-    /// A Python kernel snapshot.
+    /// A Python kernel snapshot, stored as an artifact.
     ///
-    /// An [`ArtifactId`], which keeps intact: losing it costs a rebuild, not
-    /// correctness.
+    /// Losing it costs a rebuild, not correctness.
     pub kernel_snapshot_artifact: Option<ArtifactId>,
     /// The root task's [`TaskState`](crate::task::TaskState) at the cut,
     /// stored whole as an artifact.
@@ -196,8 +194,8 @@ pub struct ContextCheckpoint {
 /// checkpoint covers leaves it nothing of its own to purge.
 ///
 /// Every field defaults when absent, so a body written before a field was
-/// added still reads: expects the body to gain `TaskState`'s hypotheses and
-/// decisions when they are given shapes.
+/// added still reads, and the body can gain `TaskState`'s hypotheses and
+/// decisions once they are given shapes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(default)]
@@ -216,8 +214,8 @@ pub struct CheckpointBody {
     pub files_changed: Vec<String>,
     /// Failed operations in the range.
     pub known_failures: Vec<OperationId>,
-    /// `TaskState.unresolved`, in place "unresolved hypotheses", which places
-    /// in agent working memory.
+    /// `TaskState.unresolved`, in place of unresolved hypotheses, which belong
+    /// to agent working memory rather than to the task.
     pub unresolved: Vec<String>,
     /// Plan steps not completed, and the task's current work.
     pub pending_work: Vec<String>,

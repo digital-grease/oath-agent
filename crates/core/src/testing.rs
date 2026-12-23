@@ -1,6 +1,6 @@
 //! Deterministic construction helpers for tests.
 //!
-//! The design requires deterministic testing, depends on being able to replay an
+//! Tests must be deterministic, and replaying one depends on reproducing an
 //! identical sequence. Every identifier and timestamp a test needs must
 //! therefore be reproducible.
 //!

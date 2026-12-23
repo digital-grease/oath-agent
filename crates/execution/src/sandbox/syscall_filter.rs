@@ -1,4 +1,4 @@
-//! The sandbox's syscall filter: its program, and its delivery (D).
+//! The sandbox's syscall filter: its program, and its delivery.
 //!
 //! # What is built
 //!
@@ -7,7 +7,7 @@
 //! kernel's `struct sock_filter` array is made of: what bubblewrap's
 //! `--seccomp FD` reads from a descriptor.
 //!
-//! **Its delivery** is D, with no `unsafe` code of this crate's own. The host
+//! **Its delivery** takes no `unsafe` code of this crate's own. The host
 //! writes the program once into a memfd made close-on-exec and sealed against
 //! every write, shrink and grow ([`SealedFilter`]), so the bytes bubblewrap
 //! reads are provably those the host built, and no process the host starts
@@ -17,9 +17,9 @@
 //! shell script the backend runs in place of bubblewrap, which checks it is
 //! there and becomes bubblewrap; bubblewrap, given `--seccomp 3`, applies it to
 //! the command once the sandbox is built, and every descendant inherits it. The
-//! trampoline opened it through `/proc/<host pid>/fd/<n>` itself; a host made
-//! non-dumpable, so a crash hands nothing to the coredump service, closes that
-//! to its own children, so the host maps it instead. A trampoline without it
+//! trampoline does not open it through `/proc/<host pid>/fd/<n>` itself: a host
+//! made non-dumpable, so a crash hands nothing to the coredump service, closes
+//! that to its own children, so the host maps it instead. A trampoline without it
 //! ends before bubblewrap runs, which the preflight reports as a refusal.
 //! [`program_for_launch`] builds the program a spec names before every launch,
 //! and refuses a spec naming no filter or one this host cannot build.
@@ -401,7 +401,8 @@ const ALLOWED_SOCKETPAIR_FAMILIES: &[u64] = &[libc::AF_UNIX as u64];
 /// Why a filter's program could not be built.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FilterUnavailable {
-    /// The spec names no filter, as one recorded does.
+    /// The spec names no filter, as one recorded before sandboxes had filters
+    /// does.
     #[error("the spec names no syscall filter")]
     NotNamed,
     /// The spec names a version this build has no program for.

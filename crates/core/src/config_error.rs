@@ -49,12 +49,10 @@ pub const MAX_KEY_CHARS: usize = 64;
 /// middle, its file's name kept whole ([`crate::text::shorten_path`]);
 /// [`ConfigError::path`] keeps it whole.
 ///
-/// **Provisional**, bound on a policy file's path: for the absolute path, which
-/// every file of the system's and the person's own directories is shown as
-/// whole; a project's deep folder is shortened as it was, so a repository's
-/// file still cannot fill a terminal with its path. The two rules meet so: the
-/// whole path for the system's and the person's own files, and the bound where
-/// a repository chose the path.
+/// **Provisional**. A file of the system's or the person's own directories
+/// is shown by its whole absolute path, since the person chose it; a
+/// project's deep folder is shortened, since a repository chose it, so a
+/// repository's file cannot fill a terminal with its path.
 pub const MAX_SHOWN_PATH_CHARS: usize = 80;
 
 /// The longest reason a refusal gives, in characters, past which it is cut.
@@ -63,8 +61,9 @@ pub const MAX_SHOWN_PATH_CHARS: usize = 80;
 /// the TOML parser says to the same.
 pub const MAX_MESSAGE_CHARS: usize = 400;
 
-/// Which configuration a file belongs: the system's (`/etc/oath`), the person's
-/// (`$XDG_CONFIG_HOME/oath`) or a project's (`.oath/` in a folder). Closed.
+/// Which configuration a file belongs to: the system's (`/etc/oath`), the
+/// person's (`$XDG_CONFIG_HOME/oath`) or a project's (`.oath/` in a folder).
+/// Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -1001,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn the_closed_lists_spell_as_the_memo_does() {
+    fn the_closed_lists_are_spelled_as_listed_here() {
         let kinds: Vec<&str> = ConfigErrorKind::ALL.iter().map(|k| k.as_str()).collect();
         assert_eq!(
             kinds,

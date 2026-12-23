@@ -1183,7 +1183,7 @@ mod tests {
     // that reads, or acts beside the work, uses one that serves; the rest never
     // route.
     #[test]
-    fn each_command_reaches_the_host_the_memo_gives_it() {
+    fn each_command_reaches_the_host_its_work_needs() {
         let session = oath_core::ids::SessionId::generate().to_string();
         let approval = oath_core::ids::ApprovalRequestId::generate().to_string();
         for (arguments, reach) in [

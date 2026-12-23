@@ -712,8 +712,8 @@ mod tests {
     // The person's terms and refusals are compiled in their own fragment at
     // `USER_CONSTRAINT` and nowhere else; the contract keeps the terms the
     // person did not set and the recorded-constraint fragment a policy's
-    // refusals, both at `ACTIVE_TASK_STATE` as before; and a term written, with
-    // no origin, stays in the contract.
+    // refusals, both at `ACTIVE_TASK_STATE`; and a term written before terms
+    // recorded their origin, with no origin, stays in the contract.
     #[test]
     fn the_persons_constraints_leave_the_contract_and_the_rest_stay_at_task_state() {
         use oath_core::authority::EvidenceAuthority;

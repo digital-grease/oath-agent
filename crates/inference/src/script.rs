@@ -1,13 +1,12 @@
 //! A serialized form for [`ScriptedModel`](crate::scripted::ScriptedModel).
 //!
-//! The design requires a provider-neutral scripted model for deterministic
-//! agent-loop testing. A Rust test builds one in code; anything outside the test
-//! binary — the CLI driving the vertical slice, an evaluation fixture — needs
-//! the same script as data.
+//! The scripted model is what makes agent-loop tests deterministic, whatever the
+//! provider. A Rust test builds one in code; anything outside the test binary,
+//! the CLI driven by hand or an evaluation fixture, needs the same script as
+//! data.
 //!
-//! **This is a development affordance, not a product surface.** No document in
-//! the design suite specifies a script file, so nothing here is a public
-//! contract: it is a fixture format, for the tests and for a person exercising
+//! **This is a development affordance, not a product surface.** Nothing here is
+//! a public contract: it is a fixture format, for the tests and for a person exercising
 //! the loop without a live provider.
 
 use oath_core::inference::FinishReason;

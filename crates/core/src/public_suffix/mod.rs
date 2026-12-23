@@ -281,8 +281,7 @@ mod tests {
         );
     }
 
-    // The list's algorithm, as the brief for: case-insensitive, and a trailing
-    // dot handled.
+    // The list's algorithm: case-insensitive, and a trailing dot handled.
     #[test]
     fn a_name_is_judged_in_any_case_and_with_its_trailing_dot() {
         for name in ["CO.UK", "Github.IO", "co.uk.", "GITHUB.IO."] {

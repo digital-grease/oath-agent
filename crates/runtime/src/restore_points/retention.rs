@@ -5,9 +5,9 @@
 //! on the close's own thread once its locks are let go, and a restore's,
 //! once the restore lets the folder's locks go; after a session's
 //! deletion, so a deletion's full purge leaves no copy of a folder no other
-//! session's restore point needs; and at a host's start, in step 12, over every
-//! folder the restore store holds anything of, after which the store's orphans
-//! are removed. Each pass is one folder's, under its locks, so no scan of it is
+//! session's restore point needs; and at a host's start, in recovery's step 12
+//! ([`crate::recovery`]), over every folder the restore store holds anything
+//! of, after which the store's orphans are removed. Each pass is one folder's, under its locks, so no scan of it is
 //! half recorded meanwhile, and removes at most
 //! [`oath_store::restore::PASS_BLOBS`] blobs, the rest left to the next: a
 //! turn's end waits for its span's close and then for that one pass, which

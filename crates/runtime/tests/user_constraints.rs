@@ -567,9 +567,9 @@ async fn nothing_the_agent_writes_reaches_the_persons_standing() {
     }
 }
 
-// A term written, a bare string with no origin migration 0040 could give it, is
-// rendered as before: in the contract at `ACTIVE_TASK_STATE`, and no fragment
-// at the person's standing holds it.
+// A term written before terms kept their origin, a bare string migration 0040
+// could give none, is rendered as it was then: in the contract at
+// `ACTIVE_TASK_STATE`, and no fragment at the person's standing holds it.
 #[tokio::test]
 async fn a_term_from_before_the_milestone_is_rendered_as_before() {
     let lab = Lab::new();

@@ -2,10 +2,10 @@
 //!
 //! # What this is not
 //!
-//! It is not workspace isolation, and it is not a sandbox. The design views and
+//! It is not workspace isolation, and it is not a sandbox. Workspace views and
 //! [`oath_core::workspace::WorkspaceChangeSet`] publishing are
-//! [`crate::isolation`]'s, and the OS enforcement plane is [`crate::sandbox`]'s
-//! (two planes and this is neither).
+//! [`crate::isolation`]'s, and the OS enforcement plane is [`crate::sandbox`]'s:
+//! two planes, and this is neither.
 //!
 //! It is the containment rule for whichever directory a capability is given,
 //! a root or a view: a path that resolves outside it does not resolve at all.
@@ -14,11 +14,11 @@
 //!
 //! Textual `..` stripping is not containment. A symlink inside the workspace
 //! pointing at `/etc` is a path that looks contained and is not, and the only
-//! way to tell is to ask the filesystem what the path actually names. That
-//! asking was `canonicalize` and a prefix comparison on the real path, and
-//! every tool then opened the path again by its name, which a process writing
-//! the same folder could swap for a link in between. Since then a path is
-//! resolved by walking it from the root's handle one component at a time,
+//! way to tell is to ask the filesystem what the path actually names. Asking
+//! with `canonicalize` and a prefix comparison on the real path is not enough
+//! either when every tool then opens the path again by its name, which a
+//! process writing the same folder could swap for a link in between. So a path
+//! is resolved by walking it from the root's handle one component at a time,
 //! following a link the host reads itself and keeping it only while it stays
 //! inside the root ([`crate::isolation`]'s handle resolver), and the file tools
 //! act through the handles that walk held. [`WorkspaceRoot::resolve`] answers

@@ -23,17 +23,17 @@
 //!
 //! [`kernels`] holds each session's kernel: started at its first `python.execute`, restored from the session's latest
 //! save, saved after every execution and at shutdown, replaced when the workspace view its session's grants give
-//! changes or its folder's packages do, and recorded at each step it restarts one when its person asks, clean or not,
-//! and a restore validates the handles a save names. [`turn`] runs an execution in it, and journals each host call
-//! the code makes as an operation of its own, decided by the same capability a direct tool uses. [`python`]
+//! changes or its folder's packages do, and recorded at each step; it restarts one when its person asks, clean or
+//! not, and a restore validates the handles a save names. [`turn`] runs an execution in it, and journals each host
+//! call the code makes as an operation of its own, decided by the same capability a direct tool uses. [`python`]
 //! provisions the managed runtime. [`sdk`] is the host's side of the SDK: the closed table of `(service, method)` to
 //! the direct tool each method is, the one method with no tool, a method's call on the model's path and its typed
 //! value, the bound on proposals from code and what a join from code read, and the evidence authority an execution's
 //! result carries; [`waits`] holds a call from code inside its execution for its person's answer, its children, a
-//! process or, its person's sign-in. What an execution displays is kept by `displays`: each representation a
-//! `DISPLAY` artifact, each display recorded as `kernel.display.produced` as it arrives, and a line per display in
-//! the execution's observation. An image of the session that `artifact.view` reads is shown to the model once, beside
-//! its result, in the call after the view, and withheld where no route takes one ([`observation`]); one classed
+//! process or its person's sign-in. What an execution displays is kept by `displays`: each representation a `DISPLAY`
+//! artifact, each display recorded as `kernel.display.produced` as it arrives, and a line per display in the
+//! execution's observation. An image of the session that `artifact.view` reads is shown to the model once, beside its
+//! result, in the call after the view, and withheld where no route takes one ([`observation`]); one classed
 //! `SENSITIVE` or `SECRET_ADJACENT` is shown only where the route keeps it on the host, its call asks routing for
 //! such a route, and where none that takes an image can be had it is withheld, saying why. [`kernel_environments`]
 //! records the packages a person adds for a folder, mounted into each of its kernels.
@@ -66,11 +66,11 @@
 //!
 //! [`observation`] turns a tool's recorded result into a fragment in any later compilation, at four fidelities, kept
 //! as a pointer once a file it was read from has changed; [`checkpoint`] assembles what compaction leaves in place of
-//! the history that leaves the transcript tail, from records and never by a model reads the person's words it covers
-//! from the ledger for the fragment that keeps them whole within a budget at P2, its own request list a pointer to
-//! it. [`history_tools`] lets the agent page its own session's history back in under `history.read`, and [`inspect`]
-//! is what a person reads to learn why a context held what it did, and to list and read their memory: the reads
-//! behind `context.inspect`, `memory.inspect` and `agent.inspect`.
+//! the history that leaves the transcript tail, from records and never by a model, and reads the person's words it
+//! covers from the ledger for the fragment that keeps them whole within a budget at P2, its own request list a
+//! pointer to it. [`history_tools`] lets the agent page its own session's history back in under `history.read`, and
+//! [`inspect`] is what a person reads to learn why a context held what it did, and to list and read their memory: the
+//! reads behind `context.inspect`, `memory.inspect` and `agent.inspect`.
 //!
 //! # Child agents
 //!
@@ -90,7 +90,8 @@
 //! compiled into context and its directory mounted in the agent's processes, an MCP tool's call authorized by its
 //! classification, and a person's list, enable and disable. [`gateway`] reaches each integration's server, starting a
 //! local one in a sandbox of its own with the session's grants narrowed to what it was configured for, and [`skills`]
-//! runs an executable skill's export with its caller's grants within the skill's ceiling. Children met no extensions.
+//! runs an executable skill's export with its caller's grants within the skill's ceiling. A child meets only the
+//! extensions its delegation hands it (below).
 //!
 //! [`models`] reads the deployments `models.toml` declares, records each model and deployment by its name with what
 //! it declares it can do, and builds the one registry the host's router chooses from for the agent's workloads and
@@ -109,26 +110,25 @@
 //! next turn is told, and when a daemon continues it by itself. [`agents`] restarts a lost child under
 //! `agents.restart`, as a new task that continues the lost one; [`inspect`] lists the operations whose outcome is
 //! unknown, which only a person settles; and [`doctor`] is the host's half of `oath doctor`, what recovery and the
-//! sweep would do, foreseen without doing it. Recovery ends a stopped host's sandboxes and walks its processes'
-//! folders, removes a half-made kernel environment; [`grants`] holds an answer for the call it was given for. Its
+//! sweep would do, foreseen without doing it. Recovery ends a stopped host's sandboxes, walks its processes' folders
+//! and removes a half-made kernel environment; [`grants`] holds an answer for the call it was given for. Recovery's
 //! last step collects the artifacts nothing references, stored more than a day before, and the blobs no record names,
 //! and [`doctor`] reports what a start would collect.
 //!
-//! What a person does about authority is [`host_commands`]: an approval's
-//! answer, why policy decided, a workspace's trust and a grant's revocation,
-//! their standing rules and live grants listed with where each came from and a standing answer withdrawn, through
-//! [`standing`], the evaluation lab's scripted person answering through the same act; [`policy_files`] reads the
-//! policy files a person and a project write, a project's through the no-follow directory handles its instruction
-//! files are read with, as [`recovery`] reads a patch's files through the file tools' resolver each file's
-//! `secret_paths`, from every layer, and a system's or the person's `secret_paths_exempt`, a project's refused, which
-//! [`roots`] hands every launcher, walker and file tool over the root. A refusal of a policy file shortens a long
-//! path from its middle, its file's name whole, and reveals what no person can; an instruction file's acceptance and
-//! [`instructions::invisible_in_held`] name the characters of the set a file holds, and an extension's listing those
-//! of its file ([`extensions`]), for a person reviewing it; and a question's reason shows a path's hidden characters
-//! as their escapes. An instruction file's content is kept as an artifact whenever a read finds it changed, as read
-//! and, once accepted, as accepted; [`instructions::show`] prints what was read, its hidden characters named and its
-//! difference from the version last accepted, and [`instructions::accept`] takes one file at the digest of what was
-//! shown, refused when it changed since.
+//! What a person does about authority is [`host_commands`]: an approval's answer, why policy decided, a workspace's
+//! trust and a grant's revocation, their standing rules and live grants listed with where each came from and a
+//! standing answer withdrawn, through [`standing`], the evaluation lab's scripted person answering through the same
+//! act; [`policy_files`] reads the policy files a person and a project write, a project's through the no-follow
+//! directory handles its instruction files are read with, as [`recovery`] reads a patch's files through the file
+//! tools' resolver, and each file's `secret_paths`, from every layer, and a system's or the person's
+//! `secret_paths_exempt`, a project's refused, which [`roots`] hands every launcher, walker and file tool over the
+//! root. A refusal of a policy file shortens a long path from its middle, its file's name whole, and reveals what no
+//! person can see; an instruction file's acceptance and [`instructions::invisible_in_held`] name the characters of
+//! the set a file holds, and an extension's listing those of its file ([`extensions`]), for a person reviewing it;
+//! and a question's reason shows a path's hidden characters as their escapes. An instruction file's content is kept
+//! as an artifact whenever a read finds it changed, as read and, once accepted, as accepted; [`instructions::show`]
+//! prints what was read, its hidden characters named and its difference from the version last accepted, and
+//! [`instructions::accept`] takes one file at the digest of what was shown, refused when it changed since.
 //!
 //! A process holds grants and secret references of its own, which `exec` and `process.start` ask for it alone
 //! ([`tools`]); among them a secret path's read, which its sandbox then leaves unmasked, and `inspect.file` asks a
@@ -136,20 +136,19 @@
 //! looks like it holds a secret. The host asks the kernel at its start whether it offers Landlock's restriction on
 //! connecting to a named socket, and gives every sandbox's supervisor what it found and the step the command line
 //! names (`RuntimeConfig::with_landlock_step`), saying so in its log where the kernel offers none; [`doctor`] says so
-//! too (`socket_restriction_unavailable`); and a question about an editor's settings' write says what they are. Since
-//! its fifth a turn reads the free space of the disk holding the store before it starts and at each iteration, below
-//! a floor refusing to start or ending `FAILED` ([`disk`]); [`doctor`] says a root of the host's directories open to
-//! others; and a host binary builds its runtimes' threads with [`HOST_THREAD_STACK_BYTES`]. Since its eighth, an MCP
-//! tool whose server changed it since a person accepted it, or listed it after, is held back ([`extensions`]):
-//! offered to no model, found by no search, its selection kept and not offered and the turn told why in every call,
-//! handed to no child, and its call refused before any rule or question is consulted, and judged again once its
-//! connection is made, whose listing may hold it back, before anything of it is sent; a person accepts it with
-//! [`extensions::ExtensionHost::accept_tools`] at the digest they were shown, and
-//! [`extensions::held_back_in_session`] names what a session's agents selected for a client. Every call whose
-//! arguments the host sends off it, an MCP tool's and a resource read's URI, from the model or from code, passes the
-//! secret gate in the turn's `request_operation` before it is recorded ([`extensions::screen_sent`]), one holding a
-//! credential recorded as the host's sentence and refused; and content an evaluation exports is redacted at every
-//! visibility ([`eval`]).
+//! too (`socket_restriction_unavailable`); and a question about an editor's settings' write says what they are. A
+//! turn reads the free space of the disk holding the store before it starts and at each iteration, below a floor
+//! refusing to start or ending `FAILED` ([`disk`]); [`doctor`] says a root of the host's directories open to others;
+//! and a host binary builds its runtimes' threads with [`HOST_THREAD_STACK_BYTES`]. An MCP tool whose server changed
+//! it since a person accepted it, or listed it after, is held back ([`extensions`]): offered to no model, found by no
+//! search, its selection kept and not offered and the turn told why in every call, handed to no child, and its call
+//! refused before any rule or question is consulted, and judged again once its connection is made, whose listing may
+//! hold it back, before anything of it is sent; a person accepts it with [`extensions::ExtensionHost::accept_tools`]
+//! at the digest they were shown, and [`extensions::held_back_in_session`] names what a session's agents selected for
+//! a client. Every call whose arguments the host sends off it, an MCP tool's and a resource read's URI, from the
+//! model or from code, passes the secret gate in the turn's `request_operation` before it is recorded
+//! ([`extensions::screen_sent`]), one holding a credential recorded as the host's sentence and refused; and content
+//! an evaluation exports is redacted at every visibility ([`eval`]).
 //!
 //! # Runtime plugins
 //!
@@ -242,7 +241,7 @@
 //!
 //! [`instructions`] reads a turn's project instruction files where its work
 //! reaches, says whether each is followed, and records a person's
-//! acceptance (A).
+//! acceptance.
 //!
 //! A child is handed what its delegation names: [`handed`] resolves its skills and tools against what takes part now,
 //! refusing a local server that mounts a workspace; [`agents`] derives a grant for each item from its parent's,

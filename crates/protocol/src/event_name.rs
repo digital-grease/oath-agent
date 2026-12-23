@@ -1,7 +1,6 @@
 //! Which durable events reach a client, and what each is called on the wire.
 //!
-//! This is the exposure registry places here. Two rules from that section shape
-//! the file:
+//! This is the protocol's exposure registry. Two of its rules shape the file:
 //!
 //! > **Membership of the ledger's event catalog never implies public
 //! > exposure.**
@@ -16,7 +15,7 @@
 //!
 //! # What `EXPOSED` means here
 //!
-//! Safe, and useful to a supported protocol client. Safe in the sense: no
+//! Safe, and useful to a supported protocol client. Safe in the sense that no
 //! domain-internal state and no infrastructure identifier becomes a public
 //! contract value by the event's doing. Useful in the sense that some client of
 //! this protocol has a reason to receive it, which is not the same as the shell
@@ -26,7 +25,7 @@
 //! withheld each for a reason recorded beside it in [`WITHHELD`]. The first five
 //! were rendered by the shell before the review, which is how they came to be
 //! exposed in the first place: they were on the wire because they existed, and
-//! that is the reasoning exists to reject.
+//! that is the reasoning the registry exists to reject.
 //!
 //! # Changing it
 //!
@@ -50,11 +49,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// Those are two statements, and the distinction is the whole design. A server
 /// build emits nothing outside [`Self::ALL`], which is what makes the exposed
-/// set reviewable; governs what goes into it. A *consumer* must accept more than
-/// that, because promoting an event from withheld to exposed is additive, so a
-/// newer server sends names an older client has never heard of. Encoding `ALL`
-/// as a closed schema `enum` would turn that additive change into a breaking one
-/// for every client generated from the schema.
+/// set reviewable; the review recorded here governs what goes into it. A
+/// *consumer* must accept more than that, because promoting an event from
+/// withheld to exposed is additive, so a newer server sends names an older
+/// client has never heard of. Encoding `ALL` as a closed schema `enum` would
+/// turn that additive change into a breaking one for every client generated
+/// from the schema.
 ///
 /// So the generated schema types the field as a string and publishes the known
 /// names as `x-known-event-names` metadata, and a read that meets an unknown
@@ -100,11 +100,11 @@ pub enum PublicEvent {
     InferenceInvocationCompleted,
     /// Part of an answer, as it is produced.
     ///
-    /// Transient: makes token and output deltas droppable marks them by the
-    /// absence of a cursor. Named here because as a wire name, and because a
-    /// vocabulary that could not express a frame the protocol describes would
-    /// push the first streaming milestone back to free strings. Emitted, as a
-    /// model's text arrives.
+    /// Transient: token and output deltas are droppable, and a delta is marked
+    /// so by the absence of a cursor. Named here because the protocol names it
+    /// as a wire name, and because a vocabulary that could not express a frame
+    /// the protocol describes would push the first client that streams back to
+    /// free strings. Emitted as a model's text arrives.
     AgentOutputDelta,
     /// A session was closed by a person.
     SessionClosed,
@@ -187,9 +187,10 @@ pub enum PublicEvent {
     RestoreRolledBack,
     /// The host is winding down.
     ///
-    /// Not a durable event: clients to be notified and names no event, so this
-    /// is transient by construction and carries no cursor. **Provisional**,
-    /// registry governs durable events and this is not one.
+    /// Not a durable event: the protocol requires clients to be notified and
+    /// names no event, so this is transient by construction and carries no
+    /// cursor. **Provisional**, as the registry governs durable events and this
+    /// is not one.
     DaemonStopping,
     /// The history an attach asked to have replayed has all been sent, and
     /// what follows is live.
@@ -228,8 +229,8 @@ pub enum PublicEvent {
     /// a client that failed to parse a frame carrying a name it had not been
     /// taught would drop the event entirely, which is worse than showing it
     /// plainly, and it would make every additive server change a breaking one
-    /// for older clients. For unknown things to be safely ignorable rather than
-    /// fatal.
+    /// for older clients. The protocol asks for unknown things to be safely
+    /// ignorable rather than fatal.
     ///
     /// Nothing in this build constructs one. It exists for what arrives.
     Unrecognised(String),
@@ -447,14 +448,15 @@ pub const WITHHELD: &[&str] = &[
     // Fragment counts, an input budget and an output reserve: the context
     // compiler's working numbers. The intended path for this material is
     // `context.inspect`, on request, where redaction can apply; pushing it
-    // unasked would route around that, serves `context.inspect`.
+    // unasked would route around that.
     "context.compiled",
     // Names the selected model and, more to the point, the selected deployment.
     // A deployment identifier is infrastructure: which endpoint in which region
-    // served a request is an operational fact about the host, is what it would
-    // become part of. Routing is policy and its decisions are expected to move.
-    // The snapshot's own route field is absent for the neighbouring reason,
-    // that a model cannot yet be named without a catalog.
+    // served a request is an operational fact about the host, and the public
+    // contract is what it would become part of. Routing is policy and its
+    // decisions are expected to move. The snapshot's own route field is absent
+    // for the neighbouring reason, that a model cannot yet be named without a
+    // catalog.
     "inference.route.selected",
     // Pairs an invocation with the route and manifest that produced it: three
     // internal identifiers and nothing renderable. A client that wants to know
@@ -467,12 +469,13 @@ pub const WITHHELD: &[&str] = &[
     // that wants to show a tool call in progress already has the tool-call
     // events it is sent.
     "operation.authorized",
-    // ── Authority, emitted ───────────────────────────────── Written with the
-    // grant and rule rows they commit beside. Withheld because a raw grant
-    // carries its subject, issuer and resource scope, which are host
-    // identifiers and policy internals that off the wire. The approval events
-    // beside them were withheld until the first presenter, editor adapter,
-    // reviewed what a client is shown of a question, and are exposed above.
+    // ── Authority ───────────────────────────────────────────────────────────
+    // Written with the grant and rule rows they commit beside. Withheld because
+    // a raw grant carries its subject, issuer and resource scope, which are
+    // host identifiers and policy internals kept off the wire. The approval
+    // events beside them were withheld until the first presenter, the editor
+    // adapter, reviewed what a client is shown of a question, and are exposed
+    // above.
     "capability.grant.issued",
     "capability.grant.consumed",
     "capability.grant.revoked",
@@ -480,37 +483,37 @@ pub const WITHHELD: &[&str] = &[
     "capability.approval_required",
     "policy.rule.created",
     // Trust changes. Withheld for the same reason and one more: a path subject
-    // is a location on the host's filesystem, which is infrastructure out of
-    // the public contract until a projection decides how much of it a client
+    // is a location on the host's filesystem, which is infrastructure kept out
+    // of the public contract until a projection decides how much of it a client
     // needs.
     "workspace.trust.granted",
     "workspace.trust.revoked",
-    // ── Processes and sandboxes, emitted ─────────────────── A registered
-    // process's life and a refusal to launch one. Withheld because they carry a
-    // sandbox spec digest, a backend name and a command line: how this host
-    // confines code is infrastructure off the wire, and a command line can
-    // carry whatever the model put in it. A client that wants to show a command
-    // running has the tool-call events it is sent, which say the same thing at
-    // the level of the conversation.
+    // ── Processes and sandboxes ─────────────────────────────────────────────
+    // A registered process's life and a refusal to launch one. Withheld because
+    // they carry a sandbox spec digest, a backend name and a command line: how
+    // this host confines code is infrastructure kept off the wire, and a
+    // command line can carry whatever the model put in it. A client that wants
+    // to show a command running has the tool-call events it is sent, which say
+    // the same thing at the level of the conversation.
     "process.started",
     "process.ended",
     "sandbox.denied",
-    // ── Structured output, emitted ───────────────────────── A deliverable's
-    // provenance and an output-contract failure. Withheld because each names
-    // artifacts, and a rejection carries a validator's account of a value the
-    // model produced: a client reads the outcome on `turn.completed` and the
-    // mechanism on `inference.invocation.completed`, which is what it can act
-    // on. Exposing the deliverable itself waits for a projection that decides
-    // how much of an artifact a client is sent.
+    // ── Structured output ───────────────────────────────────────────────────
+    // A deliverable's provenance and an output-contract failure. Withheld
+    // because each names artifacts, and a rejection carries a validator's
+    // account of a value the model produced: a client reads the outcome on
+    // `turn.completed` and the mechanism on `inference.invocation.completed`,
+    // which is what it can act on. Exposing the deliverable itself waits for a
+    // projection that decides how much of an artifact a client is sent.
     "task.deliverable.produced",
     "inference.output.rejected",
-    // ── Workspaces and change sets, ───────────────────────────── A
-    // workspace's life, a change set's, and the journal of its publication.
+    // ── Workspaces and change sets ──────────────────────────────────────────
+    // A workspace's life, a change set's, and the journal of its publication.
     // Withheld because a root names its host directory and a change set names
     // the files it touches and the artifacts that hold them: what a client may
-    // see of a workspace waits for the parent-review flow, which settled: they
-    // stay withheld, and a client reads a change set through the snapshot and
-    // `changeset.inspect`.
+    // see of a workspace waited for the parent-review flow, which settled it:
+    // they stay withheld, and a client reads a change set through the snapshot
+    // and `changeset.inspect`.
     "workspace.created",
     "workspace.ended",
     "changeset.created",
@@ -524,10 +527,10 @@ pub const WITHHELD: &[&str] = &[
     // tool and message events that follow.
     "policy.rule.revoked",
     "turn.resumed",
-    // ── The Python kernel, ────────────────────────────────────── A kernel's
-    // life and its saved namespaces. Withheld: a client sees executions through
-    // the tool and operation events it already receives, and a snapshot names
-    // the variables of a namespace no client is shown.
+    // ── The Python kernel ───────────────────────────────────────────────────
+    // A kernel's life and its saved namespaces. Withheld: a client sees
+    // executions through the tool and operation events it already receives, and
+    // a snapshot names the variables of a namespace no client is shown.
     "kernel.started",
     "kernel.ended",
     "kernel.snapshot.created",
@@ -536,16 +539,16 @@ pub const WITHHELD: &[&str] = &[
     // kernel's life: a client sees a restart in the method's answer, and a save
     // names variables no client is shown.
     "kernel.namespace.discarded",
-    // The design packages a person adds for a folder's kernels, withheld with
+    // The packages a person adds for a folder's kernels, withheld with
     // the rest of the kernel's life: the person who added them sees them at
     // their terminal, and an execution's result says what a kernel could not be
     // given.
     "kernel.environment.recorded",
-    // ── Memory, ───────────────────────────────────────────────── How the host
-    // formed, curated, recalled and indexed what it learned. Withheld: they
-    // describe how the host reached an answer, and a memory's words travel only
-    // in artifacts that forgetting purges, which a client must never have been
-    // handed as a public value.
+    // ── Memory ──────────────────────────────────────────────────────────────
+    // How the host formed, curated, recalled and indexed what it learned.
+    // Withheld: they describe how the host reached an answer, and a memory's
+    // words travel only in artifacts that forgetting purges, which a client
+    // must never have been handed as a public value.
     "memory.proposal.created",
     "memory.proposal.refused",
     "memory.curated",
@@ -640,53 +643,56 @@ pub const WITHHELD: &[&str] = &[
     // client renders. A client sees a session's pause, archive and fork through the
     // session events it is sent.
     "runtime.checkpoint.created",
-    // ── Sandbox completion, ──────────────────────────────────── A protected
-    // path a process created and its quarantine, the egress gateway's refusals
-    // and its use, and a process asking for a secret's value. Withheld, as
-    // `sandbox.denied` is: they name destinations, addresses, workspace paths
-    // and credential bindings, which are how this host confines code and what
-    // it holds, infrastructure off the wire. A client sees what a call did
-    // through the tool and operation events it is sent, and a reveal's question
-    // through the approval it raises.
+    // ── Protected paths, egress and secrets ─────────────────────────────────
+    // A protected path a process created and its quarantine, the egress
+    // gateway's refusals and its use, and a process asking for a secret's
+    // value. Withheld, as `sandbox.denied` is: they name destinations,
+    // addresses, workspace paths and credential bindings, which are how this
+    // host confines code and what it holds, infrastructure kept off the wire. A
+    // client sees what a call did through the tool and operation events it is
+    // sent, and a reveal's question through the approval it raises.
     "workspace.protected_path.attempted",
     "egress.denied",
     "egress.used",
     "secret.reveal.requested",
-    // ── Extensions and MCP, ──────────────────────────────────── A person's
-    // sign-in to an MCP server and their sign-out, on the integration's stream,
-    // and a folder's instruction file accepted, on its root workspace's. None
-    // is on a session's stream, leaves open which events of other streams a
-    // client receives, so they are withheld and their state reaches a client
-    // through the snapshot: the sign-ins a held call waits for and the
-    // instruction files not accepted. An issuer and its scopes, and a folder's
-    // paths, are the host's. A read of an instruction file found changed while
-    // an agent could have written it is withheld for the same reasons, its
-    // state the snapshot's unaccepted instruction files.
+    // ── Sign-ins and instruction files ──────────────────────────────────────
+    // A person's sign-in to an MCP server and their sign-out, on the
+    // integration's stream, and a folder's instruction file accepted, on its
+    // root workspace's. None is on a session's stream, and the protocol leaves
+    // open which events of other streams a client receives, so they are
+    // withheld and their state reaches a client through the snapshot: the
+    // sign-ins a held call waits for and the instruction files not accepted. An
+    // issuer and its scopes, and a folder's paths, are the host's. A read of an
+    // instruction file found changed while an agent could have written it is
+    // withheld for the same reasons, its state the snapshot's unaccepted
+    // instruction files.
     "integration.signed_in",
     "integration.signed_out",
     "workspace.instruction.accepted",
     "workspace.instruction.changed",
-    // ── ──────────────────────────────────── A host start's collection of the
-    // artifacts nothing references, on the `SYSTEM` stream: it describes the
-    // host, as recovery's events do, and names no session's record.
+    // ── Artifact collection ─────────────────────────────────────────────────
+    // A host start's collection of the artifacts nothing references, on the
+    // `SYSTEM` stream: it describes the host, as recovery's events do, and
+    // names no session's record.
     "artifact.collected",
-    // ── Security and correctness hardening, ──────────────────── A person's
-    // acceptance of an integration's held-back tools, and a sign-in as another
-    // account withdrawing the answers and grants given for it, each on the
-    // integration's stream as `integration.signed_in` is: withheld for the same
-    // reasons, the person told by the command or the turn that caused them.
+    // ── Held-back tools and changed accounts ────────────────────────────────
+    // A person's acceptance of an integration's held-back tools, and a sign-in
+    // as another account withdrawing the answers and grants given for it, each
+    // on the integration's stream as `integration.signed_in` is: withheld for
+    // the same reasons, the person told by the command or the turn that caused
+    // them.
     "integration.tools.accepted",
     "integration.account_changed",
-    // ── Undo of the main agent's edits, ──────────────────────── An expiry
-    // pass's counts and bytes, on the `SYSTEM` stream: it describes the host,
-    // as `artifact.collected` does, and names no session's record. A person
-    // sees how far back undo reaches through `session.restore_points`.
+    // ── Restore points ──────────────────────────────────────────────────────
+    // An expiry pass's counts and bytes, on the `SYSTEM` stream: it describes
+    // the host, as `artifact.collected` does, and names no session's record. A
+    // person sees how far back undo reaches through `session.restore_points`.
     "workspace.restore_point.expired",
-    // ── Restored work held, ──────────────────────────────────── A person's
-    // restore of the store from a backup, on the `SYSTEM` stream: it describes
-    // the host, as `recovery.started` does. A person sees what it decides
-    // through `task.continuation.held`, which names the backup's time, and the
-    // snapshot's hold.
+    // ── A store restored from a backup ──────────────────────────────────────
+    // A person's restore of the store from a backup, on the `SYSTEM` stream: it
+    // describes the host, as `recovery.started` does. A person sees what it
+    // decides through `task.continuation.held`, which names the backup's time,
+    // and the snapshot's hold.
     "store.restored",
 ];
 
@@ -696,13 +702,14 @@ pub const WITHHELD: &[&str] = &[
 /// [`DomainEvent::event_type`](oath_core::event::DomainEvent). `DomainEvent` is
 /// `#[non_exhaustive]`, so this cannot be a match the compiler proves total;
 /// what it can be is a match whose default *withholds*. An event nobody has
-/// reviewed is not published, which is the direction: a client can ignore a
-/// name it does not know, and a name it was never sent cannot leak a
-/// domain-internal state onto a public contract.
+/// reviewed is not published, which is the direction the registry fixes: a
+/// client can ignore a name it does not know, and a name it was never sent
+/// cannot leak a domain-internal state onto a public contract.
 ///
-/// Every name here is the durable identifier the event. Nothing is coarsened.
-/// Coarsening is the third thing as available and unused: the events that would
-/// need a coarser public form are the ones this registry withholds outright.
+/// Every name here is the durable identifier the event catalog gives the event.
+/// Nothing is coarsened. Coarsening, which the protocol also allows, is
+/// available and unused: the events that would need a coarser public form are
+/// the ones this registry withholds outright.
 #[must_use]
 pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
     match event {

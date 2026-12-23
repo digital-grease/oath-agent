@@ -882,7 +882,7 @@ fn a_scan_beside_a_publish_waits_for_it() {
 
 // The scan's bounds are provisional numbers.
 #[test]
-fn the_hosts_scan_bounds_are_the_memos_provisional_numbers() {
+fn the_hosts_scan_bounds_are_the_numbers_listed_here() {
     let host = ScanBounds::HOST;
     assert_eq!(host.walk, oath_execution::isolation::walk::Bounds::HOST);
     assert_eq!(host.walk.entries, 200_000);

@@ -2576,8 +2576,8 @@ fn created(workspace: &Workspace) -> DomainEvent {
 }
 
 /// A walk's error as a workspace error: one past its bounds refused, saying
-/// which and that the folder is too large to `what` whole, never taken for a
-/// whole copy or manifest; any other the I/O error it is.
+/// which bound it passed and that the folder is too large to `what` whole,
+/// never taken for a whole copy or manifest; any other the I/O error it is.
 fn walked(error: std::io::Error, what: &str) -> WorkspaceError {
     match walk::TooLarge::of(&error) {
         Some(too_large) => WorkspaceError::Refused {

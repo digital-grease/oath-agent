@@ -72,10 +72,10 @@ pub fn is_revealed(c: char) -> bool {
 /// escapes but `Cc`'s tab and line breaks, line feed, line tabulation, form
 /// feed, carriage return and next line.
 ///
-/// `Cc`'s line breaks are the `Cc` characters Unicode's line breaking classes
-/// as mandatory breaks (`BK`, `CR`, `LF`, `NL`). A form feed is still a page
-/// break in old source files, and none of them, nor the tab, reorders or hides
-/// text.
+/// `Cc`'s line breaks are the `Cc` characters Unicode's line breaking
+/// algorithm classes as mandatory breaks (`BK`, `CR`, `LF`, `NL`). A form
+/// feed is still a page break in old source files, and none of them, nor the
+/// tab, reorders or hides text.
 #[must_use]
 pub fn is_stripped(c: char) -> bool {
     is_revealed(c) && !matches!(c, '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | '\u{85}')
@@ -345,7 +345,8 @@ pub fn line_diff<'a>(before: &'a str, after: &'a str) -> Vec<LineChange<'a>> {
             .chain(new.iter().map(|l| LineChange::Added(l)))
             .collect();
     }
-    // lengths[i][j]: the common subsequence of old[i..] and new[j..].
+    // lengths[i][j]: the length of a longest common subsequence of old[i..]
+    // and new[j..].
     let width = new.len() + 1;
     let mut lengths = vec![0u32; (old.len() + 1) * width];
     for i in (0..old.len()).rev() {
@@ -450,12 +451,12 @@ mod tests {
         "src/lib.rs",
     ];
 
-    // The automated review of 2026-11-14: a word holding `\'` quoted the
-    // POSIX way, `'…'\''…'`, closes `fish`'s quote early, and what follows
-    // runs. Each word is printed by `sh`, `bash`, `zsh` and `fish` exactly as
-    // it is, and nothing it holds runs. Each shell must be installed, as CI's
-    // test host installs them: the test fails rather than skips without
-    // one, since the shell left out could be the one that differs.
+    // A word holding `\'` quoted the POSIX way, `'…'\''…'`, closes `fish`'s
+    // quote early, and what follows runs. Each word is printed by `sh`,
+    // `bash`, `zsh` and `fish` exactly as it is, and nothing it holds runs.
+    // Each shell must be installed, as CI's test host installs them: the test
+    // fails rather than skips without one, since the shell left out could be
+    // the one that differs.
     #[test]
     fn every_shell_reads_a_quoted_word_as_the_word_and_runs_nothing_of_it() {
         for shell in ["sh", "bash", "zsh", "fish"] {
@@ -508,9 +509,9 @@ mod tests {
         }
     }
 
-    /// Set, written out apart from the table, so a range left out of the table
-    /// is a range this test still asks about.
-    const MEMO_RANGES: [(u32, u32); 9] = [
+    /// The set, written out apart from the table, so a range left out of the
+    /// table is a range this test still asks about.
+    const LISTED_RANGES: [(u32, u32); 9] = [
         (0x00AD, 0x00AD),
         (0x180E, 0x180E),
         (0x200B, 0x200B),
@@ -526,8 +527,8 @@ mod tests {
     // first and last code point and every `Cc`.
     #[test]
     fn each_range_of_the_set_is_revealed_and_stripped() {
-        assert_eq!(INVISIBLE, MEMO_RANGES);
-        for (first, last) in MEMO_RANGES {
+        assert_eq!(INVISIBLE, LISTED_RANGES);
+        for (first, last) in LISTED_RANGES {
             for code in [first, last, first + (last - first) / 2] {
                 let c = char::from_u32(code).unwrap();
                 let text = format!("a{c}b");
@@ -548,7 +549,7 @@ mod tests {
                 let Some(c) = char::from_u32(code) else {
                     continue;
                 };
-                if MEMO_RANGES.iter().any(|&(f, l)| (f..=l).contains(&code)) || c.is_control() {
+                if LISTED_RANGES.iter().any(|&(f, l)| (f..=l).contains(&code)) || c.is_control() {
                     continue;
                 }
                 assert!(!is_invisible(c), "U+{code:04X} is outside the set");

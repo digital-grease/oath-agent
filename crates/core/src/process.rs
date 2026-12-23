@@ -3,7 +3,7 @@
 //! Long-running processes belong to the execution runtime's process supervisor,
 //! not solely to a Python `subprocess` object.
 //!
-//! And daemon topology: **a stored PID is not a durable process identity.**
+//! **A stored PID is not a durable process identity.**
 //! [`ProcessLifecycleClass`] therefore has exactly two members, and there is
 //! deliberately no way to construct a `SupervisedDurable` process from a PID
 //! alone.
@@ -55,11 +55,11 @@ pub struct SupervisorIdentity {
 
 /// Which supervisor owns a process.
 ///
-/// PROVISIONAL. The field; the topologies as a conceptual list ("may be"), so this is
-/// an open list read from open language, not a closed vocabulary. The three below are
-/// that list and nothing more, and a fourth arriving is a change to this enum rather
-/// than to a decision. The supervisor offers [`SupervisorBackend::DaemonService`]:
-/// one supervisor serves the host runtime the daemon owns.
+/// **Provisional.** The topologies are known only as possibilities, so this is an
+/// open list, not a closed vocabulary. The three below are that list and nothing
+/// more, and a fourth arriving is a change to this enum rather than to a decision.
+/// The supervisor offers only [`SupervisorBackend::DaemonService`]: one supervisor
+/// serves the host runtime the daemon owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -352,8 +352,8 @@ pub struct Process {
     pub exit_code: Option<i32>,
     /// Which cgroup limit it reached, once ended, if any.
     ///
-    /// Absent for every process launched before a sandbox its cgroup, and for
-    /// one that reached none.
+    /// Absent for every process launched before sandboxes had a cgroup of
+    /// their own, and for one that reached none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_reached: Option<LimitReached>,
     /// The syscall filter applied to it, by name and version, when one was
@@ -361,9 +361,9 @@ pub struct Process {
     ///
     /// Its sandbox's spec says what the sandbox was asked to apply; this
     /// says what its launch delivered. **Absent means none was applied**,
-    /// which is true of every process launched so far: the filter's program
-    /// is built and checked before each launch and passed to nothing, the
-    /// trampoline, delivers it, and that unit fills this field.
+    /// which is true of every process launched before launches delivered the
+    /// filter: its program is built and checked before each launch, and the
+    /// trampoline delivers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_syscall_filter: Option<SyscallFilter>,
 }

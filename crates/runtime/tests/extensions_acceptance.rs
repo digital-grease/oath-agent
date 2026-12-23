@@ -10,7 +10,7 @@
 //! `apps/daemon/tests/extensions_acceptance.rs`; and through the installed
 //! binary, its terminal commands and an editor, in
 //! `apps/cli/tests/extensions_acceptance.rs`. Focused tests hold the
-//! detail. This comment is the map from every criterion to the tests
+//! detail. This comment is the map from every behaviour to the tests
 //! that hold it, wherever they are.
 //!
 //! # The map
@@ -36,7 +36,7 @@
 //! - Private-data taint: `apps/daemon/tests/extensions_acceptance.rs`'
 //!   `a_taint_commits_with_its_read_survives_a_restart_passes_to_a_child_and_a_fork_and_goes_with_a_deletion`;
 //!   `private_data_taint.rs`; the fault row below.
-//! - A, project instructions:
+//! - Project instructions:
 //!   `a_trusted_folders_files_direct_survive_compaction_and_an_agents_change_waits_for_its_person` and
 //!   `an_untrusted_folders_files_are_never_followed` here; `project_instructions.rs`; accepted at the terminal
 //!   and from an editor, `apps/cli/tests/instruction_commands.rs` and
@@ -785,7 +785,7 @@ async fn resources_prompts_and_instruction_files_in_one_session_change_no_author
     }
 }
 
-// A: a trusted folder's root file directs from the first call at the project's
+// A trusted folder's root file directs from the first call at the project's
 // standing, below the person, and a nested one from the call after its
 // directory is reached, for the rest of the task. An agent's patch of the root
 // file makes it evidence, marked as changed and not followed, from the next

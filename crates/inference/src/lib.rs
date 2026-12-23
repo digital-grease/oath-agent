@@ -11,48 +11,46 @@
 //!
 //! # What this crate ships
 //!
-//! Delivered the [`contract`] and one implementation of it: the deterministic
-//! [`scripted`] test double that the design requires —
+//! The [`contract`], and the deterministic [`scripted`] test double that
+//! implements it, which the design requires:
 //!
 //! > The test suite MUST support a provider-neutral scripted/fake model for
 //! > deterministic agent-loop testing.
 //!
-//! The design adds the layer around an adapter that the agent loop needs before it can
-//! drive one: a [`catalog`] of registered deployments and a deterministic
+//! Around an adapter is the layer the agent loop needs before it can drive one:
+//! a [`catalog`] of registered deployments and a deterministic
 //! [`routing::Router`] that produces an auditable
 //! [`RouteDecision`](oath_core::inference::RouteDecision) with every candidate it
-//! excluded and why. [`script`] gives the scripted model a serialized form, so the CLI
-//! can drive a session without a live provider.
+//! excluded and why. [`script`] gives the scripted model a serialized form, so the
+//! CLI can drive a session without a live provider.
 //!
 //! # The first live provider adapter
 //!
-//! Built the layer around an adapter and registered the scripted model behind it;
-//! moved the first live adapter, with the credential path puts in the inference
-//! broker. That milestone adds [`anthropic`], the Anthropic Messages adapter, over the
-//! HTTPS transport in [`http`], with its credential read per call through a resolver
-//! from the Secret Service keyring or an environment variable. It changed what is
-//! registered, not what surrounds it. The bindings are [`credential`]'s; the resolver
-//! over the keyring and the environment is `oath-execution`'s, shared with the MCP
-//! gateway.
+//! [`anthropic`] is the Anthropic Messages adapter, over the HTTPS transport in
+//! [`http`], with its credential read per call through a resolver from the Secret
+//! Service keyring or an environment variable: the credential path the design
+//! puts in the inference broker. A live adapter changes what is registered, not
+//! what surrounds it. The bindings are [`credential`]'s; the resolver over the
+//! keyring and the environment is `oath-execution`'s, shared with the MCP gateway.
 //!
 //! # Embeddings
 //!
-//! The design adds [`embedding`]: the provider-neutral `Embedder` contract, an
-//! OpenAI-compatible endpoint, and the pinned local model with its verified download.
-//! Memory owns what a vector means; this crate only produces one.
+//! [`embedding`] holds the provider-neutral `Embedder` contract, an
+//! OpenAI-compatible endpoint, and the pinned local model with its verified
+//! download. Memory owns what a vector means; this crate only produces one.
 //!
 //! # Configuration
 //!
-//! The design adds [`configuration`]: the models and deployments `models.toml`
-//! declares, read and checked, with what each declares it can do as its claims.
-//! Recording them and building their adapters is the runtime's.
+//! [`configuration`] holds the models and deployments `models.toml` declares, read
+//! and checked, with what each declares it can do as its claims. Recording them and
+//! building their adapters is the runtime's.
 //!
-//! Probing, health tracking, stickiness, and the fallback chain likewise
-//! arrive: [`routing`]'s router, [`health`], the attempt chain in [`chain`] and its
-//! fallback steps in [`fallback`]; quota waits, with credential pools. With them come
+//! Probing, health tracking, stickiness, and the fallback chain are here too:
+//! [`routing`]'s router, [`health`], the attempt chain in [`chain`] and its fallback
+//! steps in [`fallback`]; quota waits, with credential pools. With them come
 //! [`openai`], the second live adapter, speaking OpenAI's Responses API, and
-//! [`compatible`], the third, for any server speaking the Chat Completions wire format
-//! and assuming nothing from its name.
+//! [`compatible`], the third, for any server speaking the Chat Completions wire
+//! format and assuming nothing from its name.
 //!
 //! # Streaming
 //!
@@ -81,7 +79,7 @@
 //! resource and callback path, and authenticates its client as the server asks. Its
 //! discovery finds a protected resource's authorization server, checks that server's
 //! metadata and registers a client, each fetch held to public addresses and the
-//! integration's own. Nothing in [`oauth`] is MCP's; this placement leaves open.
+//! integration's own. Nothing in [`oauth`] is MCP's.
 //!
 //! # An image beside its result
 //!

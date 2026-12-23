@@ -183,9 +183,9 @@ mod tests {
         assert!(is_fixed(fixed, &named), "a fixed environment is kept");
     }
 
-    // The list is closed, and holds what the design says.
+    // The list is closed: a variable added to it is added here too.
     #[test]
-    fn the_daemons_environment_is_the_memos_list() {
+    fn the_daemons_environment_is_a_closed_list() {
         assert_eq!(DAEMON_ENVIRONMENT.len(), 14);
         for name in [
             "HOME",

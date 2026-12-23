@@ -352,10 +352,11 @@ fn store_spec_text(h: &Harness, sandbox_id: SandboxId, text: &str) {
 
 #[test]
 fn a_spec_recorded_before_the_syscall_filter_was_named_reads_back_with_its_own_digest() {
-    // A spec stored no filter. It still decodes, with none, which is what its
-    // process ran with, and it serializes to the bytes it was stored as, so the
-    // digest recorded beside it is still the digest of the spec read back: the
-    // field changes no recorded spec's digest.
+    // A spec stored before specs named a syscall filter names none. It still
+    // decodes, with none, which is what its process ran with, and it serializes
+    // to the bytes it was stored as, so the digest recorded beside it is still
+    // the digest of the spec read back: the field changes no recorded spec's
+    // digest.
     let h = Harness::new();
     let b = h.bootstrap();
     let (mut sandbox, process) = registered(&h, &b);

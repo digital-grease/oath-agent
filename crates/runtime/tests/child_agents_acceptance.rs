@@ -593,7 +593,7 @@ async fn a_child_cannot_exceed_its_parents_grant() {
             parent.delegation_policy.allowed,
             "one its parent may delegate"
         );
-        // The same scope, the child's own view of it for what acts on its
+        // The same scope, or the child's own view of it for what acts on its
         // files: narrower, never wider.
         if parent.resource_scope != grant.resource_scope {
             let oath_core::capability::ResourceScope::Workspace { workspace_id } =

@@ -1,11 +1,11 @@
-//! Capability-based authority (–).
+//! Capability-based authority.
 //!
 //! > Permissions describe authority. Capability grants instantiate authority.
 //! > Sandboxes enforce authority. Approvals modify authority.
 //!
 //! `core` owns the *vocabulary* of authority. Evaluation and enforcement live in
-//! `oath-execution`; nothing in this module decides anything. The design requires two
-//! enforcement planes, and this is neither of them.
+//! `oath-execution`; nothing in this module decides anything. Authority is enforced
+//! on two planes, and this module is neither of them.
 //!
 //! Instructions are not authority. No project file, skill, prompt, model output, MCP
 //! resource, or agent message can produce a [`CapabilityGrant`].
@@ -247,10 +247,10 @@ pub enum ResourceScope {
     /// or a prompt.
     ///
     /// Stored as the integration and, beside it, at most one of `tool`,
-    /// `resource` or `prompt` naming the item, so a scope recorded, which named
-    /// a tool as `tool` or nothing as `"tool": null`, reads back as the same
-    /// scope. A stored scope naming two items is refused rather than read as
-    /// either.
+    /// `resource` or `prompt` naming the item, so a scope recorded before
+    /// resources and prompts could be named, which named a tool as `tool` or
+    /// nothing as `"tool": null`, reads back as the same scope. A stored
+    /// scope naming two items is refused rather than read as either.
     Integration {
         /// The integration, by its extension's identity.
         integration_id: crate::ids::ExtensionId,
@@ -283,10 +283,9 @@ pub enum ResourceScope {
     },
     /// One path in a workspace, and everything below it: what
     /// `workspace.protected_path_write` is asked for, naming the protected
-    /// path a write reaches (specific path). A scope rather than a grant
-    /// constraint, since a path narrows what a grant applies to, which is a
-    /// scope's work (typed matchers), while a constraint narrows how much or
-    /// how often.
+    /// path a write reaches. A scope rather than a grant constraint, since a
+    /// path narrows what a grant applies to, which is a scope's work, while a
+    /// constraint narrows how much or how often.
     WorkspacePath {
         /// The workspace.
         workspace_id: WorkspaceId,
@@ -322,8 +321,8 @@ impl IntegrationItem {
 }
 
 /// How an [`IntegrationItem`] is stored beside its integration in a scope:
-/// at most one of three keys, the first of which is the `tool` every scope
-/// recorded carries.
+/// at most one of three keys, of which a scope recorded before resources and
+/// prompts could be named carries only `tool`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct IntegrationItemKeys {
@@ -419,10 +418,11 @@ impl ResourceScope {
 
     /// The public suffix a destination of this scope is a wildcard on, if
     /// one is: a `Network` scope naming `*.github.io:443`, which no
-    /// destination parsed can, and one stored before may. Such a scope is
-    /// judged unreadable as a whole: it covers nothing and nothing covers it, a
-    /// request naming one is refused before policy, and doctor names a grant or
-    /// a rule that holds one (`grant_public_suffix`).
+    /// destination parsed now can, and one stored before such wildcards were
+    /// refused may. Such a scope is judged unreadable as a whole: it covers
+    /// nothing and nothing covers it, a request naming one is refused before
+    /// policy, and doctor names a grant or a rule that holds one
+    /// (`grant_public_suffix`).
     #[must_use]
     pub fn public_suffix_wildcard(&self) -> Option<&crate::egress::HostName> {
         match self {
@@ -434,13 +434,13 @@ impl ResourceScope {
     }
 
     /// Whether a grant or rule scoped to `self` covers a request for
-    /// `requested` (typed matchers).
+    /// `requested`.
     ///
-    /// A workspace or a task covers itself only. An integration covers itself
-    /// and each of its tools; a tool covers itself only, so a person's standing
-    /// answer for a server waives the question for every tool of it, and one
-    /// for a tool for that tool alone. [`ResourceScope::Nothing`] covers
-    /// nothing and is covered by nothing.
+    /// A task covers itself only; a workspace covers itself and every path in
+    /// it. An integration covers itself and each of its items; an item covers
+    /// itself only, so a person's standing answer for a server waives the
+    /// question for every item of it, and one for an item for that item alone.
+    /// [`ResourceScope::Nothing`] covers nothing and is covered by nothing.
     #[must_use]
     pub fn contains(&self, requested: &Self) -> bool {
         match (self, requested) {
@@ -488,8 +488,8 @@ impl ResourceScope {
             // Every destination asked for is covered by one granted, on its
             // own port. A request naming none asks for nothing a grant could
             // cover. A scope naming a wildcard on a public suffix, stored
-            // refused one, is unreadable as a whole, so the other destinations
-            // it names are not honoured either.
+            // before the parser refused one, is unreadable as a whole, so the
+            // other destinations it names are not honoured either.
             (
                 Self::Network {
                     destinations: granted,
@@ -595,10 +595,10 @@ impl DelegationPolicy {
 /// The issuer every host-configured grant names.
 ///
 /// No `PolicyRule` is stored behind it: host grants come from the host's
-/// configuration until policy has a configuration source, and this one fixed
-/// identity is how a stored grant says it came from there, so that bringing a
-/// session's grants into line with the configuration touches those and never
-/// one an approval issued. The design requires an issuer, and this is it.
+/// configuration, not from a policy rule, and this one fixed identity is how a
+/// stored grant says it came from there, so that bringing a session's grants
+/// into line with the configuration touches those and never one an approval
+/// issued. Every grant names an issuer, and this is theirs.
 pub const HOST_CONFIGURATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
     0x6f61_7468_0000_4000_8000_686f_7374_0001,
 ));
@@ -899,18 +899,16 @@ pub enum GrantStatus {
 
 /// Bounds on how much a grant may be exercised.
 ///
-/// The design lists constraints as part of a grant, enumerates them. Several of
-/// that list are already expressed elsewhere on the grant and are deliberately
-/// not duplicated here: *specific path*, *specific workspace*, *specific task*,
-/// *specific command*, *specific network host*, and *specific integration
-/// method* are all [`ResourceScope`], and *time expiry* is
-/// [`CapabilityGrant::expires_at`]. What remains are the quantitative bounds,
-/// which have nowhere else to live.
+/// Several of the constraints a grant can carry are already expressed
+/// elsewhere on the grant and are deliberately not duplicated here: *specific
+/// path*, *specific workspace*, *specific task*, *specific command*, *specific
+/// network host*, and *specific integration method* are all [`ResourceScope`],
+/// and *time expiry* is [`CapabilityGrant::expires_at`]. What remains are the
+/// quantitative bounds, which have nowhere else to live.
 ///
 /// Every field is `None`/`false` by default, and an absent bound means
-/// unbounded *at this level* — it never widens a parent's bound, because
-/// [`GrantConstraints::intersect`] keeps the tighter of the two
-/// ("denial dominates allowance").
+/// unbounded *at this level*: it never widens a parent's bound, because
+/// [`GrantConstraints::intersect`] keeps the tighter of the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GrantConstraints {
@@ -1046,7 +1044,8 @@ pub enum GrantSweep {
 /// asked for, once its task has ended. A task interrupted by its host's death
 /// has not ended, so its grants, and an answer recovery released, stay for the
 /// turn that resumes it. A time lease and a grant derived from a standing rule
-/// end only by their time.
+/// end only by their time, except a plugin run's, which ends when its run
+/// stops.
 #[must_use]
 pub fn sweep_grant(
     grant: &CapabilityGrant,
@@ -1112,12 +1111,12 @@ pub fn sweep_grant(
 /// than any delegation depth this build mints is refused rather than
 /// followed, so a corrupt chain that loops cannot hang a check.
 ///
-/// **Provisional.** No document gives a number (the rule, not a bound), and
-/// this build's chains are a few grants long: a root's, a child's derived one
-/// level down, and a skill invocation's or an integration session's beneath
-/// either, so any bound well above that refuses only a corrupt chain. 64 is the
-/// broker's, kept when the MCP gateway and the skill gate, which bounded theirs
-/// at 16 grants, came to share this rule.
+/// **Provisional.** Nothing fixes the number, and this build's chains are a
+/// few grants long: a root's, a child's derived one level down, and a skill
+/// invocation's or an integration session's beneath either, so any bound well
+/// above that refuses only a corrupt chain. 64 is the broker's, kept when the
+/// MCP gateway and the skill gate, which bounded theirs at 16 grants, came to
+/// share this rule.
 pub const LONGEST_GRANT_CHAIN: usize = 64;
 
 /// Whether every ancestor of `grant` is still `ACTIVE` and unexpired at
@@ -1162,9 +1161,9 @@ pub fn authority_chain_is_live<E>(
 /// Why an authorization check answered `DENIED`.
 ///
 /// Durable, because `capability.denied` records it, and closed.
-/// `APPROVAL_REQUIRED` and `UNSUPPORTED` are deliberately absent: makes them
-/// outcomes, and a reason that could say "ask a person" would let a caller that
-/// only checks for a denial turn a question into a refusal.
+/// `APPROVAL_REQUIRED` and `UNSUPPORTED` are deliberately absent: they are
+/// outcomes of their own, and a reason that could say "ask a person" would let
+/// a caller that only checks for a denial turn a question into a refusal.
 ///
 /// Explanatory only. Nothing consults a reason to decide a later request; what
 /// suppresses a repeated attempt is the approval an
@@ -1313,8 +1312,8 @@ impl PolicyLayer {
     /// Whether `self` speaks with more authority than `other`.
     ///
     /// Exists so callers never have to remember which way the derived `Ord`
-    /// points: orders the vocabulary strongest first, so the comparison that
-    /// reads correctly is the reverse of the numeric one.
+    /// points: the enum declares the vocabulary strongest first, so the
+    /// comparison that reads correctly is the reverse of the numeric one.
     #[must_use]
     pub fn outranks(self, other: Self) -> bool {
         self < other
@@ -1328,8 +1327,8 @@ impl PolicyLayer {
 /// workspace-layer rule names the workspace whose configuration it came from,
 /// and a user-layer rule is normally [`PolicyScope::Global`].
 ///
-/// Closes the list. Every value but `GLOBAL` names one instance of the thing it
-/// is spelled after, which is what makes task and session-override layers
+/// Closed. Every value but `GLOBAL` names one instance of the thing it is
+/// spelled after, which is what makes task and session-override layers
 /// expressible at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -1361,18 +1360,17 @@ pub enum PolicyScope {
 
 /// Which resources a policy rule's matcher covers.
 ///
-/// **Provisional**. For matchers "typed per capability where feasible" for
-/// resource scopes that are typed rather than "one universal string pattern",
-/// both in open language. The design implements the smallest typed matcher it
-/// needs, a capability plus the existing typed [`ResourceScope`], rather than
-/// inventing a per-namespace taxonomy nobody has asked for.
+/// **Provisional.** Matchers are typed per capability where feasible, rather
+/// than one universal string pattern, and nothing fixes their exact form. This
+/// is the smallest typed matcher that serves, a capability plus the existing
+/// typed [`ResourceScope`], rather than a per-namespace taxonomy nobody has
+/// asked for.
 ///
-/// `Any` exists because the rule uses as its worked example cannot be written
-/// without it: a user who denies `network.connect` denies it everywhere, not for
-/// one workspace. It is safe in the direction that matters because a rule never
-/// becomes authority by itself. An `ALLOW` that matches mints a grant for the
-/// *requested* resource, never for "any", so the authority it produces is as
-/// narrow as the request (third invariant).
+/// `Any` exists because a user's rule that denies `network.connect` everywhere,
+/// not for one workspace, cannot be written without it. It is safe in the
+/// direction that matters because a rule never becomes authority by itself. An
+/// `ALLOW` that matches mints a grant for the *requested* resource, never for
+/// "any", so the authority it produces is as narrow as the request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
@@ -1600,18 +1598,17 @@ impl PolicyMatcher {
 
 /// A rule that influences whether grants may be issued.
 ///
-/// A rule is policy, not authority. The design keeps the two apart:
+/// A rule is policy, not authority, and the two are kept apart:
 /// "Permissions describe authority. Capability grants instantiate authority."
 /// An `ALLOW` that matches a request lets the host mint a [`CapabilityGrant`]
-/// for it; the rule itself authorizes nothing, is why a persistent approval
-/// becomes one of these rather than an immortal grant.
+/// for it; the rule itself authorizes nothing, which is why a persistent
+/// approval becomes one of these rather than an immortal grant.
 ///
-/// The restrictive merge that combines rules is, and it lives in
-/// `oath-execution`. What this record carries is what that merge needs to be
-/// explained afterwards: whose authority the rule spoke with
-/// ([`PolicyRule::source`]), which instance it bound to
-/// ([`PolicyRule::scope`]), and whether its origin was trusted when it was
-/// loaded ([`PolicyRule::trusted`]).
+/// The restrictive merge that combines rules lives in `oath-execution`. What
+/// this record carries is what that merge needs to be explained afterwards:
+/// whose authority the rule spoke with ([`PolicyRule::source`]), which
+/// instance it bound to ([`PolicyRule::scope`]), and whether its origin was
+/// trusted when it was loaded ([`PolicyRule::trusted`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PolicyRule {
@@ -1633,18 +1630,17 @@ pub struct PolicyRule {
     pub source: PolicyLayer,
     /// Orders rules within one layer.
     ///
-    /// **Provisional.** Only that priority "orders rules within one layer"; it
-    /// gives neither a type nor a direction. Higher is considered first. It
-    /// decides which of several matching rules with the same effect is cited,
-    /// as the minting rule and in an explanation, and nothing else: it can
-    /// never make an `ALLOW` beat a `DENY`, because second invariant is that
-    /// deny dominates allow, and a priority able to override that would make
-    /// the invariant depend on how rules happened to be numbered.
+    /// **Provisional.** Nothing fixes a priority's type or direction. Higher is
+    /// considered first. It decides which of several matching rules with the
+    /// same effect is cited, as the minting rule and in an explanation, and
+    /// nothing else: it can never make an `ALLOW` beat a `DENY`, because deny
+    /// dominates allow, and a priority able to override that would make the
+    /// rule depend on how rules happened to be numbered.
     pub priority: i32,
     /// Whether the rule's origin was trusted when the rule was loaded.
     ///
     /// Origin trust, not belief. Configuration read from a workspace with no
-    /// trust record loads untrusted, is then applied once, in the merge: an
+    /// trust record loads untrusted, and that is applied once, in the merge: an
     /// untrusted rule's `DENY` is honoured and any other effect is ignored.
     /// Recording it here rather than re-deciding it at each evaluation is what
     /// lets an explanation say a rule matched and was discounted, rather than
@@ -1655,10 +1651,11 @@ pub struct PolicyRule {
     ///
     /// What lets a persistent approval take effect at all. The merge ranks
     /// `REQUIRE_APPROVAL` above `ALLOW`, so an allow that records its approval
-    /// is what answers the rule that asked, standing; limits that to a
+    /// is what answers the rule that asked, standing. It answers only a
     /// requirement from its own layer or a weaker one, and never a denial.
     pub approved_by: Option<ApprovalRequestId>,
-    /// The policy file the rule was read. Absent on a rule an approval created.
+    /// The policy file the rule was read from. Absent on a rule an approval
+    /// created.
     pub provenance: Option<String>,
     /// When the rule was created.
     pub created_at: Timestamp,
@@ -1693,9 +1690,9 @@ impl PolicyRule {
     /// a default that cannot evaluate policy denies.
     ///
     /// A resource the rule names that cannot be judged is read the same way:
-    /// a `Network` scope naming a wildcard on a public suffix, stored refused
-    /// one. An `ALLOW` on it applies to nothing; a `DENY` or `REQUIRE_APPROVAL`
-    /// applies to every request for its capability.
+    /// a `Network` scope naming a wildcard on a public suffix, stored before
+    /// the parser refused one. An `ALLOW` on it applies to nothing; a `DENY` or
+    /// `REQUIRE_APPROVAL` applies to every request for its capability.
     #[must_use]
     pub fn applies_to(&self, request: &PolicySubject<'_>) -> bool {
         fn binds<T: PartialEq>(named: T, carried: Option<T>, restrictive: bool) -> bool {
@@ -1796,8 +1793,8 @@ impl ApprovalResolution {
 
 /// How much is at stake in an approval.
 ///
-/// this list is closed. Risk is explanatory and policy input **only**: it does
-/// not mint authority and does not replace capability or policy evaluation.
+/// Closed. Risk is explanatory and policy input **only**: it does not mint
+/// authority and does not replace capability or policy evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -2090,11 +2087,11 @@ mod tests {
         );
     }
 
-    // ("One rule for a grant's chain"): the bound counts ancestors, and a chain
-    // whose every ancestor the bound allows was followed and found live is
-    // live; only one that goes on past the bound is refused. The broker's copy
-    // refused a chain of exactly the bound, the MCP gateway's and the skill
-    // gate's did not.
+    // The bound counts ancestors, and a chain whose every ancestor the bound
+    // allows was followed and found live is live; only one that goes on past
+    // the bound is refused. Before the three checks shared this rule, the
+    // broker's refused a chain of exactly the bound, and the MCP gateway's and
+    // the skill gate's did not.
     #[test]
     fn a_chain_of_exactly_the_longest_ancestors_is_followed_and_one_more_is_refused() {
         let chain_of = |ancestors: usize| {
@@ -2380,8 +2377,8 @@ mod tests {
             ApprovalResolution::AllowedSession.minted_lifetime(),
             ApprovalResolution::AllowedTask.minted_lifetime()
         );
-        // Still not policy: is about standing rules, and a session grant
-        // expires with the session.
+        // Still not policy: policy is about standing rules, and a session
+        // grant expires with the session.
         assert!(
             ApprovalResolution::AllowedSession
                 .minted_lifetime()
@@ -2391,8 +2388,8 @@ mod tests {
 
     #[test]
     fn the_strongest_policy_layer_is_the_smallest_value() {
-        // Orders the vocabulary strongest first, so the derived `Ord` runs
-        // opposite to intuition. Pinned here because a later `#[derive]`
+        // The enum declares the vocabulary strongest first, so the derived
+        // `Ord` runs opposite to intuition. Pinned here because a later `#[derive]`
         // reshuffle or an alphabetised enum would invert which layer wins a
         // restrictive merge, and nothing else in the type would complain.
         assert!(PolicyLayer::CompiledSafety < PolicyLayer::System);
@@ -2564,13 +2561,13 @@ mod tests {
         }
     }
 
-    // A person's standing rule on a wildcard on a public suffix, stored refused
-    // one, is judged unreadable rather than as a match. An allow on it applies
-    // to nothing, so it mints nothing, for a host beneath the suffix or
-    // anywhere else; a restriction on it applies to every request for its
-    // capability, since a restriction that lapsed when its scope could not be
-    // read would widen what is allowed. A rule on a wildcard one label further
-    // down applies as before.
+    // A person's standing rule on a wildcard on a public suffix, stored before
+    // the parser refused one, is judged unreadable rather than as a match. An
+    // allow on it applies to nothing, so it mints nothing, for a host beneath
+    // the suffix or anywhere else; a restriction on it applies to every request
+    // for its capability, since a restriction that lapsed when its scope could
+    // not be read would widen what is allowed. A rule on a wildcard one label
+    // further down applies as before.
     #[test]
     fn a_rule_on_a_public_suffix_is_judged_unreadable_and_never_allows() {
         let stored: ResourceScope = serde_json::from_value(serde_json::json!({
@@ -2728,7 +2725,8 @@ mod tests {
 
     #[test]
     fn an_untrusted_rule_still_applies_so_its_discounting_can_be_explained() {
-        // `trusted` is origin trust recorded at load, is applied in the merge.
+        // `trusted` is origin trust recorded at load, and is applied in the
+        // merge.
         // If applying a rule consulted trust, explain could never say "matched
         // and was discounted".
         let asking = Asking::new();
@@ -2761,7 +2759,7 @@ mod tests {
 
     #[test]
     fn the_approval_vocabularies_keep_their_documented_spelling() {
-        // Converts durable vocabularies at the boundary, so the
+        // Durable vocabularies are converted at the boundary, so the
         // SCREAMING_SNAKE_CASE spelling is part of the record rather than a
         // serde default nobody chose.
         let json = serde_json::to_string(&ApprovalStatus::Cancelled).expect("serializes");
@@ -2831,10 +2829,10 @@ mod tests {
     }
 
     // A scope is stored with its item beside the integration, so a tool's scope
-    // recorded, `tool` set or null, reads back as the same scope and is written
-    // back byte for byte the same but for the null; a stored scope naming two
-    // items is refused, never read as the whole integration, which would widen
-    // it.
+    // recorded before resources and prompts could be named, `tool` set or
+    // null, reads back as the same scope and is written back byte for byte the
+    // same but for the null; a stored scope naming two items is refused, never
+    // read as the whole integration, which would widen it.
     #[test]
     fn an_integration_scope_reads_its_stored_form_and_refuses_two_items() {
         let github = crate::ids::ExtensionId::generate();
@@ -2903,10 +2901,10 @@ mod tests {
         assert!(!workspace.contains(&granted));
     }
 
-    // A grant's scope naming a wildcard on a public suffix, stored refused one,
-    // is judged unreadable as a whole: it covers nothing, not a host beneath
-    // the suffix nor another destination it names, and a request naming one is
-    // covered by nothing.
+    // A grant's scope naming a wildcard on a public suffix, stored before the
+    // parser refused one, is judged unreadable as a whole: it covers nothing,
+    // not a host beneath the suffix nor another destination it names, and a
+    // request naming one is covered by nothing.
     #[test]
     fn a_network_scope_naming_a_public_suffix_wildcard_covers_nothing() {
         let stored: ResourceScope = serde_json::from_value(serde_json::json!({
@@ -2940,7 +2938,7 @@ mod tests {
     }
 
     // A credential scope names one binding, and covers that binding alone; it
-    // covers no network destination nor one it.
+    // covers no network destination, and no network scope covers it.
     #[test]
     fn a_credential_scope_covers_its_own_binding_alone() {
         let one = crate::ids::CredentialBindingId::generate();

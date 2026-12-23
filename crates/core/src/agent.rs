@@ -1,14 +1,14 @@
-//! Agent profiles, instances, and lineage (–).
+//! Agent profiles, instances, and lineage.
 //!
 //! Principal, profile, instance, task, session, grant, and lineage are separate
 //! identity dimensions and must not be collapsed. The root agent is an ordinary
 //! [`AgentInstance`]; it differs by lineage and grant scope, not by having a
 //! separate runtime implementation.
 //!
-//! Profiles request inference *capabilities*, never current model names. The
-//! design rejects hardcoding a model into a reusable profile, so
-//! [`AgentProfile`] carries [`crate::inference::InferenceRequirements`] and no
-//! model identity at all.
+//! Profiles request inference *capabilities*, never current model names. A
+//! model is never hardcoded into a reusable profile, so [`AgentProfile`]
+//! carries [`crate::inference::InferenceRequirements`] and no model identity at
+//! all.
 
 use serde::{Deserialize, Serialize};
 
@@ -95,18 +95,20 @@ pub struct AgentProfile {
     pub created_at: Timestamp,
     /// The profile's instructions, each an artifact of its text, compiled as
     /// the profile's own fragment below the task record and never authority.
-    /// Empty for a profile with none, which reads as before.
+    /// Empty for a profile with none, and then left out of the serialization,
+    /// so a profile recorded before profiles carried instructions reads back
+    /// as it was.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instruction_refs: Vec<crate::ids::ArtifactId>,
-    // Domain model also gives a profile `skill_refs`, `delegation_policy`,
-    // `memory_policy`, and `context_policy`. Skills for a profile are not: it
-    // offers skills to the root agent from the host's catalog, never through a
-    // profile; and a child's come from its delegation's `ContextSpec`, never its
-    // profile, so `skill_refs` stays unbuilt. Delegation is already
-    // expressed, inside `capability_ceiling`, because delegability is an
-    // authority question rather than a behavioural one. Memory and context
-    // policy are the host's, and `HarnessPolicy`'s where a person adopted one,
-    // not a profile's.
+    // A profile could also carry `skill_refs`, `delegation_policy`,
+    // `memory_policy`, and `context_policy`; none is built. Skills are not a
+    // profile's: the host offers skills to the root agent from its catalog,
+    // never through a profile, and a child's come from its delegation's
+    // `ContextSpec`, never its profile, so `skill_refs` stays unbuilt.
+    // Delegation is already expressed, inside `capability_ceiling`, because
+    // delegability is an authority question rather than a behavioural one.
+    // Memory and context policy are the host's, and `HarnessPolicy`'s where a
+    // person adopted one, not a profile's.
     //
     // All are absent rather than stubbed, so no code can start depending on a
     // guess about their shape.
@@ -266,7 +268,7 @@ pub struct AgentInstance {
     pub completed_at: Option<Timestamp>,
     /// The lost instance this one restarts. Unique: a lost instance has at most
     /// one restart. Absent on every instance that restarts nothing, and on
-    /// every one written.
+    /// every one written before restarts were recorded.
     #[serde(default)]
     pub restart_of: Option<AgentId>,
 }
@@ -383,8 +385,8 @@ pub struct AgentResult {
     pub remote_task_id: Option<crate::ids::RemoteTaskId>,
     /// The evidence authority its findings carry: a child's inference, or a
     /// remote agent's assertion, never more whatever the findings call
-    /// themselves. Read as a child's from a result stored, which only a child's
-    /// could be.
+    /// themselves. Read as a child's from a result stored before results
+    /// carried an authority, which only a child's could be.
     #[serde(default = "child_authority")]
     pub authority: crate::authority::EvidenceAuthority,
     /// Its task.
@@ -550,14 +552,14 @@ pub struct AgentMessage {
 
 impl AgentMessage {
     /// The largest body, in bytes (provisional: a message, not a document;
-    /// half the 8 KiB inline bound, so the event that carries it inline is
-    /// always).
+    /// half the 8 KiB inline bound, so the event that carries it inline always
+    /// fits that bound).
     pub const MAX_BODY_BYTES: usize = 4_000;
 
     /// The most references one message carries (provisional: a message
     /// points at a few things; sixteen references and the largest body still
-    /// fit the event that carries them inline bound, and each is checked
-    /// against the session's ledger before it is sent).
+    /// fit within the inline bound of the event that carries them, and each is
+    /// checked against the session's ledger before it is sent).
     pub const MAX_REFERENCES: usize = 16;
 
     /// Refuse a message that is empty, too long, sent to its own sender, or an
@@ -635,8 +637,8 @@ mod tests {
     #[test]
     fn a_message_body_is_bounded_so_its_event_carries_it_inline() {
         // The body is carried inline in `agent.message.sent`, so a longer one
-        // would push the event past bound or into an artifact a client cannot
-        // read.
+        // would push the event past its inline bound or into an artifact a
+        // client cannot read.
         let mut question = message(MessageType::Question);
         question.body = "x".repeat(AgentMessage::MAX_BODY_BYTES);
         assert!(question.validate().is_ok());
@@ -689,7 +691,6 @@ mod tests {
 
     #[test]
     fn a_message_reference_is_a_kind_and_an_identity_on_the_wire() {
-        // Each reference is a kind and an identity.
         let changeset = ChangeSetId::generate();
         let value = serde_json::to_value(MessageReference::Changeset(changeset)).unwrap();
         assert_eq!(value["kind"], "CHANGESET");

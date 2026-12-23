@@ -1,12 +1,13 @@
 //! The security and correctness hardening acceptance.
 //!
-//! Each test here is named `criteria_N_<what it protects>` and tells the
-//! story where the units left a surface untested apart: a child's process
-//! and an executable skill's own code in a folder holding a secret, a
-//! socket and a FIFO (' "a skill's runner and a child"), and the fixture that leaves a read-only tree. The installed binary, the daemon and an
-//! editor are exercised in `apps/cli/tests/hardening_acceptance.rs`. This comment is the map from every criterion to the tests that hold it end
-//! to end, wherever they are; a narrower test that already proves a criterion at the boundary a person uses is cited here rather than written
-//! twice.
+//! The tests here hold what no narrower test does: a child's process and an
+//! executable skill's own code in a folder holding a secret, a socket and a
+//! FIFO, and the fixture that leaves a read-only tree. The installed binary,
+//! the daemon and an editor are exercised in
+//! `apps/cli/tests/hardening_acceptance.rs`. This comment is the map from every
+//! behaviour to the tests that hold it end to end, wherever they are; a
+//! narrower test that already proves one at the boundary a person uses is
+//! named here rather than written twice.
 //!
 //! # The map
 //!
@@ -86,8 +87,7 @@
 //!   `tasks_across_sandboxes_are_held_under_the_shared_bound` and `the_hosts_score_under_memory_pressure_is_below_every_sandboxed_processs`.
 //! - The adversarial suite is `crates/execution/tests/sandbox_adversarial.rs`, both `handle_races` binaries, `host_walks.rs`, `secret_paths.rs`,
 //!   `protected_paths.rs`, `egress_gateway.rs` and the seams in the two acceptance files; the fault matrix (`apps/cli/tests/fault_matrix.rs`)
-//!   holds rows, one for each point the milestone added and each it extended, which the conformance check compares. Each guard was
-//!   removed in turn and caught.
+//!   holds a row for each failpoint this hardening added or extended. Each guard was removed in turn and caught.
 //!
 //! **These need bubblewrap, `/usr/bin/python3`, `uv` and the managed
 //! runtime, and fail rather than skip without them**, as every sandbox

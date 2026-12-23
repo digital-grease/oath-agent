@@ -1293,14 +1293,14 @@ pub struct PendingApproval {
     /// the ledger does not hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<ApprovalArguments>,
-    /// What each answer the host would take reaches, before it is chosen:
-    /// the grant or the standing rule it would make, read from what the
-    /// host would mint, one entry for each answer [`Self::offers`], in the
-    /// order deny, once, task, session, policy ([`Self::with_reach`]).
-    /// Additive: empty, so absent, where the host could not read what a
-    /// standing rule would apply to, and from a host. A client offers its
-    /// person no answer whose reach it was not given, `deny` alone excepted,
-    /// which makes nothing.
+    /// What each answer the host would take reaches, before it is chosen: the
+    /// grant or the standing rule it would make, read from what the host would
+    /// mint, one entry for each answer [`Self::offers`], in the order deny,
+    /// once, task, session, policy ([`Self::with_reach`]). Additive: empty, so
+    /// absent, where the host could not read what a standing rule would apply
+    /// to, and from a host that predates this field. A client offers its person
+    /// no answer whose reach it was not given, `deny` alone excepted, which
+    /// makes nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reach: Vec<ApprovalReach>,
 }
@@ -1605,8 +1605,8 @@ pub fn describe_resource(
                 .map_or_else(|| integration_id.to_string(), |e| visible(&e.identity.name));
             // A resource's URI and a prompt's name are a server's words: each
             // line break or control character shown escaped, so a question
-            // reads as one line whatever the server named each character no
-            // person can see, a tool's name among them.
+            // reads as one line whatever the server named, and each character
+            // no person can see shown escaped too, a tool's name among them.
             match item {
                 Some(IntegrationItem::Tool(tool)) => {
                     format!("tool {} of integration {integration}", visible(tool))
@@ -3055,8 +3055,8 @@ mod tests {
     }
 
     // A snapshot's `continued_in` is additive, absent for a session no restore
-    // archived and from what a host sent, and present only when a restore
-    // continued the session elsewhere.
+    // archived and from what a host that predates restores sent, and present
+    // only when a restore continued the session elsewhere.
     #[test]
     fn a_snapshot_names_the_session_that_continues_it_only_when_one_does() {
         let mut snapshot = SessionSnapshot {
@@ -4967,8 +4967,8 @@ impl TryFrom<oath_core::capability::GrantLifetime> for GrantLasts {
     }
 }
 
-/// What an extension is (converted). A runtime plugin has a wire value stores
-/// one; the conversion stays fallible, so a class a later build adds is refused
+/// What an extension is (converted). A runtime plugin has a wire value, as the
+/// host stores one; the conversion stays fallible, so a class a later build adds is refused
 /// rather than invented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

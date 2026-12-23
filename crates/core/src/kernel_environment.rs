@@ -9,9 +9,9 @@
 //! in the folder sees the environment read-only, after the runtime's own
 //! packages on its path.
 //!
-//! Never an agent's act and never a repository's file's alone:
-//! no tool, SDK method or client method adds one, and a requirements file
-//! installs something only when a person points `oath python add -r` at it.
+//! Never an agent's act and never a repository's file's alone: no tool, SDK
+//! method or client method adds one, and a requirements file installs
+//! something only when a person points `oath python add -r` at it.
 //!
 //! What is here is pure: what a requirement may be, read from a person's
 //! words or a file they name, and how a folder's list changes when they

@@ -9,7 +9,7 @@ use std::fmt;
 /// Result alias for domain operations.
 pub type DomainResult<T> = Result<T, DomainError>;
 
-/// A violation of a domain invariant defined by the design suite.
+/// A violation of a domain invariant.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DomainError {
     /// A typed identifier could not be parsed from its canonical textual form.

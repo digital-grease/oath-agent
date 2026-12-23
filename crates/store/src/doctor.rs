@@ -170,8 +170,8 @@ pub enum FindingKind {
     /// or on FUSE, where it opens and warns.
     FilesystemUnsafe,
     /// An active grant, or a standing rule not withdrawn, whose scope names
-    /// a wildcard on a public suffix, `*.github.io:443`, stored refused one,
-    /// which the broker no longer honours.
+    /// a wildcard on a public suffix, `*.github.io:443`, stored before the host
+    /// refused one, which the broker no longer honours.
     GrantPublicSuffix,
     /// The managed Python runtime, a folder's kernel environment or a
     /// skill's environment holding files that are `uv`'s cache's own, made
@@ -1596,10 +1596,10 @@ fn lineage(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
 
 /// Every active grant and every standing rule not withdrawn whose scope
 /// names a wildcard on a public suffix, as `grant_public_suffix`,
-/// information. Each was stored refused one; the broker judges its scope
-/// unreadable, so the grant answers nothing and an allow on it applies to
-/// nothing. Nothing is changed: only the person can say which host beneath the
-/// suffix they meant, by answering again.
+/// information. Each was stored before the host refused one; the broker judges
+/// its scope unreadable, so the grant answers nothing and an allow on it
+/// applies to nothing. Nothing is changed: only the person can say which host
+/// beneath the suffix they meant, by answering again.
 fn public_suffix_scopes(reader: &Connection, findings: &mut Findings) -> StoreResult<()> {
     let never = "which the broker no longer honours: anyone may register a site beneath it";
     for grant in crate::repository::grant::list_active(reader)? {

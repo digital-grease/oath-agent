@@ -24,9 +24,10 @@ pub const TOOL: &str = "person.ask";
 
 /// The longest question, in characters.
 ///
-/// **Provisional** (bounded and inline, not how much): room for a question with
-/// its context, well inside the inline bound an event keeps, since the
-/// question's words are carried by `session.question.asked`.
+/// **Provisional**: that it is bounded and inline is settled, and how much is
+/// not. Room for a question with its context, well inside the inline bound an
+/// event keeps, since the question's words are carried by
+/// `session.question.asked`.
 pub const MAX_QUESTION_CHARS: usize = 4_000;
 
 /// The most choices one question offers. **Provisional**: a short list a

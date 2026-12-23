@@ -1,8 +1,8 @@
 //! Hierarchical resource budgets.
 //!
-//! Agents cannot mint money, tokens, wall time, concurrency,
-//! external-call budget, or child budget. A child allocation must be a subset
-//! of what the parent still has available.
+//! Agents cannot mint money, tokens, wall time, concurrency, external-call
+//! budget, or child budget. A child allocation must be a subset of what the
+//! parent still has available.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,8 @@ pub enum BudgetOwner {
     Turn(TurnId),
 }
 
-/// A single resource ceiling. `None` means "not constrained at this level".
+/// A set of resource ceilings, one per field. `None` means "not constrained
+/// at this level".
 ///
 /// Absent limits do not widen a parent's limit: [`ResourceLimits::intersect`]
 /// keeps the tighter of the two.
@@ -67,8 +68,8 @@ macro_rules! tighter {
 impl ResourceLimits {
     /// The restrictive intersection of two limit sets.
     ///
-    /// Mirrors rule for authority: the tighter constraint wins, and an unset
-    /// field never relaxes a set one.
+    /// Mirrors the rule for authority: the tighter constraint wins, and an
+    /// unset field never relaxes a set one.
     #[must_use]
     pub fn intersect(self, other: Self) -> Self {
         Self {

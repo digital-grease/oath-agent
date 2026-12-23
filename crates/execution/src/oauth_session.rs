@@ -111,7 +111,8 @@ pub struct McpSessionRecord {
     /// later sign-in as another account from one as the same. Never shown or
     /// sent, and not the subject itself. Absent when the server named nobody:
     /// it does not speak OpenID Connect, or gave no ID token; and on a record
-    /// kept. A renewal leaves it as it is, and signing out keeps it.
+    /// kept before this field existed. A renewal leaves it as it is, and signing
+    /// out keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
 }

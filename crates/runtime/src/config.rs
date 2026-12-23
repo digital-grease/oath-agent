@@ -990,7 +990,7 @@ mod tests {
         let config = config().granting(tool_capabilities()).unwrap();
         assert_eq!(config.granted_capabilities.len(), 16);
         // Every namespace the tools reach, and nothing else: no network and
-        // no secrets. Agents, to delegate, join and cancel, to message.
+        // no secrets. Agents, to delegate, join and cancel, and to message.
         for capability in &config.granted_capabilities {
             assert!(matches!(
                 capability.namespace(),

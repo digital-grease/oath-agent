@@ -576,8 +576,8 @@ mod tests {
         }
     }
 
-    // Found: a credential glued to what precedes it, or named by a name whose
-    // secret word is not its last part.
+    // A credential glued to what precedes it, or named by a name whose secret
+    // word is not its last part, is refused.
     #[test]
     fn a_glued_or_differently_named_credential_is_refused() {
         for text in [

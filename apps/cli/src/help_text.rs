@@ -1,6 +1,6 @@
 //! The command line's help in a person's words: a walk of every command, hidden
 //! ones among them, and every argument's help, failing on a design document's
-//! citation, which belongs in a code comment, never in what a person reads.
+//! citation, which names something a person reading the help does not have.
 
 use clap::CommandFactory as _;
 

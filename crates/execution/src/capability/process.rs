@@ -1,11 +1,10 @@
 //! One-shot process execution.
 //!
-//! The design defines `exec` and asks for the argument-vector form as the
-//! preferred API; in the first batch to implement.
+//! `exec` runs a command given as an argument vector, the preferred form.
 //!
 //! # Two planes
 //!
-//! The design requires both, both run. The broker authorizes `process.exec`;
+//! Both are required, and both run. The broker authorizes `process.exec`;
 //! then the process supervisor runs the command inside an OS sandbox whose view
 //! is derived from the grants the agent holds ([`crate::sandbox`]). Authority to
 //! run a program is not authority over the host: what the program can see and
@@ -177,8 +176,8 @@ pub fn is_reserved_variable(variable: &str) -> bool {
 }
 
 /// What a process asks for itself, beyond running: `grants` and `env_refs`.
-/// Empty for a process that asks for nothing, which is every process, every
-/// child's and every kernel's.
+/// Empty for a process that asks for nothing: every child's and every
+/// kernel's, and every one recorded before a process could ask for itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessElevation {
     /// Capability requests for this process alone.
@@ -411,7 +410,8 @@ pub struct ExecOutcome {
     /// Whether the timeout stopped it.
     pub timed_out: bool,
     /// Whether a cancellation of the work it served stopped it. Left out when
-    /// it was not, as every outcome reads.
+    /// it was not, as it is from every outcome recorded before this field
+    /// existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
     /// A bounded human-readable summary.

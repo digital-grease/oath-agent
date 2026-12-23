@@ -89,11 +89,11 @@ pub fn build(
         .collect();
 
     // The most recent turn that has not reached a terminal state, not the first
-    // one whose row says RUNNING. Nothing reconciles a turn left running by a
-    // lost process, so the oldest match can be a dead turn that would then be
-    // reported as current for the rest of the session's life. WAITING counts:
-    // makes it a live state, and a turn waiting on an approval is the session's
-    // current turn.
+    // one whose row says RUNNING. A turn a lost process left running is
+    // reconciled only by recovery at a host's start, so before then the oldest
+    // match can be a dead turn that would be reported as current for the rest
+    // of the session's life. WAITING counts: it is a live state, and a turn
+    // waiting on an approval is the session's current turn.
     let current_turn_id = session_repo::list_turns(&reader, session_id)?
         .into_iter()
         .rev()

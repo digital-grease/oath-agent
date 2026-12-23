@@ -29,12 +29,12 @@
 //! A request whose scope names a wildcard on a public suffix,
 //! `*.github.io:443`, is refused `NO_MATCHING_GRANT` after step 1, before
 //! any rule is looked at, so no rule mints it and no person is asked it. None
-//! is parsed; a grant or a person's standing rule stored before on one is
-//! judged unreadable rather than as a match
+//! is parsed; a grant or a person's standing rule on one, stored before such a
+//! scope was refused, is judged unreadable rather than as a match
 //! ([`oath_core::capability::ResourceScope::contains`],
 //! [`oath_core::capability::PolicyRule::applies_to`]).
 //!
-//! Two questions no standing answer waives (step 3): a `secrets.reveal`, and,
+//! Two questions no standing answer waives (step 3): a `secrets.reveal`, and
 //! a tainted task's open-world send ([`crate::taint`]), whose every verdict but
 //! a `DENY` becomes the built-in taint rule's question, answered only by a
 //! grant an answer to that question minted for that task, once or for the task.
@@ -140,9 +140,9 @@ impl SupportedCapabilities {
             "agents.message",
             // Searching and selecting from the catalog, taking up a skill,
             // invoking an executable one, and calling an MCP tool.
-            // `secrets.use` is held by the gateway and, by a process for its
+            // `secrets.use` is held by the gateway and by a process for its
             // own operation, never by an agent: an agent that asks for it for
-            // itself is answered unsupported whatever a policy file says (and
+            // itself is answered unsupported whatever a policy file says (see
             // below).
             "integration.catalog.read",
             "integration.skill.read",
@@ -317,8 +317,8 @@ impl PolicyBroker {
     fn decide(&self, request: &CapabilityRequest) -> Result<AuthorizationDecision, StoreError> {
         // A request naming a wildcard on a public suffix asks for what no
         // grant may cover, and is refused before any rule could mint it or
-        // a person be asked it: none is parsed, so only a scope built or stored
-        // before reaches here.
+        // a person be asked it: none is parsed, so only a scope built in code
+        // or stored before such a scope was refused reaches here.
         if unjudged(request) {
             return Ok(AuthorizationDecision::Denied {
                 reason: DenialReason::NoMatchingGrant,
