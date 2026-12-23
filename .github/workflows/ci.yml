@@ -78,6 +78,14 @@ jobs:
           python3 scripts/check_citations.py --self-test
           python3 scripts/check_citations.py
 
+      # Every lint allowed away, ignored test, `unsafe`, `noqa` or shellcheck
+      # exception is on scripts/marked_exceptions.toml with its reason, so a
+      # new one arrives in the diff with why.
+      - name: Marked exceptions
+        run: |
+          python3 scripts/check_marked_exceptions.py --self-test
+          python3 scripts/check_marked_exceptions.py
+
       # The licence and notice texts of every crate compiled into `oath`,
       # which a release's archive carries as THIRD-PARTY-NOTICES.txt: a crate
       # whose texts cannot be found, or whose licence deny.toml does not

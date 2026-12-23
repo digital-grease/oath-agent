@@ -1167,7 +1167,7 @@ ATTESTATION_SELF_TEST = 'python3 scripts/attest_conformance.py --self-test'
        ('.github/workflows/ci.yml', '      - name: Lint\n', '      - name: Lint\n        continue-on-error: true\n'),
        ('.github/workflows/ci.yml', CONFORMANCE_STEP[0], 'true'),
        ('justfile', CONFORMANCE_RECIPE[2] + '\n', 'true\n'),
-       ('justfile', 'citations conformance attestation-check test', 'citations attestation-check test'),
+       ('justfile', 'exceptions conformance attestation-check test', 'exceptions attestation-check test'),
        ('.github/workflows/release.yml', 'needs: [version, gate, attested]', 'needs: [version, gate]'),
        ('.github/workflows/release.yml', '        run: ' + ATTESTATION_VERIFY + '\n', '        run: true\n'),
        ('.github/workflows/ci.yml', '        run: ' + ATTESTATION_SELF_TEST + '\n', '        run: true\n'),

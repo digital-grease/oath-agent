@@ -1,0 +1,709 @@
+# Every marked exception in the tracked tree, each with why it is there:
+# lint allowances and expectations, ignored tests, `unsafe`, Python `noqa`
+# and `type: ignore`, shellcheck exceptions. scripts/check_marked_exceptions.py
+# fails CI on a marker not listed here, or on an entry the tree no longer
+# holds, so a new exception arrives with its reason in the same diff.
+# An exception holds only where its reason does: copying one elsewhere needs
+# a reason of its own.
+
+[[exception]]
+file = ".github/actions/test-host/action.yml"
+marker = "# shellcheck disable=SC2016"
+count = 1
+reason = "the single quotes keep `$` for the shell systemd-run starts, not the step's"
+
+[[exception]]
+file = "apps/cli/build.rs"
+marker = "#![allow(clippy::print_stdout)]"
+count = 1
+reason = "a build script speaks to cargo through its standard output"
+
+[[exception]]
+file = "apps/cli/src/descriptors.rs"
+marker = "#[allow(unsafe_code)]"
+count = 1
+reason = "borrows a descriptor number for one fcntl call; the process owns every descriptor it lists, and the safe API cannot take a bare number"
+
+[[exception]]
+file = "apps/cli/src/descriptors.rs"
+marker = "let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };"
+count = 1
+reason = "the one unsafe call the attribute above it allows: a descriptor the process owns, borrowed for the length of one fcntl call"
+
+[[exception]]
+file = "apps/cli/src/doctor/environment.rs"
+marker = "#[allow(unreachable_patterns)]"
+count = 1
+reason = "a fallback for an enum with one variant on this platform or in this build, which gains others elsewhere"
+
+[[exception]]
+file = "apps/cli/src/eval.rs"
+marker = "#[allow(clippy::cast_possible_truncation)]"
+count = 1
+reason = "only the low bits of a clock reading are wanted, as a seed"
+
+[[exception]]
+file = "apps/cli/src/main.rs"
+marker = "#![allow(clippy::print_stdout, clippy::print_stderr)]"
+count = 1
+reason = "a command-line program: what it prints is its output"
+
+[[exception]]
+file = "apps/cli/src/main.rs"
+marker = "#[allow(clippy::large_enum_variant)]"
+count = 7
+reason = "a command-line enum parsed once per process; its size costs nothing worth a box"
+
+[[exception]]
+file = "apps/cli/tests/scratch.rs"
+marker = "#![allow(dead_code, reason = \"each test binary uses a different part of this module\")]"
+count = 1
+reason = "each test binary uses a different part of this module"
+
+[[exception]]
+file = "apps/cli/tests/stub_providers.rs"
+marker = "#![allow(dead_code, reason = \"each test file uses a different part of this module\")]"
+count = 1
+reason = "each test file uses a different part of this module"
+
+[[exception]]
+file = "apps/daemon/tests/common/mod.rs"
+marker = "#![allow(dead_code, unreachable_pub, reason = \"each test binary uses a different part of this module\")]"
+count = 1
+reason = "each test binary uses a different part of this module"
+
+[[exception]]
+file = "apps/daemon/tests/common/mod.rs"
+marker = "#[allow(dead_code)]"
+count = 3
+reason = "a test helper not every test that includes its module uses"
+
+[[exception]]
+file = "crates/core/src/capability.rs"
+marker = "#[allow(clippy::ref_option)]"
+count = 1
+reason = "serde's `serialize_with` passes the field by reference"
+
+[[exception]]
+file = "crates/core/src/config_error.rs"
+marker = "#[allow(dead_code)]"
+count = 4
+reason = "a type a test deserializes to see the error a bad file gives; no code reads its fields"
+
+[[exception]]
+file = "crates/core/src/context.rs"
+marker = "#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference."
+count = 1
+reason = "serde's `skip_serializing_if` passes a reference"
+
+[[exception]]
+file = "crates/core/src/event/payload.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/core/src/event/payload.rs"
+marker = "#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference"
+count = 1
+reason = "serde's `skip_serializing_if` passes a reference"
+
+[[exception]]
+file = "crates/core/src/extension.rs"
+marker = "#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference."
+count = 1
+reason = "serde's `skip_serializing_if` passes a reference"
+
+[[exception]]
+file = "crates/core/src/failpoint.rs"
+marker = "#[allow(clippy::print_stderr)]"
+count = 1
+reason = "an armed failpoint reports on standard error, where the fault tests read it, and is compiled only into their builds"
+
+[[exception]]
+file = "crates/core/src/harness.rs"
+marker = "#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]"
+count = 1
+reason = "the value is range-checked or clamped first, so nothing is truncated and no sign is lost"
+
+[[exception]]
+file = "crates/core/src/workspace.rs"
+marker = "#[allow(clippy::enum_variant_names)]"
+count = 1
+reason = "the variants are named as the stored record names them"
+
+[[exception]]
+file = "crates/execution/src/capability/filesystem.rs"
+marker = "#[allow(clippy::trivially_copy_pass_by_ref)]"
+count = 1
+reason = "serde's `skip_serializing_if` passes a reference"
+
+[[exception]]
+file = "crates/execution/src/capability/filesystem.rs"
+marker = "#[allow(clippy::useless_conversion)]"
+count = 1
+reason = "the field's C type is narrower on some targets than on this one (a device, inode or link count, an `unsigned long`), so the conversion does nothing only here"
+
+[[exception]]
+file = "crates/execution/src/capability/mod.rs"
+marker = "#[allow(clippy::box_collection)] // One word where a `Vec` is three."
+count = 1
+reason = "a box is one word where a `Vec` is three, in a value made for every authorization and seldom holding any"
+
+[[exception]]
+file = "crates/execution/src/capability/process.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/execution/src/egress/terminate.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/execution/src/isolation/handles.rs"
+marker = "#[allow(clippy::useless_conversion)]"
+count = 2
+reason = "the field's C type is narrower on some targets than on this one (a device, inode or link count, an `unsigned long`), so the conversion does nothing only here"
+
+[[exception]]
+file = "crates/execution/src/isolation/restore/engine.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 2
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/execution/src/isolation/restore/engine.rs"
+marker = "#[cfg_attr(not(feature = \"fault-injection\"), allow(clippy::unused_self))]"
+count = 1
+reason = "the method reads `self` only in builds with fault injection, where it reports each step"
+
+[[exception]]
+file = "crates/execution/src/isolation/restore/mod.rs"
+marker = "#[allow(clippy::useless_conversion, clippy::unnecessary_cast)]"
+count = 1
+reason = "a `stat`'s fields differ in width and sign by target, so the conversions do nothing only here"
+
+[[exception]]
+file = "crates/execution/src/isolation/restore/plan.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 1
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/execution/src/isolation/restore/plan.rs"
+marker = "#[allow(clippy::type_complexity)]"
+count = 1
+reason = "the return type spells out what its one caller takes apart; an alias would only move it"
+
+[[exception]]
+file = "crates/execution/src/isolation/restore/scan.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 2
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/execution/src/isolation/restore/scan.rs"
+marker = "#[allow(clippy::useless_conversion)]"
+count = 1
+reason = "the field's C type is narrower on some targets than on this one (a device, inode or link count, an `unsigned long`), so the conversion does nothing only here"
+
+[[exception]]
+file = "crates/execution/src/isolation/walk.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/execution/src/protected.rs"
+marker = "#[allow(clippy::useless_conversion)]"
+count = 5
+reason = "the field's C type is narrower on some targets than on this one (a device, inode or link count, an `unsigned long`), so the conversion does nothing only here"
+
+[[exception]]
+file = "crates/execution/src/sandbox/cgroup.rs"
+marker = "#[allow(clippy::useless_conversion)]"
+count = 1
+reason = "the field's C type is narrower on some targets than on this one (a device, inode or link count, an `unsigned long`), so the conversion does nothing only here"
+
+[[exception]]
+file = "crates/execution/src/sandbox/cgroup.rs"
+marker = "#[ignore = \"run by a_daemon_run_as_a_delegated_user_service_keeps_its_sandboxes_in_its_service\"]"
+count = 1
+reason = "run by a_daemon_run_as_a_delegated_user_service_keeps_its_sandboxes_in_its_service"
+
+[[exception]]
+file = "crates/execution/src/sandbox/filter_probe.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 1
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/execution/src/sandbox/mod.rs"
+marker = "#[allow(clippy::useless_conversion)]"
+count = 2
+reason = "the field's C type is narrower on some targets than on this one (a device, inode or link count, an `unsigned long`), so the conversion does nothing only here"
+
+[[exception]]
+file = "crates/execution/src/sandbox/orphans.rs"
+marker = "#[ignore = \"run by a_host_killed_while_its_sandbox_is_built_leaves_nothing_once_the_next_host_starts, as the host it kills\"]"
+count = 1
+reason = "run by a_host_killed_while_its_sandbox_is_built_leaves_nothing_once_the_next_host_starts, as the host it kills"
+
+[[exception]]
+file = "crates/execution/src/supervisor.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 2
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/execution/tests/common/mod.rs"
+marker = "#![allow(dead_code, unreachable_pub, unused_imports)]"
+count = 1
+reason = "a test support module compiled into several test binaries, each using part of it"
+
+[[exception]]
+file = "crates/execution/tests/common/mod.rs"
+marker = "#[allow(dead_code)]"
+count = 2
+reason = "a test helper not every test that includes its module uses"
+
+[[exception]]
+file = "crates/execution/tests/egress_gateway.rs"
+marker = "#[ignore = \"run inside a sandbox by its launch, as its egress forwarder\"]"
+count = 1
+reason = "run inside a sandbox by its launch, as its egress forwarder"
+
+[[exception]]
+file = "crates/execution/tests/fixtures/wheels.rs"
+marker = "#![allow(dead_code)]"
+count = 1
+reason = "a test support module compiled into several test binaries, each using part of it"
+
+[[exception]]
+file = "crates/execution/tests/process_grants.rs"
+marker = "#[allow(dead_code)]"
+count = 1
+reason = "a test helper only some of the file's tests call"
+
+[[exception]]
+file = "crates/execution/tests/restore_races.rs"
+marker = "#[ignore = \"run by the restore kill tests, in a process of their own\"]"
+count = 1
+reason = "run by the restore kill tests, in a process of their own"
+
+[[exception]]
+file = "crates/execution/tests/sandbox_adversarial.rs"
+marker = "#[ignore = \"run inside a sandbox by its launch, as its Landlock step\"]"
+count = 1
+reason = "run inside a sandbox by its launch, as its Landlock step"
+
+[[exception]]
+file = "crates/execution/tests/sandbox_cgroups.rs"
+marker = "#[ignore = \"run by a_host_without_a_delegated_cgroup_runs_nothing_and_records_it, as the host \\ with none\"]"
+count = 1
+reason = "run by a_host_without_a_delegated_cgroup_runs_nothing_and_records_it, as the host with none"
+
+[[exception]]
+file = "crates/extensions/src/discovery.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/inference/src/configuration.rs"
+marker = "#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]"
+count = 1
+reason = "the value is range-checked or clamped first, so nothing is truncated and no sign is lost"
+
+[[exception]]
+file = "crates/inference/src/configuration.rs"
+marker = "#[allow(clippy::cast_precision_loss)]"
+count = 1
+reason = "a count or score far below 2^52 turned into a ratio, which an f64 holds exactly enough"
+
+[[exception]]
+file = "crates/inference/src/embedding.rs"
+marker = "#[ignore = \"needs the pinned model's files; set OATH_EMBEDDER_DIR\"]"
+count = 2
+reason = "needs the pinned model's files; set OATH_EMBEDDER_DIR"
+
+[[exception]]
+file = "crates/inference/src/http.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/inference/src/routing.rs"
+marker = "#[allow(clippy::cast_precision_loss)]"
+count = 1
+reason = "a count or score far below 2^52 turned into a ratio, which an f64 holds exactly enough"
+
+[[exception]]
+file = "crates/inference/src/script.rs"
+marker = "#[expect(clippy::trivially_copy_pass_by_ref, reason = \"serde's skip_serializing_if passes a reference\")]"
+count = 1
+reason = "serde's skip_serializing_if passes a reference"
+
+[[exception]]
+file = "crates/inference/tests/anthropic_adapter.rs"
+marker = "#[ignore = \"calls the live Anthropic API; run by hand with a key and a model\"]"
+count = 1
+reason = "calls the live Anthropic API; run by hand with a key and a model"
+
+[[exception]]
+file = "crates/inference/tests/openai_adapter.rs"
+marker = "#[ignore = \"calls the live OpenAI API; run by hand with a key and a model\"]"
+count = 1
+reason = "calls the live OpenAI API; run by hand with a key and a model"
+
+[[exception]]
+file = "crates/inference/tests/support/mod.rs"
+marker = "#![allow(dead_code)]"
+count = 1
+reason = "a test support module compiled into several test binaries, each using part of it"
+
+[[exception]]
+file = "crates/protocol/src/command.rs"
+marker = "#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference."
+count = 1
+reason = "serde's `skip_serializing_if` passes a reference"
+
+[[exception]]
+file = "crates/protocol/src/command.rs"
+marker = "#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature"
+count = 1
+reason = "serde's `skip_serializing_if` passes a reference"
+
+[[exception]]
+file = "crates/protocol/src/command.rs"
+marker = "#[allow(missing_docs)]"
+count = 2
+reason = "the fields are named for what they measure and the struct's own documentation says what each is"
+
+[[exception]]
+file = "crates/protocol/src/transport.rs"
+marker = "#[allow(clippy::missing_const_for_fn, reason = \"mirrors the unix signature\")]"
+count = 1
+reason = "mirrors the unix signature"
+
+[[exception]]
+file = "crates/runtime/src/accounts.rs"
+marker = "#[allow(dead_code)]"
+count = 1
+reason = "a field the copied account file carries, read so the file parses; its value is not kept"
+
+[[exception]]
+file = "crates/runtime/src/agents.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 2
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/agents.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 2
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/runtime/src/curator.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/extensions.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/grants.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 2
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/instructions.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/kernels.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/mcp_sign_in.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 1
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/runtime/src/policy_files.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/restores.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/session.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 3
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/session/fork.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 1
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/runtime/src/session/restore.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 1
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/runtime/src/session/restore_listing.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 1
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/runtime/src/session/restore_plan.rs"
+marker = "#[allow(clippy::too_many_lines)]"
+count = 1
+reason = "one sequence of steps read in order; split up, its parts would hand state to each other with no meaning of their own"
+
+[[exception]]
+file = "crates/runtime/src/session/sign_in_waits.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 2
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/skills.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/turn.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 13
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/src/turn/python_result.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/runtime/tests/agent_inspection.rs"
+marker = "#![allow(dead_code)]"
+count = 1
+reason = "a test support module compiled into several test binaries, each using part of it"
+
+[[exception]]
+file = "crates/runtime/tests/child_agents_acceptance.rs"
+marker = "#![allow(dead_code)]"
+count = 1
+reason = "a test support module compiled into several test binaries, each using part of it"
+
+[[exception]]
+file = "crates/runtime/tests/child_agents_regressions.rs"
+marker = "#![allow(dead_code)]"
+count = 1
+reason = "a test support module compiled into several test binaries, each using part of it"
+
+[[exception]]
+file = "crates/runtime/tests/extension_network.rs"
+marker = "#[ignore = \"run inside a sandbox by its launch, as its egress forwarder\"]"
+count = 1
+reason = "run inside a sandbox by its launch, as its egress forwarder"
+
+[[exception]]
+file = "crates/runtime/tests/live_provider.rs"
+marker = "#[ignore = \"calls the live Anthropic API; run by hand with a key and a model\"]"
+count = 1
+reason = "calls the live Anthropic API; run by hand with a key and a model"
+
+[[exception]]
+file = "crates/runtime/tests/plan_deployments.rs"
+marker = "#[ignore = \"uses a person's ChatGPT plan; run by hand after `oath model login`\"]"
+count = 1
+reason = "uses a person's ChatGPT plan; run by hand after `oath model login`"
+
+[[exception]]
+file = "crates/runtime/tests/sandbox_completion_acceptance.rs"
+marker = "#[ignore = \"run by another test as a host with no delegated cgroup\"]"
+count = 1
+reason = "run by another test as a host with no delegated cgroup"
+
+[[exception]]
+file = "crates/runtime/tests/scratch.rs"
+marker = "#![allow(dead_code, reason = \"each test binary uses a different part of this module\")]"
+count = 1
+reason = "each test binary uses a different part of this module"
+
+[[exception]]
+file = "crates/runtime/tests/write_isolated_children.rs"
+marker = "#[allow(clippy::cast_precision_loss)]"
+count = 1
+reason = "a count or score far below 2^52 turned into a ratio, which an f64 holds exactly enough"
+
+[[exception]]
+file = "crates/runtime/tests/write_isolated_children.rs"
+marker = "#[allow(clippy::permissions_set_readonly_false)]"
+count = 1
+reason = "a test makes a stored blob writable to tamper with it, as an attacker on the same machine could"
+
+[[exception]]
+file = "crates/store/src/doctor.rs"
+marker = "#[allow(unreachable_patterns)]"
+count = 1
+reason = "a fallback for an enum with one variant on this platform or in this build, which gains others elsewhere"
+
+[[exception]]
+file = "crates/store/src/paths.rs"
+marker = "#[allow(clippy::unnecessary_cast, reason = \"f_type is a C word, signed on some targets\")]"
+count = 1
+reason = "f_type is a C word, signed on some targets"
+
+[[exception]]
+file = "crates/store/src/repository/extension.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/store/src/repository/inference.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/store/tests/commit_latency.rs"
+marker = "#[expect(clippy::print_stdout, reason = \"the measurement is what it prints\")]"
+count = 1
+reason = "the measurement is what it prints"
+
+[[exception]]
+file = "crates/store/tests/commit_latency.rs"
+marker = "#[ignore = \"a measurement, by hand: timing depends on the disk\"]"
+count = 1
+reason = "a measurement, by hand: timing depends on the disk"
+
+[[exception]]
+file = "crates/store/tests/common/mod.rs"
+marker = "#![allow(dead_code, unreachable_pub)]"
+count = 1
+reason = "a test support module compiled into several test binaries, each using part of it"
+
+[[exception]]
+file = "crates/store/tests/restore_writers.rs"
+marker = "#[allow(clippy::too_many_arguments)]"
+count = 1
+reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
+
+[[exception]]
+file = "crates/telemetry/src/eval.rs"
+marker = "#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature"
+count = 2
+reason = "serde's `skip_serializing_if` passes a reference"
+
+[[exception]]
+file = "crates/telemetry/src/export.rs"
+marker = "#[allow(missing_docs)]"
+count = 1
+reason = "the fields are named for what they measure and the struct's own documentation says what each is"
+
+[[exception]]
+file = "crates/telemetry/src/log.rs"
+marker = "#[ignore = \"run by a_commands_standard_error_is_redacted_scrubbed_and_cut\"]"
+count = 1
+reason = "run by a_commands_standard_error_is_redacted_scrubbed_and_cut"
+
+[[exception]]
+file = "crates/telemetry/src/metrics.rs"
+marker = "#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]"
+count = 1
+reason = "the value is range-checked or clamped first, so nothing is truncated and no sign is lost"
+
+[[exception]]
+file = "crates/telemetry/src/metrics.rs"
+marker = "#[allow(clippy::cast_precision_loss)]"
+count = 2
+reason = "a count or score far below 2^52 turned into a ratio, which an f64 holds exactly enough"
+
+[[exception]]
+file = "python/runtime-sdk/src/oath/plugin.py"
+marker = "except Exception as failure:  # noqa: BLE001 - every failure is answered"
+count = 1
+reason = "every failure is answered"
+
+[[exception]]
+file = "python/runtime-sdk/src/oath/skill_runner.py"
+marker = "except BaseException as error:  # noqa: BLE001 - the skill's own code, reported"
+count = 2
+reason = "the skill's own code, reported"
+
+[[exception]]
+file = "scripts/check_public_conformance.py"
+marker = "except Exception as e:  # noqa: BLE001, a crash is a finding"
+count = 1
+reason = "a crash is a finding"
+
+[[exception]]
+file = "scripts/check_public_conformance.py"
+marker = "except Exception:  # noqa: BLE001, failing to read is failing"
+count = 1
+reason = "failing to read is failing"
+
+[[exception]]
+file = "scripts/third_party_notices.py"
+marker = "import tomllib  # noqa: E402"
+count = 1
+reason = "imported after the version check that explains which Python it needs"
+
+[[exception]]
+file = "tests/benchmarks/src/benches/commit.rs"
+marker = "#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]"
+count = 1
+reason = "the value is range-checked or clamped first, so nothing is truncated and no sign is lost"
+
+[[exception]]
+file = "tests/benchmarks/src/main.rs"
+marker = "#![allow(clippy::print_stdout, clippy::print_stderr)]"
+count = 1
+reason = "a command-line program: what it prints is its output"
+
+[[exception]]
+file = "tests/contracts/tests/live.rs"
+marker = "#[ignore = \"calls a live Chat Completions server; run by hand with its URL and a model\"]"
+count = 1
+reason = "calls a live Chat Completions server; run by hand with its URL and a model"
+
+[[exception]]
+file = "tests/contracts/tests/live.rs"
+marker = "#[ignore = \"calls the live Anthropic API; run by hand with a key and a model\"]"
+count = 1
+reason = "calls the live Anthropic API; run by hand with a key and a model"
+
+[[exception]]
+file = "tests/contracts/tests/live.rs"
+marker = "#[ignore = \"calls the live OpenAI API; run by hand with a key and a model\"]"
+count = 1
+reason = "calls the live OpenAI API; run by hand with a key and a model"

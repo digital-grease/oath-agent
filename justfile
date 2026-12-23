@@ -7,7 +7,7 @@
 default: check
 
 # Everything CI runs, in the order CI runs it.
-check: fmt-check lint deps public-suffix-check model-catalog notices citations conformance attestation-check test schema-check doc
+check: fmt-check lint deps public-suffix-check model-catalog notices citations exceptions conformance attestation-check test schema-check doc
 
 # Build every crate.
 build:
@@ -120,6 +120,13 @@ notices:
 citations:
     python3 scripts/check_citations.py --self-test
     python3 scripts/check_citations.py
+
+# Every marked exception (a lint allowed away, an ignored test, `unsafe`,
+# `noqa`, a shellcheck exception) is listed with its reason. `--missing`
+# prints an entry to fill in for each one that is not.
+exceptions:
+    python3 scripts/check_marked_exceptions.py --self-test
+    python3 scripts/check_marked_exceptions.py
 
 # Fetch the public suffix list again and rewrite the vendored file and its
 # record, by hand: nothing fetches it at run time. Review the diff.
