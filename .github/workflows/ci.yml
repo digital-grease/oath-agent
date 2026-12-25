@@ -156,9 +156,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
-          tool: cargo-nextest@0.9.150
+          tool: cargo-nextest@0.9.154
 
       - name: Build and archive the tests
         run: cargo nextest archive --workspace --profile ci --archive-file nextest-archive.tar.zst
@@ -265,7 +265,7 @@ jobs:
       - name: actionlint
         run: |
           set -eu
-          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/03d0035246f3e81f36aed592ffb4bebf33a03106/scripts/download-actionlint.bash) 1.7.7
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/03d0035246f3e81f36aed592ffb4bebf33a03106/scripts/download-actionlint.bash) 1.7.12
           ./actionlint -color
 
   supply-chain:
