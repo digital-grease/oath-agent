@@ -466,17 +466,9 @@ pub(crate) fn load(
             curator_from_file = true;
             declared
         };
-        let Some(declared) = declared else {
-            return Err(RuntimeError::Configuration(format!(
-                "memory.curator names deployment `{name}`, which no models.toml declares"
-            )));
-        };
-        if !declared.workloads.iter().any(|w| is_memory(*w)) {
-            return Err(RuntimeError::Configuration(format!(
-                "memory.curator names deployment `{name}`, which declares no memory workload; \
-                 add MEMORY_EXTRACTION or MEMORY_CONSOLIDATION to its workloads in models.toml, \
-                 the consent to send memory to it"
-            )));
+        if let Some(why) = curator_refusal(name, declared.as_ref().map(|d| d.workloads.as_slice()))
+        {
+            return Err(RuntimeError::Configuration(why));
         }
     }
     if let Some(curator) = &curator
@@ -600,6 +592,24 @@ fn catalog_digest(
 }
 
 /// Whether `workload` is one of memory's.
+/// Why the deployment `name`, its workloads as declared where a `models.toml`
+/// declares it, cannot curate: declaring a memory workload is the consent to
+/// send memory to it.
+pub(crate) fn curator_refusal(name: &str, workloads: Option<&[WorkloadClass]>) -> Option<String> {
+    let Some(workloads) = workloads else {
+        return Some(format!(
+            "memory.curator names deployment `{name}`, which no models.toml declares"
+        ));
+    };
+    (!workloads.iter().any(|w| is_memory(*w))).then(|| {
+        format!(
+            "memory.curator names deployment `{name}`, which declares no memory workload; add \
+             MEMORY_EXTRACTION or MEMORY_CONSOLIDATION to its workloads in models.toml, the \
+             consent to send memory to it"
+        )
+    })
+}
+
 const fn is_memory(workload: WorkloadClass) -> bool {
     matches!(
         workload,

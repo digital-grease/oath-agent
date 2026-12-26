@@ -118,6 +118,23 @@ pub enum WorkloadClass {
     Embedding,
 }
 
+impl WorkloadClass {
+    /// Every class, in the order they are declared.
+    pub const ALL: [Self; 11] = [
+        Self::AgentForeground,
+        Self::AgentSubtask,
+        Self::Verification,
+        Self::MemoryExtraction,
+        Self::MemoryConsolidation,
+        Self::ContextCompaction,
+        Self::RetrievalRerank,
+        Self::VisionAnalysis,
+        Self::TitleGeneration,
+        Self::Classification,
+        Self::Embedding,
+    ];
+}
+
 /// An input or output modality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -132,6 +149,11 @@ pub enum Modality {
     Audio,
     /// Paged documents such as PDF.
     Document,
+}
+
+impl Modality {
+    /// Every modality, in the order they are declared.
+    pub const ALL: [Self; 4] = [Self::Text, Self::Image, Self::Audio, Self::Document];
 }
 
 /// How much a capability claim can be trusted.
@@ -248,6 +270,17 @@ pub enum PolicyTag {
 }
 
 impl PolicyTag {
+    /// Every label, in the order they are declared.
+    pub const ALL: [Self; 7] = [
+        Self::Local,
+        Self::Lan,
+        Self::Cloud,
+        Self::NoExternalRetention,
+        Self::TrainingOptout,
+        Self::RegionUs,
+        Self::RegionEu,
+    ];
+
     /// Whether this tag says where a deployment is reached, which is derived
     /// rather than declared.
     #[must_use]

@@ -459,16 +459,20 @@ enum Command {
     /// temporary are listed for information and fail nothing.
     Doctor(doctor::DoctorArgs),
 
-    /// Set up a model, from nothing to a verified answer.
+    /// Set up a model, from nothing to a verified answer, and any setting.
     ///
-    /// Asks, in order: the provider (an Anthropic API key, a ChatGPT plan,
-    /// an OpenAI API key or an OpenAI-compatible server), the deployment's
-    /// name, its key, sign-in or endpoint, and the model, drafted from the
-    /// endpoint's own list and the catalog of well-known models. It shows
-    /// what it will write to your models.toml and credentials.toml and asks
-    /// first, stores the key in your keyring or a protected file, then
-    /// probes the deployment and shows what it answered. Every answer can be
-    /// given as a flag; the key only on standard input, with --key-stdin.
+    /// Asks, in order: the provider (Anthropic, by a key, a sign-in or this
+    /// machine's own identity; a ChatGPT plan; an OpenAI API key; or an
+    /// OpenAI-compatible server), the deployment's name, its key, sign-in or
+    /// endpoint, and the model, drafted from the endpoint's own list and the
+    /// catalog of well-known models. Then it lists every other setting oath
+    /// has, by subject, with what each holds now, to change or pass over. It
+    /// shows what it will write to your models.toml, credentials.toml and
+    /// config.toml and asks first, stores the key in your keyring or a
+    /// protected file, then probes the deployment and shows what it answered.
+    /// Every answer can be given as a flag; the key only on standard input,
+    /// with --key-stdin. Run again, it also offers the settings alone, as
+    /// --settings does.
     Setup(setup::SetupArgs),
 
     /// Back up the store, its artifacts and your configuration.

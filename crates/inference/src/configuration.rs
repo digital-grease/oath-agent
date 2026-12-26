@@ -476,7 +476,8 @@ fn section<'t>(table: &'t toml::Table, key: &str) -> Result<Vec<(&'t String, &'t
     }
 }
 
-const MODEL_KEYS: &[&str] = &[
+/// The keys a `[models.<name>]` entry holds.
+pub const MODEL_KEYS: &[&str] = &[
     "family",
     "version",
     "provider_agnostic_name",
@@ -491,7 +492,8 @@ const MODEL_KEYS: &[&str] = &[
     "image_long_edge",
 ];
 
-const DEPLOYMENT_KEYS: &[&str] = &[
+/// The keys a `[deployments.<name>]` entry holds.
+pub const DEPLOYMENT_KEYS: &[&str] = &[
     "model",
     "provider",
     "provider_model",
@@ -707,7 +709,17 @@ fn workload_scores(table: &toml::Table) -> std::result::Result<Vec<WorkloadScore
 }
 
 /// The most a percentage in `[routing]` may be.
-const MAX_PERCENT: u64 = 100;
+pub const MAX_PERCENT: u64 = 100;
+
+/// The keys a deployment's `pricing` holds.
+pub const PRICING_KEYS: &[&str] = &[
+    "input",
+    "output",
+    "cached_input",
+    "cache_write",
+    "reasoning",
+    "effective_from",
+];
 
 fn routing(table: &toml::Table) -> Result<RoutingDeclaration> {
     let what = |reason: &str| {
@@ -991,12 +1003,7 @@ fn pricing(entry: &Entry<'_>) -> Result<Option<DeclaredPricing>> {
     let Some(table) = value.as_table() else {
         return entry.fail("`pricing` is a table of prices per million tokens");
     };
-    if table.keys().any(|k| {
-        !matches!(
-            k.as_str(),
-            "input" | "output" | "cached_input" | "cache_write" | "reasoning" | "effective_from"
-        )
-    }) {
+    if table.keys().any(|k| !PRICING_KEYS.contains(&k.as_str())) {
         return entry.fail(
             "`pricing` names `input`, `output`, `cached_input`, `cache_write`, `reasoning` \
              and `effective_from` only",

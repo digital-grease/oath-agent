@@ -4,8 +4,8 @@ How to install oath, set it up and use it day to day.
 
 1. [Install](install.md): what the machine needs, `just install`, release
    binaries, the user service and uninstalling.
-2. [First run](first-run.md): `oath setup` for an Anthropic key, a ChatGPT
-   plan, an OpenAI key or an OpenAI-compatible server.
+2. [First run](first-run.md): `oath setup` for Anthropic, a ChatGPT plan,
+   an OpenAI key or an OpenAI-compatible server, and every setting oath has.
 3. [Anthropic with no API key](anthropic-without-a-key.md): workload
    identity federation, and signing in with your browser.
 4. [Configuration](configuration.md): every file oath reads, every key,

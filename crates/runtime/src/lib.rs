@@ -343,7 +343,9 @@
 //! so the command line reaches none of the crates beneath: a key kept in the keyring judged reachable or in its
 //! protected file, and where each binding's material is found; an endpoint's listing and the catalog's drafts; the
 //! person's two files read with the host's own readers before they are written; a probe's failure in a provider
-//! failure's terms; and the refusal, naming where the host looked, when no deployment is declared.
+//! failure's terms; and the refusal, naming where the host looked, when no deployment is declared. [`options`] is
+//! every setting those files hold that setup offers, with what each does and takes, held by a test to the readers' own
+//! key lists, so that a key gained is one a person is shown.
 //!
 //! # A daemon's stop
 //!
@@ -565,6 +567,7 @@ pub mod messages;
 pub mod models;
 pub mod notify;
 pub mod observation;
+pub mod options;
 mod pause;
 pub mod plugin_delivery;
 pub mod plugins;

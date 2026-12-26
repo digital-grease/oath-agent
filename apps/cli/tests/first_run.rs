@@ -260,8 +260,8 @@ fn setup_by_flags_ends_in_a_verified_answer_and_keeps_the_key_in_one_file() {
 }
 
 // The same flow by answers, in its order: the kind from the alphabetical list,
-// the name, the key, the model from the listing and the catalog, the
-// difference, and a yes.
+// the name, the key, the model from the listing and the catalog, the list of
+// every other setting, passed over with Enter, the difference, and a yes.
 #[test]
 fn setup_by_answers_asks_in_order_and_ends_in_a_verified_answer() {
     let person = Person::new();
@@ -274,17 +274,22 @@ fn setup_by_answers_asks_in_order_and_ends_in_a_verified_answer() {
     let endpoint = stub.endpoint(Wire::Responses);
     let output = person.run(
         &["setup", "--endpoint", &endpoint],
-        Some(&format!("3\nwork-gpt\n{KEY}\n1\ny\n")),
+        Some(&format!("3\nwork-gpt\n{KEY}\n1\n\ny\n")),
     );
     let text = ok(&output);
     let order = [
-        "1) Anthropic API key",
-        "2) ChatGPT plan",
+        "1) Anthropic: an API key, a browser sign-in, or this machine's own identity",
+        "2) ChatGPT plan: ",
         "3) OpenAI API key",
-        "4) OpenAI-compatible server",
+        "4) OpenAI-compatible server: ",
         "Deployment name [openai]",
         "OpenAI API key (not shown)",
         "1) gpt-6.1-terra",
+        "Everything else has a default that works.",
+        "This deployment: ",
+        "The sandbox: ",
+        "Set up elsewhere: ",
+        "Settings (a number, or Enter to go on)",
         "Write these changes?",
         "work-gpt answered: \"READY\"",
     ];
@@ -318,7 +323,7 @@ fn setup_for_a_compatible_server_takes_its_reported_window_and_asks_the_rest() {
     );
     let output = person.run(
         &["setup"],
-        Some(&format!("4\nlocal\n{}\nn\n1\n4096\ny\n", stub.base)),
+        Some(&format!("4\nlocal\n{}\nn\n1\n4096\n\ny\n", stub.base)),
     );
     let text = ok(&output);
     assert!(
@@ -402,13 +407,13 @@ fn setup_harms_nothing_it_was_not_told_to_change() {
                 .spawn()
                 .unwrap(),
         );
-        child
+        // One refused before its key is read may be gone already.
+        let _ = child
             .child()
             .stdin
             .take()
             .unwrap()
-            .write_all(format!("{KEY}\n").as_bytes())
-            .unwrap();
+            .write_all(format!("{KEY}\n").as_bytes());
         child.wait_with_output()
     };
 
@@ -496,7 +501,7 @@ fn setup_harms_nothing_it_was_not_told_to_change() {
         .stdin
         .take()
         .unwrap()
-        .write_all(format!("\n{KEY}\nn\n").as_bytes())
+        .write_all(format!("\n{KEY}\n\nn\n").as_bytes())
         .unwrap();
     let declined = child.wait_with_output();
     let text = ok(&declined);
@@ -1250,7 +1255,7 @@ fn model_add_with_no_model_offers_setups_list_and_a_number_picks_one() {
     let last = known.len() + 1;
     let added = person.run(
         &["model", "add", "anthropic", "--endpoint", &endpoint],
-        Some(&format!("\n{last}\n\ny\n")),
+        Some(&format!("\n{last}\n\n\ny\n")),
     );
     let text = ok(&added);
     in_order(
@@ -1315,7 +1320,7 @@ fn model_add_names_a_second_deployment_after_its_model_where_the_kinds_name_is_t
         "--endpoint",
         endpoint.as_str(),
     ];
-    let text = ok(&person.run(&args, Some("\n\ny\n")));
+    let text = ok(&person.run(&args, Some("\n\n\ny\n")));
     in_order(
         &text,
         &[
@@ -1560,7 +1565,7 @@ fn model_add_with_yes_and_two_kept_keys_refuses_naming_them() {
         before
     );
 
-    let text = ok(&person.run(&args, Some("2\n\ny\n")));
+    let text = ok(&person.run(&args, Some("2\n\n\ny\n")));
     in_order(
         &text,
         &[
@@ -1609,7 +1614,7 @@ fn model_add_on_a_compatible_server_offers_its_address_and_the_key_kept_for_it()
     let address = format!("{}/v1/chat/completions", stub.base);
     let text = ok(&person.run(
         &["model", "add", "compatible"],
-        Some("\n\nQwen/Qwen3-32B\n4096\n\ny\n"),
+        Some("\n\nQwen/Qwen3-32B\n4096\n\n\ny\n"),
     ));
     in_order(
         &text,
@@ -1641,4 +1646,507 @@ fn model_add_on_a_compatible_server_offers_its_address_and_the_key_kept_for_it()
         None,
     ));
     assert!(probed.contains("check      pass basic"), "{probed}");
+}
+
+/// A program at `path` that prints one line and does nothing else.
+fn a_program(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "#!/bin/sh\necho access\n").unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+// A person who does not know Claude can be reached without an API key is told
+// so: every way is a line of one question, and each asks for what it needs, an
+// answer that is not one asked again with why. Anthropic's `ant` is found on
+// their `PATH`, Apache's of the same name passed over; a program the host's own
+// `PATH` lacks is named by its full path; and a key is still what Enter takes.
+#[test]
+fn every_way_to_reach_claude_is_offered_and_each_asks_what_it_needs() {
+    let person = Person::new();
+    let bin = person.path("home/bin");
+    let apache = person.path("home/apache");
+    a_program(&bin.join("ant"));
+    a_program(&bin.join("mint"));
+    std::fs::create_dir_all(&apache).unwrap();
+    std::fs::write(
+        apache.join("ant"),
+        "#! /bin/sh\n# Licensed to the Apache Software Foundation (ASF)\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        apache.join("ant"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let token = person.path("home/token");
+    std::fs::write(&token, "identity").unwrap();
+    let path = format!("{}:{}:/usr/bin:/bin", apache.display(), bin.display());
+    let answers = person.path("answers");
+    let add = |lines: &[&str]| {
+        std::fs::write(&answers, format!("{}\n", lines.join("\n"))).unwrap();
+        ok(&person
+            .command()
+            .args(["model", "add", "anthropic", "claude-sonnet-5-5"])
+            .env("PATH", &path)
+            .stdin(std::fs::File::open(&answers).unwrap())
+            .output()
+            .unwrap())
+    };
+    let ant = bin.join("ant").display().to_string();
+    let mint = bin.join("mint").display().to_string();
+
+    // The sign-in: found where it is, the name, no setting, a yes.
+    let text = add(&["2", "", "console", "", "y"]);
+    in_order(
+        &text,
+        &[
+            "How does oath get access to Claude?",
+            "  1) An API key",
+            "  2) Anthropic's `ant`, signed in with your browser",
+            "  3) Another program that prints an access token",
+            "  4) The identity your cloud, cluster or CI gives this machine",
+            "Access (1 to 4) [1]: ",
+            &format!("Where `ant` is [{ant}]: "),
+            &format!("run `{ant} auth login`"),
+        ],
+    );
+    assert!(!text.contains("(not shown)"), "no key is asked: {text}");
+    assert!(
+        person.file("credentials.toml").contains(&format!(
+            "access_token_command = [\"{ant}\", \"auth\", \"print-credentials\", \
+             \"--access-token\"]"
+        )),
+        "{}",
+        person.file("credentials.toml")
+    );
+
+    // A federation, each identifier judged as it is typed; its token printed
+    // by a program found on the person's `PATH`, with a variable it needs.
+    let organization = "01234567-89ab-cdef-0123-456789abcdef";
+    let text = add(&[
+        "9",
+        "4",
+        "acme",
+        organization,
+        "rule",
+        "fdrl_01",
+        "",
+        "wrkspc_01",
+        "2",
+        "mint --audience 'https://api.anthropic.com'",
+        "PATH",
+        "CI_TOKEN",
+        "ci",
+        "",
+        "y",
+    ]);
+    for asked_again in [
+        "\"9\" is not one of 1 to 4",
+        "an Anthropic organization's id is a UUID",
+        "a federation rule's id begins `fdrl_`",
+        "a token command's PATH is the system's",
+    ] {
+        assert_eq!(
+            text.matches(asked_again).count(),
+            1,
+            "{asked_again}: {text}"
+        );
+    }
+    let doc: toml::Table = person.file("credentials.toml").parse().unwrap();
+    let words = |key: &str| doc["credentials"]["ci"][key].clone();
+    assert_eq!(words("organization").as_str(), Some(organization));
+    assert_eq!(words("workspace").as_str(), Some("wrkspc_01"));
+    assert_eq!(
+        words("identity_token_command"),
+        toml::Value::from(vec![
+            mint.clone(),
+            "--audience".to_owned(),
+            "https://api.anthropic.com".to_owned()
+        ])
+    );
+    assert_eq!(
+        words("environment_kept"),
+        toml::Value::from(vec!["CI_TOKEN"])
+    );
+    assert!(doc["credentials"]["ci"].get("service_account").is_none());
+
+    // The same, its token in a file that must be there.
+    let token = token.display().to_string();
+    let text = add(&[
+        "4",
+        organization,
+        "fdrl_01",
+        "svac_01",
+        "",
+        "1",
+        "token",
+        "/nowhere/token",
+        &token,
+        "pod",
+        "",
+        "y",
+    ]);
+    assert!(text.contains("a full path is needed"), "{text}");
+    assert!(text.contains("/nowhere/token cannot be read"), "{text}");
+    let doc: toml::Table = person.file("credentials.toml").parse().unwrap();
+    assert_eq!(
+        doc["credentials"]["pod"]["identity_token_file"].as_str(),
+        Some(token.as_str())
+    );
+
+    // Enter takes a key, and a provider with an address of its own is offered
+    // at it: a gateway's in its place takes the provider's path.
+    let gateway = Stub::start(Wire::Messages, json!([]), Some(KEY), None);
+    let text = add(&["", &gateway.base, "", KEY, "keyed", "", "y"]);
+    in_order(
+        &text,
+        &[
+            "Endpoint, or a gateway's in its place [https://api.anthropic.com/v1/messages]: ",
+            "Anthropic API key (not shown): ",
+            "no key was given",
+            "Anthropic API key (not shown): ",
+        ],
+    );
+    let doc: toml::Table = person.file("models.toml").parse().unwrap();
+    assert_eq!(
+        doc["deployments"]["keyed"]["endpoint"].as_str(),
+        Some(gateway.endpoint(Wire::Messages).as_str())
+    );
+    ok(&person.run(&["config", "validate"], None));
+}
+
+// A setting a person never heard of is found and changed in setup: listed by
+// what it is about with what it holds, an answer the host would refuse asked
+// again, the deployment's own and the machine's together in one difference and
+// one yes, and in effect afterwards.
+#[test]
+fn setup_shows_every_setting_and_writes_those_changed_with_the_rest() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    let args = ["setup", "--provider", "anthropic", "--endpoint", &endpoint];
+    let lines = [
+        "",
+        KEY,
+        "claude-opus-5-5",
+        // This deployment, its fourth setting: a timeout, first past its bound.
+        "1",
+        "4",
+        "9000",
+        "900",
+        "",
+        // Turns: how hard a model thinks.
+        "5",
+        "1",
+        "hard",
+        "high",
+        "",
+        // Required checks, asked at once since there is one setting: a folder
+        // and two commands.
+        "8",
+        "project",
+        "/home/me/project",
+        "cargo test",
+        "cargo clippy -- -D warnings",
+        "",
+        // Memory: an embedding server, which asks its own questions.
+        "9",
+        "1",
+        "http://127.0.0.1:8081/v1/embeddings",
+        "nomic-embed-text",
+        "768",
+        "",
+        "",
+        // Elsewhere, and on.
+        "15",
+        "",
+        "y",
+    ];
+    let text = ok(&person.run(&args, Some(&format!("{}\n", lines.join("\n")))));
+    in_order(
+        &text,
+        &[
+            "deployment.timeout_seconds: 600",
+            "takes: a whole number from 1 to 3,600; for example, 900",
+            "a whole number from 1 to 3,600 is needed",
+            "deployment.timeout_seconds is now: 900",
+            "This deployment: its price, timeouts and what it is used for  (1 changed)",
+            "turn.reasoning: medium",
+            "one of off, minimal, low, medium, high, xhigh, max is needed",
+            "turn.reasoning is now: high, set by you",
+            "a folder's full path is needed",
+            "verify.required is now: in /home/me/project, cargo test; cargo clippy -- -D warnings",
+            "memory.embedding is now: ",
+            "a file in integrations/, then `oath extension list`",
+            "+ timeout_seconds = 900",
+            "+ reasoning = \"high\"",
+            "Write these changes? [y/N]: ",
+            "config.toml.",
+            "anthropic answered: \"READY\"",
+        ],
+    );
+    assert_eq!(text.matches("Write these changes?").count(), 1);
+    let shown: serde_json::Value =
+        serde_json::from_str(&printed(&person.run(&["config", "show", "--json"], None))).unwrap();
+    let effective = |key: &str| {
+        shown["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["key"] == key)
+            .unwrap_or_else(|| panic!("{key}: {shown}"))["effective"]
+            .clone()
+    };
+    assert_eq!(effective("turn.reasoning"), json!("high"));
+    assert_eq!(effective("memory.embedding")["dimensions"], json!(768));
+    assert_eq!(
+        effective("verify.required"),
+        json!([{ "folder": "/home/me/project",
+                 "checks": ["cargo test", "cargo clippy -- -D warnings"] }])
+    );
+
+    // Once a deployment is there the first question offers the settings
+    // alone, which ask nothing of a provider and probe nothing; `-` takes one
+    // back to its default, out of the file.
+    let models = person.file("models.toml");
+    let asked = stub.seen().len();
+    let text = ok(&person.run(&["setup"], Some("5\n3\n1\n-\n\n\ny\n")));
+    in_order(
+        &text,
+        &[
+            "  5) None: only change settings",
+            "Provider (1 to 5): ",
+            "Every setting has a default that works.",
+            "turn.reasoning: high, set by you",
+            "turn.reasoning is now: medium",
+            "- reasoning = \"high\"",
+            "in effect from the next `oath`",
+        ],
+    );
+    assert!(!person.file("config.toml").contains("reasoning"));
+    assert!(person.file("config.toml").contains("nomic-embed-text"));
+    assert_eq!(person.file("models.toml"), models);
+    assert_eq!(stub.seen().len(), asked, "nothing was sent");
+}
+
+// The same by flags, asking nothing: `--set` beside a deployment's answers, and
+// with `--settings` alone. One the host would refuse, or no setting's name,
+// writes nothing.
+#[test]
+fn any_setting_is_set_by_flag() {
+    let person = Person::new();
+    let endpoint = "http://127.0.0.1:9/v1/chat/completions";
+    let add = [
+        "model",
+        "add",
+        "compatible",
+        "local",
+        "--endpoint",
+        endpoint,
+        "--no-key",
+        "--context-limit",
+        "32768",
+        "--output-limit",
+        "4096",
+        "--yes",
+    ];
+    let with = |more: &[&'static str]| [&add[..], more].concat();
+    for (refused, said_why) in [
+        ("deployment.slots=0", "a whole number from 1 to 64"),
+        ("deployment.slot=1", "names no setting"),
+        ("memory.curator=compatible", "declares no memory workload"),
+    ] {
+        let output = person.run(&with(&["--set", refused]), None);
+        assert!(!output.status.success(), "{refused}");
+        assert!(said(&output).contains(said_why), "{}", said(&output));
+        assert!(!person.config().join("models.toml").exists());
+    }
+    // A curator is right with its deployment's workloads, in either order.
+    ok(&person.run(
+        &with(&[
+            "--set",
+            "memory.curator=compatible",
+            "--set",
+            "deployment.workloads=AGENT_FOREGROUND MEMORY_EXTRACTION",
+            "--set",
+            "deployment.pricing=input=0.5 output=1",
+        ]),
+        None,
+    ));
+    let doc: toml::Table = person.file("models.toml").parse().unwrap();
+    let deployment = &doc["deployments"]["compatible"];
+    assert_eq!(
+        deployment["workloads"],
+        toml::Value::from(vec!["AGENT_FOREGROUND", "MEMORY_EXTRACTION"])
+    );
+    assert_eq!(deployment["pricing"]["input"].as_float(), Some(0.5));
+    assert!(
+        person
+            .file("config.toml")
+            .contains("curator = \"compatible\"")
+    );
+
+    let text = ok(&person.run(
+        &[
+            "setup",
+            "--settings",
+            "--set",
+            "shell.theme=nord",
+            "--set",
+            "notify.bell=yes",
+            "--yes",
+        ],
+        None,
+    ));
+    assert!(!text.contains("Which provider?"), "{text}");
+    let config = person.file("config.toml");
+    for line in [
+        "theme = \"nord\"",
+        "bell = true",
+        "curator = \"compatible\"",
+    ] {
+        assert!(config.contains(line), "{line}: {config}");
+    }
+    let refused = person.run(
+        &[
+            "setup",
+            "--settings",
+            "--set",
+            "deployment.slots=2",
+            "--yes",
+        ],
+        None,
+    );
+    assert!(!refused.status.success());
+    ok(&person.run(&["config", "validate"], None));
+}
+
+// What a person set of a deployment by hand outlives its setup run again: all
+// of it where it serves the same model at the same address, and where it serves
+// another or is reached at another, what is the deployment's own, never the old
+// one's price.
+#[test]
+fn setup_run_again_keeps_what_was_set_of_the_deployment() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    set_up_anthropic(&person, &endpoint);
+    let mine = person.file("models.toml")
+        + "timeout_seconds = 900\npricing = { input = 5, output = 25 }\n";
+    std::fs::write(person.config().join("models.toml"), &mine).unwrap();
+    ok(&person.run(&["config", "validate"], None));
+    let again = |model: &str, endpoint: &str, extra: &[&str]| {
+        let args = [
+            &[
+                "setup",
+                "--provider",
+                "anthropic",
+                "--model",
+                model,
+                "--endpoint",
+                endpoint,
+                "--key-stdin",
+                "--yes",
+            ],
+            extra,
+        ]
+        .concat();
+        ok(&person.run(&args, Some(&format!("{KEY}\n"))))
+    };
+    let first = {
+        let doc: toml::Table = mine.parse().unwrap();
+        doc["deployments"]["anthropic"]["provider_model"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let text = again(&first, &endpoint, &[]);
+    assert!(text.contains("The files already say this"), "{text}");
+    assert_eq!(person.file("models.toml"), mine);
+
+    let moved = anthropic_stub();
+    for (model, endpoint) in [
+        ("claude-unlisted-1", &endpoint),
+        (first.as_str(), &moved.endpoint(Wire::Messages)),
+    ] {
+        std::fs::write(person.config().join("models.toml"), &mine).unwrap();
+        again(model, endpoint, &["--replace"]);
+        let doc: toml::Table = person.file("models.toml").parse().unwrap();
+        let deployment = &doc["deployments"]["anthropic"];
+        assert_eq!(deployment["timeout_seconds"].as_integer(), Some(900));
+        assert!(deployment.get("pricing").is_none(), "{deployment}");
+    }
+}
+
+// A `config.toml` the host sets aside stops no provider's setup: its settings
+// are not offered, with why, and it is left as it is. And a file another
+// program wrote while the questions stood is never written over.
+#[test]
+fn setup_never_writes_over_what_it_did_not_read() {
+    let person = Person::new();
+    let stub = anthropic_stub();
+    let endpoint = stub.endpoint(Wire::Messages);
+    std::fs::create_dir_all(person.config()).unwrap();
+    let broken = "schema_version = 1\n[shell]\nhistory = \"many\"\n";
+    std::fs::write(person.config().join("config.toml"), broken).unwrap();
+    let args = [
+        "setup",
+        "--provider",
+        "anthropic",
+        "--model",
+        "claude-opus-5-5",
+        "--endpoint",
+        &endpoint,
+    ];
+    let text = ok(&person.run(&args, Some(&format!("\n{KEY}\n\ny\n"))));
+    in_order(
+        &text,
+        &[
+            "Your config.toml's settings are not offered: ",
+            "config.toml does not parse, so it is not written over",
+            "This deployment: ",
+            "Settings (a number, or Enter to go on): ",
+            "anthropic answered: \"READY\"",
+        ],
+    );
+    assert!(!text.contains("The sandbox: "), "{text}");
+    assert_eq!(person.file("config.toml"), broken);
+
+    std::fs::write(person.config().join("config.toml"), "schema_version = 1\n").unwrap();
+    let mut command = person.command();
+    let mut child = crate::scratch::Started::new(
+        command
+            .args(["setup", "--settings", "--set", "shell.history=5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.child().stdin.take().unwrap();
+    let mut stdout = child.child().stdout.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    let mut seen = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !seen.ends_with(b"Write these changes? [y/N]: ") {
+        assert_eq!(
+            std::io::Read::read(&mut stdout, &mut byte).unwrap(),
+            1,
+            "{}",
+            String::from_utf8_lossy(&seen)
+        );
+        seen.push(byte[0]);
+    }
+    let theirs = "schema_version = 1\n[shell]\nhistory = 7\n";
+    std::fs::write(person.config().join("config.toml"), theirs).unwrap();
+    stdin.write_all(b"y\n").unwrap();
+    drop(stdin);
+    let output = child.wait_with_output();
+    assert!(!output.status.success());
+    assert!(
+        said(&output).contains("changed while you answered"),
+        "{}",
+        said(&output)
+    );
+    assert_eq!(person.file("config.toml"), theirs);
 }

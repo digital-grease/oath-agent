@@ -232,6 +232,18 @@ pub(crate) fn plan_models(
     crate::block_on_multi(async move { accounts::catalog(&plan).await.map_err(account_error) })
 }
 
+/// The name of every account signed in here.
+pub(crate) fn kept() -> Vec<String> {
+    store()
+        .ok()
+        .and_then(|accounts| accounts.list().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| record.tokens.is_some())
+        .map(|record| record.account)
+        .collect()
+}
+
 /// Whether `account` is kept here and signed in.
 pub(crate) fn signed_in(account: &str) -> bool {
     store()

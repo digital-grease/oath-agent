@@ -1,0 +1,1225 @@
+//! Every setting a person's own files hold that `oath setup` offers: what
+//! each does in one line, what it takes, and what holds where nothing sets it.
+//!
+//! A person should not have to know that something can be configured before
+//! they can configure it, so setup shows this table and the readers' key lists
+//! are held to it: a key a reader reads that is neither here nor in
+//! [`ASKED`] or [`NOT_OFFERED`], with why, fails a test. Three files are
+//! covered, those setup writes: `models.toml`'s entry for the deployment being
+//! set up and for its model, and `[routing]`; the variable its binding in
+//! `credentials.toml` reads last; and `config.toml`. What has a file or a
+//! command of its own is named in [`ELSEWHERE`].
+//!
+//! The table says what to type and never judges it: a value is judged by the
+//! reader of the file it goes in, once it is in it.
+
+use oath_core::inference::{
+    Modality, ModelLifecycle, PolicyTag, ReasoningIntensity, WorkloadClass,
+};
+use oath_execution::sandbox::toolchain;
+pub use oath_inference::configuration::MODEL_KEYS;
+use oath_inference::configuration::{MAX_PERCENT, MAX_SLOTS, MAX_TIMEOUT_SECONDS, PRICING_KEYS};
+
+use crate::settings;
+
+/// The largest whole number a file holds.
+const ANY: u64 = i64::MAX.unsigned_abs();
+
+/// What a setting takes, and so what a person is told to type.
+#[derive(Debug, Clone, Copy)]
+pub enum Takes {
+    /// Yes or no.
+    YesNo,
+    /// A whole number, both ends included.
+    Whole {
+        /// The least.
+        from: u64,
+        /// The most; the largest a file holds for no bound of its own.
+        to: u64,
+    },
+    /// A size in bytes or binary units.
+    Size,
+    /// One word or line.
+    Text,
+    /// A theme there is, by its name.
+    Theme,
+    /// One of these words.
+    OneOf(fn() -> Vec<String>),
+    /// Any of these words, or none.
+    SomeOf(fn() -> Vec<String>),
+    /// Words, each a path, a file's name or a glob.
+    List,
+    /// A program and its arguments.
+    Program,
+    /// `name=value`, each a word.
+    Pairs,
+    /// `name=number`, the names these.
+    Numbers(fn() -> Vec<String>),
+    /// Where memory's vectors come from: nowhere, the local model or a server.
+    Embedding,
+    /// A folder and the commands a pass in it must have run.
+    Checks,
+}
+
+impl Takes {
+    /// What to type, in words.
+    #[must_use]
+    pub fn in_words(self) -> String {
+        let listed = |names: fn() -> Vec<String>| names().join(", ");
+        match self {
+            Self::YesNo => "yes or no".to_owned(),
+            Self::Whole { from, to: ANY } => format!("a whole number from {from}"),
+            Self::Whole { from, to } => {
+                format!("a whole number from {from} to {}", grouped(to))
+            }
+            Self::Size => "a size, in KiB, MiB, GiB or TiB".to_owned(),
+            Self::Text => "a word or a line".to_owned(),
+            Self::Theme => "a theme's name".to_owned(),
+            Self::OneOf(names) => format!("one of {}", listed(names)),
+            Self::SomeOf(names) => format!("none, or any of {}", listed(names)),
+            Self::List => {
+                "none, or each with a space before the next, quoted where one holds a space"
+                    .to_owned()
+            }
+            Self::Program => {
+                "a program and its arguments, as you would type them; no shell reads them"
+                    .to_owned()
+            }
+            Self::Pairs => "name=value, with a space between two".to_owned(),
+            Self::Numbers(names) => format!(
+                "name=number, with a space between two, the names {}",
+                listed(names)
+            ),
+            Self::Embedding => {
+                "local, for the model oath runs itself, or an embedding server's URL".to_owned()
+            }
+            Self::Checks => "a folder's full path, then its commands".to_owned(),
+        }
+    }
+}
+
+/// One setting offered.
+#[derive(Debug, Clone, Copy)]
+pub struct Offered {
+    /// Its key: in `config.toml`, its dotted path; else `deployment.`,
+    /// `model.`, `routing.` or `credential.` and the key in that entry.
+    pub key: &'static str,
+    /// What it does.
+    pub about: &'static str,
+    /// What it takes.
+    pub takes: Takes,
+    /// What holds where nothing sets it and it has no default to show.
+    pub unset: &'static str,
+    /// An answer it takes.
+    pub example: &'static str,
+}
+
+/// Settings about one thing.
+#[derive(Debug, Clone, Copy)]
+pub struct Group {
+    /// What they are about.
+    pub title: &'static str,
+    /// The settings.
+    pub settings: &'static [Offered],
+}
+
+/// Which file and entry a setting is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// `models.toml`, the deployment being set up.
+    Deployment,
+    /// `models.toml`, the model it serves.
+    Model,
+    /// `models.toml`, `[routing]`.
+    Routing,
+    /// `credentials.toml`, the deployment's binding.
+    Credential,
+    /// `config.toml`.
+    Config,
+}
+
+impl Offered {
+    /// Where it is, and its key there.
+    #[must_use]
+    pub fn place(&self) -> (Place, &'static str) {
+        for (prefix, place) in [
+            ("deployment.", Place::Deployment),
+            ("model.", Place::Model),
+            ("routing.", Place::Routing),
+            ("credential.", Place::Credential),
+        ] {
+            if let Some(key) = self.key.strip_prefix(prefix) {
+                return (place, key);
+            }
+        }
+        (Place::Config, self.key)
+    }
+}
+
+impl Group {
+    /// Whether its settings are the machine's, in `config.toml`, rather than
+    /// a deployment's, a model's or routing's.
+    #[must_use]
+    pub fn is_config(&self) -> bool {
+        self.settings
+            .iter()
+            .all(|setting| setting.place().0 == Place::Config)
+    }
+}
+
+/// The setting `key` names.
+#[must_use]
+pub fn named(key: &str) -> Option<&'static Offered> {
+    GROUPS
+        .iter()
+        .flat_map(|group| group.settings)
+        .find(|setting| setting.key == key)
+}
+
+/// `n` with its thousands grouped by commas: `400,000`.
+#[must_use]
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A closed vocabulary's names as the files spell them.
+fn spelled<T: serde::Serialize>(all: impl IntoIterator<Item = T>) -> Vec<String> {
+    all.into_iter()
+        .filter_map(|one| match serde_json::to_value(one) {
+            Ok(serde_json::Value::String(name)) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The workload classes a deployment may name: an embedding source is
+/// configured apart.
+fn workloads() -> Vec<String> {
+    spelled(
+        WorkloadClass::ALL
+            .into_iter()
+            .filter(|class| *class != WorkloadClass::Embedding),
+    )
+}
+
+/// The policy labels a person declares: where a deployment is reached is
+/// derived.
+fn policy_tags() -> Vec<String> {
+    spelled(PolicyTag::ALL.into_iter().filter(|tag| !tag.is_location()))
+}
+
+fn modalities() -> Vec<String> {
+    spelled(Modality::ALL)
+}
+
+fn lifecycles() -> Vec<String> {
+    spelled([
+        ModelLifecycle::Active,
+        ModelLifecycle::Deprecated,
+        ModelLifecycle::Disabled,
+    ])
+}
+
+fn levels() -> Vec<String> {
+    spelled(ReasoningIntensity::ALL)
+}
+
+fn level_words() -> Vec<String> {
+    ReasoningIntensity::ALL
+        .into_iter()
+        .map(|level| level.word().to_owned())
+        .collect()
+}
+
+fn capabilities() -> Vec<String> {
+    crate::config::tool_capabilities()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn prices() -> Vec<String> {
+    PRICING_KEYS.iter().map(|key| (*key).to_owned()).collect()
+}
+
+fn presets() -> Vec<String> {
+    ["balanced", "frontier", "cheap", "fast", "local-first"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+fn color_depths() -> Vec<String> {
+    [
+        settings::ColorDepth::Auto,
+        settings::ColorDepth::Sixteen,
+        settings::ColorDepth::TwoFiftySix,
+        settings::ColorDepth::TrueColor,
+    ]
+    .map(|depth| depth.as_str().to_owned())
+    .to_vec()
+}
+
+const SECONDS: Takes = Takes::Whole {
+    from: 1,
+    to: MAX_TIMEOUT_SECONDS,
+};
+const PERCENT: Takes = Takes::Whole {
+    from: 0,
+    to: MAX_PERCENT,
+};
+const CALLS: Takes = Takes::Whole {
+    from: 1,
+    to: settings::MAX_TURN_CALLS,
+};
+const NO_PROGRESS: Takes = Takes::Whole {
+    from: 1,
+    to: settings::MAX_TURN_NO_PROGRESS as u64,
+};
+const RUNNING: Takes = Takes::Whole {
+    from: 1,
+    to: settings::MAX_TURN_RUNNING_MINUTES,
+};
+const TOKENS: Takes = Takes::Whole { from: 1, to: ANY };
+
+/// Every setting offered, by what it is about.
+pub const GROUPS: &[Group] = &[
+    Group {
+        title: "This deployment: its price, timeouts and what it is used for",
+        settings: &[
+            Offered {
+                key: "deployment.pricing",
+                about: "what its provider charges for a million tokens, so turns can be priced",
+                takes: Takes::Numbers(prices),
+                unset: "none: its turns are shown as not priced",
+                example: "input=2 output=10 cached_input=0.1",
+            },
+            Offered {
+                key: "deployment.workloads",
+                about: "the work it is given. Naming a memory one is your yes to sending it memory",
+                takes: Takes::SomeOf(workloads),
+                unset: "all agents' work, and none of memory's",
+                example: "AGENT_FOREGROUND AGENT_SUBTASK MEMORY_EXTRACTION",
+            },
+            Offered {
+                key: "deployment.policy_tags",
+                about: "what you know of how it treats what it is sent",
+                takes: Takes::SomeOf(policy_tags),
+                unset: "none",
+                example: "NO_EXTERNAL_RETENTION",
+            },
+            Offered {
+                key: "deployment.timeout_seconds",
+                about: "the longest one call may take",
+                takes: SECONDS,
+                unset: "600",
+                example: "900",
+            },
+            Offered {
+                key: "deployment.first_event_seconds",
+                about: "the longest an answer may take to begin",
+                takes: SECONDS,
+                unset: "60",
+                example: "120",
+            },
+            Offered {
+                key: "deployment.stall_seconds",
+                about: "the longest an answer may go quiet once it has begun",
+                takes: SECONDS,
+                unset: "300",
+                example: "600",
+            },
+            Offered {
+                key: "deployment.local_network",
+                about: "whether the server is on this host's network, so that it is reached \
+                        nowhere else",
+                takes: Takes::YesNo,
+                unset: "no",
+                example: "yes",
+            },
+            Offered {
+                key: "deployment.slots",
+                about: "the most calls it is sent at once",
+                takes: Takes::Whole {
+                    from: 1,
+                    to: MAX_SLOTS as u64,
+                },
+                unset: "1 for a server on this machine or its network, else no limit of its own",
+                example: "2",
+            },
+            Offered {
+                key: "deployment.context_limit",
+                about: "a window narrower than its model's, in tokens",
+                takes: TOKENS,
+                unset: "its model's",
+                example: "128000",
+            },
+            Offered {
+                key: "deployment.tools",
+                about: "whether it can call tools, where that differs from its model",
+                takes: Takes::YesNo,
+                unset: "as its model",
+                example: "yes",
+            },
+            Offered {
+                key: "deployment.structured_output",
+                about: "whether it can hold its answer to a schema, where that differs from its \
+                        model",
+                takes: Takes::YesNo,
+                unset: "as its model",
+                example: "yes",
+            },
+            Offered {
+                key: "deployment.reasoning",
+                about: "the levels it can reason at, where they differ from its model's",
+                takes: Takes::SomeOf(levels),
+                unset: "as its model",
+                example: "OFF LOW MEDIUM HIGH",
+            },
+            Offered {
+                key: "deployment.region",
+                about: "where it is served, for your records: it changes no request",
+                takes: Takes::Text,
+                unset: "none",
+                example: "us-east-1",
+            },
+            Offered {
+                key: "deployment.service_tier",
+                about: "your provider's service tier, for your records: it changes no request",
+                takes: Takes::Text,
+                unset: "none",
+                example: "standard",
+            },
+            Offered {
+                key: "credential.environment",
+                about: "a variable to read its API key from where the key kept is not found",
+                takes: Takes::Text,
+                unset: "none",
+                example: "WORK_API_KEY",
+            },
+        ],
+    },
+    Group {
+        title: "Its model: limits, and what it can do",
+        settings: &[
+            Offered {
+                key: "model.context_limit",
+                about: "its context window, in tokens",
+                takes: TOKENS,
+                unset: "required",
+                example: "200000",
+            },
+            Offered {
+                key: "model.output_limit",
+                about: "the most it writes in one call, in tokens",
+                takes: TOKENS,
+                unset: "required",
+                example: "64000",
+            },
+            Offered {
+                key: "model.modalities",
+                about: "what it reads",
+                takes: Takes::SomeOf(modalities),
+                unset: "TEXT",
+                example: "TEXT IMAGE",
+            },
+            Offered {
+                key: "model.tools",
+                about: "whether it can call tools",
+                takes: Takes::YesNo,
+                unset: "not said: a probe finds out",
+                example: "yes",
+            },
+            Offered {
+                key: "model.structured_output",
+                about: "whether it can hold its answer to a schema",
+                takes: Takes::YesNo,
+                unset: "not said: a probe finds out",
+                example: "yes",
+            },
+            Offered {
+                key: "model.reasoning",
+                about: "the levels it can reason at",
+                takes: Takes::SomeOf(levels),
+                unset: "not said: a probe finds out",
+                example: "OFF LOW MEDIUM HIGH",
+            },
+            Offered {
+                key: "model.image_long_edge",
+                about: "the longest side it reads an image at, in pixels: a larger one is scaled \
+                        down before it is sent",
+                takes: Takes::Whole {
+                    from: 1,
+                    to: oath_core::image::MAX_VIEW_SIDE as u64,
+                },
+                unset: "scaled only where its provider would refuse the image",
+                example: "1568",
+            },
+            Offered {
+                key: "model.quality",
+                about: "how good you find it at each kind of work, from 0 to 10,000, to choose \
+                        between models by",
+                takes: Takes::Numbers(workloads),
+                unset: "100 for all of it",
+                example: "AGENT_FOREGROUND=90 VERIFICATION=80",
+            },
+            Offered {
+                key: "model.lifecycle",
+                about: "whether it is chosen: a deprecated model only where you pin it, a \
+                        disabled one never",
+                takes: Takes::OneOf(lifecycles),
+                unset: "ACTIVE",
+                example: "DEPRECATED",
+            },
+            Offered {
+                key: "model.family",
+                about: "its family: a verifier is sooner given a model of another one",
+                takes: Takes::Text,
+                unset: "required",
+                example: "claude",
+            },
+            Offered {
+                key: "model.version",
+                about: "its version within the family",
+                takes: Takes::Text,
+                unset: "required",
+                example: "sonnet-5.5",
+            },
+            Offered {
+                key: "model.provider_agnostic_name",
+                about: "the name it goes by whoever serves it, for your records",
+                takes: Takes::Text,
+                unset: "none",
+                example: "qwen3-coder-30b",
+            },
+        ],
+    },
+    Group {
+        title: "Choosing between deployments, once you have more than one",
+        settings: &[
+            Offered {
+                key: "routing.preset",
+                about: "what counts most: quality with an eye on cost, quality alone, cost, \
+                        speed, or staying on this machine",
+                takes: Takes::OneOf(presets),
+                unset: "balanced",
+                example: "cheap",
+            },
+            Offered {
+                key: "routing.cost_weight",
+                about: "the share of its quality the dearest candidate loses, in percent",
+                takes: PERCENT,
+                unset: "the preset's: 20 for balanced",
+                example: "40",
+            },
+            Offered {
+                key: "routing.latency_weight",
+                about: "the share of what is left the slowest candidate loses, in percent",
+                takes: PERCENT,
+                unset: "the preset's: 0 for balanced",
+                example: "30",
+            },
+            Offered {
+                key: "routing.local_first_margin",
+                about: "how close to the best a local model must come to be chosen instead, in \
+                        percent",
+                takes: PERCENT,
+                unset: "the preset's: 0 for balanced",
+                example: "25",
+            },
+            Offered {
+                key: "routing.minimum_quality",
+                about: "the least quality a fallback may have for each kind of work, from 0 to \
+                        10,000",
+                takes: Takes::Numbers(workloads),
+                unset: "none",
+                example: "AGENT_FOREGROUND=80",
+            },
+        ],
+    },
+    Group {
+        title: "What an agent may do without a flag saying so",
+        settings: &[Offered {
+            key: "grants.default",
+            about: "the capabilities a turn has when no --allow names any. Fewer is safer; \
+                    none leaves it no tool",
+            takes: Takes::SomeOf(capabilities),
+            unset: "every one the built-in tools use",
+            example: "filesystem.read process.exec",
+        }],
+    },
+    Group {
+        title: "Turns: how hard a model thinks, and when a turn is stopped",
+        settings: &[
+            Offered {
+                key: "turn.reasoning",
+                about: "how hard a turn asks its model to think",
+                takes: Takes::OneOf(level_words),
+                unset: "medium",
+                example: "high",
+            },
+            Offered {
+                key: "turn.max_model_calls",
+                about: "the most model calls one turn makes",
+                takes: CALLS,
+                unset: "no limit",
+                example: "200",
+            },
+            Offered {
+                key: "turn.max_tool_calls",
+                about: "the most tool calls one turn makes",
+                takes: CALLS,
+                unset: "no limit",
+                example: "800",
+            },
+            Offered {
+                key: "turn.max_running_minutes",
+                about: "the most minutes one turn works, not counting its waits on you",
+                takes: RUNNING,
+                unset: "no limit",
+                example: "120",
+            },
+            Offered {
+                key: "turn.max_iterations_without_progress",
+                about: "how many steps in a row may change nothing",
+                takes: NO_PROGRESS,
+                unset: "8",
+                example: "12",
+            },
+        ],
+    },
+    Group {
+        title: "Turns nobody watches, such as a script's: their own limits",
+        settings: &[
+            Offered {
+                key: "turn.unattended.max_model_calls",
+                about: "the most model calls one makes",
+                takes: CALLS,
+                unset: "16",
+                example: "40",
+            },
+            Offered {
+                key: "turn.unattended.max_tool_calls",
+                about: "the most tool calls one makes",
+                takes: CALLS,
+                unset: "64",
+                example: "200",
+            },
+            Offered {
+                key: "turn.unattended.max_running_minutes",
+                about: "the most minutes one works",
+                takes: RUNNING,
+                unset: "60",
+                example: "90",
+            },
+            Offered {
+                key: "turn.unattended.max_iterations_without_progress",
+                about: "how many steps in a row may change nothing",
+                takes: NO_PROGRESS,
+                unset: "8",
+                example: "12",
+            },
+        ],
+    },
+    Group {
+        title: "The sandbox: your toolchains and a build cache",
+        settings: &[
+            Offered {
+                key: "sandbox.toolchains",
+                about: "folders of tools every sandbox may read, each a full path or under ~/",
+                takes: Takes::List,
+                unset: "none",
+                example: "~/.rustup ~/.cargo",
+            },
+            Offered {
+                key: "sandbox.path",
+                about: "folders within sandbox.toolchains whose programs are found by name",
+                takes: Takes::List,
+                unset: "none",
+                example: "~/.cargo/bin",
+            },
+            Offered {
+                key: "sandbox.cache",
+                about: "one build cache every sandbox shares and may write, so builds do not \
+                        start from nothing",
+                takes: Takes::YesNo,
+                unset: "no",
+                example: "yes",
+            },
+            Offered {
+                key: "sandbox.cache_environment",
+                about: "the variables that point build tools into that shared cache, each at a \
+                        folder in it",
+                takes: Takes::Pairs,
+                unset: "six build tools'",
+                example: "CARGO_HOME=cargo UV_CACHE_DIR=uv",
+            },
+        ],
+    },
+    Group {
+        title: "Checks that must have run before a child's work is published unasked",
+        settings: &[Offered {
+            key: "verify.required",
+            about: "for a folder and all within it, the commands a verifier must have run",
+            takes: Takes::Checks,
+            unset: "none",
+            example: "[{ folder = \"/home/me/src/project\", checks = [\"cargo test\"] }]",
+        }],
+    },
+    Group {
+        title: "Memory: how it is searched, and who curates it",
+        settings: &[
+            Offered {
+                key: "memory.embedding",
+                about: "what finds memories by meaning",
+                takes: Takes::Embedding,
+                unset: "nothing: memory is searched by its words",
+                example: "local",
+            },
+            Offered {
+                key: "memory.curator",
+                about: "the deployment that curates memory: one whose workloads name memory's",
+                takes: Takes::Text,
+                unset: "none: rules curate alone",
+                example: "compatible",
+            },
+            Offered {
+                key: "memory.idle_consolidation_minutes",
+                about: "how long the daemon is idle before it consolidates memory; 0 never does",
+                takes: Takes::Whole {
+                    from: 0,
+                    to: settings::MAX_IDLE_CONSOLIDATION_MINUTES,
+                },
+                unset: "30",
+                example: "60",
+            },
+        ],
+    },
+    Group {
+        title: "The shell: its theme, colours, mouse and editor",
+        settings: &[
+            Offered {
+                key: "shell.theme",
+                about: "how the full-screen client looks",
+                takes: Takes::Theme,
+                unset: "default",
+                example: "nord",
+            },
+            Offered {
+                key: "shell.folder_themes",
+                about: "a theme of its own for a folder and all within it",
+                takes: Takes::Pairs,
+                unset: "none",
+                example: "~/work/site=light",
+            },
+            Offered {
+                key: "shell.color_depth",
+                about: "the colours your terminal takes; auto asks it",
+                takes: Takes::OneOf(color_depths),
+                unset: "auto",
+                example: "truecolor",
+            },
+            Offered {
+                key: "shell.color",
+                about: "whether it draws in colour",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+            Offered {
+                key: "shell.mouse",
+                about: "whether it takes the mouse",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+            Offered {
+                key: "shell.title",
+                about: "whether it sets the terminal's title",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+            Offered {
+                key: "shell.banner",
+                about: "whether it greets you with its theme's banner",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+            Offered {
+                key: "shell.animate",
+                about: "whether anything in it moves",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+            Offered {
+                key: "shell.open",
+                about: "the editor a file opens in, {path} and {line} filled in",
+                takes: Takes::Program,
+                unset: "$VISUAL, or $EDITOR",
+                example: "nvim +{line} {path}",
+            },
+            Offered {
+                key: "shell.open_wait",
+                about: "whether the client waits until you close the editor it opened",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+            Offered {
+                key: "shell.history",
+                about: "how many prompts are remembered; 0 keeps none",
+                takes: Takes::Whole {
+                    from: 0,
+                    to: settings::MAX_SHELL_HISTORY as u64,
+                },
+                unset: "1000",
+                example: "5000",
+            },
+            Offered {
+                key: "shell.print_on_exit",
+                about: "whether the conversation is left in your terminal when the client closes",
+                takes: Takes::YesNo,
+                unset: "no",
+                example: "yes",
+            },
+        ],
+    },
+    Group {
+        title: "Getting your attention: the bell, and a program of yours",
+        settings: &[
+            Offered {
+                key: "notify.bell",
+                about: "whether the terminal's bell rings for a question and at a turn's end",
+                takes: Takes::YesNo,
+                unset: "no",
+                example: "yes",
+            },
+            Offered {
+                key: "notify.command",
+                about: "a program run for each question and at each turn's end, as you and outside \
+                        the sandbox: keep it out of folders agents work in",
+                takes: Takes::Program,
+                unset: "none",
+                example: "notify-send --app-name=oath",
+            },
+        ],
+    },
+    Group {
+        title: "Undo: what is kept to put a folder back",
+        settings: &[
+            Offered {
+                key: "undo.enabled",
+                about: "whether each turn's work can be undone",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+            Offered {
+                key: "undo.keep_turns",
+                about: "how many of a session's latest turns can be undone",
+                takes: Takes::Whole {
+                    from: 1,
+                    to: u32::MAX as u64,
+                },
+                unset: "50",
+                example: "100",
+            },
+            Offered {
+                key: "undo.keep_days",
+                about: "for how many days a turn can be undone",
+                takes: Takes::Whole {
+                    from: 1,
+                    to: u32::MAX as u64,
+                },
+                unset: "30",
+                example: "14",
+            },
+            Offered {
+                key: "undo.keep_bytes",
+                about: "how much of a folder's past is kept",
+                takes: Takes::Size,
+                unset: "2GiB",
+                example: "5GiB",
+            },
+            Offered {
+                key: "undo.keep_present_bytes",
+                about: "how much of what a folder holds now is kept",
+                takes: Takes::Size,
+                unset: "4GiB",
+                example: "8GiB",
+            },
+            Offered {
+                key: "undo.include",
+                about: "globs of what Git ignores to keep anyway",
+                takes: Takes::List,
+                unset: "none",
+                example: "data/**",
+            },
+            Offered {
+                key: "undo.exclude",
+                about: "globs of what to leave out",
+                takes: Takes::List,
+                unset: "none",
+                example: "**/*.iso",
+            },
+        ],
+    },
+    Group {
+        title: "Python: how many kernels run, and for how long",
+        settings: &[
+            Offered {
+                key: "python.idle_minutes",
+                about: "how long a kernel goes unused before it is saved and ended",
+                takes: Takes::Whole {
+                    from: 1,
+                    to: settings::MAX_KERNEL_IDLE_MINUTES,
+                },
+                unset: "30",
+                example: "60",
+            },
+            Offered {
+                key: "python.max_kernels",
+                about: "the most kernels run at once",
+                takes: Takes::Whole {
+                    from: 1,
+                    to: settings::MAX_KERNELS_BOUND as u64,
+                },
+                unset: "4",
+                example: "8",
+            },
+        ],
+    },
+    Group {
+        title: "Instruction files read besides AGENTS.md",
+        settings: &[Offered {
+            key: "instructions.compatible",
+            about: "other files read as a trusted folder's instructions, by name",
+            takes: Takes::List,
+            unset: "none",
+            example: "CLAUDE.md",
+        }],
+    },
+];
+
+/// The keys setup asks for by a question of its own, or writes from the
+/// answers to one, by the file or entry they are in.
+pub const ASKED: &[(&str, &[&str])] = &[
+    (
+        "a deployment",
+        &[
+            "model",
+            "provider",
+            "provider_model",
+            "endpoint",
+            "credential",
+        ],
+    ),
+    (
+        "a binding",
+        &[
+            "deployment",
+            "type",
+            "keyring",
+            "account",
+            "organization",
+            "rule",
+            "service_account",
+            "workspace",
+            "identity_token_file",
+            "identity_token_command",
+            "access_token_command",
+            "environment_kept",
+        ],
+    ),
+];
+
+/// The keys setup does not offer, by the file or entry they are in, and why.
+pub const NOT_OFFERED: &[(&str, &str, &str)] = &[
+    ("a deployment", "script", "a scripted model is a test's"),
+    ("config.toml", "schema_version", "the file's own version"),
+    (
+        "config.toml",
+        "theme",
+        "changes over a theme are a theme file's whole vocabulary; `ELSEWHERE` names it",
+    ),
+    ("a binding", "integration", "an MCP server's binding"),
+    ("a binding", "issuer", "an MCP server's binding"),
+    ("a binding", "client_id", "an MCP server's binding"),
+    ("a binding", "redirect_port", "an MCP server's binding"),
+    ("a binding", "scopes", "an MCP server's binding"),
+    ("a binding", "plugin", "a plugin's binding"),
+    ("a binding", "process", "a process's binding"),
+    ("a binding", "destinations", "a process's binding"),
+    ("a binding", "reveal", "a process's binding"),
+    ("a binding", "inject", "a process's binding"),
+    ("a binding", "username", "a process's binding"),
+    ("a binding", "header", "a process's binding"),
+];
+
+/// What else a person can set up, each with a file or a command of its own:
+/// what it is, and where. A file is named beneath the person's configuration
+/// directory.
+pub const ELSEWHERE: &[(&str, &str)] = &[
+    ("another deployment", "`oath model add`"),
+    (
+        "an MCP server, or an agent somewhere else",
+        "a file in integrations/, then `oath extension list`",
+    ),
+    (
+        "rules on what an agent may do, and paths it may never touch",
+        "files in policies/, then `oath policy rules`",
+    ),
+    (
+        "agent profiles, a role with its limits and instructions",
+        "files in profiles/, then `oath profile list`",
+    ),
+    (
+        "a theme of your own, or changes over one",
+        "a file in themes/ or [theme] in config.toml, then `oath theme list`",
+    ),
+    (
+        "a runtime plugin",
+        "plugins/ and plugins.toml, then `oath extension list`",
+    ),
+    (
+        "a password or token for an MCP server or for a program an agent runs",
+        "credentials.toml, then `oath model key set`",
+    ),
+    (
+        "following a folder's own instructions and rules",
+        "`oath workspace trust`",
+    ),
+    (
+        "the model that searches memory on this machine",
+        "`oath memory install-embedder`",
+    ),
+    (
+        "oath started when you log in",
+        "`oath daemon install-service`",
+    ),
+    (
+        "how an agent's context is put together",
+        "harness.toml, then `oath eval policy`",
+    ),
+    (
+        "what evaluation may spend, and cases of your own",
+        "eval.toml, then `oath eval`",
+    ),
+];
+
+/// Whether `folder`, as `sandbox.toolchains` names one, is there: a folder
+/// that is not is left out of every sandbox, which setup says as it is
+/// typed.
+#[must_use]
+pub fn toolchain_is_there(folder: &str, home: Option<&std::path::Path>) -> bool {
+    if toolchain::check_folder(folder).is_err() {
+        return false;
+    }
+    match (folder.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest).is_dir(),
+        (Some(_), None) => false,
+        (None, _) => std::path::Path::new(folder).is_dir(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Every key the readers of the three files read, by the file or entry it
+    /// is in and the key setup offers it by.
+    fn read() -> Vec<(&'static str, &'static str, String)> {
+        use oath_inference::configuration::{DEPLOYMENT_KEYS, ROUTING_KEYS};
+        let mut out = Vec::new();
+        let mut take = |place: &'static str, prefix: &str, keys: &[&'static str]| {
+            for key in keys {
+                out.push((place, *key, format!("{prefix}{key}")));
+            }
+        };
+        take("a deployment", "deployment.", DEPLOYMENT_KEYS);
+        take("a model", "model.", MODEL_KEYS);
+        take("[routing]", "routing.", ROUTING_KEYS);
+        let binding: Vec<&'static str> = oath_extensions::credentials::BINDING_KEYS
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        take("a binding", "credential.", &binding);
+        // Each table of `config.toml`, by the keys within it.
+        let tables: &[(&str, &[&str])] = &[
+            ("instructions", &["compatible"]),
+            ("undo", crate::instructions::UNDO_KEYS),
+            ("memory", settings::MEMORY_KEYS),
+            ("grants", settings::GRANTS_KEYS),
+            ("shell", settings::SHELL_KEYS),
+            ("sandbox", settings::SANDBOX_KEYS),
+            ("python", settings::PYTHON_KEYS),
+            ("notify", settings::NOTIFY_KEYS),
+            ("turn", settings::TURN_KEYS),
+            ("verify", crate::required_checks::VERIFY_KEYS),
+        ];
+        for top in crate::instructions::CONFIG_KEYS {
+            match tables.iter().find(|(table, _)| table == top) {
+                None => take("config.toml", "", &[top]),
+                Some((table, keys)) => {
+                    for key in *keys {
+                        if (*table, *key) == ("turn", "unattended") {
+                            take(
+                                "[turn.unattended]",
+                                "turn.unattended.",
+                                settings::TURN_UNATTENDED_KEYS,
+                            );
+                        } else {
+                            take("a table of config.toml", &format!("{table}."), &[key]);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // A key a person's files hold is offered by setup, asked by a question of
+    // its own, or named with why it is not: one a reader gains and setup does
+    // not show would be one a person has to know of already. And nothing is
+    // offered that no reader reads.
+    #[test]
+    fn every_key_the_files_hold_is_offered_asked_or_said_not_to_be() {
+        let read = read();
+        for (place, key, offered) in &read {
+            let ways = [
+                named(offered).is_some(),
+                ASKED
+                    .iter()
+                    .any(|(at, keys)| at == place && keys.contains(key)),
+                NOT_OFFERED.iter().any(|(at, k, _)| at == place && k == key),
+            ];
+            assert_eq!(
+                ways.iter().filter(|way| **way).count(),
+                1,
+                "{place}'s `{key}` is offered, asked or not offered, one of the three: {ways:?}"
+            );
+        }
+        let keys: BTreeSet<&str> = read
+            .iter()
+            .map(|(_, _, offered)| offered.as_str())
+            .collect();
+        for setting in GROUPS.iter().flat_map(|group| group.settings) {
+            assert!(
+                keys.contains(setting.key),
+                "no reader reads {}",
+                setting.key
+            );
+        }
+        for (place, key) in ASKED
+            .iter()
+            .flat_map(|(place, keys)| keys.iter().map(move |key| (*place, *key)))
+            .chain(NOT_OFFERED.iter().map(|(place, key, _)| (*place, *key)))
+        {
+            assert!(
+                read.iter().any(|(at, k, _)| *at == place && *k == key),
+                "{place} holds no `{key}`"
+            );
+        }
+    }
+
+    // Each setting is offered once, and says what it does, what holds without
+    // it and an answer it takes, on lines a terminal shows whole.
+    #[test]
+    fn each_setting_is_offered_once_and_says_what_it_does() {
+        let mut seen = BTreeSet::new();
+        for setting in GROUPS.iter().flat_map(|group| group.settings) {
+            assert!(seen.insert(setting.key), "{} twice", setting.key);
+            for text in [setting.about, setting.unset, setting.example] {
+                assert!(!text.is_empty() && !text.contains('\n'), "{}", setting.key);
+            }
+            assert!(!setting.about.ends_with('.'), "{}", setting.key);
+        }
+    }
+
+    // What setup says holds where nothing sets a key is what the host does: a
+    // number or a word here that the compiled default has moved away from would
+    // mislead a person choosing whether to change it.
+    #[test]
+    fn what_is_said_to_hold_without_a_setting_is_the_compiled_default() {
+        use oath_inference::routing::Preset;
+        let defaults = crate::instructions::default_entries();
+        for setting in GROUPS
+            .iter()
+            .filter(|group| group.is_config())
+            .flat_map(|group| group.settings)
+        {
+            let Some((_, value)) = defaults.iter().find(|(key, _)| *key == setting.key) else {
+                continue;
+            };
+            let said = match (setting.takes, value) {
+                (Takes::YesNo, serde_json::Value::Bool(on)) => {
+                    if *on { "yes" } else { "no" }.to_owned()
+                }
+                (Takes::Size, serde_json::Value::Number(bytes)) => {
+                    format!("{}GiB", bytes.as_u64().unwrap() >> 30)
+                }
+                (Takes::List, serde_json::Value::Array(items)) if items.is_empty() => {
+                    "none".to_owned()
+                }
+                (_, serde_json::Value::String(word)) => word.clone(),
+                (_, serde_json::Value::Number(n)) => n.to_string(),
+                // The tool set and the cache's variables, said in words.
+                (Takes::SomeOf(_) | Takes::Pairs, _) => continue,
+                (takes, value) => panic!("{}: {takes:?} {value}", setting.key),
+            };
+            assert_eq!(setting.unset, said, "{}", setting.key);
+        }
+        let seconds = |d: std::time::Duration| d.as_secs().to_string();
+        for (key, said) in [
+            (
+                "deployment.timeout_seconds",
+                seconds(oath_inference::anthropic::DEFAULT_TIMEOUT),
+            ),
+            (
+                "deployment.first_event_seconds",
+                seconds(oath_inference::sse::FIRST_EVENT),
+            ),
+            (
+                "deployment.stall_seconds",
+                seconds(oath_inference::sse::STALL),
+            ),
+        ] {
+            assert_eq!(named(key).unwrap().unset, said, "{key}");
+        }
+        assert_eq!(
+            oath_inference::openai::DEFAULT_TIMEOUT,
+            oath_inference::anthropic::DEFAULT_TIMEOUT
+        );
+        assert_eq!(
+            oath_inference::compatible::DEFAULT_TIMEOUT,
+            oath_inference::anthropic::DEFAULT_TIMEOUT
+        );
+        let balanced = Preset::Balanced.preferences();
+        for (key, weight) in [
+            ("routing.cost_weight", balanced.cost_weight),
+            ("routing.latency_weight", balanced.latency_weight),
+            ("routing.local_first_margin", balanced.local_first_margin),
+        ] {
+            assert_eq!(
+                named(key).unwrap().unset,
+                format!("the preset's: {weight} for balanced")
+            );
+        }
+        for preset in presets() {
+            assert!(Preset::from_name(&preset).is_some(), "{preset}");
+        }
+        assert_eq!(toolchain::DEFAULT_CACHE_ENVIRONMENT.len(), 6);
+    }
+}

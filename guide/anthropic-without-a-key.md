@@ -10,6 +10,10 @@ as you work, in two ways:
 - **A program that prints access**, such as Anthropic's `ant` after you sign
   in with your browser. Use it on your own computer.
 
+`oath setup` offers both beside a key: choose Anthropic, then how oath gets
+access, and it asks for what that way needs. The rest of this page is what
+to have ready, and the same by flags.
+
 Anthropic's verification program for security work limits API keys or turns
 them off, depending on the tier: [its
 article](https://support.claude.com/en/articles/14604842) says which and
@@ -24,8 +28,9 @@ to accept, and the workspace they are for. The scope `workspace:inference` is
 all oath needs. You come away with your organization's id, a rule's id
 (`fdrl_...`) and perhaps a workspace's (`wrkspc_...`).
 
-Then tell oath, with where the identity token comes from. A file, where
-something keeps one fresh for you:
+Then run `oath setup` and choose the identity your cloud, cluster or CI
+gives this machine. By flags, with where the identity token comes from, a
+file, where something keeps one fresh for you:
 
 ```sh
 oath setup --provider anthropic --model claude-sonnet-5-5 --yes \
@@ -81,7 +86,8 @@ oath setup --provider anthropic --model claude-sonnet-5-5 --yes \
 ## Your own computer
 
 Install Anthropic's [`ant`](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart),
-sign in once, and name the command that prints your access:
+sign in once, then run `oath setup` and choose `ant`, which it finds for
+you. By flags, name the command that prints your access:
 
 ```sh
 ant auth login

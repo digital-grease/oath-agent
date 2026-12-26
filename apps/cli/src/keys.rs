@@ -238,10 +238,24 @@ pub(crate) fn stdin_is_terminal() -> bool {
     rustix::termios::isatty(std::io::stdin())
 }
 
+/// A key typed at `prompt`, asked again with why while what is typed is not
+/// one.
+pub(crate) fn read_secret(prompt: &str) -> Result<String, CliError> {
+    loop {
+        let Some(line) = read_unseen(prompt)? else {
+            return Err(CliError::Usage("no key was given".to_owned()));
+        };
+        match checked_key(line) {
+            Ok(key) => return Ok(key),
+            Err(why) => println!("  {why}"),
+        }
+    }
+}
+
 /// A line typed at `prompt`, with the terminal's echo off where standard
 /// input is a terminal, restored however the read ends; read as a line
-/// where it is not.
-pub(crate) fn read_secret(prompt: &str) -> Result<String, CliError> {
+/// where it is not. None at its end.
+fn read_unseen(prompt: &str) -> Result<Option<String>, CliError> {
     use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
     print!("{prompt}");
     let _ = std::io::stdout().flush();
@@ -265,8 +279,8 @@ pub(crate) fn read_secret(prompt: &str) -> Result<String, CliError> {
         let _ = tcsetattr(&stdin, OptionalActions::Now, saved);
         println!();
     }
-    read.map_err(|e| CliError::Usage(format!("the key could not be read: {e}")))?;
-    checked_key(line.trim_end_matches(['\n', '\r']).to_owned())
+    let read = read.map_err(|e| CliError::Usage(format!("the key could not be read: {e}")))?;
+    Ok((read > 0).then(|| line.trim_end_matches(['\n', '\r']).to_owned()))
 }
 
 #[cfg(test)]

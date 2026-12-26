@@ -16,6 +16,10 @@
 //! - **Models.** [`list_models`] asks an endpoint what it serves, and
 //!   [`discovery::draft`] joins that with the shipped catalog
 //!   ([`known_models`]) into a `models.toml` entry for the person to accept.
+//! - **Every setting.** [`crate::options`] is what setup offers beside its
+//!   questions; [`in_effect`] is what holds now and who set it, and
+//!   [`models_refusal`], [`config_refusal`] and [`curator_refusal`] judge an
+//!   answer as it is typed, in the readers' words.
 //! - **Nothing to serve.** [`no_model_configured`] is the refusal a command
 //!   gives before recording anything when no deployment is declared: the
 //!   files the host looked in, and `oath setup`.
@@ -23,7 +27,7 @@
 use std::sync::Arc;
 
 use oath_core::inference::{CredentialSource, CredentialType};
-pub use oath_execution::account::AccountKeyring;
+pub use oath_execution::account::{AccountKeyring, valid_account_name};
 use oath_execution::credential::{HostCredentialResolver, SecretServiceKeyring};
 use oath_extensions::ExtensionDirectories;
 use oath_extensions::credentials::BindingTarget;
@@ -34,6 +38,7 @@ pub use oath_execution::credential::{
     FoundIn, KEYS_DIRECTORY, KeyFileError, KeyFiles, KeyPlace, Keyring, RemovedKey,
     SESSION_BUS_VARIABLE, StoredKey,
 };
+pub use oath_inference::configuration::DeploymentDeclaration as Deployment;
 pub use oath_inference::discovery::{self, DiscoveryError, Draft, Listed, Listing};
 pub use oath_inference::known_models::{self, KnownModel};
 
@@ -52,6 +57,9 @@ pub const MODELS_FILE: &str = "models.toml";
 
 /// The file credential bindings are declared in.
 pub const CREDENTIALS_FILE: &str = "credentials.toml";
+
+/// The file daily settings are in.
+pub const CONFIG_FILE: &str = crate::instructions::CONFIG_FILE;
 
 /// The keyring service a binding's conventional entry is under.
 pub const KEYRING_SERVICE: &str = oath_inference::credential::KEYRING_SERVICE;
@@ -559,17 +567,130 @@ pub fn check_models(
     let user = configuration::read(text).map_err(|e| {
         ConfigError::in_file(path, Some(ConfigLayer::Person), text, e.fault().clone()).to_string()
     })?;
-    let system = match system {
-        Some(dir) => {
-            crate::models::check_file(&dir.join(MODELS_FILE), ConfigLayer::System)
-                .map_err(|e| e.to_string())?
-                .0
+    configuration::merge(system_models(system)?, user)
+        .map(|_| ())
+        .map_err(|e| {
+            ConfigError::in_file(path, Some(ConfigLayer::Person), text, e.fault().clone())
+                .to_string()
+        })
+}
+
+/// What the system's `models.toml` in `system` declares, nothing where there
+/// is none.
+fn system_models(
+    system: Option<&std::path::Path>,
+) -> Result<oath_inference::configuration::Declarations, String> {
+    use oath_core::config_error::ConfigLayer;
+    match system {
+        Some(dir) => crate::models::check_file(&dir.join(MODELS_FILE), ConfigLayer::System)
+            .map(|read| read.0)
+            .map_err(|e| e.to_string()),
+        None => Ok(oath_inference::configuration::Declarations::default()),
+    }
+}
+
+/// What `text`, as the person's `models.toml`, and the system's in `system`
+/// declare together, or why the host would refuse them, in the reader's words
+/// and naming no line: `text` is one a person is still changing.
+fn declared(
+    system: Option<&std::path::Path>,
+    text: &str,
+) -> Result<oath_inference::configuration::Declarations, String> {
+    use oath_inference::configuration;
+    let said = |e: configuration::ConfigurationError| e.fault().message.clone();
+    let person = configuration::read(text).map_err(said)?;
+    configuration::merge(system_models(system)?, person).map_err(said)
+}
+
+/// Why the host would refuse `text` as the person's `models.toml` beside the
+/// system's in `system`, as [`check_models`] finds it, naming no line: for an
+/// answer judged as it is typed.
+#[must_use]
+pub fn models_refusal(system: Option<&std::path::Path>, text: &str) -> Option<String> {
+    declared(system, text).err()
+}
+
+/// Why the host would set aside or refuse `text` as the person's
+/// `config.toml`, naming the key and no line: for an answer judged as it is
+/// typed.
+#[must_use]
+pub fn config_refusal(text: &str) -> Option<String> {
+    crate::instructions::parse_config_values(text)
+        .err()
+        .map(|fault| format!("{} {}", fault.key, fault.message))
+}
+
+/// Whether `text`, as the person's `config.toml` at `path`, is one the host
+/// reads rather than sets aside.
+///
+/// # Errors
+///
+/// The reason it would be set aside, placed in the file.
+pub fn check_config(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use oath_core::config_error::{ConfigError, ConfigLayer};
+    crate::instructions::parse_config_values(text)
+        .map(|_| ())
+        .map_err(|fault| {
+            ConfigError::in_file(path, Some(ConfigLayer::Person), text, fault).to_string()
+        })
+}
+
+/// Why the deployment `config`'s `memory.curator` names could not curate, with
+/// `models` as the person's `models.toml` and the system's in `system`: a host
+/// refuses to start on it. None where it names none, or where either text does
+/// not read, which its own check says.
+#[must_use]
+pub fn curator_refusal(
+    system: Option<&std::path::Path>,
+    models: &str,
+    config: &str,
+) -> Option<String> {
+    let (values, _) = crate::instructions::parse_config_values(config).ok()?;
+    let name = values.memory.curator?;
+    let declared = declared(system, models).ok()?;
+    let deployment = declared.deployments.iter().find(|d| d.name == name);
+    crate::models::curator_refusal(&name, deployment.map(|d| d.workloads.as_slice()))
+}
+
+/// One `config.toml` setting in effect, and which layer set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InEffect {
+    /// Its dotted key.
+    pub key: &'static str,
+    /// Its value.
+    pub value: serde_json::Value,
+    /// Whose it is.
+    pub source: crate::effective::ValueSource,
+}
+
+/// Every setting with a value in effect were `person` the person's
+/// `config.toml`: the compiled defaults, the system's file in `system` over
+/// them and `person` over both, key by key. `verify.required` alone is joined,
+/// since every file's entries apply; it is given here as each file's own.
+#[must_use]
+pub fn in_effect(system: Option<&std::path::Path>, person: &str) -> Vec<InEffect> {
+    use crate::effective::ValueSource;
+    use crate::instructions::{FileState, read_config_file};
+    let mut out: Vec<InEffect> = Vec::new();
+    let mut lay = |source: ValueSource, entries: Vec<(&'static str, serde_json::Value)>| {
+        for (key, value) in entries {
+            out.retain(|held| held.key != key);
+            out.push(InEffect { key, value, source });
         }
-        None => configuration::Declarations::default(),
     };
-    configuration::merge(system, user).map(|_| ()).map_err(|e| {
-        ConfigError::in_file(path, Some(ConfigLayer::Person), text, e.fault().clone()).to_string()
-    })
+    lay(ValueSource::Default, crate::instructions::default_entries());
+    if let Some(dir) = system
+        && let (FileState::Found { values, .. }, _) = read_config_file(
+            &dir.join(CONFIG_FILE),
+            oath_core::config_error::ConfigLayer::System,
+        )
+    {
+        lay(ValueSource::System, values.entries());
+    }
+    if let Ok((values, _)) = crate::instructions::parse_config_values(person) {
+        lay(ValueSource::Person, values.entries());
+    }
+    out
 }
 
 /// Whether `text`, as the person's `credentials.toml` at `path`, is read by

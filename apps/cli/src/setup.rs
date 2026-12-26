@@ -4,37 +4,48 @@
 //! One flow and one table of the four kinds ([`Kind`]), driven by the same
 //! code: the kind, from a list in alphabetical order of the name shown, so
 //! no provider is ranked; the deployment's name; the credential, by the kind
-//! (a key typed with the echo off or read from standard input, the ChatGPT
-//! sign-in `oath model login` runs, or a server's endpoint and whether it
-//! needs a key); the model, from the endpoint's own listing and the catalog
-//! of well-known models, as a draft; then what will be written, shown as a
-//! difference and asked about. With every answer given as a flag it asks
-//! nothing.
+//! (for Anthropic, a key or one of the ways with none, [`access`]; where the
+//! provider has an address of its own, whether it is reached at another; a key
+//! typed with the echo off or read from standard input; the ChatGPT sign-in
+//! `oath model login` runs, under the name the person gives it; or a server's
+//! endpoint and whether it needs a key); the model, from the endpoint's own
+//! listing and the catalog of well-known models, as a draft; every other
+//! setting, as a list to look through or pass ([`options`]); then what will be
+//! written, shown as a difference and asked about. With every answer given as
+//! a flag it asks nothing.
+//!
+//! **Nothing is left for a person to have heard of.** What setup writes from a
+//! flag it asks for too, and what no question asks is on the list, which a test
+//! holds to the readers' own keys ([`oath_runtime::options`]). An answer that
+//! is not one is asked again with why, never the end of the run.
 //!
 //! `oath model add` runs the same flow for a second deployment ([`Flow`]):
 //! its kind and model may be left out to be asked, as setup asks them; its
 //! name is asked after the model, the kind's own while no file has it and
 //! else derived from the model ([`offered_name`]), so a second deployment
-//! never clashes with the first by default; and a key already kept for a
+//! never clashes with the first by default; a key already kept for a
 //! deployment of the same provider at the same address is offered rather
-//! than asked for again ([`kept`]). Setup's questions and their order are
-//! unchanged.
+//! than asked for again ([`kept`]); and its list is the deployment's and
+//! routing's settings, not the machine's.
 //!
-//! An Anthropic deployment with no key is set up by flags alone
-//! ([`Workload`]): given one, no key is asked for, the binding written is a
-//! `CLOUD_IDENTITY`, and the models offered are the catalog's, since asking the
-//! endpoint would spend an identity token that is exchanged once, before the
-//! binding that keeps what it buys is written.
+//! `oath setup --settings`, which the first question offers once there is a
+//! deployment, is the list alone.
 //!
-//! It writes the person's `models.toml` and `credentials.toml` in
+//! For an Anthropic deployment with no key ([`Workload`]) the binding written
+//! is a `CLOUD_IDENTITY`, and the models offered are the catalog's, since
+//! asking the endpoint would spend an identity token that is exchanged once,
+//! before the binding that keeps what it buys is written.
+//!
+//! It writes the person's `models.toml`, `credentials.toml` and `config.toml` in
 //! `$XDG_CONFIG_HOME/oath`, never `/etc/oath` and never a project's,
 //! refusing when that directory lies inside the current folder or a
 //! repository it is in. A file that exists is read first, and one that does
 //! not parse is refused, never written over; an entry of the same name is
-//! replaced only when the person says so. The key is stored first, so a
-//! file never names a binding with no material, then `credentials.toml`,
-//! then `models.toml`, each parsed with the host's own reader, written whole
-//! beside itself and renamed. `oath setup` then probes the deployment and
+//! replaced only when the person says so, keeping what they set of it that
+//! still holds. The key is stored first, so a file never names a binding with
+//! no material, then `credentials.toml`, `models.toml` and `config.toml`,
+//! each parsed with the host's own reader, written whole beside itself and
+//! renamed, none if one changed since it was read. `oath setup` then probes the deployment and
 //! shows what it answered; a probe that fails leaves the files and says why
 //! with the next step, exiting non-zero. Nothing here records an event.
 
@@ -44,16 +55,21 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use oath_runtime::first_run::{
-    self, CREDENTIALS_FILE, Draft, FoundIn, KeptKey, Listed, MODELS_FILE, ProviderKind, Secret,
-    discovery,
+    self, CONFIG_FILE, CREDENTIALS_FILE, Draft, FoundIn, KeptKey, Listed, MODELS_FILE,
+    ProviderKind, Secret, discovery,
 };
 
+use oath_runtime::options::grouped;
+
 use crate::CliError;
+
+mod access;
+mod options;
 
 /// What a person sets up: the four kinds, equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Kind {
-    /// An Anthropic API key.
+    /// Anthropic, by an API key or, with the flags below, with none.
     Anthropic,
     /// A ChatGPT plan, signed in with `oath model login`.
     Chatgpt,
@@ -72,6 +88,21 @@ impl Kind {
         Self::Openai,
         Self::Compatible,
     ];
+
+    /// Its line in the list: its name, and what it covers where the name
+    /// does not say.
+    pub(crate) const fn listed(self) -> &'static str {
+        match self {
+            Self::Anthropic => {
+                "Anthropic: an API key, a browser sign-in, or this machine's own identity"
+            }
+            Self::Chatgpt => "ChatGPT plan: your account, signed in with your browser",
+            Self::Openai => "OpenAI API key",
+            Self::Compatible => {
+                "OpenAI-compatible server: Ollama, llama.cpp, vLLM, OpenRouter and the like"
+            }
+        }
+    }
 
     /// The name a person is shown.
     pub(crate) const fn shown(self) -> &'static str {
@@ -153,6 +184,12 @@ pub(crate) struct Answers {
     /// Replace an entry of the same name.
     #[arg(long)]
     pub(crate) replace: bool,
+
+    /// Any other setting, as the list setup shows names it and as you would
+    /// type it there, `-` for its default: `--set turn.reasoning=high`,
+    /// `--set deployment.timeout_seconds=900`. Repeat for each.
+    #[arg(long, value_name = "SETTING=VALUE")]
+    pub(crate) set: Vec<String>,
 
     #[command(flatten)]
     pub(crate) workload: Workload,
@@ -249,6 +286,12 @@ pub(crate) struct SetupArgs {
     #[arg(long, value_name = "MODEL")]
     pub(crate) model: Option<String>,
 
+    /// Set up no provider: only look through and change your settings.
+    #[arg(long, conflicts_with_all = ["provider", "model", "deployment", "endpoint",
+                                      "key_stdin", "no_key", "account", "organization",
+                                      "access_token_command"])]
+    pub(crate) settings: bool,
+
     #[command(flatten)]
     pub(crate) answers: Answers,
 }
@@ -342,6 +385,51 @@ impl Asker {
         Ok(matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
     }
 
+    /// A question asked again, with why, until `read` takes its answer.
+    fn until<T>(
+        &self,
+        prompt: &str,
+        flag: &str,
+        read: impl Fn(&str) -> Result<T, String>,
+    ) -> Result<T, CliError> {
+        loop {
+            match read(&self.line(prompt, flag)?) {
+                Ok(read) => return Ok(read),
+                Err(why) => println!("  {why}"),
+            }
+        }
+    }
+
+    /// One of a list of `count` just shown, by its number, from 0; `default`
+    /// what Enter takes, where it takes one.
+    fn choose(
+        &self,
+        prompt: &str,
+        flag: &str,
+        count: usize,
+        default: Option<usize>,
+    ) -> Result<usize, CliError> {
+        let offered = default.map_or_else(String::new, |n| format!(" [{}]", n + 1));
+        self.until(
+            &format!("{prompt} (1 to {count}){offered}"),
+            flag,
+            |answer| match default {
+                Some(default) if answer.is_empty() => Ok(default),
+                _ => numbered(answer, count),
+            },
+        )
+    }
+
+    /// As [`Self::choose`], Enter choosing none.
+    fn pick(&self, prompt: &str, flag: &str, count: usize) -> Result<Option<usize>, CliError> {
+        self.until(prompt, flag, |answer| {
+            if answer.is_empty() {
+                return Ok(None);
+            }
+            numbered(answer, count).map(Some)
+        })
+    }
+
     /// A question whose answer is yes unless the person says no.
     fn agree(&self, prompt: &str, flag: &str) -> Result<bool, CliError> {
         let answer = self.line(&format!("{prompt} [Y/n]"), flag)?;
@@ -350,6 +438,26 @@ impl Asker {
             "" | "y" | "yes"
         ))
     }
+}
+
+/// `answer` as the number of one of `count` listed, from 0.
+fn numbered(answer: &str, count: usize) -> Result<usize, String> {
+    answer
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .filter(|n| *n < count)
+        .ok_or_else(|| format!("{answer:?} is not one of 1 to {count}"))
+}
+
+/// A limit in tokens, its thousands grouped or not.
+fn tokens(answer: &str) -> Result<u64, String> {
+    answer
+        .replace([',', '_'], "")
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("{answer:?} is not a number of tokens"))
 }
 
 /// Where the person's configuration is, refused when it lies inside the
@@ -506,16 +614,28 @@ impl Flow<'_> {
 
 /// `oath setup`.
 pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> {
-    // Where it would write is judged before anything is asked.
-    person_directory()?;
-    let plan = decide(
-        args.provider,
-        args.model.as_deref(),
-        &args.answers,
-        Flow::Setup,
-    )?;
-    let written = write(&plan, &args.answers)?;
-    if !written {
+    // Where it would write, and what is there, are judged before anything is
+    // asked.
+    let mut files = Files::read(person_directory()?)?;
+    let asker = Asker::for_answers(&args.answers);
+    let kind = if args.settings {
+        None
+    } else {
+        which(args.provider, &asker, Flow::Setup)?
+    };
+    let Some(kind) = kind else {
+        options::set_by_flags(&mut files, None, &args.answers.set)?;
+        if asker.closed.is_none() {
+            options::offer(&mut files, None, true, &asker)?;
+        }
+        if write(&mut files, None, &args.answers)? && files.any_changed() {
+            println!("{}", taking_effect(cli));
+        }
+        return Ok(());
+    };
+    let plan = decide(kind, args.model.as_deref(), &args.answers, Flow::Setup)?;
+    settle(&mut files, &plan, &args.answers, true)?;
+    if !write(&mut files, Some(&plan), &args.answers)? {
         return Ok(());
     }
     verify(cli, &plan)
@@ -523,16 +643,17 @@ pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> 
 
 /// `oath model add`.
 pub(crate) fn add(args: &AddArgs) -> Result<(), CliError> {
-    person_directory()?;
-    let plan = decide(
-        args.provider,
-        args.model.as_deref(),
-        &args.answers,
-        Flow::Add {
-            credential: args.credential.as_deref(),
-        },
-    )?;
-    if write(&plan, &args.answers)? {
+    let mut files = Files::read(person_directory()?)?;
+    let flow = Flow::Add {
+        credential: args.credential.as_deref(),
+    };
+    let asker = Asker::for_answers(&args.answers);
+    let Some(kind) = which(args.provider, &asker, flow)? else {
+        return Ok(());
+    };
+    let plan = decide(kind, args.model.as_deref(), &args.answers, flow)?;
+    settle(&mut files, &plan, &args.answers, false)?;
+    if write(&mut files, Some(&plan), &args.answers)? {
         println!(
             "Probe it with `oath model probe {}`; a running daemon reads it when it next starts.",
             plan.deployment
@@ -541,62 +662,164 @@ pub(crate) fn add(args: &AddArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// When settings just written take effect.
+fn taking_effect(cli: &crate::Cli) -> &'static str {
+    if crate::refuse_if_a_daemon_is_serving(cli).is_err() {
+        "The running daemon has the settings it started with: `oath daemon restart` applies these."
+    } else {
+        "They are in effect from the next `oath`."
+    }
+}
+
+/// Put the plan's entries in the files, then what the person sets beside
+/// them: by flag, and, where they are asked, from the list, the machine's
+/// settings among it with `everything`.
+fn settle(
+    files: &mut Files,
+    plan: &Plan,
+    answers: &Answers,
+    everything: bool,
+) -> Result<(), CliError> {
+    files.draft(plan);
+    let subject = options::Subject {
+        deployment: &plan.deployment,
+        model: &plan.draft.name,
+        key: plan.key.is_some() || plan.shared.is_some(),
+        server: plan.kind == Kind::Compatible,
+    };
+    options::set_by_flags(files, Some(subject), &answers.set)?;
+    let asker = Asker::for_answers(answers);
+    if asker.closed.is_none() {
+        options::offer(files, Some(subject), everything, &asker)?;
+    }
+    Ok(())
+}
+
+/// The kind, as given or asked; none where the person sets up no provider,
+/// which `oath setup` offers once a deployment is declared.
+fn which(given: Option<Kind>, asker: &Asker, flow: Flow<'_>) -> Result<Option<Kind>, CliError> {
+    if given.is_some() {
+        return Ok(given);
+    }
+    let settings_alone = !flow.adding() && !declared().is_empty();
+    if asker.closed.is_none() {
+        println!("Which provider?");
+        for (n, kind) in Kind::ALL.iter().enumerate() {
+            println!("  {}) {}", n + 1, kind.listed());
+        }
+        if settings_alone {
+            println!("  {}) None: only change settings", Kind::ALL.len() + 1);
+        }
+    }
+    let count = Kind::ALL.len() + usize::from(settings_alone);
+    asker
+        .choose("Provider", flow.provider_flag(), count, None)
+        .map(|n| Kind::ALL.get(n).copied())
+}
+
+/// Every deployment the system's and the person's files declare; none where a
+/// file does not read, which the host's own check says.
+fn declared() -> Vec<oath_runtime::first_run::Deployment> {
+    let directories = oath_runtime::extensions::ExtensionDirectories::host();
+    oath_runtime::models::read_declarations(&directories)
+        .map(|declared| declared.deployments)
+        .unwrap_or_default()
+}
+
 /// Refuse a name a deployment cannot take: its binding is named after it,
 /// so it takes a binding's name.
-fn checked_name(deployment: &str) -> Result<(), CliError> {
+fn checked_name(deployment: &str) -> Result<(), String> {
     if oath_runtime::first_run::valid_binding_name(deployment) {
         return Ok(());
     }
-    Err(CliError::Usage(format!(
+    Err(format!(
         "{deployment:?} is not a deployment's name here: lowercase letters, digits and single \
          hyphens"
-    )))
+    ))
+}
+
+/// The deployment's name, `offered` where the person says nothing.
+fn asked_name(asker: &Asker, offered: &str) -> Result<String, CliError> {
+    asker.until(
+        &format!("Deployment name [{offered}]"),
+        "--deployment",
+        |answer| {
+            let name = if answer.is_empty() { offered } else { answer };
+            checked_name(name).map(|()| name.to_owned())
+        },
+    )
+}
+
+/// Where a provider with an address of its own is reached: none for its own,
+/// or a gateway's or a proxy's in its place, the provider's path taken where
+/// the person gives an address alone.
+fn own_or_another(kind: Kind, asker: &Asker) -> Result<Option<String>, CliError> {
+    let own = default_endpoint(kind);
+    asker.until(
+        &format!("Endpoint, or a gateway's in its place [{own}]"),
+        "--endpoint",
+        |answer| {
+            if answer.is_empty() || answer == own {
+                return Ok(None);
+            }
+            let given = answer.trim_end_matches('/');
+            let base = discovery::origin(given)
+                .ok_or_else(|| format!("{given:?} is not an http:// or https:// URL"))?;
+            if given.len() > base.len() {
+                return Ok(Some(given.to_owned()));
+            }
+            let own_base = discovery::origin(own).unwrap_or_default();
+            Ok(Some(format!("{given}{}", &own[own_base.len()..])))
+        },
+    )
+}
+
+/// The name the ChatGPT sign-in is kept under, one kept already offered.
+fn account_name(asker: &Asker) -> Result<String, CliError> {
+    let kept = crate::accounts::kept();
+    let usual = crate::accounts::DEFAULT_ACCOUNT;
+    let offered = match kept.first() {
+        Some(first) if !kept.iter().any(|name| name == usual) => first.clone(),
+        _ => usual.to_owned(),
+    };
+    if !kept.is_empty() {
+        println!("ChatGPT accounts kept here: {}.", kept.join(", "));
+    }
+    asker.until(
+        &format!("ChatGPT account, a name of your own for it [{offered}]"),
+        "--account",
+        |answer| {
+            let name = if answer.is_empty() { &offered } else { answer };
+            if first_run::valid_account_name(name) {
+                Ok(name.to_owned())
+            } else {
+                Err(format!(
+                    "{name:?} is not an account's name: lowercase letters, digits and single \
+                     hyphens"
+                ))
+            }
+        },
+    )
 }
 
 fn decide(
-    kind: Option<Kind>,
+    kind: Kind,
     model: Option<&str>,
     answers: &Answers,
     flow: Flow<'_>,
 ) -> Result<Plan, CliError> {
     let asker = Asker::for_answers(answers);
-    let kind = match kind {
-        Some(kind) => kind,
-        None => {
-            if asker.closed.is_none() {
-                println!("Which provider?");
-                for (n, kind) in Kind::ALL.iter().enumerate() {
-                    println!("  {}) {}", n + 1, kind.shown());
-                }
-            }
-            let answer = asker.line("Provider (1 to 4)", flow.provider_flag())?;
-            answer
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|n| Kind::ALL.get(n).copied())
-                .ok_or_else(|| CliError::Usage(format!("{answer:?} is not one of 1 to 4")))?
-        }
-    };
     // Setup asks the name second; add asks it once the model is chosen.
     let mut deployment = answers.deployment.clone();
     if !flow.adding() && deployment.is_none() {
         deployment = Some(if asker.closed.is_some() {
             kind.default_name().to_owned()
         } else {
-            let answer = asker.line(
-                &format!("Deployment name [{}]", kind.default_name()),
-                "--deployment",
-            )?;
-            if answer.is_empty() {
-                kind.default_name().to_owned()
-            } else {
-                answer
-            }
+            asked_name(&asker, kind.default_name())?
         });
     }
     if let Some(name) = &deployment {
-        checked_name(name)?;
+        checked_name(name).map_err(CliError::Usage)?;
     }
 
     let named = match flow {
@@ -608,7 +831,7 @@ fn decide(
     let mut shared = None;
     let mut account = None;
     let mut local_network = answers.local_network;
-    let workload = answers.workload.entries();
+    let mut workload = answers.workload.entries();
     if answers.workload.given() {
         if kind != Kind::Anthropic {
             return Err(CliError::Usage(format!(
@@ -634,9 +857,25 @@ fn decide(
             ));
         }
     }
+    // How Anthropic is reached is asked unless an answer given says it: a key's
+    // flags, or an address that is not Anthropic's own, which takes a key.
+    if kind == Kind::Anthropic
+        && asker.closed.is_none()
+        && !answers.workload.given()
+        && named.is_none()
+        && endpoint
+            .as_deref()
+            .is_none_or(|given| given == default_endpoint(kind))
+        && let Some(chosen) = access::ask(&asker)?
+    {
+        workload = chosen.entries();
+    }
     match kind {
-        Kind::Anthropic if answers.workload.given() => {}
+        Kind::Anthropic if !workload.is_empty() => {}
         Kind::Anthropic | Kind::Openai => {
+            if asker.closed.is_none() && endpoint.is_none() {
+                endpoint = own_or_another(kind, &asker)?;
+            }
             if flow.adding() {
                 let at = endpoint
                     .clone()
@@ -662,21 +901,27 @@ fn decide(
                 None => match flow.adding().then(compatible_endpoint).flatten() {
                     // A second deployment is most often on the same server.
                     Some((offered, on_network)) if asker.closed.is_none() => {
-                        let answer = asker.line(&format!("Endpoint [{offered}]"), "--endpoint")?;
-                        if answer.is_empty() {
+                        let answer = asker.until(
+                            &format!("Endpoint [{offered}]"),
+                            "--endpoint",
+                            |answer| match answer {
+                                "" => Ok(None),
+                                given => chat_completions(given).map(Some),
+                            },
+                        )?;
+                        answer.unwrap_or_else(|| {
                             local_network |= on_network;
                             offered
-                        } else {
-                            answer
-                        }
+                        })
                     }
-                    _ => asker.line(
+                    _ => asker.until(
                         "Endpoint (for example http://127.0.0.1:11434)",
                         "--endpoint",
+                        chat_completions,
                     )?,
                 },
             };
-            let url = chat_completions(&given)?;
+            let url = chat_completions(&given).map_err(CliError::Usage)?;
             if plain_http_off_loopback(&url) && !local_network {
                 local_network = asker.confirm(
                     "Is it on this host's network (plain HTTP is confined to it)?",
@@ -713,14 +958,18 @@ fn decide(
                         .to_owned(),
                 ));
             }
-            let name = answers
-                .account
-                .clone()
-                .unwrap_or_else(|| crate::accounts::DEFAULT_ACCOUNT.to_owned());
+            let name = match &answers.account {
+                Some(name) => name.clone(),
+                None if asker.closed.is_some() => crate::accounts::DEFAULT_ACCOUNT.to_owned(),
+                None => account_name(&asker)?,
+            };
             if crate::accounts::signed_in(&name) {
                 println!("ChatGPT account {name} is signed in here; its plan is used.");
             } else {
-                crate::accounts::login(&name, answers.no_browser, crate::accounts::Store::Keyring)?;
+                let no_browser = answers.no_browser
+                    || (asker.closed.is_none()
+                        && !asker.agree("Open your browser to sign in?", "--no-browser")?);
+                crate::accounts::login(&name, no_browser, crate::accounts::Store::Keyring)?;
             }
             endpoint = Some(crate::accounts::plan_issuer().responses_endpoint());
             account = Some(name);
@@ -751,17 +1000,15 @@ fn decide(
                     println!("  {}) {id}{note}", n + 1);
                 }
             }
-            let answer = asker.line("Model (a number, or its name)", flow.model_flag())?;
-            match answer.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
-                Some(n) => candidates
-                    .get(n)
-                    .map(|(id, _)| id.clone())
-                    .ok_or_else(|| CliError::Usage(format!("{answer:?} is not on the list")))?,
-                None if answer.is_empty() => {
-                    return Err(CliError::Usage("no model was named".to_owned()));
-                }
-                None => answer,
-            }
+            asker.until(
+                "Model (a number, or its name)",
+                flow.model_flag(),
+                |answer| match answer.parse::<usize>() {
+                    Ok(_) => numbered(answer, candidates.len()).map(|n| candidates[n].0.clone()),
+                    Err(_) if answer.is_empty() => Err("a model is needed".to_owned()),
+                    Err(_) => Ok(answer.to_owned()),
+                },
+            )?
         }
     };
     let found = listed
@@ -788,16 +1035,8 @@ fn decide(
             &mut draft.output_limit
         };
         if slot.is_none() {
-            let answer = asker.line(&format!("The model's {key_name}, in tokens"), flag)?;
-            *slot = Some(
-                answer
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| {
-                        CliError::Usage(format!("{answer:?} is not a number of tokens"))
-                    })?,
-            );
+            *slot =
+                Some(asker.until(&format!("The model's {key_name}, in tokens"), flag, tokens)?);
         }
     }
     // Add's name, after the model, which names it where the kind's own is
@@ -806,14 +1045,11 @@ fn decide(
         Some(name) => name,
         None => {
             let offered = offered_name(kind, &draft.name, &taken_names());
-            let name = if asker.closed.is_some() {
+            if asker.closed.is_some() {
                 offered
             } else {
-                let answer = asker.line(&format!("Deployment name [{offered}]"), "--deployment")?;
-                if answer.is_empty() { offered } else { answer }
-            };
-            checked_name(&name)?;
-            name
+                asked_name(&asker, &offered)?
+            }
         }
     };
     Ok(Plan {
@@ -915,10 +1151,7 @@ fn taken_names() -> Vec<String> {
 /// whether it is on this host's network: `oath model add`'s default when it
 /// asks for a server.
 fn compatible_endpoint() -> Option<(String, bool)> {
-    let directories = oath_runtime::extensions::ExtensionDirectories::host();
-    oath_runtime::models::read_declarations(&directories)
-        .ok()?
-        .deployments
+    declared()
         .into_iter()
         .find(|d| d.provider == ProviderKind::OpenaiCompatible)
         .map(|d| (d.endpoint, d.local_network))
@@ -1018,19 +1251,15 @@ fn kept(
                 };
                 println!("  {}) {}, {place}", n + 1, k.binding);
             }
-            let answer = asker.line("Use which (a number, or n for none of them) [1]", flags)?;
-            let chosen = match answer.to_ascii_lowercase().as_str() {
-                "" => Some(0),
-                "n" | "no" => None,
-                other => Some(
-                    other
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|n| n.checked_sub(1))
-                        .filter(|n| *n < several.len())
-                        .ok_or_else(|| CliError::Usage(format!("{answer:?} is not on the list")))?,
-                ),
-            };
+            let chosen = asker.until(
+                "Use which (a number, or n for none of them) [1]",
+                flags,
+                |answer| match answer.to_ascii_lowercase().as_str() {
+                    "" => Ok(Some(0)),
+                    "n" | "no" => Ok(None),
+                    _ => numbered(answer, several.len()).map(Some),
+                },
+            )?;
             chosen.map(|n| read_kept(several[n].clone())).transpose()
         }
     }
@@ -1070,10 +1299,10 @@ fn read_kept(kept: KeptKey) -> Result<Shared, CliError> {
 
 /// A compatible server's Chat Completions URL from what the person gave: a
 /// base gains `/v1/chat/completions`, a `/v1` its `/chat/completions`.
-fn chat_completions(given: &str) -> Result<String, CliError> {
+fn chat_completions(given: &str) -> Result<String, String> {
     let given = given.trim().trim_end_matches('/');
     let base = discovery::origin(given)
-        .ok_or_else(|| CliError::Usage(format!("{given:?} is not an http:// or https:// URL")))?;
+        .ok_or_else(|| format!("{given:?} is not an http:// or https:// URL"))?;
     let path = &given[base.len()..];
     Ok(if path.ends_with("/chat/completions") {
         given.to_owned()
@@ -1267,73 +1496,192 @@ fn limits_note(
     )
 }
 
-/// `n` with its thousands grouped by commas: `400,000`.
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+/// Which of the person's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Models,
+    Credentials,
+    Config,
 }
 
-/// The changes to one file: its path, its text before and after, and the
-/// entries of the same name it replaces.
-struct Change {
+/// What a file that is not there yet begins as.
+const EMPTY: &str = "schema_version = 1\n";
+
+/// One of the person's files as this run would leave it.
+#[derive(Debug, Clone)]
+struct File {
     path: PathBuf,
+    /// Its text as it was read; none where it is not there.
     before: Option<String>,
-    after: String,
+    doc: toml_edit::DocumentMut,
+    /// The entries of the same name the plan's replace.
     replaces: Vec<String>,
 }
 
-/// Show and, once the person says so, make the plan's changes: the key,
-/// then `credentials.toml`, then `models.toml`, the key kept even where
-/// neither file changes. Whether to go on to the probe: `false` only when
-/// the person said no.
-fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
-    let dir = person_directory()?;
-    let models_path = dir.join(MODELS_FILE);
-    let credentials_path = dir.join(CREDENTIALS_FILE);
-    let models_before = existing(&models_path)?;
-    let credentials_before = existing(&credentials_path)?;
-    // A file that does not parse is never written over.
-    let system = oath_runtime::extensions::ExtensionDirectories::host().system;
-    if let Some(text) = &models_before {
-        first_run::check_models(system.as_deref(), &models_path, text).map_err(|why| {
-            CliError::Usage(format!(
-                "{} does not parse, so it is not written over: {why}",
-                models_path.display()
-            ))
+impl File {
+    fn of(path: PathBuf, before: Option<String>) -> Result<Self, CliError> {
+        let doc = document(before.as_deref(), &path)?;
+        Ok(Self {
+            path,
+            before,
+            doc,
+            replaces: Vec::new(),
+        })
+    }
+
+    /// The file at `path`, refused where `check`, the host's own reader, does
+    /// not take what is there: one that does not parse is never written over.
+    fn read(
+        path: PathBuf,
+        check: impl Fn(&Path, &str) -> Result<(), String>,
+    ) -> Result<Self, CliError> {
+        let before = existing(&path)?;
+        if let Some(text) = &before {
+            check(&path, text).map_err(|why| {
+                CliError::Usage(format!(
+                    "{} does not parse, so it is not written over: {why}",
+                    path.display()
+                ))
+            })?;
+        }
+        Self::of(path, before)
+    }
+
+    fn text(&self) -> String {
+        self.doc.to_string()
+    }
+
+    fn changed(&self) -> bool {
+        self.before.as_deref().unwrap_or(EMPTY) != self.text()
+    }
+}
+
+/// The person's three files, read before anything is asked.
+#[derive(Debug, Clone)]
+struct Files {
+    dir: PathBuf,
+    /// The system's configuration directory.
+    system: Option<PathBuf>,
+    models: File,
+    credentials: File,
+    /// Why not, where the host sets it aside: a provider is set up all the
+    /// same, and none of its settings are offered.
+    config: Result<File, String>,
+}
+
+impl Files {
+    fn read(dir: PathBuf) -> Result<Self, CliError> {
+        let system = oath_runtime::extensions::ExtensionDirectories::host().system;
+        let models = File::read(dir.join(MODELS_FILE), |path, text| {
+            first_run::check_models(system.as_deref(), path, text)
         })?;
+        let credentials = File::read(dir.join(CREDENTIALS_FILE), first_run::check_credentials)?;
+        let config = File::read(dir.join(CONFIG_FILE), first_run::check_config)
+            .map_err(|why| why.to_string());
+        Ok(Self {
+            dir,
+            system,
+            models,
+            credentials,
+            config,
+        })
     }
-    if let Some(text) = &credentials_before {
-        first_run::check_credentials(&credentials_path, text).map_err(|why| {
-            CliError::Usage(format!(
-                "{} does not parse, so it is not written over: {why}",
-                credentials_path.display()
-            ))
-        })?;
+
+    /// Files of these texts in `dir`, with no system beneath them.
+    #[cfg(test)]
+    fn of(
+        dir: &Path,
+        models: Option<&str>,
+        credentials: Option<&str>,
+        config: Option<&str>,
+    ) -> Self {
+        let file = |name: &str, text: Option<&str>| {
+            File::of(dir.join(name), text.map(str::to_owned)).unwrap()
+        };
+        Self {
+            dir: dir.to_owned(),
+            system: None,
+            models: file(MODELS_FILE, models),
+            credentials: file(CREDENTIALS_FILE, credentials),
+            config: Ok(file(CONFIG_FILE, config)),
+        }
     }
-    let binding = plan.has_binding();
-    let mut changes = Vec::new();
-    if binding {
-        changes.push(credentials_change(
-            plan,
-            &credentials_path,
-            credentials_before,
-        )?);
+
+    fn directory(&self) -> &Path {
+        &self.dir
     }
-    changes.push(models_change(plan, &models_path, models_before)?);
-    changes.retain(|c| c.before.as_deref() != Some(c.after.as_str()));
+
+    fn file(&self, which: Which) -> Result<&File, String> {
+        match which {
+            Which::Models => Ok(&self.models),
+            Which::Credentials => Ok(&self.credentials),
+            Which::Config => self.config.as_ref().map_err(Clone::clone),
+        }
+    }
+
+    fn file_mut(&mut self, which: Which) -> Result<&mut File, String> {
+        match which {
+            Which::Models => Ok(&mut self.models),
+            Which::Credentials => Ok(&mut self.credentials),
+            Which::Config => self.config.as_mut().map_err(|why| why.clone()),
+        }
+    }
+
+    /// The files that changed, in the order they are written: a binding before
+    /// the deployment that names it.
+    fn changes(&self) -> Vec<(Which, &File)> {
+        [Which::Credentials, Which::Models, Which::Config]
+            .into_iter()
+            .filter_map(|which| Some((which, self.file(which).ok()?)))
+            .filter(|(_, file)| file.changed())
+            .collect()
+    }
+
+    fn any_changed(&self) -> bool {
+        !self.changes().is_empty()
+    }
+
+    /// Why the host would not read `which` as it stands, in its words.
+    fn refusal(&self, which: Which) -> Option<String> {
+        let file = self.file(which).ok()?;
+        match which {
+            Which::Models => first_run::models_refusal(self.system.as_deref(), &file.text()),
+            Which::Credentials => first_run::check_credentials(&file.path, &file.text()).err(),
+            Which::Config => first_run::config_refusal(&file.text()),
+        }
+    }
+
+    /// Why the deployment that curates memory, if the files name one, could
+    /// not.
+    fn curator_refusal(&self) -> Option<String> {
+        first_run::curator_refusal(
+            self.system.as_deref(),
+            &self.models.text(),
+            &self.config.as_ref().ok()?.text(),
+        )
+    }
+
+    /// Put `plan`'s model, deployment and binding in them.
+    fn draft(&mut self, plan: &Plan) {
+        if plan.has_binding() {
+            draft_binding(plan, &mut self.credentials);
+        }
+        draft_deployment(plan, &mut self.models);
+    }
+}
+
+/// Show and, once the person says so, make the changes: `plan`'s key, then
+/// `credentials.toml`, `models.toml` and `config.toml`, the key kept even
+/// where no file changes. Whether to go on: `false` only when the person said
+/// no.
+fn write(files: &mut Files, plan: Option<&Plan>, answers: &Answers) -> Result<bool, CliError> {
     let asker = Asker::for_answers(answers);
+    let changes = files.changes();
     if changes.is_empty() {
         // The files name where the key is kept, never the key, so their
         // saying the same is no reason to drop the key just read: a key
         // rotated or lost is replaced, with the yes a file's change takes.
-        let Some(key) = &plan.key else {
+        let Some((plan, key)) = plan.and_then(|plan| Some((plan, plan.key.as_ref()?))) else {
             println!("Nothing to change: the files already say this.");
             return Ok(true);
         };
@@ -1358,32 +1706,28 @@ fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
         return Ok(true);
     }
     // What the files would say is read by the host's own reader first.
-    for change in &changes {
-        let checked = if change.path == models_path {
-            first_run::check_models(system.as_deref(), &change.path, &change.after)
-        } else {
-            first_run::check_credentials(&change.path, &change.after)
-        };
-        checked.map_err(|why| {
-            CliError::Usage(format!(
+    for (which, file) in &changes {
+        if let Some(why) = files.refusal(*which) {
+            return Err(CliError::Usage(format!(
                 "the drafted {} would not be read: {why}",
-                change.path.display()
-            ))
-        })?;
+                file.path.display()
+            )));
+        }
     }
-    for change in &changes {
-        println!("{}", change.path.display());
-        for line in difference(change.before.as_deref().unwrap_or(""), &change.after) {
+    println!();
+    for (_, file) in &changes {
+        println!("{}", file.path.display());
+        for line in difference(file.before.as_deref().unwrap_or(""), &file.text()) {
             println!("{line}");
         }
     }
-    let replaces: Vec<&String> = changes.iter().flat_map(|c| &c.replaces).collect();
+    let replaces: Vec<&str> = changes
+        .iter()
+        .flat_map(|(_, file)| &file.replaces)
+        .map(String::as_str)
+        .collect();
     if !replaces.is_empty() && !answers.replace {
-        let named = replaces
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let named = replaces.join(", ");
         let replace = asker.closed.is_none()
             && asker.confirm(&format!("Replace {named}?"), false, "--replace")?;
         if !replace {
@@ -1397,20 +1741,32 @@ fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
         println!("Nothing was written.");
         return Ok(false);
     }
-    if let Some(key) = &plan.key {
-        crate::keys::keep(
-            &plan.deployment,
-            first_run::KEYRING_SERVICE,
-            &plan.deployment,
-            key,
-        )?;
+    // The questions may have stood a while; what another program wrote since
+    // is never written over.
+    for (_, file) in &changes {
+        if existing(&file.path)? != file.before {
+            return Err(CliError::Usage(format!(
+                "{} changed while you answered, so nothing was written: run this again",
+                file.path.display()
+            )));
+        }
     }
-    if let Some(shared) = &plan.shared {
-        keep_shared(&plan.deployment, shared)?;
+    if let Some(plan) = plan {
+        if let Some(key) = &plan.key {
+            crate::keys::keep(
+                &plan.deployment,
+                first_run::KEYRING_SERVICE,
+                &plan.deployment,
+                key,
+            )?;
+        }
+        if let Some(shared) = &plan.shared {
+            keep_shared(&plan.deployment, shared)?;
+        }
     }
-    for change in &changes {
-        write_whole(&change.path, &change.after)?;
-        println!("Wrote {}.", change.path.display());
+    for (_, file) in &changes {
+        write_whole(&file.path, &file.text())?;
+        println!("Wrote {}.", file.path.display());
     }
     Ok(true)
 }
@@ -1439,7 +1795,7 @@ fn keep_shared(deployment: &str, shared: &Shared) -> Result<(), CliError> {
 
 /// A person's file, opened for editing, a new one starting at schema 1.
 fn document(before: Option<&str>, path: &Path) -> Result<toml_edit::DocumentMut, CliError> {
-    let text = before.unwrap_or("schema_version = 1\n");
+    let text = before.unwrap_or(EMPTY);
     text.parse::<toml_edit::DocumentMut>().map_err(|e| {
         CliError::Usage(format!(
             "{} does not parse, so it is not written over: {e}",
@@ -1448,16 +1804,18 @@ fn document(before: Option<&str>, path: &Path) -> Result<toml_edit::DocumentMut,
     })
 }
 
-/// The table `section.name` of `doc`, set to `entry`; `section.name` named
-/// in `replaces` when it held something else.
+/// The table `section.name` of `file`, set to `entry` with what the one there
+/// has of `kept`, the settings a person may have added to it, that `entry`
+/// does not say; the entry named among those replaced when it held anything
+/// else.
 fn set_entry(
-    doc: &mut toml_edit::DocumentMut,
+    file: &mut File,
     section: &str,
     name: &str,
     mut entry: toml_edit::Table,
-    replaces: &mut Vec<String>,
+    kept: &[&str],
 ) {
-    let top = doc.entry(section).or_insert_with(|| {
+    let top = file.doc.entry(section).or_insert_with(|| {
         let mut table = toml_edit::Table::new();
         table.set_implicit(true);
         toml_edit::Item::Table(table)
@@ -1465,30 +1823,59 @@ fn set_entry(
     let Some(top) = top.as_table_mut() else {
         return;
     };
-    if let Some(old) = top.get(name) {
-        let same = old.as_table().is_some_and(|old| {
-            old.iter()
+    if let Some(old) = top.get(name).and_then(toml_edit::Item::as_table_like) {
+        for key in kept {
+            if let Some(value) = old.get(key)
+                && !entry.contains_key(key)
+            {
+                entry.insert(key, value.clone());
+            }
+        }
+        let values = |table: &dyn toml_edit::TableLike| {
+            table
+                .iter()
                 .map(|(k, v)| (k.to_owned(), v.to_string().trim().to_owned()))
-                .collect::<Vec<_>>()
-                == entry
-                    .iter()
-                    .map(|(k, v)| (k.to_owned(), v.to_string().trim().to_owned()))
-                    .collect::<Vec<_>>()
-        });
-        if same {
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        if values(old) == values(&entry) {
             return;
         }
-        replaces.push(format!("[{section}.{}]", discovery::key(name)));
-        if let Some(decor) = old.as_table().map(|t| t.decor().clone()) {
-            *entry.decor_mut() = decor;
-        }
+        file.replaces
+            .push(format!("[{section}.{}]", discovery::key(name)));
+    }
+    if let Some(decor) = top
+        .get(name)
+        .and_then(toml_edit::Item::as_table)
+        .map(|t| t.decor().clone())
+    {
+        *entry.decor_mut() = decor;
     }
     top.insert(name, toml_edit::Item::Table(entry));
 }
 
-fn models_change(plan: &Plan, path: &Path, before: Option<String>) -> Result<Change, CliError> {
-    let mut doc = document(before.as_deref(), path)?;
-    let mut replaces = Vec::new();
+/// The settings of a `[deployments.<name>]` that are the deployment's own,
+/// whatever model it serves, and those said of the model it serves. Whether it
+/// is on this host's network goes with its address, which each setup asks.
+const OF_THE_DEPLOYMENT: &[&str] = &[
+    "workloads",
+    "policy_tags",
+    "timeout_seconds",
+    "first_event_seconds",
+    "stall_seconds",
+    "slots",
+    "region",
+    "service_tier",
+];
+const OF_WHAT_IT_SERVES: &[&str] = &[
+    "pricing",
+    "context_limit",
+    "tools",
+    "structured_output",
+    "reasoning",
+];
+
+/// `plan`'s model and deployment, in `models.toml`.
+fn draft_deployment(plan: &Plan, file: &mut File) {
     let draft = &plan.draft;
     let mut model = toml_edit::Table::new();
     let notes: String = draft.notes().iter().map(|n| format!("# {n}\n")).collect();
@@ -1524,7 +1911,13 @@ fn models_change(plan: &Plan, path: &Path, before: Option<String>) -> Result<Cha
     if let Some(edge) = draft.image_long_edge {
         model["image_long_edge"] = toml_edit::value(i64::from(edge));
     }
-    set_entry(&mut doc, "models", &draft.name, model, &mut replaces);
+    set_entry(
+        file,
+        "models",
+        &draft.name,
+        model,
+        oath_runtime::options::MODEL_KEYS,
+    );
 
     let mut deployment = toml_edit::Table::new();
     deployment.decor_mut().set_prefix("\n");
@@ -1540,28 +1933,34 @@ fn models_change(plan: &Plan, path: &Path, before: Option<String>) -> Result<Cha
     if plan.local_network {
         deployment["local_network"] = toml_edit::value(true);
     }
-    set_entry(
-        &mut doc,
-        "deployments",
-        &plan.deployment,
-        deployment,
-        &mut replaces,
-    );
-    Ok(Change {
-        path: path.to_owned(),
-        before,
-        after: doc.to_string(),
-        replaces,
-    })
+    // What a person set of a deployment outlives its setup run again, but a
+    // price or an ability said of another provider's, another model's or
+    // another address's does not carry to this one: a plan has no price, and a
+    // gateway may ask its own.
+    let said = |key: &str| {
+        file.doc
+            .get("deployments")
+            .and_then(|d| d.get(&plan.deployment))
+            .and_then(|d| d.get(key))
+            .and_then(toml_edit::Item::as_str)
+            .map(str::to_owned)
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    if said("provider").as_deref() == Some(plan.kind.provider().config_name()) {
+        kept.extend(OF_THE_DEPLOYMENT);
+        if said("provider_model").as_deref() == Some(draft.provider_model.as_str())
+            && said("endpoint") == plan.endpoint
+        {
+            kept.extend(OF_WHAT_IT_SERVES);
+        }
+    }
+    set_entry(file, "deployments", &plan.deployment, deployment, &kept);
 }
 
-fn credentials_change(
-    plan: &Plan,
-    path: &Path,
-    before: Option<String>,
-) -> Result<Change, CliError> {
-    let mut doc = document(before.as_deref(), path)?;
-    let mut replaces = Vec::new();
+/// `plan`'s binding, in `credentials.toml`.
+fn draft_binding(plan: &Plan, file: &mut File) {
+    // The variable a key is read from last is kept with a key's binding.
+    let mut kept: &[&str] = &[];
     let mut binding = toml_edit::Table::new();
     binding.decor_mut().set_prefix("\n");
     binding["deployment"] = toml_edit::value(plan.deployment.as_str());
@@ -1574,6 +1973,7 @@ fn credentials_change(
             binding[*key] = value.clone();
         }
     } else {
+        kept = &["environment"];
         // A kept key's binding reads the keyring entry, and the variable,
         // the binding it was kept for reads.
         let (service, account) = plan.shared.as_ref().map_or(
@@ -1592,19 +1992,7 @@ fn credentials_change(
             binding["environment"] = toml_edit::value(variable);
         }
     }
-    set_entry(
-        &mut doc,
-        "credentials",
-        &plan.deployment,
-        binding,
-        &mut replaces,
-    );
-    Ok(Change {
-        path: path.to_owned(),
-        before,
-        after: doc.to_string(),
-        replaces,
-    })
+    set_entry(file, "credentials", &plan.deployment, binding, kept);
 }
 
 /// The most cells [`difference`]'s line-by-line comparison fills; past it,
@@ -1971,6 +2359,31 @@ mod tests {
         assert!(second.ends_with("-2") && second != first, "{second}");
     }
 
+    // Every setting of a deployment is one a person set of it whatever it
+    // serves or of the model it serves, so setup run again keeps or drops each
+    // knowingly.
+    #[test]
+    fn every_setting_of_a_deployment_is_its_own_or_its_models() {
+        use oath_runtime::options::{GROUPS, Place};
+        let offered: std::collections::BTreeSet<&str> = GROUPS
+            .iter()
+            .flat_map(|group| group.settings)
+            .map(oath_runtime::options::Offered::place)
+            .filter(|(place, _)| *place == Place::Deployment)
+            .map(|(_, key)| key)
+            .collect();
+        let with_its_address = ["local_network"];
+        let judged: Vec<&str> = [OF_THE_DEPLOYMENT, OF_WHAT_IT_SERVES].concat();
+        let judged: Vec<&str> = [&judged[..], &with_its_address].concat();
+        assert_eq!(judged.len(), offered.len());
+        assert_eq!(
+            judged
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            offered
+        );
+    }
+
     fn kept_key(binding: &str, account: &str) -> KeptKey {
         KeptKey {
             binding: binding.to_owned(),
@@ -2013,10 +2426,12 @@ mod tests {
     // provider is ranked.
     #[test]
     fn the_kinds_are_listed_in_alphabetical_order_of_their_names() {
-        let shown: Vec<&str> = Kind::ALL.iter().map(|k| k.shown()).collect();
-        let mut sorted = shown.clone();
-        sorted.sort_unstable();
-        assert_eq!(shown, sorted);
+        for name in [Kind::shown, Kind::listed] {
+            let shown: Vec<&str> = Kind::ALL.iter().map(|k| name(*k)).collect();
+            let mut sorted = shown.clone();
+            sorted.sort_unstable();
+            assert_eq!(shown, sorted);
+        }
         assert_eq!(Kind::ALL.len(), Kind::value_variants().len());
     }
 

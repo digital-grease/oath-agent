@@ -247,7 +247,8 @@ fn collapsed(text: &str) -> String {
 /// but a `\` before `"`, `\`, `$` or `` ` ``, and a `\` outside quotes keeps
 /// the next character. No expansion of any kind. `None` for a quote left
 /// open or a trailing `\`.
-fn shell_words(text: &str) -> Option<Vec<String>> {
+#[must_use]
+pub fn shell_words(text: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;

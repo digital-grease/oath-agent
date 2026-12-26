@@ -370,7 +370,7 @@ fn setup_on_a_chatgpt_plan_signs_in_and_ends_in_a_verified_answer() {
 fn setup_on_a_chatgpt_plan_by_answers_asks_what_every_kind_asks_in_order() {
     let env = Env::new();
     let answers = env.dir.path().join("answers");
-    std::fs::write(&answers, "2\n\ngpt-6.1-terra\ny\n").unwrap();
+    std::fs::write(&answers, "2\n\n\ngpt-6.1-terra\n\ny\n").unwrap();
     let said = env.signing_in(
         env.command()
             .args(["setup", "--no-browser"])
@@ -383,9 +383,11 @@ fn setup_on_a_chatgpt_plan_by_answers_asks_what_every_kind_asks_in_order() {
         "2) ChatGPT plan",
         "Provider (1 to 4): ",
         "Deployment name [chatgpt]: ",
+        "ChatGPT account, a name of your own for it [chatgpt]: ",
         "Signed in to ChatGPT",
         "Which model?",
         "Model (a number, or its name): ",
+        "Settings (a number, or Enter to go on): ",
         "Write these changes? [y/N]: ",
         "chatgpt answered:",
     ] {
@@ -428,9 +430,10 @@ fn model_add_on_a_chatgpt_plan_uses_the_account_signed_in_and_names_itself_after
             .env_remove("DBUS_SESSION_BUS_ADDRESS"),
     );
     let answers = env.dir.path().join("answers");
-    // The plan's one model, its window and output limit, which neither the
-    // plan nor the catalog gives, the name offered, and a yes.
-    std::fs::write(&answers, "1\n128000\n4096\n\ny\n").unwrap();
+    // The account kept here, the plan's one model, its window and output limit,
+    // which neither the plan nor the catalog gives, the name offered, the
+    // other settings passed over, and a yes.
+    std::fs::write(&answers, "\n1\n128000\n4096\n\n\ny\n").unwrap();
     let added = env
         .command()
         .args(["model", "add", "chatgpt", "--no-browser"])
@@ -441,6 +444,8 @@ fn model_add_on_a_chatgpt_plan_uses_the_account_signed_in_and_names_itself_after
     let said = ok(&added);
     let mut at = 0;
     for step in [
+        "ChatGPT accounts kept here: chatgpt.",
+        "ChatGPT account, a name of your own for it [chatgpt]: ",
         "ChatGPT account chatgpt is signed in here; its plan is used.",
         "Which model?",
         "  1) model-plan  (served; window asked next, output asked next)",

@@ -15,6 +15,9 @@ deny or a protected path, is never overridden: every layer's applies. A
 project's folder can only restrict. It can never name a model, a
 credential, a toolchain or a setting below.
 
+You need not write any of them by hand: `oath setup` lists every setting of
+`config.toml`, of a deployment and of its model, with what each holds, and
+writes the ones you change ([First run](first-run.md#every-setting)).
 [`examples/`](../examples/README.md) holds a commented copy of each file.
 
 ## Trusting a folder
@@ -242,9 +245,10 @@ model entry's name), `provider` (`anthropic`, `openai` or
 and as needed `endpoint` (HTTPS, or plain HTTP to this machine), `credential`
 (a binding in `credentials.toml`), `local_network` (plain HTTP to a server
 on this host's network), `context_limit` (narrower than the model's),
-`pricing` (`input_micros_per_mtok`, `output_micros_per_mtok` and the
-cached, cache-write and reasoning prices, in millionths per million
-tokens; without it a turn is "not priced"), `slots`, `region`,
+`pricing` (a table of `input` and `output`, and where they are priced
+apart `cached_input`, `cache_write` and `reasoning`, each the price of a
+million tokens, and `effective_from`, a date; without it a turn is "not
+priced"), `slots`, `region`,
 `service_tier`, `policy_tags`, `workloads`, `tools`, `structured_output`,
 `reasoning`, `timeout_seconds`, `first_event_seconds` and `stall_seconds`.
 

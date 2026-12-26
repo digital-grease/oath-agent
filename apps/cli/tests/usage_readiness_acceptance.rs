@@ -336,6 +336,9 @@ const QUESTIONS: &[&str] = &[
     "Model (a number, or its name): ",
     "The model's context_limit, in tokens: ",
     "The model's output_limit, in tokens: ",
+    "How does oath get access to Claude?",
+    "Endpoint, or a gateway's in its place [",
+    "Settings (a number, or Enter to go on): ",
     "Write these changes? [y/N]: ",
 ];
 
@@ -351,7 +354,7 @@ fn asked(printed: &str) -> Vec<&'static str> {
 
 /// What every kind asks, in order, with the kind's own steps where they
 /// stand: the kind, its name, its credential or endpoint, the model, any
-/// limit no listing or catalog gave, and the write.
+/// limit no listing or catalog gave, every other setting, and the write.
 fn the_flow(credential: &[&'static str], limits: &[&'static str]) -> Vec<&'static str> {
     let mut flow = vec![
         "Which provider?",
@@ -361,7 +364,10 @@ fn the_flow(credential: &[&'static str], limits: &[&'static str]) -> Vec<&'stati
     flow.extend_from_slice(credential);
     flow.extend(["Which model?", "Model (a number, or its name): "]);
     flow.extend_from_slice(limits);
-    flow.push("Write these changes? [y/N]: ");
+    flow.extend([
+        "Settings (a number, or Enter to go on): ",
+        "Write these changes? [y/N]: ",
+    ]);
     flow
 }
 
@@ -419,7 +425,7 @@ fn every_kind_asks_the_same_questions_in_the_same_order_and_oath_answers_in_the_
         let person = Person::new();
         let stub = Stub::start(kind.wire, kind.listed, kind.key, None);
         // The kind, the default name, its own step, the model by name, a
-        // limit where one is asked, and a yes: exactly the lines asked for,
+        // limit where one is asked, the other settings passed over, and a yes: exactly the lines asked for,
         // so a question more would find no answer and fail the run.
         let mut lines = vec![kind.number.to_owned(), String::new()];
         let mut command = person.first_run();
@@ -432,7 +438,7 @@ fn every_kind_asks_the_same_questions_in_the_same_order_and_oath_answers_in_the_
         }
         lines.push(kind.model.to_owned());
         lines.extend(kind.limits.iter().map(|_| "4096".to_owned()));
-        lines.push("y".to_owned());
+        lines.extend([String::new(), "y".to_owned()]);
         let output = fed(&mut command, &format!("{}\n", lines.join("\n")));
         let printed = said(&output);
         assert!(output.status.success(), "{}: {printed}", kind.number);

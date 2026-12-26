@@ -1,9 +1,9 @@
 # First run
 
 `oath setup` takes you from nothing to an answer from a model: it asks a
-few questions, writes your `models.toml` and `credentials.toml`, keeps your
-key where only you can read it, asks the model a short question, and shows
-you its answer.
+few questions, shows you every setting oath has, writes your `models.toml`,
+`credentials.toml` and `config.toml`, keeps your key where only you can read
+it, asks the model a short question, and shows you its answer.
 
 ```sh
 oath setup
@@ -16,9 +16,9 @@ step differs, as the kind needs.
 
 | Kind | `--provider` | Its name by default | What the third step asks | Where the model list comes from |
 | --- | --- | --- | --- | --- |
-| Anthropic API key | `anthropic` | `anthropic` | the key, typed with the echo off | Anthropic's model list, and the catalog |
-| ChatGPT plan | `chatgpt` | `chatgpt` | a sign-in to your ChatGPT account in a browser | your plan's model list, and the catalog |
-| OpenAI API key | `openai` | `openai` | the key, typed with the echo off | OpenAI's model list, and the catalog |
+| Anthropic | `anthropic` | `anthropic` | how oath gets access: a key, a browser sign-in with `ant`, another program that prints access, or this machine's own identity ([Anthropic with no API key](anthropic-without-a-key.md)); then what that way needs | Anthropic's model list with a key, and the catalog |
+| ChatGPT plan | `chatgpt` | `chatgpt` | a name for the account, and a sign-in to it in a browser | your plan's model list, and the catalog |
+| OpenAI API key | `openai` | `openai` | the address, OpenAI's own or a gateway's, and the key, typed with the echo off | OpenAI's model list, and the catalog |
 | OpenAI-compatible server | `compatible` | `compatible` | the server's address, whether plain HTTP to it stays on this network, and whether it needs a key | the server's own model list, and the catalog |
 
 The steps:
@@ -35,9 +35,14 @@ The steps:
    window and output limit drafted from the endpoint's own answer or from
    the catalog of well-known models oath carries, which says when each
    entry was last checked. A limit neither gives, you type.
-5. **What it will write**: the lines it adds to each file, shown before
+5. **Everything else**: a list of every other setting, by what it is about.
+   Each has a default that works, so Enter goes on. [Every
+   setting](#every-setting) says more.
+6. **What it will write**: the lines it adds to each file, shown before
    anything is written, and a yes. A file it cannot read is named with its
    error and never written over.
+
+An answer that is not one is asked again, with why.
 
 Then it asks the model to answer, checks what the deployment does, and
 shows what it answered. A check that fails says what to do next, and leaves
@@ -47,6 +52,35 @@ With a daemon running, setup writes the files but cannot ask the model
 beside it, and says so. Stop the daemon with `oath daemon stop`, then run
 `oath model probe <name>`; the daemon reads the new deployment when it next
 starts, as `oath` starts it.
+
+## Every setting
+
+The list has the deployment's own settings (its price, its timeouts, what it
+is used for), its model's, how oath chooses between deployments, and
+everything `config.toml` holds: what an agent may do, when a turn stops, the
+sandbox, memory, the shell, notifications, undo and the rest. Choose a line
+by its number to see its settings, each with what it does and what it holds
+now, and one of those to change it:
+
+```text
+turn.max_model_calls: the most model calls one turn makes
+  now: no limit
+  takes: a whole number from 1 to 1,000,000; for example, 200
+New value (Enter keeps it, - for the default): 200
+  turn.max_model_calls is now: 200, set by you
+```
+
+A value oath would refuse is refused as you type it. The list's last line
+names what has a file or a command of its own instead: MCP servers, rules,
+profiles, themes and more. [Configuration](configuration.md) describes each
+setting in full.
+
+Run `oath setup` again whenever you want the list: with a provider set up,
+its first question offers the settings alone, as `oath setup --settings`
+does. A deployment set up again under the same name keeps the settings you
+gave it, but not its price when it serves another model or is reached at
+another address. Its model's limits are drafted afresh, and where they differ
+from your file's you are shown the difference and asked.
 
 ## Every answer as a flag
 
@@ -62,11 +96,17 @@ oath setup --provider chatgpt --account chatgpt --yes
 address instead of opening it, `--context-limit` and `--output-limit` give
 a limit the draft lacks, and `--replace` replaces an entry of the same
 name, which `--yes` alone never does. A key is never an argument: give it
-on standard input with `--key-stdin`.
+on standard input with `--key-stdin`. [Anthropic with no API
+key](anthropic-without-a-key.md) has the flags for the other ways to reach
+Claude.
 
-Claude needs no key where this machine has an identity Anthropic can check,
-or where a program can print access: [Anthropic with no API
-key](anthropic-without-a-key.md) has the flags.
+`--set` gives any setting on the list, as you would type it there, once for
+each:
+
+```sh
+oath setup --settings --yes --set turn.reasoning=high --set shell.theme=nord
+oath setup --settings --yes --set "sandbox.toolchains=~/.rustup ~/.cargo"
+```
 
 ## Where your key goes
 
@@ -107,6 +147,7 @@ protected file. `--credential <name>` picks a kept key by the name `oath
 model key status` shows it under; with `--yes` the one kept is used, and
 with several you name one. A server's address is offered from the server
 you set up before. A ChatGPT plan uses the account already signed in.
+The deployment's own settings and routing's are listed, as setup lists them.
 What it will write is shown and asked about, and an entry of the same name
 is replaced only with `--replace`.
 

@@ -58,7 +58,7 @@ the reasoning. A good deal follows from that.
 
 ```sh
 just install                # oath into ~/.local/bin, then a check of what this machine lacks
-oath setup                  # a model: an Anthropic key, a ChatGPT plan, an OpenAI key or a compatible server
+oath setup                  # a model (Anthropic, a ChatGPT plan, OpenAI or a compatible server), and any setting
 cd ~/some/project && oath   # the full-screen client on this folder
 ```
 
@@ -195,7 +195,8 @@ exactly what `oath uninstall` removes.
 
 - [Install](guide/install.md): what the machine needs, release binaries,
   the user service and uninstalling.
-- [First run](guide/first-run.md): `oath setup` for each kind of provider.
+- [First run](guide/first-run.md): `oath setup` for each kind of provider,
+  and every setting.
 - [Configuration](guide/configuration.md): every file oath reads, every
   key, its default and where it was set.
 - [The shell](guide/shell.md): the full-screen client, its keys, commands
