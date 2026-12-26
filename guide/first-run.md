@@ -64,6 +64,10 @@ a limit the draft lacks, and `--replace` replaces an entry of the same
 name, which `--yes` alone never does. A key is never an argument: give it
 on standard input with `--key-stdin`.
 
+Claude needs no key where this machine has an identity Anthropic can check,
+or where a program can print access: [Anthropic with no API
+key](anthropic-without-a-key.md) has the flags.
+
 ## Where your key goes
 
 Into your keyring, the Secret Service entry `oath`/`<name>`, where one can

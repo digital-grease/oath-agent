@@ -20,6 +20,12 @@
 //! than asked for again ([`kept`]). Setup's questions and their order are
 //! unchanged.
 //!
+//! An Anthropic deployment with no key is set up by flags alone
+//! ([`Workload`]): given one, no key is asked for, the binding written is a
+//! `CLOUD_IDENTITY`, and the models offered are the catalog's, since asking the
+//! endpoint would spend an identity token that is exchanged once, before the
+//! binding that keeps what it buys is written.
+//!
 //! It writes the person's `models.toml` and `credentials.toml` in
 //! `$XDG_CONFIG_HOME/oath`, never `/etc/oath` and never a project's,
 //! refusing when that directory lies inside the current folder or a
@@ -147,6 +153,89 @@ pub(crate) struct Answers {
     /// Replace an entry of the same name.
     #[arg(long)]
     pub(crate) replace: bool,
+
+    #[command(flatten)]
+    pub(crate) workload: Workload,
+}
+
+/// An Anthropic deployment's access with no key: workload identity federation,
+/// or a program that prints an access token.
+#[derive(Debug, Default, clap::Args)]
+#[command(next_help_heading = "Anthropic with no API key")]
+pub(crate) struct Workload {
+    /// Workload identity federation: your Anthropic organization's id.
+    #[arg(long, value_name = "UUID", requires = "rule")]
+    pub(crate) organization: Option<String>,
+
+    /// The federation rule, `fdrl_...`.
+    #[arg(long, value_name = "ID", requires = "organization")]
+    pub(crate) rule: Option<String>,
+
+    /// The rule's service account, `svac_...`; the rule decides without it.
+    #[arg(long, value_name = "ID", requires = "rule")]
+    pub(crate) service_account: Option<String>,
+
+    /// The workspace, `wrkspc_...`, where the rule covers more than one.
+    #[arg(long, value_name = "ID", requires = "rule")]
+    pub(crate) workspace: Option<String>,
+
+    /// The file your platform keeps the identity token in.
+    #[arg(long, value_name = "PATH", requires = "rule")]
+    pub(crate) identity_token_file: Option<String>,
+
+    /// A variable the program below needs, by name; repeat for each.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) keep_variable: Vec<String>,
+
+    /// The program that prints the identity token, and its arguments: the
+    /// last flag, since everything after it is the program's.
+    #[arg(long, value_name = "PROGRAM", num_args = 1.., allow_hyphen_values = true,
+          requires = "rule", conflicts_with = "identity_token_file")]
+    pub(crate) identity_token_command: Vec<String>,
+
+    /// Instead of federation, a program that prints an access token, and its
+    /// arguments: the last flag, as the one above.
+    #[arg(long, value_name = "PROGRAM", num_args = 1.., allow_hyphen_values = true,
+          conflicts_with_all = ["organization", "rule", "service_account", "workspace",
+                                "identity_token_file", "identity_token_command"])]
+    pub(crate) access_token_command: Vec<String>,
+}
+
+impl Workload {
+    /// Whether any of it was given.
+    fn given(&self) -> bool {
+        self.rule.is_some()
+            || !self.access_token_command.is_empty()
+            || !self.keep_variable.is_empty()
+    }
+
+    /// The binding's keys beside its deployment and its type, in the order
+    /// they are written.
+    fn entries(&self) -> Vec<(&'static str, toml_edit::Item)> {
+        let mut out = Vec::new();
+        for (key, value) in [
+            ("organization", &self.organization),
+            ("rule", &self.rule),
+            ("service_account", &self.service_account),
+            ("workspace", &self.workspace),
+            ("identity_token_file", &self.identity_token_file),
+        ] {
+            if let Some(value) = value {
+                out.push((key, toml_edit::value(value.as_str())));
+            }
+        }
+        for (key, words) in [
+            ("identity_token_command", &self.identity_token_command),
+            ("access_token_command", &self.access_token_command),
+            ("environment_kept", &self.keep_variable),
+        ] {
+            if !words.is_empty() {
+                let words: toml_edit::Array = words.iter().map(String::as_str).collect();
+                out.push((key, toml_edit::value(words)));
+            }
+        }
+        out
+    }
 }
 
 /// `oath setup`'s arguments.
@@ -351,12 +440,24 @@ struct Plan {
     endpoint: Option<String>,
     /// A key the person gave, kept for this deployment's own binding.
     key: Option<Secret>,
+    /// The keys of a binding with no key, where the person gave one's flags.
+    workload: Vec<(&'static str, toml_edit::Item)>,
     /// A key already kept for another deployment, which this one's binding
     /// reads (`oath model add`).
     shared: Option<Shared>,
     account: Option<String>,
     local_network: bool,
     draft: Draft,
+}
+
+impl Plan {
+    /// Whether its deployment has a credential, and so a binding.
+    fn has_binding(&self) -> bool {
+        self.key.is_some()
+            || self.shared.is_some()
+            || self.account.is_some()
+            || !self.workload.is_empty()
+    }
 }
 
 /// A key another binding keeps, which the new deployment's own binding
@@ -507,7 +608,34 @@ fn decide(
     let mut shared = None;
     let mut account = None;
     let mut local_network = answers.local_network;
+    let workload = answers.workload.entries();
+    if answers.workload.given() {
+        if kind != Kind::Anthropic {
+            return Err(CliError::Usage(format!(
+                "a deployment with no key, by an identity token or a program that prints \
+                 access, is Anthropic's; {} is not",
+                kind.shown()
+            )));
+        }
+        if endpoint
+            .as_deref()
+            .is_some_and(|given| given != default_endpoint(kind))
+        {
+            return Err(CliError::Usage(format!(
+                "a deployment with no key is served at {} alone, so --endpoint names no other",
+                default_endpoint(kind)
+            )));
+        }
+        if named.is_some() || answers.key_stdin {
+            return Err(CliError::Usage(
+                "a deployment has a key or a program or identity token its access comes from, \
+                 not both"
+                    .to_owned(),
+            ));
+        }
+    }
     match kind {
+        Kind::Anthropic if answers.workload.given() => {}
         Kind::Anthropic | Kind::Openai => {
             if flow.adding() {
                 let at = endpoint
@@ -601,13 +729,17 @@ fn decide(
 
     // The model: the endpoint's own listing, and the catalog's entries for
     // the provider.
-    let listed = listing(
-        kind,
-        endpoint.as_deref(),
-        key.as_ref().or(shared.as_ref().map(|s| &s.material)),
-        account.as_deref(),
-        local_network,
-    );
+    let listed = if workload.is_empty() {
+        listing(
+            kind,
+            endpoint.as_deref(),
+            key.as_ref().or(shared.as_ref().map(|s| &s.material)),
+            account.as_deref(),
+            local_network,
+        )
+    } else {
+        Err("a deployment with no key is not asked for its listing".to_owned())
+    };
     let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
     let candidates = candidates(kind, &listed, now);
     let model = match model {
@@ -689,6 +821,7 @@ fn decide(
         deployment,
         endpoint,
         key,
+        workload,
         shared,
         account,
         local_network,
@@ -1184,7 +1317,7 @@ fn write(plan: &Plan, answers: &Answers) -> Result<bool, CliError> {
             ))
         })?;
     }
-    let binding = plan.key.is_some() || plan.shared.is_some() || plan.account.is_some();
+    let binding = plan.has_binding();
     let mut changes = Vec::new();
     if binding {
         changes.push(credentials_change(
@@ -1401,7 +1534,7 @@ fn models_change(plan: &Plan, path: &Path, before: Option<String>) -> Result<Cha
     if let Some(endpoint) = &plan.endpoint {
         deployment["endpoint"] = toml_edit::value(endpoint.as_str());
     }
-    if plan.key.is_some() || plan.shared.is_some() || plan.account.is_some() {
+    if plan.has_binding() {
         deployment["credential"] = toml_edit::value(plan.deployment.as_str());
     }
     if plan.local_network {
@@ -1435,6 +1568,11 @@ fn credentials_change(
     if let Some(account) = &plan.account {
         binding["type"] = toml_edit::value("SUBSCRIPTION");
         binding["account"] = toml_edit::value(account.as_str());
+    } else if !plan.workload.is_empty() {
+        binding["type"] = toml_edit::value("CLOUD_IDENTITY");
+        for (key, value) in &plan.workload {
+            binding[*key] = value.clone();
+        }
     } else {
         // A kept key's binding reads the keyring entry, and the variable,
         // the binding it was kept for reads.

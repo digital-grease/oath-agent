@@ -912,6 +912,7 @@ fn the_guide_covers_each_subject_every_machine_finding_and_every_provider_class(
     for page in [
         "install.md",
         "first-run.md",
+        "anthropic-without-a-key.md",
         "configuration.md",
         "shell.md",
         "editor.md",
@@ -971,6 +972,7 @@ fn the_guide_covers_each_subject_every_machine_finding_and_every_provider_class(
         FindingKind::PrlimitMissing,
         FindingKind::UvMissing,
         FindingKind::KeyringUnreachable,
+        FindingKind::CredentialSourceMissing,
         FindingKind::SocketPathTooLong,
         FindingKind::DeploymentUnreachable,
         FindingKind::ExecutableReplaced,

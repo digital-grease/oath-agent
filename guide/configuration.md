@@ -261,6 +261,8 @@ the credential itself.
 | --- | --- |
 | an API key | `deployment`, `keyring = { service = "oath", account = "<name>" }`, optionally `environment` as a fallback |
 | a ChatGPT plan | `deployment`, `type = "SUBSCRIPTION"`, `account` (the one `oath model login --account` signed in) |
+| Anthropic by a workload's identity | `deployment`, `type = "CLOUD_IDENTITY"`, `organization`, `rule`, optionally `service_account` and `workspace`, and one of `identity_token_file` and `identity_token_command` |
+| Anthropic by a program that prints access | `deployment`, `type = "CLOUD_IDENTITY"`, `access_token_command` |
 | a remote MCP server's sign-in | `integration`, `type = "OAUTH"`, optionally `issuer`, `client_id`, `redirect_port`, `scopes` |
 | a credential for a process | `process = true` and `reveal = true`, or `destinations` with `inject` (`bearer`, `basic` with `username`, or `header` with `header`) |
 
@@ -271,6 +273,13 @@ uses a key you already gave, the new deployment's binding names the same
 keyring entry as the first, so a keyring holds the key once and `oath model
 key set` on either binding changes it for both; with no keyring, each
 binding's protected file holds its own copy.
+
+A command is a list, a program and its arguments, never a shell's line:
+`access_token_command = ["ant", "auth", "print-credentials",
+"--access-token"]`. `environment_kept` lists the variables it is given
+beside the few oath always passes on. [Anthropic with no API
+key](anthropic-without-a-key.md) says how to set one up and what oath does
+with it.
 
 ## `harness.toml` and `eval.toml`
 

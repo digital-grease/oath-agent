@@ -8,7 +8,7 @@
 | the system's configuration | `/etc/oath/`, the same files |
 | a project's | the folder's `.oath/`, read once you trust the folder |
 | the store | `~/.local/share/oath/state.db`, beside `artifacts/`, `restore/`, `python/`, `eval/` and `backups/` |
-| sign-ins and keys | `~/.local/state/oath/accounts/`, `oauth/` and `keys/`, or the keyring, service `oath` |
+| sign-ins and keys | `~/.local/state/oath/accounts/`, `oauth/`, `workload/` and `keys/`, or the keyring, service `oath` |
 | the daemon's log | `~/.local/state/oath/log/daemon.log` |
 | the daemon's socket | `$XDG_RUNTIME_DIR/oath/oath.sock` |
 | the build cache | `~/.cache/oath/build-cache/` |
@@ -44,6 +44,7 @@ every folder's path a short digest, the home `~`, and no credential.
 | `prlimit_missing` | nothing runs, since prlimit applies each sandbox's limits | install util-linux |
 | `uv_missing` | Python, kernels and skills that run code | install uv in `/usr/local/bin` or another system directory |
 | `keyring_unreachable` | nothing: keys are kept in protected files instead | start a Secret Service in your session, with `DBUS_SESSION_BUS_ADDRESS` set, or keep the files |
+| `credential_source_missing` | a deployment with no key: the file its identity token is read from, or the program that prints it, is not there | put it there, or name where it is in `credentials.toml`; then `oath model probe <deployment>` |
 | `socket_path_too_long` | no daemon can start | set a shorter `XDG_RUNTIME_DIR`, or name a socket with `--socket` |
 | `deployment_unreachable` | a deployment whose provider did not list its model, with `--deployments` | `oath model probe <deployment>`; `oath model discover <deployment>` |
 | `executable_replaced` | nothing yet: the oath on disk is not the one the daemon runs | `oath daemon restart` |

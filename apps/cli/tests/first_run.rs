@@ -691,6 +691,242 @@ fn keys_are_kept_found_and_said_where_without_a_keyring() {
     assert!(holding(person.dir.path(), KEY.as_bytes()).is_empty());
 }
 
+// An Anthropic deployment with no key is added by flags alone: no key is asked
+// for or kept, nothing is sent and no program run, everything after a
+// program's flag is the program's, and the two files read back as what was
+// asked. Flags that say half of it, or two ways, or another provider, write
+// nothing.
+#[test]
+fn a_deployment_with_no_key_is_added_by_flags_and_asks_for_none() {
+    let person = Person::new();
+    let base = [
+        "model",
+        "add",
+        "anthropic",
+        "claude-sonnet-5-5",
+        "--yes",
+        "--deployment",
+    ];
+    let add = |name: &str, rest: &[&str]| {
+        let args: Vec<&str> = base
+            .iter()
+            .copied()
+            .chain([name])
+            .chain(rest.iter().copied())
+            .collect();
+        person.run(&args, None)
+    };
+    let rule = [
+        "--organization",
+        "01234567-89ab-cdef-0123-456789abcdef",
+        "--rule",
+        "fdrl_01",
+    ];
+    let with = |rest: &[&'static str]| [&rule[..], rest].concat();
+
+    let federated = ok(&add(
+        "ci",
+        &with(&[
+            "--workspace",
+            "wrkspc_01",
+            "--identity-token-file",
+            "/var/run/secrets/anthropic.com/token",
+        ]),
+    ));
+    assert!(
+        !federated.contains("not shown"),
+        "no key is asked: {federated}"
+    );
+    ok(&add(
+        "aws",
+        &with(&[
+            "--keep-variable",
+            "AWS_PROFILE",
+            "--identity-token-command",
+            "aws",
+            "sts",
+            "get-web-identity-token",
+            "--yes",
+        ]),
+    ));
+    ok(&add(
+        "console",
+        &[
+            "--access-token-command",
+            "ant",
+            "auth",
+            "print-credentials",
+            "--access-token",
+        ],
+    ));
+    let credentials = person.file("credentials.toml");
+    for line in [
+        "type = \"CLOUD_IDENTITY\"",
+        "workspace = \"wrkspc_01\"",
+        "identity_token_file = \"/var/run/secrets/anthropic.com/token\"",
+        "identity_token_command = [\"aws\", \"sts\", \"get-web-identity-token\", \"--yes\"]",
+        "environment_kept = [\"AWS_PROFILE\"]",
+        "access_token_command = [\"ant\", \"auth\", \"print-credentials\", \"--access-token\"]",
+    ] {
+        assert!(credentials.contains(line), "{line}: {credentials}");
+    }
+    assert!(!credentials.contains("keyring"), "{credentials}");
+    let models = person.file("models.toml");
+    for name in ["ci", "aws", "console"] {
+        assert!(
+            models.contains(&format!("credential = \"{name}\"")),
+            "{models}"
+        );
+    }
+    let status = ok(&person.run(&["model", "key", "status"], None));
+    assert_eq!(status.matches("workload identity").count(), 2, "{status}");
+    assert!(
+        !person.path("state/oath/workload").exists(),
+        "nothing asked"
+    );
+
+    for refused in [
+        &["--rule", "fdrl_01"][..],
+        &with(&[]),
+        &with(&["--access-token-command", "ant"]),
+        &with(&[
+            "--identity-token-file",
+            "/t",
+            "--identity-token-command",
+            "aws",
+        ]),
+        &with(&["--identity-token-file", "/t", "--key-stdin"]),
+        &with(&["--identity-token-file", "relative"]),
+        &with(&[
+            "--identity-token-file",
+            "/t",
+            "--endpoint",
+            "https://proxy.example/v1/messages",
+        ]),
+        &[
+            "--organization",
+            "acme",
+            "--rule",
+            "fdrl_01",
+            "--identity-token-file",
+            "/t",
+        ],
+    ] {
+        let output = add("refused", refused);
+        assert!(!output.status.success(), "{refused:?}");
+    }
+    let other = person.run(
+        &[
+            "model",
+            "add",
+            "openai",
+            "gpt-5.5",
+            "--yes",
+            "--access-token-command",
+            "ant",
+        ],
+        None,
+    );
+    assert!(said(&other).contains("Anthropic's"), "{}", said(&other));
+    assert_eq!(person.file("credentials.toml"), credentials);
+    assert_eq!(person.file("models.toml"), models);
+}
+
+// A deployment with no key: `oath model key status` says how its access is got
+// and what is not there, `oath doctor --environment` finds the same, neither
+// reading a token nor running a program; `oath model key set` and `oath model
+// discover` say why they do not apply; and a program that is there and fails is
+// told with the last thing it said.
+#[test]
+fn a_deployment_with_no_key_is_told_by_what_its_access_comes_from() {
+    let person = Person::new();
+    let mark = person.path("ran");
+    let program = person.path("print-access");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ntouch '{}'\necho 'not signed in' >&2\nexit 1\n",
+            mark.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::create_dir_all(person.config()).unwrap();
+    let deployment = |name: &str| {
+        format!(
+            "[deployments.{name}]\nmodel = \"claude\"\nprovider = \"anthropic\"\n\
+             provider_model = \"m\"\ncredential = \"{name}\"\n"
+        )
+    };
+    std::fs::write(
+        person.config().join("models.toml"),
+        format!(
+            "schema_version = 1\n[models.claude]\nfamily = \"claude\"\nversion = \"1\"\n\
+             context_limit = 200000\noutput_limit = 4096\n{}{}",
+            deployment("ci"),
+            deployment("console")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        person.config().join("credentials.toml"),
+        format!(
+            "schema_version = 1\n[credentials.ci]\ndeployment = \"ci\"\n\
+             type = \"CLOUD_IDENTITY\"\norganization = \"01234567-89ab-cdef-0123-456789abcdef\"\n\
+             rule = \"fdrl_01\"\nidentity_token_file = \"/nowhere/token\"\n\
+             [credentials.console]\ndeployment = \"console\"\ntype = \"CLOUD_IDENTITY\"\n\
+             access_token_command = [\"{}\"]\nenvironment_kept = [\"ANTHROPIC_PROFILE\"]\n",
+            program.display()
+        ),
+    )
+    .unwrap();
+
+    let status = ok(&person.run(&["model", "key", "status"], None));
+    assert!(
+        status.contains(
+            "ci  deployment ci  workload identity, rule fdrl_01, no access held, exchanged at \
+             the next call; /nowhere/token cannot be read"
+        ),
+        "{status}"
+    );
+    assert!(
+        status.contains(&format!(
+            "console  deployment console  access printed by `{}`\n",
+            program.display()
+        )),
+        "{status}"
+    );
+    let doctor = person.run(&["doctor", "--environment", "--json"], None);
+    let report = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    assert_eq!(
+        report.matches("credential_source_missing").count(),
+        1,
+        "{report}"
+    );
+    assert!(report.contains("credential ci"), "{report}");
+    for refused in [
+        &["model", "key", "set", "ci", "--stdin"][..],
+        &["model", "discover", "ci"],
+    ] {
+        let output = person.run(refused, Some(KEY));
+        assert!(!output.status.success());
+        assert!(said(&output).contains("no key"), "{}", said(&output));
+    }
+    assert!(!mark.exists(), "no program was run to say any of it");
+
+    let probed = person.run(&["--in-process", "model", "probe", "console"], None);
+    assert!(!probed.status.success());
+    let text = said(&probed);
+    assert!(mark.exists());
+    assert!(text.contains("credential binding console"), "{text}");
+    assert!(text.contains("not signed in"), "{text}");
+    assert!(text.contains("`ANTHROPIC_PROFILE` is not set"), "{text}");
+}
+
 // A discovery draft from a server's listing leaves a limit it did not report
 // absent and marked required, and the host refuses the draft until it is
 // filled.
