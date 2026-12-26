@@ -622,7 +622,10 @@ pub const HANDED_OUT_KEPT: usize = 64;
 static HANDED_OUT: std::sync::Mutex<Vec<zeroize::Zeroizing<Vec<u8>>>> =
     std::sync::Mutex::new(Vec::new());
 
-fn remember_handed_out(secret: &Secret) {
+/// Scrub `secret` from this host's log from now on, as every key a resolver
+/// hands out is: for a credential that comes from a token source, which no
+/// resolver reads.
+pub fn remember_handed_out(secret: &Secret) {
     let value = secret.expose_to_send().as_bytes();
     let mut kept = HANDED_OUT
         .lock()

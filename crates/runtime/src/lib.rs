@@ -200,6 +200,16 @@
 //! request with its resource indicator, the session's token source the gateway sends its access token from, renewal,
 //! signing out, the scopes its server asked kept for the next sign-in, and the state `oath extension list` shows.
 //!
+//! A renewal runs to its end though the turn that waits on it is cancelled ([`sign_in::to_its_end`]): its issuer has
+//! rotated what it was given by then, and one dropped would end the session.
+//!
+//! [`cloud_identity`] is the token source of a deployment with no key: an identity token something else issued,
+//! from a file or a program of the person's, exchanged at Anthropic for access that lives minutes or hours, one
+//! exchange for every process and deployment on that identity; or a program that prints the access itself, kept in
+//! memory for moments. Such a deployment is Anthropic's, at Anthropic's endpoint alone, and a failure of its
+//! credential holds it for moments rather than until a restart. No session works in a folder that holds the file or
+//! the program ([`cloud_identity::reserving_sources`]).
+//!
 //! A sign-in asks `openid` where the server lists it and keeps a digest of who it names as the session's account; one
 //! as another account, or where either names none, withdraws in its own commit every standing answer and grant a
 //! person gave for the integration ([`extensions`], `integration.account_changed`), a policy file's rule kept and
@@ -360,6 +370,7 @@
 //! [`doctor::environment`] is `oath doctor`'s half that runs beside a serving daemon as well, writing nothing:
 //! bubblewrap, user namespaces, the cgroup, `prlimit`, `uv`, the keyring and the socket's path, each a finding with
 //! its consequence and its fix, through a [`doctor::environment::Machine`] a test lays out under a temporary root;
+//! what a cloud identity comes from, where it is not there;
 //! each declared deployment's listing with `--deployments`; and a program's `--version` in a sandbox with `--run`,
 //! the person's toolchain laid over it, which also reports the build cache's size, `build_cache_size`.
 //!
@@ -521,6 +532,7 @@ pub mod agents;
 pub mod budget;
 pub mod checkpoint;
 pub mod client_sign_in;
+pub mod cloud_identity;
 pub mod config;
 pub mod curator;
 pub mod disk;

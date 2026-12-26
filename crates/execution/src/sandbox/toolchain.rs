@@ -736,7 +736,9 @@ fn judge_folder(
     if !host.is_dir() {
         return Err("is not a directory".to_owned());
     }
+    // Bound read-only, so a program the host runs may be in it.
     reserved
+        .for_reading()
         .check_root(&host)
         .map_err(|refused| refused.to_string())?;
     if let Some(cache) = cache_dir.and_then(crate::reserved::canonical)
@@ -817,6 +819,7 @@ fn still_holds(folder: &ToolchainFolder, reserved: &ReservedDirectories) -> Resu
         return Err("is not a directory".to_owned());
     }
     reserved
+        .for_reading()
         .check_root(&folder.host)
         .map_err(|refused| refused.to_string())
 }

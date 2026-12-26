@@ -432,7 +432,7 @@ async fn a_plan_deployment_that_breaks_a_rule_refuses_the_host() {
         .is_some_and(|e| e.contains("price")),
         "a price"
     );
-    // A host given no accounts is given its own (`with_host_accounts`), as
+    // A host given no accounts is given its own (`with_host_credentials`), as
     // the host's keyring is read for a key; which is not this test's to read.
     let anthropic = format!(
         "{MODEL}[deployments.gpt-plan]\nmodel = \"gpt\"\nprovider = \"anthropic\"\n\

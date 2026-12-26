@@ -62,6 +62,10 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
             }),
         )
         .await;
+        let mut found = found;
+        found.extend(environment::credential_sources(
+            &oath_runtime::extensions::ExtensionDirectories::host(),
+        ));
         let deployments = if args.deployments {
             Some(
                 environment::deployments(&oath_runtime::extensions::ExtensionDirectories::host())
@@ -85,7 +89,6 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
         );
         let toolchain = (declared || !args.run.is_empty())
             .then(|| std::sync::Arc::new(toolchain.judge(&reserved)));
-        let mut found = found;
         if declared && let Some(toolchain) = &toolchain {
             found.extend(
                 environment::toolchain_unbound(std::sync::Arc::clone(toolchain), reserved).await,

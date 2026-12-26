@@ -13,6 +13,7 @@ mod child_agents;
 mod child_agents_acceptance;
 mod child_agents_regressions;
 mod child_lifecycle;
+mod cloud_identity_deployments;
 mod concurrent_children;
 mod config_errors;
 mod config_watch;

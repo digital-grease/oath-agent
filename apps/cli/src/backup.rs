@@ -104,7 +104,8 @@ const SETTLE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 /// The state directory's parts a backup with credentials takes: a plan's
 /// accounts, a remote server's sign-ins and the protected key files, each
 /// a record and its tokens or a key. Never `host-id` or `egress-authority/`,
-/// the machine's own.
+/// the machine's own, nor `workload/`, the access cloud identities were given,
+/// which runs out within a day and is given again.
 const CREDENTIAL_DIRS: &[&str] = &["accounts", "oauth", oath_runtime::first_run::KEYS_DIRECTORY];
 
 /// What the data directory holds that a restore replaces, each moved aside
@@ -950,6 +951,16 @@ fn keyring_entries(
     oath_store::paths::secure_root(dir)?;
     let mut read = 0;
     for account in accounts {
+        // Nor is its record's directory taken ([`CREDENTIAL_DIRS`]).
+        if oath_runtime::first_run::is_given_access(&account) {
+            left_out.push(LeftOut {
+                what: format!("the keyring entry {KEYRING_SERVICE}/{account}"),
+                why: "it is access a cloud identity was given, which runs out within a day \
+                      and is given again"
+                    .to_owned(),
+            });
+            continue;
+        }
         let what = format!("the keyring entry {KEYRING_SERVICE}/{account}");
         let Some(name) = entry_file_name(&account) else {
             left_out.push(LeftOut {
@@ -1682,8 +1693,9 @@ mod tests {
 
     // With credentials, each keyring entry under service `oath` is read into a
     // file of its own, `0600` in a `0700` directory, and another service's
-    // never; an entry whose account is not a plain name, and a keyring that
-    // cannot be reached, are left out and said.
+    // never; an entry whose account is not a plain name, access a cloud
+    // identity was given, which runs out within a day, and a keyring that
+    // cannot be reached are left out and said.
     #[test]
     fn a_backup_with_credentials_reads_every_keyring_entry_under_oath_and_no_other() {
         let keyring = Memory::default();
@@ -1707,6 +1719,10 @@ mod tests {
         keyring
             .set("another", "anthropic", &Secret::new("not ours".into()))
             .unwrap();
+        let given = "workload:0123456789abcdef0123456789abcdef";
+        keyring
+            .set(KEYRING_SERVICE, given, &Secret::new("for an hour".into()))
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("keyring");
         let mut left_out = Vec::new();
@@ -1729,6 +1745,12 @@ mod tests {
         assert_eq!(names.len(), 2, "{names:?}");
         assert!(
             left_out.iter().any(|l| l.what.contains("../escape")),
+            "{left_out:?}"
+        );
+        assert!(
+            left_out
+                .iter()
+                .any(|l| l.what.contains(given) && l.why.contains("given again")),
             "{left_out:?}"
         );
 

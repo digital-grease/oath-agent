@@ -216,6 +216,9 @@ pub enum FindingKind {
     /// The Secret Service cannot be reached, and why: keys are kept in
     /// protected files instead.
     KeyringUnreachable,
+    /// The file or program a cloud identity's token or access comes from is
+    /// not there: its deployment answers no call.
+    CredentialSourceMissing,
     /// The client socket's path longer than a Unix socket's path holds: no
     /// daemon can bind it.
     SocketPathTooLong,
@@ -292,6 +295,7 @@ impl FindingKind {
             Self::PrlimitMissing => "prlimit_missing",
             Self::UvMissing => "uv_missing",
             Self::KeyringUnreachable => "keyring_unreachable",
+            Self::CredentialSourceMissing => "credential_source_missing",
             Self::SocketPathTooLong => "socket_path_too_long",
             Self::DeploymentUnreachable => "deployment_unreachable",
             Self::ExecutableReplaced => "executable_replaced",
@@ -334,7 +338,8 @@ impl FindingKind {
     /// user namespace, a cgroup and `prlimit` missing are defects, since
     /// without any no process runs, and so is a socket path no daemon can bind;
     /// `uv` missing is information, since only Python needs it, as are a
-    /// keyring out of reach, whose keys go to protected files, a deployment its
+    /// keyring out of reach, whose keys go to protected files, what a cloud
+    /// identity comes from, which its deployment alone needs, a deployment its
     /// listing could not be had from, and a serving daemon's replaced
     /// executable or changed configuration, which a restart applies; and what
     /// the build cache holds, the person's to clear, and a toolchain folder no
@@ -365,6 +370,7 @@ impl FindingKind {
             | Self::RestorePointsHeld
             | Self::UvMissing
             | Self::KeyringUnreachable
+            | Self::CredentialSourceMissing
             | Self::DeploymentUnreachable
             | Self::ExecutableReplaced
             | Self::ConfigurationChanged

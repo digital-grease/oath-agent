@@ -1039,15 +1039,21 @@ fn toolchain_folder<'a>(
             ),
         ));
     }
-    bindings.reserved.check_root(host).map_err(|refused| {
-        SandboxRefusal::new(
-            SandboxDenialReason::RestrictionUnavailable,
-            format!(
-                "the toolchain folder at {} cannot be bound: {refused}",
-                mount.target
-            ),
-        )
-    })?;
+    // Bound read-only, so judged as it was at the host's start: a program the
+    // host runs may be in it.
+    bindings
+        .reserved
+        .for_reading()
+        .check_root(host)
+        .map_err(|refused| {
+            SandboxRefusal::new(
+                SandboxDenialReason::RestrictionUnavailable,
+                format!(
+                    "the toolchain folder at {} cannot be bound: {refused}",
+                    mount.target
+                ),
+            )
+        })?;
     Ok(host)
 }
 
@@ -2257,6 +2263,42 @@ mod tests {
             );
             assert!(refused.detail.contains(target), "{}", refused.detail);
         }
+    }
+
+    // A toolchain folder may hold a program the host runs, since it is bound
+    // read-only: the backend judges it as the host's start did, or every
+    // process of a host whose token program is in its toolchain would be
+    // refused. One that holds a secret is refused still.
+    #[test]
+    fn a_toolchain_folder_holding_a_program_the_host_runs_is_bound() {
+        const TARGET: &str = "/home/agent/go";
+        let folder = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(folder.path()).unwrap();
+        std::fs::create_dir(folder.join("bin")).unwrap();
+        std::fs::write(folder.join("bin/ant"), "").unwrap();
+        let bound = |reserved: crate::reserved::ReservedDirectories| {
+            let bindings = HostBindings {
+                reserved,
+                toolchain: Some(super::super::toolchain::ToolchainBinding {
+                    folders: [(TARGET.to_owned(), folder.clone())].into(),
+                    ..Default::default()
+                }),
+                ..bindings()
+            };
+            let mut spec = derive_spec(WorkspaceAccess::ReadWrite, false, &bindings.layout);
+            spec.mounts.push(oath_core::sandbox::SandboxMount {
+                target: TARGET.into(),
+                source: MountSource::Toolchain,
+                host_path: None,
+                access: MountAccess::ReadOnly,
+            });
+            BubblewrapBackend::options(&spec, &bindings)
+        };
+        let none = crate::reserved::ReservedDirectories::default;
+        let program = folder.join("bin/ant");
+        bound(none().reserving_program(&program, "what the host runs")).unwrap();
+        let refused = bound(none().reserving_secret(&program, "a token")).unwrap_err();
+        assert!(refused.detail.contains("a token"), "{}", refused.detail);
     }
 
     fn rendered(access: WorkspaceAccess, git: bool) -> Vec<String> {

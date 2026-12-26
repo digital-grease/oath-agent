@@ -16,6 +16,9 @@
 //! - `prlimit_missing`, a defect;
 //! - `uv_missing`, information;
 //! - `keyring_unreachable`, information, naming why;
+//! - `credential_source_missing`, information: the file or program a
+//!   deployment's cloud identity comes from is not there, nothing read of the
+//!   one and the other not run ([`credential_sources`]);
 //! - `socket_path_too_long`, a defect;
 //! - `deployment_unreachable`, information, with `--deployments`
 //!   ([`deployments`]): each declared deployment's provider asked for its
@@ -291,6 +294,41 @@ pub async fn check(machine: &dyn Machine, socket: Option<Socket<'_>>) -> Vec<Env
         found.extend(build_cache_size(&cache));
     }
     found
+}
+
+/// Each cloud identity `directories`' `credentials.toml` declare whose token's
+/// file or whose program is not there, `credential_source_missing`,
+/// information. No token is read and no program run: `oath model probe` proves
+/// one end to end.
+#[must_use]
+pub fn credential_sources(
+    directories: &oath_extensions::ExtensionDirectories,
+) -> Vec<EnvironmentFinding> {
+    oath_extensions::discover_credentials(directories)
+        .credentials
+        .bindings
+        .iter()
+        .filter_map(|binding| {
+            let why = binding
+                .storage_ref
+                .iter()
+                .find_map(crate::cloud_identity::missing_from)?;
+            Some(EnvironmentFinding::new(
+                FindingKind::CredentialSourceMissing,
+                format!("credential {}", binding.name),
+                format!(
+                    "{}: {} can be given no access",
+                    one_line(&why),
+                    crate::first_run::target_words(&binding.target)
+                ),
+                Some(
+                    "put it there, or name where it is in credentials.toml; `oath model probe` \
+                     then checks the whole"
+                        .to_owned(),
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// What the build cache at `dir` holds, `build_cache_size`, information,

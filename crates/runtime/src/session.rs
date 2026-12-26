@@ -3831,7 +3831,7 @@ impl InProcessSessionRuntime {
         config: RuntimeConfig,
         resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
     ) -> RuntimeResult<Self> {
-        let config = crate::models::with_host_accounts(config);
+        let config = crate::models::with_host_credentials(config);
         // The host's own root must be a directory before anything is built
         // over it.
         WorkspaceRoot::open(&config.workspace_root)?;

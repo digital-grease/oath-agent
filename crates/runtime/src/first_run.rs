@@ -37,6 +37,16 @@ pub use oath_execution::credential::{
 pub use oath_inference::discovery::{self, DiscoveryError, Draft, Listed, Listing};
 pub use oath_inference::known_models::{self, KnownModel};
 
+/// Whether the keyring account `account`, of service [`KEYRING_SERVICE`],
+/// holds access a cloud identity was given, which runs out within a day and is
+/// given again, rather than anything of a person's.
+#[must_use]
+pub fn is_given_access(account: &str) -> bool {
+    account
+        .strip_prefix(oath_execution::cloud_access::CLOUD_ACCESS.keyring_prefix)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
 /// The file deployments are declared in.
 pub const MODELS_FILE: &str = "models.toml";
 
@@ -120,6 +130,12 @@ pub fn discovery_target(
                          credentials.toml declares"
                     )
                 })?;
+            if found.credential_type == CredentialType::CloudIdentity {
+                return Err(format!(
+                    "deployment `{target}` has no key, and a listing spends no identity token; \
+                     `oath model probe {target}` checks it"
+                ));
+            }
             if found.credential_type != CredentialType::ApiKey {
                 return Err(format!(
                     "deployment `{target}` is on a plan or a sign-in; `oath model catalog` lists \
@@ -233,6 +249,9 @@ pub enum KeySource {
     },
     /// An MCP server's OAuth session, signed in with `oath extension login`.
     Session,
+    /// A cloud identity: how its access is got, and what is held of it, in
+    /// words.
+    Workload(String),
 }
 
 /// One declared binding and where its material is.
@@ -266,6 +285,7 @@ pub fn key_status(directories: &ExtensionDirectories) -> (Vec<KeyStatus>, Vec<(S
     let declared = oath_extensions::discover_credentials(directories).credentials;
     let resolver = HostCredentialResolver::system();
     let accounts = oath_execution::account::AccountStore::host().ok();
+    let identities = crate::cloud_identity::CloudIdentities::host();
     let statuses = declared
         .bindings
         .iter()
@@ -285,6 +305,12 @@ pub fn key_status(directories: &ExtensionDirectories) -> (Vec<KeyStatus>, Vec<(S
                     }
                 }
                 (CredentialType::OAuth, _) => KeySource::Session,
+                // Said from what is held and what is there: nothing is
+                // exchanged and no program is run.
+                (CredentialType::CloudIdentity, [source]) => identities.as_ref().map_or_else(
+                    |why| KeySource::Refused(why.clone()),
+                    |host| KeySource::Workload(host.state(source)),
+                ),
                 (_, sources) => match resolver.find(&binding.name, sources) {
                     Ok((found, material)) => {
                         drop(material);
@@ -443,6 +469,8 @@ pub enum KeyEntry {
     /// A plan's account or an MCP session, signed in rather than given a
     /// key: refused.
     SignedIn,
+    /// A cloud identity, whose access is got and never given: refused.
+    Workload,
 }
 
 /// Where the binding `name`, as the system's and the person's
@@ -458,6 +486,9 @@ pub fn key_entry(directories: &ExtensionDirectories, name: &str) -> KeyEntry {
         CredentialType::Subscription | CredentialType::OAuth
     ) {
         return KeyEntry::SignedIn;
+    }
+    if binding.credential_type == CredentialType::CloudIdentity {
+        return KeyEntry::Workload;
     }
     binding
         .storage_ref

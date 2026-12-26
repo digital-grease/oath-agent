@@ -197,17 +197,18 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<String>, String> {
         .map_err(|_| "it is not UTF-8".to_owned())
 }
 
-/// The deployments `directories`' `credentials.toml` binds to a ChatGPT
-/// plan, by name: any a subscription binding is for, whichever binding it
-/// selects. Whether the host keeps accounts at all.
-fn subscription_bound(
+/// The deployments `directories`' `credentials.toml` binds to a credential of
+/// `kind`, by name: any such a binding is for, whichever binding it selects.
+/// Whether the host keeps what that kind needs at all.
+fn bound_by(
+    kind: CredentialType,
     directories: &oath_extensions::ExtensionDirectories,
 ) -> std::collections::BTreeSet<String> {
     oath_extensions::discover_credentials(directories)
         .credentials
         .bindings
         .into_iter()
-        .filter(|b| b.credential_type == CredentialType::Subscription)
+        .filter(|b| b.credential_type == kind)
         .filter_map(|b| match b.target {
             oath_extensions::credentials::BindingTarget::Deployment(name) => Some(name),
             _ => None,
@@ -250,19 +251,47 @@ pub(crate) fn plan_deployments(
         .collect()
 }
 
+/// The directories whose files declare what `config` routes to; none where
+/// it routes to no configured deployment.
+fn declared_in(config: &RuntimeConfig) -> Option<&oath_extensions::ExtensionDirectories> {
+    match &config.model {
+        ModelSource::Declared(declared) => Some(&declared.directories),
+        ModelSource::Configured => Some(&config.extension_directories),
+        _ => None,
+    }
+}
+
+/// `config`, given what the host keeps beside keys where it routes to a
+/// deployment that needs it and was given none: its accounts for one on a plan
+/// ([`with_host_accounts`]), and its cloud identities for one with no key.
+pub(crate) fn with_host_credentials(config: RuntimeConfig) -> RuntimeConfig {
+    with_host_cloud_identities(with_host_accounts(config))
+}
+
+fn with_host_cloud_identities(config: RuntimeConfig) -> RuntimeConfig {
+    if config.cloud_identities.is_some()
+        || declared_in(&config)
+            .is_none_or(|dirs| bound_by(CredentialType::CloudIdentity, dirs).is_empty())
+    {
+        return config;
+    }
+    match crate::cloud_identity::CloudIdentities::host() {
+        Ok(identities) => config.with_cloud_identities(identities),
+        Err(error) => {
+            tracing::warn!(%error, "no deployment with no key can be given access");
+            config
+        }
+    }
+}
+
 /// `config`, given the host's accounts where it routes to a deployment on a
 /// plan and was given none: as the host's keyring is read for a key, the
 /// host's state directory is for an account.
-pub(crate) fn with_host_accounts(config: RuntimeConfig) -> RuntimeConfig {
-    if config.accounts.is_some() {
-        return config;
-    }
-    let directories = match &config.model {
-        ModelSource::Declared(declared) => &declared.directories,
-        ModelSource::Configured => &config.extension_directories,
-        _ => return config,
-    };
-    if subscription_bound(directories).is_empty() {
+fn with_host_accounts(config: RuntimeConfig) -> RuntimeConfig {
+    if config.accounts.is_some()
+        || declared_in(&config)
+            .is_none_or(|dirs| bound_by(CredentialType::Subscription, dirs).is_empty())
+    {
         return config;
     }
     match oath_execution::account::AccountStore::host() {
@@ -368,6 +397,8 @@ struct Built {
     decision_binding: Option<oath_core::ids::CredentialBindingId>,
     /// The account whose ChatGPT plan serves it, if one does.
     plan_account: Option<String>,
+    /// Whether its credential is a cloud identity's, got again as it runs out.
+    renewed_credential: bool,
 }
 
 /// Record what `config` declares and build the registry over it.
@@ -524,6 +555,9 @@ pub(crate) fn load(
                     }
                     if let Some(account) = &b.plan_account {
                         entry = entry.on_plan(account.clone());
+                    }
+                    if b.renewed_credential {
+                        entry = entry.with_renewed_credential();
                     }
                     entry
                 })
@@ -756,6 +790,7 @@ fn record_and_build(
         None => None,
     };
     let plan_account = plan_account(planned, binding.as_ref(), config)?;
+    let renewed_credential = cloud_identity(planned, binding.as_ref(), config)?.is_some();
     let model = record_model(db, writer, clock, planned)?;
     let deployment = record_deployment(
         db,
@@ -791,6 +826,7 @@ fn record_and_build(
         adapter,
         decision_binding,
         plan_account,
+        renewed_credential,
     })
 }
 
@@ -842,9 +878,54 @@ fn plan_account(
     Ok(Some(account.clone()))
 }
 
-/// The stored binding a deployment's `credential` names, which must be one
-/// `credentials.toml` declares for that deployment. A deployment `models.toml`
-/// declares, ready to be probed: its records, as a host start records them, and
+/// The access of `planned`'s cloud identity, if its binding is one, once
+/// every rule such a deployment keeps holds: it is Anthropic's, at Anthropic's
+/// one endpoint, and the host has somewhere to keep what it is given.
+fn cloud_identity(
+    planned: &Planned,
+    binding: Option<&oath_core::inference::CredentialBinding>,
+    config: &RuntimeConfig,
+) -> RuntimeResult<Option<crate::cloud_identity::CloudIdentity>> {
+    let Some(binding) = binding.filter(|b| b.credential_type == CredentialType::CloudIdentity)
+    else {
+        return Ok(None);
+    };
+    let name = &planned.deployment.name;
+    let refuse = |why: String| {
+        Err(RuntimeError::Configuration(format!(
+            "deployment `{name}` {why}"
+        )))
+    };
+    let [source] = binding.storage_ref.as_slice() else {
+        return refuse("names a cloud identity that is not read from one source".to_owned());
+    };
+    if planned.deployment.provider != ProviderKind::Anthropic {
+        return refuse(format!(
+            "is of {}, and a `CLOUD_IDENTITY` credential serves an `anthropic` deployment only",
+            planned.deployment.provider.config_name()
+        ));
+    }
+    let Some(identities) = &config.cloud_identities else {
+        return refuse(
+            "has a `CLOUD_IDENTITY` credential, and this host has no state directory to keep \
+             its access in"
+                .to_owned(),
+        );
+    };
+    let endpoint = &identities.endpoints().messages;
+    if planned.deployment.endpoint != *endpoint {
+        return refuse(format!(
+            "has a `CLOUD_IDENTITY` credential, whose access is sent to {endpoint} alone, never \
+             anywhere else"
+        ));
+    }
+    identities
+        .of(&binding.name, source)
+        .map(Some)
+        .or_else(|why| refuse(format!("has a credential that gives no access: {why}")))
+}
+
+/// A deployment `models.toml` declares, ready to be probed: its records, as a host start records them, and
 /// an adapter over
 /// [`probing_constraints`](oath_inference::probe::probing_constraints), so that
 /// every capability is sent for whatever is declared.
@@ -888,6 +969,7 @@ pub(crate) fn probe_target(
         None => None,
     };
     plan_account(&planned, binding.as_ref(), config)?;
+    cloud_identity(&planned, binding.as_ref(), config)?;
     let model = record_model(db, writer, clock, &planned)?;
     let deployment = record_deployment(
         db,
@@ -930,6 +1012,8 @@ pub(crate) fn probe_target(
     })
 }
 
+/// The stored binding a deployment's `credential` names, which must be one
+/// `credentials.toml` declares for that deployment.
 fn stored_binding(
     db: &Database,
     deployment: &str,
@@ -1259,28 +1343,35 @@ fn adapter(
         AdapterPlan::Configured => match deployment.provider {
             ProviderKind::Anthropic => {
                 let binding = binding.expect("a live deployment of Anthropic names its binding");
-                Ok(Arc::new(
-                    AnthropicAdapter::new(
-                        AnthropicDeployment {
-                            model: deployment.provider_model.clone(),
-                            endpoint: deployment.endpoint.clone(),
-                            constraints,
-                            binding: CredentialBinding {
-                                id: binding.id,
-                                name: binding.name,
-                                kind: CredentialKind::ApiKey,
-                                provider: ProviderKind::Anthropic.config_name().to_owned(),
-                                sources: binding.storage_ref,
-                            },
-                            timeout: planned
-                                .deployment
-                                .timeout
-                                .unwrap_or(oath_inference::anthropic::DEFAULT_TIMEOUT),
+                let cloud_identity = cloud_identity(planned, Some(&binding), config)?;
+                let declared = AnthropicDeployment {
+                    model: deployment.provider_model.clone(),
+                    endpoint: deployment.endpoint.clone(),
+                    constraints,
+                    binding: CredentialBinding {
+                        id: binding.id,
+                        name: binding.name,
+                        kind: if cloud_identity.is_some() {
+                            CredentialKind::CloudIdentity
+                        } else {
+                            CredentialKind::ApiKey
                         },
-                        Arc::clone(resolver),
-                        https()?,
-                    )
-                    .with_stream_bounds(stream_bounds(&planned.deployment)),
+                        provider: ProviderKind::Anthropic.config_name().to_owned(),
+                        sources: binding.storage_ref,
+                    },
+                    timeout: planned
+                        .deployment
+                        .timeout
+                        .unwrap_or(oath_inference::anthropic::DEFAULT_TIMEOUT),
+                };
+                let adapter = match cloud_identity {
+                    Some(identity) => {
+                        AnthropicAdapter::on_tokens(declared, Arc::new(identity), https()?)
+                    }
+                    None => AnthropicAdapter::new(declared, Arc::clone(resolver), https()?),
+                };
+                Ok(Arc::new(
+                    adapter.with_stream_bounds(stream_bounds(&planned.deployment)),
                 ))
             }
             ProviderKind::Openai => {

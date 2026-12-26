@@ -200,7 +200,9 @@ impl oath_execution::protected::Classifications for RootDirectories {
 /// and state directories, the policy and extension directories it reads, the
 /// system's and the person's configuration directories and the runtime
 /// directory a daemon's socket is in, wherever this host was told they are, and
-/// the paths its host reserved besides. The home is the reserved set's own.
+/// the paths its host reserved besides; and the files a credential with no key
+/// comes from ([`crate::cloud_identity::reserving_sources`]). The home is the
+/// reserved set's own.
 #[must_use]
 pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectories {
     let mut host: Vec<(PathBuf, String)> = Vec::new();
@@ -262,14 +264,19 @@ pub fn reserved_for(config: &crate::config::RuntimeConfig) -> ReservedDirectorie
         "the host's runtime directory",
     );
     host.extend(config.reserved_paths.iter().cloned());
-    ReservedDirectories::new(host)
+    let declared = match &config.model {
+        crate::config::ModelSource::Declared(declared) => &declared.directories,
+        _ => &config.extension_directories,
+    };
+    crate::cloud_identity::reserving_sources(ReservedDirectories::new(host), declared)
 }
 
 /// The home and the host's own directories as a command that builds no
 /// host knows them, `oath doctor`'s, judging the person's toolchain as a
 /// host's start would: the data directory `data`, the state directory `state`
 /// and the build cache `cache` it names, the system's and the person's
-/// configuration directories, and the runtime directory.
+/// configuration directories, the runtime directory, and the files a credential
+/// with no key comes from.
 #[must_use]
 pub fn reserved_on_host(
     data: Option<PathBuf>,
@@ -302,7 +309,10 @@ pub fn reserved_on_host(
             host.push((path, what));
         }
     }
-    ReservedDirectories::new(host)
+    crate::cloud_identity::reserving_sources(
+        ReservedDirectories::new(host),
+        &oath_extensions::ExtensionDirectories::host(),
+    )
 }
 
 /// A root this host has opened.

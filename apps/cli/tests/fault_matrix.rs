@@ -96,8 +96,11 @@ struct Lab {
     scripts: Cell<u64>,
     /// Capabilities a turn's command grants beside the defaults.
     allow: std::cell::RefCell<Vec<&'static str>>,
-    /// The fake ChatGPT issuer the binary is pointed at, if a row serves one.
+    /// The fake issuer the binary is pointed at, if a row serves one.
     issuer: std::cell::RefCell<Option<String>>,
+    /// Whether its processes have no session bus: a row whose process keeps a
+    /// token would otherwise keep it in the machine's own keyring.
+    no_keyring: Cell<bool>,
 }
 
 impl Lab {
@@ -117,6 +120,7 @@ impl Lab {
             scripts: Cell::new(0),
             allow: std::cell::RefCell::default(),
             issuer: std::cell::RefCell::default(),
+            no_keyring: Cell::new(false),
         }
     }
 
@@ -180,6 +184,9 @@ impl Lab {
         }
         if let Some(issuer) = self.issuer.borrow().as_ref() {
             command.env("OATH_TEST_ISSUER", issuer);
+        }
+        if self.no_keyring.get() {
+            command.env_remove("DBUS_SESSION_BUS_ADDRESS");
         }
         command
     }
@@ -7160,6 +7167,186 @@ fn a_renewal_killed_before_it_was_written_ends_the_session_and_says_so() {
         .filter(|s| s.body.contains("grant_type=refresh_token"))
         .count();
     assert_eq!(renewals, 2, "one renewal killed, one refused; no third");
+}
+
+/// What a server was asked: each request's path and its bearer, in order.
+type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// A server that exchanges each identity token once and answers the Messages
+/// API to the access it last gave, and what it was asked.
+fn workload_server() -> (String, Asked) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let mut spent = std::collections::BTreeSet::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let (head, body) = loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                raw.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let whole = text.split_once("\r\n\r\n").filter(|(head, body)| {
+                    head.to_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:").map(str::to_owned))
+                        .and_then(|length| length.trim().parse::<usize>().ok())
+                        .is_none_or(|length| body.len() >= length)
+                });
+                if let Some((head, body)) = whole {
+                    break (head.to_owned(), body.to_owned());
+                }
+                if read == 0 {
+                    break (text, String::new());
+                }
+            };
+            let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+            let bearer = head
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("authorization: bearer ")
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            log.lock().unwrap().push((path.clone(), bearer.clone()));
+            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let (status, answer) = if path == "/v1/oauth/token" {
+                if spent.insert(body["assertion"].to_string()) {
+                    (
+                        200,
+                        json!({ "access_token": format!("access-{}", spent.len()),
+                                  "token_type": "Bearer", "expires_in": 3600 }),
+                    )
+                } else {
+                    (
+                        401,
+                        json!({ "type": "error", "error": {
+                        "type": "authentication_error", "message": "Authentication failed" }}),
+                    )
+                }
+            } else if bearer == format!("access-{}", spent.len()) {
+                (
+                    200,
+                    json!({ "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+                              "content": [{ "type": "text", "text": "ready" }],
+                              "stop_reason": "end_turn", "stop_sequence": null,
+                              "usage": { "input_tokens": 1, "output_tokens": 1 } }),
+                )
+            } else {
+                (
+                    401,
+                    json!({ "type": "error", "error": {
+                    "type": "authentication_error", "message": "invalid bearer" }}),
+                )
+            };
+            let answer = answer.to_string();
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (base, asked)
+}
+
+// Killed after an identity token was exchanged and before what it bought was
+// written, the host kept nothing: the token is spent, so the next call is
+// refused, saying which credential and where the reason is, and nothing half
+// written is taken for access; the token's file rotated, the next call is
+// served and what it was given is kept.
+#[test]
+fn an_exchange_killed_before_it_was_written_keeps_nothing_and_the_next_token_serves() {
+    let lab = Lab::new();
+    lab.no_keyring.set(true);
+    let (base, asked) = workload_server();
+    *lab.issuer.borrow_mut() = Some(base.clone());
+    let token = lab.dir.path().join("identity-token");
+    let rotate = |name: &str| std::fs::write(&token, format!("eyJ9.{name}.c2ln\n")).unwrap();
+    rotate("one");
+    let config = lab.dir.path().join("config/oath");
+    std::fs::write(
+        config.join("models.toml"),
+        format!(
+            "schema_version = 1\n[models.claude]\nfamily = \"claude\"\nversion = \"1\"\n\
+             context_limit = 200000\noutput_limit = 4096\n[deployments.ci]\nmodel = \"claude\"\n\
+             provider = \"anthropic\"\nprovider_model = \"m\"\n\
+             endpoint = \"{base}/v1/messages\"\ncredential = \"ci\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("credentials.toml"),
+        format!(
+            "schema_version = 1\n[credentials.ci]\ndeployment = \"ci\"\n\
+             type = \"CLOUD_IDENTITY\"\norganization = \"01234567-89ab-cdef-0123-456789abcdef\"\n\
+             rule = \"fdrl_01\"\nworkspace = \"wrkspc_01\"\nidentity_token_file = \"{}\"\n",
+            token.display()
+        ),
+    )
+    .unwrap();
+    let probe = ["model", "probe", "ci"];
+    let kept = || {
+        std::fs::read_dir(lab.dir.path().join("state/oath/workload"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+            .count()
+    };
+
+    lab.crash("cloud_identity.exchanged", &probe);
+    assert_eq!(kept(), 0, "neither the access nor its record");
+
+    let after = lab.oath(&probe, None);
+    assert!(!after.status.success());
+    let said = String::from_utf8_lossy(&after.stderr).into_owned()
+        + &String::from_utf8_lossy(&after.stdout);
+    assert!(
+        said.contains("credential binding ci") && said.contains("tab=history"),
+        "{said}"
+    );
+    assert!(!said.contains("eyJ9"), "{said}");
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _)| path == "/v1/oauth/token"),
+        "no call was sent without access"
+    );
+
+    rotate("two");
+    let _ = lab.oath(&probe, None);
+    assert_eq!(kept(), 2, "the access, in a file here, and its record");
+    let exchanges = |asked: &[(String, String)]| {
+        asked
+            .iter()
+            .filter(|(path, _)| path == "/v1/oauth/token")
+            .count()
+    };
+    assert_eq!(exchanges(&asked.lock().unwrap()), 3);
+    // Another process serves with what is kept, its file's token spent.
+    let _ = lab.oath(&probe, None);
+    let asked = asked.lock().unwrap();
+    assert_eq!(exchanges(&asked), 3);
+    assert!(
+        asked
+            .iter()
+            .filter(|(path, _)| path == "/v1/messages")
+            .all(|(_, bearer)| bearer == "access-2")
+    );
+    assert!(
+        lab.succeed(&["model", "key", "status"])
+            .contains("ci  deployment ci  workload identity, rule fdrl_01, access held until ")
+    );
 }
 
 /// The points a test arms with the action `call` alone and no row drives,

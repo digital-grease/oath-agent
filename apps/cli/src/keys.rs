@@ -78,6 +78,10 @@ pub(crate) fn entry_of(binding: &str) -> Result<(String, String, bool), CliError
             "binding `{binding}` is a signed-in account's or session's, not a key's: sign in \
              with `oath model login` or `oath extension login`"
         ))),
+        KeyEntry::Workload => Err(CliError::Usage(format!(
+            "binding `{binding}` is a cloud identity, which has no key: `oath model key status` \
+             says how its access is got"
+        ))),
     }
 }
 
@@ -192,6 +196,7 @@ fn status() {
             KeySource::Refused(why) => format!("refused: {why}"),
             KeySource::Account { account, state } => format!("plan account {account}, {state}"),
             KeySource::Session => "an MCP sign-in, `oath extension login`".to_owned(),
+            KeySource::Workload(state) => state,
         };
         println!("{}  {}  {source}", status.binding, status.target);
     }

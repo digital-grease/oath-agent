@@ -66,7 +66,8 @@
 //!   process made, and the directories no sandbox's root may hold. An editor's settings, `.vscode`, `.zed`, `.idea`,
 //!   `.devcontainer` and `*.code-workspace` at any depth, are a fourth fixed kind treated as a classified path is: the file
 //!   tools ask `workspace.protected_path_write` for one, a writable sandbox binds one read-only, one a process makes is set
-//!   aside, and publishing refuses one;
+//!   aside, and publishing refuses one. A program the host runs for a credential and a file an identity token is read from
+//!   are reserved too, each with every link on the way to it, so no session works in a folder that holds one;
 //! * [`setting`] — policy settings, questions only policy answers, evaluated under the same merge and trust rule as capability
 //!   rules;
 //! * [`supervisor`] — the process supervisor, which registers every process
@@ -141,6 +142,10 @@
 //!   by every kind of sign-in;
 //! * [`oauth_session`]: a remote MCP server's session, one kind of that store, its record under `oauth/` and its tokens under
 //!   `mcp:<extension id>`;
+//! * [`cloud_access`], [`token_command`] and [`host_environment`]: the access a cloud identity was given, another kind of
+//!   that store, kept by the identity it was given to so that a token exchanged once is; a person's program that prints a
+//!   token, run by the host outside every sandbox as an argument list, bounded, told only the variables its binding names;
+//!   and the fixed environment it and a daemon are given;
 //! * [`taint`]: which requests are a tainted task's open-world sends, which the broker asks about under the built-in taint
 //!   rule, whatever a standing answer or a policy file's `ALLOW` says, answered once or for the task, and how a question names
 //!   the taint.
@@ -186,12 +191,14 @@ pub mod authority;
 pub mod background;
 pub mod broker;
 pub mod capability;
+pub mod cloud_access;
 pub mod credential;
 pub mod delegation;
 mod denial;
 pub mod egress;
 pub mod error;
 mod grant;
+pub mod host_environment;
 pub mod isolation;
 pub mod oauth_session;
 pub mod package;
@@ -207,6 +214,7 @@ pub mod secret_paths;
 pub mod setting;
 pub mod supervisor;
 pub mod taint;
+pub mod token_command;
 pub mod workspace;
 
 pub use approval::{APPROVAL_LIFETIME, ApprovalDesk, ApprovalError, ApprovalOutcome};

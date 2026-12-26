@@ -253,6 +253,9 @@ pub struct RuntimeConfig {
     /// `OAUTH` is reached. `None` reads the host's own when such a binding is
     /// first met.
     pub mcp_sessions: Option<crate::mcp_sign_in::McpSessions>,
+    /// What a deployment with no key is given access by; the host's own where
+    /// one is configured and this is `None`.
+    pub cloud_identities: Option<crate::cloud_identity::CloudIdentities>,
     /// Where a ChatGPT plan's accounts are renewed, and the one endpoint
     /// a plan deployment may name: OpenAI's, unless a test points it at a
     /// fake.
@@ -407,6 +410,7 @@ impl RuntimeConfig {
             reserved_paths: Vec::new(),
             accounts: None,
             mcp_sessions: None,
+            cloud_identities: None,
             plan_issuer: PlanIssuer::default(),
             egress_forwarder: None,
             egress_authority: None,
@@ -580,6 +584,21 @@ impl RuntimeConfig {
             "the host's state directory".to_owned(),
         ));
         self.mcp_sessions = Some(sessions);
+        self
+    }
+
+    /// Serve deployments with no key with the access `identities` is given,
+    /// and keep every session out of the state directory that holds it.
+    #[must_use]
+    pub fn with_cloud_identities(
+        mut self,
+        identities: crate::cloud_identity::CloudIdentities,
+    ) -> Self {
+        self.reserved_paths.push((
+            identities.store().state().root().to_owned(),
+            "the host's state directory".to_owned(),
+        ));
+        self.cloud_identities = Some(identities);
         self
     }
 

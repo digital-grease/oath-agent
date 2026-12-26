@@ -19,6 +19,14 @@
 //!   extension directories. A folder may neither be, hold, nor lie within
 //!   one.
 //!
+//! And two kinds of file, for a credential that comes from one: a program the
+//! host runs outside every sandbox to be given it, which an agent that could
+//! write it would run as the person ([`ReservedDirectories::reserving_program`]);
+//! and a file an identity token is kept in, which an agent that could read it
+//! would be the person to whoever takes one
+//! ([`ReservedDirectories::reserving_secret`]). Each is reserved with every
+//! link on the way to it, since whoever writes a link chooses what it names.
+//!
 //! Each is canonicalized, so a link to one is the directory it names. A
 //! directory that does not exist yet is judged by where it would be: the
 //! deepest part of it that exists, canonicalized, with the rest after it.
@@ -37,6 +45,9 @@ use std::path::{Component, Path, PathBuf};
 struct Reserved {
     path: PathBuf,
     what: String,
+    /// Whether reading it does no harm: a program, which a folder bound
+    /// read-only may hold.
+    readable: bool,
 }
 
 /// The directories no session works in, canonicalized.
@@ -133,6 +144,7 @@ impl ReservedDirectories {
                 reserved.push(Reserved {
                     path,
                     what: what.into(),
+                    readable: false,
                 });
             }
         }
@@ -153,9 +165,51 @@ impl ReservedDirectories {
             self.host.push(Reserved {
                 path,
                 what: what.into(),
+                readable: false,
             });
         }
         self
+    }
+
+    /// The same, with the program at `path`, what `what` says it is, and
+    /// every link on the way to it reserved: no folder an agent may write
+    /// holds one. One that is only read may ([`Self::for_reading`]).
+    #[must_use]
+    pub fn reserving_program(self, path: &Path, what: &str) -> Self {
+        self.reserving_way(path, what, true)
+    }
+
+    /// The same, with the file at `path` that holds a secret, what `what` says
+    /// it is, and every link on the way to it reserved.
+    #[must_use]
+    pub fn reserving_secret(self, path: &Path, what: &str) -> Self {
+        self.reserving_way(path, what, false)
+    }
+
+    fn reserving_way(mut self, path: &Path, what: &str, readable: bool) -> Self {
+        self.host
+            .extend(way_to(path).into_iter().map(|path| Reserved {
+                path,
+                what: what.to_owned(),
+                readable,
+            }));
+        self
+    }
+
+    /// The same, without what reading does no harm to: for judging a folder
+    /// that is bound read-only, a person's toolchain's, which may hold a
+    /// program the host runs.
+    #[must_use]
+    pub fn for_reading(&self) -> Self {
+        Self {
+            homes: self.homes.clone(),
+            host: self
+                .host
+                .iter()
+                .filter(|reserved| !reserved.readable)
+                .cloned()
+                .collect(),
+        }
     }
 
     /// The same, without `path` among the host's: for judging that
@@ -297,9 +351,102 @@ pub fn canonical(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The most links followed on the way to a file: the kernel's own bound.
+const MAX_LINKS: usize = 40;
+
+/// Where `path`, an absolute one, is, and every link followed to get there,
+/// each by the resolved path of the directory that holds it: what names it, so
+/// that whoever may write any of them chooses what `path` is. What does not
+/// exist yet is judged by where it would be.
+fn way_to(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !path.is_absolute() {
+        return out;
+    }
+    let mut at = PathBuf::from("/");
+    let mut rest: Vec<PathBuf> = vec![path.to_path_buf()];
+    let mut links = 0;
+    while let Some(next) = rest.pop() {
+        let mut components = next.components();
+        let Some(first) = components.next() else {
+            continue;
+        };
+        let remains = components.as_path().to_path_buf();
+        if !remains.as_os_str().is_empty() {
+            rest.push(remains);
+        }
+        match first {
+            Component::RootDir | Component::Prefix(_) => at = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => {
+                let here = at.join(name);
+                match std::fs::read_link(&here) {
+                    Ok(target) if links < MAX_LINKS => {
+                        links += 1;
+                        out.push(here);
+                        rest.push(target);
+                    }
+                    _ => at = here,
+                }
+            }
+        }
+    }
+    out.push(at);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A program the host runs is reserved with every link on the way to it: a
+    // folder holding the program, a link to it or a link to a directory it is
+    // reached through is refused, since an agent that writes any of them chooses
+    // what the host runs. A folder that is only read may hold a program, never
+    // a secret.
+    #[test]
+    fn a_program_is_reserved_with_every_link_on_the_way_to_it() {
+        let top = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(top.path()).unwrap();
+        let folder = |name: &str| {
+            let path = top.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let (held, linked, through, other) = (
+            folder("held"),
+            folder("linked"),
+            folder("through"),
+            folder("other"),
+        );
+        folder("held/bin");
+        std::fs::write(held.join("bin/token"), "").unwrap();
+        // through/dir -> held/bin, and linked/token -> ../through/dir/token.
+        std::os::unix::fs::symlink(held.join("bin"), through.join("dir")).unwrap();
+        std::os::unix::fs::symlink("../through/dir/token", linked.join("token")).unwrap();
+        let none = || ReservedDirectories::with_homes([], std::iter::empty::<(PathBuf, &str)>());
+        let program = none().reserving_program(&linked.join("token"), "a program");
+        let secret = none().reserving_secret(&linked.join("token"), "a secret");
+        for dirs in [&program, &secret] {
+            for folder in [&held, &linked, &through, &held.join("bin")] {
+                let refused = dirs.check_root(folder).unwrap_err();
+                assert_eq!(refused.relation, Relation::Holds, "{refused}");
+                assert!(dirs.check_binding(folder).is_err());
+            }
+            dirs.check_root(&other).unwrap();
+        }
+        assert!(program.for_reading().check_root(&held).is_ok());
+        assert!(secret.for_reading().check_root(&held).is_err());
+        // One not there yet is where it would be, and a loop ends.
+        let absent = none().reserving_program(&other.join("not/yet"), "a program");
+        assert!(absent.check_root(&other).is_err());
+        std::os::unix::fs::symlink("loop", other.join("loop")).unwrap();
+        let looped = none().reserving_program(&other.join("loop"), "a program");
+        assert!(looped.check_root(&other).is_err());
+    }
 
     fn reserved(homes: &[&Path], host: &[(&Path, &str)]) -> ReservedDirectories {
         ReservedDirectories::with_homes(

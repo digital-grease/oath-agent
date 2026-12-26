@@ -53,7 +53,9 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// How long [`SignInStore::lock`] waits for another process's renewal.
 /// **Provisional**: a renewal is one call to the issuer, bounded by its own
-/// thirty seconds.
+/// thirty seconds. A cloud identity's may run a person's program first, for as
+/// long again, so one that waits on a slow one may give up before it ends; it
+/// is told so as an outage, which is tried again.
 pub const LOCK_WAIT: Duration = Duration::from_secs(45);
 
 // ---------------------------------------------------------------------------

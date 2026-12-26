@@ -19,50 +19,16 @@
 //! service; the guide says to store it instead.
 
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::Path;
 
 use oath_core::inference::{CredentialSource, IdentityTokenSource};
 
-/// The variables a daemon keeps, a closed list, beside every `LC_*` set: the
-/// person's identity and home, the XDG directories the host reads, the session
-/// bus the keyring is reached through, the host's log filter, and where the
-/// system's certificate authorities are, so a person's own authority for a
-/// local server keeps working (`rustls-native-certs` honours both).
-///
-/// **Provisional**, list is: no proxy variable is kept, so a daemon reaches the
-/// network directly whatever a shell exported.
-pub const DAEMON_ENVIRONMENT: &[&str] = &[
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "PATH",
-    "LANG",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "OATH_LOG",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-];
-
-/// The `PATH` a daemon is given, whatever its starter's was: the system's
-/// own directories, so a program the host runs by name is the system's.
-pub const DAEMON_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
-
-/// Whether `name` is one a daemon keeps, beside `extra`.
-fn kept(name: &OsStr, extra: &BTreeSet<String>) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    DAEMON_ENVIRONMENT.contains(&name)
-        || name.starts_with("LC_")
-        || oath_runtime::TEST_BUILD_VARIABLES.contains(&name)
-        || extra.contains(name)
-}
+/// The variables a daemon keeps, a closed list, beside every `LC_*` set, and
+/// the `PATH` it is given: what every program the host itself runs is given.
+pub use oath_execution::host_environment::{
+    HOST_ENVIRONMENT as DAEMON_ENVIRONMENT, HOST_PATH as DAEMON_PATH,
+};
 
 /// The environment a daemon runs with, from `current`: each variable it
 /// keeps as `current` has it, `PATH` as [`DAEMON_PATH`], and nothing else.
@@ -73,14 +39,9 @@ pub fn fixed(
     current: impl IntoIterator<Item = (OsString, OsString)>,
     credentials: &BTreeSet<String>,
 ) -> Vec<(OsString, OsString)> {
-    let mut out: Vec<(OsString, OsString)> = current
-        .into_iter()
-        .filter(|(name, _)| name != "PATH" && kept(name, credentials))
-        .collect();
-    out.push(("PATH".into(), DAEMON_PATH.into()));
-    out.sort();
-    out.dedup_by(|a, b| a.0 == b.0);
-    out
+    oath_execution::host_environment::kept(current, |name| {
+        oath_runtime::TEST_BUILD_VARIABLES.contains(&name) || credentials.contains(name)
+    })
 }
 
 /// Whether `current` is exactly [`fixed`]'s environment for it, in any

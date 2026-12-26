@@ -40,6 +40,10 @@ pub const POINTS: &[(&str, &str)] = &[
         "a plan's access renewed by the issuer, the account not yet written",
     ),
     (
+        "cloud_identity.exchanged",
+        "an identity token exchanged for access, the access not yet written",
+    ),
+    (
         "mcp_session.renewed",
         "a remote MCP server's session renewed by its issuer, the session not yet written",
     ),
