@@ -73,7 +73,9 @@
 //!
 //! [`workspace`] holds a folder's instruction file, its content as read and as accepted,
 //! `read_artifact_id` and `accepted_artifact_id`, and the instruction writer `RESTORE`.
-//! [`inference`] holds the `OAUTH_SESSION` and `PROTECTED_FILE` credential sources, `NOT_FOUND`
+//! [`inference`] holds the `OAUTH_SESSION`, `PROTECTED_FILE`, `ANTHROPIC_FEDERATION` and
+//! `ACCESS_COMMAND` credential sources, with where an identity token comes from
+//! ([`inference::IdentityTokenSource`], [`inference::TokenCommand`]), `NOT_FOUND`
 //! among the persisted error classes, and `Usage::contributed`. [`context`] holds the person's own
 //! standing and role, `USER_CONSTRAINT`, and an attachment's class, read from its artifact's
 //! record, and whether it stays on the host, [`context::Attachment::stays_on_host`], with a

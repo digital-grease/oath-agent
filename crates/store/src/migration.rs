@@ -369,6 +369,13 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "invocation_billing",
         sql: include_str!("migrations/0050_invocation_billing.sql"),
         rebuilds_tables: false,
+    }, // A cloud identity's sources: `credential_bindings` rebuilt for its
+    // checks.
+    Migration {
+        version: 51,
+        name: "cloud_identity",
+        sql: include_str!("migrations/0051_cloud_identity.sql"),
+        rebuilds_tables: true,
     },
 ];
 
@@ -3188,6 +3195,116 @@ mod tests {
             set(all, "1000, 500, NULL, 'LOST'").is_err(),
             "no such billing"
         );
+    }
+
+    // 0051 rebuilds `credential_bindings`, keeping its every column and row, a
+    // binding of each kind among them; afterwards a cloud identity may be a
+    // deployment's, read from one federation or one access command, and nothing
+    // else new is admitted: neither source for another kind of binding, nor
+    // another source for a cloud identity.
+    #[test]
+    fn migration_0051_keeps_every_binding_and_admits_a_cloud_identitys_sources() {
+        let connection = store_before(Schema::Operational, 51);
+        connection
+            .execute_batch(
+                "INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                 VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        let binding = |name: &str, kind: &str, target: &str, sources: &str| {
+            connection.execute(
+                "INSERT INTO credential_bindings (id, name, credential_type,
+                     provider_or_integration, principal_id, storage_ref, status)
+                 VALUES (?1, ?1, ?2, ?3, 'principal_1', ?4, 'ACTIVE')",
+                rusqlite::params![name, kind, target, sources],
+            )
+        };
+        const KEYRING: &str = r#"{"kind":"KEYRING","service":"oath","account":"anthropic"}"#;
+        const FILE: &str = r#"{"kind":"PROTECTED_FILE"}"#;
+        const VARIABLE: &str = r#"{"kind":"ENVIRONMENT","variable":"ANTHROPIC_API_KEY"}"#;
+        const ACCOUNT: &str = r#"{"kind":"ACCOUNT","account":"me"}"#;
+        const SESSION: &str = r#"{"kind":"OAUTH_SESSION","integration":"github"}"#;
+        const FEDERATION: &str = r#"{"kind":"ANTHROPIC_FEDERATION","organization":"o","rule":"fdrl_1","identity":{"kind":"FILE","path":"/t"}}"#;
+        const ACCESS: &str = r#"{"kind":"ACCESS_COMMAND","command":["ant"]}"#;
+        let list = |sources: &[&str]| format!("[{}]", sources.join(","));
+        let sonnet = "deployment:sonnet";
+        for (name, kind, target, sources) in [
+            (
+                "key",
+                "API_KEY",
+                "deployment:a",
+                list(&[KEYRING, FILE, VARIABLE]),
+            ),
+            ("variable", "API_KEY", "github", list(&[VARIABLE])),
+            (
+                "plan",
+                "SUBSCRIPTION",
+                "deployment:openai",
+                list(&[ACCOUNT]),
+            ),
+            ("signed-in", "OAUTH", "github", list(&[SESSION])),
+        ] {
+            binding(name, kind, target, &sources).unwrap();
+        }
+        connection
+            .execute(
+                r#"INSERT INTO credential_bindings (id, name, credential_type,
+                       provider_or_integration, principal_id, storage_ref, status, destinations,
+                       injection)
+                   VALUES ('stand-in', 'stand-in', 'API_KEY', 'process:stand-in', 'principal_1',
+                           '[{"kind":"ENVIRONMENT","variable":"TOKEN"}]', 'REVOKED',
+                           '[{"kind":"HOST","host":"api.example.com","port":443}]',
+                           '{"kind":"BEARER"}')"#,
+                [],
+            )
+            .unwrap();
+        let before = every_row(&connection);
+        migrate_between(&connection, Schema::Operational, 51, 52);
+        assert!(
+            MIGRATIONS
+                .iter()
+                .any(|m| m.version == 51 && m.rebuilds_tables),
+            "0051 rebuilds a referenced table"
+        );
+        assert_eq!(
+            every_row(&connection),
+            before,
+            "every table, column and row kept"
+        );
+        let broken: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+        for (name, source) in [("federated", FEDERATION), ("printed", ACCESS)] {
+            binding(name, "CLOUD_IDENTITY", sonnet, &list(&[source])).unwrap();
+        }
+        for (kind, target, sources) in [
+            ("CLOUD_IDENTITY", "github", list(&[FEDERATION])),
+            ("CLOUD_IDENTITY", "process:x", list(&[ACCESS])),
+            ("CLOUD_IDENTITY", sonnet, "[]".to_owned()),
+            ("CLOUD_IDENTITY", sonnet, list(&[KEYRING])),
+            ("CLOUD_IDENTITY", sonnet, list(&[KEYRING, FILE])),
+            (
+                "CLOUD_IDENTITY",
+                sonnet,
+                r#"[{"command":["x"]}]"#.to_owned(),
+            ),
+            ("CLOUD_IDENTITY", sonnet, list(&[FEDERATION, VARIABLE])),
+            ("CLOUD_IDENTITY", sonnet, list(&[FEDERATION, ACCESS])),
+            ("API_KEY", sonnet, list(&[ACCESS])),
+            ("API_KEY", sonnet, list(&[KEYRING, FEDERATION])),
+            ("API_KEY", sonnet, list(&[KEYRING, FILE, ACCESS])),
+            ("NONE", sonnet, list(&[FEDERATION])),
+            ("SUBSCRIPTION", "deployment:openai", list(&[ACCESS])),
+            ("OAUTH", "github", list(&[FEDERATION])),
+        ] {
+            assert!(
+                binding("refused", kind, target, &sources).is_err(),
+                "{kind} {target} {sources}"
+            );
+        }
     }
 
     // Migration 0044 adds its eight tables and keeps every other table's every

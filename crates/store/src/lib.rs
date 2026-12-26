@@ -78,7 +78,10 @@
 //! `inference_invocations` and `credential_bindings` to admit a kernel ended
 //! `IDLE` or `EVICTED`, an invocation failed `NOT_FOUND` and a binding's
 //! protected key file, every row kept, and evaluation migration 0012 rebuilds
-//! `benchmark_results` for the three benchmarks of long sessions. Each
+//! `benchmark_results` for the three benchmarks of long sessions. Operational
+//! migration 0051, `cloud_identity`, rebuilds `credential_bindings` again to
+//! admit a deployment's credential with no key kept, read from Anthropic's
+//! workload identity federation or a program that prints the access. Each
 //! migration takes the store's write lock before it reads whether it is
 //! recorded ([`migration::apply_schema`]), so two hosts migrating one store at
 //! once, a command beside a daemon making its evaluation store, both succeed,

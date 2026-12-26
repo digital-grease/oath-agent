@@ -819,6 +819,7 @@ impl CredentialBinding {
     pub fn validate(&self) -> Result<(), crate::error::DomainError> {
         self.validate_oauth()?;
         self.validate_protected_file()?;
+        self.validate_cloud_identity()?;
         let malformed = |reason| {
             Err(crate::error::DomainError::Malformed {
                 field: "credential_binding.process",
@@ -922,7 +923,7 @@ impl CredentialBinding {
         }
         let in_place = matches!(
             self.credential_type,
-            CredentialType::ApiKey | CredentialType::CloudIdentity | CredentialType::None
+            CredentialType::ApiKey | CredentialType::None
         ) && matches!(
             self.storage_ref.as_slice(),
             [
@@ -940,10 +941,61 @@ impl CredentialBinding {
         Err(crate::error::DomainError::Malformed {
             field: "credential_binding.storage_ref",
             reason: "a protected file is a keyring entry's next source, before at most one \
-                     environment variable, and never a subscription's or an OAuth binding's",
+                     environment variable, and never a subscription's, an OAuth binding's or a \
+                     cloud identity's",
         })
     }
 }
+
+impl CredentialBinding {
+    /// Refuse a cloud identity that is not a deployment's, read from its one
+    /// source: a `CLOUD_IDENTITY` binding has exactly one, an
+    /// `ANTHROPIC_FEDERATION` or an `ACCESS_COMMAND`, and either is the source
+    /// of a `CLOUD_IDENTITY` binding alone, so no integration, exporter or
+    /// process is handed what a person's own program printed for a model's
+    /// provider.
+    fn validate_cloud_identity(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |reason| {
+            Err(crate::error::DomainError::Malformed {
+                field: "credential_binding.cloud_identity",
+                reason,
+            })
+        };
+        let exchanged = |source: &CredentialSource| {
+            matches!(
+                source,
+                CredentialSource::AnthropicFederation { .. } | CredentialSource::AccessCommand(_)
+            )
+        };
+        if self.credential_type != CredentialType::CloudIdentity {
+            if self.storage_ref.iter().any(exchanged) {
+                return malformed(
+                    "a federation and an access command are the source of a CLOUD_IDENTITY \
+                     binding alone",
+                );
+            }
+            return Ok(());
+        }
+        if !self
+            .provider_or_integration
+            .starts_with(DEPLOYMENT_TARGET_PREFIX)
+        {
+            return malformed("a CLOUD_IDENTITY binding is for a deployment");
+        }
+        let [source] = self.storage_ref.as_slice() else {
+            return malformed("a CLOUD_IDENTITY binding has one source");
+        };
+        if !exchanged(source) {
+            return malformed(
+                "a CLOUD_IDENTITY binding is read from a federation or an access command alone",
+            );
+        }
+        source.validate()
+    }
+}
+
+/// What begins the recorded target of a deployment's binding.
+const DEPLOYMENT_TARGET_PREFIX: &str = "deployment:";
 
 /// What a deployment's binding records as its `provider_or_integration`:
 /// `deployment:<name>`, a form no integration's name can take, so that an
@@ -951,7 +1003,7 @@ impl CredentialBinding {
 /// provider's key.
 #[must_use]
 pub fn deployment_binding_target(deployment: &str) -> String {
-    format!("deployment:{deployment}")
+    format!("{DEPLOYMENT_TARGET_PREFIX}{deployment}")
 }
 
 /// Where a credential's material may be read from (`storage_ref`). A name,
@@ -1013,6 +1065,179 @@ pub enum CredentialSource {
     /// source alone, never a subscription's or an OAuth binding's
     /// ([`CredentialBinding::validate`]).
     ProtectedFile,
+    /// Anthropic's workload identity federation, for a
+    /// [`CredentialType::CloudIdentity`] binding alone and its one source: an
+    /// identity token something else issues is exchanged at Anthropic's token
+    /// endpoint for access that lives minutes or hours. What it names are
+    /// identifiers and where the identity token comes from, none of them
+    /// secret; the access is the host's sign-in store's, never recorded here.
+    AnthropicFederation {
+        /// The Anthropic organization, a UUID.
+        organization: String,
+        /// The federation rule the identity token is judged by, `fdrl_...`.
+        rule: String,
+        /// The rule's service account, `svac_...`, where the person names it:
+        /// the rule decides, and one that is not its own is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_account: Option<String>,
+        /// The workspace the access is for, `wrkspc_...`: needed where the
+        /// rule covers more than one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        /// Where the identity token comes from.
+        identity: IdentityTokenSource,
+    },
+    /// A program of the person's that prints the access token itself, one a
+    /// sign-in of its own keeps fresh, for a
+    /// [`CredentialType::CloudIdentity`] binding alone and its one source.
+    AccessCommand(TokenCommand),
+}
+
+/// Where an identity token to exchange comes from. Closed.
+///
+/// Read again at each exchange, since a token naming itself by a `jti` is
+/// exchanged once and refused the second time.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum IdentityTokenSource {
+    /// A file something else keeps fresh, as a cluster projects one.
+    File {
+        /// Its absolute path.
+        path: String,
+    },
+    /// A program of the person's that prints one.
+    Command(TokenCommand),
+}
+
+/// A program of the person's that prints a token: an argument list, never a
+/// shell's line, which the host runs itself, outside any sandbox and for no
+/// agent. Declared in the system's or the person's configuration alone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TokenCommand {
+    /// The program, a bare name the system's directories hold or an absolute
+    /// path, and its arguments, at most [`MAX_TOKEN_COMMAND_ARGUMENTS`]. None
+    /// holds a credential: what the program needs, it reads itself.
+    pub command: Vec<String>,
+    /// The variables of the host's it is given beside the fixed ones, by
+    /// name, at most [`MAX_TOKEN_COMMAND_VARIABLES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment_kept: Vec<String>,
+}
+
+/// The most arguments, its program among them, a [`TokenCommand`] has.
+///
+/// **Provisional**: the longest a provider documents, with every flag given,
+/// is about a dozen.
+pub const MAX_TOKEN_COMMAND_ARGUMENTS: usize = 32;
+
+/// The longest argument of a [`TokenCommand`], and the longest path of an
+/// identity token's file. **Provisional**: a path's own bound on Linux.
+pub const MAX_TOKEN_COMMAND_ARGUMENT_BYTES: usize = 4_096;
+
+/// The most variables a [`TokenCommand`] is given beside the fixed ones.
+///
+/// **Provisional**: a cloud's command line reads a handful, a profile, a
+/// region and its own credentials.
+pub const MAX_TOKEN_COMMAND_VARIABLES: usize = 16;
+
+/// The longest identifier of Anthropic's a
+/// [`CredentialSource::AnthropicFederation`] names. **Provisional**: several
+/// times the length of any it issues.
+pub const MAX_FEDERATION_ID_BYTES: usize = 128;
+
+impl TokenCommand {
+    /// Refuse a command that could not be run as it says, or that holds a
+    /// credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule, and
+    /// quoting nothing of the command.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        let malformed = |reason| {
+            Err(crate::error::DomainError::Malformed {
+                field: "credential_binding.storage_ref.command",
+                reason,
+            })
+        };
+        let Some(program) = self.command.first() else {
+            return malformed("a token command is a program and its arguments");
+        };
+        if self.command.len() > MAX_TOKEN_COMMAND_ARGUMENTS {
+            return malformed("a token command is a program and at most 31 arguments");
+        }
+        if self.command.iter().any(|argument| {
+            argument.is_empty()
+                || argument.len() > MAX_TOKEN_COMMAND_ARGUMENT_BYTES
+                || argument.chars().any(char::is_control)
+        }) {
+            return malformed(
+                "each argument is 1 to 4,096 bytes on one line, with no control character",
+            );
+        }
+        if program.contains('/') && !program.starts_with('/') {
+            return malformed("a token command's program is a bare name or an absolute path");
+        }
+        if self
+            .command
+            .iter()
+            .any(|argument| crate::secret::screen(argument).is_err())
+        {
+            return malformed(
+                "an argument holds a credential, which a binding never does; the program reads \
+                 it itself, from a variable `environment_kept` names or a file",
+            );
+        }
+        let name = |variable: &String| {
+            !variable.is_empty()
+                && variable.len() <= MAX_FEDERATION_ID_BYTES
+                && variable
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !variable.starts_with(|c: char| c.is_ascii_digit())
+        };
+        let distinct = self
+            .environment_kept
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == self.environment_kept.len();
+        if self.environment_kept.len() > MAX_TOKEN_COMMAND_VARIABLES
+            || !distinct
+            || !self.environment_kept.iter().all(name)
+        {
+            return malformed("at most 16 distinct variables' names are kept for a token command");
+        }
+        if self.environment_kept.iter().any(|v| v == "PATH") {
+            return malformed(
+                "a token command's PATH is the system's; name a program elsewhere by its \
+                 absolute path",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Whether `text` is a UUID as its 36 characters write it.
+fn is_uuid_text(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(at, b)| match at {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Whether `text` is `prefix` and an identifier after it.
+fn is_tagged_id(text: &str, prefix: &str) -> bool {
+    text.len() <= MAX_FEDERATION_ID_BYTES
+        && text.strip_prefix(prefix).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
 }
 
 /// The most scopes an [`CredentialSource::OAuthSession`] names.
@@ -1034,8 +1259,9 @@ impl CredentialSource {
     /// fragment, a client identity outside RFC 6749's visible characters, a
     /// port below 1024, which an unprivileged host cannot listen on, or a
     /// scope that is not RFC 6749 token, more than [`MAX_OAUTH_SCOPES`] of them
-    /// or one twice. Every other source is what its kind says and is not
-    /// checked here.
+    /// or one twice; and a federation or a token command that could not be
+    /// what it says ([`TokenCommand::validate`]). Every other source is what
+    /// its kind says and is not checked here.
     ///
     /// Whether an `http` issuer may be used is the sign-in's to decide,
     /// against the integration's own URL.
@@ -1044,15 +1270,20 @@ impl CredentialSource {
     ///
     /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
     pub fn validate(&self) -> Result<(), crate::error::DomainError> {
-        let Self::OAuthSession {
-            integration,
-            issuer,
-            client_id,
-            redirect_port,
-            scopes,
-        } = self
-        else {
-            return Ok(());
+        let (integration, issuer, client_id, redirect_port, scopes) = match self {
+            Self::OAuthSession {
+                integration,
+                issuer,
+                client_id,
+                redirect_port,
+                scopes,
+            } => (integration, issuer, client_id, redirect_port, scopes),
+            Self::AnthropicFederation { .. } => return self.validate_federation(),
+            Self::AccessCommand(command) => return command.validate(),
+            Self::Keyring { .. }
+            | Self::Environment { .. }
+            | Self::Account { .. }
+            | Self::ProtectedFile => return Ok(()),
         };
         let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
         if integration.is_empty() {
@@ -1111,6 +1342,69 @@ impl CredentialSource {
         }
         Ok(())
     }
+
+    /// Refuse a federation whose identifiers are not of the form Anthropic
+    /// issues each in, so one written in another's place is refused by name
+    /// here rather than by an answer that says nothing, or whose identity
+    /// token could come from nowhere.
+    fn validate_federation(&self) -> Result<(), crate::error::DomainError> {
+        let Self::AnthropicFederation {
+            organization,
+            rule,
+            service_account,
+            workspace,
+            identity,
+        } = self
+        else {
+            return Ok(());
+        };
+        let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+        if !is_uuid_text(organization) {
+            return malformed(
+                "credential_binding.storage_ref.organization",
+                "an Anthropic organization's id is a UUID",
+            );
+        }
+        if !is_tagged_id(rule, "fdrl_") {
+            return malformed(
+                "credential_binding.storage_ref.rule",
+                "a federation rule's id begins `fdrl_`",
+            );
+        }
+        if service_account
+            .as_deref()
+            .is_some_and(|id| !is_tagged_id(id, "svac_"))
+        {
+            return malformed(
+                "credential_binding.storage_ref.service_account",
+                "a service account's id begins `svac_`",
+            );
+        }
+        if workspace
+            .as_deref()
+            .is_some_and(|id| !is_tagged_id(id, "wrkspc_"))
+        {
+            return malformed(
+                "credential_binding.storage_ref.workspace",
+                "a workspace's id begins `wrkspc_`, the default workspace's too",
+            );
+        }
+        match identity {
+            IdentityTokenSource::Command(command) => command.validate(),
+            IdentityTokenSource::File { path } => {
+                if !path.starts_with('/')
+                    || path.len() > MAX_TOKEN_COMMAND_ARGUMENT_BYTES
+                    || path.chars().any(char::is_control)
+                {
+                    return malformed(
+                        "credential_binding.storage_ref.identity.path",
+                        "an identity token's file is named by its absolute path",
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// What kind of credential a binding refers to.
@@ -1128,7 +1422,9 @@ pub enum CredentialType {
     /// A plan a signed-in account holds, used in place of a per-token
     /// price: a ChatGPT plan, read from an [`CredentialSource::Account`].
     Subscription,
-    /// A cloud provider's ambient identity.
+    /// Access that lives minutes or hours, got from an identity something
+    /// else vouches for and with no key kept: a workload's identity token
+    /// exchanged for it, or a program of the person's that prints it.
     CloudIdentity,
     /// No credential required.
     None,
@@ -1150,9 +1446,11 @@ pub enum CredentialStatus {
 /// A group of compatible credential bindings for a deployment.
 ///
 /// Rotation is attempted *within* an eligible pool before cross-provider
-/// fallback, where policy permits. Nothing builds or stores one yet: a
-/// deployment has at most one binding, and which side of a pool references the
-/// other is left open until pools are built.
+/// fallback, where policy permits. Nothing builds or stores one yet, on
+/// purpose: a deployment has at most one binding, and a second credential for
+/// one model is a second deployment of it, which fallback already reaches
+/// before another provider's. Which side of a pool references the other is
+/// left open until pools are built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct CredentialPool {
@@ -2341,8 +2639,8 @@ mod tests {
     }
 
     // A protected file is a keyring entry's next source, before at most one
-    // environment variable, and never a subscription's or an OAuth binding's;
-    // it names no path and no material.
+    // environment variable, and never a subscription's, an OAuth binding's or a
+    // cloud identity's; it names no path and no material.
     #[test]
     fn a_protected_file_is_a_keyring_entrys_next_source_alone() {
         let keyring = || CredentialSource::Keyring {
@@ -2374,11 +2672,12 @@ mod tests {
         let back: CredentialSource =
             serde_json::from_value(serde_json::json!({"kind": "PROTECTED_FILE"})).unwrap();
         assert_eq!(back, file);
-        for kind in [
-            CredentialType::ApiKey,
-            CredentialType::CloudIdentity,
-            CredentialType::None,
-        ] {
+        assert!(
+            binding(CredentialType::CloudIdentity, vec![keyring(), file.clone()])
+                .validate()
+                .is_err()
+        );
+        for kind in [CredentialType::ApiKey, CredentialType::None] {
             assert!(
                 binding(kind, vec![keyring(), file.clone()])
                     .validate()
@@ -2433,6 +2732,288 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    fn federation() -> CredentialSource {
+        CredentialSource::AnthropicFederation {
+            organization: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            rule: "fdrl_01AbC".into(),
+            service_account: Some("svac_01AbC".into()),
+            workspace: Some("wrkspc_01AbC".into()),
+            identity: IdentityTokenSource::File {
+                path: "/var/run/secrets/anthropic.com/token".into(),
+            },
+        }
+    }
+
+    fn token_command(command: &[&str], kept: &[&str]) -> TokenCommand {
+        TokenCommand {
+            command: command.iter().map(|&a| a.to_owned()).collect(),
+            environment_kept: kept.iter().map(|&v| v.to_owned()).collect(),
+        }
+    }
+
+    // A cloud identity is a deployment's, read from one source of its own, a
+    // federation or an access command, and either is a cloud identity's source
+    // alone: nothing else is handed what it gives.
+    #[test]
+    fn a_cloud_identity_is_a_deployments_read_from_its_one_source_alone() {
+        let binding = |kind, target: &str, sources: Vec<CredentialSource>| CredentialBinding {
+            id: CredentialBindingId::generate(),
+            name: "anthropic".into(),
+            credential_type: kind,
+            provider_or_integration: target.into(),
+            principal_id: crate::principal::LOCAL_USER,
+            storage_ref: sources,
+            policy_tags: Vec::new(),
+            status: CredentialStatus::Active,
+            destinations: Vec::new(),
+            reveal: false,
+            injection: None,
+        };
+        let deployment = deployment_binding_target("sonnet");
+        let access = || {
+            CredentialSource::AccessCommand(token_command(
+                &["ant", "auth", "print-credentials", "--access-token"],
+                &[],
+            ))
+        };
+        let variable = || CredentialSource::Environment {
+            variable: "ANTHROPIC_API_KEY".into(),
+        };
+        for source in [federation(), access()] {
+            let held = binding(
+                CredentialType::CloudIdentity,
+                &deployment,
+                vec![source.clone()],
+            );
+            assert!(held.validate().is_ok(), "{source:?}");
+            let wire = serde_json::to_value(&held).unwrap();
+            let back: CredentialBinding = serde_json::from_value(wire).unwrap();
+            assert_eq!(back, held);
+            for (kind, target, sources) in [
+                (
+                    CredentialType::CloudIdentity,
+                    "github",
+                    vec![source.clone()],
+                ),
+                (
+                    CredentialType::CloudIdentity,
+                    "process:x",
+                    vec![source.clone()],
+                ),
+                (
+                    CredentialType::CloudIdentity,
+                    deployment.as_str(),
+                    vec![source.clone(), variable()],
+                ),
+                (
+                    CredentialType::ApiKey,
+                    deployment.as_str(),
+                    vec![source.clone()],
+                ),
+                (
+                    CredentialType::ApiKey,
+                    deployment.as_str(),
+                    vec![variable(), source.clone()],
+                ),
+                (
+                    CredentialType::Subscription,
+                    deployment.as_str(),
+                    vec![source.clone()],
+                ),
+            ] {
+                assert!(
+                    binding(kind, target, sources.clone()).validate().is_err(),
+                    "{kind:?} {target} {sources:?}"
+                );
+            }
+        }
+        for sources in [vec![], vec![variable()]] {
+            assert!(
+                binding(CredentialType::CloudIdentity, &deployment, sources)
+                    .validate()
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(access()).unwrap(),
+            serde_json::json!({
+                "kind": "ACCESS_COMMAND",
+                "command": ["ant", "auth", "print-credentials", "--access-token"],
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(federation()).unwrap()["identity"],
+            serde_json::json!({
+                "kind": "FILE",
+                "path": "/var/run/secrets/anthropic.com/token",
+            })
+        );
+    }
+
+    // Each identifier of a federation is of the form Anthropic issues it in,
+    // so one written in another's place is refused by name: the token endpoint
+    // would refuse it with an answer that says nothing.
+    #[test]
+    fn a_federations_identifiers_are_each_of_their_own_form() {
+        type Change = fn(&mut CredentialSource);
+        let wrong: [(&str, Change); 7] = [
+            ("organization", |s| {
+                if let CredentialSource::AnthropicFederation { organization, .. } = s {
+                    *organization = "acme".into();
+                }
+            }),
+            ("rule", |s| {
+                if let CredentialSource::AnthropicFederation { rule, .. } = s {
+                    *rule = "svac_01AbC".into();
+                }
+            }),
+            ("rule", |s| {
+                if let CredentialSource::AnthropicFederation { rule, .. } = s {
+                    *rule = "fdrl_".into();
+                }
+            }),
+            ("service_account", |s| {
+                if let CredentialSource::AnthropicFederation {
+                    service_account, ..
+                } = s
+                {
+                    *service_account = Some("fdrl_01AbC".into());
+                }
+            }),
+            ("workspace", |s| {
+                if let CredentialSource::AnthropicFederation { workspace, .. } = s {
+                    *workspace = Some("default".into());
+                }
+            }),
+            ("identity.path", |s| {
+                if let CredentialSource::AnthropicFederation { identity, .. } = s {
+                    *identity = IdentityTokenSource::File {
+                        path: "token".into(),
+                    };
+                }
+            }),
+            ("command", |s| {
+                if let CredentialSource::AnthropicFederation { identity, .. } = s {
+                    *identity = IdentityTokenSource::Command(TokenCommand {
+                        command: Vec::new(),
+                        environment_kept: Vec::new(),
+                    });
+                }
+            }),
+        ];
+        assert!(federation().validate().is_ok());
+        for (field, change) in wrong {
+            let mut source = federation();
+            change(&mut source);
+            let error = source.validate().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("storage_ref.{field}")),
+                "{field}: {error}"
+            );
+        }
+        // The two a rule may do without.
+        let mut bare = federation();
+        if let CredentialSource::AnthropicFederation {
+            service_account,
+            workspace,
+            ..
+        } = &mut bare
+        {
+            *service_account = None;
+            *workspace = None;
+        }
+        assert!(bare.validate().is_ok());
+        let wire = serde_json::to_value(&bare).unwrap();
+        assert!(wire.get("workspace").is_none(), "{wire}");
+    }
+
+    // A token command is a program and its arguments, run as written: one
+    // that could not be run so is refused, as is one an argument of which is a
+    // credential, and the commands the providers document are not.
+    #[test]
+    fn a_token_command_is_an_argument_list_that_holds_no_credential() {
+        for documented in [
+            &["ant", "auth", "print-credentials", "--access-token"][..],
+            &[
+                "aws",
+                "sts",
+                "get-web-identity-token",
+                "--region",
+                "us-east-1",
+                "--audience",
+                "https://api.anthropic.com",
+                "--signing-algorithm",
+                "RS256",
+                "--duration-seconds",
+                "900",
+                "--query",
+                "WebIdentityToken",
+                "--output",
+                "text",
+            ],
+            &[
+                "gcloud",
+                "auth",
+                "print-identity-token",
+                "--impersonate-service-account=ci@project-123456.iam.gserviceaccount.com",
+                "--audiences=https://api.anthropic.com",
+                "--include-email",
+            ],
+            &[
+                "az",
+                "account",
+                "get-access-token",
+                "--resource",
+                "api://01234567-89ab-cdef-0123-456789abcdef",
+                "--query",
+                "accessToken",
+                "--output",
+                "tsv",
+            ],
+            &["/home/p/bin/anthropic-identity"],
+        ] {
+            assert!(
+                token_command(documented, &["AWS_PROFILE", "AWS_REGION"])
+                    .validate()
+                    .is_ok(),
+                "{documented:?}"
+            );
+        }
+        let long = "a".repeat(MAX_TOKEN_COMMAND_ARGUMENT_BYTES + 1);
+        let key = format!("sk-ant-{}", "a1b2c3d4e5f6".repeat(4));
+        for refused in [
+            &[][..],
+            &[""],
+            &["bin/token"],
+            &["./token"],
+            &["token", "two\nlines"],
+            &["token", long.as_str()],
+            &["token", key.as_str()],
+            &["a"; MAX_TOKEN_COMMAND_ARGUMENTS + 1],
+        ] {
+            let error = token_command(refused, &[]).validate().unwrap_err();
+            assert!(!error.to_string().contains(&key), "{error}");
+        }
+        for kept in [
+            &["AWS PROFILE"][..],
+            &[""],
+            &["1X"],
+            &["A=b"],
+            &["AWS_PROFILE", "AWS_PROFILE"],
+            &["PATH"],
+        ] {
+            assert!(
+                token_command(&["aws"], kept).validate().is_err(),
+                "{kept:?}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_TOKEN_COMMAND_VARIABLES)
+            .map(|n| format!("V{n}"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(token_command(&["aws"], &many).validate().is_err());
     }
 
     // A model or an endpoint that does not exist is a class of its own, spelled

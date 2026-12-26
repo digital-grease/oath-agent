@@ -12,15 +12,17 @@
 //! Beside the closed list ([`DAEMON_ENVIRONMENT`], each locale variable
 //! `LC_*`), a build for tests keeps the variables its test features read
 //! ([`oath_runtime::TEST_BUILD_VARIABLES`], none in a build that serves a
-//! person), and every variable a credential binding names as its
-//! `environment` in the system's or the person's `credentials.toml`:
-//! naming one there is the person's consent that the host read it
-//! ([`credential_variables`]). A key a person exports in a shell reaches no
+//! person), and every variable a credential binding names, as its
+//! `environment` or among the `environment_kept` its token command is given,
+//! in the system's or the person's `credentials.toml`: naming one there is
+//! the person's consent that the host read it ([`credential_variables`]). A key a person exports in a shell reaches no
 //! service; the guide says to store it instead.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
+
+use oath_core::inference::{CredentialSource, IdentityTokenSource};
 
 /// The variables a daemon keeps, a closed list, beside every `LC_*` set: the
 /// person's identity and home, the XDG directories the host reads, the session
@@ -93,10 +95,11 @@ pub fn is_fixed(
     current == fixed(current.clone(), credentials)
 }
 
-/// Every variable a credential binding names as its `environment` in the
-/// `credentials.toml` of `directories`, the system's and the person's,
-/// read through the host's own reader; a file that does not read names
-/// none, and a project's is never read.
+/// Every variable a credential binding names, as its `environment` or among
+/// its token command's `environment_kept`, in the `credentials.toml` of
+/// `directories`, the system's and the person's, read through the host's own
+/// reader; a file that does not read names none, and a project's is never
+/// read.
 #[must_use]
 pub fn credential_variables(
     directories: &oath_extensions::discovery::ExtensionDirectories,
@@ -130,11 +133,29 @@ fn variables_in(path: &Path, layer: oath_core::config_error::ConfigLayer) -> Vec
         .bindings
         .iter()
         .flat_map(|binding| binding.storage_ref.iter())
-        .filter_map(|source| match source {
-            oath_core::inference::CredentialSource::Environment { variable } => {
-                Some(variable.clone())
+        .flat_map(|source| match source {
+            CredentialSource::Environment { variable } => vec![variable.clone()],
+            // One a daemon keeps anyway is not a credential's for being named
+            // here too, so what is run without the credentials' variables, the
+            // notifier, still has it.
+            CredentialSource::AccessCommand(command)
+            | CredentialSource::AnthropicFederation {
+                identity: IdentityTokenSource::Command(command),
+                ..
+            } => command
+                .environment_kept
+                .iter()
+                .filter(|name| !DAEMON_ENVIRONMENT.contains(&name.as_str()))
+                .cloned()
+                .collect(),
+            CredentialSource::AnthropicFederation {
+                identity: IdentityTokenSource::File { .. },
+                ..
             }
-            _ => None,
+            | CredentialSource::Keyring { .. }
+            | CredentialSource::Account { .. }
+            | CredentialSource::OAuthSession { .. }
+            | CredentialSource::ProtectedFile => Vec::new(),
         })
         .collect()
 }
@@ -211,7 +232,10 @@ mod tests {
             user.join("credentials.toml"),
             "schema_version = 1\n[credentials.anthropic]\ndeployment = \"sonnet\"\n\
              keyring = { service = \"oath\", account = \"anthropic\" }\n\
-             environment = \"ANTHROPIC_API_KEY\"\n",
+             environment = \"ANTHROPIC_API_KEY\"\n\
+             [credentials.ci]\ndeployment = \"ci\"\ntype = \"CLOUD_IDENTITY\"\n\
+             access_token_command = [\"token\"]\n\
+             environment_kept = [\"AWS_PROFILE\", \"HOME\"]\n",
         )
         .unwrap();
         std::fs::write(system.join("credentials.toml"), "not toml [").unwrap();
@@ -240,7 +264,8 @@ mod tests {
         };
         assert_eq!(
             credential_variables(&directories),
-            BTreeSet::from(["ANTHROPIC_API_KEY".to_owned()])
+            BTreeSet::from(["ANTHROPIC_API_KEY".to_owned(), "AWS_PROFILE".to_owned()]),
+            "and a token command's, but for one a daemon keeps anyway"
         );
     }
 }

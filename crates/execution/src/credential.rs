@@ -565,6 +565,19 @@ impl HostCredentialResolver {
                             .to_owned(),
                     });
                 }
+                // A cloud identity's access is got and renewed as it is used,
+                // by the token source the runtime gives an adapter: reading it
+                // here would run a person's program, or spend an identity
+                // token that is exchanged once.
+                CredentialSource::AnthropicFederation { .. }
+                | CredentialSource::AccessCommand(_) => {
+                    return Err(CredentialError::Invalid {
+                        binding: name.to_owned(),
+                        detail: "a cloud identity is used through its token source, not read \
+                                 as a key"
+                            .to_owned(),
+                    });
+                }
             };
             if let Some((place, secret)) = found {
                 if secret.expose_to_send().trim().is_empty() {
@@ -1112,5 +1125,37 @@ mod tests {
             matches!(error, CredentialError::Invalid { .. }),
             "{error:?}"
         );
+    }
+
+    // A cloud identity's access comes from its token source: reading it as a
+    // key runs no program and opens no file.
+    #[test]
+    fn a_cloud_identity_is_never_read_as_a_key() {
+        use oath_core::inference::{IdentityTokenSource, TokenCommand};
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let command = TokenCommand {
+            command: vec!["touch".into(), ran.display().to_string()],
+            environment_kept: Vec::new(),
+        };
+        for source in [
+            CredentialSource::AccessCommand(command.clone()),
+            CredentialSource::AnthropicFederation {
+                organization: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                rule: "fdrl_01".into(),
+                service_account: None,
+                workspace: None,
+                identity: IdentityTokenSource::Command(command),
+            },
+        ] {
+            let error = resolver(keyring_with("from-keyring"), &[])
+                .resolve("anthropic", &[source])
+                .unwrap_err();
+            assert!(
+                matches!(error, CredentialError::Invalid { .. }),
+                "{error:?}"
+            );
+        }
+        assert!(!ran.exists(), "no program was run");
     }
 }

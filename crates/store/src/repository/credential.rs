@@ -1,15 +1,17 @@
 //! The credential-binding store.
 //!
-//! Owns `credential_bindings`: where a remote integration's credential is read
-//! from, a keyring entry and then an environment variable, and never the
-//! material. A binding is declared in configuration and stored when the host is
-//! built; one no longer declared is kept, `REVOKED`, so what an earlier call
-//! used stays named.
+//! Owns `credential_bindings`: where the credential of an integration, a
+//! deployment, an exporter's destination or a process is read from, and never
+//! the material. A binding is declared in configuration and stored when the
+//! host is built; one no longer declared is kept, `REVOKED`, so what an earlier
+//! call used stays named.
 //!
-//! (migration 0035) a binding for processes, recorded `process:<name>`, also
+//! From migration 0035 a binding for processes, recorded `process:<name>`, also
 //! holds the destinations its stand-in may be swapped at, or that it was
-//! declared for revealing; and, from migration 0036 (there), the form its
-//! stand-in's credential takes in a request.
+//! declared for revealing; from 0036, the form its stand-in's credential takes
+//! in a request; and from 0051 a deployment's binding may be a
+//! `CLOUD_IDENTITY`, its one source a federation or a program, neither a
+//! secret.
 
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 

@@ -30,6 +30,28 @@
 //! type = "SUBSCRIPTION"                                # a ChatGPT plan, read from
 //! account = "chatgpt"                                  # the account `oath model login` keeps
 //!
+//! [credentials.workload]
+//! deployment = "sonnet-ci"                             # a deployment of Anthropic's with
+//! type = "CLOUD_IDENTITY"                              # no key: this workload's identity
+//! organization = "01234567-89ab-cdef-0123-456789abcdef" # token, exchanged for access that
+//! rule = "fdrl_..."                                    # lives minutes or hours
+//! service_account = "svac_..."                         # optional, as `workspace` is where
+//! workspace = "wrkspc_..."                             # the rule covers one
+//! identity_token_file = "/var/run/secrets/anthropic.com/token"
+//!
+//! [credentials.workload-aws]
+//! deployment = "sonnet-aws"
+//! type = "CLOUD_IDENTITY"
+//! organization = "01234567-89ab-cdef-0123-456789abcdef"
+//! rule = "fdrl_..."
+//! identity_token_command = ["aws", "sts", "..."]       # or the program that prints it,
+//! environment_kept = ["AWS_PROFILE"]                   # with the variables it reads
+//!
+//! [credentials.console]
+//! deployment = "sonnet-console"                        # or a program that prints the
+//! type = "CLOUD_IDENTITY"                              # access itself
+//! access_token_command = ["ant", "auth", "print-credentials", "--access-token"]
+//!
 //! [credentials.gh-token]
 //! process = true                                       # or for processes, recorded
 //! destinations = ["api.github.com:443"]                # `process:gh-token`: a stand-in
@@ -78,6 +100,16 @@
 //! for; only an `OAUTH` binding names them. Whether its integration is a remote one is the
 //! gateway's to check, since a binding is read apart from the integration it names.
 //!
+//! A `CLOUD_IDENTITY` is for a deployment alone, and is read from no key: either Anthropic's
+//! workload identity federation, its `organization`, its `rule`, its `service_account` and
+//! `workspace` where named, and one of `identity_token_file` and `identity_token_command`;
+//! or an `access_token_command` and none of those. A command is an argument list the host
+//! runs itself, never a shell's line, with the host's fixed environment and the variables
+//! `environment_kept` names; an argument that is a credential refuses the binding. That a
+//! command may be named at all rests on this file being the system's or the person's: a
+//! project's is never read. Whether its deployment is Anthropic's is the host's to check,
+//! since a binding is read apart from the deployment it names.
+//!
 //! A binding is for one integration, one deployment, one exporter's
 //! destination or processes, never two, and never both, and is recorded so that neither can be
 //! handed the other's: a deployment's names [`deployment_binding_target`] as what it is for.
@@ -98,8 +130,8 @@ use std::collections::BTreeMap;
 
 use oath_core::egress::NetworkDestination;
 use oath_core::inference::{
-    CredentialInjection, CredentialSource, CredentialType, MAX_BINDING_DESTINATIONS,
-    deployment_binding_target,
+    CredentialInjection, CredentialSource, CredentialType, IdentityTokenSource,
+    MAX_BINDING_DESTINATIONS, TokenCommand, deployment_binding_target,
 };
 
 use oath_core::config_error::{ConfigError, ConfigErrorKind, ConfigFault, ConfigLayer, KeyPath};
@@ -243,6 +275,26 @@ pub const BINDING_KEYS: &[(&str, &str)] = &[
     ("client_id", "text"),
     ("redirect_port", "a whole number"),
     ("scopes", "a list"),
+    ("organization", "text"),
+    ("rule", "text"),
+    ("service_account", "text"),
+    ("workspace", "text"),
+    ("identity_token_file", "text"),
+    ("identity_token_command", "a list"),
+    ("access_token_command", "a list"),
+    ("environment_kept", "a list"),
+];
+
+/// The keys a `CLOUD_IDENTITY` binding alone holds.
+const CLOUD_IDENTITY_KEYS: &[&str] = &[
+    "organization",
+    "rule",
+    "service_account",
+    "workspace",
+    "identity_token_file",
+    "identity_token_command",
+    "access_token_command",
+    "environment_kept",
 ];
 
 /// A file's bindings, each refused one with its fault, for a reader that
@@ -343,34 +395,15 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
     let toml::Value::Table(entry) = entry else {
         return Err(refuse("a binding is a table"));
     };
-    if entry.keys().any(|k| {
-        !matches!(
-            k.as_str(),
-            "integration"
-                | "deployment"
-                | "plugin"
-                | "process"
-                | "destinations"
-                | "reveal"
-                | "inject"
-                | "username"
-                | "header"
-                | "type"
-                | "keyring"
-                | "environment"
-                | "account"
-                | "issuer"
-                | "client_id"
-                | "redirect_port"
-                | "scopes"
-        )
-    }) {
-        return Err(refuse(
-            "a binding names `integration`, `deployment`, `plugin` or `process`, \
-             `destinations`, `reveal`, `inject`, `username`, `header`, `type`, `keyring`, \
-             `environment`, `account`, `issuer`, `client_id`, `redirect_port` and `scopes` \
-             only, never the material",
-        ));
+    if entry
+        .keys()
+        .any(|k| !BINDING_KEYS.iter().any(|(known, _)| known == k))
+    {
+        let known: Vec<String> = BINDING_KEYS.iter().map(|(k, _)| format!("`{k}`")).collect();
+        return Err(refuse(format!(
+            "a binding names {} only, never the material",
+            known.join(", ")
+        )));
     }
     let target = match (
         entry.get("integration"),
@@ -417,12 +450,24 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         None | Some(Some("API_KEY")) => CredentialType::ApiKey,
         Some(Some("SUBSCRIPTION")) => CredentialType::Subscription,
         Some(Some("OAUTH")) => CredentialType::OAuth,
+        Some(Some("CLOUD_IDENTITY")) => CredentialType::CloudIdentity,
         _ => {
             return Err(refuse(
-                "`type` is \"API_KEY\", \"SUBSCRIPTION\" or \"OAUTH\"",
+                "`type` is \"API_KEY\", \"SUBSCRIPTION\", \"OAUTH\" or \"CLOUD_IDENTITY\"",
             ));
         }
     };
+    if credential_type == CredentialType::CloudIdentity {
+        return cloud_identity_binding(name, target, entry);
+    }
+    if let Some(key) = CLOUD_IDENTITY_KEYS
+        .iter()
+        .find(|key| entry.contains_key(**key))
+    {
+        return Err(refuse(format!(
+            "only a `CLOUD_IDENTITY` binding names `{key}`"
+        )));
+    }
     if credential_type == CredentialType::OAuth {
         return oauth_binding(name, target, entry);
     }
@@ -580,6 +625,118 @@ fn oauth_binding(
         name: name.to_owned(),
         target,
         credential_type: CredentialType::OAuth,
+        storage_ref: vec![source],
+        destinations: Vec::new(),
+        reveal: false,
+        injection: None,
+    })
+}
+
+/// A `CLOUD_IDENTITY` binding: a deployment's, its access exchanged for an
+/// identity token by Anthropic's federation, or printed by a program of the
+/// person's.
+fn cloud_identity_binding(
+    name: &str,
+    target: BindingTarget,
+    entry: &toml::Table,
+) -> Result<Declared, Refusal> {
+    if !matches!(target, BindingTarget::Deployment(_)) {
+        return Err(refuse("a `CLOUD_IDENTITY` binding is for a `deployment`"));
+    }
+    if let Some(key) = [
+        "keyring",
+        "environment",
+        "account",
+        "issuer",
+        "client_id",
+        "redirect_port",
+        "scopes",
+    ]
+    .iter()
+    .find(|key| entry.contains_key(**key))
+    {
+        return Err(refuse(format!(
+            "a `CLOUD_IDENTITY` binding has no key and no sign-in of oath's, so it names no \
+             `{key}`"
+        )));
+    }
+    let text = |key: &str| -> Result<Option<String>, Refusal> {
+        match entry.get(key) {
+            None => Ok(None),
+            Some(toml::Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(refuse(format!("`{key}` is a string"))),
+        }
+    };
+    let list = |key: &str| -> Result<Option<Vec<String>>, Refusal> {
+        match entry.get(key) {
+            None => Ok(None),
+            Some(value) => value
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .map(Some)
+                .ok_or_else(|| refuse(format!("`{key}` is a list of strings"))),
+        }
+    };
+    let kept = list("environment_kept")?;
+    let command = |command: Vec<String>| TokenCommand {
+        command,
+        environment_kept: kept.clone().unwrap_or_default(),
+    };
+    let access = list("access_token_command")?;
+    let printed = list("identity_token_command")?;
+    let file = text("identity_token_file")?;
+    if kept.is_some() && access.is_none() && printed.is_none() {
+        return Err(refuse(
+            "`environment_kept` is for a command, `identity_token_command` or \
+             `access_token_command`",
+        ));
+    }
+    let source = if let Some(access) = access {
+        if let Some(key) = CLOUD_IDENTITY_KEYS.iter().find(|key| {
+            !matches!(**key, "access_token_command" | "environment_kept")
+                && entry.contains_key(**key)
+        }) {
+            return Err(refuse(format!(
+                "an `access_token_command` prints the access itself, so nothing is exchanged \
+                 and the binding names no `{key}`"
+            )));
+        }
+        CredentialSource::AccessCommand(command(access))
+    } else {
+        let (Some(organization), Some(rule)) = (text("organization")?, text("rule")?) else {
+            return Err(refuse(
+                "a `CLOUD_IDENTITY` binding names an `organization` and a `rule`, or an \
+                 `access_token_command`",
+            ));
+        };
+        let identity = match (file, printed) {
+            (Some(path), None) => IdentityTokenSource::File { path },
+            (None, Some(printed)) => IdentityTokenSource::Command(command(printed)),
+            _ => {
+                return Err(refuse(
+                    "a federated binding names where its identity token comes from: an \
+                     `identity_token_file` or an `identity_token_command`, exactly one",
+                ));
+            }
+        };
+        CredentialSource::AnthropicFederation {
+            organization,
+            rule,
+            service_account: text("service_account")?,
+            workspace: text("workspace")?,
+            identity,
+        }
+    };
+    source.validate().map_err(|e| refuse(e.to_string()))?;
+    Ok(Declared {
+        name: name.to_owned(),
+        target,
+        credential_type: CredentialType::CloudIdentity,
         storage_ref: vec![source],
         destinations: Vec::new(),
         reveal: false,
@@ -930,6 +1087,124 @@ mod tests {
             let declared = read(refused).unwrap();
             assert!(declared.bindings.is_empty(), "{refused}");
             assert_eq!(declared.refused.len(), 1, "{refused}");
+        }
+    }
+
+    // A cloud identity is a deployment's, and says one way its access is got: a
+    // federation with one place its identity token comes from, or a program
+    // that prints the access. No key stands beside either, no other binding
+    // names what is its own, and no refusal quotes what was written.
+    #[test]
+    fn a_cloud_identity_says_one_way_its_access_is_got() {
+        let file = |body: &str| {
+            format!("schema_version = 1\n[credentials.ci]\n{body}\ntype = \"CLOUD_IDENTITY\"\n")
+        };
+        const RULE: &str = "deployment = \"sonnet\"\norganization = \"01234567-89ab-cdef-0123-456789abcdef\"\nrule = \"fdrl_01AbC\"\n";
+        const FILE: &str = "identity_token_file = \"/var/run/secrets/token\"\n";
+        const COMMAND: &str = "identity_token_command = [\"aws\", \"sts\"]\n";
+        const ACCESS: &str = "access_token_command = [\"ant\", \"auth\"]\n";
+        let one = |body: &str| {
+            let declared = read(&file(body)).unwrap();
+            assert!(
+                declared.refused.is_empty(),
+                "{body}: {:?}",
+                declared.refused
+            );
+            let binding = declared.bindings.into_iter().next().unwrap();
+            assert_eq!(binding.credential_type, CredentialType::CloudIdentity);
+            let [source] = binding.storage_ref.as_slice() else {
+                panic!("{body}: one source")
+            };
+            source.clone()
+        };
+        let federated = one(&format!(
+            "{RULE}service_account = \"svac_01\"\nworkspace = \"wrkspc_01\"\n{FILE}"
+        ));
+        assert_eq!(
+            federated,
+            CredentialSource::AnthropicFederation {
+                organization: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                rule: "fdrl_01AbC".into(),
+                service_account: Some("svac_01".into()),
+                workspace: Some("wrkspc_01".into()),
+                identity: IdentityTokenSource::File {
+                    path: "/var/run/secrets/token".into()
+                },
+            }
+        );
+        let CredentialSource::AnthropicFederation { identity, .. } = one(&format!(
+            "{RULE}{COMMAND}environment_kept = [\"AWS_PROFILE\"]\n"
+        )) else {
+            panic!("a federation")
+        };
+        assert_eq!(
+            identity,
+            IdentityTokenSource::Command(TokenCommand {
+                command: vec!["aws".into(), "sts".into()],
+                environment_kept: vec!["AWS_PROFILE".into()],
+            })
+        );
+        assert_eq!(
+            one(&format!("deployment = \"sonnet\"\n{ACCESS}")),
+            CredentialSource::AccessCommand(TokenCommand {
+                command: vec!["ant".into(), "auth".into()],
+                environment_kept: Vec::new(),
+            })
+        );
+        let key = format!("sk-ant-{}", "a1b2c3d4e5f6".repeat(4));
+        for refused in [
+            // For anything but a deployment.
+            format!("{}{FILE}", RULE.replace("deployment", "integration")),
+            format!("plugin = \"otel\"\n{ACCESS}"),
+            format!("process = true\n{ACCESS}"),
+            // No way, half of one, or two.
+            "deployment = \"sonnet\"\n".to_owned(),
+            RULE.to_owned(),
+            format!("deployment = \"sonnet\"\nrule = \"fdrl_01\"\n{FILE}"),
+            format!("deployment = \"sonnet\"\n{FILE}"),
+            format!("{RULE}{FILE}{COMMAND}"),
+            format!("{RULE}{ACCESS}"),
+            format!("deployment = \"sonnet\"\n{ACCESS}{FILE}"),
+            format!("{RULE}{FILE}{ACCESS}"),
+            // A key, or another credential's words, beside it.
+            format!("{RULE}{FILE}environment = \"ANTHROPIC_API_KEY\"\n"),
+            format!("{RULE}{FILE}keyring = {{ service = \"oath\", account = \"a\" }}\n"),
+            format!("{RULE}{FILE}account = \"chatgpt\"\n"),
+            format!("{RULE}{FILE}client_id = \"x\"\n"),
+            // Variables with no command to keep them for.
+            format!("{RULE}{FILE}environment_kept = [\"AWS_PROFILE\"]\n"),
+            // Not what each is.
+            format!("{RULE}identity_token_file = \"token\"\n"),
+            format!("{RULE}identity_token_command = \"aws sts\"\n"),
+            format!("{RULE}identity_token_command = []\n"),
+            format!("{RULE}identity_token_command = [\"aws\", 1]\n"),
+            format!("{RULE}identity_token_command = [\"bin/token\"]\n"),
+            format!("{RULE}identity_token_command = [\"token\", \"{key}\"]\n"),
+            format!("{RULE}{COMMAND}environment_kept = [\"PATH\"]\n"),
+        ] {
+            let declared = read(&file(&refused)).unwrap();
+            assert!(declared.bindings.is_empty(), "{refused}");
+            assert_eq!(declared.refused.len(), 1, "{refused}");
+            assert!(!format!("{:?}", declared.refused).contains(&key));
+        }
+        // No other binding names what is a cloud identity's.
+        for key in CLOUD_IDENTITY_KEYS {
+            let value = if key.ends_with("command") || *key == "environment_kept" {
+                "[\"x\"]"
+            } else {
+                "\"x\""
+            };
+            let text = format!(
+                "schema_version = 1\n[credentials.key]\ndeployment = \"sonnet\"\n\
+                 environment = \"ANTHROPIC_API_KEY\"\n{key} = {value}\n"
+            );
+            let declared = read(&text).unwrap();
+            assert!(declared.bindings.is_empty(), "{key}");
+            assert!(
+                declared.refused[0].1.to_string().contains(key),
+                "{key}: {:?}",
+                declared.refused
+            );
         }
     }
 
