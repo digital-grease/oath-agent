@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use oath_core::event::{DomainEvent, EventEnvelope, StreamRef};
 use oath_core::ids::{ExtensionId, SessionId};
@@ -714,6 +715,60 @@ async fn two_processes_never_renew_one_session_at_once() {
             .any(|s| s.target == "/token" && s.body.contains("error")),
         "no spent refresh token was sent"
     );
+}
+
+/// A transport whose answers are slow to arrive, given once `inner` has made
+/// them: what the issuer did is done while its caller still waits.
+#[derive(Debug)]
+struct Slow(Arc<dyn oath_inference::http::HttpTransport>, Duration);
+
+#[async_trait::async_trait]
+impl oath_inference::http::HttpTransport for Slow {
+    async fn post(
+        &self,
+        url: &str,
+        headers: Vec<(http::HeaderName, http::HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        reach: oath_inference::http::Reach,
+    ) -> Result<oath_inference::http::HttpResponse, oath_inference::http::TransportError> {
+        let answer = self.0.post(url, headers, body, timeout, reach).await;
+        tokio::time::sleep(self.1).await;
+        answer
+    }
+}
+
+// A call dropped while its session is renewed, as a cancelled turn's is, loses
+// nothing: the server has rotated the refresh token by then, so the renewal is
+// kept, and the next call uses it rather than spend a token already spent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_whose_call_is_dropped_is_kept() {
+    let lab = Lab::new(&["tracker"]).await;
+    let fake = Arc::clone(lab.fake("tracker"));
+    fake.set(|k| k.expires_in = Some(60));
+    lab.sign_in("tracker").await;
+    fake.set(|k| k.expires_in = Some(3600));
+    let slow = McpSessions::new(
+        StateDirectory::at(lab.state_root()),
+        lab.keyring.clone(),
+        Arc::new(Slow(
+            Arc::new(oath_inference::http::HyperTransport::new().unwrap()),
+            Duration::from_millis(300),
+        )),
+        lab.clock.clone(),
+    );
+    let session = McpSession::new(slow, lab.target("tracker"));
+    let waited = tokio::time::timeout(Duration::from_millis(150), session.access()).await;
+    assert!(
+        waited.is_err(),
+        "dropped while the server's answer was on its way"
+    );
+    let kept = McpSession::new(lab.sessions(), lab.target("tracker"));
+    assert_eq!(
+        kept.access().await.unwrap().expose_to_send(),
+        "tracker-access-2"
+    );
+    assert_eq!(fake.renewals(), 1, "the renewal it left was kept");
 }
 
 // A 401 is told to the session, which renews once, and the request is sent once

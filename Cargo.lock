@@ -2504,6 +2504,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "futures-util",
+ "http",
  "oath-cognition",
  "oath-core",
  "oath-execution",

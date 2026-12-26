@@ -337,7 +337,13 @@ impl TokenSource for PlanAccount {
             return Err(plan_off(&self.account));
         }
         if self.needs_renewal(&record) {
-            return self.renew().await;
+            // To its end though the turn that waits on it is cancelled: the
+            // issuer rotates the refresh token before it answers, so one
+            // dropped then would leave only the spent one, and end the session.
+            let account = self.clone();
+            return sign_in::to_its_end(async move { account.renew().await })
+                .await
+                .map_err(|e| TokenError::Unavailable(format!("account {}: {e}", self.account)))?;
         }
         Ok(tokens.access)
     }

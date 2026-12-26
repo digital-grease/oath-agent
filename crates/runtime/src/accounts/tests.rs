@@ -258,6 +258,55 @@ async fn access_is_renewed_once_under_the_lock_however_many_ask() {
     assert!(tokens.id_token.is_some());
 }
 
+/// A transport whose answers are slow to arrive, given once `inner` has made
+/// them: what the issuer did is done while its caller still waits.
+#[derive(Debug)]
+struct Slow(Arc<dyn HttpTransport>, Duration);
+
+#[async_trait::async_trait]
+impl HttpTransport for Slow {
+    async fn post(
+        &self,
+        url: &str,
+        headers: Vec<(http::HeaderName, http::HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        reach: oath_inference::http::Reach,
+    ) -> Result<oath_inference::http::HttpResponse, oath_inference::http::TransportError> {
+        let answer = self.0.post(url, headers, body, timeout, reach).await;
+        tokio::time::sleep(self.1).await;
+        answer
+    }
+}
+
+// A turn cancelled while its account's access is renewed stops waiting and
+// loses nothing: the issuer has rotated the refresh token by then, so the
+// renewal is kept, and the next call uses it rather than spend a token already
+// spent, which would end the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_whose_turn_is_cancelled_is_kept() {
+    let world = World::new();
+    world.sign_in("chatgpt").await.unwrap();
+    world.clock.advance(Duration::from_secs(3600 - 60));
+    let slow = PlanAccount::new(
+        world.store.clone(),
+        "chatgpt",
+        testing::issuer(),
+        Arc::new(Slow(
+            Arc::clone(&world.issuer) as Arc<dyn HttpTransport>,
+            Duration::from_millis(200),
+        )),
+        Arc::clone(&world.clock) as Arc<dyn Clock>,
+    );
+    let waited = tokio::time::timeout(Duration::from_millis(50), slow.access()).await;
+    assert!(
+        waited.is_err(),
+        "dropped while the issuer's answer was on its way"
+    );
+    world.plan("chatgpt").access().await.unwrap();
+    assert_eq!(world.renewals(), 1, "the renewal it left was kept");
+}
+
 // OpenAI's refresh errors: a session the issuer ended is forgotten and the
 // person told to sign in; an unreachable issuer keeps it, and a token not
 // yet expired still serves.

@@ -11,7 +11,9 @@
 //!   use renews it first, one already replaced left alone
 //!   ([`mark_refused`]);
 //! - signing out under the lock, so a renewal in another process cannot
-//!   write back a session it ended ([`sign_out`]).
+//!   write back a session it ended ([`sign_out`]);
+//! - a renewal run to its end though its caller stops waiting for it
+//!   ([`to_its_end`]).
 //!
 //! A ChatGPT account uses each ([`crate::accounts`]), with what is OpenAI's
 //! alone kept there, and so does a remote MCP server's sign-in
@@ -154,6 +156,22 @@ pub async fn wait_for_callback<T>(
     }
 }
 
+/// Run `work` to its end though the caller stops waiting for it.
+///
+/// A turn cancelled while its call waits drops the call. Dropped with it, a
+/// renewal its issuer has already answered would be lost before it is written,
+/// and what it spent, a rotated refresh token or an identity token exchanged
+/// once, with it.
+///
+/// # Errors
+///
+/// Says why `work` did not end: it panicked, or the host is stopping.
+pub async fn to_its_end<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::spawn(work).await.map_err(|e| e.to_string())
+}
+
 /// Hold `name`'s lock in `store`, waiting at most [`LOCK_WAIT`], off the
 /// async threads.
 ///
@@ -162,10 +180,23 @@ pub async fn wait_for_callback<T>(
 /// Returns [`StoreError::Busy`] after the wait, and [`StoreError`] for a
 /// lock that cannot be opened.
 pub async fn hold(store: &SignInStore, name: &str) -> Result<SignInLock, StoreError> {
+    hold_within(store, name, LOCK_WAIT).await
+}
+
+/// As [`hold`], waiting at most `wait`.
+///
+/// # Errors
+///
+/// As [`hold`].
+pub async fn hold_within(
+    store: &SignInStore,
+    name: &str,
+    wait: Duration,
+) -> Result<SignInLock, StoreError> {
     let store = store.clone();
     let name = name.to_owned();
     let named = name.clone();
-    tokio::task::spawn_blocking(move || store.lock(&name, LOCK_WAIT))
+    tokio::task::spawn_blocking(move || store.lock(&name, wait))
         .await
         .map_err(|e| StoreError::Busy(format!("{named}: {e}")))?
 }

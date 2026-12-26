@@ -1210,7 +1210,7 @@ impl McpSession {
     pub async fn access_granted(&self) -> Result<(Secret, Vec<String>), AccessError> {
         let (record, tokens) = self.read().await?;
         if self.due(record.access_expires_at) {
-            return self.renew().await;
+            return self.renew_to_its_end().await;
         }
         Ok((tokens.access, record.scopes))
     }
@@ -1267,7 +1267,23 @@ impl McpSession {
             // Another call or process renewed it meanwhile.
             return Ok((tokens.access, record.scopes));
         }
-        self.renew().await
+        self.renew_to_its_end().await
+    }
+
+    /// [`Self::renew`], to its end though the call that waits on it is
+    /// dropped, as a cancelled turn's is: the server rotates the refresh token
+    /// before it answers, so a renewal dropped then would leave only the spent
+    /// one, and end the session.
+    async fn renew_to_its_end(&self) -> Result<(Secret, Vec<String>), AccessError> {
+        let session = self.clone();
+        shared::to_its_end(async move { session.renew().await })
+            .await
+            .map_err(|e| {
+                AccessError::Unavailable(format!(
+                    "the session of integration {} could not be renewed now: {e}",
+                    self.target.integration
+                ))
+            })?
     }
 
     /// Renew under the session's lock, reading it again once the lock is
