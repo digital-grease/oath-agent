@@ -894,6 +894,70 @@ mod tests {
             .collect()
     }
 
+    // Every key of `[turn]` and `[turn.unattended]` a file sets is shown as the
+    // file's, and every one with a default shows it where no file sets it: a
+    // level a person chose, or a limit they never heard of, is never missing
+    // from what they are shown.
+    #[test]
+    fn every_turn_setting_is_shown_with_its_default_and_its_file() {
+        use crate::settings::{TURN_KEYS, TURN_UNATTENDED_KEYS};
+        let dir = tempfile::tempdir().unwrap();
+        let shown = |dir: &Path| {
+            inspect(
+                &sources(dir),
+                &Overrides::default(),
+                HostDirectories::default(),
+            )
+            .values
+        };
+        let keys: Vec<String> = TURN_KEYS
+            .iter()
+            .filter(|key| **key != "unattended")
+            .map(|key| format!("turn.{key}"))
+            .chain(
+                TURN_UNATTENDED_KEYS
+                    .iter()
+                    .map(|key| format!("turn.unattended.{key}")),
+            )
+            .collect();
+        // A turn has no limit of these unless a file sets one.
+        let unlimited = [
+            "turn.max_model_calls",
+            "turn.max_tool_calls",
+            "turn.max_running_minutes",
+        ];
+        let before = shown(dir.path());
+        for key in &keys {
+            assert_eq!(
+                before.iter().any(|v| &v.key == key),
+                !unlimited.contains(&key.as_str()),
+                "{key}'s default"
+            );
+        }
+        let mut text = "schema_version = 1\n".to_owned();
+        for (table, keys) in [
+            ("turn", TURN_KEYS),
+            ("turn.unattended", TURN_UNATTENDED_KEYS),
+        ] {
+            text += &format!("[{table}]\n");
+            for key in keys.iter().filter(|key| **key != "unattended") {
+                let value = if *key == "reasoning" { "\"high\"" } else { "7" };
+                text += &format!("{key} = {value}\n");
+            }
+        }
+        std::fs::write(dir.path().join("config.toml"), text).unwrap();
+        let after = shown(dir.path());
+        for key in &keys {
+            let value = after
+                .iter()
+                .find(|v| &v.key == key)
+                .unwrap_or_else(|| panic!("{key} is set and not shown"));
+            let (source, set) = value.layers.last().unwrap();
+            assert_eq!(*source, ValueSource::Person, "{key}");
+            assert_eq!(set, &value.effective, "{key}");
+        }
+    }
+
     // A file written while a look reads it is noticed by the next look, its
     // `stat` taken before the read, not after it, so the bytes from before are
     // never kept beside the stamp of the write.

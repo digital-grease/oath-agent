@@ -1527,6 +1527,9 @@ pub fn turn_entries(turn: &TurnKeys) -> Vec<(&'static str, serde_json::Value)> {
     if let Some(minutes) = turn.max_running_minutes {
         out.push(("turn.max_running_minutes", minutes.into()));
     }
+    if let Some(level) = turn.reasoning {
+        out.push(("turn.reasoning", level.word().into()));
+    }
     let unattended = &turn.unattended;
     if let Some(calls) = unattended.max_model_calls {
         out.push(("turn.unattended.max_model_calls", calls.into()));
@@ -1645,6 +1648,7 @@ pub fn entries(
 #[must_use]
 pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
     let shell = ShellSettings::default();
+    let unattended = UnattendedTurnSettings::default();
     vec![
         (
             "memory.idle_consolidation_minutes",
@@ -1691,6 +1695,23 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
         (
             "turn.max_iterations_without_progress",
             crate::budget::NO_PROGRESS_ITERATIONS.into(),
+        ),
+        ("turn.reasoning", DEFAULT_REASONING.word().into()),
+        (
+            "turn.unattended.max_model_calls",
+            unattended.max_model_calls.into(),
+        ),
+        (
+            "turn.unattended.max_tool_calls",
+            unattended.max_tool_calls.into(),
+        ),
+        (
+            "turn.unattended.max_iterations_without_progress",
+            unattended.max_iterations_without_progress.into(),
+        ),
+        (
+            "turn.unattended.max_running_minutes",
+            unattended.max_running_minutes.into(),
         ),
     ]
 }
