@@ -135,6 +135,13 @@
 //! the browser and the exchange reach. The fake server of its tests speaks OpenID
 //! Connect, its ID tokens signed with the ChatGPT fake's test key.
 //!
+//! # A credential that is no key
+//!
+//! [`federation`] exchanges an identity token something else issued for access to
+//! Anthropic that lives minutes or hours; an adapter is given such access, or a
+//! ChatGPT plan's, by a [`credential::TokenSource`], asked at each call and told when
+//! the API refuses what it gave, and sends it as a bearer.
+//!
 //! # A provider's failure, told and routed
 //!
 //! A `404`, and the Messages API's streamed `not_found_error`, is
@@ -198,6 +205,7 @@ pub mod discovery;
 pub mod embedding;
 pub mod error;
 pub mod fallback;
+pub mod federation;
 pub mod health;
 pub mod http;
 pub mod known_models;

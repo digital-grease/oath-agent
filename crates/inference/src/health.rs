@@ -104,6 +104,16 @@ pub const PLAN_PAUSE: Duration = Duration::from_secs(600);
 /// again is served within it, with no restart.
 pub const PLAN_CREDENTIAL_HOLD: Duration = Duration::from_secs(600);
 
+/// How long a deployment whose credential is got again as it runs out, a
+/// cloud identity's, is held once it is refused or cannot be had, before one
+/// trial.
+///
+/// **Provisional**: what is wrong is commonly put right with nothing said to
+/// the host, an identity token's file rotated, a rule corrected in a console,
+/// and finding it so costs one exchange, so this is only long enough that a
+/// turn's children and its next prompts do not each make one.
+pub const RENEWED_CREDENTIAL_HOLD: Duration = Duration::from_secs(30);
+
 /// How long a deployment whose provider said its model or endpoint does not
 /// exist is held out, its circuit open, before one trial call.
 ///
@@ -232,9 +242,18 @@ struct Track {
     /// When an open circuit's one trial call was admitted, while it is
     /// claimed.
     trial: Option<Timestamp>,
-    /// Whether the circuit is open because the provider said the model or
-    /// endpoint does not exist, so its refusal says so.
-    not_found: bool,
+    /// What one failure opened the circuit, where one alone does, so its
+    /// refusal says so.
+    opened_by: Option<OpenedBy>,
+}
+
+/// A failure that opens a circuit by itself, however well calls went before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenedBy {
+    /// The provider said the model or endpoint does not exist.
+    NotFound,
+    /// Its credential, one that is renewed, was refused or could not be had.
+    Credential,
 }
 
 impl Default for Track {
@@ -245,7 +264,7 @@ impl Default for Track {
             consecutive_failures: 0,
             until: None,
             trial: None,
-            not_found: false,
+            opened_by: None,
         }
     }
 }
@@ -294,6 +313,8 @@ struct Book {
     served: BTreeMap<DeploymentId, (u64, u64)>,
     /// The account each deployment served on a ChatGPT plan is on.
     plans: BTreeMap<DeploymentId, String>,
+    /// Deployments whose credential is got again as it runs out.
+    renewed: BTreeSet<DeploymentId>,
     /// Accounts whose plan reached its usage limit, until when.
     paused: BTreeMap<String, Timestamp>,
 }
@@ -383,9 +404,14 @@ impl Health {
             HealthState::Cooldown if !passed => Admission::Refused(
                 "COOLDOWN: its provider limited its rate, and the limit has not passed".to_owned(),
             ),
-            HealthState::OpenCircuit if !passed && track.not_found => Admission::Refused(
+            HealthState::OpenCircuit if !passed && track.opened_by == Some(OpenedBy::NotFound) => Admission::Refused(
                 "OPEN_CIRCUIT: its provider said its model or endpoint does not exist, and it is \
                  held out for a while"
+                    .to_owned(),
+            ),
+            HealthState::OpenCircuit if !passed && track.opened_by == Some(OpenedBy::Credential) => Admission::Refused(
+                "OPEN_CIRCUIT: its credential was refused or could not be had, and it is tried \
+                 again within minutes; `oath model key status` says what is held"
                     .to_owned(),
             ),
             HealthState::OpenCircuit if !passed => Admission::Refused(
@@ -415,6 +441,12 @@ impl Health {
     /// holds it for a while rather than for good.
     pub fn mark_plan(&self, deployment: DeploymentId, account: &str) {
         self.book().plans.insert(deployment, account.to_owned());
+    }
+
+    /// Note that `deployment`'s credential is got again as it runs out, so
+    /// one refused holds it for a while rather than for good.
+    pub fn mark_renewed(&self, deployment: DeploymentId) {
+        self.book().renewed.insert(deployment);
     }
 
     /// Whether `account`'s plan is paused for its usage limit at `now`.
@@ -481,6 +513,15 @@ impl Health {
         now: Timestamp,
     ) -> Option<Transition> {
         let plan = book.plans.get(&deployment).cloned();
+        // How long a refused credential that may be put right with no restart
+        // is held, before one trial.
+        let lifts_after = if plan.is_some() {
+            Some(PLAN_CREDENTIAL_HOLD)
+        } else {
+            book.renewed
+                .contains(&deployment)
+                .then_some(RENEWED_CREDENTIAL_HOLD)
+        };
         match observed {
             // A plan's limit pauses its account, every deployment on it with
             // this one.
@@ -503,16 +544,19 @@ impl Health {
                     error_class: Some(ErrorClass::UsageLimit),
                 });
             }
-            // On a plan, a refused credential is held, then tried once: a
-            // person who signs in again is served without a restart.
+            // On a plan, or one a cloud identity is given, a refused
+            // credential is held, then tried once: a person who signs in
+            // again, or whose identity is good again, is served without a
+            // restart.
             Observed::Failed {
                 class: class @ (ErrorClass::Authentication | ErrorClass::Authorization),
                 ..
-            } if plan.is_some() => {
+            } if lifts_after.is_some() => {
                 let track = book.tracks.entry(deployment).or_default();
                 let from = track.state;
                 track.trial = None;
-                track.until = Some(now.saturating_add(PLAN_CREDENTIAL_HOLD));
+                track.opened_by = Some(OpenedBy::Credential);
+                track.until = lifts_after.map(|hold| now.saturating_add(hold));
                 track.state = HealthState::OpenCircuit;
                 return (from != HealthState::OpenCircuit).then_some(Transition {
                     deployment_id: deployment,
@@ -542,7 +586,7 @@ impl Health {
                     latency: None,
                 });
                 track.trial = None;
-                track.not_found = true;
+                track.opened_by = Some(OpenedBy::NotFound);
                 track.until = Some(now.saturating_add(NOT_FOUND_HOLD));
                 track.state = HealthState::OpenCircuit;
                 return (from != HealthState::OpenCircuit).then_some(Transition {
@@ -574,7 +618,7 @@ impl Health {
                 track.consecutive_failures = 0;
                 track.until = None;
                 track.trial = None;
-                track.not_found = false;
+                track.opened_by = None;
                 // An open circuit's trial succeeding closes it outright.
                 if from == HealthState::OpenCircuit {
                     track.window.clear();
@@ -592,7 +636,7 @@ impl Health {
                 });
                 track.consecutive_failures = track.consecutive_failures.saturating_add(1);
                 track.trial = None;
-                track.not_found = false;
+                track.opened_by = None;
                 let to = if class == ErrorClass::RateLimit {
                     let hint = retry_after_ms.map_or(COOLDOWN_DEFAULT, Duration::from_millis);
                     track.until = Some(now.saturating_add(hint.min(COOLDOWN_MAX)));

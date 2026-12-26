@@ -69,6 +69,10 @@ impl TokenSource for Plan {
 }
 
 fn adapter(url: &str, plan: Arc<Plan>) -> OpenaiAdapter {
+    on_account(url, plan)
+}
+
+fn on_account(url: &str, plan: Arc<dyn TokenSource>) -> OpenaiAdapter {
     OpenaiAdapter::on_plan(
         OpenaiDeployment {
             model: "model-plan".into(),
@@ -405,6 +409,77 @@ async fn a_plans_answer_is_what_its_stream_delivered_whole_where_its_last_respon
         result.reasoning_unkept,
         Some(oath_inference::contract::ReasoningUnkept::NotBeforeACall)
     );
+}
+
+/// An account whose access is another each time one is refused.
+#[derive(Debug, Default)]
+struct Renewing(Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl TokenSource for Renewing {
+    fn account(&self) -> &str {
+        "chatgpt"
+    }
+
+    async fn access(&self) -> Result<Secret, TokenError> {
+        Ok(Secret::new(format!(
+            "access-{}",
+            self.0.lock().unwrap().len()
+        )))
+    }
+
+    async fn refused(&self, access: &Secret) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(access.expose_to_send().to_owned());
+    }
+}
+
+// Access the plan route refuses is renewed and the same call sent once more, so
+// access ended early costs no turn; refused again, the call fails.
+#[tokio::test]
+async fn a_call_whose_access_the_plan_route_refuses_is_sent_once_more_renewed() {
+    for refusals in [1, 9] {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let server = support::Server::answering(
+            move |_| {
+                if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < refusals {
+                    support::Reply::new(
+                        401,
+                        json!({ "error": { "type": "invalid_request_error",
+                                           "code": "invalid_token", "message": "expired" }}),
+                        "x-request-id",
+                        "req_refused",
+                    )
+                } else {
+                    support::Reply::events(&[json!({
+                        "type": "response.completed", "response": completed(json!([])),
+                    })])
+                }
+            },
+            "/v1/responses",
+        )
+        .await;
+        let account = Arc::new(Renewing::default());
+        let answered = on_account(&server.url, Arc::clone(&account) as Arc<dyn TokenSource>)
+            .invoke(request())
+            .await;
+        let sent: Vec<String> = server
+            .requests()
+            .iter()
+            .map(|sent| sent.headers["authorization"].clone())
+            .collect();
+        assert_eq!(sent, ["Bearer access-0", "Bearer access-1"]);
+        let refused = account.0.lock().unwrap().clone();
+        if refusals == 1 {
+            answered.unwrap();
+            assert_eq!(refused, ["access-0"]);
+        } else {
+            assert_eq!(answered.unwrap_err().class, ErrorClass::Authentication);
+            assert_eq!(refused, ["access-0", "access-1"]);
+        }
+    }
 }
 
 // The first live sign-in, 2026-11-12: OpenAI's plan route answered `200`

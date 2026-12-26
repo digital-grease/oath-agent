@@ -160,6 +160,9 @@ pub struct RegisteredDeployment {
     /// on a plan rather than per token: the host's own knowledge, from its
     /// binding, and not a field of its record.
     pub plan_account: Option<String>,
+    /// Whether its credential is got again as it runs out, so one refused may
+    /// be put right with no restart.
+    pub renewed_credential: bool,
 }
 
 /// How many calls a deployment on this host's network serves at once when it
@@ -197,6 +200,7 @@ impl RegisteredDeployment {
             credential_binding_id: None,
             slots,
             plan_account: None,
+            renewed_credential: false,
         }
     }
 
@@ -204,6 +208,14 @@ impl RegisteredDeployment {
     #[must_use]
     pub fn on_plan(mut self, account: impl Into<String>) -> Self {
         self.plan_account = Some(account.into());
+        self
+    }
+
+    /// Mark its credential one that is got again as it runs out: a cloud
+    /// identity's.
+    #[must_use]
+    pub const fn with_renewed_credential(mut self) -> Self {
+        self.renewed_credential = true;
         self
     }
 

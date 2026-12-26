@@ -55,6 +55,15 @@ use oath_core::inference::{FallbackStep, HealthState};
 use crate::catalog::{ModelRegistry, RegisteredDeployment};
 use crate::health::{Admission, Health, severity};
 
+/// The reason the one candidate there was is excluded, as an error's words end;
+/// nothing where there were several, each with its own.
+fn only_reason(exclusions: &[RouteExclusion]) -> String {
+    match exclusions {
+        [one] => format!(": {}", one.reason),
+        _ => String::new(),
+    }
+}
+
 /// Why no route could be selected.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum RoutingError {
@@ -62,7 +71,11 @@ pub enum RoutingError {
     ///
     /// Carries the exclusions and their reasons, because "no route" with no
     /// explanation is the least actionable failure a runtime can report.
-    #[error("no deployment satisfies the request; {} candidate(s) excluded", exclusions.len())]
+    #[error(
+        "no deployment satisfies the request; {} candidate(s) excluded{}",
+        exclusions.len(),
+        only_reason(exclusions)
+    )]
     NoCandidate {
         /// What was considered, and why each was excluded.
         exclusions: Vec<RouteExclusion>,
@@ -398,16 +411,19 @@ impl Router {
             registry,
             health: Arc::new(Health::new()),
         };
-        router.mark_plans();
+        router.mark_credentials();
         router
     }
 
     /// Tell the health this router reads which of its deployments are on a
-    /// plan, and whose.
-    fn mark_plans(&self) {
+    /// plan, and whose, and which are given access that is renewed.
+    fn mark_credentials(&self) {
         for entry in self.registry.deployments() {
             if let Some(account) = &entry.plan_account {
                 self.health.mark_plan(entry.id(), account);
+            }
+            if entry.renewed_credential {
+                self.health.mark_renewed(entry.id());
             }
         }
     }
@@ -530,7 +546,7 @@ impl Router {
     #[must_use]
     pub fn with_health(mut self, health: Arc<Health>) -> Self {
         self.health = health;
-        self.mark_plans();
+        self.mark_credentials();
         self
     }
 
@@ -3445,17 +3461,19 @@ mod tests {
         assert!(open_route(&router, &[], None, now).is_err());
     }
 
-    // On a plan, a refused credential holds the deployment and then admits one
-    // trial, so a person who signs in again is served without a restart; a
-    // key's is refused until the restart.
+    // On a plan, or one a cloud identity is given, a refused credential holds
+    // the deployment and then admits one trial, so a person who signs in again,
+    // or whose identity is good again, is served without a restart; a key's is
+    // refused until the restart.
     #[test]
-    fn a_plans_refused_credential_lifts_and_a_keys_does_not() {
+    fn a_renewed_credential_refused_lifts_and_a_keys_does_not() {
         let now = Timestamp::UNIX_EPOCH;
         let plan = billed("plan", Some("chatgpt"), None, 100);
+        let workload = billed("workload", None, Some((1, 1)), 100).with_renewed_credential();
         let paid = billed("paid", None, Some((1, 1)), 100);
-        let (plan_id, paid_id) = (plan.id(), paid.id());
-        let router = Router::new(ModelRegistry::new(vec![plan, paid]));
-        for id in [plan_id, paid_id] {
+        let (plan_id, workload_id, paid_id) = (plan.id(), workload.id(), paid.id());
+        let router = Router::new(ModelRegistry::new(vec![plan, workload, paid]));
+        for id in [plan_id, workload_id, paid_id] {
             router.health().record(
                 id,
                 crate::health::Observed::Failed {
@@ -3465,6 +3483,22 @@ mod tests {
                 now,
             );
         }
+        for id in [plan_id, workload_id] {
+            assert!(
+                matches!(
+                    router.health().admit(id, now),
+                    crate::health::Admission::Refused(why) if why.contains("its credential was refused")
+                ),
+                "one refusal is not said to be many failures"
+            );
+        }
+        assert!(matches!(
+            router.health().admit(
+                workload_id,
+                now.saturating_add(crate::health::RENEWED_CREDENTIAL_HOLD)
+            ),
+            crate::health::Admission::Admitted(HealthState::OpenCircuit)
+        ));
         let later = now.saturating_add(crate::health::PLAN_CREDENTIAL_HOLD);
         assert!(matches!(
             router.health().admit(plan_id, now),

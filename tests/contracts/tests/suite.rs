@@ -111,6 +111,31 @@ async fn every_adapter_against_a_capable_deployment_is_verified_for_everything()
     }
 }
 
+// How a deployment is authenticated is no part of what it can do: one whose
+// access comes from a token source passes every check one with a key does, and
+// is found to do the same.
+#[tokio::test]
+async fn a_deployment_with_no_key_is_found_as_one_with_a_key_is() {
+    let mut found = Vec::new();
+    for keyed in [true, false] {
+        let server = Server::start(Wire::Messages, Behaviour::Capable).await;
+        let adapter = if keyed {
+            probing(Wire::Messages, &server.url)
+        } else {
+            oath_contracts::messages_with_no_key(&server.url)
+        };
+        let report = probe::run(adapter.as_ref(), false).await.unwrap();
+        assert!(
+            report.checks.iter().all(|c| c.passed),
+            "keyed {keyed}: {:#?}",
+            report.checks
+        );
+        let checks: Vec<String> = report.checks.iter().map(|c| c.name.clone()).collect();
+        found.push((checks, report.findings));
+    }
+    assert_eq!(found[0], found[1]);
+}
+
 // A server that answers text alone is found without tools, a schema or a
 // reasoning setting, on every wire format, each recorded absent rather than
 // assumed; and it still answers text. Each tool check offers its tools, so a

@@ -99,7 +99,7 @@ use crate::contract::{
     CarriedReasoning, InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream,
     ProviderAdapter, ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
 };
-use crate::credential::{CredentialBinding, CredentialResolver};
+use crate::credential::{Access, CredentialBinding, CredentialResolver, Secret, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
@@ -377,7 +377,7 @@ pub struct AnthropicDeployment {
 /// through a log line about the adapter.
 pub struct AnthropicAdapter {
     deployment: AnthropicDeployment,
-    resolver: Arc<dyn CredentialResolver>,
+    access: Access,
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
     bounds: crate::sse::StreamBounds,
@@ -407,9 +407,28 @@ impl AnthropicAdapter {
         resolver: Arc<dyn CredentialResolver>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
+        Self::reached_by(deployment, Access::Key(resolver), transport)
+    }
+
+    /// An adapter for `deployment` with no key: `tokens` gives the access each
+    /// call sends, as a bearer, and is told when the API refuses it.
+    #[must_use]
+    pub fn on_tokens(
+        deployment: AnthropicDeployment,
+        tokens: Arc<dyn TokenSource>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self::reached_by(deployment, Access::Tokens(tokens), transport)
+    }
+
+    fn reached_by(
+        deployment: AnthropicDeployment,
+        access: Access,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
         Self {
             deployment,
-            resolver,
+            access,
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
@@ -803,17 +822,30 @@ impl AnthropicAdapter {
         })
     }
 
-    /// The headers of a call, under [`THINKING_BINDING_BETA`] where it
-    /// carries thinking.
-    fn headers(&self, carrying: bool) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let secret = self
-            .deployment
-            .binding
-            .resolve(self.resolver.as_ref())
-            .map_err(|e| {
-                ProviderError::new(ErrorClass::Authentication, e.to_string()).not_sent()
-            })?;
-        let mut key = HeaderValue::from_str(secret.expose_to_send()).map_err(|_| {
+    /// The credential a call sends; a call without one is never sent.
+    async fn credential(&self) -> Result<Secret, ProviderError> {
+        self.access.credential(&self.deployment.binding).await
+    }
+
+    /// The headers of a call that sends `secret`, a key in the API's own
+    /// header and renewed access as a bearer, never both, under
+    /// [`THINKING_BINDING_BETA`] where it carries thinking.
+    fn headers(
+        &self,
+        secret: &Secret,
+        carrying: bool,
+    ) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
+        let (name, value) = match &self.access {
+            Access::Key(_) => (
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_str(secret.expose_to_send()),
+            ),
+            Access::Tokens(_) => (
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send())),
+            ),
+        };
+        let mut value = value.map_err(|_| {
             ProviderError::new(
                 ErrorClass::Authentication,
                 format!(
@@ -825,9 +857,9 @@ impl AnthropicAdapter {
         })?;
         // Kept out of any debug rendering of the request, and out of HPACK's
         // dynamic table on HTTP/2.
-        key.set_sensitive(true);
+        value.set_sensitive(true);
         let mut headers = vec![
-            (HeaderName::from_static("x-api-key"), key),
+            (name, value),
             (
                 HeaderName::from_static("anthropic-version"),
                 HeaderValue::from_static(API_VERSION),
@@ -892,22 +924,39 @@ impl AnthropicAdapter {
         } = rendering;
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
-        let headers = self.headers(carrying)?;
-        let body = serde_json::to_vec(&rendered).map_err(|e| {
+        let mut secret = self.credential().await?;
+        let mut body = serde_json::to_vec(&rendered).map_err(|e| {
             ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
         })?;
         let sent = Sent::of(&rendered, body.len());
-        let response = self
-            .transport
-            .post(
-                &self.deployment.endpoint,
-                headers,
-                body,
-                self.deployment.timeout,
-                reach(Reach::Anywhere, request),
-            )
-            .await
-            .map_err(transport_error)?;
+        // Sent once more, with other access, where the API refuses the first's.
+        let mut spare = self.access.renews().then(|| body.clone());
+        let response = loop {
+            let response = self
+                .transport
+                .post(
+                    &self.deployment.endpoint,
+                    self.headers(&secret, carrying)?,
+                    std::mem::take(&mut body),
+                    self.deployment.timeout,
+                    reach(Reach::Anywhere, request),
+                )
+                .await
+                .map_err(transport_error)?;
+            let other = self
+                .access
+                .instead_of(
+                    &self.deployment.binding,
+                    &secret,
+                    response.status,
+                    spare.is_some(),
+                )
+                .await?;
+            let (Some(other), Some(again)) = (other, spare.take()) else {
+                break response;
+            };
+            (secret, body) = (other, again);
+        };
         reached_through(
             &response,
             normalize(
@@ -935,22 +984,39 @@ impl AnthropicAdapter {
             ..
         } = rendering;
         rendered["stream"] = Value::Bool(true);
-        let headers = self.headers(carrying)?;
-        let body = serde_json::to_vec(&rendered).map_err(|e| {
+        let mut secret = self.credential().await?;
+        let mut body = serde_json::to_vec(&rendered).map_err(|e| {
             ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
         })?;
         let sent = Sent::of(&rendered, body.len());
-        let mut response = self
-            .transport
-            .post_streaming(
-                &self.deployment.endpoint,
-                headers,
-                body,
-                self.deployment.timeout,
-                reach(Reach::Anywhere, &request),
-            )
-            .await
-            .map_err(transport_error)?;
+        // As `post`'s: once more, with other access.
+        let mut spare = self.access.renews().then(|| body.clone());
+        let mut response = loop {
+            let response = self
+                .transport
+                .post_streaming(
+                    &self.deployment.endpoint,
+                    self.headers(&secret, carrying)?,
+                    std::mem::take(&mut body),
+                    self.deployment.timeout,
+                    reach(Reach::Anywhere, &request),
+                )
+                .await
+                .map_err(transport_error)?;
+            let other = self
+                .access
+                .instead_of(
+                    &self.deployment.binding,
+                    &secret,
+                    response.status,
+                    spare.is_some(),
+                )
+                .await?;
+            let (Some(other), Some(again)) = (other, spare.take()) else {
+                break response;
+            };
+            (secret, body) = (other, again);
+        };
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("request-id").map(str::to_owned);
         if response.status != 200 {

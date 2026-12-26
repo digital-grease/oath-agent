@@ -17,12 +17,16 @@
 pub use oath_core::inference::CredentialSource;
 pub use oath_core::secret::{CredentialError, CredentialResolver, Secret};
 
+use std::sync::Arc;
+
 use oath_core::ids::CredentialBindingId;
+
+use crate::error::{ErrorClass, ProviderError};
 
 /// What kind of credential a binding names.
 ///
-/// The kinds an adapter uses: a static key, or a plan's signed-in account, whose
-/// access a [`TokenSource`] gives.
+/// The kinds an adapter uses: a static key, or access that is renewed as it
+/// is used, a plan's or a cloud identity's, which a [`TokenSource`] gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CredentialKind {
@@ -31,13 +35,17 @@ pub enum CredentialKind {
     /// A plan a signed-in account holds, its access renewed by a
     /// [`TokenSource`].
     Subscription,
+    /// Access got from an identity something else vouches for, with no key
+    /// kept, got again by a [`TokenSource`] as it runs out.
+    CloudIdentity,
 }
 
-/// Why a plan's access could not be had.
+/// Why access could not be had.
 #[derive(Debug, thiserror::Error)]
 pub enum TokenError {
-    /// The account is signed out, its session has ended, or its plan's use
-    /// is off: the person signs in again. Never retried by the host.
+    /// The account is signed out, its session has ended, its plan's use is
+    /// off, or a cloud identity was refused or could not be read: a person
+    /// puts it right. Never retried by the host.
     #[error("{0}")]
     SignedOut(String),
     /// Access could not be had now, the issuer being unreachable: the call
@@ -46,11 +54,11 @@ pub enum TokenError {
     Unavailable(String),
 }
 
-/// A signed-in account's current access, renewed as it is used, by the host
-/// and never the agent loop.
+/// Current access, a signed-in account's or a cloud identity's, renewed as it
+/// is used, by the host and never the agent loop.
 #[async_trait::async_trait]
 pub trait TokenSource: Send + Sync + std::fmt::Debug {
-    /// The account's name.
+    /// The account's name, or the binding's whose access it is.
     fn account(&self) -> &str;
 
     /// A current access token, renewed first when it is about to expire.
@@ -128,6 +136,71 @@ impl CredentialBinding {
 
 /// The keyring service every binding's entry is stored under.
 pub const KEYRING_SERVICE: &str = "oath";
+
+/// How an adapter gets the credential each call sends.
+#[derive(Clone)]
+pub(crate) enum Access {
+    /// A key, read by the host's resolver at each call.
+    Key(Arc<dyn CredentialResolver>),
+    /// Access renewed as it is used, asked for at each call.
+    Tokens(Arc<dyn TokenSource>),
+}
+
+impl Access {
+    /// The credential a call on `binding` sends. A call without one is never
+    /// sent, and its failure says so.
+    pub(crate) async fn credential(
+        &self,
+        binding: &CredentialBinding,
+    ) -> Result<Secret, ProviderError> {
+        match self {
+            Self::Key(resolver) => binding
+                .resolve(resolver.as_ref())
+                .map_err(|e| ProviderError::new(ErrorClass::Authentication, e.to_string())),
+            Self::Tokens(tokens) => tokens.access().await.map_err(|e| match e {
+                // A person puts it right; never retried into.
+                TokenError::SignedOut(why) => ProviderError::new(ErrorClass::Authentication, why),
+                // The issuer could not renew it now: as an outage.
+                TokenError::Unavailable(why) => ProviderError::new(ErrorClass::Network, why),
+            }),
+        }
+        .map_err(ProviderError::not_sent)
+    }
+
+    /// Whether what a call sends is renewed, so a call the API refuses for it
+    /// may be sent again with other.
+    pub(crate) const fn renews(&self) -> bool {
+        matches!(self, Self::Tokens(_))
+    }
+
+    /// What to send a call `again` with, where the API answered `status` to
+    /// one that sent `sent`: other access, where it refused that as a
+    /// credential and it can be renewed. A `401` read nothing of the call and
+    /// billed nothing, so sending it again repeats no work. What it refused is
+    /// told to its source either way, so no later call sends it.
+    ///
+    /// # Errors
+    ///
+    /// Why no other access could be had, which says more than the API's
+    /// refusal does.
+    pub(crate) async fn instead_of(
+        &self,
+        binding: &CredentialBinding,
+        sent: &Secret,
+        status: u16,
+        again: bool,
+    ) -> Result<Option<Secret>, ProviderError> {
+        let (Self::Tokens(tokens), 401) = (self, status) else {
+            return Ok(None);
+        };
+        tokens.refused(sent).await;
+        if !again {
+            return Ok(None);
+        }
+        let other = self.credential(binding).await?;
+        Ok((other.expose_to_send() != sent.expose_to_send()).then_some(other))
+    }
+}
 
 #[cfg(test)]
 mod tests {

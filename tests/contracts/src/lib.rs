@@ -1669,6 +1669,36 @@ pub fn adapter(
     }
 }
 
+/// The Messages API's adapter at `url` with every capability open and no key:
+/// its access from a token source, sent as a bearer.
+///
+/// # Panics
+///
+/// If the transport cannot be built.
+#[must_use]
+pub fn messages_with_no_key(url: &str) -> Arc<dyn ProviderAdapter> {
+    Arc::new(AnthropicAdapter::on_tokens(
+        AnthropicDeployment {
+            model: "contract-model".into(),
+            endpoint: url.into(),
+            constraints: oath_inference::probe::probing_constraints(
+                &declared(),
+                ProviderKind::Anthropic,
+            ),
+            binding: CredentialBinding {
+                id: CredentialBindingId::generate(),
+                name: "contract-workload".into(),
+                kind: oath_inference::credential::CredentialKind::CloudIdentity,
+                provider: "anthropic".into(),
+                sources: Vec::new(),
+            },
+            timeout: Duration::from_secs(10),
+        },
+        Arc::new(FixedPlan),
+        Arc::new(HyperTransport::new().expect("build the transport")),
+    ))
+}
+
 /// The adapter for `wire` at `url` with every capability open and its
 /// streams held to `bounds`, small enough that a test waits out no real
 /// minute.

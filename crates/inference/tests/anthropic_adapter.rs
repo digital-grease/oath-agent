@@ -23,7 +23,8 @@ use oath_inference::contract::{
     ReasoningState, ReasoningUnkept, StreamEvent, ToolDescriptor,
 };
 use oath_inference::credential::{
-    CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
+    CredentialBinding, CredentialError, CredentialKind, CredentialResolver, CredentialSource,
+    Secret, TokenError, TokenSource,
 };
 use oath_inference::error::{Billed, ErrorClass};
 use oath_inference::http::HyperTransport;
@@ -669,6 +670,231 @@ async fn the_key_appears_in_no_error_and_no_debug_rendering() {
     let error = adapter.invoke(request()).await.unwrap_err();
     assert!(!format!("{error:?} {error}").contains(KEY));
     assert!(!format!("{adapter:?}").contains(KEY));
+}
+
+// ── Access that is renewed, in place of a key ─────────────────────────────
+
+const ACCESS: &str = "sk-ant-oat01-access";
+
+/// A token source that gives each of `gives` until the API refuses it, the
+/// last for good, or fails, and keeps what it was told the API refused.
+#[derive(Debug)]
+struct Tokens {
+    gives: Vec<&'static str>,
+    fails: Option<fn() -> TokenError>,
+    refused: std::sync::Mutex<Vec<String>>,
+}
+
+impl Tokens {
+    fn giving(gives: &[&'static str]) -> Arc<Self> {
+        Arc::new(Self {
+            gives: gives.to_vec(),
+            fails: None,
+            refused: std::sync::Mutex::default(),
+        })
+    }
+
+    fn failing(gives: &[&'static str], fails: fn() -> TokenError) -> Arc<Self> {
+        Arc::new(Self {
+            gives: gives.to_vec(),
+            fails: Some(fails),
+            refused: std::sync::Mutex::default(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl TokenSource for Tokens {
+    fn account(&self) -> &str {
+        "workload"
+    }
+
+    async fn access(&self) -> Result<Secret, TokenError> {
+        let refused = self.refused.lock().unwrap().len();
+        match (self.gives.get(refused), self.fails) {
+            (Some(access), _) => Ok(Secret::new((*access).to_owned())),
+            (None, Some(fail)) => Err(fail()),
+            (None, None) => Ok(Secret::new((*self.gives.last().unwrap()).to_owned())),
+        }
+    }
+
+    async fn refused(&self, access: &Secret) {
+        self.refused
+            .lock()
+            .unwrap()
+            .push(access.expose_to_send().to_owned());
+    }
+}
+
+fn on_tokens(url: &str, tokens: &Arc<Tokens>) -> AnthropicAdapter {
+    AnthropicAdapter::on_tokens(
+        AnthropicDeployment {
+            model: "claude-test-model".into(),
+            endpoint: url.into(),
+            constraints: constraints(true),
+            binding: CredentialBinding {
+                id: CredentialBindingId::generate(),
+                name: "workload".into(),
+                kind: CredentialKind::CloudIdentity,
+                provider: "anthropic".into(),
+                sources: Vec::new(),
+            },
+            timeout: Duration::from_secs(10),
+        },
+        Arc::clone(tokens) as Arc<dyn TokenSource>,
+        Arc::new(HyperTransport::new().unwrap()),
+    )
+}
+
+// Renewed access goes as a bearer and never in a key's header, and a key in
+// its own header and never as a bearer, so a call carries one credential.
+#[tokio::test]
+async fn renewed_access_is_sent_as_a_bearer_and_never_as_a_key() {
+    let server = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
+    let tokens = Tokens::giving(&[ACCESS]);
+    let adapter = on_tokens(&server.url, &tokens);
+    adapter.invoke(request()).await.unwrap();
+    adapter_at(&server.url, Some(KEY))
+        .invoke(request())
+        .await
+        .unwrap();
+    let sent = server.requests();
+    assert_eq!(sent[0].headers["authorization"], format!("Bearer {ACCESS}"));
+    assert!(!sent[0].headers.contains_key("x-api-key"));
+    assert_eq!(sent[0].headers["anthropic-version"], "2023-06-01");
+    assert_eq!(sent[1].headers["x-api-key"], KEY);
+    assert!(!sent[1].headers.contains_key("authorization"));
+    assert!(!sent[0].body.to_string().contains(ACCESS));
+    assert!(!format!("{adapter:?}").contains(ACCESS));
+}
+
+// The API's refusal of access as a credential is told to what gave it, once,
+// whether the call streamed or not, so the next call sends another; any other
+// failure says nothing of the access.
+#[tokio::test]
+async fn access_the_api_refuses_is_told_to_its_source_and_nothing_else_is() {
+    for (status, kind, told) in [
+        (401, "authentication_error", true),
+        (403, "permission_error", false),
+        (429, "rate_limit_error", false),
+        (500, "api_error", false),
+    ] {
+        for streamed in [false, true] {
+            let server = Server::start(Reply::error(status, kind, "no")).await;
+            let tokens = Tokens::giving(&[ACCESS]);
+            let adapter = on_tokens(&server.url, &tokens);
+            let error = if streamed {
+                adapter.stream(request()).await.err().unwrap()
+            } else {
+                adapter.invoke(request()).await.unwrap_err()
+            };
+            assert!(!format!("{error:?} {error}").contains(ACCESS));
+            let refused = tokens.refused.lock().unwrap();
+            let expected: &[&str] = if told { &[ACCESS] } else { &[] };
+            assert_eq!(*refused, expected, "{status}, streamed {streamed}");
+            assert_eq!(server.requests().len(), 1, "nothing else to send it with");
+        }
+    }
+}
+
+/// The access a request was sent with.
+fn bearer(sent: &support::Received) -> &str {
+    sent.headers["authorization"]
+        .strip_prefix("Bearer ")
+        .unwrap()
+}
+
+// A call whose access the API refuses is sent once more with other access,
+// streamed or not, the same call: a `401` read nothing of it. Refused again it
+// fails, and is not sent a third time; and where no other can be had, why not
+// is what is told, with nothing billed.
+#[tokio::test]
+async fn a_call_whose_access_is_refused_is_sent_once_more_with_other() {
+    let refusal = || Reply::error(401, "authentication_error", "Authentication failed");
+    for streamed in [false, true] {
+        let answering = |refused: usize| async move {
+            let seen = std::sync::atomic::AtomicUsize::new(0);
+            support::Server::answering(
+                move |_| {
+                    if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < refused {
+                        refusal()
+                    } else {
+                        Reply::ok(answer(json!([]), "end_turn"))
+                    }
+                },
+                "/v1/messages",
+            )
+            .await
+        };
+        let call = |adapter: AnthropicAdapter| async move {
+            if streamed {
+                adapter.stream(request()).await.map(|_| ())
+            } else {
+                adapter.invoke(request()).await.map(|_| ())
+            }
+        };
+        let server = answering(1).await;
+        let tokens = Tokens::giving(&["one", "two", "three"]);
+        call(on_tokens(&server.url, &tokens)).await.unwrap();
+        let sent = server.requests();
+        assert_eq!(
+            sent.iter().map(bearer).collect::<Vec<_>>(),
+            ["one", "two"],
+            "streamed {streamed}"
+        );
+        assert_eq!(sent[0].body, sent[1].body);
+        assert_eq!(*tokens.refused.lock().unwrap(), ["one"]);
+
+        let server = answering(9).await;
+        let tokens = Tokens::giving(&["one", "two", "three"]);
+        let error = call(on_tokens(&server.url, &tokens)).await.unwrap_err();
+        assert_eq!(error.class, ErrorClass::Authentication);
+        assert_eq!(server.requests().len(), 2);
+        assert_eq!(*tokens.refused.lock().unwrap(), ["one", "two"]);
+
+        let server = answering(9).await;
+        let tokens = Tokens::failing(&["one"], || {
+            TokenError::SignedOut("its file must be given another".into())
+        });
+        let error = call(on_tokens(&server.url, &tokens)).await.unwrap_err();
+        assert!(error.message.contains("must be given another"), "{error}");
+        assert_eq!(server.requests().len(), 1);
+
+        // A key is one key: refused, it is not sent again.
+        let server = answering(1).await;
+        let error = call(adapter_at(&server.url, Some(KEY))).await.unwrap_err();
+        assert_eq!(error.class, ErrorClass::Authentication);
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+// Access that could not be had sends nothing and is billed nothing: one a
+// person must put right is an authentication failure, and one whose issuer
+// did not answer an outage, which is retried as one.
+#[tokio::test]
+async fn access_that_cannot_be_had_sends_nothing() {
+    let cases: [(fn() -> TokenError, ErrorClass); 2] = [
+        (
+            || TokenError::SignedOut("the identity token was refused".into()),
+            ErrorClass::Authentication,
+        ),
+        (
+            || TokenError::Unavailable("the token endpoint did not answer".into()),
+            ErrorClass::Network,
+        ),
+    ];
+    for (fails, class) in cases {
+        let server = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
+        let tokens = Tokens::failing(&[], fails);
+        let error = on_tokens(&server.url, &tokens)
+            .invoke(request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, class);
+        assert_eq!(error.billed, Billed::NotSent);
+        assert!(server.requests().is_empty());
+        assert!(tokens.refused.lock().unwrap().is_empty());
+    }
 }
 
 // ── What is made of the answer ────────────────────────────────────────────

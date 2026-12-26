@@ -90,7 +90,7 @@ use crate::contract::{
     InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
     ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
 };
-use crate::credential::{CredentialBinding, CredentialResolver, Secret, TokenError, TokenSource};
+use crate::credential::{Access, CredentialBinding, CredentialResolver, Secret, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
@@ -189,14 +189,6 @@ impl From<&Rendering> for Kept {
     }
 }
 
-/// How a call is paid for, and so what is sent with it.
-enum Access {
-    /// An API key, resolved at each call.
-    Key(Arc<dyn CredentialResolver>),
-    /// A person's ChatGPT plan, its access renewed by the host.
-    Plan(Arc<dyn TokenSource>),
-}
-
 /// One configured Responses deployment, as the operator declared it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenaiDeployment {
@@ -267,7 +259,7 @@ impl OpenaiAdapter {
     ) -> Self {
         Self {
             deployment,
-            access: Access::Plan(plan),
+            access: Access::Tokens(plan),
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
@@ -275,10 +267,11 @@ impl OpenaiAdapter {
         }
     }
 
-    /// Whether it is served on a person's plan.
+    /// Whether it is served on a person's plan, the one access OpenAI's
+    /// deployments have that is renewed.
     #[must_use]
     pub const fn on_a_plan(&self) -> bool {
-        matches!(self.access, Access::Plan(_))
+        matches!(self.access, Access::Tokens(_))
     }
 
     /// The same adapter, its streams held to `bounds` rather than
@@ -567,24 +560,7 @@ impl OpenaiAdapter {
     /// The bearer this call sends: the binding's key, or the plan's access.
     /// A call without one is never sent.
     async fn credential(&self) -> Result<Secret, ProviderError> {
-        self.bearer().await.map_err(ProviderError::not_sent)
-    }
-
-    /// [`Self::credential`]'s bearer, its failures not yet marked.
-    async fn bearer(&self) -> Result<Secret, ProviderError> {
-        Ok(match &self.access {
-            Access::Key(resolver) => self
-                .deployment
-                .binding
-                .resolve(resolver.as_ref())
-                .map_err(|e| ProviderError::new(ErrorClass::Authentication, e.to_string()))?,
-            Access::Plan(plan) => plan.access().await.map_err(|e| match e {
-                // The person signs in again; never retried into.
-                TokenError::SignedOut(why) => ProviderError::new(ErrorClass::Authentication, why),
-                // The issuer could not renew it now: as an outage.
-                TokenError::Unavailable(why) => ProviderError::new(ErrorClass::Network, why),
-            })?,
-        })
+        self.access.credential(&self.deployment.binding).await
     }
 
     fn headers_with(
@@ -1543,23 +1519,39 @@ impl OpenaiAdapter {
             mut body, names, ..
         } = rendering;
         body["stream"] = Value::Bool(true);
-        let secret = self.credential().await?;
-        let headers = self.headers_with(&secret)?;
+        let mut secret = self.credential().await?;
         let plan = self.on_a_plan();
-        let body = serde_json::to_vec(&body).map_err(|e| {
+        let mut body = serde_json::to_vec(&body).map_err(|e| {
             ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
         })?;
-        let mut response = self
-            .transport
-            .post_streaming(
-                &self.deployment.endpoint,
-                headers,
-                body,
-                self.deployment.timeout,
-                reach(Reach::Anywhere, &request),
-            )
-            .await
-            .map_err(transport_error)?;
+        // Sent once more, with other access, where the plan's is refused.
+        let mut spare = self.access.renews().then(|| body.clone());
+        let mut response = loop {
+            let response = self
+                .transport
+                .post_streaming(
+                    &self.deployment.endpoint,
+                    self.headers_with(&secret)?,
+                    std::mem::take(&mut body),
+                    self.deployment.timeout,
+                    reach(Reach::Anywhere, &request),
+                )
+                .await
+                .map_err(transport_error)?;
+            let other = self
+                .access
+                .instead_of(
+                    &self.deployment.binding,
+                    &secret,
+                    response.status,
+                    spare.is_some(),
+                )
+                .await?;
+            let (Some(other), Some(again)) = (other, spare.take()) else {
+                break response;
+            };
+            (secret, body) = (other, again);
+        };
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("x-request-id").map(str::to_owned);
         if response.status != 200 {
@@ -1569,12 +1561,7 @@ impl OpenaiAdapter {
                 .collect()
                 .await
                 .map_err(|e| transport_error(e).reported())?;
-            let error = error_from(&whole, request_id).with_reached(reached);
-            // A plan's access refused: the next call renews it first.
-            if let (Access::Plan(plan), ErrorClass::Authentication) = (&self.access, error.class) {
-                plan.refused(&secret).await;
-            }
-            return Err(error);
+            return Err(error_from(&whole, request_id).with_reached(reached));
         }
         drop(secret);
         if !crate::sse::is_event_stream(&mut response).await {

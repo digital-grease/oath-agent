@@ -67,7 +67,7 @@ editor.
 
 | Class | Next step |
 | --- | --- |
-| `AUTHENTICATION` | check the key: `oath model key status` |
+| `AUTHENTICATION` | check the credential: `oath model key status` |
 | `AUTHORIZATION` | the account cannot use this model or has no credit |
 | `NOT_FOUND` | the provider does not serve the model at that host: `oath model discover <deployment>` |
 | `NETWORK` | is the server running? `oath model probe <deployment>` |

@@ -366,13 +366,13 @@ async fn each_provider_failure_names_its_deployment_host_class_and_next_step() {
             stub(401, error("invalid api key")).await.0,
             RetryReason::Authentication,
             "invalid api key",
-            "check the key: `oath model key status`",
+            "check the credential: `oath model key status`",
         ),
         (
             stub(401, json!({})).await.0,
             RetryReason::Authentication,
             "a proxy between here and the endpoint may be removing the credential",
-            "check the key: `oath model key status`",
+            "check the credential: `oath model key status`",
         ),
         (
             stub(402, error("payment required")).await.0,

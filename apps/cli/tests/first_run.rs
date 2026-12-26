@@ -818,7 +818,7 @@ fn a_refused_key_leaves_the_files_and_says_the_next_step() {
     );
     assert!(text.contains("AUTHENTICATION"), "{text}");
     assert!(
-        text.contains("check the key: `oath model key status`"),
+        text.contains("check the credential: `oath model key status`"),
         "{text}"
     );
     assert!(

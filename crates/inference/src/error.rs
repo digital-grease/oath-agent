@@ -218,7 +218,7 @@ pub fn next_step(class: ErrorClass, deployment: &str, model: &str, host: Option<
             "the provider is busy: try again shortly, or add a deployment to fall back to"
                 .to_owned()
         }
-        ErrorClass::Authentication => "check the key: `oath model key status`".to_owned(),
+        ErrorClass::Authentication => "check the credential: `oath model key status`".to_owned(),
         ErrorClass::Authorization => {
             "the account cannot use this model or has no credit".to_owned()
         }
@@ -762,7 +762,7 @@ mod tests {
         );
         assert_eq!(
             next_step(ErrorClass::Authentication, "box", "m", None),
-            "check the key: `oath model key status`"
+            "check the credential: `oath model key status`"
         );
         assert_eq!(
             next_step(ErrorClass::NotFound, "box", "qwen3", Some("127.0.0.1")),
