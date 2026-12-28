@@ -131,6 +131,7 @@ fn samples() -> Vec<DomainEvent> {
             verification_id: oath_core::ids::ChangeSetVerificationId::generate(),
             changeset_id: oath_core::ids::ChangeSetId::generate(),
             verifier_agent_id: oath_core::ids::AgentId::generate(),
+            program_task_id: None,
             result_id: oath_core::ids::AgentResultId::generate(),
             verdict: oath_core::workspace::Verdict::Fail,
             target_revision: "blake3:00".into(),

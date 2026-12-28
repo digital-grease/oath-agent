@@ -132,6 +132,7 @@
 
 mod accounts;
 mod acp;
+mod agents;
 mod backup;
 mod closed_output;
 mod configuration;
@@ -165,6 +166,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+use agents::AgentCommand;
 use oath_core::ids::{CredentialBindingId, SessionId, TaskId};
 use oath_core::inference::{Modality, ModelConstraints, ReasoningIntensity};
 use oath_core::time::SystemClock;
@@ -406,8 +408,9 @@ enum Command {
     #[command(subcommand)]
     Context(ContextCommand),
 
-    /// Inspect a session's agents, and cancel a child.
-    #[command(subcommand)]
+    /// The workers a session's agents gave tasks to: its child agents, and the
+    /// agent programs run for it.
+    #[command(subcommand, visible_alias = "agents")]
     Agent(AgentCommand),
 
     /// Inspect, publish or reject the change sets a session's children made.
@@ -566,32 +569,6 @@ enum ChangesetCommand {
         /// Why, kept with the rejection.
         #[arg(long)]
         reason: Option<String>,
-
-        #[command(flatten)]
-        run: RunArgs,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-#[allow(clippy::large_enum_variant)]
-enum AgentCommand {
-    /// An agent's task, budget, what it has spent, and its result.
-    Show {
-        /// The session it works in.
-        session: SessionRef,
-        /// The agent.
-        agent: oath_core::ids::AgentId,
-    },
-    /// Cancel a child agent. The root ends with its session.
-    ///
-    /// A child waiting on an approval, or not yet run, ends now, and the
-    /// turn that waits on it can be resumed; through a daemon, one running
-    /// is asked to stop, and its parent resumes on its own.
-    Cancel {
-        /// The session it works in.
-        session: SessionRef,
-        /// The child.
-        agent: oath_core::ids::AgentId,
 
         #[command(flatten)]
         run: RunArgs,
@@ -3061,73 +3038,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
 
-        Command::Agent(AgentCommand::Show { session, agent }) => {
-            let request = Request::AgentInspect(oath_protocol::command::AgentInspectParams {
-                session_id: session.id(),
-                agent_id: *agent,
-            });
-            print_inspection(&inspect(cli, &remote, request)?, None);
-            Ok(())
-        }
-
-        Command::Agent(AgentCommand::Cancel {
-            session,
-            agent,
-            run,
-        }) => {
-            let (session_id, agent_id) = (session.id(), *agent);
-            let word = |value: &dyn erased_serialize::Word| value.word();
-            let (outcome, status) = match &remote {
-                Some(endpoint) => {
-                    match block_on_client(endpoint, |client| async move {
-                        client
-                            .call(Request::AgentCancel(
-                                oath_protocol::command::AgentCancelParams {
-                                    session_id,
-                                    agent_id,
-                                },
-                            ))
-                            .await
-                    })? {
-                        Response::AgentCancel(result) => {
-                            (word(&result.outcome), result.status.map(|s| word(&s)))
-                        }
-                        other => {
-                            return Err(CliError::UnexpectedResponse {
-                                method: other.method().as_str(),
-                            });
-                        }
-                    }
-                }
-                None => {
-                    refuse_if_a_daemon_is_serving(cli)?;
-                    let runtime = build_runtime(cli, run)?;
-                    match block_on(runtime.cancel_agent(
-                        oath_core::principal::LOCAL_USER,
-                        session_id,
-                        agent_id,
-                    ))? {
-                        oath_runtime::AgentCancellation::Cancelled(s) => {
-                            ("CANCELLED".to_owned(), Some(word(&s)))
-                        }
-                        oath_runtime::AgentCancellation::Cancelling => {
-                            ("CANCELLING".to_owned(), None)
-                        }
-                        oath_runtime::AgentCancellation::AlreadyEnded(s) => {
-                            ("ALREADY_ENDED".to_owned(), Some(word(&s)))
-                        }
-                    }
-                }
-            };
-            match status {
-                Some(status) => println!("{outcome}: agent {agent_id} ended {status}"),
-                None => println!("{outcome}: agent {agent_id} has been asked to stop"),
-            }
-            if outcome == "CANCELLED" && remote.is_none() {
-                println!("resume its parent with: oath session resume {session_id}");
-            }
-            Ok(())
-        }
+        Command::Agent(command) => agents::run(cli, &remote, command),
 
         Command::Context(command) => {
             let (target, why) = match command {
@@ -4007,6 +3918,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     print_agent_result(&summary);
                 }
             }
+            // And the tasks its agents gave agent programs, likewise.
+            for task in oath_runtime::inspect::program_tasks(&db, &events, session.id())
+                .map_err(CliError::Runtime)?
+            {
+                agents::print_task(&oath_daemon::snapshot::program_task_summary(&task));
+            }
             // Its last answer, marked where the provider cut it off at its
             // output limit.
             let last_answer = events
@@ -4578,6 +4495,9 @@ fn print_snapshot(snapshot: &oath_protocol::dto::SessionSnapshot) {
     for process in &snapshot.processes {
         print_process(process);
     }
+    for task in &snapshot.program_tasks {
+        agents::print_task(task);
+    }
     for unread in &snapshot.unread_results {
         println!("unread    agent {}", unread.agent_id);
         print_agent_result(unread);
@@ -4667,9 +4587,6 @@ fn references_of(command: &Command) -> reference::References<'_> {
             | ChangesetCommand::Publish { session, .. }
             | ChangesetCommand::Reject { session, .. },
         )
-        | Command::Agent(
-            AgentCommand::Show { session, .. } | AgentCommand::Cancel { session, .. },
-        )
         | Command::Context(
             ContextCommand::Show {
                 target: ContextTarget { session, .. },
@@ -4711,6 +4628,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
         | Command::Operation(OperationCommand::List { session, .. })
         | Command::Grant(GrantCommand::List { session })
         | Command::Events(EventArgs { session, .. }) => session.as_ref(),
+        Command::Agent(command) => command.session(),
         _ => None,
     };
     found.sessions.extend(session);
@@ -4723,6 +4641,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
         }
         Command::Grant(GrantCommand::Revoke { grant, .. }) => found.grants.push(grant),
         Command::Policy(PolicyCommand::Withdraw { rule, .. }) => found.rules.push(rule),
+        Command::Agent(command) => found.program_tasks.extend(command.task()),
         _ => {}
     }
     found
@@ -4886,7 +4805,13 @@ fn runtime_config(
         // the kernel offers the restriction.
         config = config
             .with_landlock_step(oath_runtime::LandlockStep::installed(executable.clone()))
-            .with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable));
+            .with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable.clone()));
+        // And what an agent program reaches this host's tools by. A platform
+        // that names no runtime directory runs no such program, since what one
+        // is started from holds a copy of its person's sign-in.
+        if let Some(programs) = oath_runtime::ProgramAgentsConfig::installed(executable) {
+            config = config.with_program_agents(programs);
+        }
     }
     config.granting(allow).map_err(CliError::Runtime)
 }

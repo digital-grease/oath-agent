@@ -308,8 +308,8 @@ pub(crate) fn record_verification(
     tx.execute(
         "INSERT INTO changeset_verifications
              (id, changeset_id, verifier_agent_id, result_id, verdict, target_revision,
-              created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+              created_at, program_task_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             &id,
             &changeset,
@@ -318,6 +318,7 @@ pub(crate) fn record_verification(
             enum_to_sql(&verification.verdict)?,
             verification.target_revision,
             verification.created_at.to_rfc3339(),
+            verification.program_task_id.map(|id| id.to_string()),
         ],
     )
     .map_err(|e| classify_insert_error("change-set verification", id.clone(), e))?;
@@ -353,6 +354,99 @@ pub(crate) fn record_verification(
     Ok(())
 }
 
+/// Whose work a change set is: what made it in a view of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Maker {
+    /// A child agent.
+    Child(Box<oath_core::agent::AgentInstance>),
+    /// An agent program, on a task it was given.
+    Program(Box<oath_core::program_agent::ProgramTask>),
+}
+
+impl Maker {
+    /// The child, where one made it.
+    #[must_use]
+    pub fn agent_id(&self) -> Option<AgentId> {
+        match self {
+            Self::Child(child) => Some(child.id),
+            Self::Program(_) => None,
+        }
+    }
+
+    /// The program's task, where a program made it.
+    #[must_use]
+    pub fn program_task_id(&self) -> Option<oath_core::ids::ProgramTaskId> {
+        match self {
+            Self::Child(_) => None,
+            Self::Program(task) => Some(task.id),
+        }
+    }
+
+    /// The task it was made for.
+    #[must_use]
+    pub fn task_id(&self) -> oath_core::ids::TaskId {
+        match self {
+            Self::Child(child) => child.task_id,
+            Self::Program(task) => task.task_id,
+        }
+    }
+
+    /// The agent that delegated that task.
+    #[must_use]
+    pub fn delegated_by(&self) -> Option<AgentId> {
+        match self {
+            Self::Child(child) => child.lineage.parent_agent_id,
+            Self::Program(task) => Some(task.requested_by_agent_id),
+        }
+    }
+
+    /// The session it was made in.
+    #[must_use]
+    pub fn session_id(&self) -> oath_core::ids::SessionId {
+        match self {
+            Self::Child(child) => child.session_id,
+            Self::Program(task) => task.session_id,
+        }
+    }
+
+    /// Whether its work is over.
+    #[must_use]
+    pub fn has_ended(&self) -> bool {
+        match self {
+            Self::Child(child) => child.status.is_terminal(),
+            Self::Program(task) => task.ended_at.is_some(),
+        }
+    }
+}
+
+/// Who made `changeset`: the program whose task its view was made for, the last
+/// of those that had worked in it by then, or the agent the view is; `None` for
+/// one whose view no agent of a delegation made.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn maker(
+    connection: &Connection,
+    changeset: &WorkspaceChangeSet,
+) -> StoreResult<Option<Maker>> {
+    let programs = super::program_task::in_view(connection, changeset.source_workspace_id)?;
+    if let Some(task) = programs
+        .into_iter()
+        .rfind(|task| task.created_at <= changeset.created_at)
+    {
+        return Ok(Some(Maker::Program(Box::new(task))));
+    }
+    let owner = super::workspace::get(connection, changeset.source_workspace_id)?
+        .and_then(|view| view.owner_agent_id);
+    Ok(match owner {
+        Some(owner) => super::agent::get_agent(connection, owner)?
+            .filter(|agent| agent.lineage.depth > 0)
+            .map(|agent| Maker::Child(Box::new(agent))),
+        None => None,
+    })
+}
+
 /// Every verdict on a change set, oldest first.
 ///
 /// # Errors
@@ -364,7 +458,7 @@ pub fn verifications(
 ) -> StoreResult<Vec<ChangeSetVerification>> {
     let mut statement = connection.prepare(
         "SELECT id, changeset_id, verifier_agent_id, result_id, verdict, target_revision,
-                created_at
+                created_at, program_task_id
          FROM changeset_verifications WHERE changeset_id = ?1
          ORDER BY created_at, rowid",
     )?;
@@ -387,6 +481,7 @@ pub fn verifications(
                 "verifier_agent_id",
                 &column::<String>(row, 2)?,
             )?,
+            program_task_id: opt_id_from_sql(VERIFICATIONS, "program_task_id", opt_text(row, 7)?)?,
             result_id: id_from_sql::<AgentResultId>(
                 VERIFICATIONS,
                 "result_id",

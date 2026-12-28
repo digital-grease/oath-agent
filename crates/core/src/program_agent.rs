@@ -126,6 +126,10 @@ pub struct ProgramAgentConfig {
     /// programs.
     #[serde(default)]
     pub own_rules: bool,
+    /// How many days an ended task's files and conversation are kept to be gone
+    /// on from. What it changed is recorded apart from both, and stays.
+    #[serde(default = "ProgramAgentConfig::default_keep_days")]
+    pub keep_days: u32,
     /// What its person says it is good for, shown to the delegating agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -143,6 +147,19 @@ impl ProgramAgentConfig {
     /// How many run at once where its configuration does not say.
     /// **Provisional**.
     pub const DEFAULT_RUNNING: u32 = 2;
+
+    /// How long an ended task may be gone on from where its configuration does
+    /// not say, in days. **Provisional**: a month, past which work someone
+    /// means to go on with has moved elsewhere.
+    pub const DEFAULT_KEEP_DAYS: u32 = 30;
+
+    /// The most days one may be configured to be kept. **Provisional**: a year;
+    /// each holds a copy of the project.
+    pub const MAX_KEEP_DAYS: u32 = 365;
+
+    const fn default_keep_days() -> u32 {
+        Self::DEFAULT_KEEP_DAYS
+    }
 
     /// The longest one task may be given, in minutes. **Provisional**: a
     /// day, past which a program waiting on its plan's quota is not working.
@@ -220,6 +237,9 @@ impl ProgramAgentConfig {
         if !(1..=Self::MAX_RUNNING).contains(&self.max_running) {
             return malformed("program_agent.max_running", "1 to 8 tasks run at once");
         }
+        if !(1..=Self::MAX_KEEP_DAYS).contains(&self.keep_days) {
+            return malformed("program_agent.keep_days", "1 to 365 days");
+        }
         if !(1..=Self::MAX_WALL_TIME_MINUTES).contains(&self.wall_time_minutes) {
             return malformed(
                 "program_agent.wall_time_minutes",
@@ -283,6 +303,107 @@ impl ProgramAgent {
     }
 }
 
+/// What one task may use: how long it may work, and, in the program's own
+/// numbers, how much of anything else. Only its time always has a limit, since
+/// any other nobody asked for would be a surprise. At any of them the program is
+/// told to finish, and its task is then paused with its work kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ProgramLimits {
+    /// How long it may work in all, in milliseconds, less what it waited for
+    /// answers.
+    pub wall_time_ms: u64,
+    /// Tokens, what its model read uncached and wrote together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// The share of a quota window of its plan's, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_percent: Option<u32>,
+    /// What it may spend past its plan, in the program's own credits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<u32>,
+}
+
+impl Default for ProgramLimits {
+    /// The time a task is given where nobody says, and no other limit.
+    fn default() -> Self {
+        Self {
+            wall_time_ms: ProgramAgentConfig::DEFAULT_WALL_TIME_MINUTES as u64 * 60_000,
+            tokens: None,
+            plan_percent: None,
+            credits: None,
+        }
+    }
+}
+
+impl ProgramLimits {
+    /// The tighter of each of `self`'s and `other`'s limits.
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Self {
+        fn least<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        Self {
+            wall_time_ms: self.wall_time_ms.min(other.wall_time_ms),
+            tokens: least(self.tokens, other.tokens),
+            plan_percent: least(self.plan_percent, other.plan_percent),
+            credits: least(self.credits, other.credits),
+        }
+    }
+
+    /// Refuse a limit that would stop everything or nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::Malformed`].
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let malformed = |field, reason| Err(DomainError::Malformed { field, reason });
+        if self.wall_time_ms == 0 || self.tokens == Some(0) || self.credits == Some(0) {
+            return malformed("program_limits", "a limit of nothing is no task at all");
+        }
+        if self
+            .plan_percent
+            .is_some_and(|percent| !(1..=100).contains(&percent))
+        {
+            return malformed(
+                "program_limits.plan_percent",
+                "1 to 100 percent of a window",
+            );
+        }
+        Ok(())
+    }
+
+    /// Which of these, its time apart, `used` has reached, said to a person or
+    /// an agent.
+    #[must_use]
+    pub fn reached(&self, used: &ProgramReport) -> Option<&'static str> {
+        let tokens = used
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(used.output_tokens.unwrap_or(0));
+        if self.tokens.is_some_and(|limit| tokens >= limit) {
+            return Some("the tokens it was given");
+        }
+        if self
+            .plan_percent
+            .is_some_and(|limit| used.plan_permille.unwrap_or(0) >= limit.saturating_mul(10))
+        {
+            return Some("the share of its plan it was given");
+        }
+        if self
+            .credits
+            .is_some_and(|limit| used.credits.unwrap_or(0) >= limit)
+        {
+            return Some("the credits it was given");
+        }
+        None
+    }
+}
+
 /// How a program's task ended, as this host recorded it. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -339,6 +460,8 @@ pub enum ProgramPauseReason {
     OutOfTime,
     /// It used the tokens, the credits or the share of the plan it was given.
     BudgetSpent,
+    /// Its session was paused.
+    SessionPaused,
 }
 
 impl ProgramPauseReason {
@@ -351,7 +474,17 @@ impl ProgramPauseReason {
             Self::PlanSpent,
             Self::OutOfTime,
             Self::BudgetSpent,
+            Self::SessionPaused,
         ]
+    }
+
+    /// Whether someone has to decide before it goes on, so that whoever waits
+    /// for the task is told of the pause rather than left waiting: more time
+    /// or budget, another model, or an end. A question is told by itself, and
+    /// the others end with what paused them.
+    #[must_use]
+    pub const fn wants_a_decision(self) -> bool {
+        matches!(self, Self::PlanSpent | Self::OutOfTime | Self::BudgetSpent)
     }
 }
 
@@ -366,6 +499,37 @@ pub struct ProgramPause {
     /// When what it waits for returns, where that is known: a plan's window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Timestamp>,
+    /// How it goes on, once someone said that it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes_on: Option<ProgramGoesOn>,
+}
+
+impl ProgramPause {
+    /// Whether whoever waits for its task goes on waiting: it is over by itself
+    /// or was said to be, rather than waiting for someone to decide.
+    #[must_use]
+    pub const fn is_passing(&self) -> bool {
+        !self.reason.wants_a_decision() || matches!(self.goes_on, Some(ProgramGoesOn::Now))
+    }
+}
+
+/// How a paused task goes on. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProgramGoesOn {
+    /// It is being taken up.
+    Now,
+    /// By itself, when what it waits for returns.
+    WhenItReturns,
+}
+
+impl ProgramGoesOn {
+    /// Every one, for exhaustive vocabulary checks.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Now, Self::WhenItReturns]
+    }
 }
 
 /// What kind of step a program took, by the protocol's own words for them.
@@ -468,6 +632,9 @@ pub struct ProgramReport {
     /// program told it before and after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_permille: Option<u32>,
+    /// What it spent past its plan, in its own credits, where it may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<u32>,
     /// How many actions it was refused.
     #[serde(default)]
     pub refused_actions: u32,
@@ -510,8 +677,9 @@ pub struct ProgramTask {
     /// The effort it uses, by the program's own word for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The view it works in, made for it and those that continue it; absent
-    /// until it starts.
+    /// The view it works in, made for it and those that continue it, and
+    /// recorded with the task, so that a host that stops before it starts
+    /// leaves no view nobody names; absent for one no view could be made for.
     pub workspace_id: Option<WorkspaceId>,
     /// Its process, or its last one's once it was taken up again.
     pub process_id: Option<ProcessId>,
@@ -523,7 +691,10 @@ pub struct ProgramTask {
     /// waited for answers: what its wall time is held against.
     #[serde(default)]
     pub worked_ms: u64,
-    /// The version the program said it was when it last started.
+    /// What it may use, as last set.
+    #[serde(default)]
+    pub limits: ProgramLimits,
+    /// The version the program said it was when its conversation last opened.
     pub program_version: Option<String>,
     /// The program's identity for its conversation, once open: what takes it
     /// up again.
@@ -578,6 +749,7 @@ impl ProgramTask {
     /// Returns [`DomainError::Malformed`].
     pub fn validate(&self) -> Result<(), DomainError> {
         let malformed = |field, reason| Err(DomainError::Malformed { field, reason });
+        self.limits.validate()?;
         for (field, named) in [
             ("program_task.program_version", &self.program_version),
             ("program_task.conversation_id", &self.conversation_id),
@@ -621,6 +793,15 @@ impl ProgramTask {
             return malformed(
                 "program_task.pause",
                 "only a started, unended task with a conversation to take up is paused",
+            );
+        }
+        if self
+            .pause
+            .is_some_and(|p| p.goes_on == Some(ProgramGoesOn::WhenItReturns) && p.until.is_none())
+        {
+            return malformed(
+                "program_task.pause",
+                "a pause that ends by itself says when",
             );
         }
         if self.process_id.is_some() && self.workspace_id.is_none() {
@@ -680,6 +861,7 @@ mod tests {
             network: Vec::new(),
             commands: true,
             max_running: ProgramAgentConfig::DEFAULT_RUNNING,
+            keep_days: ProgramAgentConfig::DEFAULT_KEEP_DAYS,
             wall_time_minutes: ProgramAgentConfig::DEFAULT_WALL_TIME_MINUTES,
             pay_past_plan: false,
             credits: None,
@@ -706,6 +888,7 @@ mod tests {
             process_id: None,
             runs: 0,
             worked_ms: 0,
+            limits: ProgramLimits::default(),
             program_version: None,
             conversation_id: None,
             pause: None,
@@ -829,6 +1012,7 @@ mod tests {
             reason: ProgramPauseReason::HostStopped,
             at: Timestamp::from_unix_nanos(3_000_000).unwrap(),
             until: None,
+            goes_on: None,
         });
         task
     }
@@ -896,6 +1080,102 @@ mod tests {
             let mut config = config();
             config.plan_share = Some(share);
             assert_eq!(config.validate().is_ok(), allowed, "{share}%");
+        }
+    }
+
+    #[test]
+    fn a_task_is_stopped_by_what_it_was_limited_to_and_by_nothing_else() {
+        let used = ProgramReport {
+            input_tokens: Some(9_000),
+            cached_tokens: Some(500_000),
+            output_tokens: Some(1_000),
+            plan_permille: Some(31),
+            credits: Some(4),
+            refused_actions: 0,
+        };
+        assert_eq!(ProgramLimits::default().reached(&used), None);
+        for (limits, reached) in [
+            (
+                ProgramLimits {
+                    tokens: Some(10_000),
+                    ..ProgramLimits::default()
+                },
+                true,
+            ),
+            (
+                ProgramLimits {
+                    tokens: Some(10_001),
+                    ..ProgramLimits::default()
+                },
+                false,
+            ),
+            (
+                ProgramLimits {
+                    plan_percent: Some(3),
+                    ..ProgramLimits::default()
+                },
+                true,
+            ),
+            (
+                ProgramLimits {
+                    plan_percent: Some(4),
+                    ..ProgramLimits::default()
+                },
+                false,
+            ),
+            (
+                ProgramLimits {
+                    credits: Some(4),
+                    ..ProgramLimits::default()
+                },
+                true,
+            ),
+            (
+                ProgramLimits {
+                    credits: Some(5),
+                    ..ProgramLimits::default()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(limits.reached(&used).is_some(), reached, "{limits:?}");
+        }
+        let limits = |wall_time_ms, tokens, plan_percent, credits| ProgramLimits {
+            wall_time_ms,
+            tokens,
+            plan_percent,
+            credits,
+        };
+        let theirs = limits(1_000, None, Some(20), Some(50));
+        let asked = limits(5_000, Some(7), Some(40), None);
+        assert_eq!(
+            asked.intersect(theirs),
+            limits(1_000, Some(7), Some(20), Some(50)),
+            "what an agent asks for never loosens what its person set"
+        );
+        for refused in [
+            ProgramLimits {
+                wall_time_ms: 0,
+                ..ProgramLimits::default()
+            },
+            ProgramLimits {
+                tokens: Some(0),
+                ..ProgramLimits::default()
+            },
+            ProgramLimits {
+                credits: Some(0),
+                ..ProgramLimits::default()
+            },
+            ProgramLimits {
+                plan_percent: Some(0),
+                ..ProgramLimits::default()
+            },
+            ProgramLimits {
+                plan_percent: Some(101),
+                ..ProgramLimits::default()
+            },
+        ] {
+            assert!(refused.validate().is_err(), "{refused:?}");
         }
     }
 

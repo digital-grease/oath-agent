@@ -4,7 +4,8 @@
 //!
 //! A command that runs or changes a session's work ([`Reach::Daemon`]: every
 //! `oath session` command that is not a read, `oath approval resolve`,
-//! `oath grant revoke`, `oath operation resolve`, `oath agent cancel`, `oath
+//! `oath grant revoke`, `oath operation resolve`, `oath agent cancel`, `tell` and
+//! `resume`, `oath
 //! changeset publish` and `reject`, `oath python restart` and `oath
 //! extension login`) goes through the daemon at the default socket, or at
 //! `--socket`, whenever one serves, with no flag; one that finds none
@@ -63,9 +64,8 @@ use oath_protocol::transport::Endpoint;
 use tokio::io::AsyncReadExt as _;
 
 use crate::{
-    AgentCommand, ChangesetCommand, Cli, CliError, Command, DaemonCommand, EmbeddingArgs,
-    ExtensionCommand, GrantCommand, MemoryCommand, OperationCommand, PythonCommand, RunArgs,
-    SessionCommand,
+    ChangesetCommand, Cli, CliError, Command, DaemonCommand, EmbeddingArgs, ExtensionCommand,
+    GrantCommand, MemoryCommand, OperationCommand, PythonCommand, RunArgs, SessionCommand,
 };
 
 /// How long a started daemon has to begin serving, and a stopped one to
@@ -122,10 +122,10 @@ pub(crate) const fn reach_of(command: &Command) -> Reach {
             answer: Some(_), ..
         })
         | Command::Operation(OperationCommand::Resolve { .. })
-        | Command::Agent(AgentCommand::Cancel { .. })
         | Command::Changeset(ChangesetCommand::Publish { .. } | ChangesetCommand::Reject { .. })
         | Command::Python(PythonCommand::Restart { .. })
         | Command::Extension(ExtensionCommand::Login { .. }) => Reach::Daemon,
+        Command::Agent(command) if !command.reads() => Reach::Daemon,
         Command::Approval(_)
         | Command::Policy(_)
         | Command::Workspace(_)
@@ -175,10 +175,10 @@ fn host_flags(command: &Command) -> (Option<&RunArgs>, Option<&EmbeddingArgs>) {
         )
         | Command::Python(PythonCommand::Restart { run, .. })
         | Command::Memory(MemoryCommand::Consolidate { run, .. })
-        | Command::Agent(AgentCommand::Cancel { run, .. })
         | Command::Changeset(
             ChangesetCommand::Publish { run, .. } | ChangesetCommand::Reject { run, .. },
         ) => Some(run),
+        Command::Agent(command) => command.run(),
         _ => None,
     };
     let embedding = match command {

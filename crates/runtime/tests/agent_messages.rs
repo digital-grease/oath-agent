@@ -501,6 +501,7 @@ fn request(to: AgentId, kind: MessageType) -> MessageRequest {
     MessageRequest {
         to: Some(to),
         to_remote_task: None,
+        to_program_task: None,
         kind,
         body: "add is in src/lib.rs".to_owned(),
         references: Vec::new(),

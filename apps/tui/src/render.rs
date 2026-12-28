@@ -277,6 +277,12 @@ pub trait Renderer: Send {
                 held.digest,
             ));
         }
+        // The tasks its agent gave agent programs, each under its own name.
+        for task in &snapshot.program_tasks {
+            for line in oath_protocol::program_words::lines(task, TELL) {
+                self.line(&line);
+            }
+        }
         for process in &snapshot.processes {
             self.line(&format!(
                 "process   {} started by {} at {}",
@@ -409,6 +415,9 @@ pub fn describe(frame: &EventFrame) -> String {
     words(frame).unwrap_or_else(|| format!("  {}", frame.event))
 }
 
+/// What a person speaks to an agent program with, in either shell.
+pub(crate) const TELL: &str = ":tell";
+
 /// How one frame reads in words, or `None` for one no words describe: a
 /// person's transcript shows no raw dotted event name, which `:verbose`
 /// shows. A call that failed is said as failed, with its class, so a retried
@@ -416,6 +425,11 @@ pub fn describe(frame: &EventFrame) -> String {
 /// a call that answered is said by its answer.
 #[must_use]
 pub fn words(frame: &EventFrame) -> Option<String> {
+    if frame.event.as_str().starts_with("program_task.") {
+        return oath_protocol::program_words::words(frame, TELL);
+    }
+    // A command a program had run, and what came of it, is under its name.
+    let whose = oath_protocol::program_words::whose(frame);
     match frame.event.as_str() {
         "session.user_message.received" => {
             let said = text_of(frame, "content").map(|text| format!("> {text}"));
@@ -462,7 +476,7 @@ pub fn words(frame: &EventFrame) -> Option<String> {
         // its first changed line, so the full-screen client opens it there.
         "tool.call.requested" => calls::call_summary(frame).map(|said| format!("  {said}")),
         "operation.completed" => Some(format!(
-            "  ok{}",
+            "  {whose}ok{}",
             text_of(frame, "observation").map_or_else(String::new, |seen| format!(": {seen}"))
         )),
         // The status, not the event name. Keep an ambiguous outcome from
@@ -481,9 +495,9 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                 .and_then(|value| value.as_str())
                 .map_or_else(String::new, |why| format!(": {why}"));
             Some(match status {
-                "UNKNOWN" => format!("  outcome unknown{detail}"),
-                "CANCELLED" => format!("  cancelled{detail}"),
-                _ => format!("  failed{detail}"),
+                "UNKNOWN" => format!("  {whose}outcome unknown{detail}"),
+                "CANCELLED" => format!("  {whose}cancelled{detail}"),
+                _ => format!("  {whose}failed{detail}"),
             })
         }
         // The design endings name themselves: the name is the status, and the
@@ -1430,6 +1444,7 @@ mod tests {
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
+            program_tasks: Vec::new(),
             changesets: Vec::new(),
             route: None,
             route_pin: None,
@@ -1714,6 +1729,7 @@ mod tests {
             }],
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
+            program_tasks: Vec::new(),
             changesets: Vec::new(),
             route: None,
             route_pin: None,
@@ -2412,6 +2428,7 @@ mod tests {
             pending_approvals: pending,
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
+            program_tasks: Vec::new(),
             changesets: Vec::new(),
             route: None,
             route_pin: None,

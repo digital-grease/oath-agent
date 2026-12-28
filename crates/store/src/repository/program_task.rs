@@ -1,8 +1,8 @@
 //! The program-task store.
 //!
 //! Owns `program_tasks`: each task given to a program agent, recorded before
-//! anything starts. Its view arrives with its start and never changes after;
-//! its process is replaced each time it is taken up again. An ended one changes
+//! anything starts, with the view made for it, which never changes after; its
+//! process is replaced each time it is taken up again. An ended one changes
 //! no more.
 //!
 //! Each change reads the record, applies the change and checks the whole
@@ -13,7 +13,9 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use oath_core::Timestamp;
 use oath_core::ids::{ExtensionId, OperationId, ProcessId, ProgramTaskId, SessionId, TaskId};
-use oath_core::program_agent::{ProgramPause, ProgramReport, ProgramTask, ProgramTaskEnding};
+use oath_core::program_agent::{
+    ProgramGoesOn, ProgramPause, ProgramReport, ProgramTask, ProgramTaskEnding,
+};
 
 use super::{
     classify_insert_error, column, enum_from_sql, enum_to_sql, id_from_sql, json_from_sql,
@@ -27,7 +29,7 @@ const ENTITY: &str = "program task";
 const COLUMNS: &str = "id, integration_id, task_id, operation_id, requested_by_agent_id, \
                        session_id, role, workspace_id, process_id, program_version, report, \
                        ending, created_at, started_at, ended_at, continues, model, effort, runs, \
-                       worked_ms, conversation_id, pause, paused_at, paused_until";
+                       worked_ms, conversation_id, pause, paused_at, paused_until, limits, goes_on";
 
 /// Record a program's task, before anything starts. Commits with
 /// `program_task.created`.
@@ -56,7 +58,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, task: &ProgramTask) -> StoreResult<()
         &format!(
             "INSERT INTO program_tasks ({COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         ),
         params![
             task.id.to_string(),
@@ -83,6 +85,12 @@ pub(crate) fn insert(tx: &Transaction<'_>, task: &ProgramTask) -> StoreResult<()
             task.pause.map(|p| enum_to_sql(&p.reason)).transpose()?,
             task.pause.map(|p| p.at.to_rfc3339()),
             task.pause.and_then(|p| p.until).map(|at| at.to_rfc3339()),
+            json_to_sql(TABLE, "limits", &task.limits)?,
+            task.pause
+                .and_then(|p| p.goes_on)
+                .as_ref()
+                .map(enum_to_sql)
+                .transpose()?,
         ],
     )
     .map(|_| ())
@@ -91,12 +99,15 @@ pub(crate) fn insert(tx: &Transaction<'_>, task: &ProgramTask) -> StoreResult<()
 
 /// Record that the program started at `now`, or was taken up again, as
 /// `process_id` in the view `workspace_id`. Commits with
-/// `program_task.started`.
+/// `program_task.started`. One that is running is taken up again only in the
+/// conversation it has, where its host found it ended or ended it to start it
+/// anew: the one host that runs it knows that its last process is gone.
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::NotFound`] for an unknown program's task,
-/// [`StoreError::InvalidTransition`] for one that is running or has ended, or
+/// [`StoreError::InvalidTransition`] for one that is running and has no
+/// conversation, or has ended, or
 /// taken up in another view than its own or the one it continues in, and
 /// [`StoreError::Domain`] for a start that leaves it malformed.
 pub(crate) fn start(
@@ -104,11 +115,10 @@ pub(crate) fn start(
     program_task_id: ProgramTaskId,
     workspace_id: oath_core::ids::WorkspaceId,
     process_id: ProcessId,
-    program_version: Option<&str>,
     now: Timestamp,
 ) -> StoreResult<()> {
     let mut task = existing(tx, program_task_id)?;
-    if task.is_running() || task.ended_at.is_some() {
+    if (task.is_running() && task.conversation_id.is_none()) || task.ended_at.is_some() {
         return Err(invalid(&task, "started"));
     }
     let own = match (task.workspace_id, task.continues) {
@@ -121,15 +131,14 @@ pub(crate) fn start(
     }
     task.workspace_id = Some(workspace_id);
     task.process_id = Some(process_id);
-    task.program_version = program_version.map(str::to_owned);
     task.runs += 1;
     task.pause = None;
     task.started_at.get_or_insert(now);
     write(tx, &task)
 }
 
-/// Record that the program's conversation opened, with the model and the effort
-/// it says it uses. Commits with `program_task.conversation.opened`.
+/// Record that the program's conversation opened, with the model, the effort and
+/// the version it says it is. Commits with `program_task.conversation.opened`.
 ///
 /// # Errors
 ///
@@ -142,6 +151,7 @@ pub(crate) fn open_conversation(
     conversation_id: &str,
     model: Option<&str>,
     effort: Option<&str>,
+    program_version: Option<&str>,
 ) -> StoreResult<()> {
     let mut task = existing(tx, program_task_id)?;
     if !task.is_running()
@@ -158,6 +168,42 @@ pub(crate) fn open_conversation(
     }
     if effort.is_some() {
         task.effort = effort.map(str::to_owned);
+    }
+    task.program_version = program_version.map(str::to_owned);
+    write(tx, &task)
+}
+
+/// Record what the program's task goes on with: what it may use, a model or an
+/// effort in place of its own, and, paused, how it goes on. Commits with
+/// `program_task.extended`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown program's task,
+/// [`StoreError::InvalidTransition`] for one that has ended, or that is to go
+/// on and is not paused, and [`StoreError::Domain`] for limits that
+/// are none or a pause that says no end.
+pub(crate) fn extend(
+    tx: &Transaction<'_>,
+    program_task_id: ProgramTaskId,
+    limits: oath_core::program_agent::ProgramLimits,
+    model: Option<&str>,
+    effort: Option<&str>,
+    goes_on: Option<ProgramGoesOn>,
+) -> StoreResult<()> {
+    let mut task = existing(tx, program_task_id)?;
+    if task.ended_at.is_some() || (goes_on.is_some() && task.pause.is_none()) {
+        return Err(invalid(&task, "extended"));
+    }
+    task.limits = limits;
+    if let Some(model) = model {
+        task.model = Some(model.to_owned());
+    }
+    if let Some(effort) = effort {
+        task.effort = Some(effort.to_owned());
+    }
+    if let Some(pause) = &mut task.pause {
+        pause.goes_on = goes_on;
     }
     write(tx, &task)
 }
@@ -266,8 +312,8 @@ fn write(tx: &Transaction<'_>, task: &ProgramTask) -> StoreResult<()> {
          SET workspace_id = ?1, process_id = ?2, program_version = ?3, report = ?4, ending = ?5,
              started_at = ?6, ended_at = ?7, model = ?8, effort = ?9, runs = ?10,
              worked_ms = ?11, conversation_id = ?12, pause = ?13, paused_at = ?14,
-             paused_until = ?15
-         WHERE id = ?16",
+             paused_until = ?15, limits = ?16, goes_on = ?17
+         WHERE id = ?18",
         params![
             task.workspace_id.map(|id| id.to_string()),
             task.process_id.map(|id| id.to_string()),
@@ -284,6 +330,12 @@ fn write(tx: &Transaction<'_>, task: &ProgramTask) -> StoreResult<()> {
             task.pause.map(|p| enum_to_sql(&p.reason)).transpose()?,
             task.pause.map(|p| p.at.to_rfc3339()),
             task.pause.and_then(|p| p.until).map(|at| at.to_rfc3339()),
+            json_to_sql(TABLE, "limits", &task.limits)?,
+            task.pause
+                .and_then(|p| p.goes_on)
+                .as_ref()
+                .map(enum_to_sql)
+                .transpose()?,
             task.id.to_string(),
         ],
     )
@@ -452,6 +504,9 @@ fn pause_from_row(row: &rusqlite::Row<'_>) -> StoreResult<Option<ProgramPause>> 
         reason: enum_from_sql(TABLE, "pause", &reason)?,
         at: timestamp_from_sql(TABLE, "paused_at", &column::<String>(row, 22)?)?,
         until: opt_timestamp_from_sql(TABLE, "paused_until", opt_text(row, 23)?)?,
+        goes_on: opt_text(row, 25)?
+            .map(|text| enum_from_sql(TABLE, "goes_on", &text))
+            .transpose()?,
     }))
 }
 
@@ -476,6 +531,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<ProgramTask> {
         runs: column(row, 18)?,
         worked_ms: u64::try_from(column::<i64>(row, 19)?)
             .map_err(|e| StoreError::corrupt(TABLE, "worked_ms", e))?,
+        limits: json_from_sql(TABLE, "limits", &column::<String>(row, 24)?)?,
         program_version: opt_text(row, 9)?,
         conversation_id: opt_text(row, 20)?,
         pause: pause_from_row(row)?,

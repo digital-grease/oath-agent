@@ -4,6 +4,14 @@
 use oath_core::program_agent::{ProgramAgentConfig, ProgramKind};
 use oath_execution::program_agent::known;
 
+/// The folder of the state directory each program's sign-in has its record in.
+pub const SIGN_INS_DIRECTORY: &str =
+    oath_execution::program_agent::sign_in::PROGRAM_SIGN_INS.directory;
+
+/// The folder of the data directory each task's conversation is kept in, for
+/// its own task to be taken up again.
+pub const TASKS_DIRECTORY: &str = crate::session::PROGRAM_TASKS;
+
 /// What a program is called, as a person reads it: a known program's own name,
 /// or the command its person gives for any other.
 #[must_use]

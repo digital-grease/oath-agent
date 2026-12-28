@@ -307,6 +307,11 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("processes", "command", "argv"),
     (
         "program_tasks",
+        "limits",
+        "what a program's task may use, in numbers",
+    ),
+    (
+        "program_tasks",
         "report",
         "what a program said of its own run, counts and a name",
     ),

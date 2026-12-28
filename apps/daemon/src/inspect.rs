@@ -481,7 +481,8 @@ pub(crate) fn changeset_result(
     oath_protocol::command::ChangesetInspectResult {
         changeset_id: changeset.id,
         status: changeset.status.into(),
-        made_by: found.maker,
+        made_by: Some(found.maker.agent_id),
+        program_task_id: found.maker.program_task_id,
         source_workspace_id: changeset.source_workspace_id,
         target_workspace_id: changeset.target_workspace_id,
         files: changeset
@@ -501,6 +502,7 @@ pub(crate) fn changeset_result(
             .iter()
             .map(|verdict| VerdictSummary {
                 verifier_agent_id: verdict.verification.verifier_agent_id,
+                program_task_id: verdict.verification.program_task_id,
                 result_id: verdict.verification.result_id,
                 verification: verdict.verification.verdict.into(),
                 target_revision: verdict.verification.target_revision.clone(),
@@ -586,13 +588,17 @@ mod tests {
                 excluded_paths: Vec::new(),
                 created_at: oath_core::Timestamp::UNIX_EPOCH,
             },
-            maker: Some(AgentId::generate()),
+            maker: oath_runtime::inspect::MadeBy {
+                agent_id: AgentId::generate(),
+                program_task_id: None,
+            },
             sizes: Vec::new(),
             verdicts: vec![oath_runtime::inspect::VerdictInspection {
                 verification: ChangeSetVerification {
                     id: ChangeSetVerificationId::generate(),
                     changeset_id,
                     verifier_agent_id: AgentId::generate(),
+                    program_task_id: None,
                     result_id: AgentResultId::generate(),
                     verdict: Verdict::Pass,
                     target_revision: "blake3:00".to_owned(),

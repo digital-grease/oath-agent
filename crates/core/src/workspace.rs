@@ -692,8 +692,12 @@ pub struct ChangeSetVerification {
     pub id: ChangeSetVerificationId,
     /// What was verified.
     pub changeset_id: ChangeSetId,
-    /// The verifier child.
+    /// The verifier child; for a verdict a program gave, the agent that
+    /// delegated its task, in whose name the host ran the program's checks.
     pub verifier_agent_id: AgentId,
+    /// The program's task that gave it, where a program was the verifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_task_id: Option<crate::ids::ProgramTaskId>,
     /// Its result.
     pub result_id: AgentResultId,
     /// What it found.
@@ -1414,6 +1418,7 @@ mod tests {
             id: ChangeSetVerificationId::generate(),
             changeset_id: ChangeSetId::generate(),
             verifier_agent_id: AgentId::generate(),
+            program_task_id: None,
             result_id: AgentResultId::generate(),
             verdict: Verdict::Pass,
             target_revision: "blake3:00".to_owned(),
@@ -1455,6 +1460,7 @@ mod tests {
             id: ChangeSetVerificationId::generate(),
             changeset_id: ChangeSetId::generate(),
             verifier_agent_id: verifier,
+            program_task_id: None,
             result_id: AgentResultId::generate(),
             verdict: details.verdict,
             target_revision: "blake3:00".to_owned(),

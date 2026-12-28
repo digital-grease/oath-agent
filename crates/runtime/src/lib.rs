@@ -577,6 +577,8 @@ pub mod probe;
 pub mod profiles;
 pub mod program_agents;
 pub mod program_calls;
+pub mod program_tasks;
+pub mod program_worker;
 pub mod python;
 pub mod questions;
 pub mod recall;
@@ -606,8 +608,8 @@ pub mod workspaces;
 pub use action::{HarnessAction, InterpretedOutput, NormalizationError, interpret};
 pub use budget::{BudgetExhausted, TurnBudget, TurnLimits};
 pub use config::{
-    DeclaredModels, EmbeddingConfig, ModelSource, PlanIssuer, RuntimeConfig, ToolchainConfig,
-    tool_capabilities,
+    DeclaredModels, EmbeddingConfig, ModelSource, PlanIssuer, ProgramAgentsConfig, RuntimeConfig,
+    ToolchainConfig, tool_capabilities,
 };
 /// The person's toolchain as a host judges it at its start, re-exported so the
 /// command line's doctor lays it over `--run`'s sandbox through this crate

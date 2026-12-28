@@ -49,6 +49,10 @@ pub struct MessageRequest {
     /// send to the remote agent, under `integration.a2a.delegate`.
     #[serde(default)]
     pub to_remote_task: Option<oath_core::ids::RemoteTaskId>,
+    /// A task the sender gave an agent program, to answer it or tell it more: a
+    /// send to that program, under `integration.program.delegate`.
+    #[serde(default)]
+    pub to_program_task: Option<oath_core::ids::ProgramTaskId>,
     /// What it is for.
     #[serde(rename = "type")]
     pub kind: MessageType,
@@ -78,6 +82,15 @@ pub fn addresses_remote_task(arguments: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(arguments)
         .ok()
         .is_some_and(|value| !value["to_remote_task"].is_null())
+}
+
+/// Whether `arguments`, a call of `agents.message`, address a task given to an
+/// agent program, as [`addresses_remote_task`] says of a remote one.
+#[must_use]
+pub fn addresses_program_task(arguments: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .is_some_and(|value| !value["to_program_task"].is_null())
 }
 
 /// Why a message was refused, said to the model as the call's failure.
@@ -247,26 +260,16 @@ impl Messages {
         let in_session = match reference {
             MessageReference::Event(id) => in_ledger(EvidenceRef::Event(id))?,
             MessageReference::Artifact(id) => in_ledger(EvidenceRef::Artifact(id))?,
-            MessageReference::Changeset(id) => changeset_repo::get(reader, id)?
-                .and_then(|changeset| {
-                    oath_store::repository::workspace::get(reader, changeset.source_workspace_id)
-                        .ok()
-                        .flatten()
-                })
-                .and_then(|view| view.owner_agent_id)
-                .and_then(|owner| agent_repo::get_agent(reader, owner).ok().flatten())
-                .is_some_and(|maker| maker.session_id == session_id),
-            // A child's result, or a remote task's, of this session.
+            MessageReference::Changeset(id) => match changeset_repo::get(reader, id)? {
+                Some(changeset) => changeset_repo::maker(reader, &changeset)?
+                    .is_some_and(|maker| maker.session_id() == session_id),
+                None => false,
+            },
+            // A child's result, or one of a task given outside, of this
+            // session.
             MessageReference::Result(id) => match agent_repo::get_result(reader, id)? {
-                Some(result) => match (result.agent_id, result.remote_task_id) {
-                    (Some(agent), _) => agent_repo::get_agent(reader, agent)?
-                        .is_some_and(|agent| agent.session_id == session_id),
-                    (None, Some(remote)) => {
-                        oath_store::repository::remote_task::get(reader, remote)?
-                            .is_some_and(|task| task.session_id == session_id)
-                    }
-                    (None, None) => false,
-                },
+                Some(result) => oath_store::repository::task::get(reader, result.task_id)?
+                    .is_some_and(|task| task.session_id == session_id),
                 None => false,
             },
         };
@@ -610,13 +613,71 @@ pub fn wake_messages(
         .into_iter()
         .filter(|message| {
             matches!(message.r#type, MessageType::Question | MessageType::Blocked)
-                && match (message.from_agent_id, message.remote_task_id) {
-                    (Some(sender), _) => from.agents.contains(&sender),
-                    (None, Some(remote)) => from.remote.contains(&remote),
-                    (None, None) => false,
+                && match (
+                    message.from_agent_id,
+                    message.remote_task_id,
+                    message.program_task_id,
+                ) {
+                    (Some(sender), _, _) => from.agents.contains(&sender),
+                    (None, Some(remote), _) => from.remote.contains(&remote),
+                    (None, None, Some(program)) => from.programs.contains(&program),
+                    (None, None, None) => false,
                 }
         })
         .collect())
+}
+
+/// The messages that end a join early, where `at_turn_end` says whether it is
+/// the host's own at its turn's end. That one waits for children to their end;
+/// an agent program works beside the turn and asks as it goes, and its question
+/// ends it, so that the agent it asks can answer.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub(crate) fn waking(
+    db: &Database,
+    recipient: AgentId,
+    from: &crate::agents::JoinTargets,
+    at_turn_end: bool,
+) -> oath_store::StoreResult<Vec<AgentMessage>> {
+    let mut wake = wake_messages(db, recipient, from)?;
+    wake.retain(|message| !at_turn_end || message.program_task_id.is_some());
+    Ok(wake)
+}
+
+/// What the last wait of the turn `turn` is for, by the session's ledger.
+pub(crate) fn waited_for_of(
+    all: &[oath_core::event::EventEnvelope],
+    turn: oath_core::ids::TurnId,
+) -> crate::agents::JoinTargets {
+    all.iter()
+        .rev()
+        .find_map(|event| match &event.payload {
+            DomainEvent::TurnWaiting(waiting) if waiting.turn_id == turn => {
+                Some(crate::agents::JoinTargets {
+                    agents: waiting.agent_ids.clone(),
+                    remote: waiting.remote_task_ids.clone(),
+                    programs: waiting.program_task_ids.clone(),
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// What `turn`'s last wait is for, read from its own stream.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub(crate) fn waited_for(
+    writer: &EventWriter,
+    turn: &oath_core::session::Turn,
+) -> oath_store::StoreResult<crate::agents::JoinTargets> {
+    let own = oath_store::SqliteEventStore::from_writer(writer)
+        .read(&EventQuery::for_stream(StreamRef::turn(turn.id)))?;
+    Ok(waited_for_of(&own, turn.id))
 }
 
 /// Where a child's wait for an answer stands.
@@ -707,6 +768,57 @@ pub fn answer_wait(
     Ok(AnswerWait::Waiting)
 }
 
+/// Whether the question `question`, which the program at work on `given` waits
+/// on, may still be answered: not answered, and, since it was asked, its
+/// delegator's turn has neither ended nor, having seen it, gone on to wait for
+/// the task without answering. As a child's question is let go of
+/// ([`answer_wait`]).
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub(crate) fn program_question_open(
+    writer: &EventWriter,
+    given: &oath_core::program_agent::ProgramTask,
+    question: AgentMessageId,
+) -> oath_store::StoreResult<bool> {
+    let reader = writer.database().reader()?;
+    if !agent_message::answers_to(&reader, question)?.is_empty() {
+        return Ok(true);
+    }
+    drop(reader);
+    let all = oath_store::SqliteEventStore::from_writer(writer)
+        .read(&EventQuery::for_session(given.session_id))?;
+    let at = |found: &dyn Fn(&DomainEvent) -> bool| all.iter().position(|e| found(&e.payload));
+    let Some(asked) =
+        at(&|p| matches!(p, DomainEvent::ProgramMessageReceived(m) if m.message_id == question))
+    else {
+        return Ok(true);
+    };
+    let seen = at(&|p| matches!(p, DomainEvent::AgentMessageRead(r) if r.message_id == question));
+    let theirs = |event: &&oath_core::event::EventEnvelope| {
+        event.agent_id == Some(given.requested_by_agent_id)
+    };
+    for (index, event) in all.iter().enumerate().skip(asked + 1) {
+        if !theirs(&event) {
+            continue;
+        }
+        match &event.payload {
+            DomainEvent::TurnCompleted(_) => return Ok(false),
+            DomainEvent::ToolCallRequested(call)
+                if call.tool_name == "agents.join" && seen.is_some_and(|seen| seen < index) =>
+            {
+                let join = recorded_join(&call.arguments);
+                if join.names_nothing() || join.program_task_ids.contains(&given.id) {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
 /// The children a recorded join names and whether it is the host's own, at
 /// a turn's end. Arguments held apart in an artifact are a model's join of
 /// many children, never the host's.
@@ -717,13 +829,17 @@ pub fn answer_wait(
 /// does not take, so it never waits, and a join still held whose record
 /// says so is the host's.
 pub(crate) fn join_of(arguments: &oath_core::event::ContentRef) -> (Vec<AgentId>, bool) {
+    let join = recorded_join(arguments);
+    (join.agent_ids, join.at_turn_end)
+}
+
+/// What a recorded join holds, or nothing of one held apart in an artifact.
+fn recorded_join(arguments: &oath_core::event::ContentRef) -> RecordedJoin {
     match arguments {
         oath_core::event::ContentRef::Inline { text, .. } => {
-            serde_json::from_str::<RecordedJoin>(text)
-                .map(|join| (join.agent_ids, join.at_turn_end))
-                .unwrap_or_default()
+            serde_json::from_str(text).unwrap_or_default()
         }
-        _ => (Vec::new(), false),
+        _ => RecordedJoin::default(),
     }
 }
 
@@ -738,6 +854,9 @@ pub(crate) struct RecordedJoin {
     /// The remote tasks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) remote_task_ids: Vec<oath_core::ids::RemoteTaskId>,
+    /// The tasks given to agent programs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) program_task_ids: Vec<oath_core::ids::ProgramTaskId>,
     /// Whether the host made it, at the turn's end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) at_turn_end: bool,
@@ -749,7 +868,15 @@ impl RecordedJoin {
         Self {
             agent_ids: join.agent_ids.clone(),
             remote_task_ids: join.remote_task_ids.clone(),
+            program_task_ids: join.program_task_ids.clone(),
             at_turn_end: true,
         }
+    }
+
+    /// Whether it names nothing, and so waited for everything still at work.
+    fn names_nothing(&self) -> bool {
+        self.agent_ids.is_empty()
+            && self.remote_task_ids.is_empty()
+            && self.program_task_ids.is_empty()
     }
 }

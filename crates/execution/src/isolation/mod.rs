@@ -5,13 +5,15 @@
 //! A **root** is the `LIVE_RW` view of one host directory, one record per
 //! canonical directory, reused by every session on it
 //! ([`WorkspaceService::open_root`]). A **view** is an isolated copy of a root
-//! or of another view ([`WorkspaceService::create_view`]): a Git worktree when
-//! its parent is a Git repository with a commit and host Git is installed, and
-//! a copy otherwise. A view is materialized, its content manifest
-//! stored, and only then recorded, so a record never names a directory that
-//! does not exist. A copy is made in a staging directory; a worktree is made at
-//! its final path, where Git registers it, and recovery removes the
-//! registration of one no record owns.
+//! or of another view ([`WorkspaceService::create_view`]) as it is, what its
+//! person has not committed with it. Of a Git repository with a commit, where
+//! host Git is installed, it is registered as a worktree, so that the ignore
+//! rules answer for it, and holds nothing Git ignores and does not track, none
+//! of which is walked: a folder's build output is often larger than all it is
+//! built from. A view is made, its content manifest stored, and only then
+//! recorded, so a record never names a directory that does not exist. A copy is
+//! made in a staging directory; a worktree is made at its final path, where Git
+//! registers it, and recovery removes the registration of one no record owns.
 //!
 //! A `SNAPSHOT_RO` view is read-only on disk: its files and directories lose
 //! their write bits once it is materialized, and it is never finalized.
@@ -695,6 +697,33 @@ impl WorkspaceService {
         owner_agent_id: Option<AgentId>,
         by: &Attribution,
     ) -> WorkspaceResult<Workspace> {
+        self.create_view_holding(parent_id, mode, owner_agent_id, &[], by)
+    }
+
+    /// As [`Self::create_view`], with `changesets` written in, in their order:
+    /// for work that goes on from another's. What they changed is changed in
+    /// the view, so a change set made of it holds theirs and its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_view`], and [`WorkspaceError::Refused`] for a change
+    /// set of another folder, or one that does not apply to it, naming the
+    /// paths that differ from both its base and its desired content.
+    pub fn create_view_holding(
+        &self,
+        parent_id: WorkspaceId,
+        mode: WorkspaceMode,
+        owner_agent_id: Option<AgentId>,
+        changesets: &[ChangeSetId],
+        by: &Attribution,
+    ) -> WorkspaceResult<Workspace> {
+        let laid = changesets
+            .iter()
+            .map(|id| self.changeset(*id))
+            .collect::<WorkspaceResult<Vec<_>>>()?;
+        if laid.iter().any(|c| c.target_workspace_id != parent_id) {
+            return Err(refused("a change set is laid in a view of its own target"));
+        }
         if mode == WorkspaceMode::LiveRw {
             return Err(refused("only a root is LIVE_RW"));
         }
@@ -713,20 +742,12 @@ impl WorkspaceService {
             Some((git, commit)) => {
                 // A worktree is registered at its final path, so it is made
                 // there; a failure forgets that registration and removes it.
-                // A secret path the commit holds is checked out empty, as a
-                // copy carries one.
+                // What is in it is the folder as it is, whatever of it is not
+                // committed with it, less what Git ignores and does not track.
                 let made = git
-                    .materialize(&source, &dir, &commit)
+                    .register(&source, &dir, &commit)
                     .map_err(WorkspaceError::from)
-                    .and_then(|()| {
-                        let checked_out = git
-                            .tracked(&dir)
-                            .map_err(|e| WorkspaceError::Refused {
-                                reason: format!("what Git checked out could not be read: {e}"),
-                            })?
-                            .unwrap_or_default();
-                        empty_secrets(&dir, &checked_out, &secrets).map_err(WorkspaceError::from)
-                    });
+                    .and_then(|()| self.copy_unignored(git, &source, &dir, &secrets));
                 if let Err(error) = made {
                     if let Err(forget) = git.forget_worktree(&source, &dir) {
                         tracing::warn!(%forget, "a worktree registration could not be removed");
@@ -739,9 +760,13 @@ impl WorkspaceService {
             None => {
                 let staging = self.views.join(STAGING).join(id.to_string());
                 std::fs::create_dir(&staging)?;
-                if let Err(error) =
-                    copy::copy_within(&source, &staging, None, self.bounds, &secrets)
-                {
+                if let Err(error) = copy::copy_within(
+                    &source,
+                    &staging,
+                    copy::Leaving::Nothing,
+                    self.bounds,
+                    &secrets,
+                ) {
                     remove_dir(&staging);
                     return Err(walked(error, "copy"));
                 }
@@ -751,15 +776,20 @@ impl WorkspaceService {
         };
 
         let recorded = (|| {
+            // Its base is what it was before anything was laid in it, so that
+            // what was laid is among its changes.
+            let manifest = self
+                .scan(&dir, &secrets)
+                .map_err(|error| walked(error, "scan"))?;
+            for changeset in &laid {
+                self.lay(&dir, changeset)?;
+            }
             // "no writes" is enforced on disk, before anything is recorded, so
             // no view is ever recorded writable by mistake.
             if mode == WorkspaceMode::SnapshotRo {
                 make_read_only(&dir, self.bounds)
                     .map_err(|error| walked(error, "make read-only"))?;
             }
-            let manifest = self
-                .scan(&dir, &secrets)
-                .map_err(|error| walked(error, "scan"))?;
             manifest.validate().map_err(StoreError::from)?;
             let manifest_id = self.store_durable(
                 &manifest.canonical_bytes(),
@@ -791,6 +821,63 @@ impl WorkspaceService {
         recorded
     }
 
+    /// Write a change set of the same folder into a view that can be written
+    /// and nothing works in now, for work there that goes on from another's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::Refused`] for a view that is not
+    /// `OVERLAY_RW`, a change set of another folder, or one that does not apply
+    /// to what the view holds, naming the paths.
+    pub fn lay_in_view(
+        &self,
+        view_id: WorkspaceId,
+        changeset_id: ChangeSetId,
+    ) -> WorkspaceResult<()> {
+        let view = self.live(view_id)?;
+        let changeset = self.changeset(changeset_id)?;
+        if view.mode != WorkspaceMode::OverlayRw
+            || view.parent_workspace_id != Some(changeset.target_workspace_id)
+        {
+            return Err(refused("a change set is laid in a view of its own target"));
+        }
+        self.lay(&self.directory(&view), &changeset)
+    }
+
+    /// Write `changeset`'s contents into `dir`, a view's directory still being
+    /// made, or refuse one that does not apply to what is there.
+    fn lay(&self, dir: &Path, changeset: &WorkspaceChangeSet) -> WorkspaceResult<()> {
+        let executable_changes = self.executable_changes(changeset)?;
+        let tree = handles::Tree::open(dir)?;
+        let dispositions = dispositions(&tree, changeset, &executable_changes, self.bounds)?;
+        let foreign = foreign_paths(changeset, &dispositions);
+        if !foreign.is_empty() {
+            return Err(WorkspaceError::Refused {
+                reason: format!(
+                    "the change set no longer applies to its target; these paths differ \
+                     from both its base and its change: {}",
+                    foreign
+                        .iter()
+                        .take(ChangeSetConflicted::LISTED_PATHS)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+        }
+        for ((change, disposition), executable_changed) in changeset
+            .file_changes
+            .iter()
+            .zip(&dispositions)
+            .zip(&executable_changes)
+        {
+            if *disposition == Disposition::Unwritten {
+                self.apply(&tree, change, *executable_changed)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The workspace `target` as a verifier judges it and a publish checks
     /// it: its manifest less what Git ignores and does not track, when it is
     /// a Git root with a commit, and those paths. A parent's own build output
@@ -801,32 +888,52 @@ impl WorkspaceService {
         target: &Workspace,
     ) -> WorkspaceResult<(oath_core::workspace::WorkspaceManifest, BTreeSet<String>)> {
         let dir = self.directory(target);
-        let mut current = self
-            .scan(&dir, &self.secrets_of(target)?)
-            .map_err(|error| walked(error, "scan"))?;
-        let mut left_out = BTreeSet::new();
-        if let (true, Some(git)) = (target.is_root(), &self.git) {
-            let tracked = git.tracked(&dir).map_err(|e| WorkspaceError::Refused {
+        let secrets = self.secrets_of(target)?;
+        let asked = match (target.is_root(), &self.git) {
+            (true, Some(git)) => git.left_out_of(&dir).map_err(|e| WorkspaceError::Refused {
                 reason: format!("what Git tracks could not be read: {e}"),
-            })?;
-            if let Some(tracked) = tracked {
-                let untracked: Vec<&str> = current
-                    .files
-                    .keys()
-                    .chain(current.others.iter())
-                    .filter(|path| !tracked.contains(*path))
-                    .map(String::as_str)
-                    .collect();
-                left_out = git
-                    .ignored(&dir, &untracked)
-                    .map_err(|e| WorkspaceError::Refused {
-                        reason: format!("what Git ignores could not be read: {e}"),
-                    })?;
-                current.files.retain(|path, _| !left_out.contains(path));
-                current.others.retain(|path| !left_out.contains(path));
-            }
+            })?,
+            _ => None,
+        };
+        let Some(mut asked) = asked else {
+            let whole = self
+                .scan(&dir, &secrets)
+                .map_err(|error| walked(error, "scan"))?;
+            return Ok((whole, BTreeSet::new()));
+        };
+        let scanned = manifest::scan_leaving(&dir, self.bounds, &secrets, Some(&mut asked));
+        let left_out = asked.finish().map_err(unanswered)?;
+        let scanned = scanned.map_err(|error| walked(error, "scan"))?;
+        match scanned.partial {
+            None => Ok((scanned.manifest, left_out)),
+            Some(partial) => Err(walked(walk::TooLarge(partial).into_io(), "scan")),
         }
-        Ok((current, left_out))
+    }
+
+    /// Copy the folder at `source`, a repository's top, into `dir`, without
+    /// what Git ignores there and does not track.
+    fn copy_unignored(
+        &self,
+        git: &git::Git,
+        source: &Path,
+        dir: &Path,
+        secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
+    ) -> WorkspaceResult<()> {
+        let mut asked = git.left_out_of(source)?;
+        let copied = copy::copy_within(
+            source,
+            dir,
+            match &mut asked {
+                Some(asked) => copy::Leaving::Ignored(asked),
+                None => copy::Leaving::Nothing,
+            },
+            self.bounds,
+            secrets,
+        );
+        if let Some(asked) = asked {
+            asked.finish().map_err(unanswered)?;
+        }
+        copied.map_err(|error| walked(error, "copy"))
     }
 
     /// The revision of `target` as a verifier judges it and a publish checks
@@ -878,44 +985,12 @@ impl WorkspaceService {
             copy::copy_within(
                 &self.directory(&target),
                 &staging,
-                Some(&left_out),
+                copy::Leaving::These(&left_out),
                 self.bounds,
                 &self.secrets_of(&target)?,
             )
             .map_err(|error| walked(error, "copy"))?;
-            let executable_changes = self.executable_changes(&changeset)?;
-            let dispositions = dispositions(
-                &handles::Tree::open(&staging)?,
-                &changeset,
-                &executable_changes,
-                self.bounds,
-            )?;
-            let foreign = foreign_paths(&changeset, &dispositions);
-            if !foreign.is_empty() {
-                return Err(WorkspaceError::Refused {
-                    reason: format!(
-                        "the change set no longer applies to its target; these paths differ \
-                         from both its base and its change: {}",
-                        foreign
-                            .iter()
-                            .take(ChangeSetConflicted::LISTED_PATHS)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                });
-            }
-            let tree = handles::Tree::open(&staging)?;
-            for ((change, disposition), executable_changed) in changeset
-                .file_changes
-                .iter()
-                .zip(&dispositions)
-                .zip(&executable_changes)
-            {
-                if *disposition == Disposition::Unwritten {
-                    self.apply(&tree, change, *executable_changed)?;
-                }
-            }
+            self.lay(&staging, &changeset)?;
             Ok(())
         })();
         if let Err(error) = made {
@@ -1343,19 +1418,35 @@ impl WorkspaceService {
         by: &Attribution,
     ) -> WorkspaceResult<()> {
         let changeset = self.changeset(changeset_id)?;
-        self.commit(
+        let (event, mutations) = self.changeset_rejected(&changeset, reason, by, None);
+        self.commit(event, mutations)?;
+        Ok(())
+    }
+
+    /// The event and the records of `changeset`'s rejection, to be committed
+    /// with what replaces it.
+    #[must_use]
+    pub fn changeset_rejected(
+        &self,
+        changeset: &WorkspaceChangeSet,
+        reason: &str,
+        by: &Attribution,
+        caused_by: Option<EventId>,
+    ) -> (NewEvent, Vec<StateMutation>) {
+        (
             self.event(
                 StreamRef::workspace(changeset.source_workspace_id),
                 DomainEvent::ChangeSetRejected(ChangeSetRejected {
-                    changeset_id,
+                    changeset_id: changeset.id,
                     reason: bounded(reason),
                 }),
                 by,
-                None,
+                caused_by,
             ),
-            vec![StateMutation::RejectChangeSet { changeset_id }],
-        )?;
-        Ok(())
+            vec![StateMutation::RejectChangeSet {
+                changeset_id: changeset.id,
+            }],
+        )
     }
 
     // ── Publishing ────────────────────────────────────────────────────────
@@ -2587,6 +2678,13 @@ fn walked(error: std::io::Error, what: &str) -> WorkspaceError {
     }
 }
 
+/// Git did not say what it ignores, so nothing is taken for whole.
+fn unanswered(error: git::GitError) -> WorkspaceError {
+    WorkspaceError::Refused {
+        reason: format!("what Git ignores could not be read: {error}"),
+    }
+}
+
 /// An advisory lock on the file at `path`, made if absent, taken
 /// exclusively and waited on: a publish's lock on its target, and a scan's
 /// and a restore's on each folder they hold.
@@ -2634,37 +2732,7 @@ fn remove_dir(dir: &Path) {
 /// write ([`walk`]), each file's mode changed through a handle that names it
 /// and no link put there since, and each directory's through its own handle
 /// once its entries are done. A walk past its bounds fails, so no view is
-/// recorded read-only that is not. Empty each of `checked_out`, the paths a
-/// worktree view at `dir` checked out of its commit, that `secrets` takes for a
-/// secret path, before anything is recorded and before any process reaches the
-/// view: each resolved through handles, never following a link out of the view,
-/// and truncated through a handle opened from its directory's, never following
-/// a link and never blocking, so a view carries a secret path as an empty file,
-/// as a copy does. Only what the commit holds is judged, so no walk of the view
-/// is made: what Git checked out is what it lists.
-fn empty_secrets(
-    dir: &Path,
-    checked_out: &BTreeSet<String>,
-    secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
-) -> std::io::Result<()> {
-    let tree = handles::Tree::open(dir)?;
-    let mut judge = crate::secret_paths::SecretJudge::new(std::sync::Arc::clone(secrets));
-    for path in checked_out {
-        if !judge.is_secret(path) {
-            continue;
-        }
-        let resolved = tree
-            .resolve(path)
-            .map_err(|error| std::io::Error::other(format!("{path}: {error:?}")))?;
-        if let Some(identity) = resolved.regular_file() {
-            resolved
-                .write_in_place(identity, b"")
-                .map_err(|error| std::io::Error::other(format!("{path}: {error:?}")))?;
-        }
-    }
-    Ok(())
-}
-
+/// recorded read-only that is not.
 fn make_read_only(dir: &Path, bounds: walk::Bounds) -> std::io::Result<()> {
     let tree = handles::Tree::open(dir)?;
     let start = rustix::fs::openat(
@@ -2766,7 +2834,7 @@ fn copy_folder_within(from: &Path, to: &Path, bounds: walk::Bounds) -> std::io::
     copy::copy_within(
         from,
         to,
-        None,
+        copy::Leaving::Nothing,
         bounds,
         &Arc::new(crate::secret_paths::SecretRules::built_in()),
     )

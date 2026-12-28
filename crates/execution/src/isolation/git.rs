@@ -20,9 +20,9 @@
 //! - never looks above the root for a repository. A root whose `.git` is empty
 //!   or missing is not its parent's repository, and a root whose repository's
 //!   top level is anywhere else is not given a worktree at all;
-//! - is one of `rev-parse`, `worktree add --no-checkout`, `ls-tree`,
-//!   `cat-file --batch` and `check-ignore`, none of which applies a filter,
-//!   runs a hook once hooks are pointed nowhere, or starts a pager.
+//! - is one of `rev-parse`, `worktree add --no-checkout`, `ls-tree` and
+//!   `check-ignore`, none of which applies a filter, runs a hook once hooks are
+//!   pointed nowhere, or starts a pager.
 //!   `check-ignore` reads the view's own ignore files and the repository's
 //!   `info/exclude`, and no excludes file the configuration names.
 //!
@@ -56,17 +56,13 @@
 //! because it also forgets the person's own worktrees whose directories happen
 //! to be missing.
 //!
-//! The files of a worktree view are then written by this module from raw blob
-//! content, never by a Git checkout, so no `.gitattributes` filter, smudge or
-//! text conversion applies. Every path in the tree is checked before anything
-//! is written, because a crafted tree object can name `..` where `fsck` would
-//! have refused it; and links are created after every regular file, so that no
-//! write can pass through one.
+//! No file of a view is written by Git: a view's files are copied from the
+//! folder as it is, what its person has not committed among them, and the
+//! registration serves only to have the view's own ignore rules answered.
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
@@ -205,13 +201,87 @@ pub enum GitError {
     Unanswered(#[from] Unanswered),
 }
 
-/// One entry of `ls-tree -r`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TreeEntry {
-    mode: String,
-    kind: String,
-    object: String,
-    path: String,
+/// What Git ignores in a folder and does not track, found as a walk lists each
+/// directory. An ignored directory holding nothing tracked is left out whole,
+/// so nothing in it is walked, read or counted against the walk's bounds: a
+/// folder's own build output is often larger than all it is built from.
+#[derive(Debug)]
+pub(super) struct LeftOut {
+    asked: CheckIgnore,
+    tracked: BTreeSet<String>,
+    paths: BTreeSet<String>,
+    refused: Option<GitError>,
+}
+
+impl LeftOut {
+    /// Ask about the entries `names` of the directory at `shown`.
+    ///
+    /// # Errors
+    ///
+    /// Fails the walk where Git does not answer; [`Self::finish`] says why.
+    pub(super) fn listed(
+        &mut self,
+        shown: &Path,
+        names: &[std::ffi::OsString],
+    ) -> std::io::Result<()> {
+        let below = super::manifest::written(shown);
+        let paths: Vec<String> = names
+            .iter()
+            .filter_map(|name| name.to_str())
+            .filter(|name| check_workspace_path(name).is_ok())
+            .map(|name| {
+                if below.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{below}/{name}")
+                }
+            })
+            .filter(|path| !self.tracked.contains(path))
+            .collect();
+        let asked: Vec<&str> = paths.iter().map(String::as_str).collect();
+        match self.asked.ask_all(&asked) {
+            Ok(answers) => {
+                for (path, ignored) in paths.into_iter().zip(answers) {
+                    let holding = format!("{path}/");
+                    let holds_tracked = self
+                        .tracked
+                        .range(holding.clone()..)
+                        .next()
+                        .is_some_and(|tracked| tracked.starts_with(&holding));
+                    if ignored && !holds_tracked {
+                        self.paths.insert(path);
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let why = std::io::Error::other(error.to_string());
+                self.refused = Some(error);
+                Err(why)
+            }
+        }
+    }
+
+    /// Whether `path` was found to be left out.
+    pub(super) fn holds(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+
+    /// The paths left out, each a file or a whole directory, once the walk is
+    /// over.
+    ///
+    /// # Errors
+    ///
+    /// Returns why Git did not answer, if it did not.
+    pub(super) fn finish(self) -> Result<BTreeSet<String>, GitError> {
+        match self.refused {
+            Some(error) => Err(error),
+            None => {
+                self.asked.finish()?;
+                Ok(self.paths)
+            }
+        }
+    }
 }
 
 impl Git {
@@ -405,14 +475,14 @@ impl Git {
     }
 
     /// Register a worktree of `repo` at `dir`, detached at `commit`, without a
-    /// checkout, and write its files from the commit's blobs.
+    /// checkout: what makes the ignore rules of a view's own files, and the
+    /// repository's, answer for it. Its files are the caller's to copy.
     ///
     /// # Errors
     ///
-    /// Returns [`GitError::Refused`] for a tree naming a path a view cannot
-    /// hold, and otherwise the step that failed. On failure the caller removes
+    /// Returns [`GitError`] saying what failed. On failure the caller removes
     /// the registration ([`Git::forget_worktree`]) and `dir`.
-    pub fn materialize(&self, repo: &Path, dir: &Path, commit: &str) -> Result<(), GitError> {
+    pub fn register(&self, repo: &Path, dir: &Path, commit: &str) -> Result<(), GitError> {
         let dir_text = dir.to_str().ok_or_else(|| GitError::Refused {
             reason: "the view's directory is not UTF-8".to_owned(),
         })?;
@@ -427,9 +497,8 @@ impl Git {
                 dir_text,
                 commit,
             ],
-        )?;
-        let entries = self.tree(repo, commit)?;
-        self.write_entries(repo, dir, &entries)
+        )
+        .map(|_| ())
     }
 
     /// The paths the commit `HEAD` names in the repository at `repo` holds,
@@ -438,7 +507,8 @@ impl Git {
     ///
     /// # Errors
     ///
-    /// As [`Git::materialize`]'s reading of the tree.
+    /// Returns [`GitError::Refused`] for a tree naming a path a view cannot
+    /// hold, and otherwise the step that failed.
     pub fn tracked(
         &self,
         repo: &Path,
@@ -446,34 +516,16 @@ impl Git {
         let Some(commit) = self.head(repo) else {
             return Ok(None);
         };
-        Ok(Some(
-            self.tree(repo, &commit)?
-                .into_iter()
-                .map(|entry| entry.path)
-                .collect(),
-        ))
-    }
-
-    fn tree(&self, repo: &Path, commit: &str) -> Result<Vec<TreeEntry>, GitError> {
         let out = self.output(
             repo,
             "ls-tree",
-            &["ls-tree", "-r", "-z", "--full-tree", commit],
+            &["ls-tree", "-r", "-z", "--full-tree", "--name-only", &commit],
         )?;
-        let mut entries = Vec::new();
+        let mut paths = std::collections::BTreeSet::new();
         for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-            let text = std::str::from_utf8(record).map_err(|_| GitError::Refused {
+            let path = std::str::from_utf8(record).map_err(|_| GitError::Refused {
                 reason: "the tree names a path that is not UTF-8".to_owned(),
             })?;
-            let (meta, path) = text
-                .split_once('\t')
-                .ok_or(GitError::Failed { step: "ls-tree" })?;
-            let mut parts = meta.split(' ');
-            let (Some(mode), Some(kind), Some(object), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                return Err(GitError::Failed { step: "ls-tree" });
-            };
             // A root's committed `.oath` is its policy, which a view does not
             // carry: left out, as a copy leaves it out, rather than refusing
             // the view.
@@ -481,63 +533,32 @@ impl Git {
                 continue;
             }
             // A crafted tree can name `..` or `.git` where `fsck` would have
-            // refused it; nothing is written until every path has passed.
+            // refused it; none of it is taken for a path of the folder's.
             check_workspace_path(path).map_err(|_| GitError::Refused {
                 reason: "the tree names a path outside the view or under .git".to_owned(),
             })?;
-            entries.push(TreeEntry {
-                mode: mode.to_owned(),
-                kind: kind.to_owned(),
-                object: object.to_owned(),
-                path: path.to_owned(),
-            });
+            paths.insert(path.to_owned());
         }
-        Ok(entries)
+        Ok(Some(paths))
     }
 
-    fn write_entries(
-        &self,
-        repo: &Path,
-        dir: &Path,
-        entries: &[TreeEntry],
-    ) -> Result<(), GitError> {
-        let blobs: Vec<&TreeEntry> = entries.iter().filter(|e| e.kind == "blob").collect();
-        let contents = self.blobs(repo, &blobs)?;
-        // Regular files first, then links, so that no file is ever written
-        // through a link this tree created.
-        let mut links = Vec::new();
-        for (entry, content) in blobs.iter().zip(contents) {
-            let target = dir.join(&entry.path);
-            match entry.mode.as_str() {
-                "100644" | "100755" => {
-                    if let Some(parent) = target.parent() {
-                        create_real_dirs(dir, parent)?;
-                    }
-                    write_new(&target, &content)?;
-                    let mode = if entry.mode == "100755" { 0o755 } else { 0o644 };
-                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
-                }
-                "120000" => links.push((target, content)),
-                _ => {
-                    return Err(GitError::Refused {
-                        reason: format!("a blob with mode {}", entry.mode),
-                    });
-                }
-            }
-        }
-        for entry in entries.iter().filter(|e| e.kind == "commit") {
-            // A submodule: its directory, empty. Its content is another
-            // repository's, and no view carries Git state.
-            create_real_dirs(dir, &dir.join(&entry.path))?;
-        }
-        for (target, content) in links {
-            if let Some(parent) = target.parent() {
-                create_real_dirs(dir, parent)?;
-            }
-            let link = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&content);
-            std::os::unix::fs::symlink(link, &target)?;
-        }
-        Ok(())
+    /// What Git ignores in the folder at `top` and does not track, to be asked
+    /// as the folder is walked: nothing for a folder that is no repository's
+    /// top with a commit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Git::tracked`] and [`Git::check_ignore`].
+    pub(super) fn left_out_of(&self, top: &Path) -> Result<Option<LeftOut>, GitError> {
+        let Some(tracked) = self.tracked(top)? else {
+            return Ok(None);
+        };
+        Ok(Some(LeftOut {
+            asked: self.check_ignore(top)?,
+            tracked,
+            paths: BTreeSet::new(),
+            refused: None,
+        }))
     }
 
     /// Which of `paths`, relative to the worktree at `dir`, its ignore rules
@@ -690,53 +711,6 @@ impl Git {
         }
     }
 
-    /// The content of each blob, in order, from one `cat-file --batch`.
-    fn blobs(&self, repo: &Path, blobs: &[&TreeEntry]) -> Result<Vec<Vec<u8>>, GitError> {
-        const STEP: &str = "cat-file";
-        let mut child = self
-            .command(repo)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| GitError::Failed { step: STEP })?;
-        let mut stdin = child.stdin.take().ok_or(GitError::Failed { step: STEP })?;
-        let request: String = blobs.iter().map(|e| format!("{}\n", e.object)).collect();
-        // Written from another thread: Git answers as it reads, and a request
-        // larger than the pipe would otherwise deadlock against an unread
-        // answer.
-        let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
-        let mut out = BufReader::new(child.stdout.take().ok_or(GitError::Failed { step: STEP })?);
-        let mut contents = Vec::with_capacity(blobs.len());
-        for entry in blobs {
-            let mut header = String::new();
-            out.read_line(&mut header)?;
-            let mut fields = header.split_whitespace();
-            let (Some(object), Some("blob"), Some(size)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                return Err(GitError::Failed { step: STEP });
-            };
-            if object != entry.object {
-                return Err(GitError::Failed { step: STEP });
-            }
-            let size: usize = size.parse().map_err(|_| GitError::Failed { step: STEP })?;
-            let mut content = vec![0u8; size];
-            out.read_exact(&mut content)?;
-            let mut newline = [0u8; 1];
-            out.read_exact(&mut newline)?;
-            contents.push(content);
-        }
-        drop(out);
-        let _ = writer.join();
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(GitError::Failed { step: STEP });
-        }
-        Ok(contents)
-    }
-
     /// Remove the registration of the worktree view at `view` from `repo`,
     /// and no other (module documentation).
     ///
@@ -842,52 +816,6 @@ fn normalized(path: &Path) -> PathBuf {
         (Some(parent), Some(name)) => normalized(parent).join(name),
         _ => path.to_path_buf(),
     }
-}
-
-/// Create `path` and its parents below `root` as real directories, refusing a
-/// component that exists and is anything else, a link above all.
-fn create_real_dirs(root: &Path, path: &Path) -> Result<(), GitError> {
-    let relative = path.strip_prefix(root).map_err(|_| GitError::Refused {
-        reason: "a path outside the view".to_owned(),
-    })?;
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        current.push(component);
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(GitError::Refused {
-                    reason: "the tree names a path through something that is not a directory"
-                        .to_owned(),
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current)?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-/// Write `content` to a new file at `path`, refusing one that exists, a link
-/// included.
-fn write_new(path: &Path, content: &[u8]) -> Result<(), GitError> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                GitError::Refused {
-                    reason: "the tree names one path twice".to_owned(),
-                }
-            } else {
-                error.into()
-            }
-        })?;
-    file.write_all(content)?;
-    Ok(())
 }
 
 /// Judge an ignore file Git would read on the handle `opened` gave: absent,
@@ -1360,6 +1288,7 @@ fn read_answers(output: ChildStdout, answered: &mpsc::Sender<Answer>) {
 #[cfg(test)]
 mod stand_in {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     /// A stand-in for Git in `dir`: its `rev-parse` runs `rev_parse`, and
     /// its `check-ignore` writes `answer` at once, reads its questions until

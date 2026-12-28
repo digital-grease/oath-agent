@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// How a server answers one request.
-enum Reply {
+pub(crate) enum Reply {
     /// A whole answer, as JSON.
     Whole(Value),
     /// A stream's head, these events, then nothing more, the connection
@@ -36,20 +36,22 @@ enum Reply {
 }
 
 /// A server, and every body it was sent.
-struct Server {
-    url: String,
+pub(crate) struct Server {
+    pub(crate) url: String,
     bodies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Server {
-    fn bodies(&self) -> Vec<Value> {
+    pub(crate) fn bodies(&self) -> Vec<Value> {
         self.bodies.lock().unwrap().clone()
     }
 }
 
 /// A Chat Completions server answering its `n`th request, counting from
 /// zero, as `reply` says of it and its body.
-async fn serve(reply: impl Fn(usize, &Value) -> Reply + Send + Sync + 'static) -> Server {
+pub(crate) async fn serve(
+    reply: impl Fn(usize, &Value) -> Reply + Send + Sync + 'static,
+) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/v1/chat/completions",
@@ -128,7 +130,7 @@ async fn read_body(socket: &mut tokio::net::TcpStream) -> Option<String> {
 
 /// A whole Chat Completions answer of `message`, finishing for `finish`,
 /// reporting `prompt_tokens` where it says.
-fn whole(message: Value, finish: &str, prompt_tokens: Option<u64>) -> Value {
+pub(crate) fn whole(message: Value, finish: &str, prompt_tokens: Option<u64>) -> Value {
     let mut answer = json!({
         "id": "chatcmpl-answers",
         "object": "chat.completion",
@@ -140,7 +142,7 @@ fn whole(message: Value, finish: &str, prompt_tokens: Option<u64>) -> Value {
     answer
 }
 
-fn said(text: &str) -> Value {
+pub(crate) fn said(text: &str) -> Value {
     whole(
         json!({ "role": "assistant", "content": text }),
         "stop",

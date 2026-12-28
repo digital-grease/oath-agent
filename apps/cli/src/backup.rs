@@ -23,9 +23,10 @@
 //! Left out: the managed Python and its environments, made again; undo's
 //! restore store, unless `--with-restore-points`, its rows removed from the
 //! backup's copy and the copy rewritten so no page keeps them
-//! (`oath_store::restore::leave_out_of_backup`); and every token and key.
+//! (`oath_store::restore::leave_out_of_backup`); the conversations agent
+//! programs' tasks are held in; and every token and key.
 //! `--with-credentials` adds, said first, the state directory's accounts,
-//! remote servers' sign-ins and protected key files, and each keyring entry
+//! remote servers' and agent programs' sign-ins and protected key files, and each keyring entry
 //! under service `oath` read into a file, all `0600` in a `0700`
 //! `credentials/`. The host's identity and the egress authority are the
 //! machine's and never in a backup.
@@ -102,11 +103,16 @@ pub(crate) const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_
 const SETTLE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The state directory's parts a backup with credentials takes: a plan's
-/// accounts, a remote server's sign-ins and the protected key files, each
-/// a record and its tokens or a key. Never `host-id` or `egress-authority/`,
+/// accounts, a remote server's sign-ins, agent programs' and the protected key
+/// files, each a record and its tokens or a key. Never `host-id` or `egress-authority/`,
 /// the machine's own, nor `workload/`, the access cloud identities were given,
 /// which runs out within a day and is given again.
-const CREDENTIAL_DIRS: &[&str] = &["accounts", "oauth", oath_runtime::first_run::KEYS_DIRECTORY];
+const CREDENTIAL_DIRS: &[&str] = &[
+    "accounts",
+    "oauth",
+    oath_runtime::program_agents::SIGN_INS_DIRECTORY,
+    oath_runtime::first_run::KEYS_DIRECTORY,
+];
 
 /// What the data directory holds that a restore replaces, each moved aside
 /// whole.
@@ -456,6 +462,18 @@ fn take_into(
             what: "undo's restore points".to_owned(),
             why: "--with-restore-points adds them; without, the backup's restore points read \
                   as expired"
+                .to_owned(),
+        });
+    }
+    if places
+        .data
+        .join(oath_runtime::program_agents::TASKS_DIRECTORY)
+        .is_dir()
+    {
+        left_out.push(LeftOut {
+            what: "agent programs' conversations".to_owned(),
+            why: "each holds its project's text in the clear, for its task alone; what a program \
+                  changed is in its change set, and one that was paused is given its task again"
                 .to_owned(),
         });
     }

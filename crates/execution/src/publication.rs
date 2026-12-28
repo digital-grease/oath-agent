@@ -215,12 +215,30 @@ pub(crate) fn runs_of(
     let reader = db.reader()?;
     let not_found = || StoreError::NotFound {
         entity: "verifier",
-        id: verification.verifier_agent_id.to_string(),
+        id: verifier_named(verification),
     };
+    // A program's checks ran on its own task and in its own view, in the name
+    // of the agent that delegated it.
+    if let Some(program) = verification.program_task_id {
+        let task =
+            oath_store::repository::program_task::get(&reader, program)?.ok_or_else(not_found)?;
+        let view = task.workspace_id.ok_or_else(not_found)?;
+        return Ok((view, process::list_for_task(&reader, task.task_id)?));
+    }
     let verifier =
         agent::get_agent(&reader, verification.verifier_agent_id)?.ok_or_else(not_found)?;
     let view = verifier.workspace_id.ok_or_else(not_found)?;
     Ok((view, process::list_for_task(&reader, verifier.task_id)?))
+}
+
+/// Who gave `verification`, by its identity: the program's task where a program
+/// was the verifier, and otherwise the verifier child.
+#[must_use]
+pub fn verifier_named(verification: &ChangeSetVerification) -> String {
+    verification.program_task_id.map_or_else(
+        || verification.verifier_agent_id.to_string(),
+        |program| program.to_string(),
+    )
 }
 
 /// `changeset_id`'s latest verdict, if it has one.
@@ -321,7 +339,8 @@ pub fn describe_requiring(
     };
     let mut said = format!(
         "change set {} passed by verifier {} against revision {revision}",
-        verification.changeset_id, verification.verifier_agent_id
+        verification.changeset_id,
+        verifier_named(verification)
     );
     if let Some(checks) = checks {
         said.push_str(&format!(" on {} checks", checks.len()));
@@ -433,6 +452,7 @@ mod tests {
             id: ChangeSetVerificationId::generate(),
             changeset_id: ChangeSetId::generate(),
             verifier_agent_id: AgentId::generate(),
+            program_task_id: None,
             result_id: AgentResultId::generate(),
             verdict: Verdict::Pass,
             target_revision: format!("blake3:{}", "ab".repeat(32)),

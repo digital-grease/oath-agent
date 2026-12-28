@@ -889,8 +889,8 @@ fn hostile_repository(lab: &Lab) -> PathBuf {
 fn a_worktree_view_runs_nothing_a_repository_configures() {
     // Repository text never runs on the host: host Git is asked for a
     // worktree of a repository whose hooks, filter driver and fsmonitor would
-    // each run a program. None runs, and the view holds the committed blobs
-    // exactly, unfiltered.
+    // each run a program. None runs, and the view holds the folder as it is,
+    // what is not committed among it.
     let git_tool = Git::find().expect("host Git is installed where the backend looks");
     let lab = Lab::new();
     let marker = hostile_repository(&lab);
@@ -909,17 +909,18 @@ fn a_worktree_view_runs_nothing_a_repository_configures() {
     let dir = service.directory(&view);
     assert_eq!(
         std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
-        "pub fn one() {}\n",
-        "the committed blob, not the parent's uncommitted edit, and not filtered"
+        "pub fn uncommitted() {}\n",
+        "what its person has not committed is there to be worked on"
     );
     assert!(
         dir.join(".git").is_file(),
         "a worktree's pointer, not a repository"
     );
 
-    // A publish from it meets the uncommitted edit as a conflict.
+    // A publish from it meets an edit made since as a conflict.
     std::fs::write(dir.join("src/lib.rs"), "pub fn view() {}\n").unwrap();
     let changeset = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+    std::fs::write(lab.host.join("src/lib.rs"), "pub fn since() {}\n").unwrap();
     assert!(matches!(
         lab.publish(&root, changeset.id),
         PublishOutcome::Conflicted { .. }
@@ -1103,8 +1104,24 @@ fn a_partial_clone_never_fetches_so_no_remote_it_names_runs() {
         );
         std::fs::remove_file(&marker).unwrap();
 
+        // A view needs no file's object, and so is made without it.
         let service = lab.service_for(None);
         let root = lab.root(&service);
+        let view = service
+            .create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by())
+            .unwrap();
+        service.discard(view.id, "done", &lab.by()).unwrap();
+        assert!(!marker.exists(), "{variant}: a view fetched");
+
+        // It needs the commit's list of paths, and is refused without it.
+        let tree = git(&lab.host, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::remove_file(
+            lab.host
+                .join(".git/objects")
+                .join(&tree[..2])
+                .join(&tree[2..]),
+        )
+        .unwrap();
         let made = service.create_view(root.id, WorkspaceMode::OverlayRw, None, &lab.by());
         assert!(
             matches!(made, Err(WorkspaceError::Git(_))),
@@ -2577,4 +2594,111 @@ fn a_worktree_view_checks_a_committed_secret_path_out_empty() {
     );
     assert_eq!(lab.read(".env"), "TOKEN=s3cr3t\n");
     service.discard(view.id, "done", &lab.by()).unwrap();
+}
+
+// A repository's own build output is often larger than all it is built from.
+// What Git ignores and does not track is never walked, so however large it is a
+// view is made and its work is verified and published; a file tracked in an
+// ignored folder is there all the same.
+#[test]
+fn what_git_ignores_is_never_walked_however_large_it_is() {
+    let lab = Lab::new();
+    std::fs::write(lab.host.join(".gitignore"), "target/\n").unwrap();
+    std::fs::create_dir_all(lab.host.join("target/deep")).unwrap();
+    std::fs::write(lab.host.join("target/kept.txt"), "committed\n").unwrap();
+    git(&lab.host, &["init", "-q"]);
+    git(&lab.host, &["add", "-A"]);
+    git(&lab.host, &["add", "-f", "target/kept.txt"]);
+    git(&lab.host, &["commit", "-q", "-m", "base"]);
+    std::fs::create_dir_all(lab.host.join("build")).unwrap();
+    std::fs::write(lab.host.join(".git/info/exclude"), "build/\n").unwrap();
+    for i in 0..300 {
+        std::fs::write(lab.host.join(format!("build/{i}.o")), "x").unwrap();
+        std::fs::write(lab.host.join(format!("target/deep/{i}.o")), "x").unwrap();
+    }
+    std::fs::write(lab.host.join("new.txt"), "not committed\n").unwrap();
+
+    let service = lab
+        .service_for(None)
+        .with_walk_bounds(oath_execution::isolation::walk::Bounds {
+            entries: 100,
+            ..oath_execution::isolation::walk::Bounds::HOST
+        });
+    let root = lab.root(&service);
+    let made = overlay_changeset(&lab, &service, &root);
+    assert!(made.excluded_paths.is_empty(), "{made:?}");
+    let changed: Vec<&str> = made.file_changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(changed, ["added.txt", "src/lib.rs"]);
+
+    let owner: oath_core::ids::AgentId = lab.w.ids.next_id();
+    let view = service
+        .create_verification_view(made.id, owner, &lab.by())
+        .unwrap();
+    let dir = service.directory(&view);
+    assert!(!dir.join("build").exists() && !dir.join("target/deep").exists());
+    for (path, content) in [
+        ("target/kept.txt", "committed\n"),
+        ("new.txt", "not committed\n"),
+        ("src/lib.rs", "pub fn two() {}\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(path)).unwrap(),
+            content,
+            "{path}"
+        );
+    }
+}
+
+// Work that goes on from another's starts with it done, and what it hands back
+// holds both.
+#[test]
+fn a_view_can_start_from_anothers_change_set() {
+    let lab = Lab::new();
+    let service = lab.service_for(None);
+    let root = lab.root(&service);
+    let first = overlay_changeset(&lab, &service, &root);
+    for mode in [WorkspaceMode::OverlayRw, WorkspaceMode::SnapshotRo] {
+        let view = service
+            .create_view_holding(root.id, mode, None, &[first.id], &lab.by())
+            .unwrap();
+        let dir = service.directory(&view);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            "pub fn two() {}\n"
+        );
+        if mode == WorkspaceMode::SnapshotRo {
+            assert!(std::fs::write(dir.join("src/lib.rs"), "x").is_err());
+            continue;
+        }
+        std::fs::write(dir.join("more.txt"), "more\n").unwrap();
+        let both = service.finalize(view.id, Vec::new(), &lab.by()).unwrap();
+        let changed: Vec<&str> = both.file_changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(changed, ["added.txt", "more.txt", "src/lib.rs"]);
+        assert_eq!(
+            both.file_changes[2].base_hash,
+            first.file_changes[1].base_hash
+        );
+    }
+
+    // One whose folder has moved on under it is refused, and leaves nothing.
+    std::fs::write(lab.host.join("src/lib.rs"), "pub fn person() {}\n").unwrap();
+    let before = std::fs::read_dir(lab.state.join("workspaces"))
+        .unwrap()
+        .count();
+    let refused = service
+        .create_view_holding(
+            root.id,
+            WorkspaceMode::OverlayRw,
+            None,
+            &[first.id],
+            &lab.by(),
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("src/lib.rs"), "{refused}");
+    assert_eq!(
+        std::fs::read_dir(lab.state.join("workspaces"))
+            .unwrap()
+            .count(),
+        before
+    );
 }

@@ -639,6 +639,15 @@ pub fn remove_dead_hosts(
     root: &Path,
     processes: &dyn crate::sandbox::orphans::ProcessTable,
 ) -> Sweep {
+    sweep_dead_hosts(root, processes, remove_sockets)
+}
+
+/// [`remove_dead_hosts`], each dead host's directory removed by `remove`.
+pub(crate) fn sweep_dead_hosts(
+    root: &Path,
+    processes: &dyn crate::sandbox::orphans::ProcessTable,
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> Sweep {
     let mut sweep = Sweep::default();
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -665,7 +674,7 @@ pub fn remove_dead_hosts(
         if processes.start_time(pid) == Some(start) {
             continue;
         }
-        match remove_sockets(&path) {
+        match remove(&path) {
             Ok(()) => sweep.removed.push(path),
             Err(e) => sweep
                 .failures

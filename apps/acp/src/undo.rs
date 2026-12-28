@@ -82,8 +82,16 @@ pub(crate) fn command(text: &str) -> Option<Result<Command, RpcError>> {
     })
 }
 
+/// The words after `/tell` in a prompt's, if they are one: what the person
+/// tells an agent program at work, never sent as a prompt.
+pub(crate) fn told(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/tell")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 /// The commands every session offers beside its MCP prompts: those the one
-/// table of client commands marks the editor's, `/undo` and `/redo`, each with
+/// table of client commands marks the editor's, `/undo`, `/redo` and `/tell`,
+/// each with
 /// the table's help and arguments, so the editor offers what its parser takes
 /// and no other. The MCP prompts' own entry stands for each prompt an
 /// integration offers, which the adapter lists from the host.
@@ -431,7 +439,7 @@ mod tests {
         }
         let mut offered: Vec<String> = commands().into_iter().map(|c| c.name).collect();
         offered.sort();
-        assert_eq!(offered, ["redo", "undo"]);
+        assert_eq!(offered, ["redo", "tell", "undo"]);
         assert!(makes("restore"));
         assert!(!makes("cancel") && !makes("allow-once") && !makes(""));
     }
@@ -467,7 +475,7 @@ mod tests {
                 (!command.arguments.is_empty()).then_some(command.arguments)
             );
             assert!(
-                matches!(command_of(&typed), Some(Ok(_))),
+                matches!(command_of(&typed), Some(Ok(_))) || told(&typed).is_some(),
                 "{typed} is not read as a command"
             );
         }
@@ -482,7 +490,10 @@ mod tests {
             .filter(|command| !command.name.contains(' '))
         {
             let typed = format!("/{}", command.bare());
-            assert!(command_of(&typed).is_none(), "{typed} is read as a command");
+            assert!(
+                command_of(&typed).is_none() && told(&typed).is_none(),
+                "{typed} is read as a command"
+            );
         }
     }
 

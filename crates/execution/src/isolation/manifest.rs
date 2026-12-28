@@ -122,6 +122,21 @@ pub fn scan_with(
     bounds: Bounds,
     secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
 ) -> std::io::Result<Scanned> {
+    scan_leaving(root, bounds, secrets, None)
+}
+
+/// As [`scan_with`], without what `leaving` finds Git ignores and does not
+/// track, none of which is walked.
+///
+/// # Errors
+///
+/// As [`scan_within`], and where Git does not answer.
+pub(super) fn scan_leaving(
+    root: &Path,
+    bounds: Bounds,
+    secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
+    leaving: Option<&mut super::git::LeftOut>,
+) -> std::io::Result<Scanned> {
     let tree = Tree::open(root)?;
     let start = rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty())?;
     let mut scanning = Scanning {
@@ -132,6 +147,7 @@ pub fn scan_with(
         secrets: crate::secret_paths::SecretJudge::new(std::sync::Arc::clone(secrets)),
         linked: Vec::new(),
         secret_files: std::collections::HashSet::new(),
+        leaving,
     };
     let mut budget = Budget::new(bounds);
     walk::walk(
@@ -162,7 +178,7 @@ pub fn scan_with(
 }
 
 /// A manifest being made by a walk.
-struct Scanning {
+struct Scanning<'a> {
     manifest: WorkspaceManifest,
     /// What is a secret path, left out.
     secrets: crate::secret_paths::SecretJudge,
@@ -171,6 +187,8 @@ struct Scanning {
     /// Each secret file with more than one name, by identity: its other
     /// names are left out too.
     secret_files: std::collections::HashSet<(u64, u64)>,
+    /// What Git ignores and does not track, asked as it is listed.
+    leaving: Option<&'a mut super::git::LeftOut>,
 }
 
 /// `shown` as a manifest writes it, `/`-separated: each of its
@@ -186,15 +204,32 @@ pub(crate) fn written(shown: &Path) -> String {
     out
 }
 
-impl Visitor for Scanning {
+impl Visitor for Scanning<'_> {
     fn admit(&mut self, name: &OsStr, shown: &Path) -> Admit {
-        if skipped(name) {
+        if skipped(name)
+            || self
+                .leaving
+                .as_ref()
+                .is_some_and(|asked| asked.holds(&written(shown)))
+        {
             return Admit::Skip;
         }
         if name.to_str().is_none() || check_workspace_path(&written(shown)).is_err() {
             Admit::Other
         } else {
             Admit::Judge
+        }
+    }
+
+    fn listed(
+        &mut self,
+        shown: &Path,
+        _dir: &OwnedFd,
+        names: &[std::ffi::OsString],
+    ) -> std::io::Result<()> {
+        match &mut self.leaving {
+            Some(asked) => asked.listed(shown, names),
+            None => Ok(()),
         }
     }
 

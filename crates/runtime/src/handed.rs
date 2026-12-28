@@ -16,7 +16,11 @@
 //! reaches a child as the artifacts its parent's read stored, offered in the
 //! delegation's `artifacts`.
 
-use oath_core::capability::{Capability, IntegrationItem, ResourceScope};
+use oath_core::agent::CapabilityCeiling;
+use oath_core::capability::{
+    Capability, CapabilityGrant, DelegationPolicy, DenialReason, GrantConstraints, GrantLifetime,
+    IntegrationItem, ResourceScope,
+};
 use oath_core::event::{DomainEvent, NewEvent, SkillActivated, StreamRef};
 use oath_core::extension::{
     ExtensionIdentity, IntegrationSelection, IntegrationTransport, SkillActivation,
@@ -25,10 +29,11 @@ use oath_core::extension::{
 use oath_core::ids::{AgentId, ExtensionId, TaskId};
 use oath_core::task::ContextSpec;
 use oath_core::time::Timestamp;
-use oath_execution::CapabilityError;
 use oath_execution::capability::integration::{
     mcp_capability, skill_invoke_capability, skill_read_capability,
 };
+use oath_execution::delegation::{Delegate, derive_child_grant};
+use oath_execution::{CapabilityError, ChildGrantRequest};
 use oath_extensions::FoundKind;
 use oath_store::StateMutation;
 
@@ -193,6 +198,75 @@ pub fn resolve(
         });
     }
     Ok(items)
+}
+
+/// The grants `delegate` is given for what its delegation hands it: each
+/// derived from one of `held`, those its delegator holds of the item's
+/// capability and may pass on, narrowed to exactly that item, within `ceiling`.
+/// Every item named must be derivable: one that is not refuses the delegation,
+/// saying which and why. `called` is what it is given to, in a refusal.
+pub(crate) fn derive(
+    items: &[HandedItem],
+    held: &[CapabilityGrant],
+    delegate: Delegate,
+    ceiling: &CapabilityCeiling,
+    called: &str,
+    writer: &oath_store::EventWriter,
+    now: Timestamp,
+) -> Result<Vec<CapabilityGrant>, CapabilityError> {
+    let to = match delegate {
+        Delegate::Child(child) => format!("child {child}"),
+        Delegate::Program {
+            program_task_id, ..
+        } => format!("agent program's task {program_task_id}"),
+    };
+    let mut grants = Vec::new();
+    for item in items {
+        let parents: Vec<&CapabilityGrant> = held
+            .iter()
+            .filter(|g| g.capability == item.capability)
+            .collect();
+        let Some(parent) = parents
+            .iter()
+            .find(|g| g.delegation_policy.allowed)
+            .or_else(|| parents.first())
+        else {
+            return Err(refused(format!(
+                "`{}` cannot be handed: it is used under `{}`, which this agent does not hold, so \
+                 it cannot be delegated",
+                item.name, item.capability
+            )));
+        };
+        let request = ChildGrantRequest {
+            delegate,
+            capability: item.capability.clone(),
+            resource_scope: item.scope.clone(),
+            view: None,
+            lifetime: GrantLifetime::Task,
+            constraints: GrantConstraints::default(),
+            expires_at: None,
+            delegation: DelegationPolicy::default(),
+            reason: format!("handed to {to}: {}", item.name),
+        };
+        match derive_child_grant(parent, &request, ceiling, writer.ids().next(), now) {
+            Ok(grant) => grants.push(grant),
+            Err(DenialReason::AboveProfileCeiling) => {
+                return Err(refused(format!(
+                    "`{}` cannot be handed to `{called}`: it is used under `{}`, which its \
+                     ceiling does not hold; an explorer and a verifier are handed read tools and \
+                     skills alone",
+                    item.name, item.capability
+                )));
+            }
+            Err(reason) => {
+                return Err(refused(format!(
+                    "`{}` cannot be handed: `{}` cannot be delegated: {reason}",
+                    item.name, item.capability
+                )));
+            }
+        }
+    }
+    Ok(grants)
 }
 
 /// What a child's admission commits for what it was handed, beside its

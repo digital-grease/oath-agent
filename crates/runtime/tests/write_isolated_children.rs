@@ -2116,7 +2116,10 @@ async fn a_person_reads_a_change_set_and_the_session_lists_those_in_play() {
     )
     .unwrap()
     .expect("the session's change set");
-    assert_eq!(found.maker, Some(implementer.id));
+    assert_eq!(
+        (found.maker.agent_id, found.maker.program_task_id),
+        (implementer.id, None)
+    );
     assert_eq!(
         found.sizes,
         vec![Some("written by the child\n".len() as u64)]

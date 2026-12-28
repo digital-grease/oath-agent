@@ -149,13 +149,18 @@ pub fn build(
             .iter()
             .filter_map(oath_protocol::dto::AgentResultSummary::from_domain)
             .collect(),
+        program_tasks: oath_runtime::inspect::program_tasks(db, events, session_id)?
+            .iter()
+            .map(program_task_summary)
+            .collect(),
         changesets: oath_runtime::inspect::session_changesets(db, session_id)?
             .into_iter()
             .map(
                 |(changeset, made_by, verified)| oath_protocol::dto::PendingChangeset {
                     changeset_id: changeset.id,
                     status: changeset.status.into(),
-                    made_by,
+                    made_by: made_by.agent_id,
+                    program_task_id: made_by.program_task_id,
                     verified,
                 },
             )
@@ -206,6 +211,50 @@ pub fn build(
         continued_in: oath_runtime::restores::continues_in(db, session_id)?,
         cursor,
     })
+}
+
+/// A task given to an agent program as a client is shown it: the one projection
+/// of it, the snapshot's and `oath agents list`'s.
+#[must_use]
+pub fn program_task_summary(
+    found: &oath_runtime::inspect::ProgramTaskInspection,
+) -> oath_protocol::dto::ProgramTaskSummary {
+    use oath_protocol::dto::{ProgramQuestionSummary, ProgramTaskState, ProgramTaskSummary};
+    let task = &found.task;
+    ProgramTaskSummary {
+        program_task_id: task.id,
+        task_id: task.task_id,
+        program: found.program.clone(),
+        given_by: task.requested_by_agent_id,
+        role: task.role.into(),
+        objective: found.objective.clone(),
+        state: match (task.ending, task.pause) {
+            (Some(ending), _) => ending.into(),
+            (None, Some(_)) => ProgramTaskState::Paused,
+            (None, None) if task.is_running() => ProgramTaskState::Running,
+            (None, None) => ProgramTaskState::Waiting,
+        },
+        pause: task.pause.map(Into::into),
+        questions: found
+            .questions
+            .iter()
+            .map(|question| ProgramQuestionSummary {
+                message_id: question.id,
+                body: question.body.clone(),
+                asked_at: question.created_at,
+            })
+            .collect(),
+        model: task.model.clone(),
+        effort: task.effort.clone(),
+        continues: task.continues,
+        worked_ms: task.worked_ms,
+        limits: task.limits.into(),
+        used: task.report.as_ref().map(Into::into),
+        created_at: task.created_at,
+        ended_at: task.ended_at,
+        summary: found.unread.as_ref().map(|result| result.summary.clone()),
+        artifact_id: found.unread.as_ref().map(|result| result.artifact_id),
+    }
 }
 
 /// One question as a client is shown it: the extension that asked, by its

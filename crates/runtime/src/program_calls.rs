@@ -33,6 +33,7 @@
 //! are: plain files alone, through no link, none that looks like a secret.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -78,7 +79,7 @@ const MAX_REPORT_CHARS: usize = 16 * 1024;
 const MAX_REPORT_ITEMS: usize = 64;
 
 /// What a program's task was reported to have come to, checked.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Reported {
     /// What it did.
     pub summary: String,
@@ -107,6 +108,37 @@ pub trait Heard: Send + Sync + 'static {
 
     /// Its person let it search the web: it is to be given its search.
     fn may_search(&self);
+
+    /// It tells whoever gave it its task something, and goes on.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it was not passed on, for the program.
+    fn tells(&self, telling: Telling) -> Result<(), String>;
+}
+
+/// What a program tells whoever gave it its task, while it works.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Telling {
+    /// What it is.
+    pub kind: TellingKind,
+    /// Its words.
+    pub words: String,
+    /// The question it answers, where it answers one.
+    #[serde(default)]
+    pub in_reply_to: Option<oath_core::ids::AgentMessageId>,
+}
+
+/// What kind of thing a program tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TellingKind {
+    /// How far it is, or something it found that whoever waits would want now.
+    Progress,
+    /// The answer to what it was asked.
+    Answer,
+    /// It cannot go on without something, and says what.
+    Blocked,
 }
 
 /// What the calls of one program's task are made with.
@@ -130,8 +162,8 @@ pub(crate) struct Parts {
     pub(crate) delegated_by: TaskId,
     /// The turn it was delegated in.
     pub(crate) delegated_in: TurnId,
-    /// What its calls are caused by: its start.
-    pub(crate) started: EventId,
+    /// What its calls are caused by: its last start.
+    pub(crate) started: Mutex<EventId>,
     /// Its configured name.
     pub(crate) name: String,
     /// Whether its person's configuration says it keeps what it is told.
@@ -141,7 +173,7 @@ pub(crate) struct Parts {
     /// Whether this host's memory is there to read.
     pub(crate) memory: bool,
     /// Whether it could be given a search of its own and has not been.
-    pub(crate) could_search: bool,
+    pub(crate) could_search: AtomicBool,
     /// Its view, on the host.
     pub(crate) view: std::path::PathBuf,
     /// The shape its result is to have, where its delegation gave one.
@@ -180,24 +212,42 @@ struct Waiting {
 /// One wait under way, over when it is dropped.
 struct OneWait<'a>(&'a Waiting);
 
+/// A program's own wait for an answer, counted with its calls' waits and over
+/// when it is dropped.
+pub(crate) struct AWait(Arc<Inner>);
+
+impl Drop for AWait {
+    fn drop(&mut self) {
+        self.0.waiting.leave();
+    }
+}
+
 impl Waiting {
     fn begin(&self) -> OneWait<'_> {
+        self.enter();
+        OneWait(self)
+    }
+
+    fn enter(&self) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         *open += 1;
         if *open == 1 {
             self.clock.begin();
         }
-        OneWait(self)
+    }
+
+    fn leave(&self) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        *open -= 1;
+        if *open == 0 {
+            self.clock.end();
+        }
     }
 }
 
 impl Drop for OneWait<'_> {
     fn drop(&mut self) {
-        let mut open = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
-        *open -= 1;
-        if *open == 0 {
-            self.0.clock.end();
-        }
+        self.0.leave();
     }
 }
 
@@ -211,6 +261,7 @@ const SIGNAL: &str = "signal";
 const STOP: &str = "stop";
 const REPORT: &str = "report";
 const ASK_TO_SEARCH: &str = "ask_to_search";
+const TELL: &str = "tell";
 
 /// Those of this host's own tools a program may call as they are.
 fn as_they_are(name: &str) -> bool {
@@ -418,6 +469,29 @@ impl ProgramCalls {
         self.0.waiting.clock.watch()
     }
 
+    /// A question of its own waits for its answer until this is dropped: time
+    /// its wall time is not held to either.
+    pub(crate) fn asks(&self) -> AWait {
+        self.0.waiting.enter();
+        AWait(Arc::clone(&self.0))
+    }
+
+    /// It was started, or taken up again: what its calls are caused by from
+    /// here on.
+    pub(crate) fn began(&self, started: EventId) {
+        *self
+            .0
+            .parts
+            .started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = started;
+    }
+
+    /// It has its own search now, and asks for it no more.
+    pub(crate) fn searches(&self) {
+        self.0.parts.could_search.store(false, Ordering::Relaxed);
+    }
+
     /// Whose the processes its calls started are, for whoever ends them with its
     /// work.
     #[must_use]
@@ -539,9 +613,10 @@ impl Parts {
             });
             names.insert(name, tool.name);
         }
-        if self.could_search {
+        if self.could_search.load(Ordering::Relaxed) {
             out.push(asks_to_search());
         }
+        out.push(tells());
         out.push(self.reports());
         (out, names)
     }
@@ -714,6 +789,32 @@ fn commands() -> Vec<OfferedTool> {
     ]
 }
 
+fn tells() -> OfferedTool {
+    OfferedTool {
+        name: TELL.to_owned(),
+        description: "Tell whoever gave you this task something while you work, and go on: how \
+                      far you are when it takes long, something you found that they would want to \
+                      know now, the answer to a question they asked you, or that you are blocked \
+                      and by what. Your result is given with `report`, not here."
+            .to_owned(),
+        input_schema: json!({
+            "type": "object", "required": ["kind", "words"], "additionalProperties": false,
+            "properties": {
+                "kind": {"type": "string", "enum": ["progress", "answer", "blocked"]},
+                "words": {
+                    "type": "string", "minLength": 1,
+                    "maxLength": oath_core::agent::AgentMessage::MAX_BODY_BYTES,
+                },
+                "in_reply_to": {
+                    "type": "string",
+                    "description": "For an answer: the id you were given with the question.",
+                },
+            },
+        }),
+        read_only: false,
+    }
+}
+
 fn asks_to_search() -> OfferedTool {
     OfferedTool {
         name: ASK_TO_SEARCH.to_owned(),
@@ -752,6 +853,12 @@ impl Tools for ProgramCalls {
                         "taken, with {kept} file(s) kept; if you are told no more, you are done"
                     )),
                     Err(why) => Answered::failed(format!("not taken: {why}")),
+                };
+            }
+            Ok(Asked::Telling(telling)) => {
+                return match self.0.parts.heard.tells(telling) {
+                    Ok(()) => said("told; go on"),
+                    Err(why) => Answered::failed(format!("not told: {why}")),
                 };
             }
             Err(why) => return Answered::failed(why),
@@ -802,6 +909,7 @@ fn answered(outcome: ToolOutcome) -> Answered {
 enum Asked {
     Tool(ToolCall),
     Report(Written),
+    Telling(Telling),
 }
 
 impl ProgramCalls {
@@ -822,7 +930,10 @@ impl ProgramCalls {
                     .map_err(|error| format!("not taken: {error}"))?;
                 parsed(arguments).map(Asked::Report)
             }
-            ASK_TO_SEARCH if parts.could_search => control(PROGRAM_SEARCH, &arguments),
+            TELL => parsed(arguments).map(Asked::Telling),
+            ASK_TO_SEARCH if parts.could_search.load(Ordering::Relaxed) => {
+                control(PROGRAM_SEARCH, &arguments)
+            }
             RUN if parts.runs() => parsed::<Command>(arguments)?.call("exec").map(Asked::Tool),
             START if parts.runs() => parsed::<Command>(arguments)?
                 .call("process.start")
@@ -853,8 +964,9 @@ impl Inner {
         let parts = &self.parts;
         let asks = within.is_none() && parts.waits.asks_a_person();
         let ledger = parts.ledger();
+        let started = *parts.started.lock().unwrap_or_else(PoisonError::into_inner);
         let (operation_id, requested) =
-            ledger.requested(call, &call.arguments, within.unwrap_or(parts.started))?;
+            ledger.requested(call, &call.arguments, within.unwrap_or(started))?;
         let mut last = requested;
         let context = parts.context(parts.task.task_id, operation_id, requested);
         // What may not leave this host is refused before anything is asked.
@@ -1274,6 +1386,23 @@ impl Parts {
         }
         if written.summary.trim().is_empty() {
             return Err("its summary says nothing".to_owned());
+        }
+        // A verdict its own checks do not bear out is no verdict.
+        if self.task.role == EpistemicRole::Verifier {
+            let rests = written
+                .details
+                .clone()
+                .and_then(|details| {
+                    serde_json::from_value::<oath_core::workspace::VerifierDetails>(details).ok()
+                })
+                .is_some_and(|details| details.rests_on_its_checks());
+            if !rests {
+                return Err(
+                    "a PASS rests on at least one check that PASSED and none that FAILED; run \
+                     what you need to, or give a FAIL and say what failed"
+                        .to_owned(),
+                );
+            }
         }
         if words.map(|said| said.chars().count()).sum::<usize>() > MAX_REPORT_CHARS {
             return Err(format!(

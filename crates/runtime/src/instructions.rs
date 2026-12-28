@@ -1106,7 +1106,7 @@ fn keep(artifacts: &dyn ArtifactStore, text: &str) -> RuntimeResult<oath_core::i
 
 /// Whether a person's trust in the folder at `host_path` is in force now,
 /// matched by its path as policy files' trust is.
-fn trusted(db: &Database, clock: &dyn Clock, host_path: &str) -> RuntimeResult<bool> {
+pub(crate) fn trusted(db: &Database, clock: &dyn Clock, host_path: &str) -> RuntimeResult<bool> {
     let subject = oath_core::workspace::WorkspaceTrustSubject::repository_path(host_path)?;
     Ok(
         oath_store::repository::trust::find_in_force(&db.reader()?, &subject)?

@@ -261,6 +261,22 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
         oath_core::ids::ExtensionId,
     )>,
+    /// The authority of giving a task to an agent program, and the host that
+    /// runs them, when this agent may.
+    programs: Option<(
+        Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
+        crate::session::InProcessSessionRuntime,
+    )>,
+}
+
+/// Which workers other than its own children an agent has: what its tools say
+/// of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OtherWorkers {
+    /// Remote agents, which other hosts run.
+    pub remote: bool,
+    /// Agent programs, which this host runs.
+    pub programs: bool,
 }
 
 /// An agent program's request to search the web itself while it works: no
@@ -290,7 +306,20 @@ impl ToolCatalog {
             child: None,
             overlay: None,
             program: None,
+            programs: None,
         }
+    }
+
+    /// The same catalogue, with `agents.delegate_program`, authorized by
+    /// `capability` and given to `host` to run.
+    #[must_use]
+    pub(crate) fn with_programs(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
+        host: crate::session::InProcessSessionRuntime,
+    ) -> Self {
+        self.programs = Some((capability, host));
+        self
     }
 
     /// The same catalogue, for what the agent program `integration_id` has
@@ -451,13 +480,14 @@ impl ToolCatalog {
     /// `agents.message`'s descriptor.
     #[must_use]
     pub fn message_descriptor() -> ToolDescriptor {
-        Self::message_descriptor_for(false)
+        Self::message_descriptor_for(OtherWorkers::default())
     }
 
     /// `agents.message`'s descriptor, which for an agent with remote agents
-    /// to delegate to also answers a remote task's question.
+    /// to delegate to also answers a remote task's question, and for one with
+    /// agent programs also speaks to them.
     #[must_use]
-    pub fn message_descriptor_for(remote: bool) -> ToolDescriptor {
+    pub fn message_descriptor_for(others: OtherWorkers) -> ToolDescriptor {
         let mut descriptor = ToolDescriptor {
             name: "agents.message".into(),
             description: "Send a short, typed message to your parent or one of your own \
@@ -488,13 +518,28 @@ impl ToolCatalog {
                 }
             }),
         };
-        if remote {
+        if others != OtherWorkers::default() {
+            descriptor.input_schema["required"] = serde_json::json!(["type", "body"]);
+        }
+        if others.programs {
+            descriptor.description.push_str(
+                " To speak to an agent program at work, name its task in `to_program_task` in \
+                 place of `to`: an ANSWER to what it asked, naming the QUESTION in \
+                 `in_reply_to`, or a COORDINATION, which steers it as it works. It is sent to \
+                 the program, as its delegation was. What is its person's to decide, ask them \
+                 with person.ask before you answer.",
+            );
+            descriptor.input_schema["properties"]["to_program_task"] = serde_json::json!({
+                "type": "string",
+                "description": "A task you gave an agent program, at work or waiting for an answer."
+            });
+        }
+        if others.remote {
             descriptor.description.push_str(
                 " To answer a remote task's QUESTION, name it in `to_remote_task` in place of \
                  `to`, as an ANSWER with `in_reply_to`: it is sent to the remote agent, as a \
                  delegation is, and nothing else of this session goes with it.",
             );
-            descriptor.input_schema["required"] = serde_json::json!(["type", "body"]);
             descriptor.input_schema["properties"]["to_remote_task"] = serde_json::json!({
                 "type": "string",
                 "description": "A remote task you delegated that asked you a QUESTION."
@@ -574,6 +619,135 @@ impl ToolCatalog {
                                           "minimum": crate::remote_tasks::MIN_WALL_TIME_MS,
                                           "maximum": crate::remote_tasks::MAX_WALL_TIME_MS }
                 }
+        })
+    }
+
+    /// Which workers other than its own children the agent of this catalogue
+    /// has: those that take part now, and programs whose tasks `session_id`
+    /// still holds.
+    #[must_use]
+    pub fn other_workers(&self, session_id: oath_core::ids::SessionId) -> OtherWorkers {
+        OtherWorkers {
+            remote: self.remote_descriptor().is_some(),
+            programs: self
+                .programs
+                .as_ref()
+                .is_some_and(|(_, host)| host.has_programs(session_id)),
+        }
+    }
+
+    /// `agents.delegate_program`'s descriptor, naming the agent programs that
+    /// take part now and what each was last seen to offer, or `None` when none
+    /// does.
+    #[must_use]
+    pub fn program_descriptor(&self) -> Option<ToolDescriptor> {
+        // One is waited for by a join, as a child is.
+        self.agents.as_ref()?;
+        let (_, host) = self.programs.as_ref()?;
+        let programs = host.programs_taking_part().ok()?;
+        if programs.is_empty() {
+            return None;
+        }
+        let mut listed = String::new();
+        for (target, offers) in &programs {
+            let config = &target.agent.config;
+            listed.push_str(&format!("\n- {}", target.agent.name));
+            if let Some(said) = &config.description {
+                listed.push_str(&format!(": {said}"));
+            }
+            listed.push_str(if config.commands {
+                ". It runs commands"
+            } else {
+                ". It runs no commands, so it is no verifier"
+            });
+            listed.push_str(&format!(
+                ", and works at most {} minutes on a task.",
+                config.wall_time_minutes
+            ));
+            if let Some(model) = &config.model {
+                listed.push_str(&format!(" Its model is {model}."));
+            } else if !offers.models.is_empty() {
+                listed.push_str(&format!(" Models: {}.", offers.models.join(", ")));
+            }
+            if !offers.efforts.is_empty() {
+                listed.push_str(&format!(" Efforts: {}.", offers.efforts.join(", ")));
+            }
+        }
+        Some(ToolDescriptor {
+            name: crate::program_tasks::TOOL.into(),
+            description: format!(
+                "Give a task to an agent program that runs on this machine beside you, on its \
+                 person's own plan with its vendor, which a person configured and enabled. It is \
+                 a worker as your children are, with its own model: an explorer reads, an \
+                 implementer changes files in a view of its own and hands back a change set, a \
+                 verifier checks one change set you hand it in `inputs`. It starts at once and \
+                 works while you go on; it may ask you things, and you may steer it, with \
+                 agents.message. Its report is its assertion, which this host has not verified; \
+                 what it changed, this host reads itself. To have an ended task put right, \
+                 delegate again with `continues`: it goes on in the same conversation and files. \
+                 What it is told and reads goes to its vendor; a person is asked first unless \
+                 they have answered for it. Programs you may give a task to:{listed}"
+            ),
+            input_schema: Self::program_input_schema(
+                &programs
+                    .iter()
+                    .map(|(target, _)| target.agent.name.clone())
+                    .collect::<Vec<_>>(),
+            ),
+        })
+    }
+
+    /// `agents.delegate_program`'s input schema, naming `programs`, the agent
+    /// programs that take part: what the SDK's `agents.delegate_program` takes.
+    #[must_use]
+    pub fn program_input_schema(programs: &[String]) -> serde_json::Value {
+        use crate::program_tasks as tasks;
+        let text = serde_json::json!({ "type": "string", "maxLength": tasks::MAX_TEXT_BYTES });
+        serde_json::json!({
+            "type": "object", "required": ["objective"], "additionalProperties": false,
+            "properties": {
+                "program": { "type": "string", "enum": programs },
+                "role": { "type": "string", "enum": ["explorer", "implementer", "verifier"] },
+                "objective": text,
+                "deliverable": text,
+                "success_criteria": { "type": "array", "maxItems": tasks::MAX_CRITERIA,
+                                      "items": { "type": "string" } },
+                "constraints": { "type": "array", "items": { "type": "string" },
+                                 "description": "Ids of this task's active constraints to bind it by." },
+                "files": { "type": "array", "maxItems": tasks::MAX_NAMED,
+                           "items": { "type": "string" },
+                           "description": "Workspace paths to start it from; a picture or a PDF is shown to it." },
+                "artifacts": { "type": "array", "maxItems": tasks::MAX_NAMED,
+                               "items": { "type": "string" },
+                               "description": "Artifacts of this session to show it." },
+                "inputs": { "type": "array",
+                            "description": "What it is handed of your ended workers': a RESULT, told, or a CHANGESET, laid in its files. A verifier is handed exactly one change set.",
+                            "items": { "type": "object", "required": ["kind", "id"], "additionalProperties": false,
+                                       "properties": { "kind": { "type": "string", "enum": ["RESULT", "CHANGESET"] },
+                                                       "id": { "type": "string" } } } },
+                "result_schema": { "type": "object",
+                                   "description": "JSON Schema for task-specific fields it returns under `details`. Not for a verifier." },
+                "skills": { "type": "array", "items": { "type": "string" },
+                            "maxItems": oath_core::task::MAX_HANDED_SKILLS,
+                            "description": "Declarative skills from your catalog to hand it, by name." },
+                "tools": { "type": "array", "items": { "type": "string" },
+                           "description": "MCP tools and executable skill exports to hand it, by local name; its calls are asked about as yours are." },
+                "model": { "type": "string", "description": "One of its models; its own choice if left out." },
+                "effort": { "type": "string", "description": "One of its efforts; its own choice if left out." },
+                "budget": {
+                    "type": "object", "additionalProperties": false,
+                    "description": "Limits, only where you want them: at one it finishes and is paused, its work kept.",
+                    "properties": {
+                        "max_wall_time_ms": { "type": "integer", "minimum": tasks::MIN_WALL_TIME_MS },
+                        "max_tokens": { "type": "integer", "minimum": 1 },
+                        "max_plan_percent": { "type": "integer", "minimum": 1, "maximum": 100,
+                                              "description": "The share of a quota window of its plan's." },
+                        "max_credits": { "type": "integer", "minimum": 1 }
+                    }
+                },
+                "continues": { "type": "string",
+                               "description": "An ended task of yours to go on from, in place of `program` and `role`: say in `objective` what to put right." }
+            }
         })
     }
 
@@ -780,13 +954,17 @@ impl ToolCatalog {
     }
 
     /// The agent tools' descriptors, whose join for an agent with remote
-    /// agents to delegate to also waits for remote tasks.
+    /// agents to delegate to also waits for remote tasks, and which for one with
+    /// agent programs also wait for, end and take up their tasks.
     #[must_use]
-    pub fn agent_descriptors_for(remote: bool) -> Vec<ToolDescriptor> {
+    pub fn agent_descriptors_for(others: OtherWorkers) -> Vec<ToolDescriptor> {
         let mut descriptors = Self::agent_descriptors();
-        if remote {
-            for descriptor in &mut descriptors {
-                if descriptor.name == "agents.join" {
+        for descriptor in &mut descriptors {
+            if others.programs {
+                descriptor_for_programs(descriptor);
+            }
+            if others.remote && descriptor.name == "agents.join" {
+                {
                     descriptor.description.push_str(
                         " It waits for the remote tasks you delegated as for children: name \
                          them in `remote_task_ids`, or name nothing to wait for every one still \
@@ -1543,18 +1721,17 @@ impl ToolCatalog {
                             context.agent_id,
                             &request.agent_ids,
                             &request.remote_task_ids,
+                            &request.program_task_ids,
                         )?;
-                        // What ends it early: its children's unread questions
-                        // and blocks, which the host's own join never shows.
-                        let wake = if request.at_turn_end {
-                            Vec::new()
-                        } else {
-                            crate::messages::wake_messages(
-                                host.database(),
-                                context.agent_id,
-                                &targets,
-                            )?
-                        };
+                        // What ends it early: its workers' unread questions
+                        // and blocks, of which the host's own join shows a
+                        // program's alone.
+                        let wake = crate::messages::waking(
+                            host.database(),
+                            context.agent_id,
+                            &targets,
+                            request.at_turn_end,
+                        )?;
                         Ok((authorization, PreparedRequest::Join { targets, wake }))
                     }),
                 None => Err(CapabilityError::UnsupportedOperation {
@@ -1579,12 +1756,24 @@ impl ToolCatalog {
             // Authorized as a delegation is: the same capability, and the
             // same admission's checks when it runs.
             "agents.restart" => match &self.agents {
-                Some((capability, _)) => parse::<crate::agents::CancelRequest>(&call.arguments)
-                    .and_then(|request| {
-                        Ok((
+                Some((capability, _)) => parse::<crate::agents::RestartRequest>(&call.arguments)
+                    .and_then(|request| match request.checked()? {
+                        crate::agents::Restarted::Child(agent_id) => Ok((
                             capability.authorize_spawn(context)?,
-                            PreparedRequest::Restart(request.agent_id),
-                        ))
+                            PreparedRequest::Restart(agent_id),
+                        )),
+                        crate::agents::Restarted::Program(id, with) => {
+                            let (integrations, host) = self.program_host()?;
+                            let given = host.callers_program_task(context, id)?;
+                            let extended = host.check_going_on(&given, &with, false)?;
+                            // More of its work is more of what it was given to
+                            // do, asked about as that was.
+                            Ok((
+                                integrations
+                                    .authorize_program_delegation(context, given.integration_id)?,
+                                PreparedRequest::RestartProgram(Box::new((given, with, extended))),
+                            ))
+                        }
                     }),
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this agent has no children to restart".to_owned(),
@@ -1602,8 +1791,22 @@ impl ToolCatalog {
                 Some((capability, host)) => parse::<crate::agents::CancelRequest>(&call.arguments)
                     .and_then(|request| {
                         let authorization = capability.authorize_cancel(context)?;
-                        let target = host.cancel_target(context.agent_id, request.agent_id)?;
-                        Ok((authorization, PreparedRequest::CancelChild(target)))
+                        let request = match (request.agent_id, request.program_task_id) {
+                            (Some(agent_id), None) => PreparedRequest::CancelChild(
+                                host.cancel_target(context.agent_id, agent_id)?,
+                            ),
+                            (None, Some(id)) => PreparedRequest::CancelProgram(Box::new(
+                                self.program_host()?.1.callers_program_task(context, id)?,
+                            )),
+                            _ => {
+                                return Err(CapabilityError::InvalidArguments {
+                                    detail: "agents.cancel names one child in `agent_id`, or one \
+                                             program's task in `program_task_id`"
+                                        .to_owned(),
+                                });
+                            }
+                        };
+                        Ok((authorization, request))
                     }),
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this agent has no children to cancel".to_owned(),
@@ -1657,6 +1860,27 @@ impl ToolCatalog {
                         detail: "this agent delegated nothing to a remote agent".to_owned(),
                     }),
                 }
+            }
+            // What a program is told goes to its vendor, authorized as giving it
+            // its task is.
+            "agents.message" if crate::messages::addresses_program_task(&call.arguments) => {
+                serde_json::from_str::<crate::messages::MessageRequest>(&call.arguments)
+                    .map_err(|_| CapabilityError::InvalidArguments {
+                        detail: "agents.message to a program's task takes to_program_task, type \
+                                 and body, with in_reply_to for an ANSWER"
+                            .to_owned(),
+                    })
+                    .and_then(|request| {
+                        let (capability, host) = self.program_host()?;
+                        let words = host.check_tell(context, &request)?;
+                        Ok((
+                            capability.authorize_program_delegation(
+                                context,
+                                words.given.integration_id,
+                            )?,
+                            PreparedRequest::TellProgram(Box::new(words)),
+                        ))
+                    })
             }
             // Its words are screened before anything records them; the
             // recipient, the question an answer answers and each reference
@@ -1805,6 +2029,28 @@ impl ToolCatalog {
                     detail: "this agent delegates to no remote agent".to_owned(),
                 }),
             },
+            // A delegation to an agent program, the root's alone, asked about
+            // first; what it could not do is said before anyone is asked. The
+            // artifacts it names are read under the caller's own grants, and its
+            // files are its view's.
+            crate::program_tasks::TOOL => {
+                parse::<crate::program_tasks::DelegateProgramRequest>(&call.arguments)
+                    .and_then(crate::program_tasks::DelegateProgramRequest::checked)
+                    .and_then(|request| {
+                        let (capability, host) = self.program_host()?;
+                        let asked = host.resolve_program(context, request)?;
+                        let mut authorization = capability
+                            .authorize_program_delegation(context, asked.target.extension.id)?;
+                        if !asked.request.artifacts.is_empty() {
+                            authorization =
+                                authorization.joined(self.artifacts.authorize_read(context)?)?;
+                        }
+                        Ok((
+                            authorization,
+                            PreparedRequest::DelegateProgram(Box::new(asked)),
+                        ))
+                    })
+            }
             // A resource of an MCP integration, by its URI, its reach
             // decided before anything is asked.
             crate::resources::TOOL => match &self.extensions {
@@ -1882,6 +2128,25 @@ impl ToolCatalog {
             }),
             Err(error) => Err(Box::new(self.failed_call(operation_id, call, &error))),
         }
+    }
+
+    /// The authority of giving an agent program a task, and who runs them.
+    fn program_host(
+        &self,
+    ) -> Result<
+        (
+            &Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
+            &crate::session::InProcessSessionRuntime,
+        ),
+        CapabilityError,
+    > {
+        self.programs
+            .as_ref()
+            .filter(|_| self.agents.is_some())
+            .map(|(capability, host)| (capability, host))
+            .ok_or_else(|| CapabilityError::UnsupportedOperation {
+                detail: "this agent gives no task to agent programs".to_owned(),
+            })
     }
 
     /// Exercise a call whose authority [`Self::prepare`] decided, ending a
@@ -2443,6 +2708,32 @@ impl ToolCatalog {
                     detail: "this agent has no children to cancel".to_owned(),
                 }),
             },
+            PreparedRequest::DelegateProgram(asked) => {
+                let (_, host) = self.program_host()?;
+                host.delegate_program(&authorization, &asked, self.extensions(), mark)
+                    .await
+                    .map(Success::from_extension)
+            }
+            PreparedRequest::TellProgram(words) => {
+                let (_, host) = self.program_host()?;
+                host.tell_program(&authorization, &words, mark)
+                    .await
+                    .map(Success::from_extension)
+            }
+            PreparedRequest::CancelProgram(given) => {
+                oath_execution::capability::agents::require_cancel(&authorization)?;
+                let (_, host) = self.program_host()?;
+                host.cancel_program(&given, mark)
+                    .await
+                    .map(Success::from_extension)
+            }
+            PreparedRequest::RestartProgram(restart) => {
+                let (given, with, extended) = *restart;
+                let (_, host) = self.program_host()?;
+                host.restart_program(&authorization, &given, &with, extended, mark)
+                    .await
+                    .map(Success::from_extension)
+            }
             PreparedRequest::Extension(request) => match &self.extensions {
                 Some((_, host)) => {
                     mark.dispatched(Vec::new())?;
@@ -2558,6 +2849,68 @@ impl ToolCatalog {
                 Ok(success)
             }
         }
+    }
+}
+
+/// What one of the agent tools also does with agent programs' tasks.
+fn descriptor_for_programs(descriptor: &mut ToolDescriptor) {
+    let task = |about: &str| serde_json::json!({ "type": "string", "description": about });
+    let either = |schema: &mut serde_json::Value| {
+        if let Some(schema) = schema.as_object_mut() {
+            schema.remove("required");
+        }
+    };
+    match descriptor.name.as_str() {
+        "agents.join" => {
+            descriptor.description.push_str(
+                " It waits for the tasks you gave agent programs as for children: name them in \
+                 `program_task_ids`, or name nothing to wait for every one at work and to read \
+                 each that ended meanwhile. A program's \
+                 QUESTION ends it early as a child's does, and so does one that is paused \
+                 because its plan, its time or its budget ran out: the join says what can be \
+                 done about it.",
+            );
+            descriptor.input_schema["properties"]["program_task_ids"] =
+                serde_json::json!({ "type": "array", "items": { "type": "string" } });
+        }
+        "agents.cancel" => {
+            descriptor.description.push_str(
+                " Or end a task you gave an agent program, named in `program_task_id`, at work \
+                 or not: what it changed so far is kept as a change set.",
+            );
+            either(&mut descriptor.input_schema);
+            descriptor.input_schema["properties"]["program_task_id"] =
+                task("A task you gave an agent program, in place of `agent_id`.");
+        }
+        "agents.restart" => {
+            descriptor.description.push_str(
+                " Or take up a paused task you gave an agent program, named in \
+                 `program_task_id`, where it was, with whatever it needs to go on: more time, \
+                 more of its budget, or another model. One at work is given more with it too.",
+            );
+            either(&mut descriptor.input_schema);
+            let properties = &mut descriptor.input_schema["properties"];
+            properties["program_task_id"] =
+                task("A task you gave an agent program, in place of `agent_id`.");
+            properties["more_time_ms"] = serde_json::json!({ "type": "integer", "minimum": 1 });
+            properties["more"] = serde_json::json!({
+                "type": "object", "additionalProperties": false,
+                "description": "How much more it may use of what its delegation limited.",
+                "properties": {
+                    "tokens": { "type": "integer", "minimum": 1 },
+                    "plan_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "credits": { "type": "integer", "minimum": 1 }
+                }
+            });
+            properties["model"] = task("Another of its models to go on with.");
+            properties["effort"] = task("Another effort to go on with.");
+            properties["when_plan_returns"] = serde_json::json!({
+                "type": "boolean",
+                "description": "For one whose plan ran out: have it go on by itself when the plan returns. Nobody waits for it until then."
+            });
+            properties["say"] = task("What to tell it as it goes on.");
+        }
+        _ => {}
     }
 }
 
@@ -2789,14 +3142,16 @@ impl PreparedCall {
         }
     }
 
-    /// Whether the call sends to a remote agent: a delegation, or an answer
-    /// to a remote task's question, which the turn's external-call budget
-    /// counts.
+    /// Whether the call is one the turn's external-call budget counts: a send
+    /// to a remote agent, a delegation or an answer to a remote task's question,
+    /// or a task given to an agent program.
     #[must_use]
-    pub const fn sends_to_remote_agent(&self) -> bool {
+    pub const fn sends_to_another_agent(&self) -> bool {
         matches!(
             self.request,
-            PreparedRequest::DelegateRemote(_) | PreparedRequest::RemoteAnswer(_)
+            PreparedRequest::DelegateRemote(_)
+                | PreparedRequest::RemoteAnswer(_)
+                | PreparedRequest::DelegateProgram(_)
         )
     }
 
@@ -3014,6 +3369,21 @@ enum PreparedRequest {
     ),
     /// `agents.message` answering a remote task's question, checked.
     RemoteAnswer(Box<crate::remote_tasks::RemoteAnswer>),
+    /// `agents.delegate_program`: the program and its task, resolved.
+    DelegateProgram(Box<crate::program_tasks::Asked>),
+    /// `agents.message` to a program's task, checked.
+    TellProgram(Box<crate::session::ProgramWords>),
+    /// `agents.cancel`, of a task the caller gave a program.
+    CancelProgram(Box<oath_core::program_agent::ProgramTask>),
+    /// `agents.restart`, of a task the caller gave a program: what it goes on
+    /// with, as asked and as checked.
+    RestartProgram(
+        Box<(
+            oath_core::program_agent::ProgramTask,
+            crate::session::GoingOn,
+            oath_core::event::ProgramTaskExtended,
+        )>,
+    ),
     /// `agents.cancel`, against the caller's own child.
     CancelChild(oath_core::ids::AgentId),
     /// `agents.restart`, of the caller's own lost child.
@@ -3379,8 +3749,16 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         // note are settled the same way, by whether this host's own store
         // committed it: a person is not asked what the store can
         // answer.
-        "agents.cancel" | "agents.delegate" | "agents.restart" | "agents.message"
-        | "memory.propose" | "memory.note" => RecoveryStrategy::ReconcileAgentRegistry,
+        // So is giving an agent program a task, or telling it something: the
+        // store records it before the program is told, and a host that starts
+        // finds it there.
+        "agents.cancel"
+        | "agents.delegate"
+        | crate::program_tasks::TOOL
+        | "agents.restart"
+        | "agents.message"
+        | "memory.propose"
+        | "memory.note" => RecoveryStrategy::ReconcileAgentRegistry,
         // The supervisor commits a process's record before it spawns it, so
         // a record says it may have started and its absence that it did not.
         "process.start" => RecoveryStrategy::ReconcileSupervisor,

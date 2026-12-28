@@ -153,6 +153,21 @@
           "const": "agent.cancel"
         },
         {
+          "description": "Tell an agent program at work on a task something: the person's act.",
+          "type": "string",
+          "const": "program_task.tell"
+        },
+        {
+          "description": "Have a program's task go on, with whatever more it needs: the person's\nact.",
+          "type": "string",
+          "const": "program_task.resume"
+        },
+        {
+          "description": "End a program's task, what it changed so far kept: the person's act.",
+          "type": "string",
+          "const": "program_task.cancel"
+        },
+        {
           "description": "Read a change set, its files and its verdicts.",
           "type": "string",
           "const": "changeset.inspect"

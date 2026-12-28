@@ -36,10 +36,20 @@ use super::handles::{DIRECTORY, Tree};
 use super::manifest::{skipped, written};
 use super::walk::{self, Admit, Bounds, Budget, TooLarge, Visitor};
 
-/// Copy the tree at `from` into the directory `to`, which must exist and be
-/// empty, within `bounds`, leaving out the workspace-relative paths in
-/// `left_out`: what Git ignores and does not track, for a verifier's copy of
-/// a root. A directory left with nothing in it is made all the same.
+/// What a copy leaves out of what it copies.
+#[derive(Debug)]
+pub(super) enum Leaving<'a> {
+    /// Nothing but what no copy carries.
+    Nothing,
+    /// These workspace-relative paths, each with all below it.
+    These(&'a BTreeSet<String>),
+    /// What Git ignores and does not track, asked as it copies.
+    Ignored(&'a mut super::git::LeftOut),
+}
+
+/// Copy the tree at `from` into the directory `to`, which must exist and hold
+/// nothing the tree does, within `bounds`, without what `leaving` says. A
+/// directory left with nothing in it is made all the same.
 ///
 /// # Errors
 ///
@@ -49,7 +59,7 @@ use super::walk::{self, Admit, Bounds, Budget, TooLarge, Visitor};
 pub(super) fn copy_within(
     from: &Path,
     to: &Path,
-    left_out: Option<&BTreeSet<String>>,
+    leaving: Leaving<'_>,
     bounds: Bounds,
     secrets: &std::sync::Arc<crate::secret_paths::SecretRules>,
 ) -> std::io::Result<()> {
@@ -57,7 +67,7 @@ pub(super) fn copy_within(
     let start = rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty())?;
     let mut copying = Copying {
         to,
-        left_out,
+        leaving,
         secrets: crate::secret_paths::SecretJudge::new(std::sync::Arc::clone(secrets)),
         linked: Vec::new(),
         secret_files: std::collections::HashSet::new(),
@@ -104,7 +114,7 @@ fn empty_copy(path: &Path) -> std::io::Result<()> {
 /// name.
 struct Copying<'a> {
     to: &'a Path,
-    left_out: Option<&'a BTreeSet<String>>,
+    leaving: Leaving<'a>,
     /// What is a secret path, carried as an empty file.
     secrets: crate::secret_paths::SecretJudge,
     /// Each file copied that has more than one name, by its path and
@@ -116,14 +126,27 @@ struct Copying<'a> {
 
 impl Visitor for Copying<'_> {
     fn admit(&mut self, name: &OsStr, shown: &Path) -> Admit {
-        if skipped(name)
-            || self
-                .left_out
-                .is_some_and(|left_out| left_out.contains(&written(shown)))
-        {
+        let left_out = || match &self.leaving {
+            Leaving::Nothing => false,
+            Leaving::These(paths) => paths.contains(&written(shown)),
+            Leaving::Ignored(asked) => asked.holds(&written(shown)),
+        };
+        if skipped(name) || left_out() {
             Admit::Skip
         } else {
             Admit::Judge
+        }
+    }
+
+    fn listed(
+        &mut self,
+        shown: &Path,
+        _dir: &OwnedFd,
+        names: &[std::ffi::OsString],
+    ) -> std::io::Result<()> {
+        match &mut self.leaving {
+            Leaving::Ignored(asked) => asked.listed(shown, names),
+            _ => Ok(()),
         }
     }
 
@@ -227,7 +250,7 @@ mod tests {
         copy_within(
             from.path(),
             to.path(),
-            None,
+            Leaving::Nothing,
             Bounds::HOST,
             &std::sync::Arc::default(),
         )

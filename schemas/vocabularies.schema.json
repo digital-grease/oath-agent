@@ -227,6 +227,34 @@
     "not_kept_reason": {
       "description": "See [`NotKeptReason`].",
       "$ref": "#/$defs/NotKeptReason"
+    },
+    "program_task_state": {
+      "description": "See [`ProgramTaskState`]: the snapshot and `program_task.ended`.",
+      "$ref": "#/$defs/ProgramTaskState"
+    },
+    "program_role": {
+      "description": "See [`ProgramRoleName`].",
+      "$ref": "#/$defs/ProgramRoleName"
+    },
+    "program_pause": {
+      "description": "See [`ProgramPauseName`]: the snapshot and `program_task.paused`.",
+      "$ref": "#/$defs/ProgramPauseName"
+    },
+    "program_goes_on": {
+      "description": "See [`ProgramGoesOnName`].",
+      "$ref": "#/$defs/ProgramGoesOnName"
+    },
+    "program_step": {
+      "description": "See [`ProgramStepName`]: it travels in `program_task.step.ended`.",
+      "$ref": "#/$defs/ProgramStepName"
+    },
+    "program_plan_status": {
+      "description": "See [`ProgramPlanState`]: it travels in `program_task.planned`.",
+      "$ref": "#/$defs/ProgramPlanState"
+    },
+    "program_reached": {
+      "description": "See [`ProgramReached`]: `program_task.tell` and `program_task.resume`.",
+      "$ref": "#/$defs/ProgramReached"
     }
   },
   "required": [
@@ -285,7 +313,14 @@
     "restore_target",
     "restore_state",
     "restore_entry_kind",
-    "not_kept_reason"
+    "not_kept_reason",
+    "program_task_state",
+    "program_role",
+    "program_pause",
+    "program_goes_on",
+    "program_step",
+    "program_plan_status",
+    "program_reached"
   ],
   "$defs": {
     "SessionState": {
@@ -748,6 +783,18 @@
         "task.state.updated",
         "inference.invocation.completed",
         "agent.output.delta",
+        "program_task.created",
+        "program_task.started",
+        "program_task.conversation.opened",
+        "program_task.said",
+        "program_task.planned",
+        "program_task.step.ended",
+        "program_task.message.received",
+        "program_task.message.sent",
+        "program_task.person_message.sent",
+        "program_task.paused",
+        "program_task.extended",
+        "program_task.ended",
         "daemon.stopping",
         "session.caught_up",
         "eval.drafts_waiting",
@@ -2276,6 +2323,221 @@
           "description": "What is ignored could not be judged.",
           "type": "string",
           "const": "IGNORE_UNANSWERED"
+        }
+      ]
+    },
+    "ProgramTaskState": {
+      "description": "Where a task given to an agent program is (converted from its record, whose\nending and pause it says in one word).",
+      "oneOf": [
+        {
+          "description": "Recorded, and its program not begun: it waits its turn.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "Its program is at work.",
+          "type": "string",
+          "const": "RUNNING"
+        },
+        {
+          "description": "Stopped, its work and its conversation kept to be gone on with.",
+          "type": "string",
+          "const": "PAUSED"
+        },
+        {
+          "description": "Its program finished it.",
+          "type": "string",
+          "const": "FINISHED"
+        },
+        {
+          "description": "Its program gave no answer, or failed.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Its time ran out, and it could not be paused.",
+          "type": "string",
+          "const": "OUT_OF_TIME"
+        },
+        {
+          "description": "It was cancelled.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "Its host stopped, and it could not be taken up again.",
+          "type": "string",
+          "const": "LOST"
+        },
+        {
+          "description": "Its program was never begun.",
+          "type": "string",
+          "const": "NOT_STARTED"
+        }
+      ]
+    },
+    "ProgramRoleName": {
+      "description": "What an agent program was asked to be (converted role).",
+      "oneOf": [
+        {
+          "description": "It reads and reports.",
+          "type": "string",
+          "const": "EXPLORER"
+        },
+        {
+          "description": "It changes files in a view of its own.",
+          "type": "string",
+          "const": "IMPLEMENTER"
+        },
+        {
+          "description": "It checks a change set and gives a verdict.",
+          "type": "string",
+          "const": "VERIFIER"
+        }
+      ]
+    },
+    "ProgramPauseName": {
+      "description": "Why a program's task is paused (converted).",
+      "oneOf": [
+        {
+          "description": "It waits for the answer to its question.",
+          "type": "string",
+          "const": "QUESTION"
+        },
+        {
+          "description": "Its host stopped as it worked.",
+          "type": "string",
+          "const": "HOST_STOPPED"
+        },
+        {
+          "description": "Its plan has nothing left.",
+          "type": "string",
+          "const": "PLAN_SPENT"
+        },
+        {
+          "description": "It has used its time.",
+          "type": "string",
+          "const": "OUT_OF_TIME"
+        },
+        {
+          "description": "It has used what its task may.",
+          "type": "string",
+          "const": "BUDGET_SPENT"
+        },
+        {
+          "description": "Its session is paused.",
+          "type": "string",
+          "const": "SESSION_PAUSED"
+        }
+      ]
+    },
+    "ProgramGoesOnName": {
+      "description": "How a paused program's task goes on, once someone said that it does\n(converted).",
+      "oneOf": [
+        {
+          "description": "It is being taken up.",
+          "type": "string",
+          "const": "NOW"
+        },
+        {
+          "description": "By itself, when what it waits for returns.",
+          "type": "string",
+          "const": "WHEN_IT_RETURNS"
+        }
+      ]
+    },
+    "ProgramStepName": {
+      "description": "What kind of step a program says it took (converted).",
+      "oneOf": [
+        {
+          "description": "It read a file.",
+          "type": "string",
+          "const": "READ"
+        },
+        {
+          "description": "It changed a file.",
+          "type": "string",
+          "const": "EDIT"
+        },
+        {
+          "description": "It deleted a file.",
+          "type": "string",
+          "const": "DELETE"
+        },
+        {
+          "description": "It moved a file.",
+          "type": "string",
+          "const": "MOVE"
+        },
+        {
+          "description": "It searched.",
+          "type": "string",
+          "const": "SEARCH"
+        },
+        {
+          "description": "It had a command run.",
+          "type": "string",
+          "const": "EXECUTE"
+        },
+        {
+          "description": "It thought.",
+          "type": "string",
+          "const": "THINK"
+        },
+        {
+          "description": "It read a page.",
+          "type": "string",
+          "const": "FETCH"
+        },
+        {
+          "description": "Something else.",
+          "type": "string",
+          "const": "OTHER"
+        }
+      ]
+    },
+    "ProgramPlanState": {
+      "description": "How far along an entry of a program's plan is (converted).",
+      "oneOf": [
+        {
+          "description": "Not begun.",
+          "type": "string",
+          "const": "PENDING"
+        },
+        {
+          "description": "Under way.",
+          "type": "string",
+          "const": "IN_PROGRESS"
+        },
+        {
+          "description": "Done, as the program says.",
+          "type": "string",
+          "const": "COMPLETED"
+        }
+      ]
+    },
+    "ProgramReached": {
+      "description": "Where what a person told an agent program is (converted).",
+      "oneOf": [
+        {
+          "description": "It has it, as it works.",
+          "type": "string",
+          "const": "NOW"
+        },
+        {
+          "description": "It was paused, and is taken up again with it.",
+          "type": "string",
+          "const": "TAKEN_UP"
+        },
+        {
+          "description": "It has it when it next listens, or starts.",
+          "type": "string",
+          "const": "LATER"
+        },
+        {
+          "description": "It ended before it could be told.",
+          "type": "string",
+          "const": "ENDED"
         }
       ]
     }

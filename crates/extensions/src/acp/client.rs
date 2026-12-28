@@ -513,6 +513,30 @@ impl AcpClient {
 }
 
 impl Block {
+    /// A picture of `bytes`.
+    #[must_use]
+    pub fn image(media_type: impl Into<String>, bytes: &[u8]) -> Self {
+        Self::Image {
+            media_type: media_type.into(),
+            data: crate::encoding::encode_base64(bytes),
+        }
+    }
+
+    /// A file of `bytes`, its words as they are where it is text.
+    #[must_use]
+    pub fn file(uri: impl Into<String>, media_type: impl Into<String>, bytes: &[u8]) -> Self {
+        let media_type = media_type.into();
+        let content = match std::str::from_utf8(bytes) {
+            Ok(text) if media_type.starts_with("text/") => Err(text.to_owned()),
+            _ => Ok(crate::encoding::encode_base64(bytes)),
+        };
+        Self::File {
+            uri: uri.into(),
+            media_type,
+            content,
+        }
+    }
+
     fn to_wire(&self) -> Value {
         match self {
             Self::Text(text) => json!({"type": "text", "text": text}),

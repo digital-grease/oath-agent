@@ -185,6 +185,30 @@ pub enum PublicEvent {
     WorkspaceRestored,
     /// Or was rolled back, the folder and the conversation as they were.
     RestoreRolledBack,
+    /// A task was given to an agent program.
+    ProgramTaskCreated,
+    /// Its program began on it, or was taken up again.
+    ProgramTaskStarted,
+    /// It opened its conversation, and says what model it uses.
+    ProgramConversationOpened,
+    /// It said something as it worked.
+    ProgramSaid,
+    /// It said what it means to do, or how far along it is.
+    ProgramPlanned,
+    /// It finished a step of its work.
+    ProgramStepEnded,
+    /// It asked or told the agent that gave it its task something.
+    ProgramMessageReceived,
+    /// That agent answered it, or told it more.
+    ProgramMessageSent,
+    /// A person told it something themselves.
+    ProgramPersonMessageSent,
+    /// Its task was paused, its work kept.
+    ProgramTaskPaused,
+    /// Its task was given more to go on with, or told to.
+    ProgramTaskExtended,
+    /// Its task ended.
+    ProgramTaskEnded,
     /// The host is winding down.
     ///
     /// Not a durable event: the protocol requires clients to be notified and
@@ -293,6 +317,18 @@ impl PublicEvent {
             Self::RestoreStarted => "workspace.restore.started",
             Self::WorkspaceRestored => "workspace.restored",
             Self::RestoreRolledBack => "workspace.restore.rolled_back",
+            Self::ProgramTaskCreated => "program_task.created",
+            Self::ProgramTaskStarted => "program_task.started",
+            Self::ProgramConversationOpened => "program_task.conversation.opened",
+            Self::ProgramSaid => "program_task.said",
+            Self::ProgramPlanned => "program_task.planned",
+            Self::ProgramStepEnded => "program_task.step.ended",
+            Self::ProgramMessageReceived => "program_task.message.received",
+            Self::ProgramMessageSent => "program_task.message.sent",
+            Self::ProgramPersonMessageSent => "program_task.person_message.sent",
+            Self::ProgramTaskPaused => "program_task.paused",
+            Self::ProgramTaskExtended => "program_task.extended",
+            Self::ProgramTaskEnded => "program_task.ended",
             Self::DaemonStopping => "daemon.stopping",
             Self::SessionCaughtUp => "session.caught_up",
             Self::EvalDraftsWaiting => "eval.drafts_waiting",
@@ -328,6 +364,18 @@ impl PublicEvent {
         Self::TaskStateUpdated,
         Self::InferenceInvocationCompleted,
         Self::AgentOutputDelta,
+        Self::ProgramTaskCreated,
+        Self::ProgramTaskStarted,
+        Self::ProgramConversationOpened,
+        Self::ProgramSaid,
+        Self::ProgramPlanned,
+        Self::ProgramStepEnded,
+        Self::ProgramMessageReceived,
+        Self::ProgramMessageSent,
+        Self::ProgramPersonMessageSent,
+        Self::ProgramTaskPaused,
+        Self::ProgramTaskExtended,
+        Self::ProgramTaskEnded,
         Self::DaemonStopping,
         Self::SessionCaughtUp,
         Self::EvalDraftsWaiting,
@@ -639,19 +687,11 @@ pub const WITHHELD: &[&str] = &[
     "remote_task.ended",
     "remote_task.message.received",
     "remote_task.message.sent",
-    // A task given to a program agent, withheld for the same reasons: its
-    // record names the view and the process this host confines it with, and
-    // the call that gave it shows the person what it was given and what came
-    // back.
-    "program_task.created",
-    "program_task.started",
-    "program_task.conversation.opened",
-    "program_task.step.ended",
-    "program_task.message.received",
-    "program_task.message.sent",
-    "program_task.person_message.sent",
-    "program_task.paused",
-    "program_task.ended",
+    // Of a task given to an agent program: its report's arrival, which its end
+    // tells with the result, and that its person's words reached it, which says
+    // nothing the words' own event does not.
+    "program_task.reported",
+    "program_task.person_message.read",
     // Runtime checkpoint: an accelerator of the host's own resume, which says nothing a
     // client renders. A client sees a session's pause, archive and fork through the
     // session events it is sent.
@@ -845,6 +885,25 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::RestoreStarted(_) => Some(PublicEvent::RestoreStarted),
         DomainEvent::WorkspaceRestored(_) => Some(PublicEvent::WorkspaceRestored),
         DomainEvent::RestoreRolledBack(_) => Some(PublicEvent::RestoreRolledBack),
+        // ── An agent program at work ────────────────────────────────────────
+        // Exposed, unlike a child's own words and a remote task's: it works on
+        // its person's plan, beside whatever else the session does, and they may
+        // speak to it, so they are shown what it does as it does it, under its
+        // own name. Each body carries the program's words, past the secret gate,
+        // and what it says it used; never its view, its process or where it
+        // reaches.
+        DomainEvent::ProgramTaskCreated(_) => Some(PublicEvent::ProgramTaskCreated),
+        DomainEvent::ProgramTaskStarted(_) => Some(PublicEvent::ProgramTaskStarted),
+        DomainEvent::ProgramConversationOpened(_) => Some(PublicEvent::ProgramConversationOpened),
+        DomainEvent::ProgramSaid(_) => Some(PublicEvent::ProgramSaid),
+        DomainEvent::ProgramPlanned(_) => Some(PublicEvent::ProgramPlanned),
+        DomainEvent::ProgramStepEnded(_) => Some(PublicEvent::ProgramStepEnded),
+        DomainEvent::ProgramMessageReceived(_) => Some(PublicEvent::ProgramMessageReceived),
+        DomainEvent::ProgramMessageSent(_) => Some(PublicEvent::ProgramMessageSent),
+        DomainEvent::ProgramPersonMessageSent(_) => Some(PublicEvent::ProgramPersonMessageSent),
+        DomainEvent::ProgramTaskPaused(_) => Some(PublicEvent::ProgramTaskPaused),
+        DomainEvent::ProgramTaskExtended(_) => Some(PublicEvent::ProgramTaskExtended),
+        DomainEvent::ProgramTaskEnded(_) => Some(PublicEvent::ProgramTaskEnded),
         // Not a catch-all for convenience: `DomainEvent` is `#[non_exhaustive]`,
         // so a wildcard is mandatory, and withholding is the default.
         _ => None,

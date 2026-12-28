@@ -50,6 +50,7 @@
 //! model = "gemini-4-neon"             # pins one; else chosen for each task
 //! commands = true                     # may it have commands run
 //! max_running = 2                     # how many of its tasks at once
+//! keep_days = 30                      # how long an ended task may be gone on from
 //! wall_time_minutes = 30              # how long one may work
 //! pay_past_plan = false               # may it go on past its plan's quota
 //! # credits = 100                     # the most one task may then spend
@@ -131,6 +132,7 @@ pub const KNOWN: &[&str] = &[
     "model",
     "commands",
     "max_running",
+    "keep_days",
     "wall_time_minutes",
     "pay_past_plan",
     "credits",
@@ -153,6 +155,7 @@ const PROGRAM_KEYS: &[&str] = &[
     "model",
     "commands",
     "max_running",
+    "keep_days",
     "wall_time_minutes",
     "pay_past_plan",
     "credits",
@@ -168,6 +171,7 @@ const PROGRAM_ONLY: &[&str] = &[
     "model",
     "commands",
     "max_running",
+    "keep_days",
     "wall_time_minutes",
     "pay_past_plan",
     "credits",
@@ -437,6 +441,7 @@ fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
             refuse("an agent program's file says whether it may run `commands`, true or false")
         })?,
         max_running: number("max_running", ProgramAgentConfig::DEFAULT_RUNNING)?,
+        keep_days: number("keep_days", ProgramAgentConfig::DEFAULT_KEEP_DAYS)?,
         wall_time_minutes: number(
             "wall_time_minutes",
             ProgramAgentConfig::DEFAULT_WALL_TIME_MINUTES,
@@ -907,12 +912,13 @@ mod tests {
         assert!(why.contains("`commands`"), "{why}");
 
         let all = program(&format!(
-            "{PROGRAM}model = \"m\"\nmax_running = 1\nwall_time_minutes = 5\npay_past_plan = \
+            "{PROGRAM}model = \"m\"\nmax_running = 1\nkeep_days = 7\nwall_time_minutes = 5\npay_past_plan = \
              true\ncredits = 100\nplan_share = 25\nown_rules = true\ndescription = \" d \"\ndata = \
              \"private\"\nexecutable = \"/opt/agy\"\n"
         ));
         assert_eq!(all.model.as_deref(), Some("m"));
         assert_eq!((all.max_running, all.wall_time_minutes), (1, 5));
+        assert_eq!((config.keep_days, all.keep_days), (30, 7));
         assert!(all.pay_past_plan);
         assert_eq!((all.credits, all.plan_share), (Some(100), Some(25)));
         assert!(all.own_rules);
@@ -948,6 +954,7 @@ mod tests {
             "credential = \"k\"",
             "max_running = 0",
             "max_running = -1",
+            "keep_days = 0",
             "wall_time_minutes = 100000",
             "pay_past_plan = \"no\"",
             "network = [\"*.example.com:443\"]",

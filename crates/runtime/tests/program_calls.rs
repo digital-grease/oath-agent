@@ -22,7 +22,7 @@ use oath_core::time::Clock as _;
 use oath_core::workspace::Workspace;
 use oath_extensions::mcp::stdio::StdioTransport;
 use oath_extensions::mcp::{ContentItem, McpClient};
-use oath_runtime::program_calls::{Heard, ProgramCalls, Reported};
+use oath_runtime::program_calls::{Heard, ProgramCalls, Reported, Telling};
 use oath_runtime::session::ProgramAtWork;
 use oath_runtime::{
     Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, RuntimeResult,
@@ -45,6 +45,7 @@ type Client = McpClient<
 struct Ear {
     reports: Mutex<Vec<Reported>>,
     searches: Mutex<usize>,
+    told: Mutex<Vec<Telling>>,
 }
 
 impl Heard for Ear {
@@ -55,6 +56,11 @@ impl Heard for Ear {
 
     fn may_search(&self) {
         *self.searches.lock().unwrap() += 1;
+    }
+
+    fn tells(&self, telling: Telling) -> Result<(), String> {
+        self.told.lock().unwrap().push(telling);
+        Ok(())
     }
 }
 
@@ -193,6 +199,7 @@ impl Lab {
             network: Vec::new(),
             commands: true,
             max_running: 2,
+            keep_days: 30,
             wall_time_minutes: 30,
             pay_past_plan: false,
             credits: None,
@@ -246,6 +253,7 @@ impl Lab {
             process_id: None,
             runs: 0,
             worked_ms: 0,
+            limits: oath_core::program_agent::ProgramLimits::default(),
             program_version: None,
             conversation_id: None,
             pause: None,
@@ -372,13 +380,11 @@ impl Lab {
                 workspace_id,
                 process_id,
                 run: 1,
-                program_version: None,
             }),
             vec![StateMutation::StartProgramTask {
                 program_task_id: task.id,
                 workspace_id,
                 process_id,
-                program_version: None,
             }],
         );
         program_task::get(&self.db.reader().unwrap(), task.id)

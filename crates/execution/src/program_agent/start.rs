@@ -56,6 +56,40 @@ pub const TARGET: &str = "/run/oath/program";
 /// The programs the separate keyring needs of the system.
 pub const KEYRING_PROGRAMS: &[&str] = &["dbus-daemon", "gnome-keyring-daemon"];
 
+/// The directory every host's runs of agent programs are started below:
+/// `programs` in the host's runtime directory, `$XDG_RUNTIME_DIR/oath`. `None`
+/// when the platform names no runtime directory: what holds a copy of a sign-in
+/// is written nowhere that outlives a session of the person's.
+#[must_use]
+pub fn default_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|dir| PathBuf::from(dir).join("oath").join("programs"))
+}
+
+/// This host's own folder below `root`, named by its process, so that a later
+/// host can tell a dead one's from a live one's ([`remove_dead_hosts`]). `None`
+/// where the process cannot be told from another of its number.
+#[must_use]
+pub fn host_folder(root: &Path) -> Option<PathBuf> {
+    Some(root.join(crate::egress::host_directory_name(
+        std::process::id(),
+        crate::egress::own_start_time()?,
+    )))
+}
+
+/// Remove, below `root`, whole, the folder of every host whose process is gone:
+/// one that died never removed what its runs were started from, a copy of a
+/// sign-in among it. A live host's is left alone, and so is anything not named
+/// exactly as a host names its folder.
+#[must_use]
+pub fn remove_dead_hosts(
+    root: &Path,
+    processes: &dyn crate::sandbox::orphans::ProcessTable,
+) -> crate::egress::Sweep {
+    crate::egress::sweep_dead_hosts(root, processes, |folder| std::fs::remove_dir_all(folder))
+}
+
 /// Where the separate bus is inside the sandbox: its private `/tmp`.
 pub(super) const RUN: &str = "/tmp/oath-program";
 
@@ -413,6 +447,37 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    // What a host that died left of its runs, a copy of a sign-in among it, is
+    // removed whole by the next, and a live host's is not touched.
+    #[test]
+    fn what_a_dead_host_started_programs_from_is_removed_and_a_live_ones_is_not() {
+        struct Table(Vec<(u32, u64)>);
+        impl crate::sandbox::orphans::ProcessTable for Table {
+            fn start_time(&self, pid: u32) -> Option<u64> {
+                self.0
+                    .iter()
+                    .find(|(found, _)| *found == pid)
+                    .map(|(_, start)| *start)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        for name in ["41-900", "42-1000", "42-7", "kept"] {
+            let run = root.path().join(name).join("oath-program-x/home");
+            std::fs::create_dir_all(&run).unwrap();
+            std::fs::write(run.join("login.keyring"), "x").unwrap();
+        }
+        let sweep = remove_dead_hosts(root.path(), &Table(vec![(42, 1000)]));
+        assert!(sweep.failures.is_empty(), "{:?}", sweep.failures);
+        let left: std::collections::BTreeSet<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            left.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["42-1000", "kept"]
+        );
     }
 
     #[test]

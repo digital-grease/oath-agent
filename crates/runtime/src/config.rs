@@ -167,6 +167,51 @@ impl ToolchainConfig {
     }
 }
 
+/// What a host runs agent programs with.
+#[derive(Debug, Clone)]
+pub struct ProgramAgentsConfig {
+    /// The person's sign-ins to them.
+    pub sign_ins: oath_execution::account::SignInStore,
+    /// What a program starts in its sandbox to reach this host's tools: the
+    /// installed binary's hidden subcommand, which the command line names.
+    pub tools: oath_execution::program_agent::tools_link::ToolsLink,
+    /// The person's home, where a program's own installer puts it and their
+    /// own words to it are.
+    pub home: Option<PathBuf>,
+    /// The host's private runtime directory, where what a run is started from
+    /// and the socket its tools are reached by are made.
+    pub runtime: PathBuf,
+    /// How long things are waited for as one works: a host keeps the default,
+    /// and a test shortens it.
+    pub timing: crate::program_worker::ProgramTiming,
+}
+
+impl ProgramAgentsConfig {
+    /// A host's own: its person's sign-ins in its state directory and their
+    /// keyring, its tools reached through `executable`, the installed binary, and
+    /// its runs started below its own folder of the runtime directory. `None`
+    /// where the platform names no such directory, or no state directory.
+    #[must_use]
+    pub fn installed(
+        executable: impl Into<oath_execution::sandbox::executable::HostExecutable>,
+    ) -> Option<Self> {
+        use oath_execution::program_agent::{sign_in, start, tools_link::ToolsLink};
+        Some(Self {
+            sign_ins: oath_execution::account::SignInStore::new(
+                oath_execution::account::StateDirectory::host().ok()?,
+                Arc::new(oath_execution::credential::SecretServiceKeyring::new()),
+                sign_in::PROGRAM_SIGN_INS,
+            ),
+            tools: ToolsLink::installed(executable),
+            home: std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute()),
+            runtime: start::host_folder(&start::default_root()?)?,
+            timing: crate::program_worker::ProgramTiming::default(),
+        })
+    }
+}
+
 /// Everything a session runtime needs to be built.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -256,6 +301,9 @@ pub struct RuntimeConfig {
     /// What a deployment with no key is given access by; the host's own where
     /// one is configured and this is `None`.
     pub cloud_identities: Option<crate::cloud_identity::CloudIdentities>,
+    /// What agent programs are run with. `None`, as in a library's tests: a
+    /// task is then given to none, saying so.
+    pub program_agents: Option<ProgramAgentsConfig>,
     /// Where a ChatGPT plan's accounts are renewed, and the one endpoint
     /// a plan deployment may name: OpenAI's, unless a test points it at a
     /// fake.
@@ -415,6 +463,7 @@ impl RuntimeConfig {
             egress_forwarder: None,
             egress_authority: None,
             egress_root: None,
+            program_agents: None,
             landlock_step: None,
             landlock_probe: None,
             toolchain: None,
@@ -634,6 +683,13 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_disk_floor(mut self, floor: crate::disk::DiskFloor) -> Self {
         self.disk_floor = floor;
+        self
+    }
+
+    /// Give tasks to agent programs, run with `programs`.
+    #[must_use]
+    pub fn with_program_agents(mut self, programs: ProgramAgentsConfig) -> Self {
+        self.program_agents = Some(programs);
         self
     }
 

@@ -71,7 +71,9 @@ pub use delete::{Deleted, finish_deletions};
 pub(crate) use fork::ForkRecords;
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
-pub use programs::ProgramAtWork;
+pub(crate) use programs::PROGRAM_TASKS;
+pub(crate) use programs::ProgramWords;
+pub use programs::{GoingOn, ProgramAtWork, Reached, persons_paused_words};
 pub use restore::RestoreMade;
 pub use restore_listing::{FIRST_LINE_CHARS, HistoryRestore, HistoryTurn, RestoreListing};
 pub use restore_plan::RestoreAsk;
@@ -947,7 +949,65 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
     fn continuable_sessions(&self) -> RuntimeResult<Vec<SessionId>> {
         Ok(Vec::new())
     }
+
+    /// Tell an agent program at work on a task something, as its session's
+    /// person: recorded as their words, and the agent that gave it the task told
+    /// that they did. One paused is taken up again with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] saying why it was not told.
+    async fn person_tells_program(
+        &self,
+        _by: PrincipalId,
+        _task: oath_core::ids::ProgramTaskId,
+        _words: &str,
+    ) -> RuntimeResult<Reached> {
+        Err(RuntimeError::Refused(NO_PROGRAMS.to_owned()))
+    }
+
+    /// Have an agent program's task go on, with whatever more it needs, as its
+    /// session's person.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] saying why it does not.
+    async fn person_resumes_program(
+        &self,
+        _by: PrincipalId,
+        _task: oath_core::ids::ProgramTaskId,
+        _with: &GoingOn,
+    ) -> RuntimeResult<Reached> {
+        Err(RuntimeError::Refused(NO_PROGRAMS.to_owned()))
+    }
+
+    /// End an agent program's task as its session's person, what it changed so
+    /// far kept as a change set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] saying why it does not.
+    async fn person_ends_program(
+        &self,
+        _by: PrincipalId,
+        _task: oath_core::ids::ProgramTaskId,
+    ) -> RuntimeResult<oath_core::agent::AgentResultStatus> {
+        Err(RuntimeError::Refused(NO_PROGRAMS.to_owned()))
+    }
+
+    /// Have each agent program whose task goes on by itself when its plan
+    /// returns wait for that here: what a daemon does when it starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store fails.
+    async fn await_program_plans(&self) -> RuntimeResult<()> {
+        Ok(())
+    }
 }
+
+/// What a host that runs no agent programs says of one.
+const NO_PROGRAMS: &str = "this host runs no agent programs";
 
 /// What a person's archive did.
 #[derive(Debug, Clone, PartialEq)]
@@ -999,7 +1059,10 @@ pub enum AgentCancellation {
 /// root agent, and the workspace from the records the session already has, so a
 /// runtime rebuilt after a restart works the same session rather than a new one
 /// that happens to share a database.
-#[derive(Debug)]
+///
+/// A handle: a copy is the same host, over the same stores, supervisor and
+/// running work, so what a turn's tools hold of it is no second one.
+#[derive(Debug, Clone)]
 pub struct InProcessSessionRuntime {
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -1013,7 +1076,7 @@ pub struct InProcessSessionRuntime {
     roots: Arc<crate::roots::WorkspaceRoots>,
     supervisor: Arc<ProcessSupervisor>,
     /// Each session's Python kernel, when the host runs Python.
-    python: Option<crate::kernels::PythonHost>,
+    python: Option<Arc<crate::kernels::PythonHost>>,
     /// Native memory's host side.
     memory: crate::memory::MemoryHost,
     /// Where a child's snapshot view is made, when the host makes views.
@@ -1023,7 +1086,7 @@ pub struct InProcessSessionRuntime {
     /// keep the restore store. Held even with `[undo] enabled = false`, so a
     /// host's start still closes the points an earlier host left open.
     restore: Option<Arc<crate::restore_points::RestorePoints>>,
-    config: RuntimeConfig,
+    config: Arc<RuntimeConfig>,
     policy_warnings: Vec<String>,
     /// When the runtime was built, its host's start: what a daemon measures
     /// an interrupted task's time down.
@@ -1060,7 +1123,9 @@ pub struct InProcessSessionRuntime {
     client_sign_ins: crate::client_sign_in::ClientSignIns,
     /// The folders a person's restore is being made in by this host: no prompt
     /// of a session working in one starts while it writes.
-    restoring: restore::Restoring,
+    restoring: Arc<restore::Restoring>,
+    /// The agent programs at work on tasks here.
+    programs: Arc<crate::program_worker::AtWork>,
 }
 
 /// The children a host is running now, by agent.
@@ -1397,7 +1462,7 @@ impl InProcessSessionRuntime {
             default_reasoning: self.config.reasoning,
             cancellation,
             approvals: &approvals,
-            python: self.python.as_ref(),
+            python: self.python.as_deref(),
             memory: self.memory_in_effect(),
             baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
             harness: self.config.harness,
@@ -1426,6 +1491,7 @@ impl InProcessSessionRuntime {
         // no turn waiting to wake.
         let outcome = if outcome.waiting_on_agents.is_empty()
             && outcome.waiting_on_remote.is_empty()
+            && outcome.waiting_on_programs.is_empty()
             && !self.process_wait_is_over(&outcome)?
             && !self.sign_in_wait_is_over(&outcome)?
         {
@@ -1437,8 +1503,12 @@ impl InProcessSessionRuntime {
                 .unwrap_or(outcome)
         };
         // A turn that ended, rather than waiting, takes the remote tasks it
-        // still followed with it.
+        // still followed with it, and the agent programs at work for it.
         self.end_remote_of_ended_turns(session_id).await?;
+        self.end_programs_of_ended_turns(session_id).await?;
+        if let Err(error) = self.let_go_of_old_programs() {
+            tracing::warn!(%error, "what ended programs left could not be let go of");
+        }
         self.curate_after_turn(session_id, &after).await;
         // What its processes still running created in their writable
         // workspaces, now the person may act on the folder.
@@ -1728,6 +1798,8 @@ impl InProcessSessionRuntime {
         // Before the continuation, as before a person's message.
         let checkpoint = self.checkpoint_before_turn(session_id);
         let admission = self.continuing(&interruption, by_person)?;
+        // What its agent programs were at work on goes on with it.
+        self.take_up_programs(session_id).await?;
         self.run_root_turn(
             &identity,
             task,
@@ -2299,6 +2371,11 @@ impl InProcessSessionRuntime {
         let unanswerable =
             |remote: &oath_core::remote_agent::RemoteTask| self.question_unanswerable(remote);
         let unanswerable = &unanswerable;
+        let executing = done.is_some();
+        // Cancelled as this waits on agent programs, which hold no future here
+        // to hear it.
+        let mut cancelled = cancellation.watch();
+        cancelled.mark_unchanged();
         let mut following: FuturesUnordered<Following<'_>> = FuturesUnordered::new();
         let mut followed: Vec<oath_core::ids::RemoteTaskId> = Vec::new();
         let mut stopped_following: Vec<oath_core::ids::RemoteTaskId> = Vec::new();
@@ -2382,12 +2459,25 @@ impl InProcessSessionRuntime {
                     }));
                 }
             }
+            // The agent programs waited for work by themselves, beside this:
+            // each that stopped for something now over is set to work again,
+            // and this waits while one is at work.
+            let programs = !paused
+                && !draining
+                && !cancellation.is_interrupted()
+                && self
+                    .programs_at_work(identity, executing, cancellation)
+                    .await?;
             // A lent child is waited for until it ends, or, once the join
             // has what it waits for, until it parks.
             let lent_settled = lent.is_none_or(|lent| {
                 lent_active.is_empty() || (draining && lent.gate.parked() >= lent_active.len())
             });
-            if running.is_empty() && lent_settled && (following.is_empty() || paused || draining) {
+            if running.is_empty()
+                && lent_settled
+                && !programs
+                && (following.is_empty() || paused || draining)
+            {
                 break;
             }
             // A message is heard before another step is taken.
@@ -2395,6 +2485,7 @@ impl InProcessSessionRuntime {
                 biased;
                 Ok(()) = sent.changed() => {}
                 Ok(()) = pauses.changed() => {}
+                Ok(()) = cancelled.changed() => {}
                 // The execution whose join this serves is ending.
                 Some(()) = stop_changed(&mut stop) => {}
                 // A lent child ended or parked.
@@ -2456,6 +2547,8 @@ impl InProcessSessionRuntime {
                     if outcome.outcome != LoopOutcome::Waiting {
                         self.stop_children(identity, &active)?;
                         self.end_remote_of_ended_turns(identity.session_id).await?;
+                        self.end_programs_of_ended_turns(identity.session_id)
+                            .await?;
                     }
                     root_outcome = Some(outcome);
                 }
@@ -2562,7 +2655,7 @@ impl InProcessSessionRuntime {
         let all = self
             .events
             .read(&oath_store::EventQuery::for_session(identity.session_id))?;
-        let waited_for = waited_for_of(&all, turn.id);
+        let waited_for = crate::messages::waited_for_of(&all, turn.id);
         let wake: Vec<oath_core::ids::AgentMessageId> =
             crate::messages::wake_messages(&self.db, identity.agent_id, &waited_for)?
                 .into_iter()
@@ -2646,6 +2739,7 @@ impl InProcessSessionRuntime {
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
+                waiting_on_programs: Vec::new(),
                 paused: false,
                 waiting_on_processes: Vec::new(),
                 waiting_on_question: None,
@@ -2855,6 +2949,7 @@ impl InProcessSessionRuntime {
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
+                waiting_on_programs: Vec::new(),
                 paused: false,
                 waiting_on_processes: Vec::new(),
                 waiting_on_question: None,
@@ -2954,6 +3049,7 @@ impl InProcessSessionRuntime {
                 waiting_on: Vec::new(),
                 waiting_on_agents: Vec::new(),
                 waiting_on_remote: Vec::new(),
+                waiting_on_programs: Vec::new(),
                 paused: false,
                 waiting_on_processes: Vec::new(),
                 waiting_on_question: None,
@@ -3149,7 +3245,7 @@ impl InProcessSessionRuntime {
                 default_reasoning: self.config.reasoning,
                 cancellation: cancellation.clone(),
                 approvals: &approvals,
-                python: self.python.as_ref(),
+                python: self.python.as_deref(),
                 memory: self.memory_in_effect(),
                 baseline_compiler: !self.config.runs(Subsystem::ContextCompiler),
                 harness: self.config.harness,
@@ -3295,6 +3391,7 @@ impl InProcessSessionRuntime {
             }
         }
         self.end_remote_of_ended_turns(session_id).await?;
+        self.end_programs_of_ended_turns(session_id).await?;
         Ok((root_outcome, refusal))
     }
 
@@ -4073,7 +4170,7 @@ impl InProcessSessionRuntime {
             memory,
             workspaces,
             restore,
-            config,
+            config: Arc::new(config),
             policy_warnings,
             default_refusal,
             extensions,
@@ -4085,9 +4182,10 @@ impl InProcessSessionRuntime {
             resolver,
             waits: Arc::new(crate::waits::ExecutionWaits::new(config_asks_a_person)),
             client_sign_ins: crate::client_sign_in::ClientSignIns::default(),
-            restoring: restore::Restoring::default(),
+            restoring: Arc::default(),
+            programs: Arc::default(),
         };
-        built.python = built.python_host();
+        built.python = built.python_host().map(Arc::new);
         built.launch_local_servers();
         Ok(built)
     }
@@ -4387,7 +4485,7 @@ impl InProcessSessionRuntime {
     /// to watch, says [`TurnIntent::Unattended`].
     #[must_use]
     pub fn admitting_as(mut self, intent: TurnIntent) -> Self {
-        self.config.intent = intent;
+        Arc::make_mut(&mut self.config).intent = intent;
         self
     }
 
@@ -4405,7 +4503,7 @@ impl InProcessSessionRuntime {
         ));
         // Built before any session ran, so no kernel or server is lost by
         // this.
-        self.python = self.python_host();
+        self.python = self.python_host().map(Arc::new);
         self.launch_local_servers();
         self
     }
@@ -5067,6 +5165,25 @@ impl InProcessSessionRuntime {
             extensions.as_ref(),
             root.classified.clone(),
         );
+        // The root alone gives tasks to agent programs, where this host runs
+        // them.
+        let catalog = if self.runs_programs() {
+            catalog.with_programs(
+                Arc::new(
+                    oath_execution::capability::integration::BrokeredIntegration::new(Arc::new(
+                        crate::required_checks::policy_broker(
+                            &self.db,
+                            &self.writer,
+                            &self.clock,
+                            &self.config.required_checks,
+                        ),
+                    )),
+                ),
+                self.clone(),
+            )
+        } else {
+            catalog
+        };
         // The root agent meets the host's extensions whole; a child, only what
         // its delegation hands it. The root alone authorizes a local server's
         // or a skill's declared network and secrets at its launch.
@@ -5463,6 +5580,8 @@ impl SessionRuntime for InProcessSessionRuntime {
         // follows, each asked to cancel.
         self.cancel_children(&identity)?;
         self.cancel_remote_tasks(session_id).await?;
+        self.stop_programs_at_work(session_id, "its delegator's turn was cancelled")
+            .await?;
         let Some(turn) = self.waiting_turn(session_id)? else {
             return Ok(None);
         };
@@ -5655,11 +5774,44 @@ impl SessionRuntime for InProcessSessionRuntime {
                 &reader,
                 turn.session_id,
             )?;
-            if waiting.is_empty() {
+            // Nor one that waits for an agent program its host's stop left
+            // paused, where a task its host's death interrupted would not be
+            // gone on with: that program's work is its person's plan spent.
+            if waiting.is_empty() && !self.holds_for_programs(turn.session_id)? {
                 out.push(turn.session_id);
             }
         }
         Ok(out)
+    }
+
+    async fn person_tells_program(
+        &self,
+        by: PrincipalId,
+        task: oath_core::ids::ProgramTaskId,
+        words: &str,
+    ) -> RuntimeResult<Reached> {
+        self.tell_program_as(by, task, words).await
+    }
+
+    async fn person_resumes_program(
+        &self,
+        by: PrincipalId,
+        task: oath_core::ids::ProgramTaskId,
+        with: &GoingOn,
+    ) -> RuntimeResult<Reached> {
+        self.go_on_with_program_as(by, task, with).await
+    }
+
+    async fn person_ends_program(
+        &self,
+        by: PrincipalId,
+        task: oath_core::ids::ProgramTaskId,
+    ) -> RuntimeResult<oath_core::agent::AgentResultStatus> {
+        self.end_program_as(by, task).await
+    }
+
+    async fn await_program_plans(&self) -> RuntimeResult<()> {
+        self.wait_for_plans().await
     }
 
     async fn close(
@@ -5723,7 +5875,20 @@ impl SessionRuntime for InProcessSessionRuntime {
     }
 
     async fn shutdown(&self) {
-        // Kernels first: each is a process the supervisor holds, and each is
+        // The agent programs at work first, each asked to stop and its task
+        // paused where it is, while everything it may still call is here.
+        self.programs
+            .tell_all(
+                |_, _| true,
+                || {
+                    crate::program_worker::Told::Pause(
+                        oath_core::program_agent::ProgramPauseReason::HostStopped,
+                    )
+                },
+                programs::STOPPING,
+            )
+            .await;
+        // Then kernels: each is a process the supervisor holds, and each is
         // asked to end, and recorded `SHUTDOWN`, before processes are stopped.
         if let Some(python) = &self.python {
             python.shutdown().await;
@@ -6046,6 +6211,7 @@ impl InProcessSessionRuntime {
             waiting_on: Vec::new(),
             waiting_on_agents: Vec::new(),
             waiting_on_remote: Vec::new(),
+            waiting_on_programs: Vec::new(),
             paused: false,
             waiting_on_processes: Vec::new(),
             waiting_on_question: None,
@@ -6242,7 +6408,7 @@ impl InProcessSessionRuntime {
         // The children its last wait named: what a held join runs against.
         // Read by the payload's turn, since `turn.waiting` is written on the
         // turn's stream rather than tagged with it.
-        let waited_for = waited_for_of(&all, turn.id);
+        let waited_for = crate::messages::waited_for_of(&all, turn.id);
         let events: Vec<_> = all
             .iter()
             .filter(|event| event.turn_id == Some(turn.id))
@@ -6265,9 +6431,10 @@ impl InProcessSessionRuntime {
             .flatten();
         let reader = self.db.reader()?;
         let approvals = oath_store::repository::approval::list_for_task(&reader, task.id)?;
-        // What ends a model's join early: its children's unread questions and
-        // blocks.
-        let wake = crate::messages::wake_messages(&self.db, agent, &waited_for)?;
+        // What ends a model's join early, its workers' unread questions and
+        // blocks, and what ends the host's own.
+        let wake = crate::messages::waking(&self.db, agent, &waited_for, false)?;
+        let wakes_hosts = !crate::messages::waking(&self.db, agent, &waited_for, true)?.is_empty();
 
         let mut history = crate::turn::TurnHistory::default();
         let mut names = std::collections::HashMap::new();
@@ -6417,10 +6584,15 @@ impl InProcessSessionRuntime {
                     // A join held for children: resumable once each has a
                     // recorded result, and run against exactly those.
                     if requested.tool_name == "agents.join" && still_requested {
-                        // The host's own join, at a turn's end, never returns
-                        // early.
+                        // The host's own join, at a turn's end, returns early
+                        // for an agent program's question alone.
                         let (_, at_turn_end) = crate::messages::join_of(&requested.arguments);
-                        if at_turn_end || wake.is_empty() {
+                        let woken = if at_turn_end {
+                            wakes_hosts
+                        } else {
+                            !wake.is_empty()
+                        };
+                        if !woken {
                             for agent in &waited_for.agents {
                                 if agent_repo::result_for_agent(&reader, *agent)?.is_none() {
                                     return Err(RuntimeError::Refused(format!(
@@ -6439,6 +6611,18 @@ impl InProcessSessionRuntime {
                                     )));
                                 }
                             }
+                            // An agent program's task until it ends, or stops
+                            // for something to be decided about it.
+                            for program in &waited_for.programs {
+                                if oath_store::repository::program_task::get(&reader, *program)?
+                                    .is_some_and(|task| crate::agents::is_waited_for(&task))
+                                {
+                                    return Err(RuntimeError::Refused(format!(
+                                        "the turn is still waiting on agent program's task \
+                                         {program}"
+                                    )));
+                                }
+                            }
                         }
                         held_joins.push((
                             requested.operation_id,
@@ -6448,6 +6632,7 @@ impl InProcessSessionRuntime {
                                 arguments: serde_json::to_string(&crate::agents::JoinRequest {
                                     agent_ids: waited_for.agents.clone(),
                                     remote_task_ids: waited_for.remote.clone(),
+                                    program_task_ids: waited_for.programs.clone(),
                                     at_turn_end: false,
                                 })
                                 .map_err(|e| RuntimeError::Refused(e.to_string()))?,
@@ -7202,6 +7387,7 @@ fn paused_outcome(turn: &oath_core::session::Turn, task_status: TaskStatus) -> T
         waiting_on: Vec::new(),
         waiting_on_agents: Vec::new(),
         waiting_on_remote: Vec::new(),
+        waiting_on_programs: Vec::new(),
         paused: true,
         waiting_on_processes: Vec::new(),
         waiting_on_question: None,
@@ -7221,6 +7407,7 @@ fn still_waiting_outcome(
         waiting_on: wait.approval_ids.clone(),
         waiting_on_agents: wait.agent_ids.clone(),
         waiting_on_remote: wait.remote_task_ids.clone(),
+        waiting_on_programs: wait.program_task_ids.clone(),
         waiting_on_processes: wait.process_ids.clone(),
         paused: false,
         ..paused_outcome(turn, task_status)
@@ -7233,24 +7420,6 @@ fn waited_processes(arguments: &str) -> Vec<oath_core::ids::ProcessId> {
     serde_json::from_str::<serde_json::Value>(arguments)
         .ok()
         .and_then(|value| serde_json::from_value(value["process_ids"].clone()).ok())
-        .unwrap_or_default()
-}
-
-fn waited_for_of(
-    all: &[oath_core::event::EventEnvelope],
-    turn: oath_core::ids::TurnId,
-) -> crate::agents::JoinTargets {
-    all.iter()
-        .rev()
-        .find_map(|event| match &event.payload {
-            DomainEvent::TurnWaiting(waiting) if waiting.turn_id == turn => {
-                Some(crate::agents::JoinTargets {
-                    agents: waiting.agent_ids.clone(),
-                    remote: waiting.remote_task_ids.clone(),
-                })
-            }
-            _ => None,
-        })
         .unwrap_or_default()
 }
 

@@ -315,6 +315,57 @@
       ]
     },
     {
+      "description": "See [`ProgramTaskReachedResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "program_task.tell"
+        },
+        "result": {
+          "$ref": "#/$defs/ProgramTaskReachedResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`ProgramTaskReachedResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "program_task.resume"
+        },
+        "result": {
+          "$ref": "#/$defs/ProgramTaskReachedResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`ProgramTaskCancelResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "program_task.cancel"
+        },
+        "result": {
+          "$ref": "#/$defs/ProgramTaskCancelResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`ChangesetInspectResult`].",
       "type": "object",
       "properties": {
@@ -1602,6 +1653,13 @@
           },
           "default": []
         },
+        "program_tasks": {
+          "description": "The tasks the session gave agent programs that have not ended, or whose\nresults no turn has joined yet, oldest first. Additive, and absent when\nnone.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProgramTaskSummary"
+          }
+        },
         "changesets": {
           "description": "The session's change sets that are `CREATED`, `REVIEWED` or\n`PUBLISHING`, oldest first: what a client inspects, publishes or\nrejects.",
           "type": "array",
@@ -2497,6 +2555,435 @@
         }
       ]
     },
+    "ProgramTaskSummary": {
+      "description": "A task given to an agent program, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "program_task_id": {
+          "description": "The program's task: what `program_task.tell` and the others name.",
+          "$ref": "#/$defs/ProgramTaskId"
+        },
+        "task_id": {
+          "description": "The local task that carries its contract.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "program": {
+          "description": "The program, by its configured name.",
+          "type": "string"
+        },
+        "given_by": {
+          "description": "The agent that gave it the task.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "role": {
+          "description": "What it was asked to be.",
+          "$ref": "#/$defs/ProgramRoleName"
+        },
+        "objective": {
+          "description": "What the task is for, its first words.",
+          "type": "string"
+        },
+        "state": {
+          "description": "Where it is.",
+          "$ref": "#/$defs/ProgramTaskState"
+        },
+        "pause": {
+          "description": "Why it is paused, where it is.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramPauseSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "questions": {
+          "description": "What it asks and waits for the answer to, oldest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProgramQuestionSummary"
+          }
+        },
+        "model": {
+          "description": "The model it uses, by its own name for it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "description": "The effort it uses, likewise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "continues": {
+          "description": "The ended task it goes on from, where it does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worked_ms": {
+          "description": "How long it has worked, in milliseconds, up to its last stop.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "limits": {
+          "description": "What it may use.",
+          "$ref": "#/$defs/ProgramLimitsSummary"
+        },
+        "used": {
+          "description": "What it says it has used, up to its last stop.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramUseSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "description": "When it was given.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "ended_at": {
+          "description": "When it ended, for one whose result no agent has read yet.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "summary": {
+          "description": "What its result says, likewise: the program's assertion.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "artifact_id": {
+          "description": "The whole of that result, likewise.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "program_task_id",
+        "task_id",
+        "program",
+        "given_by",
+        "role",
+        "objective",
+        "state",
+        "worked_ms",
+        "limits",
+        "created_at"
+      ]
+    },
+    "ProgramTaskId": {
+      "description": "Opaque durable identifier of the form `program_task_<uuid>`.",
+      "type": "string",
+      "pattern": "^program_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ProgramRoleName": {
+      "description": "What an agent program was asked to be (converted role).",
+      "oneOf": [
+        {
+          "description": "It reads and reports.",
+          "type": "string",
+          "const": "EXPLORER"
+        },
+        {
+          "description": "It changes files in a view of its own.",
+          "type": "string",
+          "const": "IMPLEMENTER"
+        },
+        {
+          "description": "It checks a change set and gives a verdict.",
+          "type": "string",
+          "const": "VERIFIER"
+        }
+      ]
+    },
+    "ProgramTaskState": {
+      "description": "Where a task given to an agent program is (converted from its record, whose\nending and pause it says in one word).",
+      "oneOf": [
+        {
+          "description": "Recorded, and its program not begun: it waits its turn.",
+          "type": "string",
+          "const": "WAITING"
+        },
+        {
+          "description": "Its program is at work.",
+          "type": "string",
+          "const": "RUNNING"
+        },
+        {
+          "description": "Stopped, its work and its conversation kept to be gone on with.",
+          "type": "string",
+          "const": "PAUSED"
+        },
+        {
+          "description": "Its program finished it.",
+          "type": "string",
+          "const": "FINISHED"
+        },
+        {
+          "description": "Its program gave no answer, or failed.",
+          "type": "string",
+          "const": "FAILED"
+        },
+        {
+          "description": "Its time ran out, and it could not be paused.",
+          "type": "string",
+          "const": "OUT_OF_TIME"
+        },
+        {
+          "description": "It was cancelled.",
+          "type": "string",
+          "const": "CANCELLED"
+        },
+        {
+          "description": "Its host stopped, and it could not be taken up again.",
+          "type": "string",
+          "const": "LOST"
+        },
+        {
+          "description": "Its program was never begun.",
+          "type": "string",
+          "const": "NOT_STARTED"
+        }
+      ]
+    },
+    "ProgramPauseSummary": {
+      "description": "A program's task's pause, as a client is shown it.",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "description": "Why.",
+          "$ref": "#/$defs/ProgramPauseName"
+        },
+        "since": {
+          "description": "Since when.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "until": {
+          "description": "When what it waits for returns, where that is known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "goes_on": {
+          "description": "How it goes on, once someone said that it does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramGoesOnName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "reason",
+        "since"
+      ]
+    },
+    "ProgramPauseName": {
+      "description": "Why a program's task is paused (converted).",
+      "oneOf": [
+        {
+          "description": "It waits for the answer to its question.",
+          "type": "string",
+          "const": "QUESTION"
+        },
+        {
+          "description": "Its host stopped as it worked.",
+          "type": "string",
+          "const": "HOST_STOPPED"
+        },
+        {
+          "description": "Its plan has nothing left.",
+          "type": "string",
+          "const": "PLAN_SPENT"
+        },
+        {
+          "description": "It has used its time.",
+          "type": "string",
+          "const": "OUT_OF_TIME"
+        },
+        {
+          "description": "It has used what its task may.",
+          "type": "string",
+          "const": "BUDGET_SPENT"
+        },
+        {
+          "description": "Its session is paused.",
+          "type": "string",
+          "const": "SESSION_PAUSED"
+        }
+      ]
+    },
+    "ProgramGoesOnName": {
+      "description": "How a paused program's task goes on, once someone said that it does\n(converted).",
+      "oneOf": [
+        {
+          "description": "It is being taken up.",
+          "type": "string",
+          "const": "NOW"
+        },
+        {
+          "description": "By itself, when what it waits for returns.",
+          "type": "string",
+          "const": "WHEN_IT_RETURNS"
+        }
+      ]
+    },
+    "ProgramQuestionSummary": {
+      "description": "A question an agent program asks and that waits for an answer: the agent that\ngave it its task answers it, or its person, by telling it.",
+      "type": "object",
+      "properties": {
+        "message_id": {
+          "description": "The question.",
+          "$ref": "#/$defs/AgentMessageId"
+        },
+        "body": {
+          "description": "Its words, its choices with them.",
+          "type": "string"
+        },
+        "asked_at": {
+          "description": "When it asked.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "message_id",
+        "body",
+        "asked_at"
+      ]
+    },
+    "AgentMessageId": {
+      "description": "Opaque durable identifier of the form `message_<uuid>`.",
+      "type": "string",
+      "pattern": "^message_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ProgramLimitsSummary": {
+      "description": "What a program's task may use, as a client is shown it: only its time always\nhas a limit.",
+      "type": "object",
+      "properties": {
+        "wall_time_ms": {
+          "description": "How long it may work, in milliseconds, less what it waits for answers.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tokens": {
+          "description": "Tokens, read uncached and written together.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "plan_percent": {
+          "description": "The share of a quota window of its plan's, in percent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "credits": {
+          "description": "What it may spend past its plan, in the program's own credits.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "wall_time_ms"
+      ]
+    },
+    "ProgramUseSummary": {
+      "description": "What a program says it used, in its own numbers: nothing this host measured\nbut the share of the plan, which it read from the program's plan before and\nafter.",
+      "type": "object",
+      "properties": {
+        "input_tokens": {
+          "description": "Tokens it read uncached.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cached_tokens": {
+          "description": "Tokens it read from a cache.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "description": "Tokens it wrote.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "plan_permille": {
+          "description": "The most of one window of its plan, in tenths of a percent, its person's\nown use meanwhile counted with it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "credits": {
+          "description": "What it spent past its plan, in its credits.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      }
+    },
     "PendingChangeset": {
       "description": "A change set waiting on a person or a verifier, as the snapshot lists it.",
       "type": "object",
@@ -2510,8 +2997,19 @@
           "$ref": "#/$defs/ChangesetState"
         },
         "made_by": {
-          "description": "The child that made it.",
+          "description": "The child that made it, or, for an agent program's, the agent that gave\nit the task.",
           "$ref": "#/$defs/AgentId"
+        },
+        "program_task_id": {
+          "description": "The program's task it was made for, where a program made it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "verified": {
           "description": "Whether its latest verdict is a pass.",
@@ -4470,11 +4968,6 @@
       "type": "string",
       "pattern": "^remote_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
-    "ProgramTaskId": {
-      "description": "Opaque durable identifier of the form `program_task_<uuid>`.",
-      "type": "string",
-      "pattern": "^program_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-    },
     "WritableProcess": {
       "description": "Another process still running with the folder writable, which the\narchive does not end.",
       "type": "object",
@@ -4964,6 +5457,57 @@
         }
       ]
     },
+    "ProgramTaskReachedResult": {
+      "description": "Result of [`Method::ProgramTaskTell`] and [`Method::ProgramTaskResume`].",
+      "type": "object",
+      "properties": {
+        "reached": {
+          "description": "Whether it has it.",
+          "$ref": "#/$defs/ProgramReached"
+        }
+      },
+      "required": [
+        "reached"
+      ]
+    },
+    "ProgramReached": {
+      "description": "Where what a person told an agent program is (converted).",
+      "oneOf": [
+        {
+          "description": "It has it, as it works.",
+          "type": "string",
+          "const": "NOW"
+        },
+        {
+          "description": "It was paused, and is taken up again with it.",
+          "type": "string",
+          "const": "TAKEN_UP"
+        },
+        {
+          "description": "It has it when it next listens, or starts.",
+          "type": "string",
+          "const": "LATER"
+        },
+        {
+          "description": "It ended before it could be told.",
+          "type": "string",
+          "const": "ENDED"
+        }
+      ]
+    },
+    "ProgramTaskCancelResult": {
+      "description": "Result of [`Method::ProgramTaskCancel`].",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "How it ended: cancelled, or, where it had ended by then, so.",
+          "$ref": "#/$defs/AgentResultState"
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
     "ChangesetInspectResult": {
       "description": "Result of [`Method::ChangesetInspect`]: a change set, what it does to\neach file, what Git left out of it, every verdict a verifier gave it and\nthe revision its last pass pinned.",
       "type": "object",
@@ -4977,10 +5521,21 @@
           "$ref": "#/$defs/ChangesetState"
         },
         "made_by": {
-          "description": "The child that made it.",
+          "description": "The child that made it, or, for an agent program's, the agent that gave\nit the task.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "program_task_id": {
+          "description": "The program's task it was made for, where a program made it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramTaskId"
             },
             {
               "type": "null"
@@ -5096,8 +5651,19 @@
       "type": "object",
       "properties": {
         "verifier_agent_id": {
-          "description": "The verifier child.",
+          "description": "The verifier child, or, for an agent program's verdict, the agent that\ngave it the task.",
           "$ref": "#/$defs/AgentId"
+        },
+        "program_task_id": {
+          "description": "The program's task that gave it, where a program did.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "result_id": {
           "description": "Its result, which `agent.inspect` shows whole.",
@@ -8588,6 +9154,12 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "keep_days": {
+          "description": "How many days an ended task's files and conversation are kept to be gone\non from.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [
@@ -8600,7 +9172,8 @@
         "reaches",
         "max_running",
         "wall_time_minutes",
-        "pay_past_plan"
+        "pay_past_plan",
+        "keep_days"
       ]
     },
     "IntegrationSignInEntry": {

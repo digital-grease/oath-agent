@@ -14,7 +14,9 @@
 //! * [`task`]: one task given to it: what it is told, and what its sandbox is
 //!   started with.
 //! * [`tools_link`]: what it starts to reach this host's tools.
-//! * [`kept`]: where its conversation is kept, so its task can be taken up again.
+//! * [`kept`]: where its conversation is kept, so its task can be taken up again,
+//!   and the files it makes for its person.
+//! * [`plan`]: what is left of the plan it runs on, as it says.
 //! * [`ceiling`]: the most a task given to it may have this host do.
 //! * [`answer`]: what a program that holds no conversation said when it ended,
 //!   which is not taken at its word.
@@ -45,6 +47,7 @@ pub mod answer;
 pub mod ceiling;
 pub mod kept;
 pub mod known;
+pub mod plan;
 pub mod sign_in;
 pub mod start;
 pub mod task;

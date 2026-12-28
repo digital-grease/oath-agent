@@ -468,8 +468,12 @@ pub struct CheckEvidence {
 /// One verifier's verdict on a change set, as a client is shown it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct VerdictSummary {
-    /// The verifier child.
+    /// The verifier child, or, for an agent program's verdict, the agent that
+    /// gave it the task.
     pub verifier_agent_id: AgentId,
+    /// The program's task that gave it, where a program did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_task_id: Option<oath_core::ids::ProgramTaskId>,
     /// Its result, which `agent.inspect` shows whole.
     pub result_id: AgentResultId,
     /// What it found.
@@ -505,8 +509,12 @@ pub struct PendingChangeset {
     pub changeset_id: ChangeSetId,
     /// Where it is.
     pub status: ChangesetState,
-    /// The child that made it.
+    /// The child that made it, or, for an agent program's, the agent that gave
+    /// it the task.
     pub made_by: AgentId,
+    /// The program's task it was made for, where a program made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_task_id: Option<oath_core::ids::ProgramTaskId>,
     /// Whether its latest verdict is a pass.
     pub verified: bool,
 }
@@ -647,6 +655,356 @@ pub struct SpendSummary {
     pub output_tokens: u64,
     /// Cost, in micro-units.
     pub cost_micros: u64,
+}
+
+// ── Tasks given to agent programs ──────────────────────────────────────────
+
+/// What an agent program was asked to be (converted role).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProgramRoleName {
+    /// It reads and reports.
+    Explorer,
+    /// It changes files in a view of its own.
+    Implementer,
+    /// It checks a change set and gives a verdict.
+    Verifier,
+}
+
+impl From<oath_core::agent::EpistemicRole> for ProgramRoleName {
+    fn from(role: oath_core::agent::EpistemicRole) -> Self {
+        use oath_core::agent::EpistemicRole as R;
+        // A program is none of the others: its record refuses them.
+        match role {
+            R::Implementer => Self::Implementer,
+            R::Verifier => Self::Verifier,
+            // Non-exhaustive, so a wildcard is mandatory.
+            _ => Self::Explorer,
+        }
+    }
+}
+
+/// Where a task given to an agent program is (converted from its record, whose
+/// ending and pause it says in one word).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProgramTaskState {
+    /// Recorded, and its program not begun: it waits its turn.
+    Waiting,
+    /// Its program is at work.
+    Running,
+    /// Stopped, its work and its conversation kept to be gone on with.
+    Paused,
+    /// Its program finished it.
+    Finished,
+    /// Its program gave no answer, or failed.
+    Failed,
+    /// Its time ran out, and it could not be paused.
+    OutOfTime,
+    /// It was cancelled.
+    Cancelled,
+    /// Its host stopped, and it could not be taken up again.
+    Lost,
+    /// Its program was never begun.
+    NotStarted,
+}
+
+impl From<oath_core::program_agent::ProgramTaskEnding> for ProgramTaskState {
+    fn from(ending: oath_core::program_agent::ProgramTaskEnding) -> Self {
+        use oath_core::program_agent::ProgramTaskEnding as E;
+        match ending {
+            E::Finished => Self::Finished,
+            E::Failed => Self::Failed,
+            E::OutOfTime => Self::OutOfTime,
+            E::Cancelled => Self::Cancelled,
+            E::Lost => Self::Lost,
+            E::NotStarted => Self::NotStarted,
+        }
+    }
+}
+
+/// Why a program's task is paused (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProgramPauseName {
+    /// It waits for the answer to its question.
+    Question,
+    /// Its host stopped as it worked.
+    HostStopped,
+    /// Its plan has nothing left.
+    PlanSpent,
+    /// It has used its time.
+    OutOfTime,
+    /// It has used what its task may.
+    BudgetSpent,
+    /// Its session is paused.
+    SessionPaused,
+}
+
+impl From<oath_core::program_agent::ProgramPauseReason> for ProgramPauseName {
+    fn from(reason: oath_core::program_agent::ProgramPauseReason) -> Self {
+        use oath_core::program_agent::ProgramPauseReason as R;
+        match reason {
+            R::Question => Self::Question,
+            R::HostStopped => Self::HostStopped,
+            R::PlanSpent => Self::PlanSpent,
+            R::OutOfTime => Self::OutOfTime,
+            R::BudgetSpent => Self::BudgetSpent,
+            R::SessionPaused => Self::SessionPaused,
+        }
+    }
+}
+
+/// How a paused program's task goes on, once someone said that it does
+/// (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProgramGoesOnName {
+    /// It is being taken up.
+    Now,
+    /// By itself, when what it waits for returns.
+    WhenItReturns,
+}
+
+impl From<oath_core::program_agent::ProgramGoesOn> for ProgramGoesOnName {
+    fn from(goes_on: oath_core::program_agent::ProgramGoesOn) -> Self {
+        use oath_core::program_agent::ProgramGoesOn as G;
+        match goes_on {
+            G::Now => Self::Now,
+            G::WhenItReturns => Self::WhenItReturns,
+        }
+    }
+}
+
+/// A program's task's pause, as a client is shown it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramPauseSummary {
+    /// Why.
+    pub reason: ProgramPauseName,
+    /// Since when.
+    pub since: Timestamp,
+    /// When what it waits for returns, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+    /// How it goes on, once someone said that it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes_on: Option<ProgramGoesOnName>,
+}
+
+impl From<oath_core::program_agent::ProgramPause> for ProgramPauseSummary {
+    fn from(pause: oath_core::program_agent::ProgramPause) -> Self {
+        Self {
+            reason: pause.reason.into(),
+            since: pause.at,
+            until: pause.until,
+            goes_on: pause.goes_on.map(Into::into),
+        }
+    }
+}
+
+/// What kind of step a program says it took (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProgramStepName {
+    /// It read a file.
+    Read,
+    /// It changed a file.
+    Edit,
+    /// It deleted a file.
+    Delete,
+    /// It moved a file.
+    Move,
+    /// It searched.
+    Search,
+    /// It had a command run.
+    Execute,
+    /// It thought.
+    Think,
+    /// It read a page.
+    Fetch,
+    /// Something else.
+    Other,
+}
+
+impl From<oath_core::program_agent::ProgramStepKind> for ProgramStepName {
+    fn from(kind: oath_core::program_agent::ProgramStepKind) -> Self {
+        use oath_core::program_agent::ProgramStepKind as K;
+        match kind {
+            K::Read => Self::Read,
+            K::Edit => Self::Edit,
+            K::Delete => Self::Delete,
+            K::Move => Self::Move,
+            K::Search => Self::Search,
+            K::Execute => Self::Execute,
+            K::Think => Self::Think,
+            K::Fetch => Self::Fetch,
+            K::Other => Self::Other,
+        }
+    }
+}
+
+/// How far along an entry of a program's plan is (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProgramPlanState {
+    /// Not begun.
+    Pending,
+    /// Under way.
+    InProgress,
+    /// Done, as the program says.
+    Completed,
+}
+
+impl From<oath_core::event::ProgramPlanStatus> for ProgramPlanState {
+    fn from(status: oath_core::event::ProgramPlanStatus) -> Self {
+        use oath_core::event::ProgramPlanStatus as S;
+        match status {
+            S::Pending => Self::Pending,
+            S::InProgress => Self::InProgress,
+            S::Completed => Self::Completed,
+        }
+    }
+}
+
+/// What a program's task may use, as a client is shown it: only its time always
+/// has a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramLimitsSummary {
+    /// How long it may work, in milliseconds, less what it waits for answers.
+    pub wall_time_ms: u64,
+    /// Tokens, read uncached and written together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// The share of a quota window of its plan's, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_percent: Option<u32>,
+    /// What it may spend past its plan, in the program's own credits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<u32>,
+}
+
+impl From<oath_core::program_agent::ProgramLimits> for ProgramLimitsSummary {
+    fn from(limits: oath_core::program_agent::ProgramLimits) -> Self {
+        Self {
+            wall_time_ms: limits.wall_time_ms,
+            tokens: limits.tokens,
+            plan_percent: limits.plan_percent,
+            credits: limits.credits,
+        }
+    }
+}
+
+/// What a program says it used, in its own numbers: nothing this host measured
+/// but the share of the plan, which it read from the program's plan before and
+/// after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramUseSummary {
+    /// Tokens it read uncached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    /// Tokens it read from a cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    /// Tokens it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// The most of one window of its plan, in tenths of a percent, its person's
+    /// own use meanwhile counted with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_permille: Option<u32>,
+    /// What it spent past its plan, in its credits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<u32>,
+}
+
+impl From<&oath_core::program_agent::ProgramReport> for ProgramUseSummary {
+    fn from(report: &oath_core::program_agent::ProgramReport) -> Self {
+        Self {
+            input_tokens: report.input_tokens,
+            cached_tokens: report.cached_tokens,
+            output_tokens: report.output_tokens,
+            plan_permille: report.plan_permille,
+            credits: report.credits,
+        }
+    }
+}
+
+/// A question an agent program asks and that waits for an answer: the agent that
+/// gave it its task answers it, or its person, by telling it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramQuestionSummary {
+    /// The question.
+    pub message_id: oath_core::ids::AgentMessageId,
+    /// Its words, its choices with them.
+    pub body: String,
+    /// When it asked.
+    pub asked_at: Timestamp,
+}
+
+/// A task given to an agent program, as a client is shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramTaskSummary {
+    /// The program's task: what `program_task.tell` and the others name.
+    pub program_task_id: oath_core::ids::ProgramTaskId,
+    /// The local task that carries its contract.
+    pub task_id: TaskId,
+    /// The program, by its configured name.
+    pub program: String,
+    /// The agent that gave it the task.
+    pub given_by: AgentId,
+    /// What it was asked to be.
+    pub role: ProgramRoleName,
+    /// What the task is for, its first words.
+    pub objective: String,
+    /// Where it is.
+    pub state: ProgramTaskState,
+    /// Why it is paused, where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<ProgramPauseSummary>,
+    /// What it asks and waits for the answer to, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ProgramQuestionSummary>,
+    /// The model it uses, by its own name for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The effort it uses, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The ended task it goes on from, where it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<oath_core::ids::ProgramTaskId>,
+    /// How long it has worked, in milliseconds, up to its last stop.
+    pub worked_ms: u64,
+    /// What it may use.
+    pub limits: ProgramLimitsSummary,
+    /// What it says it has used, up to its last stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<ProgramUseSummary>,
+    /// When it was given.
+    pub created_at: Timestamp,
+    /// When it ended, for one whose result no agent has read yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    /// What its result says, likewise: the program's assertion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// The whole of that result, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<ArtifactId>,
+}
+
+/// Where what a person told an agent program is (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProgramReached {
+    /// It has it, as it works.
+    Now,
+    /// It was paused, and is taken up again with it.
+    TakenUp,
+    /// It has it when it next listens, or starts.
+    Later,
+    /// It ended before it could be told.
+    Ended,
 }
 
 /// What became of `agent.cancel`.
@@ -1007,6 +1365,11 @@ pub struct SessionSnapshot {
     /// The results of children no turn has joined yet, oldest first.
     #[serde(default)]
     pub unread_results: Vec<AgentResultSummary>,
+    /// The tasks the session gave agent programs that have not ended, or whose
+    /// results no turn has joined yet, oldest first. Additive, and absent when
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_tasks: Vec<ProgramTaskSummary>,
     /// The session's change sets that are `CREATED`, `REVIEWED` or
     /// `PUBLISHING`, oldest first: what a client inspects, publishes or
     /// rejects.
@@ -3032,6 +3395,7 @@ mod tests {
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
+            program_tasks: Vec::new(),
             changesets: Vec::new(),
             route: None,
             route_pin: None,
@@ -3070,6 +3434,7 @@ mod tests {
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
+            program_tasks: Vec::new(),
             changesets: Vec::new(),
             route: None,
             route_pin: None,
@@ -3462,6 +3827,7 @@ mod tests {
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
+            program_tasks: Vec::new(),
             changesets: Vec::new(),
             route: None,
             route_pin: None,
@@ -3502,6 +3868,7 @@ mod tests {
             pending_approvals: Vec::new(),
             pending_memory_questions: Vec::new(),
             unread_results: Vec::new(),
+            program_tasks: Vec::new(),
             changesets: Vec::new(),
             route: None,
             route_pin: None,
@@ -5240,6 +5607,20 @@ pub struct Vocabularies {
     pub restore_entry_kind: RestoreEntryKind,
     /// See [`NotKeptReason`].
     pub not_kept_reason: NotKeptReason,
+    /// See [`ProgramTaskState`]: the snapshot and `program_task.ended`.
+    pub program_task_state: ProgramTaskState,
+    /// See [`ProgramRoleName`].
+    pub program_role: ProgramRoleName,
+    /// See [`ProgramPauseName`]: the snapshot and `program_task.paused`.
+    pub program_pause: ProgramPauseName,
+    /// See [`ProgramGoesOnName`].
+    pub program_goes_on: ProgramGoesOnName,
+    /// See [`ProgramStepName`]: it travels in `program_task.step.ended`.
+    pub program_step: ProgramStepName,
+    /// See [`ProgramPlanState`]: it travels in `program_task.planned`.
+    pub program_plan_status: ProgramPlanState,
+    /// See [`ProgramReached`]: `program_task.tell` and `program_task.resume`.
+    pub program_reached: ProgramReached,
 }
 
 // ── Undo of the main agent's edits ─────────────────────────

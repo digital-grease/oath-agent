@@ -2036,6 +2036,10 @@ enum Trial {
 
 #[async_trait]
 impl SandboxBackend for BubblewrapBackend {
+    fn launcher(&self) -> Option<&Path> {
+        Some(&self.launcher)
+    }
+
     fn kind(&self) -> SandboxBackendKind {
         SandboxBackendKind::Bubblewrap
     }

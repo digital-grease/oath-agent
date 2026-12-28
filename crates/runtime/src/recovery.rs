@@ -18,7 +18,8 @@
 //! 6. memory's unwritten records written and its purges finished, and a
 //!    session's deletion finished: its artifacts' content and its
 //!    evaluation copies;
-//! 7. children left in flight ended lost; then each restore whose folder
+//! 7. children left in flight ended lost, and the agent programs left at work paused; then each
+//!    restore whose folder
 //!    half step 4 settled ended as its outcome says, its archive committed
 //!    first where it was not, calling no model;
 //! 8. every turn still `RUNNING` ended `INTERRUPTED`, its ending naming the
@@ -227,8 +228,13 @@ impl HostRecovery {
         previous: Option<PreviousHost>,
         keep: impl FnOnce(Option<oath_core::time::Timestamp>) -> std::io::Result<()>,
     ) -> RuntimeResult<Self> {
+        // An agent program at work is measured as a turn is: it may work while
+        // its delegator's turn waits, or no turn runs.
         let left_running =
-            !session_repo::list_turns_with_status(&db.reader()?, TurnStatus::Running)?.is_empty();
+            !session_repo::list_turns_with_status(&db.reader()?, TurnStatus::Running)?.is_empty()
+                || oath_store::repository::program_task::unended(&db.reader()?)?
+                    .iter()
+                    .any(oath_core::program_agent::ProgramTask::is_running);
         let host_last_alive_at = if left_running {
             last_sign_of_life(&SqliteEventStore::from_writer(&writer), previous)?
         } else {
@@ -373,6 +379,7 @@ impl HostRecovery {
         // And the egress gateways' sockets a dead host left, so a later
         // host finds no socket of a gateway nobody runs.
         remove_dead_hosts_sockets();
+        remove_dead_hosts_program_runs();
         // Then kernels, then processes.
         self.counts.processes_lost = count(crate::workspaces::recover_processes(
             &self.db,
@@ -455,6 +462,10 @@ impl HostRecovery {
         self.counts.turns_interrupted = count(running.len());
         // 7. Children.
         self.counts.children_lost = count(runtime.recover_children(&self.cause)?.len());
+        //    And the agent programs a dead host left at work: each paused where
+        //    it was, to be taken up with the turn that waits for it.
+        self.counts.program_tasks_stopped =
+            count(runtime.recover_programs(&self.cause, self.host_last_alive_at)?);
         // The rest of each restore whose folder half step 4 settled, before
         // step 8: its archive committed where it was not, and its completion or
         // its rollback's end. Calls no model.
@@ -1108,7 +1119,19 @@ fn evidence(reads: &Reads<'_>, operation: &Operation, found: &Found) -> RuntimeR
             }
         }
         RecoveryStrategy::ReconcileAgentRegistry => {
-            if operation.kind == "agents.cancel" {
+            if operation.kind == "agents.cancel"
+                && let Some(task) = found.argument("program_task_id")
+            {
+                // As a child's: settled when the program's task has ended.
+                Evidence::Recorded(
+                    task.parse()
+                        .ok()
+                        .map(|id| oath_store::repository::program_task::get(&reader, id))
+                        .transpose()?
+                        .flatten()
+                        .is_some_and(|task| task.ended_at.is_some()),
+                )
+            } else if operation.kind == "agents.cancel" {
                 // Settled when the child has ended by any status, `LOST`
                 // included: cancelling it again would change nothing.
                 match found.argument("agent_id") {
@@ -1254,8 +1277,11 @@ impl Found {
 /// describes, and caused by the call's request.
 fn recorded_by(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
-        "agents.delegate" | "agents.restart" => &["agent.admitted"],
-        "agents.message" => &["agent.message.sent"],
+        "agents.delegate" => &["agent.admitted"],
+        crate::program_tasks::TOOL => &["program_task.created"],
+        // A child again, or a program's task taken up.
+        "agents.restart" => &["agent.admitted", "program_task.extended"],
+        "agents.message" => &["agent.message.sent", "program_task.message.sent"],
         "memory.note" => &["working_memory.item.created", "working_memory.item.expired"],
         "memory.propose" => &["memory.proposal.created", "memory.proposal.refused"],
         _ => return None,
@@ -1441,6 +1467,25 @@ fn remove_dead_hosts_sockets() {
     for failure in &sweep.failures {
         tracing::warn!(%failure,
             "the egress gateway sockets a dead host left could not be removed; the host starts anyway");
+    }
+}
+
+/// The same of what every dead host's agent programs were started from, a copy
+/// of a sign-in among it, which its host removed as each ended.
+fn remove_dead_hosts_program_runs() {
+    use oath_execution::program_agent::start;
+    let Some(root) = start::default_root() else {
+        return;
+    };
+    let sweep = start::remove_dead_hosts(&root, &oath_execution::sandbox::orphans::Proc);
+    for removed in &sweep.removed {
+        tracing::info!(directory = %removed.display(),
+            "removed what a dead host's agent programs were started from");
+    }
+    for failure in &sweep.failures {
+        tracing::warn!(%failure,
+            "what a dead host's agent programs were started from could not be removed; the host \
+             starts anyway");
     }
 }
 

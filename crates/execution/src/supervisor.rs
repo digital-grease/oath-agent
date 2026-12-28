@@ -565,6 +565,24 @@ impl ProcessSupervisor {
         &self.backend
     }
 
+    /// What runs an agent program outside any task, signed in or not, to ask it
+    /// about itself or its plan: under this host's own sandbox, restriction and
+    /// gateway, what it is started from below `runtime`. `None` for a host with
+    /// no gateway, where no such program could reach its vendor.
+    #[must_use]
+    pub fn outside<'a>(
+        &'a self,
+        runtime: Option<&'a Path>,
+    ) -> Option<crate::program_agent::sign_in::Outside<'a>> {
+        Some(crate::program_agent::sign_in::Outside {
+            backend: &self.backend,
+            landlock: self.landlock.as_ref()?,
+            egress: self.egress.as_deref()?,
+            clock: &self.clock,
+            runtime,
+        })
+    }
+
     /// A new process's identity, from the host's identities: one a process
     /// is authorized under before it is registered, its own grants naming
     /// it.

@@ -72,6 +72,12 @@ pub struct ProgramRun<'a> {
     pub search: bool,
     /// Where its conversation is kept, for a program that holds one.
     pub kept: Option<&'a KeptConversation>,
+    /// Where it puts the files it makes for its person, for a program known to.
+    pub made: Option<&'a super::kept::MadeFolder>,
+    /// The skills it is handed for its task, each file by its path below the
+    /// folder a known program finds skills in; empty for any other, which is
+    /// told their words.
+    pub skills: &'a [(String, Vec<u8>)],
     /// The host's tools, offered to a program that holds a conversation.
     pub tools: Option<&'a ToolsBinding>,
     /// What looks like it holds a secret here, left out of what it is shown.
@@ -153,12 +159,24 @@ impl ProgramRun<'_> {
         let mut mounts = start.mounts();
         mounts.push(ExtensionMount::package(known.place(), file));
         mounts.extend(self.kept.map(|kept| kept.mount(known)));
+        mounts.extend(self.made.map(|made| made.mount(known)));
         let hidden: &[&str] = if self.trusted {
             &[]
         } else {
             known.project_files
         };
-        mounts.extend(start.hiding(self.view, &[known.project_folder], hidden));
+        // What is laid over the project's folder for it needs that folder to be
+        // there: a sandbox that may not write the view cannot make it, and a
+        // command run beside this may make it later, with a hook in it. In a
+        // view nobody may write, the host included, nobody does.
+        let folders: &[&str] = match std::fs::create_dir(self.view.join(known.project_folder)) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => &[],
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.into());
+            }
+            _ => &[known.project_folder],
+        };
+        mounts.extend(start.hiding(self.view, folders, hidden));
         Ok(PreparedRun {
             mounts,
             command: start::command(
@@ -212,6 +230,9 @@ impl ProgramRun<'_> {
                 .filter(|(path, _)| !path.starts_with("agents/"))
                 .collect();
         }
+        // What it was handed is there whatever its person's own is called.
+        configuration.retain(|(path, _)| !self.skills.iter().any(|(own, _)| own == path));
+        configuration.extend(self.skills.iter().cloned());
         configuration.extend(
             Worker {
                 role: self.role,

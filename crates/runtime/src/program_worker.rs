@@ -1,0 +1,2267 @@
+//! One agent program at work on its task.
+//!
+//! Each task has a worker of its own on this host while its program runs: it
+//! starts the program in its sandbox, holds the conversation with it, and
+//! records what comes of it. It runs beside the turn that delegated the task
+//! and is no part of it, so the delegating agent goes on working, and a turn
+//! waiting for the task only waits to be told that it moved.
+//!
+//! # A run
+//!
+//! What the program is told is its contract, or what it goes on from. Its
+//! questions become messages to the agent that delegated it, and what that
+//! agent or its person tells it goes into the turn it is in. It is asked for
+//! its report before its task ends. Search allowed part way takes its
+//! conversation up again in a new sandbox, with search among its tools.
+//!
+//! # What stops it, and what is kept
+//!
+//! Its time, less what it waited for answers, and what its task may use. It is
+//! told first, so that it can finish, and then its task is paused: ended here,
+//! with its view and its conversation kept to be taken up again. So is one
+//! whose question is not answered soon, whose plan runs out, or whose host
+//! stops. A program that holds no conversation cannot be taken up, and is ended
+//! instead. However a task ends, what it changed is made a change set first.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
+use serde_json::Value;
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::time::Instant;
+
+use oath_core::event::{DomainEvent, ProgramPlanEntry, ProgramPlanStatus};
+use oath_core::ids::{AgentMessageId, EventId, ExtensionId, ProcessId, ProgramTaskId, SessionId};
+use oath_core::program_agent::{
+    ProgramAgentConfig, ProgramPause, ProgramPauseReason, ProgramReport, ProgramStep,
+    ProgramStepKind, ProgramTask, ProgramTaskEnding,
+};
+use oath_execution::background::ChannelControl;
+use oath_execution::program_agent::kept::{KeptConversation, MadeFolder, NotKept};
+use oath_execution::program_agent::known::{self, KnownProgram};
+use oath_execution::program_agent::plan::{Plan, Used};
+use oath_execution::program_agent::sign_in::{Installed, ProgramSignIn, ProgramSignInRecord};
+use oath_execution::program_agent::task::{PreparedRun, ProgramRun};
+use oath_execution::program_agent::tools_link::{SocketFolder, ToolsBinding};
+use oath_execution::program_agent::{answer, worker as agent_file};
+use oath_execution::protected::Protection;
+use oath_execution::secret_paths::SecretRules;
+use oath_execution::supervisor::{Elevated, Launch};
+use oath_execution::{CapabilityContext, CapabilityError, ProcessSupervisor, WorkspaceAccess};
+use oath_extensions::acp::{
+    AcpClient, AcpError, Block, Opened, PermissionAsked, Question, Setting, Step, Stopped,
+    ToolServer, TurnUsage, Update, Worker as AcpWorker,
+};
+use oath_extensions::mcp::server::serve;
+
+use crate::config::ProgramAgentsConfig;
+use crate::error::{RuntimeError, RuntimeResult};
+use crate::program_calls::{AWait, Heard, ProgramCalls, Reported, Telling};
+use crate::program_tasks::{Ending, Programs, Unsaid, cut_bytes, screened};
+
+/// How long things are waited for as a program works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramTiming {
+    /// How long before its time runs out it is told to finish.
+    pub wrap_up: Duration,
+    /// How long it is given to finish once it has used what it may.
+    pub grace: Duration,
+    /// How long its question is waited on with it running.
+    pub patience: Duration,
+    /// How often its plan is looked at while a share of it is its limit.
+    pub looks: Duration,
+    /// How many times as fast as it passes a task's time is counted: once, in
+    /// a host. A test counts it faster, since the least a task is given is a
+    /// minute.
+    pub counted: u32,
+}
+
+impl Default for ProgramTiming {
+    /// **Provisional**: two minutes to finish, in which one was seen to report
+    /// and end within seconds; ten minutes for an answer, past which whoever
+    /// answers has gone away and a program kept for them holds some two
+    /// hundred megabytes; and a look at the plan every two minutes, each a
+    /// sandbox of three seconds.
+    fn default() -> Self {
+        Self {
+            wrap_up: Duration::from_secs(120),
+            grace: Duration::from_secs(120),
+            patience: Duration::from_secs(600),
+            looks: Duration::from_secs(120),
+            counted: 1,
+        }
+    }
+}
+
+/// How long the program has to end by itself once its conversation is closed,
+/// and to leave a turn it is told to stop. **Provisional**: it saves as it
+/// goes, and was seen to end within a second.
+const LETTING_GO: Duration = Duration::from_secs(10);
+
+/// The most times it is told to go on after a turn its model could not finish
+/// in one. **Provisional**.
+const MOST_GOING_ON: u32 = 8;
+
+/// The most of a step's words, or a plan's entry's, kept.
+const MAX_TITLE: usize = ProgramStep::MAX_TITLE_BYTES;
+
+/// What it is told when it ended its turn with no report.
+const NO_REPORT: &str = "You ended without giving your result. If your task is done, give it now \
+with the `report` tool of the server `oath`; if it is not, go on.";
+
+const TIME_IS_SHORT: &str = "Your time on this task is nearly over. Stop starting new work: leave \
+the files as you mean them to be, and give your result now with the `report` tool, saying what is \
+left.";
+
+const USED_UP: &str = "You have used what this task may use. Stop starting new work: leave the \
+files as you mean them to be, and give your result now with the `report` tool, saying what is left.";
+
+/// What it is told when it is taken up after a host stopped.
+pub(crate) const HOST_STOPPED: &str = "You were stopped part way, and /workspace is as you left \
+it. Commands you had started have ended. Go on with your task from where you were.";
+
+/// What it is told when it is taken up and nobody answered what it asked.
+pub(crate) const NO_ANSWER: &str = "Nobody can answer what you asked. Choose what fits your task \
+best, say in your report what you chose and why, and go on from where you were.";
+
+/// What it is told when it has more to go on with and nothing else to say.
+pub(crate) const GO_ON: &str = "Go on with your task from where you were.";
+
+/// What a worker is told. What its program is told is on the ledger, and read
+/// from there ([`Programs::unsaid`]), so that words are neither lost with a
+/// worker that ends as they come nor with its host.
+#[derive(Debug)]
+pub(crate) enum Told {
+    /// Its program was told something.
+    Words,
+    /// What its task goes on with was changed; it is read again.
+    Extended,
+    /// Its task is cancelled, and why.
+    Cancel(String),
+    /// Its task is paused.
+    Pause(ProgramPauseReason),
+}
+
+/// The programs at work here, each by its task.
+#[derive(Debug, Default)]
+pub(crate) struct AtWork {
+    running: Mutex<HashMap<ProgramTaskId, Running>>,
+    /// How many tasks of one program run at once, by its configured number.
+    slots: Mutex<HashMap<ExtensionId, (u32, Arc<Semaphore>)>>,
+    /// Held by whoever sets one to work, from finding that it is not.
+    taking: tokio::sync::Mutex<()>,
+}
+
+/// One of them.
+#[derive(Debug)]
+struct Running {
+    session_id: SessionId,
+    /// Since when.
+    since: oath_core::Timestamp,
+    inbox: mpsc::UnboundedSender<Told>,
+    asking: Asking,
+    handle: tokio::task::JoinHandle<()>,
+    over: tokio::sync::watch::Receiver<bool>,
+}
+
+/// The questions a program waits on now, by the messages they are, so that an
+/// answer that does not fit one is sent back before it is recorded.
+type Asking = Arc<Mutex<Vec<(AgentMessageId, Question)>>>;
+
+fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Drop for AtWork {
+    /// The host is gone, and nobody is left to record what they do: each task
+    /// is found where it was when a host next starts.
+    fn drop(&mut self) {
+        for running in lock(&self.running).values() {
+            running.handle.abort();
+        }
+    }
+}
+
+impl AtWork {
+    /// To be held from finding that a task has no worker until it has one.
+    pub(crate) async fn taking(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.taking.lock().await
+    }
+
+    /// Set `worker` to work.
+    pub(crate) fn start(self: &Arc<Self>, worker: Worker) {
+        let (inbox, told) = mpsc::unbounded_channel();
+        let id = worker.given.id;
+        let session_id = worker.given.session_id;
+        let asking = Arc::clone(&worker.asking);
+        let programs = worker.programs.clone();
+        let since = programs.clock.now();
+        let (done, over) = tokio::sync::watch::channel(false);
+        let here: Weak<Self> = Arc::downgrade(self);
+        let mut running = lock(&self.running);
+        let handle = tokio::spawn(async move {
+            worker.work(told).await;
+            if let Some(here) = here.upgrade() {
+                lock(&here.running).remove(&id);
+            }
+            let _ = done.send(true);
+            programs.tell_moved();
+        });
+        running.insert(
+            id,
+            Running {
+                session_id,
+                since,
+                inbox,
+                asking,
+                handle,
+                over,
+            },
+        );
+    }
+
+    /// The slots of the program `id`, `most` at once.
+    pub(crate) fn slots(&self, id: ExtensionId, most: u32) -> Arc<Semaphore> {
+        let mut slots = lock(&self.slots);
+        let held = slots
+            .entry(id)
+            .or_insert_with(|| (most, Arc::new(Semaphore::new(most as usize))));
+        // One configured anew has its new number from here on.
+        if held.0 != most {
+            *held = (most, Arc::new(Semaphore::new(most as usize)));
+        }
+        Arc::clone(&held.1)
+    }
+
+    /// Whether the task `id` has a worker here.
+    pub(crate) fn has(&self, id: ProgramTaskId) -> bool {
+        lock(&self.running).contains_key(&id)
+    }
+
+    /// Tell the worker of `id` something; whether it has one.
+    pub(crate) fn tell(&self, id: ProgramTaskId, told: Told) -> bool {
+        lock(&self.running)
+            .get(&id)
+            .is_some_and(|running| running.inbox.send(told).is_ok())
+    }
+
+    /// Why `words` do not answer the question `question` of `id`'s, where it
+    /// waits on it now and they do not.
+    pub(crate) fn misfit(
+        &self,
+        id: ProgramTaskId,
+        question: AgentMessageId,
+        words: &str,
+    ) -> Option<String> {
+        let running = lock(&self.running);
+        let asking = lock(&running.get(&id)?.asking);
+        asking
+            .iter()
+            .find(|(asked, _)| *asked == question)
+            .and_then(|(_, form)| form.fill(words).err())
+    }
+
+    /// Since when the task `id` has a worker here, where it has one.
+    pub(crate) fn since(&self, id: ProgramTaskId) -> Option<oath_core::Timestamp> {
+        lock(&self.running).get(&id).map(|running| running.since)
+    }
+
+    /// Tell each worker of `session_id` something, and go on.
+    pub(crate) fn tell_of(&self, session_id: SessionId, told: impl Fn() -> Told) {
+        for running in lock(&self.running).values() {
+            if running.session_id == session_id {
+                let _ = running.inbox.send(told());
+            }
+        }
+    }
+
+    /// Hears when the worker of `id` is done, where it has one.
+    pub(crate) fn over(&self, id: ProgramTaskId) -> Option<tokio::sync::watch::Receiver<bool>> {
+        lock(&self.running)
+            .get(&id)
+            .map(|running| running.over.clone())
+    }
+
+    /// Tell every worker `of` picks something, and wait until each is done, for
+    /// at most `wait`.
+    pub(crate) async fn tell_all(
+        &self,
+        of: impl Fn(ProgramTaskId, SessionId) -> bool,
+        told: impl Fn() -> Told,
+        wait: Duration,
+    ) {
+        let waiting: Vec<_> = lock(&self.running)
+            .iter()
+            .filter(|(id, running)| of(**id, running.session_id))
+            .map(|(_, running)| {
+                let _ = running.inbox.send(told());
+                running.over.clone()
+            })
+            .collect();
+        let all = async {
+            for mut over in waiting {
+                let _ = over.wait_for(|over| *over).await;
+            }
+        };
+        if tokio::time::timeout(wait, all).await.is_err() {
+            tracing::warn!("an agent program did not stop in time");
+        }
+    }
+}
+
+/// What the worker hears from the program, by its protocol, its tools and its
+/// plan.
+enum FromProgram {
+    /// It said something, or a step went on.
+    Update(Update, Option<Step>),
+    /// It asks something and waits.
+    Asked(Question, oneshot::Sender<Option<Value>>),
+    /// A step it asked permission for was refused.
+    Refused,
+    /// It gave its report.
+    Reported(Box<Reported>),
+    /// Its person let it search.
+    MaySearch,
+    /// Its plan, looked at.
+    Plan(Option<Plan>),
+}
+
+/// What hears a program's report and its person's word on searching, for the
+/// worker. A report is recorded before the program is told it was taken, so it
+/// outlives a host that stops at once after.
+#[derive(Debug, Clone)]
+pub(crate) struct Ear {
+    to: mpsc::UnboundedSender<FromProgram>,
+    programs: Programs,
+    given: ProgramTask,
+}
+
+/// The two ends of what the worker hears.
+pub(crate) struct Hearing {
+    pub(crate) ear: Ear,
+    from: mpsc::UnboundedReceiver<FromProgram>,
+}
+
+impl Hearing {
+    /// Both, for the task `given`.
+    pub(crate) fn new(programs: &Programs, given: &ProgramTask) -> Self {
+        let (to, from) = mpsc::unbounded_channel();
+        Self {
+            ear: Ear {
+                to,
+                programs: programs.clone(),
+                given: given.clone(),
+            },
+            from,
+        }
+    }
+}
+
+impl Heard for Ear {
+    fn reported(&self, report: Reported) -> RuntimeResult<()> {
+        self.programs.reported(&self.given, &report)?;
+        let _ = self.to.send(FromProgram::Reported(Box::new(report)));
+        Ok(())
+    }
+
+    fn may_search(&self) {
+        let _ = self.to.send(FromProgram::MaySearch);
+    }
+
+    fn tells(&self, telling: Telling) -> Result<(), String> {
+        self.programs.told_us(&self.given, telling)
+    }
+}
+
+/// What the worker answers the program's protocol with.
+struct Side {
+    to: mpsc::UnboundedSender<FromProgram>,
+    /// Whether its task changes files.
+    writes: bool,
+}
+
+/// Whether a program may take a step it asks permission for: reading its view,
+/// and changing it where its task does. What its sandbox shows is what bounds
+/// either; everything else it could ask for is this host's to do for it, and
+/// is refused.
+fn may(asked: &PermissionAsked, writes: bool) -> bool {
+    let in_view = |path: &String| {
+        let below = path
+            .strip_prefix(oath_execution::sandbox::WORKSPACE_TARGET)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        below && !path.split('/').any(|part| part == "..")
+    };
+    // A path only its arguments name is judged as one it touches.
+    let named: Vec<String> = asked
+        .input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            name.contains("path") || name.contains("file") || name.contains("dir")
+        })
+        .filter_map(|(_, value)| value.as_str())
+        .filter(|value| value.starts_with('/'))
+        .map(str::to_owned)
+        .collect();
+    let paths: Vec<&String> = asked.paths.iter().chain(&named).collect();
+    let allowed = match asked.step.kind {
+        Some(ProgramStepKind::Read | ProgramStepKind::Search) => true,
+        Some(ProgramStepKind::Edit | ProgramStepKind::Delete | ProgramStepKind::Move) => writes,
+        _ => false,
+    };
+    allowed && !paths.is_empty() && paths.iter().all(|path| in_view(path))
+}
+
+#[async_trait]
+impl AcpWorker for Side {
+    fn told(&self, update: Update, step: Option<Step>) {
+        let _ = self.to.send(FromProgram::Update(update, step));
+    }
+
+    async fn asked(&self, question: Question) -> Option<Value> {
+        let (reply, answered) = oneshot::channel();
+        self.to.send(FromProgram::Asked(question, reply)).ok()?;
+        answered.await.ok().flatten()
+    }
+
+    async fn permits(&self, asked: PermissionAsked) -> bool {
+        let permitted = may(&asked, self.writes);
+        if !permitted {
+            let _ = self.to.send(FromProgram::Refused);
+        }
+        permitted
+    }
+}
+
+/// What a program is told first.
+#[derive(Debug, Clone)]
+pub(crate) enum First {
+    /// Its contract, with what is shown beside it.
+    Contract(Vec<Block>),
+    /// What it goes on from.
+    GoOn(String),
+}
+
+/// Where a task keeps what outlives a run.
+#[derive(Debug, Clone)]
+pub(crate) struct Places {
+    /// Its conversation's folder.
+    pub(crate) conversation: PathBuf,
+    /// A folder of this host's own for what one run leaves behind.
+    pub(crate) work: PathBuf,
+    /// The file its program's models are remembered in.
+    pub(crate) offers: PathBuf,
+}
+
+/// One program, set to work on one task.
+pub(crate) struct Worker {
+    pub(crate) programs: Programs,
+    pub(crate) supervisor: Arc<ProcessSupervisor>,
+    pub(crate) host: ProgramAgentsConfig,
+    pub(crate) config: ProgramAgentConfig,
+    /// Its configured name.
+    pub(crate) name: String,
+    pub(crate) calls: ProgramCalls,
+    pub(crate) hearing: Hearing,
+    pub(crate) given: ProgramTask,
+    /// Whose authority its process runs under.
+    pub(crate) context: CapabilityContext,
+    pub(crate) view: PathBuf,
+    pub(crate) places: Places,
+    /// Whether its person trusts the project.
+    pub(crate) trusted: bool,
+    pub(crate) secrets: Arc<SecretRules>,
+    pub(crate) protection: Protection,
+    /// The handed skills' files, for a program that finds them itself.
+    pub(crate) skills: Vec<(String, Vec<u8>)>,
+    /// Whether it may search the web.
+    pub(crate) search: bool,
+    pub(crate) slots: Arc<Semaphore>,
+    /// When it is taken up, where its task waits for its plan to return.
+    pub(crate) not_before: Option<oath_core::Timestamp>,
+    /// The conversation it takes up, if it does.
+    pub(crate) conversation: Option<String>,
+    /// The model its maker used, whose family a verifier's is not to be.
+    pub(crate) other_than: Option<String>,
+    pub(crate) first: First,
+    pub(crate) asking: Asking,
+}
+
+/// What a task came to so far, over every run here.
+#[derive(Default)]
+struct SoFar {
+    /// How long it worked before this run.
+    worked: Duration,
+    /// What it used before this turn.
+    used: ProgramReport,
+    /// What its plan showed.
+    plan: Used,
+    report: Option<Reported>,
+    /// The last it said, whole.
+    said: String,
+    made: Vec<(String, oath_core::ids::ArtifactId)>,
+    /// Whether it was taken up again after ending by itself.
+    fell: bool,
+}
+
+/// What is to become of a task once a run is over.
+enum Next {
+    /// Taken up again at once, told this.
+    Again(String),
+    /// Over.
+    Done(Outcome),
+}
+
+/// What became of a task.
+enum Outcome {
+    Ended(Ending),
+    Paused {
+        reason: ProgramPauseReason,
+        until: Option<oath_core::Timestamp>,
+    },
+    /// Left as it is recorded: it never started, and its host is stopping.
+    Left,
+}
+
+impl Outcome {
+    fn failed(why: impl Into<String>) -> Self {
+        Self::Ended(Ending::plain(ProgramTaskEnding::Failed, why))
+    }
+
+    fn cancelled(why: &str) -> Self {
+        Self::Ended(Ending::plain(ProgramTaskEnding::Cancelled, why))
+    }
+}
+
+/// An open conversation with a program that runs.
+struct Talking {
+    client: Arc<AcpClient>,
+    control: Arc<ChannelControl>,
+    abilities: oath_extensions::acp::Abilities,
+    conversation: String,
+    /// The start of this run.
+    started: EventId,
+    /// The title of the model it uses, by which its plan names it.
+    model: Option<String>,
+    /// Held while it runs: what it was started from, and its tools' server.
+    held: HeldForRun,
+}
+
+struct HeldForRun {
+    _prepared: PreparedRun,
+    _socket: SocketFolder,
+    server: ToolsServer,
+}
+
+/// The server of a run's tools, at its socket.
+struct ToolsServer {
+    stop: tokio::sync::watch::Sender<bool>,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+impl ToolsServer {
+    fn of(listener: tokio::net::UnixListener, calls: ProgramCalls) -> Self {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let serving = tokio::spawn(async move {
+            // Each connection its own, all of them ended with this.
+            let mut open = tokio::task::JoinSet::new();
+            loop {
+                let stream = tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(_) => break,
+                    },
+                    _ = stopped.wait_for(|stop| *stop) => break,
+                };
+                while open.try_join_next().is_some() {}
+                let (from, to) = stream.into_split();
+                let calls = Arc::new(calls.clone());
+                open.spawn(async move {
+                    if let Err(error) = serve(from, to, calls).await {
+                        tracing::debug!(%error, "a program's connection to its tools ended");
+                    }
+                });
+            }
+            while open.join_next().await.is_some() {}
+        });
+        Self { stop, serving }
+    }
+
+    /// Take no more connections, and wait until those there are over: once the
+    /// program has ended, so are they, each call they made recorded.
+    async fn finish(&mut self) {
+        let _ = self.stop.send(true);
+        if tokio::time::timeout(LETTING_GO, &mut self.serving)
+            .await
+            .is_err()
+        {
+            tracing::warn!("a program's calls did not end with it");
+        }
+    }
+}
+
+impl Drop for ToolsServer {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+/// One question the program waits on.
+struct Waiting {
+    id: AgentMessageId,
+    question: Question,
+    reply: oneshot::Sender<Option<Value>>,
+    since: Instant,
+    _wait: AWait,
+}
+
+impl Worker {
+    /// Work until the task is over or paused, and record which.
+    async fn work(mut self, mut inbox: mpsc::UnboundedReceiver<Told>) {
+        let mut so_far = SoFar {
+            worked: Duration::from_millis(self.given.worked_ms),
+            used: self.given.report.clone().unwrap_or_default(),
+            ..SoFar::default()
+        };
+        let outcome = self.through(&mut inbox, &mut so_far).await;
+        // Nothing of its may still write in its view as that is read.
+        self.supervisor.shutdown_of(self.calls.starter()).await;
+        if let Err(error) = self.record(outcome, so_far) {
+            tracing::error!(%error, task = %self.given.id, "what became of a program's task could not be recorded");
+        }
+    }
+
+    /// Record what became of the task.
+    fn record(&self, outcome: Outcome, so_far: SoFar) -> RuntimeResult<()> {
+        let worked_ms = u64::try_from(so_far.worked.as_millis()).unwrap_or(u64::MAX);
+        match outcome {
+            Outcome::Left => Ok(()),
+            Outcome::Paused { reason, until } => {
+                let pause = ProgramPause {
+                    reason,
+                    at: self.programs.clock.now(),
+                    until,
+                    goes_on: None,
+                };
+                let current = self.programs.task(self.given.id)?;
+                // One with no conversation to take up is over: its work is
+                // kept as a change set, and nothing goes on from it.
+                if current.conversation_id.is_none() {
+                    return self
+                        .programs
+                        .end(
+                            &self.given,
+                            Ending {
+                                worked_ms,
+                                used: so_far.used,
+                                said: so_far.said,
+                                ..Ending::plain(
+                                    if reason == ProgramPauseReason::OutOfTime {
+                                        ProgramTaskEnding::OutOfTime
+                                    } else {
+                                        ProgramTaskEnding::Lost
+                                    },
+                                    if reason == ProgramPauseReason::OutOfTime {
+                                        "its time ran out, and it holds no conversation to take up"
+                                    } else {
+                                        "it was stopped, and holds no conversation to take up"
+                                    },
+                                )
+                            },
+                            None,
+                        )
+                        .map(|_| ());
+                }
+                self.programs
+                    .paused(&self.given, pause, worked_ms, &so_far.used, None)
+            }
+            Outcome::Ended(ending) => {
+                let ending = Ending {
+                    report: so_far.report,
+                    said: so_far.said,
+                    made: so_far.made,
+                    worked_ms,
+                    used: so_far.used,
+                    ..ending
+                };
+                self.programs.end(&self.given, ending, None).map(|_| ())
+            }
+        }
+    }
+
+    /// Run the program, as often as it takes, until the task is over.
+    async fn through(
+        &mut self,
+        inbox: &mut mpsc::UnboundedReceiver<Told>,
+        so_far: &mut SoFar,
+    ) -> Outcome {
+        if let Some(until) = self.not_before.take()
+            && let Some(outcome) = self.wait_until(until, inbox).await
+        {
+            return outcome;
+        }
+        let slots = Arc::clone(&self.slots);
+        let _slot = loop {
+            tokio::select! {
+                biased;
+                told = inbox.recv() => match told {
+                    None => return Outcome::Left,
+                    Some(Told::Cancel(why)) => return Outcome::cancelled(&why),
+                    // What waits its turn has nothing running to pause: one
+                    // taken up is paused as it was, one never started is left
+                    // to be started.
+                    Some(Told::Pause(reason)) => {
+                        return if self.conversation.is_some() && self.given.runs > 0 {
+                            Outcome::Paused { reason, until: None }
+                        } else {
+                            Outcome::Left
+                        };
+                    }
+                    Some(Told::Extended) => self.look_again(),
+                    // Said when it starts.
+                    Some(Told::Words) => {}
+                },
+                slot = slots.acquire() => match slot {
+                    Ok(slot) => break slot,
+                    Err(_) => return Outcome::Left,
+                },
+            }
+        };
+        if !self.config.program.converses() {
+            return self.run_once(inbox, so_far).await;
+        }
+        loop {
+            match self.run(inbox, so_far).await {
+                Next::Done(outcome) => return outcome,
+                Next::Again(words) => {
+                    self.first = First::GoOn(words);
+                    match self.programs.task(self.given.id) {
+                        Ok(now) => {
+                            self.conversation = now
+                                .conversation_id
+                                .clone()
+                                .or_else(|| self.conversation.clone());
+                            self.given = now;
+                        }
+                        Err(error) => return Outcome::failed(format!("its host failed: {error}")),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read its task again, which someone changed.
+    fn look_again(&mut self) {
+        match self.programs.task(self.given.id) {
+            Ok(now) => self.given = now,
+            Err(error) => tracing::warn!(%error, "a program's task could not be read again"),
+        }
+    }
+
+    /// Wait until `until`, when its plan returns, holding nothing: what came of
+    /// the task instead, if anything did. It is read by the clock on the wall,
+    /// since a host may sleep in between.
+    async fn wait_until(
+        &mut self,
+        until: oath_core::Timestamp,
+        inbox: &mut mpsc::UnboundedReceiver<Told>,
+    ) -> Option<Outcome> {
+        loop {
+            let left = until.unix_nanos() - self.programs.clock.now().unix_nanos();
+            let Ok(left) = u64::try_from(left) else {
+                return None;
+            };
+            let step = Duration::from_nanos(left).min(WALL_LOOK);
+            tokio::select! {
+                biased;
+                told = inbox.recv() => match told {
+                    None | Some(Told::Pause(_)) => return Some(Outcome::Left),
+                    Some(Told::Cancel(why)) => return Some(Outcome::cancelled(&why)),
+                    Some(Told::Words) => {}
+                    // Told to go on now, with another model or on a word.
+                    Some(Told::Extended) => {
+                        self.look_again();
+                        if !self.given.pause.is_some_and(goes_on_later) {
+                            return None;
+                        }
+                    }
+                },
+                () = tokio::time::sleep(step) => if left == 0 {
+                    return None;
+                },
+            }
+        }
+    }
+
+    /// The person's sign-in to the program, where it has one of its own.
+    fn sign_in(&self) -> Result<Option<ProgramSignIn>, String> {
+        if known::known(self.config.program).is_none() {
+            return Ok(None);
+        }
+        let signed_out = || {
+            format!(
+                "{} is not signed in: its person signs in with `oath agents sign-in {}`",
+                self.name, self.name
+            )
+        };
+        let record: ProgramSignInRecord = self
+            .host
+            .sign_ins
+            .read(&self.name)
+            .map_err(|error| format!("{}'s sign-in could not be read: {error}", self.name))?
+            .ok_or_else(signed_out)?;
+        self.host
+            .sign_ins
+            .read_tokens(&record)
+            .map(Some)
+            .map_err(|error| match error {
+                oath_execution::account::StoreError::SignedOut(_) => signed_out(),
+                other => format!("{}'s sign-in could not be read: {other}", self.name),
+            })
+    }
+
+    /// What its sandbox is started with, and the server of its tools.
+    async fn prepare(
+        &self,
+        sign_in: Option<&ProgramSignIn>,
+        kept: Option<&KeptConversation>,
+        made: Option<&MadeFolder>,
+        task: &str,
+    ) -> Result<(PreparedRun, SocketFolder, ToolsServer), String> {
+        let host = |error: std::io::Error| format!("this host could not start it: {error}");
+        let folder = SocketFolder::new(&self.host.runtime).map_err(host)?;
+        let socket = folder.socket();
+        let listener = tokio::net::UnixListener::bind(&socket).map_err(host)?;
+        let server = ToolsServer::of(listener, self.calls.clone());
+        let tools = ToolsBinding {
+            socket,
+            link: self.host.tools.clone(),
+        };
+        // Reading words and writing what it is started from: a few files, on
+        // this thread, as a child's launch is prepared.
+        let prepared = ProgramRun {
+            config: &self.config,
+            home: self.host.home.as_deref(),
+            sign_in,
+            task,
+            view: &self.view,
+            role: self.given.role,
+            trusted: self.trusted,
+            search: self.search,
+            kept,
+            made,
+            skills: &self.skills,
+            tools: Some(&tools),
+            secrets: &self.secrets,
+            runtime: Some(&self.host.runtime),
+        }
+        .prepare();
+        match prepared {
+            Ok(prepared) => Ok((prepared, folder, server)),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// The launch of `prepared` as `process_id`.
+    fn launch<'a>(
+        &'a self,
+        prepared: &PreparedRun,
+        process_id: ProcessId,
+        timeout: Duration,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        mark: &'a mut StartMark,
+    ) -> Launch<'a> {
+        Launch {
+            context: &self.context,
+            access: if self.given.writes() {
+                WorkspaceAccess::ReadWrite
+            } else {
+                WorkspaceAccess::ReadOnly
+            },
+            workspace_root: &self.view,
+            cwd: oath_execution::sandbox::WORKSPACE_TARGET.to_owned(),
+            command: prepared.command.clone(),
+            timeout,
+            cancel,
+            python_runtime: None,
+            extensions: prepared.mounts.clone(),
+            dispatch: Some(mark),
+            protection: self.protection.clone(),
+            elevated: Elevated {
+                process_id: Some(process_id),
+                destinations: prepared.destinations.clone(),
+                tools: prepared.tools.clone(),
+                ..Elevated::none()
+            },
+        }
+    }
+
+    /// Ask the program what is left of its plan, in a sandbox of its own.
+    fn look_at_plan(&self) {
+        let Some(known) = known::known(self.config.program) else {
+            return;
+        };
+        let to = self.hearing.ear.to.clone();
+        let look = self.plan_look(known);
+        tokio::spawn(async move {
+            let _ = to.send(FromProgram::Plan(look.await));
+        });
+    }
+
+    /// The same, answered here.
+    fn plan_look(
+        &self,
+        known: &'static KnownProgram,
+    ) -> impl std::future::Future<Output = Option<Plan>> + Send + 'static {
+        let supervisor = Arc::clone(&self.supervisor);
+        let runtime = self.host.runtime.clone();
+        let config = self.config.clone();
+        let home = self.host.home.clone();
+        let sign_in = self.sign_in();
+        async move {
+            let sign_in = sign_in.ok()??;
+            let file = known.find(&config, home.as_deref()).ok()?;
+            let destinations = known::destinations(&config, false).ok()?;
+            let answered = supervisor
+                .outside(Some(&runtime))?
+                .ask(
+                    Installed {
+                        known,
+                        file: &file,
+                        destinations: &destinations,
+                    },
+                    known.usage,
+                    Some(&sign_in),
+                )
+                .await;
+            match answered {
+                Ok(answer) => Plan::read(&answer.stdout),
+                Err(error) => {
+                    tracing::debug!(%error, "a program's plan could not be read");
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Records a program's start once its process is registered and before it runs.
+struct StartMark {
+    programs: Programs,
+    given: ProgramTask,
+    process_id: ProcessId,
+    calls: ProgramCalls,
+    started: Option<EventId>,
+    failure: Option<RuntimeError>,
+}
+
+impl oath_execution::DispatchMark for StartMark {
+    fn dispatched(
+        &mut self,
+        _files: Vec<oath_core::event::DispatchedFile>,
+    ) -> oath_execution::CapabilityResult<()> {
+        if self.started.is_some() {
+            return Ok(());
+        }
+        match self.programs.started(&self.given, self.process_id) {
+            Ok(event) => {
+                self.calls.began(event);
+                self.started = Some(event);
+                Ok(())
+            }
+            Err(error) => {
+                let why = CapabilityError::ProcessFailed {
+                    detail: "its start could not be recorded, so it was not started".to_owned(),
+                };
+                self.failure = Some(error);
+                Err(why)
+            }
+        }
+    }
+}
+
+/// The setting of `category`, if the program has one.
+fn setting<'a>(settings: &'a [Setting], category: &str) -> Option<&'a Setting> {
+    settings.iter().find(|s| s.category == category)
+}
+
+/// The value of the option of `setting` that `asked` names, by its value or
+/// its title.
+fn option_named<'a>(setting: &'a Setting, asked: &str) -> Option<&'a str> {
+    let asked = asked.trim();
+    setting
+        .options
+        .iter()
+        .find(|(value, title)| {
+            value.eq_ignore_ascii_case(asked) || title.eq_ignore_ascii_case(asked)
+        })
+        .map(|(value, _)| value.as_str())
+}
+
+/// The model and the effort `asked` names: a program's own list may name them
+/// in one word, `<model>-<effort>`, where its conversation has a setting for
+/// each.
+fn model_and_effort<'a>(
+    models: &'a Setting,
+    efforts: Option<&'a Setting>,
+    asked: &str,
+) -> Option<(&'a str, Option<&'a str>)> {
+    if let Some(model) = option_named(models, asked) {
+        return Some((model, None));
+    }
+    let (model, effort) = asked.rsplit_once('-')?;
+    Some((
+        option_named(models, model)?,
+        Some(option_named(efforts?, effort)?),
+    ))
+}
+
+/// Whose model `name` is, as far as its name tells: what comes before its
+/// first digit or dash.
+pub(crate) fn family(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+impl Worker {
+    /// Run a program that holds no conversation: told its task as it starts,
+    /// and read when it ends.
+    async fn run_once(
+        &mut self,
+        inbox: &mut mpsc::UnboundedReceiver<Told>,
+        so_far: &mut SoFar,
+    ) -> Outcome {
+        let task = match &self.first {
+            First::Contract(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            First::GoOn(words) => words.clone(),
+        };
+        let (prepared, folder, server) = match self.prepare(None, None, None, &task).await {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                return Outcome::Ended(Ending::plain(ProgramTaskEnding::NotStarted, why));
+            }
+        };
+        let (_folder, mut server) = (folder, server);
+        let wall = Duration::from_millis(self.given.limits.wall_time_ms);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let process_id = self.supervisor.next_process_id();
+        let mut mark = StartMark {
+            programs: self.programs.clone(),
+            given: self.given.clone(),
+            process_id,
+            calls: self.calls.clone(),
+            started: None,
+            failure: None,
+        };
+        let began = Instant::now();
+        let running = self.supervisor.run(self.launch(
+            &prepared,
+            process_id,
+            wall.saturating_sub(so_far.worked),
+            Some(stopped),
+            &mut mark,
+        ));
+        let mut running = Box::pin(running);
+        let mut asked: Option<Told> = None;
+        let ran = loop {
+            tokio::select! {
+                ran = &mut running => break ran,
+                Some(told) = inbox.recv() => if matches!(told, Told::Cancel(_) | Told::Pause(_)) {
+                    let _ = stop.send(true);
+                    asked.get_or_insert(told);
+                },
+            }
+        };
+        drop(running);
+        server.finish().await;
+        so_far.worked += began.elapsed();
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(error) => {
+                return Outcome::Ended(Ending::plain(
+                    if mark.started.is_some() {
+                        ProgramTaskEnding::Failed
+                    } else {
+                        ProgramTaskEnding::NotStarted
+                    },
+                    error.to_string(),
+                ));
+            }
+        };
+        let answered = answer::read(answer::Ran {
+            code: ran.exit_code,
+            stdout: &ran.kept.0,
+            produced: ran.produced.0,
+            stderr: &ran.kept.1,
+        });
+        so_far.said.clone_from(&answered.words);
+        match asked {
+            Some(Told::Cancel(why)) => return Outcome::cancelled(&why),
+            Some(Told::Pause(reason)) => {
+                return Outcome::Paused {
+                    reason,
+                    until: None,
+                };
+            }
+            _ => {}
+        }
+        if ran.timed_out() {
+            return Outcome::Paused {
+                reason: ProgramPauseReason::OutOfTime,
+                until: None,
+            };
+        }
+        let note = (!answered.unresolved.is_empty()).then(|| answered.unresolved.join("; "));
+        Outcome::Ended(Ending {
+            note,
+            ..Ending::plain(
+                if answered.finished {
+                    ProgramTaskEnding::Finished
+                } else {
+                    ProgramTaskEnding::Failed
+                },
+                "",
+            )
+        })
+    }
+
+    /// Run a program that holds a conversation, once: started, talked with
+    /// until there is no more to say, and let go.
+    async fn run(&mut self, inbox: &mut mpsc::UnboundedReceiver<Told>, so_far: &mut SoFar) -> Next {
+        let known = known::known(self.config.program);
+        let sign_in = match self.sign_in() {
+            Ok(sign_in) => sign_in,
+            Err(why) => return Next::Done(self.not_begun(why)),
+        };
+        // Its plan is looked at before anything is asked of it, which takes no
+        // model: a task on a plan that has run out is not begun.
+        if let Some(known) = known
+            && let Some(plan) = self.plan_look(known).await
+        {
+            so_far.plan.look(&plan, self.given.model.as_deref());
+            if let Some(until) = plan.spent(self.given.model.as_deref()) {
+                return Next::Done(self.plan_spent(until));
+            }
+        }
+        let kept = match self.kept(known) {
+            Ok(kept) => kept,
+            Err(why) => return Next::Done(self.not_begun(why)),
+        };
+        let made = known.and_then(|_| {
+            MadeFolder::new(&self.places.work)
+                .inspect_err(|error| tracing::warn!(%error, "no folder for what a program makes"))
+                .ok()
+        });
+        let began = Instant::now();
+        let waited_before = waited(&self.calls);
+        let next = self
+            .converse(
+                inbox,
+                so_far,
+                sign_in.as_ref(),
+                kept.as_ref(),
+                made.as_ref(),
+            )
+            .await;
+        so_far.worked += self.worked(began, waited_before);
+        // What it made for its person, read once it has ended.
+        if let (Some(known), Some(made)) = (known, made)
+            && let Ok(task) = self.programs.task(self.given.id)
+            && let Some(conversation) = &task.conversation_id
+        {
+            let (files, passed_over) = made.take(known, conversation);
+            if passed_over > 0 {
+                tracing::info!(passed_over, "files a program made were not kept");
+            }
+            match self.programs.keep_made(&self.given, &self.secrets, files) {
+                Ok(files) => {
+                    // A later run's file takes the place of one of its name.
+                    so_far
+                        .made
+                        .retain(|(name, _)| !files.iter().any(|(new, _)| new == name));
+                    so_far.made.extend(files);
+                }
+                Err(error) => tracing::warn!(%error, "what a program made could not be kept"),
+            }
+        }
+        next
+    }
+
+    /// Why a task that never began its first run does not, or one taken up
+    /// again cannot go on.
+    fn not_begun(&self, why: String) -> Outcome {
+        Outcome::Ended(Ending::plain(
+            if self.given.runs == 0 {
+                ProgramTaskEnding::NotStarted
+            } else {
+                ProgramTaskEnding::Failed
+            },
+            why,
+        ))
+    }
+
+    /// Its plan has nothing left: a task that began waits for it, and one that
+    /// did not is not begun.
+    fn plan_spent(&self, until: Option<oath_core::Timestamp>) -> Outcome {
+        if self.given.runs > 0 {
+            return Outcome::Paused {
+                reason: ProgramPauseReason::PlanSpent,
+                until,
+            };
+        }
+        let when = until.map_or_else(String::new, |at| format!(" until {}", at.to_rfc3339()));
+        Outcome::Ended(Ending::plain(
+            ProgramTaskEnding::NotStarted,
+            format!(
+                "{}'s plan has nothing left for this model{when}, so it was not begun: give the \
+                 task to another worker, to another of its models, or again then",
+                self.name
+            ),
+        ))
+    }
+
+    /// Where its conversation is kept, held to what it should be where it is
+    /// taken up.
+    fn kept(&self, known: Option<&KnownProgram>) -> Result<Option<KeptConversation>, String> {
+        let Some(known) = known else {
+            return Ok(None);
+        };
+        let kept = KeptConversation::at(&self.places.conversation)
+            .map_err(|error| format!("its conversation cannot be kept: {error}"))?;
+        match self.conversation.as_deref() {
+            None => Ok(Some(kept)),
+            Some(conversation) => match kept.ready(known, conversation) {
+                Ok(()) => Ok(Some(kept)),
+                Err(NotKept::Gone) => Err(
+                    "its conversation is no longer kept, so it cannot be gone on in; give the \
+                     task again as a new one"
+                        .to_owned(),
+                ),
+                Err(error) => Err(format!("its conversation cannot be taken up: {error}")),
+            },
+        }
+    }
+
+    /// Start the program and open its conversation, or take it up again.
+    async fn begin(
+        &mut self,
+        sign_in: Option<&ProgramSignIn>,
+        kept: Option<&KeptConversation>,
+        made: Option<&MadeFolder>,
+    ) -> Result<Talking, Outcome> {
+        let (prepared, folder, server) = self
+            .prepare(sign_in, kept, made, "")
+            .await
+            .map_err(|why| self.not_begun(why))?;
+        let process_id = self.supervisor.next_process_id();
+        let mut mark = StartMark {
+            programs: self.programs.clone(),
+            given: self.given.clone(),
+            process_id,
+            calls: self.calls.clone(),
+            started: None,
+            failure: None,
+        };
+        let channel = self
+            .supervisor
+            .start_extension(self.launch(&prepared, process_id, Duration::MAX, None, &mut mark))
+            .await;
+        if let Some(error) = mark.failure {
+            return Err(Outcome::failed(format!("its host failed: {error}")));
+        }
+        let channel = match (channel, mark.started) {
+            (Ok(channel), Some(started)) => (channel, started),
+            (Err(error), started) => {
+                let why = format!("its sandbox would not start it: {error}");
+                return Err(if started.is_some() {
+                    Outcome::failed(why)
+                } else {
+                    self.not_begun(why)
+                });
+            }
+            (Ok(_), None) => return Err(Outcome::failed("its start was not recorded")),
+        };
+        let (mut channel, started) = channel;
+        if let Some(line) = &prepared.first_line
+            && let Err(error) = channel.stdin.write_all(line).await
+        {
+            channel.control.stop();
+            return Err(Outcome::failed(format!("it ended as it started: {error}")));
+        }
+        let control = channel.control;
+        let client = Arc::new(AcpClient::connect(
+            channel.stdout,
+            channel.stdin,
+            Arc::new(Side {
+                to: self.hearing.ear.to.clone(),
+                writes: self.given.writes(),
+            }),
+        ));
+        let held = HeldForRun {
+            _prepared: prepared,
+            _socket: folder,
+            server,
+        };
+        match self.open(&client, started).await {
+            Ok((abilities, opened, model)) => Ok(Talking {
+                client,
+                control,
+                abilities,
+                conversation: opened.conversation_id,
+                started,
+                model,
+                held,
+            }),
+            Err(error) => {
+                control.stop();
+                control.ended().await;
+                let complained = control.stderr_tail(400);
+                let complained = complained.trim();
+                let why = match error {
+                    Opening::Acp(AcpError::NotSignedIn) => format!(
+                        "{} says it is not signed in: its person signs in again with `oath \
+                         agents sign-in {}`",
+                        self.name, self.name
+                    ),
+                    Opening::Acp(AcpError::NoSuchConversation) => {
+                        "it no longer has the conversation it was to go on in; give the task \
+                         again as a new one"
+                            .to_owned()
+                    }
+                    Opening::Acp(error) => format!("it did not open a conversation: {error}"),
+                    Opening::Asked(why) => why,
+                };
+                Err(Outcome::failed(if complained.is_empty() {
+                    why
+                } else {
+                    format!("{why} (it complained: {})", screened(complained, 400))
+                }))
+            }
+        }
+    }
+
+    /// Agree the protocol, open or take up the conversation, and set the model
+    /// and the effort asked for.
+    async fn open(
+        &mut self,
+        client: &AcpClient,
+        started: EventId,
+    ) -> Result<(oath_extensions::acp::Abilities, Opened, Option<String>), Opening> {
+        let abilities = client.initialize(env!("CARGO_PKG_VERSION")).await?;
+        // A known program finds its tools' server in its configuration, where
+        // its limit on how long one may take is turned off; any other is told
+        // of it here.
+        let servers = if known::known(self.config.program).is_some() {
+            Vec::new()
+        } else {
+            vec![ToolServer {
+                name: agent_file::TOOLS.to_owned(),
+                command: self.host.tools.command(),
+            }]
+        };
+        let folder = oath_execution::sandbox::WORKSPACE_TARGET;
+        let mut opened = match &self.conversation {
+            None => client.open(folder, &servers).await?,
+            Some(conversation) => {
+                client
+                    .take_up(&abilities, conversation, folder, &servers)
+                    .await?
+            }
+        };
+        self.remember_offers(&opened.settings);
+        self.choose(client, &mut opened).await?;
+        let of = |category: &str| {
+            setting(&opened.settings, category).map(|s| {
+                let title = s
+                    .options
+                    .iter()
+                    .find(|(value, _)| *value == s.current)
+                    .map(|(_, title)| title.clone());
+                (s.current.clone(), title)
+            })
+        };
+        let (model, title) =
+            of("model").map_or((None, None), |(value, title)| (Some(value), title));
+        let effort = of("thought_level").map(|(value, _)| value);
+        let named = |name: String| cut_bytes(&name, ProgramTask::MAX_NAMED_BYTES).to_owned();
+        self.programs
+            .opened(
+                &self.given,
+                &opened.conversation_id,
+                model.clone().map(named),
+                effort.map(named),
+                abilities.version.clone().map(named),
+                started,
+            )
+            .map_err(|error| Opening::Asked(format!("its host failed: {error}")))?;
+        self.conversation = Some(opened.conversation_id.clone());
+        Ok((abilities, opened, title.or(model)))
+    }
+
+    /// Set the model and the effort the task names, or, for a verifier that
+    /// names none, a model of another family than its maker's where there is
+    /// one.
+    async fn choose(&self, client: &AcpClient, opened: &mut Opened) -> Result<(), Opening> {
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        {
+            let models = setting(&opened.settings, "model");
+            let efforts = setting(&opened.settings, "thought_level");
+            let listed = |setting: &Setting| {
+                setting
+                    .options
+                    .iter()
+                    .map(|(value, _)| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if let Some(asked) = &self.given.model {
+                let models = models.ok_or_else(|| {
+                    Opening::Asked("it offers no choice of model, and one was asked for".into())
+                })?;
+                let (model, effort) =
+                    model_and_effort(models, efforts, asked).ok_or_else(|| {
+                        Opening::Asked(format!(
+                            "it has no model {asked:?}; it has {}",
+                            listed(models)
+                        ))
+                    })?;
+                wanted.push((models.id.clone(), model.to_owned()));
+                if let (Some(effort), Some(efforts)) = (effort, efforts) {
+                    wanted.push((efforts.id.clone(), effort.to_owned()));
+                }
+            } else if let (Some(maker), Some(models)) = (&self.other_than, models)
+                && family(maker) == family(&models.current)
+                && let Some((other, _)) = models
+                    .options
+                    .iter()
+                    .find(|(value, _)| family(value) != family(maker))
+            {
+                wanted.push((models.id.clone(), other.clone()));
+            }
+            if let Some(asked) = &self.given.effort {
+                let efforts = efforts.ok_or_else(|| {
+                    Opening::Asked("it offers no choice of effort, and one was asked for".into())
+                })?;
+                let effort = option_named(efforts, asked).ok_or_else(|| {
+                    Opening::Asked(format!(
+                        "it has no effort {asked:?}; it has {}",
+                        listed(efforts)
+                    ))
+                })?;
+                wanted.push((efforts.id.clone(), effort.to_owned()));
+            }
+        }
+        for (id, value) in wanted {
+            let now = opened.settings.iter().find(|s| s.id == id);
+            if now.is_some_and(|s| s.current == value) {
+                continue;
+            }
+            let settings = client.set(&opened.conversation_id, &id, &value).await?;
+            if !settings.is_empty() {
+                opened.settings = settings;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remember what models and efforts the program offers, for the next
+    /// delegation to name them. What cannot be written is found again.
+    fn remember_offers(&self, settings: &[Setting]) {
+        let names = |category: &str| {
+            setting(settings, category)
+                .map(|s| {
+                    s.options
+                        .iter()
+                        .take(64)
+                        .map(|(value, _)| cut_bytes(value, 128).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let offers = Offers {
+            models: names("model"),
+            efforts: names("thought_level"),
+        };
+        if offers != Offers::read(&self.places.offers)
+            && let Err(error) = offers.write(&self.places.offers)
+        {
+            tracing::debug!(%error, "a program's models could not be remembered");
+        }
+    }
+}
+
+/// Why a conversation did not open.
+enum Opening {
+    /// The program did not.
+    Acp(AcpError),
+    /// It did, and could not be what was asked for.
+    Asked(String),
+}
+
+impl From<AcpError> for Opening {
+    fn from(error: AcpError) -> Self {
+        Self::Acp(error)
+    }
+}
+
+/// What a program offered when its conversation last opened, remembered so a
+/// delegation can name one before it starts. Never relied on: a name it does
+/// not have is refused by the program's own list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Offers {
+    /// Its models, by its names for them.
+    pub(crate) models: Vec<String>,
+    /// The efforts its models take, by its words for them.
+    pub(crate) efforts: Vec<String>,
+}
+
+impl Offers {
+    /// What is remembered at `path`; nothing where nothing is.
+    pub(crate) fn read(path: &std::path::Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::write(path, serde_json::to_vec(self)?)
+    }
+}
+
+/// How long the calls of a program, and its own questions, have waited so far.
+fn waited(calls: &ProgramCalls) -> Duration {
+    let waits = *calls.waits().borrow();
+    waits.waited + waits.since.map_or(Duration::ZERO, |since| since.elapsed())
+}
+
+/// One prompt under way: which it is, and how its turn ended.
+type Prompting =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (u64, Result<Stopped, AcpError>)> + Send>>;
+
+/// A conversation as it goes: everything one run holds that is not kept past
+/// it.
+struct Going {
+    talking: Talking,
+    prompts: FuturesUnordered<Prompting>,
+    /// The number of the last prompt sent.
+    last: u64,
+    /// What it said since its last step.
+    words: String,
+    /// What this turn used so far, as it says.
+    turn: TurnUsage,
+    waiting: Vec<Waiting>,
+    /// What it is told when its turn ends, for a program that takes no more
+    /// words within one.
+    queued: Vec<String>,
+    /// Its turn was stopped so that it can be told something.
+    interrupted: bool,
+    /// Told to finish, why, and by when at the latest.
+    stopping: Option<(ProgramPauseReason, Option<Instant>)>,
+    /// Whether anything came of this turn.
+    moved: bool,
+    asked_to_report: bool,
+    going_on: u32,
+    /// Whether it was told what of its changes cannot be made a change set.
+    unmade_told: bool,
+    /// Search was allowed: taken up again with it once its turn ends.
+    searching: bool,
+}
+
+impl Going {
+    /// Say `blocks`, its turn beginning or, in one it is in, steered.
+    fn say(&mut self, blocks: Vec<Block>) {
+        self.last += 1;
+        let number = self.last;
+        let client = Arc::clone(&self.talking.client);
+        let conversation = self.talking.conversation.clone();
+        self.moved = false;
+        self.prompts.push(Box::pin(async move {
+            (number, client.prompt(&conversation, &blocks).await)
+        }));
+    }
+
+    fn tell(&mut self, words: &str) {
+        self.say(vec![Block::Text(words.to_owned())]);
+    }
+
+    /// What it has used in all.
+    fn used(&self, before: &ProgramReport) -> ProgramReport {
+        add(before, self.turn)
+    }
+}
+
+/// `before` with one turn's tokens added.
+fn add(before: &ProgramReport, turn: TurnUsage) -> ProgramReport {
+    let sum = |held: Option<u64>, more: u64| {
+        (held.is_some() || more > 0).then(|| held.unwrap_or(0).saturating_add(more))
+    };
+    ProgramReport {
+        input_tokens: sum(before.input_tokens, turn.input),
+        cached_tokens: sum(before.cached_tokens, turn.cached),
+        output_tokens: sum(before.output_tokens, turn.output),
+        ..before.clone()
+    }
+}
+
+/// `text` as one line a list can show, past the secret gate.
+fn title(text: &str) -> Option<String> {
+    let line = crate::agents::one_line(text.trim());
+    let line = screened(&line, MAX_TITLE);
+    let line = cut_bytes(&line, MAX_TITLE).trim().to_owned();
+    (!line.is_empty()).then_some(line)
+}
+
+impl Worker {
+    /// Hold the conversation until this run is over, and let the program go.
+    async fn converse(
+        &mut self,
+        inbox: &mut mpsc::UnboundedReceiver<Told>,
+        so_far: &mut SoFar,
+        sign_in: Option<&ProgramSignIn>,
+        kept: Option<&KeptConversation>,
+        made: Option<&MadeFolder>,
+    ) -> Next {
+        let talking = match self.begin(sign_in, kept, made).await {
+            Ok(talking) => talking,
+            Err(outcome) => return Next::Done(outcome),
+        };
+        let mut going = Going {
+            talking,
+            prompts: FuturesUnordered::new(),
+            last: 0,
+            words: String::new(),
+            turn: TurnUsage::default(),
+            waiting: Vec::new(),
+            queued: Vec::new(),
+            interrupted: false,
+            stopping: None,
+            moved: false,
+            asked_to_report: false,
+            going_on: 0,
+            unmade_told: false,
+            searching: false,
+        };
+        let first = match &self.first {
+            First::Contract(blocks) => blocks.clone(),
+            First::GoOn(words) => vec![Block::Text(words.clone())],
+        };
+        self.begin_with(&mut going, first);
+        let next = self.listen(inbox, so_far, &mut going).await;
+        // Whatever it was asked is asked no more, and it is let go so that
+        // what it was doing is saved.
+        for waiting in going.waiting.drain(..) {
+            let _ = waiting.reply.send(None);
+        }
+        lock(&self.asking).clear();
+        if !going.prompts.is_empty() {
+            let _ = going
+                .talking
+                .client
+                .cancel(&going.talking.conversation)
+                .await;
+            let _ = tokio::time::timeout(LETTING_GO, async {
+                while let Some((_, ended)) = going.prompts.next().await {
+                    if let Ok(Stopped {
+                        usage: Some(usage), ..
+                    }) = ended
+                    {
+                        going.turn = usage;
+                    }
+                }
+            })
+            .await;
+        }
+        self.flush(&mut going, so_far);
+        so_far.used = going.used(&so_far.used);
+        going
+            .talking
+            .client
+            .close(&going.talking.abilities, &going.talking.conversation)
+            .await;
+        if tokio::time::timeout(LETTING_GO, going.talking.control.ended())
+            .await
+            .is_err()
+        {
+            going.talking.control.stop();
+            going.talking.control.ended().await;
+        }
+        // The calls it had open are over with it, each recorded so and what it
+        // asked its person withdrawn, before anything else comes of its task.
+        going.talking.held.server.finish().await;
+        // Its plan once more, now that it is done with it.
+        if let Some(known) = known::known(self.config.program)
+            && let Some(plan) = self.plan_look(known).await
+        {
+            so_far.plan.look(&plan, going.talking.model.as_deref());
+            so_far.used.plan_permille = so_far.plan.permille().or(so_far.used.plan_permille);
+        }
+        next
+    }
+
+    /// Listen to the program and to whoever speaks to it, until there is no
+    /// more to say.
+    async fn listen(
+        &mut self,
+        inbox: &mut mpsc::UnboundedReceiver<Told>,
+        so_far: &mut SoFar,
+        going: &mut Going,
+    ) -> Next {
+        let timing = self.host.timing;
+        let mut limits = self.given.limits;
+        let began = Instant::now();
+        let waited_before = waited(&self.calls);
+        let mut bus = self.programs.writer.subscribe();
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut looked = Instant::now();
+        let control = Arc::clone(&going.talking.control);
+        loop {
+            tokio::select! {
+                biased;
+                told = inbox.recv() => match told {
+                    None => return Next::Done(Outcome::Paused {
+                        reason: ProgramPauseReason::HostStopped,
+                        until: None,
+                    }),
+                    Some(Told::Cancel(why)) => return Next::Done(Outcome::cancelled(&why)),
+                    Some(Told::Pause(reason)) => {
+                        return Next::Done(Outcome::Paused { reason, until: None });
+                    }
+                    Some(Told::Words) => {
+                        self.pass_on(going, so_far).await;
+                    }
+                    Some(Told::Extended) => {
+                        if let Ok(now) = self.programs.task(self.given.id) {
+                            limits = now.limits;
+                        }
+                        going.stopping = None;
+                    }
+                },
+                Some(heard) = self.hearing.from.recv() => match heard {
+                    FromProgram::Update(update, step) => {
+                        self.update(going, so_far, update, step);
+                        if going.stopping.is_none()
+                            && let Some(what) = limits.reached(&going.used(&so_far.used))
+                        {
+                            tracing::info!(task = %self.given.id, what, "a program used what its task may");
+                            going.stopping = Some((
+                                ProgramPauseReason::BudgetSpent,
+                                Some(Instant::now() + timing.grace),
+                            ));
+                            self.steer(going, USED_UP.to_owned()).await;
+                        }
+                    }
+                    FromProgram::Asked(question, reply) => {
+                        self.flush(going, so_far);
+                        self.ask(going, question, reply);
+                    }
+                    FromProgram::Refused => so_far.used.refused_actions += 1,
+                    FromProgram::Reported(report) => {
+                        going.moved = true;
+                        so_far.report = Some(*report);
+                    }
+                    FromProgram::MaySearch if !self.search => {
+                        self.search = true;
+                        self.calls.searches();
+                        going.searching = true;
+                        // Its call has been answered; what it does next is done
+                        // with its search there.
+                        let _ = going.talking.client.cancel(&going.talking.conversation).await;
+                    }
+                    FromProgram::MaySearch => {}
+                    FromProgram::Plan(plan) => if let Some(plan) = plan {
+                        so_far.plan.look(&plan, going.talking.model.as_deref());
+                        so_far.used.plan_permille = so_far.plan.permille();
+                    },
+                },
+                Some((number, ended)) = going.prompts.next(), if !going.prompts.is_empty() => {
+                    if let Ok(Stopped { usage: Some(usage), .. }) = &ended {
+                        going.turn = *usage;
+                    }
+                    so_far.used = going.used(&so_far.used);
+                    going.turn = TurnUsage::default();
+                    // One that a later prompt took over says nothing more.
+                    if number != going.last || !going.prompts.is_empty() {
+                        continue;
+                    }
+                    self.flush(going, so_far);
+                    if let Some(next) = self.after_turn(going, so_far, ended).await {
+                        return next;
+                    }
+                }
+                _ = control.ended() => {
+                    return self.fell(going, so_far);
+                }
+                event = bus.recv(), if !going.waiting.is_empty() => {
+                    let turns_on = match &event {
+                        Ok(event) => event.session_id == Some(self.given.session_id)
+                            && match &event.payload {
+                                DomainEvent::TurnCompleted(_) => true,
+                                DomainEvent::ToolCallRequested(call) => {
+                                    call.tool_name == "agents.join"
+                                }
+                                _ => false,
+                            },
+                        // Fell behind: anything may have happened.
+                        Err(_) => true,
+                    };
+                    if turns_on {
+                        self.unanswered(going);
+                    }
+                }
+                _ = tick.tick() => {
+                    let worked = so_far.worked + self.worked(began, waited_before);
+                    let wall = Duration::from_millis(limits.wall_time_ms);
+                    let lead = timing.wrap_up.min(wall / 4);
+                    if worked >= wall {
+                        return Next::Done(Outcome::Paused {
+                            reason: ProgramPauseReason::OutOfTime,
+                            until: None,
+                        });
+                    }
+                    if worked + lead >= wall && going.stopping.is_none() {
+                        going.stopping = Some((ProgramPauseReason::OutOfTime, None));
+                        self.steer(going, TIME_IS_SHORT.to_owned()).await;
+                    }
+                    if let Some((reason, Some(by))) = going.stopping
+                        && Instant::now() >= by
+                    {
+                        return Next::Done(Outcome::Paused { reason, until: None });
+                    }
+                    if going
+                        .waiting
+                        .iter()
+                        .any(|waiting| waiting.since.elapsed() >= timing.patience)
+                    {
+                        return Next::Done(Outcome::Paused {
+                            reason: ProgramPauseReason::Question,
+                            until: None,
+                        });
+                    }
+                    if limits.plan_percent.is_some() && looked.elapsed() >= timing.looks {
+                        looked = Instant::now();
+                        self.look_at_plan();
+                    }
+                }
+            }
+        }
+    }
+
+    /// How long it has worked since `began`, less what it waited meanwhile.
+    fn worked(&self, began: Instant, waited_before: Duration) -> Duration {
+        began
+            .elapsed()
+            .saturating_sub(waited(&self.calls).saturating_sub(waited_before))
+            .saturating_mul(self.host.timing.counted)
+    }
+
+    /// Tell the program more while it works: in the turn it is in where it
+    /// takes that, and otherwise in place of it, its turn stopped first.
+    async fn steer(&self, going: &mut Going, words: String) {
+        let steered = known::known(self.config.program).is_some_and(|known| known.steered);
+        if going.prompts.is_empty() || steered {
+            going.tell(&words);
+        } else {
+            going.queued.push(words);
+            let _ = going
+                .talking
+                .client
+                .cancel(&going.talking.conversation)
+                .await;
+        }
+    }
+
+    /// Record what it said since its last step.
+    fn flush(&self, going: &mut Going, so_far: &mut SoFar) {
+        let words = std::mem::take(&mut going.words);
+        if words.trim().is_empty() {
+            return;
+        }
+        if let Err(error) = self
+            .programs
+            .said(&self.given, &words, going.talking.started)
+        {
+            tracing::warn!(%error, "what a program said could not be recorded");
+        }
+        so_far.said = words;
+    }
+
+    /// Take in one thing it said of its work.
+    fn update(&self, going: &mut Going, so_far: &mut SoFar, update: Update, step: Option<Step>) {
+        let started = going.talking.started;
+        let recorded = match update {
+            Update::Said(text) => {
+                going.moved = true;
+                going.words.push_str(&text);
+                Ok(())
+            }
+            // Its reasoning is its own, as a provider's is: never recorded.
+            Update::Thought(_) => Ok(()),
+            Update::Usage(usage) => {
+                going.turn = usage;
+                Ok(())
+            }
+            Update::Plan(entries) => {
+                let entries: Vec<ProgramPlanEntry> = entries
+                    .into_iter()
+                    .filter_map(|(entry, status)| {
+                        Some(ProgramPlanEntry {
+                            title: title(&entry)?,
+                            status: match status.as_str() {
+                                "in_progress" => ProgramPlanStatus::InProgress,
+                                "completed" => ProgramPlanStatus::Completed,
+                                _ => ProgramPlanStatus::Pending,
+                            },
+                        })
+                    })
+                    .collect();
+                if entries.is_empty() {
+                    Ok(())
+                } else {
+                    self.programs.planned(&self.given, entries, started)
+                }
+            }
+            Update::Step(_) => {
+                going.moved = true;
+                self.flush(going, so_far);
+                match step {
+                    Some(Step {
+                        title: named,
+                        kind,
+                        ended: Some(failed),
+                    }) => self.programs.step(
+                        &self.given,
+                        ProgramStep {
+                            kind,
+                            title: title(&named).unwrap_or_else(|| "a step it gave no name".into()),
+                            failed,
+                        },
+                        started,
+                    ),
+                    _ => Ok(()),
+                }
+            }
+        };
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "a program's step could not be recorded");
+        }
+    }
+
+    /// Put its question to the agent that delegated its task.
+    fn ask(&self, going: &mut Going, question: Question, reply: oneshot::Sender<Option<Value>>) {
+        match self
+            .programs
+            .asked(&self.given, &question.words(), Some(going.talking.started))
+        {
+            Ok(id) => {
+                lock(&self.asking).push((id, question.clone()));
+                going.waiting.push(Waiting {
+                    id,
+                    question,
+                    reply,
+                    since: Instant::now(),
+                    _wait: self.calls.asks(),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a program's question could not be recorded");
+                let _ = reply.send(None);
+            }
+        }
+    }
+
+    /// Begin a run with `first`, and whatever the program was told while it did
+    /// not run.
+    fn begin_with(&self, going: &mut Going, mut first: Vec<Block>) {
+        let unsaid = self.unsaid();
+        first.extend(unsaid.iter().map(|words| Block::Text(words.words())));
+        going.say(first);
+        self.given_to_it(going, &unsaid);
+    }
+
+    fn unsaid(&self) -> Vec<Unsaid> {
+        self.programs
+            .unsaid(&self.given)
+            .inspect_err(
+                |error| tracing::warn!(%error, "what a program was told could not be read"),
+            )
+            .unwrap_or_default()
+    }
+
+    /// What cannot be recorded as given is given again, which is said twice
+    /// rather than never.
+    fn given_to_it(&self, going: &Going, words: &[Unsaid]) {
+        if let Err(error) = self
+            .programs
+            .given_to_it(&self.given, words, going.talking.started)
+        {
+            tracing::warn!(%error, "that a program was told something could not be recorded");
+        }
+    }
+
+    /// Give the program what it was told: an answer to a question it waits on
+    /// there, and the rest in the turn it is in, where it takes that, or else
+    /// once that turn, stopped for it, is over. Whether it was told anything in
+    /// a prompt.
+    async fn pass_on(&self, going: &mut Going, so_far: &mut SoFar) -> bool {
+        let mut given = Vec::new();
+        let mut rest = Vec::new();
+        for words in self.unsaid() {
+            if self.fill(going, &words) {
+                given.push(words);
+            } else {
+                rest.push(words);
+            }
+        }
+        let steered = known::known(self.config.program).is_some_and(|known| known.steered);
+        let now = !rest.is_empty() && (going.prompts.is_empty() || steered);
+        if now {
+            // What it reported stands for what it had been told.
+            so_far.report = None;
+            going.asked_to_report = false;
+            going.say(
+                rest.iter()
+                    .map(|words| Block::Text(words.words()))
+                    .collect(),
+            );
+            given.append(&mut rest);
+        } else if !rest.is_empty() && !going.interrupted {
+            going.interrupted = true;
+            let _ = going
+                .talking
+                .client
+                .cancel(&going.talking.conversation)
+                .await;
+        }
+        self.given_to_it(going, &given);
+        now
+    }
+
+    /// Whether `words` answered a question the program waits on. Where its form
+    /// has no room for them it is declined, to be told them in words.
+    fn fill(&self, going: &mut Going, words: &Unsaid) -> bool {
+        let (at, body) = match words {
+            Unsaid::Agent {
+                message,
+                asked: Some((question, _)),
+            } => (
+                going.waiting.iter().position(|w| w.id == *question),
+                &message.body,
+            ),
+            // Its person, who sees its question, answers it by speaking to it,
+            // where what they say is an answer to the one it asked.
+            Unsaid::Person { body, .. } => match going.waiting.as_slice() {
+                [only] if only.question.fill(body).is_ok() => (Some(0), body),
+                _ => (None, body),
+            },
+            Unsaid::Agent { .. } => return false,
+        };
+        let Some(at) = at else {
+            return false;
+        };
+        let waiting = going.waiting.remove(at);
+        lock(&self.asking).retain(|(id, _)| *id != waiting.id);
+        let filled = waiting.question.fill(body).ok();
+        let answered = filled.is_some();
+        let _ = waiting.reply.send(filled);
+        answered
+    }
+
+    /// Let go of each question nobody will answer now: the agent that
+    /// delegated the task saw it and went on waiting without answering, or its
+    /// turn ended.
+    fn unanswered(&self, going: &mut Going) {
+        let mut left = Vec::new();
+        for waiting in going.waiting.drain(..) {
+            match crate::messages::program_question_open(
+                &self.programs.writer,
+                &self.given,
+                waiting.id,
+            ) {
+                Ok(true) => left.push(waiting),
+                Ok(false) => {
+                    lock(&self.asking).retain(|(id, _)| *id != waiting.id);
+                    let _ = waiting.reply.send(None);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "whether a question is still open could not be read");
+                    left.push(waiting);
+                }
+            }
+        }
+        going.waiting = left;
+    }
+
+    /// It ended by itself, part way: taken up again once, and otherwise over.
+    fn fell(&self, going: &mut Going, so_far: &mut SoFar) -> Next {
+        self.flush(going, so_far);
+        if so_far.report.is_some() {
+            return Next::Done(Outcome::Ended(Ending {
+                note: None,
+                ..Ending::plain(ProgramTaskEnding::Finished, "")
+            }));
+        }
+        if !so_far.fell {
+            so_far.fell = true;
+            tracing::warn!(
+                task = %self.given.id,
+                complained = screened(going.talking.control.stderr_tail(400).trim(), 400),
+                "a program ended by itself; it is taken up again"
+            );
+            return Next::Again(HOST_STOPPED.to_owned());
+        }
+        let complained = going.talking.control.stderr_tail(400);
+        let complained = complained.trim();
+        Next::Done(Outcome::failed(if complained.is_empty() {
+            "the program ended by itself, twice".to_owned()
+        } else {
+            format!(
+                "the program ended by itself, twice (it complained: {})",
+                screened(complained, 400)
+            )
+        }))
+    }
+
+    /// What comes after a turn of its ended.
+    async fn after_turn(
+        &mut self,
+        going: &mut Going,
+        so_far: &mut SoFar,
+        ended: Result<Stopped, AcpError>,
+    ) -> Option<Next> {
+        if going.searching {
+            return Some(Next::Again(format!(
+                "The person says you may search the web now, with your tool `search_web`. {GO_ON}"
+            )));
+        }
+        going.interrupted = false;
+        if !going.queued.is_empty() {
+            let words = std::mem::take(&mut going.queued).join("\n\n");
+            going.tell(&words);
+            return None;
+        }
+        if self.pass_on(going, so_far).await {
+            return None;
+        }
+        let reason = match ended {
+            Ok(stopped) => stopped.reason,
+            Err(AcpError::Closed) => return Some(self.fell(going, so_far)),
+            Err(error) => {
+                if let Some(paused) = self.out_of_plan(going, so_far).await {
+                    return Some(paused);
+                }
+                return Some(Next::Done(Outcome::failed(error.to_string())));
+            }
+        };
+        if so_far.report.is_some() {
+            return self.finished(going, so_far);
+        }
+        if let Some((reason, _)) = going.stopping {
+            return Some(Next::Done(Outcome::Paused {
+                reason,
+                until: None,
+            }));
+        }
+        match reason.as_str() {
+            "refusal" => {
+                return Some(Next::Done(Outcome::failed("its model declined to go on")));
+            }
+            "max_tokens" | "max_turn_requests" if going.going_on < MOST_GOING_ON => {
+                going.going_on += 1;
+                going.tell(GO_ON);
+                return None;
+            }
+            _ => {}
+        }
+        // A turn that came to nothing may be the plan's end, however it is
+        // said.
+        if !going.moved
+            && let Some(paused) = self.out_of_plan(going, so_far).await
+        {
+            return Some(paused);
+        }
+        if !going.asked_to_report {
+            going.asked_to_report = true;
+            going.tell(NO_REPORT);
+            return None;
+        }
+        let shaped = self
+            .programs
+            .contract(&self.given)
+            .is_ok_and(|task| task.result_schema.is_some());
+        if shaped {
+            return Some(Next::Done(Outcome::failed(
+                "it gave no result in the shape its task asks for",
+            )));
+        }
+        self.finished(going, so_far)
+    }
+
+    /// Its work is done, unless what it changed cannot be handed back: then it
+    /// is told why, once, and puts it right.
+    fn finished(&self, going: &mut Going, so_far: &mut SoFar) -> Option<Next> {
+        if !going.unmade_told
+            && let Err(oath_execution::isolation::WorkspaceError::Unpublishable { reason }) =
+                self.programs.changes(&self.given)
+        {
+            going.unmade_told = true;
+            so_far.report = None;
+            going.tell(&format!(
+                "What you changed cannot be handed back as it is ({reason}). Put that right, and \
+                 report again."
+            ));
+            return None;
+        }
+        Some(Next::Done(Outcome::Ended(Ending {
+            note: None,
+            ..Ending::plain(ProgramTaskEnding::Finished, "")
+        })))
+    }
+
+    /// Whether its plan has run out, asked of the program itself: its task is
+    /// then paused until it returns.
+    async fn out_of_plan(&self, going: &mut Going, so_far: &mut SoFar) -> Option<Next> {
+        let known = known::known(self.config.program)?;
+        let plan = self.plan_look(known).await?;
+        let model = going.talking.model.as_deref();
+        so_far.plan.look(&plan, model);
+        so_far.used.plan_permille = so_far.plan.permille();
+        plan.spent(model).map(|until| {
+            Next::Done(Outcome::Paused {
+                reason: ProgramPauseReason::PlanSpent,
+                until,
+            })
+        })
+    }
+}
+
+/// Whether a paused task goes on by itself later, and not now.
+pub(crate) fn goes_on_later(pause: ProgramPause) -> bool {
+    pause.goes_on == Some(oath_core::program_agent::ProgramGoesOn::WhenItReturns)
+}
+
+/// How often a task that waits for its plan looks at the clock, which a host's
+/// sleep does not stop.
+const WALL_LOOK: Duration = Duration::from_secs(60);
+
+/// How often what depends on the time is looked at.
+const TICK: Duration = Duration::from_millis(500);

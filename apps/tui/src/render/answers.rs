@@ -291,6 +291,12 @@ pub fn status_lines(snapshot: &SessionSnapshot) -> Vec<String> {
     ));
     lines.push(format!("processes {} running", snapshot.processes.len()));
     lines.extend(
+        snapshot
+            .program_tasks
+            .iter()
+            .flat_map(|task| oath_protocol::program_words::lines(task, super::TELL)),
+    );
+    lines.extend(
         usage_lines(&snapshot.usage)
             .into_iter()
             .map(|line| format!("usage     {line}")),

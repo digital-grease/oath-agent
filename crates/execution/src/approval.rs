@@ -206,9 +206,9 @@ impl ApprovalDesk {
         };
         // The checks are the verifier's own words, in its result's details.
         let checks = self.artifacts.as_ref().and_then(|artifacts| {
-            let result = oath_store::repository::agent::result_for_agent(
+            let result = oath_store::repository::agent::get_result(
                 &self.db.reader().ok()?,
-                verdict.verifier_agent_id,
+                verdict.result_id,
             )
             .ok()??;
             let whole: serde_json::Value =

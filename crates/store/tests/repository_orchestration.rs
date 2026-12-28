@@ -179,6 +179,7 @@ fn verify(
         id: h.world.next_id(),
         changeset_id: changeset.id,
         verifier_agent_id: instance.id,
+        program_task_id: None,
         result_id: result.id,
         verdict,
         target_revision: revision.into(),

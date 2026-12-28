@@ -796,6 +796,10 @@ impl Adapter {
         if let Some(command) = crate::undo::command(&text) {
             return self.undo(session_id, command?).await;
         }
+        // What the person tells an agent program at work, likewise.
+        if let Some(rest) = crate::undo::told(&text) {
+            return self.tell_program(session_id, rest).await;
+        }
         // One of the commands offered, an MCP prompt the person invokes
         // with their words after `--`.
         let (text, integration_prompt) = match oath_protocol::prompt_command::parse(&text) {
@@ -1814,6 +1818,65 @@ impl Adapter {
         Ok(PromptResponse {
             stop_reason: StopReason::EndTurn,
         })
+    }
+
+    /// Tell an agent program at work what the person says after `/tell`: the one
+    /// their first word names, or the only one there is. The prompt ends once
+    /// the host has the words; what comes of them is shown as the program's.
+    async fn tell_program(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        rest: &str,
+    ) -> Result<PromptResponse, RpcError> {
+        self.held(session_id)?;
+        let client = self.host(None).await?;
+        self.refollow(&client, session_id).await?;
+        self.usable(session_id)?;
+        let programs: Vec<(oath_core::ids::ProgramTaskId, String)> = self
+            .state()
+            .sessions
+            .get(&session_id)
+            .map(|session| session.programs().map(|id| (id, String::new())).collect())
+            .unwrap_or_default();
+        let (first, after) = rest
+            .split_once(char::is_whitespace)
+            .map_or((rest, ""), |(first, after)| (first, after.trim()));
+        let (program_task_id, words) = match (
+            oath_protocol::program_words::named(&programs, first),
+            &programs[..],
+        ) {
+            (Some(task), _) => (task, after),
+            (None, [(only, _)]) => (*only, rest),
+            (None, []) => {
+                return Err(RpcError::invalid_params(
+                    "no agent program of this session is at work or paused",
+                ));
+            }
+            (None, _) => {
+                return Err(RpcError::invalid_params(
+                    "several agent programs are at work: write /tell, the end of one's name \
+                         as its tool call shows it, and what to tell it",
+                ));
+            }
+        };
+        if words.is_empty() {
+            return Err(RpcError::invalid_params("say something after /tell"));
+        }
+        match client
+            .call(Request::ProgramTaskTell(
+                oath_protocol::command::ProgramTaskTellParams {
+                    program_task_id,
+                    words: words.to_owned(),
+                },
+            ))
+            .await
+        {
+            Ok(Response::ProgramTaskTell(_)) => Ok(PromptResponse {
+                stop_reason: StopReason::EndTurn,
+            }),
+            Ok(_) => Err(mismatched("program_task.tell")),
+            Err(error) => Err(host_error(error)),
+        }
     }
 
     /// The plan asked of `host`, put to the editor, and made only at its

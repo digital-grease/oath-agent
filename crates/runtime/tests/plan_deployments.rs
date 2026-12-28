@@ -36,7 +36,7 @@ const ACCESS: &str = "access-plan-0123456789";
 const KEY: &str = "sk-openai-paid-0123456789";
 
 #[derive(Debug, Default)]
-struct MemoryKeyring(Mutex<HashMap<String, String>>);
+pub(crate) struct MemoryKeyring(Mutex<HashMap<String, String>>);
 
 impl Keyring for MemoryKeyring {
     fn get(&self, _service: &str, account: &str) -> Result<Option<Secret>, String> {

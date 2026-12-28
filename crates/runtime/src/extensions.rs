@@ -177,6 +177,19 @@ pub struct SignInNeed {
     pub detail: String,
 }
 
+/// A declarative skill active for a task, read as it was activated.
+#[derive(Debug)]
+pub(crate) struct ActiveSkill {
+    /// Its name.
+    pub(crate) name: String,
+    /// Its body, after the front matter.
+    pub(crate) body: String,
+    /// Where it is on this host.
+    pub(crate) location: std::path::PathBuf,
+    /// Its files.
+    pub(crate) package: oath_execution::package::Package,
+}
+
 /// What one of the extension tools did.
 #[derive(Debug)]
 pub struct ToolResult {
@@ -1125,15 +1138,37 @@ impl ExtensionHost {
         agent: AgentId,
         task: TaskId,
     ) -> RuntimeResult<Vec<oath_execution::sandbox::ExtensionMount>> {
+        Ok(self
+            .active_skills(agent, task)?
+            .into_iter()
+            .map(|active| {
+                oath_execution::sandbox::ExtensionMount::package(
+                    format!("{SKILL_MOUNT_ROOT}/{}", active.name),
+                    active.location,
+                )
+            })
+            .collect())
+    }
+
+    /// The declarative skills active for `agent`'s `task`, each as its package
+    /// is now, where that is still what was activated.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub(crate) fn active_skills(
+        &self,
+        agent: AgentId,
+        task: TaskId,
+    ) -> RuntimeResult<Vec<ActiveSkill>> {
         let activations = extension_repo::activations(&self.db.reader()?, agent, task)?;
         if activations.is_empty() {
             return Ok(Vec::new());
         }
         let taking_part = self.taking_part()?;
-        let mut mounts = Vec::new();
-        let mut mounted = std::collections::BTreeSet::new();
-        // A loaded reference is an activation of its own; the skill is
-        // mounted once, for the activation of the skill itself.
+        let mut active: Vec<ActiveSkill> = Vec::new();
+        // A loaded reference is an activation of its own; the skill is there
+        // once, for the activation of the skill itself.
         for activation in activations.iter().filter(|a| a.reference.is_none()) {
             let Some((found, skill)) = taking_part.iter().find_map(|(found, record)| match &found
                 .kind
@@ -1148,7 +1183,7 @@ impl ExtensionHost {
                 continue;
             };
             if skill.identity.digest != activation.digest
-                || !mounted.insert(skill.identity.name.clone())
+                || active.iter().any(|other| other.name == skill.identity.name)
             {
                 continue;
             }
@@ -1159,17 +1194,20 @@ impl ExtensionHost {
             } else {
                 oath_execution::package::read_package(location, limits)
             };
-            if !read.is_ok_and(|package| {
-                oath_extensions::skill::package_digest(&package) == activation.digest
-            }) {
+            let Ok(package) = read else {
+                continue;
+            };
+            if oath_extensions::skill::package_digest(&package) != activation.digest {
                 continue;
             }
-            mounts.push(oath_execution::sandbox::ExtensionMount::package(
-                format!("{SKILL_MOUNT_ROOT}/{}", skill.identity.name),
-                location,
-            ));
+            active.push(ActiveSkill {
+                name: skill.identity.name.clone(),
+                body: skill.body.clone(),
+                location: location.to_path_buf(),
+                package,
+            });
         }
-        Ok(mounts)
+        Ok(active)
     }
 
     /// A file of `skill`'s package, as text, read again from where it was

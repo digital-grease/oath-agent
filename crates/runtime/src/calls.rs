@@ -104,6 +104,15 @@ impl CallLedger<'_> {
                     format!("withheld: the message holds {reason}, so its words were not recorded")
                 })
             }
+            crate::program_tasks::TOOL => {
+                crate::program_tasks::screen(&call.arguments).map(|reason| {
+                    format!("withheld: the message holds {reason}, so its words were not recorded")
+                })
+            }
+            // And what a program is told as it is taken up again.
+            "agents.restart" => crate::working_memory::screen(&call.arguments).map(|reason| {
+                format!("withheld: the message holds {reason}, so its words were not recorded")
+            }),
             // So do the arguments of every call the host itself sends off
             // the host: an MCP tool's, a local server's included, and a
             // resource read's URI, from the model and from code alike. A

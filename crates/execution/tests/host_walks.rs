@@ -438,9 +438,8 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(ran.status.success(), "{ran:?}");
 }
 
-// A read-only snapshot made as a worktree, which no copy bounded, is refused
-// when making it read-only passes its bound, so no view is recorded read-only
-// that is not.
+// A snapshot of a repository past a walk's bound is refused, so none is
+// recorded that holds a part of it or is not read-only.
 #[test]
 fn a_worktree_snapshot_past_its_bound_is_refused_not_left_writable() {
     let lab = Lab::new();
@@ -474,7 +473,7 @@ fn a_worktree_snapshot_past_its_bound_is_refused_not_left_writable() {
         .unwrap_err();
     assert!(
         matches!(&refused, WorkspaceError::Refused { reason }
-            if reason.contains("too large to make read-only")),
+            if reason.contains("too large to copy")),
         "{refused}"
     );
 }

@@ -45,14 +45,15 @@ use oath_protocol::command::{
     ApprovalResolveParams, ApprovalResolveResult, GrantRevokeParams, MemoryActResult,
     MemoryAnswerScopeParams, MemoryConsolidateParams, MemoryConsolidateResult, MemoryCorrectParams,
     MemoryForgetParams, MemoryPinParams, MemoryRememberParams, Method, PolicyExplainParams,
-    PolicyExplainResult, Request, Response, SessionArchiveParams, SessionArchiveResult,
-    SessionAttachParams, SessionAttachResult, SessionCancelParams, SessionCloseParams,
-    SessionCloseResult, SessionCreateParams, SessionCreateResult, SessionDetachParams,
-    SessionForkParams, SessionForkResult, SessionListResult, SessionPauseParams,
-    SessionPauseResult, SessionPinRouteParams, SessionPinRouteResult, SessionPromptParams,
-    SessionPromptResult, SessionResumeParams, SessionUnarchiveParams, SessionUnarchiveResult,
-    SessionUnpinRouteParams, SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult,
-    WorkspaceTrustParams, WorkspaceTrustResult, WorkspaceUntrustResult,
+    PolicyExplainResult, ProgramTaskCancelResult, ProgramTaskReachedResult, Request, Response,
+    SessionArchiveParams, SessionArchiveResult, SessionAttachParams, SessionAttachResult,
+    SessionCancelParams, SessionCloseParams, SessionCloseResult, SessionCreateParams,
+    SessionCreateResult, SessionDetachParams, SessionForkParams, SessionForkResult,
+    SessionListResult, SessionPauseParams, SessionPauseResult, SessionPinRouteParams,
+    SessionPinRouteResult, SessionPromptParams, SessionPromptResult, SessionResumeParams,
+    SessionUnarchiveParams, SessionUnarchiveResult, SessionUnpinRouteParams,
+    SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult, WorkspaceTrustParams,
+    WorkspaceTrustResult, WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
@@ -2278,6 +2279,67 @@ impl Daemon {
                 ))
             }
 
+            // A program works beside its session's worker, whatever that does, so
+            // each of these reaches it directly.
+            Request::ProgramTaskTell(params) => {
+                let by = identified(connection.principal)?;
+                let reached = self
+                    .runtime
+                    .person_tells_program(by, params.program_task_id, &params.words)
+                    .await?;
+                self.programs_moved(params.program_task_id);
+                Ok((
+                    Response::ProgramTaskTell(ProgramTaskReachedResult {
+                        reached: reached_by(reached),
+                    }),
+                    None,
+                ))
+            }
+
+            Request::ProgramTaskResume(params) => {
+                let by = identified(connection.principal)?;
+                let with = params.with;
+                let reached = self
+                    .runtime
+                    .person_resumes_program(
+                        by,
+                        params.program_task_id,
+                        &oath_runtime::session::GoingOn {
+                            more_time_ms: with.more_time_ms,
+                            more_tokens: with.more_tokens,
+                            more_plan_percent: with.more_plan_percent,
+                            more_credits: with.more_credits,
+                            model: with.model,
+                            effort: with.effort,
+                            when_plan_returns: with.when_plan_returns,
+                            say: with.say,
+                        },
+                    )
+                    .await?;
+                self.programs_moved(params.program_task_id);
+                Ok((
+                    Response::ProgramTaskResume(ProgramTaskReachedResult {
+                        reached: reached_by(reached),
+                    }),
+                    None,
+                ))
+            }
+
+            Request::ProgramTaskCancel(params) => {
+                let by = identified(connection.principal)?;
+                let status = self
+                    .runtime
+                    .person_ends_program(by, params.program_task_id)
+                    .await?;
+                self.programs_moved(params.program_task_id);
+                Ok((
+                    Response::ProgramTaskCancel(ProgramTaskCancelResult {
+                        status: status.into(),
+                    }),
+                    None,
+                ))
+            }
+
             Request::ChangesetPublish(params) => {
                 // The person's act, recorded with the principal the host
                 // identified, and journaled through the broker like an
@@ -2686,6 +2748,30 @@ impl Daemon {
             Err(error) => tracing::warn!(%error, "could not find interrupted tasks to continue"),
         }
         for session_id in sessions {
+            self.resume_in_background(session_id);
+        }
+        // And each agent program that goes on by itself when its plan returns
+        // waits for that here.
+        let runtime = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
+            if let Err(error) = runtime.await_program_plans().await {
+                tracing::warn!(%error, "programs waiting for their plans could not be found");
+            }
+        });
+    }
+
+    /// A person moved a program's task: the turn that waits for it, where one
+    /// does and nothing of the session runs, may go on.
+    fn programs_moved(self: &Arc<Self>, task: oath_core::ids::ProgramTaskId) {
+        let session = self.db.reader().ok().and_then(|reader| {
+            oath_store::repository::program_task::get(&reader, task)
+                .ok()
+                .flatten()
+                .map(|task| task.session_id)
+        });
+        if let Some(session_id) = session
+            && self.registry.running(session_id).is_none()
+        {
             self.resume_in_background(session_id);
         }
     }
@@ -3482,6 +3568,22 @@ fn frame_for(
             }
         }
     }
+    // An agent program's work is shown under its own name.
+    if let Some(task) = envelope.task_id {
+        match oath_runtime::inspect::program_of(db, task) {
+            Ok(Some(whose)) => oath_protocol::join_program(
+                &envelope.payload,
+                &mut data,
+                whose.program_task_id,
+                &whose.program,
+                &whose.objective,
+            ),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "whose work an event is could not be read for its frame");
+            }
+        }
+    }
     Some(EventFrame {
         protocol: ProtocolVersion::CURRENT.major,
         // A durable event, so it carries a cursor: that is how a client tells a
@@ -4273,6 +4375,18 @@ fn extension_entry(
     })
 }
 
+/// Where what a person told a program is, as the wire says it.
+fn reached_by(reached: oath_runtime::session::Reached) -> oath_protocol::dto::ProgramReached {
+    use oath_protocol::dto::ProgramReached;
+    use oath_runtime::session::Reached;
+    match reached {
+        Reached::Now => ProgramReached::Now,
+        Reached::TakenUp => ProgramReached::TakenUp,
+        Reached::Later => ProgramReached::Later,
+        Reached::Ended => ProgramReached::Ended,
+    }
+}
+
 /// An agent program as a person is shown it before enabling it: what it is,
 /// what it may do, where it may connect, and whether its own sign-in is in its
 /// sandbox with it.
@@ -4295,6 +4409,7 @@ fn program_agent_entry(
         pay_past_plan: config.pay_past_plan,
         credits: config.credits,
         plan_share: config.plan_share,
+        keep_days: config.keep_days,
     }
 }
 

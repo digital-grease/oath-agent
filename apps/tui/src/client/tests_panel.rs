@@ -43,6 +43,7 @@ fn snapshot() -> oath_protocol::dto::SessionSnapshot {
         pending_approvals: Vec::new(),
         pending_memory_questions: Vec::new(),
         unread_results: Vec::new(),
+        program_tasks: Vec::new(),
         changesets: Vec::new(),
         route: None,
         route_pin: None,

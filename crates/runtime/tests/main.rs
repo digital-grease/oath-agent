@@ -74,6 +74,7 @@ mod policy_files;
 mod private_data_taint;
 mod process_secrets;
 mod program_calls;
+mod program_delegation;
 mod project_instructions;
 mod project_servers;
 mod prompt_prefix;

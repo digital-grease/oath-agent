@@ -127,6 +127,30 @@ pub fn join_reach(
     }
 }
 
+/// `body`, a frame's, with whose work it is about, where it is an agent
+/// program's: `program`, its configured name, and `program_task_id`, so a client
+/// shows what a program does, its calls among it, under its own name. The
+/// caller reads both from the store by the event's task, since this function
+/// reads nothing.
+///
+/// `objective`, the first words of what the task is for, goes with
+/// `program_task.created` alone.
+pub fn join_program(
+    event: &DomainEvent,
+    body: &mut Value,
+    program_task_id: oath_core::ids::ProgramTaskId,
+    program: &str,
+    objective: &str,
+) {
+    if let Value::Object(fields) = body {
+        fields.insert("program".to_owned(), json!(program));
+        fields.insert("program_task_id".to_owned(), json!(program_task_id));
+        if matches!(event, DomainEvent::ProgramTaskCreated(_)) {
+            fields.insert("objective".to_owned(), json!(objective));
+        }
+    }
+}
+
 /// The body of the wire frame for `event`, or `None` if it has no projection.
 ///
 /// `None` rather than an empty object. An empty object is a body, and sending
@@ -539,6 +563,7 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "verification_id": verified.verification_id,
             "changeset_id": verified.changeset_id,
             "verifier_agent_id": verified.verifier_agent_id,
+            "program_task_id": verified.program_task_id,
             "result_id": verified.result_id,
             "verdict": crate::dto::Verification::from(verified.verdict),
         })),
@@ -561,6 +586,93 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
         // An extension's identity, never its location: a project's is a host
         // path. A class this build cannot name on the wire has no body, which
         // the caller reports rather than inventing one.
+        // ── An agent program's task ─────────────────────────────────────────
+        // What it was given and how far it is; the call that gave it says the
+        // rest. Its name is the caller's to join, since the record names its
+        // configuration.
+        DomainEvent::ProgramTaskCreated(created) => {
+            let task = &created.program_task;
+            Some(json!({
+                "program_task_id": task.id,
+                "task_id": task.task_id,
+                "role": crate::dto::ProgramRoleName::from(task.role),
+                "model": task.model,
+                "effort": task.effort,
+                "continues": task.continues,
+                "limits": crate::dto::ProgramLimitsSummary::from(task.limits),
+            }))
+        }
+        DomainEvent::ProgramTaskStarted(started) => Some(json!({
+            "program_task_id": started.program_task_id,
+            "run": started.run,
+        })),
+        DomainEvent::ProgramConversationOpened(opened) => Some(json!({
+            "program_task_id": opened.program_task_id,
+            "model": opened.model,
+            "effort": opened.effort,
+            "program_version": opened.program_version,
+        })),
+        DomainEvent::ProgramSaid(said) => Some(json!({
+            "program_task_id": said.program_task_id,
+            "content": content(&said.content),
+        })),
+        DomainEvent::ProgramPlanned(planned) => Some(json!({
+            "program_task_id": planned.program_task_id,
+            "entries": planned
+                .entries
+                .iter()
+                .map(|entry| json!({
+                    "title": entry.title,
+                    "status": crate::dto::ProgramPlanState::from(entry.status),
+                }))
+                .collect::<Vec<_>>(),
+        })),
+        DomainEvent::ProgramStepEnded(ended) => Some(json!({
+            "program_task_id": ended.program_task_id,
+            "kind": crate::dto::ProgramStepName::from(ended.step.kind),
+            "title": ended.step.title,
+            "failed": ended.step.failed,
+        })),
+        DomainEvent::ProgramMessageReceived(received) => Some(json!({
+            "program_task_id": received.program_task_id,
+            "message_id": received.message_id,
+            "to_agent_id": received.to_agent_id,
+            "type": crate::dto::MessageKind::from(received.r#type),
+            "body": received.body,
+            "in_reply_to": received.in_reply_to,
+            "from_host": received.from_host,
+        })),
+        DomainEvent::ProgramMessageSent(sent) => Some(json!({
+            "program_task_id": sent.program_task_id,
+            "message_id": sent.message_id,
+            "from_agent_id": sent.from_agent_id,
+            "type": crate::dto::MessageKind::from(sent.r#type),
+            "body": sent.body,
+            "in_reply_to": sent.in_reply_to,
+        })),
+        DomainEvent::ProgramPersonMessageSent(sent) => Some(json!({
+            "program_task_id": sent.program_task_id,
+            "content": content(&sent.content),
+        })),
+        DomainEvent::ProgramTaskPaused(paused) => Some(json!({
+            "program_task_id": paused.program_task_id,
+            "pause": crate::dto::ProgramPauseSummary::from(paused.pause),
+            "worked_ms": paused.worked_ms,
+            "used": paused.report.as_ref().map(crate::dto::ProgramUseSummary::from),
+        })),
+        DomainEvent::ProgramTaskExtended(extended) => Some(json!({
+            "program_task_id": extended.program_task_id,
+            "limits": crate::dto::ProgramLimitsSummary::from(extended.limits),
+            "model": extended.model,
+            "effort": extended.effort,
+            "goes_on": extended.goes_on.map(crate::dto::ProgramGoesOnName::from),
+        })),
+        DomainEvent::ProgramTaskEnded(ended) => Some(json!({
+            "program_task_id": ended.program_task_id,
+            "state": crate::dto::ProgramTaskState::from(ended.ending),
+            "worked_ms": ended.worked_ms,
+            "used": ended.report.as_ref().map(crate::dto::ProgramUseSummary::from),
+        })),
         DomainEvent::ExtensionInstalled(installed) => extension(
             installed.extension_id,
             &installed.identity,

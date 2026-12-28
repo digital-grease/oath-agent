@@ -696,6 +696,7 @@ async fn only_a_childs_question_waits_for_an_answer() {
     let request = |to: AgentId, kind: MessageType| oath_runtime::messages::MessageRequest {
         to: Some(to),
         to_remote_task: None,
+        to_program_task: None,
         kind,
         body: "which file?".to_owned(),
         references: Vec::new(),

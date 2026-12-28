@@ -25,8 +25,8 @@ use std::sync::OnceLock;
 
 use oath_core::Timestamp;
 use oath_core::ids::{
-    ApprovalRequestId, GrantId, OperationId, PolicyRuleId, SessionId, TypedId, WrittenId,
-    short_form, unminted,
+    ApprovalRequestId, GrantId, OperationId, PolicyRuleId, ProgramTaskId, SessionId, TypedId,
+    WrittenId, short_form, unminted,
 };
 use oath_protocol::command::{
     GrantListParams, PolicyRulesParams, Request, Response, SessionListParams,
@@ -60,6 +60,10 @@ impl Referable for OperationId {
 
 impl Referable for GrantId {
     const NOUN: &'static str = "grant";
+}
+
+impl Referable for ProgramTaskId {
+    const NOUN: &'static str = "agent program's task";
 }
 
 impl Referable for PolicyRuleId {
@@ -302,6 +306,79 @@ fn session_candidates(
         .collect())
 }
 
+/// Every open session the command can list, newest first.
+pub(crate) fn open_sessions(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+) -> Result<Vec<SessionId>, CliError> {
+    let open = SessionListParams {
+        limit: Some(u32::MAX),
+        open: true,
+        ..SessionListParams::default()
+    };
+    Ok(list_sessions(cli, remote, open)?
+        .iter()
+        .map(|session| session.session_id)
+        .collect())
+}
+
+/// Each of `sessions` as the daemon on `endpoint` shows it, those it shows.
+pub(crate) fn snapshots(
+    endpoint: &Endpoint,
+    sessions: Vec<SessionId>,
+) -> Result<Vec<oath_protocol::dto::SessionSnapshot>, CliError> {
+    let endpoint = endpoint.clone();
+    crate::block_on_multi(async move {
+        let (client, _events) =
+            oath_protocol::client::Client::connect(&endpoint, "oath", Vec::new()).await?;
+        let mut snapshots = Vec::new();
+        for session_id in sessions {
+            let attached = client
+                .call(Request::SessionAttach(
+                    oath_protocol::command::SessionAttachParams {
+                        session_id,
+                        cursor: None,
+                    },
+                ))
+                .await;
+            let _ = client
+                .call(Request::SessionDetach(
+                    oath_protocol::command::SessionDetachParams { session_id },
+                ))
+                .await;
+            if let Ok(Response::SessionAttach(result)) = attached {
+                snapshots.push(result.snapshot);
+            }
+        }
+        client.close().await;
+        Ok::<_, CliError>(snapshots)
+    })
+}
+
+/// The agent programs' tasks of the sessions the command can list that have not
+/// ended, or whose result nobody has read.
+fn program_task_candidates(
+    cli: &Cli,
+    remote: Option<&Endpoint>,
+) -> Result<Vec<Candidate<ProgramTaskId>>, CliError> {
+    Ok(crate::agents::workers(cli, remote, None)?
+        .iter()
+        .flat_map(|found| {
+            found.tasks.iter().map(|task| Candidate {
+                id: task.program_task_id,
+                about: format!(
+                    "session {}: {}: {}",
+                    short_form(&found.session),
+                    task.program,
+                    task.objective
+                ),
+                last_activity: Timestamp::UNIX_EPOCH,
+                here: false,
+            })
+        })
+        .collect())
+}
+
 /// The pending approvals of the sessions the command can list, each read
 /// from its session's snapshot through the daemon serving, or from the
 /// store.
@@ -309,42 +386,11 @@ fn approval_candidates(
     cli: &Cli,
     remote: Option<&Endpoint>,
 ) -> Result<Vec<Candidate<ApprovalRequestId>>, CliError> {
-    let open = SessionListParams {
-        limit: Some(u32::MAX),
-        open: true,
-        ..SessionListParams::default()
-    };
-    let sessions = list_sessions(cli, remote, open)?;
+    let sessions = open_sessions(cli, remote)?;
     let mut candidates = Vec::new();
     match remote {
         Some(endpoint) => {
-            let ids: Vec<SessionId> = sessions.iter().map(|s| s.session_id).collect();
-            let endpoint = endpoint.clone();
-            let snapshots = crate::block_on_multi(async move {
-                let (client, _events) =
-                    oath_protocol::client::Client::connect(&endpoint, "oath", Vec::new()).await?;
-                let mut snapshots = Vec::new();
-                for session_id in ids {
-                    let attached = client
-                        .call(Request::SessionAttach(
-                            oath_protocol::command::SessionAttachParams {
-                                session_id,
-                                cursor: None,
-                            },
-                        ))
-                        .await;
-                    let _ = client
-                        .call(Request::SessionDetach(
-                            oath_protocol::command::SessionDetachParams { session_id },
-                        ))
-                        .await;
-                    if let Ok(Response::SessionAttach(result)) = attached {
-                        snapshots.push(result.snapshot);
-                    }
-                }
-                client.close().await;
-                Ok::<_, CliError>(snapshots)
-            })?;
+            let snapshots = snapshots(endpoint, sessions)?;
             for snapshot in snapshots {
                 for pending in &snapshot.pending_approvals {
                     candidates.push(Candidate {
@@ -365,19 +411,13 @@ fn approval_candidates(
             let db = crate::open_database(cli)?;
             let reader = db.reader().map_err(CliError::Store)?;
             for session in &sessions {
-                for pending in oath_store::repository::approval::list_pending_for_session(
-                    &reader,
-                    session.session_id,
-                )
-                .map_err(CliError::Store)?
+                for pending in
+                    oath_store::repository::approval::list_pending_for_session(&reader, *session)
+                        .map_err(CliError::Store)?
                 {
                     candidates.push(Candidate {
                         id: pending.id,
-                        about: format!(
-                            "session {}: {}",
-                            short_form(&session.session_id),
-                            pending.reason
-                        ),
+                        about: format!("session {}: {}", short_form(session), pending.reason),
                         last_activity: pending.created_at,
                         here: false,
                     });
@@ -523,6 +563,12 @@ pub(crate) fn resolve_all(
             reference.resolve(&candidates)?;
         }
     }
+    if references.program_tasks.iter().any(|r| r.unresolved()) {
+        let candidates = program_task_candidates(cli, remote)?;
+        for reference in &references.program_tasks {
+            reference.resolve(&candidates)?;
+        }
+    }
     if references.rules.iter().any(|r| r.unresolved()) {
         let candidates = rule_candidates(cli, remote)?;
         for reference in &references.rules {
@@ -540,6 +586,7 @@ pub(crate) struct References<'a> {
     pub(crate) operations: Vec<&'a Ref<OperationId>>,
     pub(crate) grants: Vec<&'a Ref<GrantId>>,
     pub(crate) rules: Vec<&'a Ref<PolicyRuleId>>,
+    pub(crate) program_tasks: Vec<&'a Ref<ProgramTaskId>>,
 }
 
 #[cfg(test)]

@@ -374,7 +374,6 @@ pub fn unread_results(
     events: &dyn EventStore,
     session_id: SessionId,
 ) -> RuntimeResult<Vec<oath_core::agent::AgentResult>> {
-    use oath_core::event::ContentRef;
     use oath_store::repository::agent as agent_repo;
     let reader = db.reader()?;
     let mut results = Vec::new();
@@ -391,6 +390,144 @@ pub fn unread_results(
         return Ok(results);
     }
     let all = events.read(&EventQuery::for_session(session_id))?;
+    let joined = joined_sources(&all);
+    results.retain(|result| {
+        let source = result
+            .agent_id
+            .map(|id| id.to_string())
+            .or_else(|| result.remote_task_id.map(|id| id.to_string()))
+            .unwrap_or_default();
+        !joined.contains(&source)
+    });
+    results.sort_by_key(|result| result.created_at);
+    Ok(results)
+}
+
+/// Whose work an event is, where it is an agent program's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramsWork {
+    /// The program's task.
+    pub program_task_id: oath_core::ids::ProgramTaskId,
+    /// The program, by its configured name.
+    pub program: String,
+    /// The first words of what the task is for.
+    pub objective: String,
+}
+
+/// The first line of an objective, cut to what a list shows.
+#[must_use]
+pub fn first_words(objective: &str) -> String {
+    const MOST: usize = 200;
+    let line = objective.trim().lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= MOST {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(MOST).collect();
+    format!("{cut}…")
+}
+
+/// The agent program whose task the local task `task` carries, if it is one's.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn program_of(
+    db: &Database,
+    task: oath_core::ids::TaskId,
+) -> RuntimeResult<Option<ProgramsWork>> {
+    use oath_store::repository::{extension as extension_repo, program_task as program_repo};
+    let reader = db.reader()?;
+    let Some(given) = program_repo::for_task(&reader, task)? else {
+        return Ok(None);
+    };
+    let name = extension_repo::get_program_agent(&reader, given.integration_id)?
+        .map_or_else(|| given.integration_id.to_string(), |agent| agent.name);
+    Ok(Some(ProgramsWork {
+        program_task_id: given.id,
+        program: name,
+        objective: oath_store::repository::task::get(&reader, task)?
+            .map(|task| first_words(&task.objective))
+            .unwrap_or_default(),
+    }))
+}
+
+/// A task given to an agent program, as a person is shown it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramTaskInspection {
+    /// Its record.
+    pub task: oath_core::program_agent::ProgramTask,
+    /// The program, by its configured name.
+    pub program: String,
+    /// What the task is for, its first words.
+    pub objective: String,
+    /// What it asks and waits for the answer to, oldest first.
+    pub questions: Vec<oath_core::agent::AgentMessage>,
+    /// Its result, where it ended and no agent has read it yet.
+    pub unread: Option<oath_core::agent::AgentResult>,
+}
+
+/// The tasks `session_id` gave agent programs that have not ended, or whose
+/// results no turn has joined yet, oldest first.
+///
+/// # Errors
+///
+/// Returns the store's error.
+pub fn program_tasks(
+    db: &Database,
+    events: &dyn EventStore,
+    session_id: SessionId,
+) -> RuntimeResult<Vec<ProgramTaskInspection>> {
+    use oath_store::repository::{
+        agent as agent_repo, agent_message, extension as extension_repo,
+        program_task as program_repo, task as task_repo,
+    };
+    let reader = db.reader()?;
+    let given = program_repo::for_session(&reader, session_id)?;
+    if given.is_empty() {
+        return Ok(Vec::new());
+    }
+    let joined = joined_sources(&events.read(&EventQuery::for_session(session_id))?);
+    let mut out = Vec::new();
+    for task in given {
+        if task.ended_at.is_some() && joined.contains(&task.id.to_string()) {
+            continue;
+        }
+        let unread = if task.ended_at.is_some() {
+            agent_repo::result_for_program_task(&reader, task.id)?
+        } else {
+            None
+        };
+        let thread = agent_message::with_program_task(&reader, task.id)?;
+        let questions = thread
+            .iter()
+            .filter(|message| {
+                task.ended_at.is_none()
+                    && message.from_agent_id.is_none()
+                    && message.r#type == oath_core::agent::MessageType::Question
+                    && !thread.iter().any(|m| m.in_reply_to == Some(message.id))
+            })
+            .cloned()
+            .collect();
+        out.push(ProgramTaskInspection {
+            program: extension_repo::get_program_agent(&reader, task.integration_id)?
+                .map_or_else(|| task.integration_id.to_string(), |agent| agent.name),
+            objective: task_repo::get(&reader, task.task_id)?
+                .map(|task| first_words(&task.objective))
+                .unwrap_or_default(),
+            questions,
+            unread,
+            task,
+        });
+    }
+    Ok(out)
+}
+
+/// Every child, remote task and agent program's task whose result a join of
+/// `all` has shown.
+pub(crate) fn joined_sources(
+    all: &[oath_core::event::EventEnvelope],
+) -> std::collections::HashSet<String> {
+    use oath_core::event::ContentRef;
     let joins: Vec<oath_core::ids::OperationId> = all
         .iter()
         .filter_map(|e| match &e.payload {
@@ -418,22 +555,13 @@ pub fn unread_results(
         .collect();
     // Read from each join's first line, which names exactly the children
     // whose results it showed: never from what a child's own words quote.
-    let joined: Vec<&str> = shown
+    shown
         .iter()
         .filter_map(|text| text.lines().next())
         .filter_map(|line| line.strip_prefix(crate::agents::JOINED_HEADER))
         .flat_map(|ids| ids.split(", "))
-        .collect();
-    results.retain(|result| {
-        let source = result
-            .agent_id
-            .map(|id| id.to_string())
-            .or_else(|| result.remote_task_id.map(|id| id.to_string()))
-            .unwrap_or_default();
-        !joined.contains(&source.as_str())
-    });
-    results.sort_by_key(|result| result.created_at);
-    Ok(results)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// One verifier's verdict on a change set, with the checks its result gave.
@@ -446,14 +574,40 @@ pub struct VerdictInspection {
     pub checks: Vec<oath_core::workspace::VerificationCheck>,
 }
 
-/// What a person reads of a change set: the record, the child that made it,
+/// Who made a change set: a child, or an agent program on a task an agent
+/// gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MadeBy {
+    /// The child, or, for a program's, the agent that gave it its task.
+    pub agent_id: oath_core::ids::AgentId,
+    /// The program's task, where a program made it.
+    pub program_task_id: Option<oath_core::ids::ProgramTaskId>,
+}
+
+impl From<&oath_store::repository::changeset::Maker> for MadeBy {
+    fn from(maker: &oath_store::repository::changeset::Maker) -> Self {
+        use oath_store::repository::changeset::Maker;
+        match maker {
+            Maker::Child(child) => Self {
+                agent_id: child.id,
+                program_task_id: None,
+            },
+            Maker::Program(task) => Self {
+                agent_id: task.requested_by_agent_id,
+                program_task_id: Some(task.id),
+            },
+        }
+    }
+}
+
+/// What a person reads of a change set: the record, who made it,
 /// each file's size, and every verdict given on it.
 #[derive(Debug, Clone)]
 pub struct ChangesetInspection {
     /// The change set.
     pub changeset: oath_core::workspace::WorkspaceChangeSet,
-    /// The child whose view it was made from.
-    pub maker: Option<oath_core::ids::AgentId>,
+    /// Who made it: a child, or an agent program on a task it was given.
+    pub maker: MadeBy,
     /// Each file change's new content's size in bytes, in the order of
     /// `file_changes`; `None` for a deletion.
     pub sizes: Vec<Option<u64>>,
@@ -461,23 +615,19 @@ pub struct ChangesetInspection {
     pub verdicts: Vec<VerdictInspection>,
 }
 
-/// The agent whose view `changeset` was made in, when that agent is
-/// `session_id`'s: a change set is a session's when one of its agents made
-/// it, so another session's is not disclosed.
+/// Who made `changeset`, when that is `session_id`'s: a change set is a
+/// session's when one of its delegations made it, so another session's is not
+/// disclosed.
 fn maker_in_session(
-    reader: &oath_store::Database,
+    db: &oath_store::Database,
     changeset: &oath_core::workspace::WorkspaceChangeSet,
     session_id: SessionId,
-) -> RuntimeResult<Option<oath_core::ids::AgentId>> {
-    use oath_store::repository::{agent as agent_repo, workspace as workspace_repo};
-    let reader = reader.reader()?;
-    let maker = workspace_repo::get(&reader, changeset.source_workspace_id)?
-        .and_then(|view| view.owner_agent_id)
-        .map(|owner| agent_repo::get_agent(&reader, owner))
-        .transpose()?
-        .flatten()
-        .filter(|agent| agent.session_id == session_id);
-    Ok(maker.map(|agent| agent.id))
+) -> RuntimeResult<Option<MadeBy>> {
+    let maker = oath_store::repository::changeset::maker(&db.reader()?, changeset)?;
+    Ok(maker
+        .filter(|maker| maker.session_id() == session_id)
+        .as_ref()
+        .map(MadeBy::from))
 }
 
 /// Inspect one of `session_id`'s change sets. `None` for one no agent of the
@@ -512,7 +662,7 @@ pub fn changeset(
     let mut verdicts = Vec::new();
     for verification in changeset_repo::verifications(&reader, changeset_id)? {
         // The checks are the verifier's own words, in its result's details.
-        let checks = agent_repo::result_for_agent(&reader, verification.verifier_agent_id)?
+        let checks = agent_repo::get_result(&reader, verification.result_id)?
             .and_then(|result| artifacts.get(result.artifact_id).ok())
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .and_then(|whole| {
@@ -529,15 +679,15 @@ pub fn changeset(
     }
     Ok(Some(ChangesetInspection {
         changeset,
-        maker: Some(maker),
+        maker,
         sizes,
         verdicts,
     }))
 }
 
 /// `session_id`'s change sets still in play, `CREATED`, `REVIEWED` or
-/// `PUBLISHING`, oldest first, each with the child that made it and whether
-/// its latest verdict is a pass.
+/// `PUBLISHING`, oldest first, each with who made it and whether its latest
+/// verdict is a pass.
 ///
 /// # Errors
 ///
@@ -545,24 +695,27 @@ pub fn changeset(
 pub fn session_changesets(
     db: &Database,
     session_id: SessionId,
-) -> RuntimeResult<
-    Vec<(
-        oath_core::workspace::WorkspaceChangeSet,
-        oath_core::ids::AgentId,
-        bool,
-    )>,
-> {
+) -> RuntimeResult<Vec<(oath_core::workspace::WorkspaceChangeSet, MadeBy, bool)>> {
     use oath_core::workspace::{ChangeSetStatus, Verdict};
-    use oath_store::repository::{agent as agent_repo, changeset as changeset_repo};
+    use oath_store::repository::{
+        agent as agent_repo, changeset as changeset_repo, program_task as program_repo,
+    };
     let reader = db.reader()?;
     let mut out = Vec::new();
-    for agent in agent_repo::list_for_session(&reader, session_id)? {
-        if agent.lineage.depth == 0 {
-            continue;
-        }
-        let Some(view) = agent.workspace_id else {
-            continue;
-        };
+    // The views its children worked in, and its programs', each once however
+    // many tasks went on in one.
+    let views: std::collections::BTreeSet<oath_core::ids::WorkspaceId> =
+        agent_repo::list_for_session(&reader, session_id)?
+            .into_iter()
+            .filter(|agent| agent.lineage.depth > 0)
+            .filter_map(|agent| agent.workspace_id)
+            .chain(
+                program_repo::for_session(&reader, session_id)?
+                    .into_iter()
+                    .filter_map(|task| task.workspace_id),
+            )
+            .collect();
+    for view in views {
         for changeset in changeset_repo::list_for_source(&reader, view)? {
             if !matches!(
                 changeset.status,
@@ -573,7 +726,10 @@ pub fn session_changesets(
             let passed = changeset_repo::verifications(&reader, changeset.id)?
                 .last()
                 .is_some_and(|v| v.verdict == Verdict::Pass);
-            out.push((changeset, agent.id, passed));
+            let Some(maker) = changeset_repo::maker(&reader, &changeset)? else {
+                continue;
+            };
+            out.push((changeset, MadeBy::from(&maker), passed));
         }
     }
     out.sort_by_key(|(changeset, _, _)| changeset.created_at);

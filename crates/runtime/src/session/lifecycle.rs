@@ -110,6 +110,9 @@ impl InProcessSessionRuntime {
             vec![StateMutation::PauseSession { session_id }],
         )?;
         self.pauses.send_modify(|n| *n = n.wrapping_add(1));
+        // An agent program spends a plan as a model call spends money: each at
+        // work is stopped where it is, and goes on when the session does.
+        self.pause_programs(session_id);
         // A quiescent point when nothing of the session runs; a turn still
         // running is checkpointed when it stops at the pause.
         self.checkpoint_quiescent(session_id);
@@ -378,6 +381,11 @@ impl InProcessSessionRuntime {
         // Every remote task it still follows is asked to cancel, while the
         // session still holds the credential to ask.
         self.cancel_remote_tasks(session_id).await?;
+        // And every task it gave an agent program ends, paused or not, what each
+        // changed kept as a change set; none is gone on from after, so its
+        // conversation and its view go.
+        self.end_programs_of(session_id, "its session ended")
+            .await?;
         // A session's servers end with it.
         if let Some(extensions) = &self.extensions {
             extensions.close_session(session_id).await;

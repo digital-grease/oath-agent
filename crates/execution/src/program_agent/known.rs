@@ -65,6 +65,16 @@ pub struct KnownProgram {
     pub version: &'static [&'static str],
     /// Its arguments to list the models its person's plan has.
     pub models: &'static [&'static str],
+    /// Its arguments to say what is left of its plan, which
+    /// [`super::plan::Plan`] reads.
+    pub usage: &'static [&'static str],
+    /// The folder of its home it puts the files it makes for its person in,
+    /// plans, reports and pictures, each conversation's in a folder of its own
+    /// identity, and below that the name of what is its own and no person's.
+    pub made: (&'static str, &'static str),
+    /// Whether it takes more words while it works, in the turn it is in.
+    /// Another is stopped first and told then.
+    pub steered: bool,
 }
 
 /// Google's Antigravity command-line program.
@@ -102,6 +112,9 @@ pub const ANTIGRAVITY: KnownProgram = KnownProgram {
     sign_out: &["logout"],
     version: &["--version"],
     models: &["models"],
+    usage: &["usage", "--json"],
+    made: (".gemini/antigravity-cli/brain", ".system_generated"),
+    steered: true,
 };
 
 /// The program `kind` names, if this host knows it.
@@ -317,6 +330,7 @@ mod tests {
             network: Vec::new(),
             commands: true,
             max_running: 1,
+            keep_days: 30,
             wall_time_minutes: 30,
             pay_past_plan: false,
             credits: None,

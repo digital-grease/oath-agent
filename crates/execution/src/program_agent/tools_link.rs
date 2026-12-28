@@ -84,6 +84,35 @@ pub struct ToolsBinding {
     pub link: ToolsLink,
 }
 
+/// The folder a run's socket is in, private and short in name, since a
+/// socket's whole path is held to about a hundred bytes; removed when this is
+/// let go.
+#[derive(Debug)]
+pub struct SocketFolder(tempfile::TempDir);
+
+impl SocketFolder {
+    /// A new one below `within`, the host's private runtime directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error that stopped it being made.
+    pub fn new(within: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        tempfile::Builder::new()
+            .prefix("t-")
+            .rand_bytes(6)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(within)
+            .map(Self)
+    }
+
+    /// Where the socket is made in it.
+    #[must_use]
+    pub fn socket(&self) -> PathBuf {
+        self.0.path().join("s")
+    }
+}
+
 /// Pass bytes between this process's standard streams and the host's socket
 /// until the host closes it, and return the status to exit with.
 #[must_use]

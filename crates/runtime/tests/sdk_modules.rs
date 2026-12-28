@@ -66,8 +66,8 @@ fn calls_of(
 // ("Names"): a method takes its tool's argument names, so code and the model
 // write the same call; the one rename is `history.read`'s `from`, a Python
 // keyword, written `start`; `memory.expire` takes the note `memory.note`'s
-// `expire` names; a join's children and remote tasks are its positional
-// arguments and its `remote_tasks`; an MCP tool's and a task update's arguments
+// `expire` names; a join's children, remote tasks and programs' tasks are its
+// positional arguments, its `remote_tasks` and its `programs`; an MCP tool's and a task update's arguments
 // are their keyword arguments, checked by the host against the tool's schema.
 #[test]
 fn each_methods_parameters_are_its_tools_argument_names() {
@@ -76,15 +76,27 @@ fn each_methods_parameters_are_its_tools_argument_names() {
     tools.extend(ToolCatalog::memory_descriptors());
     tools.push(ToolCatalog::note_descriptor());
     tools.extend(oath_runtime::history_tools::descriptors());
-    tools.extend(ToolCatalog::agent_descriptors_for(true));
-    tools.push(ToolCatalog::message_descriptor_for(true));
+    let others = oath_runtime::tools::OtherWorkers {
+        remote: true,
+        programs: true,
+    };
+    tools.extend(ToolCatalog::agent_descriptors_for(others));
+    tools.push(ToolCatalog::message_descriptor_for(others));
     tools.extend(oath_runtime::extensions::descriptors(
         &oath_core::harness::HarnessPolicy::BUILTIN.tools,
     ));
     tools.extend(ToolCatalog::descriptors());
     let properties = |tool: &str| -> Vec<String> {
-        if tool == "agents.delegate_remote" {
-            let schema = ToolCatalog::remote_input_schema(&["reviewer".to_owned()]);
+        let schema = match tool {
+            "agents.delegate_remote" => {
+                Some(ToolCatalog::remote_input_schema(&["reviewer".to_owned()]))
+            }
+            "agents.delegate_program" => Some(ToolCatalog::program_input_schema(&[
+                "antigravity".to_owned()
+            ])),
+            _ => None,
+        };
+        if let Some(schema) = schema {
             return schema["properties"]
                 .as_object()
                 .unwrap()
@@ -137,7 +149,8 @@ fn each_methods_parameters_are_its_tools_argument_names() {
             "history.read" => (properties("history.read"), json!({"start": "from"}), false),
             "agents.join" => (
                 properties("agents.join"),
-                json!({"agents": "agent_ids", "remote_tasks": "remote_task_ids"}),
+                json!({"agents": "agent_ids", "remote_tasks": "remote_task_ids",
+                       "programs": "program_task_ids"}),
                 false,
             ),
             _ => match row.target {
@@ -153,7 +166,7 @@ fn each_methods_parameters_are_its_tools_argument_names() {
     // Adds `integrations.read_resource`.
     assert_eq!(
         expected.len(),
-        28,
+        29,
         "the six modules' rows, and oath.proc's run and start"
     );
     let expected = serde_json::to_string(&serde_json::to_string(&expected).unwrap()).unwrap();

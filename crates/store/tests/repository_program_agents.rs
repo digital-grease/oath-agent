@@ -18,7 +18,7 @@ use oath_core::event::{
     AgentResultRecorded, CapabilityGrantIssued, DomainEvent, ExtensionEnabled, ExtensionInstalled,
     InstallCause, NewEvent, OperationStarted, ProcessStarted, ProgramConversationOpened,
     ProgramMessageReceived, ProgramMessageSent, ProgramTaskCreated, ProgramTaskEnded,
-    ProgramTaskPaused, ProgramTaskStarted, StreamRef, WorkspaceCreated,
+    ProgramTaskExtended, ProgramTaskPaused, ProgramTaskStarted, StreamRef, WorkspaceCreated,
 };
 use oath_core::extension::{
     Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus,
@@ -27,8 +27,8 @@ use oath_core::ids::{AgentId, ProcessId, ProgramTaskId, WorkspaceId};
 use oath_core::memory::UnitInterval;
 use oath_core::process::{CommandLine, Process, ProcessLifecycleClass, ProcessStatus};
 use oath_core::program_agent::{
-    ProgramAgent, ProgramAgentConfig, ProgramKind, ProgramPause, ProgramPauseReason, ProgramReport,
-    ProgramTask, ProgramTaskEnding, TaskInput,
+    ProgramAgent, ProgramAgentConfig, ProgramGoesOn, ProgramKind, ProgramLimits, ProgramPause,
+    ProgramPauseReason, ProgramReport, ProgramTask, ProgramTaskEnding, TaskInput,
 };
 use oath_core::sandbox::{
     NetworkPolicy, ResourceLimits, Sandbox, SandboxBackendKind, SandboxSpec, SandboxStatus,
@@ -69,6 +69,7 @@ fn config() -> ProgramAgentConfig {
         network: Vec::new(),
         commands: true,
         max_running: 2,
+        keep_days: 30,
         wall_time_minutes: 30,
         pay_past_plan: false,
         credits: None,
@@ -197,6 +198,7 @@ fn given_as(
         process_id: None,
         runs: 0,
         worked_ms: 0,
+        limits: oath_core::program_agent::ProgramLimits::default(),
         program_version: None,
         conversation_id: None,
         pause: None,
@@ -360,13 +362,11 @@ fn start(
             workspace_id,
             process_id,
             run: 1,
-            program_version: Some("1.6.4".into()),
         }),
         vec![StateMutation::StartProgramTask {
             program_task_id: given.id,
             workspace_id,
             process_id,
-            program_version: Some("1.6.4".into()),
         }],
     )?;
     Ok(process_id)
@@ -408,12 +408,14 @@ fn open(h: &Harness, given: &ProgramTask, conversation: &str) -> Result<(), Stor
             conversation_id: conversation.into(),
             model: None,
             effort: Some("high".into()),
+            program_version: Some("1.6.4".into()),
         }),
         vec![StateMutation::OpenProgramConversation {
             program_task_id: given.id,
             conversation_id: conversation.into(),
             model: None,
             effort: Some("high".into()),
+            program_version: Some("1.6.4".into()),
         }],
     )
 }
@@ -424,10 +426,21 @@ fn pause(
     reason: ProgramPauseReason,
     worked_ms: u64,
 ) -> Result<ProgramPause, StoreError> {
+    pause_until(h, given, reason, worked_ms, None)
+}
+
+fn pause_until(
+    h: &Harness,
+    given: &ProgramTask,
+    reason: ProgramPauseReason,
+    worked_ms: u64,
+    until: Option<oath_core::Timestamp>,
+) -> Result<ProgramPause, StoreError> {
     let pause = ProgramPause {
         reason,
         at: h.now(),
-        until: None,
+        until,
+        goes_on: None,
     };
     commit(
         h,
@@ -454,6 +467,7 @@ fn report() -> ProgramReport {
         cached_tokens: Some(4_096),
         output_tokens: Some(51),
         plan_permille: Some(4),
+        credits: None,
         refused_actions: 1,
     }
 }
@@ -501,7 +515,12 @@ fn a_programs_task_starts_once_and_changes_no_more_once_ended() {
         .unwrap();
     assert!(running.is_running());
     assert_eq!(running.workspace_id, Some(workspace_id));
-    assert_eq!(running.program_version.as_deref(), Some("1.6.4"));
+    assert_eq!(running.program_version, None, "it has not said one yet");
+    drop(reader);
+    open(&h, &task, "conversation-1").unwrap();
+    let reader = h.db.reader().unwrap();
+    let opened = program_task::get(&reader, task.id).unwrap().unwrap();
+    assert_eq!(opened.program_version.as_deref(), Some("1.6.4"));
     drop(reader);
 
     end(&h, &task, ProgramTaskEnding::Finished, Some(report())).unwrap();
@@ -707,6 +726,8 @@ fn a_program_asks_and_is_answered_as_a_message_between_it_and_its_delegator() {
             task_id: task.task_id,
             r#type: question.r#type,
             body: question.body.clone(),
+            in_reply_to: question.in_reply_to,
+            from_host: false,
         }),
         vec![StateMutation::InsertAgentMessage(Box::new(
             question.clone(),
@@ -1096,4 +1117,72 @@ fn deleting_a_session_removes_its_programs_tasks_and_says_which_had_started() {
             .unwrap()
             .is_some()
     );
+}
+
+fn extend(
+    h: &Harness,
+    given: &ProgramTask,
+    limits: ProgramLimits,
+    model: Option<&str>,
+    goes_on: Option<ProgramGoesOn>,
+) -> Result<(), StoreError> {
+    let model = model.map(str::to_owned);
+    commit(
+        h,
+        StreamRef::task(given.task_id),
+        DomainEvent::ProgramTaskExtended(ProgramTaskExtended {
+            program_task_id: given.id,
+            limits,
+            model: model.clone(),
+            effort: None,
+            goes_on,
+        }),
+        vec![StateMutation::ExtendProgramTask {
+            program_task_id: given.id,
+            limits,
+            model,
+            effort: None,
+            goes_on,
+        }],
+    )
+}
+
+// What a paused task goes on with is recorded before it is taken up, and it is
+// left to go on by itself only where its pause says when it ends.
+#[test]
+fn a_task_goes_on_by_itself_only_from_a_pause_that_says_when() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let program = installed(&h, "antigravity");
+    let task = given(&h, b, &program);
+    let more = ProgramLimits {
+        wall_time_ms: 7_200_000,
+        ..task.limits
+    };
+    assert!(
+        extend(&h, &task, more, None, Some(ProgramGoesOn::WhenItReturns)).is_err(),
+        "it is not paused"
+    );
+    start(&h, b, &task, view(&h)).unwrap();
+    open(&h, &task, "c1").unwrap();
+    pause(&h, &task, ProgramPauseReason::OutOfTime, 1_000).unwrap();
+    assert!(
+        extend(&h, &task, more, None, Some(ProgramGoesOn::WhenItReturns)).is_err(),
+        "its pause says no end"
+    );
+    extend(&h, &task, more, Some("another"), Some(ProgramGoesOn::Now)).unwrap();
+    let until = h.now();
+    pause_until(&h, &task, ProgramPauseReason::PlanSpent, 1_000, Some(until)).unwrap();
+    extend(&h, &task, more, None, Some(ProgramGoesOn::WhenItReturns)).unwrap();
+    let now = program_task::get(&h.db.reader().unwrap(), task.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(now.limits, more);
+    assert_eq!(now.model.as_deref(), Some("another"));
+    assert_eq!(
+        now.pause.map(|p| (p.until, p.goes_on)),
+        Some((Some(until), Some(ProgramGoesOn::WhenItReturns)))
+    );
+    end(&h, &task, ProgramTaskEnding::Cancelled, None).unwrap();
+    assert!(extend(&h, &task, more, None, None).is_err(), "it ended");
 }

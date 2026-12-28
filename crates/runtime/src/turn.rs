@@ -137,6 +137,8 @@ pub struct TurnOutcome {
     pub waiting_on_agents: Vec<oath_core::ids::AgentId>,
     /// The remote tasks it waits for, when it stopped to join them.
     pub waiting_on_remote: Vec<oath_core::ids::RemoteTaskId>,
+    /// The tasks given to agent programs it waits for, in the same way.
+    pub waiting_on_programs: Vec<oath_core::ids::ProgramTaskId>,
     /// Whether it waits on its session's pause, at a point where it would
     /// have started a model call: a person's `session.resume` continues it.
     /// False unless [`TurnOutcome::outcome`] is [`LoopOutcome::Waiting`].
@@ -1083,7 +1085,7 @@ impl TurnRunner<'_> {
                         message_id: progress.awaiting,
                         agent_ids: waiting_on_agents.clone(),
                         remote_task_ids: waited.remote.clone(),
-                        program_task_ids: Vec::new(),
+                        program_task_ids: waited.programs.clone(),
                         turn_id,
                         approval_ids: waiting_on.clone(),
                     }),
@@ -1199,6 +1201,11 @@ impl TurnRunner<'_> {
             },
             waiting_on_remote: if outcome == LoopOutcome::Waiting {
                 waited.remote
+            } else {
+                Vec::new()
+            },
+            waiting_on_programs: if outcome == LoopOutcome::Waiting {
+                waited.programs
             } else {
                 Vec::new()
             },
@@ -1566,8 +1573,11 @@ impl TurnRunner<'_> {
         .is_some_and(|session| session.status == oath_core::session::SessionStatus::Paused))
     }
 
-    /// The caller's children still running and the remote tasks it still
-    /// follows: what the host's own join at a turn's end waits for.
+    /// The caller's children still running, the remote tasks it still follows
+    /// and the agent programs at work for it, and the programs whose results it
+    /// has not read: what the host's own join at a turn's end waits for and
+    /// shows. A child runs only while its parent waits, so its result is read;
+    /// a program works beside it and may end unseen.
     fn running_children(
         &self,
         handle: &SessionHandle,
@@ -1576,7 +1586,7 @@ impl TurnRunner<'_> {
             return Ok(None);
         };
         let running = host
-            .join_targets(handle.agent_id, &[], &[])
+            .join_targets(handle.agent_id, &[], &[], &[])
             .map_err(|e| StopReason::Failed(e.to_string()))?;
         Ok((!running.is_empty()).then_some(running))
     }
@@ -2145,6 +2155,7 @@ impl TurnRunner<'_> {
                     .map(|request| crate::agents::JoinTargets {
                         agents: request.agent_ids,
                         remote: request.remote_task_ids,
+                        programs: request.program_task_ids,
                     })
                     .unwrap_or_default();
                 progress.held_joins.push((operation_id, targets));
@@ -2731,7 +2742,7 @@ impl TurnRunner<'_> {
             .with_tools(if progress.count_limits.reached.is_some() {
                 Vec::new()
             } else {
-                self.offered_tools(handle.agent_id, progress.task.id)
+                self.offered_tools(handle.session_id, handle.agent_id, progress.task.id)
             })
             // With the cloud denied, the call connects only on this host's
             // network, wherever its deployment's name resolves now.
@@ -3802,6 +3813,7 @@ impl TurnRunner<'_> {
         let join = crate::agents::JoinRequest {
             agent_ids: running.agents,
             remote_task_ids: running.remote,
+            program_task_ids: running.programs,
             at_turn_end: false,
         };
         let call = oath_inference::contract::ToolCall {
@@ -4161,7 +4173,7 @@ impl TurnRunner<'_> {
         // A send to a remote agent counts against the turn's external-call
         // budget once it is authorized, before it starts; one past the limit is
         // refused, and the turn stops.
-        if prepared.sends_to_remote_agent()
+        if prepared.sends_to_another_agent()
             && let Err(exhausted) = budget.charge_external_call()
         {
             let refused = ToolCatalog::failed(
@@ -4350,6 +4362,7 @@ impl TurnRunner<'_> {
     /// where the host runs Python.
     fn offered_tools(
         &self,
+        session: oath_core::ids::SessionId,
         agent: oath_core::ids::AgentId,
         task: oath_core::ids::TaskId,
     ) -> Vec<oath_inference::contract::ToolDescriptor> {
@@ -4383,14 +4396,16 @@ impl TurnRunner<'_> {
         }
         // A root with remote agents to delegate to is offered the delegation,
         // and joins and answers its remote tasks.
-        let remote = self.catalog.remote_descriptor();
+        // So is one whose person set up agent programs.
+        let others = self.catalog.other_workers(session);
         if self.catalog.offers_messages() {
-            tools.push(ToolCatalog::message_descriptor_for(remote.is_some()));
+            tools.push(ToolCatalog::message_descriptor_for(others));
         }
         if self.catalog.offers_agents() {
-            tools.extend(ToolCatalog::agent_descriptors_for(remote.is_some()));
+            tools.extend(ToolCatalog::agent_descriptors_for(others));
         }
-        tools.extend(remote);
+        tools.extend(self.catalog.remote_descriptor());
+        tools.extend(self.catalog.program_descriptor());
         // A session's root may ask its person, since its turn waits durably
         // for the answer; a child asks its parent.
         if !self.catalog.is_childs() {
@@ -5931,7 +5946,7 @@ impl TurnRunner<'_> {
     /// to prefer away from is not a failure.
     fn routing_role(&self, handle: &SessionHandle, task: &Task) -> RuntimeResult<RoutingRole> {
         use oath_core::agent::EpistemicRole;
-        use oath_store::repository::{agent as agent_repo, catalog, changeset as changeset_repo};
+        use oath_store::repository::agent as agent_repo;
         let reader = self.writer.database().reader()?;
         let Some(profile) = agent_repo::get_agent(&reader, handle.agent_id)?
             .map(|agent| agent_repo::get_profile(&reader, agent.profile_id))
@@ -5951,26 +5966,11 @@ impl TurnRunner<'_> {
         if !verifying.prefers_another_family {
             return Ok(verifying);
         }
-        let Some(changeset) = task
-            .context_spec
-            .changesets()
-            .next()
-            .map(|id| changeset_repo::get(&reader, id))
-            .transpose()?
-            .flatten()
-        else {
-            return Ok(verifying);
-        };
-        let implementer = agent_repo::list_for_session(&reader, handle.session_id)?
-            .into_iter()
-            .find(|agent| agent.workspace_id == Some(changeset.source_workspace_id));
-        let family = match implementer {
-            Some(implementer) => catalog::leases_of_agent(&reader, implementer.id)?
-                .last()
-                .map(|lease| catalog::get_model(&reader, lease.model_id))
-                .transpose()?
-                .flatten()
-                .map(|model| model.family),
+        drop(reader);
+        let family = match task.context_spec.changesets().next() {
+            Some(changeset) => {
+                crate::program_tasks::maker_family(self.writer.database(), changeset)?
+            }
             None => None,
         };
         Ok(RoutingRole {

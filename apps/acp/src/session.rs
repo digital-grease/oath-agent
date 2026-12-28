@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use oath_core::ids::{
-    AgentId, ApprovalRequestId, ArtifactId, ExtensionId, InvocationId, OperationId, SessionId,
-    TurnId,
+    AgentId, ApprovalRequestId, ArtifactId, ExtensionId, InvocationId, OperationId, ProgramTaskId,
+    SessionId, TurnId,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
@@ -118,7 +118,15 @@ pub(crate) struct Session {
     /// sent again whole with each update, since an update's content replaces
     /// what was shown; let go when the call ends.
     displays: HashMap<OperationId, Displayed>,
+    /// The agent programs at work for this session, each a tool call of its own
+    /// that shows the last of what it did and said, sent again whole with each
+    /// update as a display's is; let go when its task ends.
+    programs: HashMap<ProgramTaskId, VecDeque<String>>,
 }
+
+/// The most of a program's latest lines its tool call shows. **Provisional**: a
+/// screen or two; the session's history holds them all.
+const PROGRAM_LINES: usize = 60;
 
 /// A tool call's displays, as shown so far.
 #[derive(Debug, Default)]
@@ -578,7 +586,79 @@ impl Session {
             endings: VecDeque::new(),
             ended: VecDeque::new(),
             displays: HashMap::new(),
+            programs: HashMap::new(),
         }
+    }
+
+    /// The agent programs at work or paused, each with its program's name, which
+    /// `/tell` names.
+    pub(crate) fn programs(&self) -> impl Iterator<Item = ProgramTaskId> + '_ {
+        self.programs.keys().copied()
+    }
+
+    /// What an agent program did, shown in a tool call of its own under its
+    /// name, begun with the first of it this client is shown.
+    fn program(&mut self, frame: &EventFrame, show: bool) -> Vec<Effect> {
+        let field = |name: &str| frame.data.get(name).and_then(Value::as_str);
+        let Some(task) = field("program_task_id").and_then(|id| id.parse::<ProgramTaskId>().ok())
+        else {
+            return Vec::new();
+        };
+        let name = field("program").unwrap_or("an agent program");
+        let ended = frame.event == PublicEvent::ProgramTaskEnded;
+        let mut effects = Vec::new();
+        if !self.programs.contains_key(&task) {
+            self.programs.insert(task, VecDeque::new());
+            if show {
+                effects.push(Effect::Update(SessionUpdate::ToolCall(ToolCall {
+                    tool_call_id: task.to_string(),
+                    title: field("objective").map_or_else(
+                        || oath_protocol::program_words::label(name, &task),
+                        |objective| {
+                            format!(
+                                "{}: {}",
+                                oath_protocol::program_words::label(name, &task),
+                                oath_core::text::reveal(objective)
+                            )
+                        },
+                    ),
+                    kind: ToolKind::Other,
+                    status: ToolCallStatus::InProgress,
+                    locations: Vec::new(),
+                    raw_input: None,
+                })));
+            }
+        }
+        let said = oath_protocol::program_words::words(frame, "/tell");
+        let Some(lines) = self.programs.get_mut(&task) else {
+            return effects;
+        };
+        if let Some(said) = &said {
+            lines.push_back(said.trim_start().to_owned());
+            while lines.len() > PROGRAM_LINES {
+                lines.pop_front();
+            }
+        }
+        if show && (said.is_some() || ended) {
+            let whole: Vec<&str> = lines.iter().map(String::as_str).collect();
+            effects.push(Effect::Update(SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate {
+                    tool_call_id: task.to_string(),
+                    status: ended.then(|| {
+                        if field("state") == Some("FINISHED") {
+                            ToolCallStatus::Completed
+                        } else {
+                            ToolCallStatus::Failed
+                        }
+                    }),
+                    content: Some(vec![ToolCallContent::text(whole.join("\n"))]),
+                },
+            )));
+        }
+        if ended {
+            self.programs.remove(&task);
+        }
+        effects
     }
 
     /// The editor's session working in `host` from now on: nothing held of
@@ -886,6 +966,9 @@ impl Session {
         let live = self.replay.is_none();
         let from_root = self.is_root(frame.agent_id);
         let mut effects = Vec::new();
+        if frame.event.as_str().starts_with("program_task.") {
+            return self.program(frame, show);
+        }
         match &frame.event {
             PublicEvent::SessionCaughtUp => {
                 if let Some(mut replay) = self.replay.take()
@@ -1191,7 +1274,12 @@ impl Session {
                     if show && self.calls.insert(body.operation_id) {
                         effects.push(Effect::Update(SessionUpdate::ToolCall(ToolCall {
                             tool_call_id: body.operation_id.to_string(),
-                            title: described.title,
+                            // A call of a program's is under its name.
+                            title: format!(
+                                "{}{}",
+                                oath_protocol::program_words::whose(frame),
+                                described.title
+                            ),
                             kind: described.kind,
                             status: ToolCallStatus::Pending,
                             locations: described.locations,

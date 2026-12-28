@@ -137,6 +137,7 @@ pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("agents", "restart", "agents.restart"),
     SdkMethod::tool("agents", "message", "agents.message"),
     SdkMethod::tool("agents", "delegate_remote", "agents.delegate_remote"),
+    SdkMethod::tool("agents", "delegate_program", crate::program_tasks::TOOL),
     SdkMethod::tool("integrations", "search_tools", "integrations.search_tools"),
     SdkMethod::tool("integrations", "use", "integrations.use"),
     SdkMethod::tool("integrations", "activate_skill", "skills.activate"),
@@ -405,12 +406,16 @@ pub fn result_authority(
             EvidenceAuthority::ExternalAgentAssertion
         }
         "agents.join" if failure.is_none() => {
-            // A remote task's result, or a message one sent that ended the
-            // join early.
+            // A remote task's result or an agent program's, or a message one
+            // sent that ended the join early.
             let remote = ["results", "messages"].iter().any(|part| {
                 value
                     .and_then(|value| value[*part].as_array())
-                    .is_some_and(|items| items.iter().any(names_remote_task))
+                    .is_some_and(|items| {
+                        items.iter().any(|item| {
+                            names_remote_task(item) || !item["program_task_id"].is_null()
+                        })
+                    })
             });
             if remote {
                 EvidenceAuthority::ExternalAgentAssertion

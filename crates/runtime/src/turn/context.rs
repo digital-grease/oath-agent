@@ -764,7 +764,7 @@ impl TurnRunner<'_> {
             state: Some(state),
             fragments,
             tool_requirements: self
-                .offered_tools(handle.agent_id, task.id)
+                .offered_tools(handle.session_id, handle.agent_id, task.id)
                 .into_iter()
                 .map(|tool| tool.name)
                 .collect(),

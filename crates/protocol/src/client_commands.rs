@@ -397,6 +397,27 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":publish changeset_018f2c1e-0000-7000-8000-00004f2a1c9b",
     },
     ClientCommand {
+        name: ":programs",
+        aliases: &[],
+        arguments: "",
+        help: "list the tasks the session gave agent programs, and what each is at",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: Offered::No("the editor shows each as its own tool call"),
+        example: ":programs",
+    },
+    ClientCommand {
+        name: ":tell",
+        aliases: &[],
+        arguments: "[<program's task>] <words>",
+        help: "tell an agent program at work something, or answer what it asked; the only one \
+               at work, where none is named",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":tell 4f2a1c9b leave the tests alone",
+    },
+    ClientCommand {
         name: ":prompts",
         aliases: &[],
         arguments: "",

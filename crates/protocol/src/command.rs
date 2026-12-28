@@ -149,6 +149,17 @@ pub enum Method {
     #[serde(rename = "agent.cancel")]
     AgentCancel,
 
+    /// Tell an agent program at work on a task something: the person's act.
+    #[serde(rename = "program_task.tell")]
+    ProgramTaskTell,
+    /// Have a program's task go on, with whatever more it needs: the person's
+    /// act.
+    #[serde(rename = "program_task.resume")]
+    ProgramTaskResume,
+    /// End a program's task, what it changed so far kept: the person's act.
+    #[serde(rename = "program_task.cancel")]
+    ProgramTaskCancel,
+
     /// Read a change set, its files and its verdicts.
     #[serde(rename = "changeset.inspect")]
     ChangesetInspect,
@@ -341,6 +352,9 @@ impl Method {
             Self::TaskInspect => "task.inspect",
             Self::AgentInspect => "agent.inspect",
             Self::AgentCancel => "agent.cancel",
+            Self::ProgramTaskTell => "program_task.tell",
+            Self::ProgramTaskResume => "program_task.resume",
+            Self::ProgramTaskCancel => "program_task.cancel",
             Self::ChangesetInspect => "changeset.inspect",
             Self::ChangesetPublish => "changeset.publish",
             Self::ChangesetReject => "changeset.reject",
@@ -410,6 +424,9 @@ impl Method {
             Self::TaskInspect,
             Self::AgentInspect,
             Self::AgentCancel,
+            Self::ProgramTaskTell,
+            Self::ProgramTaskResume,
+            Self::ProgramTaskCancel,
             Self::ChangesetInspect,
             Self::ChangesetPublish,
             Self::ChangesetReject,
@@ -478,6 +495,9 @@ impl Method {
                 | Self::TaskInspect
                 | Self::AgentInspect
                 | Self::AgentCancel
+                | Self::ProgramTaskTell
+                | Self::ProgramTaskResume
+                | Self::ProgramTaskCancel
                 | Self::ChangesetInspect
                 | Self::ChangesetPublish
                 | Self::ChangesetReject
@@ -1145,6 +1165,76 @@ pub struct AgentCancelResult {
     pub status: Option<AgentResultState>,
 }
 
+/// Parameters for [`Method::ProgramTaskTell`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramTaskTellParams {
+    /// The program's task.
+    pub program_task_id: oath_core::ids::ProgramTaskId,
+    /// What to tell it: the answer to what it asked, where it asked something,
+    /// or anything else to work from.
+    pub words: String,
+}
+
+/// What a program's task goes on with ([`Method::ProgramTaskResume`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramGoingOn {
+    /// How much longer it may work, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_time_ms: Option<u64>,
+    /// How many more tokens it may use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_tokens: Option<u64>,
+    /// How much more of its plan's window, in percent of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_plan_percent: Option<u32>,
+    /// How much more past its plan, in its credits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_credits: Option<u32>,
+    /// Another model, by its own name for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Another effort, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Whether it goes on by itself when its plan returns, rather than now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub when_plan_returns: bool,
+    /// What it is told as it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub say: Option<String>,
+}
+
+/// Parameters for [`Method::ProgramTaskResume`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramTaskResumeParams {
+    /// The program's task.
+    pub program_task_id: oath_core::ids::ProgramTaskId,
+    /// What it goes on with.
+    #[serde(default)]
+    pub with: ProgramGoingOn,
+}
+
+/// Result of [`Method::ProgramTaskTell`] and [`Method::ProgramTaskResume`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramTaskReachedResult {
+    /// Whether it has it.
+    pub reached: crate::dto::ProgramReached,
+}
+
+/// Parameters for [`Method::ProgramTaskCancel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramTaskCancelParams {
+    /// The program's task.
+    pub program_task_id: oath_core::ids::ProgramTaskId,
+}
+
+/// Result of [`Method::ProgramTaskCancel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramTaskCancelResult {
+    /// How it ended: cancelled, or, where it had ended by then, so.
+    pub status: AgentResultState,
+}
+
 /// Parameters for [`Method::ChangesetInspect`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChangesetInspectParams {
@@ -1163,8 +1253,12 @@ pub struct ChangesetInspectResult {
     pub changeset_id: oath_core::ids::ChangeSetId,
     /// Where it is.
     pub status: crate::dto::ChangesetState,
-    /// The child that made it.
+    /// The child that made it, or, for an agent program's, the agent that gave
+    /// it the task.
     pub made_by: Option<AgentId>,
+    /// The program's task it was made for, where a program made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_task_id: Option<oath_core::ids::ProgramTaskId>,
     /// The view it was made in.
     pub source_workspace_id: oath_core::ids::WorkspaceId,
     /// The workspace it would be published into.
@@ -1890,6 +1984,9 @@ pub struct ProgramAgentEntry {
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_share: Option<u32>,
+    /// How many days an ended task's files and conversation are kept to be gone
+    /// on from.
+    pub keep_days: u32,
 }
 
 /// What a remote agent's card declared, as the host read it.
@@ -2865,6 +2962,15 @@ pub enum Request {
     /// See [`AgentCancelParams`].
     #[serde(rename = "agent.cancel")]
     AgentCancel(AgentCancelParams),
+    /// See [`ProgramTaskTellParams`].
+    #[serde(rename = "program_task.tell")]
+    ProgramTaskTell(ProgramTaskTellParams),
+    /// See [`ProgramTaskResumeParams`].
+    #[serde(rename = "program_task.resume")]
+    ProgramTaskResume(ProgramTaskResumeParams),
+    /// See [`ProgramTaskCancelParams`].
+    #[serde(rename = "program_task.cancel")]
+    ProgramTaskCancel(ProgramTaskCancelParams),
     /// See [`ChangesetInspectParams`].
     #[serde(rename = "changeset.inspect")]
     ChangesetInspect(ChangesetInspectParams),
@@ -3014,6 +3120,9 @@ impl Request {
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
             Self::AgentCancel(_) => Method::AgentCancel,
+            Self::ProgramTaskTell(_) => Method::ProgramTaskTell,
+            Self::ProgramTaskResume(_) => Method::ProgramTaskResume,
+            Self::ProgramTaskCancel(_) => Method::ProgramTaskCancel,
             Self::ChangesetInspect(_) => Method::ChangesetInspect,
             Self::ChangesetPublish(_) => Method::ChangesetPublish,
             Self::ChangesetReject(_) => Method::ChangesetReject,
@@ -3201,6 +3310,15 @@ pub enum Response {
     /// See [`AgentCancelResult`].
     #[serde(rename = "agent.cancel")]
     AgentCancel(AgentCancelResult),
+    /// See [`ProgramTaskReachedResult`].
+    #[serde(rename = "program_task.tell")]
+    ProgramTaskTell(ProgramTaskReachedResult),
+    /// See [`ProgramTaskReachedResult`].
+    #[serde(rename = "program_task.resume")]
+    ProgramTaskResume(ProgramTaskReachedResult),
+    /// See [`ProgramTaskCancelResult`].
+    #[serde(rename = "program_task.cancel")]
+    ProgramTaskCancel(ProgramTaskCancelResult),
     /// See [`ChangesetInspectResult`].
     #[serde(rename = "changeset.inspect")]
     ChangesetInspect(Box<ChangesetInspectResult>),
@@ -3350,6 +3468,9 @@ impl Response {
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
             Self::AgentCancel(_) => Method::AgentCancel,
+            Self::ProgramTaskTell(_) => Method::ProgramTaskTell,
+            Self::ProgramTaskResume(_) => Method::ProgramTaskResume,
+            Self::ProgramTaskCancel(_) => Method::ProgramTaskCancel,
             Self::ChangesetInspect(_) => Method::ChangesetInspect,
             Self::ChangesetPublish(_) => Method::ChangesetPublish,
             Self::ChangesetReject => Method::ChangesetReject,
@@ -3548,6 +3669,20 @@ mod tests {
             Request::AgentCancel(AgentCancelParams {
                 session_id: SessionId::generate(),
                 agent_id: AgentId::generate(),
+            }),
+            Request::ProgramTaskTell(ProgramTaskTellParams {
+                program_task_id: oath_core::ids::ProgramTaskId::generate(),
+                words: "green".into(),
+            }),
+            Request::ProgramTaskResume(ProgramTaskResumeParams {
+                program_task_id: oath_core::ids::ProgramTaskId::generate(),
+                with: ProgramGoingOn {
+                    more_time_ms: Some(600_000),
+                    ..ProgramGoingOn::default()
+                },
+            }),
+            Request::ProgramTaskCancel(ProgramTaskCancelParams {
+                program_task_id: oath_core::ids::ProgramTaskId::generate(),
             }),
             Request::ArtifactGet(ArtifactGetParams {
                 artifact_id: ArtifactId::generate(),

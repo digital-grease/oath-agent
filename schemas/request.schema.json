@@ -327,6 +327,57 @@
       ]
     },
     {
+      "description": "See [`ProgramTaskTellParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "program_task.tell"
+        },
+        "params": {
+          "$ref": "#/$defs/ProgramTaskTellParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`ProgramTaskResumeParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "program_task.resume"
+        },
+        "params": {
+          "$ref": "#/$defs/ProgramTaskResumeParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`ProgramTaskCancelParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "program_task.cancel"
+        },
+        "params": {
+          "$ref": "#/$defs/ProgramTaskCancelParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`ChangesetInspectParams`].",
       "type": "object",
       "properties": {
@@ -1698,6 +1749,127 @@
       "required": [
         "session_id",
         "agent_id"
+      ]
+    },
+    "ProgramTaskTellParams": {
+      "description": "Parameters for [`Method::ProgramTaskTell`].",
+      "type": "object",
+      "properties": {
+        "program_task_id": {
+          "description": "The program's task.",
+          "$ref": "#/$defs/ProgramTaskId"
+        },
+        "words": {
+          "description": "What to tell it: the answer to what it asked, where it asked something,\nor anything else to work from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "program_task_id",
+        "words"
+      ]
+    },
+    "ProgramTaskId": {
+      "description": "Opaque durable identifier of the form `program_task_<uuid>`.",
+      "type": "string",
+      "pattern": "^program_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ProgramTaskResumeParams": {
+      "description": "Parameters for [`Method::ProgramTaskResume`].",
+      "type": "object",
+      "properties": {
+        "program_task_id": {
+          "description": "The program's task.",
+          "$ref": "#/$defs/ProgramTaskId"
+        },
+        "with": {
+          "description": "What it goes on with.",
+          "$ref": "#/$defs/ProgramGoingOn",
+          "default": {}
+        }
+      },
+      "required": [
+        "program_task_id"
+      ]
+    },
+    "ProgramGoingOn": {
+      "description": "What a program's task goes on with ([`Method::ProgramTaskResume`]).",
+      "type": "object",
+      "properties": {
+        "more_time_ms": {
+          "description": "How much longer it may work, in milliseconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "more_tokens": {
+          "description": "How many more tokens it may use.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "more_plan_percent": {
+          "description": "How much more of its plan's window, in percent of it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "more_credits": {
+          "description": "How much more past its plan, in its credits.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "model": {
+          "description": "Another model, by its own name for it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "description": "Another effort, likewise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "when_plan_returns": {
+          "description": "Whether it goes on by itself when its plan returns, rather than now.",
+          "type": "boolean"
+        },
+        "say": {
+          "description": "What it is told as it goes on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ProgramTaskCancelParams": {
+      "description": "Parameters for [`Method::ProgramTaskCancel`].",
+      "type": "object",
+      "properties": {
+        "program_task_id": {
+          "description": "The program's task.",
+          "$ref": "#/$defs/ProgramTaskId"
+        }
+      },
+      "required": [
+        "program_task_id"
       ]
     },
     "ChangesetInspectParams": {

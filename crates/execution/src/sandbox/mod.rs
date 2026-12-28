@@ -1309,6 +1309,13 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
     /// Which mechanism this is.
     fn kind(&self) -> SandboxBackendKind;
 
+    /// The bubblewrap it launches with, which a worker's shared network is made
+    /// with too; `None` for a mechanism that has none, whose processes share
+    /// nothing.
+    fn launcher(&self) -> Option<&Path> {
+        None
+    }
+
     /// Whether this host can enforce a sandbox at all.
     ///
     /// # Errors

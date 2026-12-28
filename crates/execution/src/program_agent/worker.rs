@@ -90,9 +90,21 @@ server `oath`: `run` for one that ends, `start` for one that stays, such as a se
 later commands reach on localhost. A command that needs a site names it in `sites`, and the person \
 is asked. The folder .agents is hidden from your file tools: read or change it with `run`.";
 
+/// How it looks beyond the project, which it cannot by itself.
+const LOOKING: &str = "What this host has kept is there to read with other tools of `oath`: what \
+was found out before in `memory_search`, this session's own history and files. You cannot search \
+the web until the person says so, which you ask for with `ask_to_search`; to read one page, `run` a \
+command that fetches it and name its site.";
+
 /// The same, where it may not.
 const NO_COMMANDS: &str = "You cannot run commands here. Say at the end what should be run to check \
 your work.";
+
+/// What it is told of commands where it has a shell of its own.
+const OWN_COMMANDS: &str = "Run commands with the tools of the MCP server `oath` where you can: \
+`run` for one that ends, `start` for one that stays, such as a server, which your later commands \
+reach on localhost. A command that needs a site names it in `sites`, and the person is asked; your \
+own shell reaches no site but your service's.";
 
 /// How it ends.
 const ENDING: &str = "When the task is done, give your result with the `report` tool of the server \
@@ -138,6 +150,19 @@ fn plain_name(name: &str) -> bool {
 fn quoted(text: &str) -> String {
     // JSON's strings are YAML's.
     serde_json::Value::from(text.split_whitespace().collect::<Vec<_>>().join(" ")).to_string()
+}
+
+/// What a program this host writes no agent file for is told before its first
+/// task, of what it is here and what it has.
+#[must_use]
+pub fn briefing(role: EpistemicRole, commands: bool) -> String {
+    let opening = if role == EpistemicRole::Implementer {
+        OPENING
+    } else {
+        OPENING_READING
+    };
+    let commands = if commands { OWN_COMMANDS } else { NO_COMMANDS };
+    [opening, commands, LOOKING, ENDING].join("\n\n")
 }
 
 impl Worker<'_> {
@@ -201,7 +226,7 @@ impl Worker<'_> {
             OPENING_READING
         };
         let commands = if self.commands { COMMANDS } else { NO_COMMANDS };
-        let body = [opening, ASKING, commands, ENDING].join("\n\n");
+        let body = [opening, ASKING, commands, LOOKING, ENDING].join("\n\n");
         let helping = [
             opening,
             commands,

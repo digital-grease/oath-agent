@@ -8,9 +8,9 @@
 --
 -- `program_tasks` holds each task one is given, recorded before anything
 -- starts, with the local task carrying its contract and the operation that
--- delegated it. The view it works in is made for it, and shared only with the
--- tasks that `continues` it one after another, in the same conversation. Its
--- process arrives with its start, and a later one each time it is taken up
+-- delegated it. The view it works in is made for it and recorded with it, and
+-- shared only with the tasks that `continues` it one after another, in the same
+-- conversation. Its process arrives with its start, and a later one each time it is taken up
 -- again: `runs` counts them and `worked_ms` adds up how long it worked. A task
 -- whose program stopped with something to take up is paused, `pause` saying
 -- why, and neither running nor ended. `ending` is present exactly when
@@ -27,6 +27,10 @@
 --     and a remote task, an assertion as a remote task's is.
 --   * `agent_messages`, a program's task at one end in place of a child, as a
 --     remote task may be.
+--
+-- A verdict on a change set names the program's task that gave it, where a
+-- program was the verifier: its checks ran in the name of the agent that
+-- delegated it, which `verifier_agent_id` then is.
 --
 -- Numbered 0052, the next after 0051. No event payload's schema version moves:
 -- the new events and members are additive.
@@ -149,6 +153,9 @@ CREATE TABLE program_tasks (
     process_id             TEXT UNIQUE REFERENCES processes(id),
     runs                   INTEGER NOT NULL DEFAULT 0 CHECK (runs >= 0),
     worked_ms              INTEGER NOT NULL DEFAULT 0 CHECK (worked_ms >= 0),
+    -- What it may use, its time among it, as last set.
+    limits                 TEXT NOT NULL CHECK (json_valid(limits)
+                                       AND json_type(limits) = 'object'),
     program_version        TEXT CHECK (program_version IS NULL
                                        OR length(CAST(program_version AS BLOB)) BETWEEN 1 AND 256),
     conversation_id        TEXT CHECK (conversation_id IS NULL
@@ -156,6 +163,10 @@ CREATE TABLE program_tasks (
     pause                  TEXT,
     paused_at              TEXT,
     paused_until           TEXT,
+    -- How it goes on, once someone said that it does: being taken up, or by
+    -- itself then.
+    goes_on                TEXT CHECK (goes_on IS NULL
+                                       OR goes_on IN ('NOW', 'WHEN_IT_RETURNS')),
     -- What the program said of its own run, read back through the typed
     -- record; a measurement of nothing.
     report                 TEXT CHECK (report IS NULL
@@ -182,11 +193,14 @@ CREATE TABLE program_tasks (
     -- Only one that started and has a conversation to take up is paused, and a
     -- pause says since when.
     CHECK (pause IS NULL OR pause IN
-               ('QUESTION', 'HOST_STOPPED', 'PLAN_SPENT', 'OUT_OF_TIME', 'BUDGET_SPENT')),
+               ('QUESTION', 'HOST_STOPPED', 'PLAN_SPENT', 'OUT_OF_TIME', 'BUDGET_SPENT',
+                'SESSION_PAUSED')),
     CHECK (pause IS NULL OR (process_id IS NOT NULL AND conversation_id IS NOT NULL)),
     CHECK ((pause IS NULL) = (paused_at IS NULL)),
     CHECK (pause IS NULL OR ended_at IS NULL),
     CHECK (paused_until IS NULL OR pause IS NOT NULL),
+    CHECK (goes_on IS NULL OR pause IS NOT NULL),
+    CHECK (goes_on IS NOT 'WHEN_IT_RETURNS' OR paused_until IS NOT NULL),
     -- A task goes on from another, never from itself, and a verifier from none.
     CHECK (continues IS NULL OR (continues != id AND role != 'VERIFIER'))
 ) STRICT;
@@ -278,3 +292,6 @@ CREATE INDEX agent_messages_recipient_idx ON agent_messages(to_agent_id, read_at
 CREATE INDEX agent_messages_reply_idx ON agent_messages(in_reply_to);
 CREATE INDEX agent_messages_remote_idx ON agent_messages(remote_task_id, created_at);
 CREATE INDEX agent_messages_program_idx ON agent_messages(program_task_id, created_at);
+
+ALTER TABLE changeset_verifications
+    ADD COLUMN program_task_id TEXT REFERENCES program_tasks(id);

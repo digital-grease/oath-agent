@@ -261,6 +261,20 @@ fn rule(
     }
 }
 
+/// What a daemon starting at `started` does with a turn that waits for an agent
+/// program its host's stop left paused: the same rule, for `stops` in a row, a
+/// host last alive at `alive`, and a turn that began before the store was
+/// restored or not.
+#[must_use]
+pub(crate) fn of_programs(
+    stops: u32,
+    alive: Option<Timestamp>,
+    started: Timestamp,
+    restored: bool,
+) -> Continuation {
+    rule(stops, alive, started, restored)
+}
+
 /// The hold a session's task is under now, if a daemon held it and nothing
 /// has moved it: the latest `task.continuation.held` on the session's stream,
 /// while the session is active and its root's latest turn is still the one the
@@ -292,9 +306,29 @@ pub fn held_now(
             turn.agent_id
                 .is_none_or(|agent| agent == turn.root_agent_id)
         });
-    Ok(latest_root
-        .filter(|turn| turn.id == held.turn_id && turn.status == TurnStatus::Failed)
-        .map(|_| held))
+    // One that waits for an agent program is held while that program is still
+    // where its host's stop left it.
+    let programs_wait = || -> RuntimeResult<bool> {
+        Ok(
+            oath_store::repository::program_task::for_session(&reader, session_id)?
+                .iter()
+                .any(|task| {
+                    task.ended_at.is_none()
+                        && task.pause.is_some_and(|pause| {
+                            pause.reason
+                                == oath_core::program_agent::ProgramPauseReason::HostStopped
+                        })
+                }),
+        )
+    };
+    Ok(match latest_root {
+        Some(turn) if turn.id == held.turn_id => match turn.status {
+            TurnStatus::Failed => Some(held),
+            TurnStatus::Waiting if programs_wait()? => Some(held),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// The latest `task.continuation.held` on `session_id`'s stream.

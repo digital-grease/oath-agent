@@ -1011,12 +1011,23 @@ pub(crate) fn turn_of_store(
         ..Ended::default()
     };
     for envelope in &read {
-        let (Some(event), Some(data)) = (
+        let (Some(event), Some(mut data)) = (
             oath_protocol::public_name(&envelope.payload),
             oath_protocol::event_envelope_body(envelope),
         ) else {
             continue;
         };
+        if let Some(task) = envelope.task_id
+            && let Ok(Some(whose)) = oath_runtime::inspect::program_of(db, task)
+        {
+            oath_protocol::join_program(
+                &envelope.payload,
+                &mut data,
+                whose.program_task_id,
+                &whose.program,
+                &whose.objective,
+            );
+        }
         let frame = EventFrame {
             protocol: oath_protocol::ProtocolVersion::CURRENT.major,
             cursor: Some(EventCursor::from_global_seq(envelope.global_seq)),

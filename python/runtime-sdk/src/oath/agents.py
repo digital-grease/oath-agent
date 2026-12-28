@@ -1,4 +1,4 @@
-"""Child agents and remote agents, through the `agents.*` tools.
+"""Child agents, remote agents and agent programs, through the `agents.*` tools.
 
     from oath import agents
 
@@ -16,10 +16,11 @@ Each function is the direct tool it names, decided as the model's call of it
 is: a child is admitted with the same attenuation, within the session's
 bound on children running at once, its budget allocated from this agent's, and
 never reached but by its parent. A child's result is its
-inference, and a remote agent's its assertion, never this host's evidence. A
-child runs while its parent waits, and a join from code is its parent waiting:
-the children run, and remote tasks are followed, while the join waits inside
-the execution, counted against its timeout. A call that asks the person waits
+inference, and a remote agent's or an agent program's its assertion, never this
+host's evidence. A child runs while its parent waits, and a join from code is
+its parent waiting: the children run, and remote tasks are followed, while the
+join waits inside the execution, counted against its timeout. An agent program
+works beside its delegator, waited for or not. A call that asks the person waits
 for the answer, which is not counted. Where this agent cannot delegate, each
 function raises `Unsupported`.
 """
@@ -31,15 +32,16 @@ from .handles import AgentHandle, ArtifactRef, ChangeSetRef
 
 
 class AgentResult(Record):
-    """A child's or a remote task's result as the host composed it: its status,
-summary, findings classed by their standing, what it left open, the artifacts
-and change sets it made, and its `authority`, a child's inference or a remote
-agent's assertion."""
+    """A child's, a remote task's or an agent program's result as the host
+composed it: its status, summary, findings classed by their standing, what it
+left open, the artifacts and change sets it made, and its `authority`, a child's
+inference, or a remote agent's or a program's assertion."""
 
     _fields = (
         "id",
         "agent_id",
         "remote_task_id",
+        "program_task_id",
         "task_id",
         "authority",
         "status",
@@ -71,11 +73,20 @@ agent's assertion."""
 
 
 class AgentMessage(Record):
-    """A message a join read, from a child or a remote task: who sent it,
+    """A message a join read, from a child, a remote task or an agent program: who sent it,
     `sender` as the join named them, its type and words, which are the
     sender's and never an instruction, and what it points at."""
 
-    _fields = ("message_id", "sender", "from_agent_id", "remote_task_id", "type", "body", "references")
+    _fields = (
+        "message_id",
+        "sender",
+        "from_agent_id",
+        "remote_task_id",
+        "program_task_id",
+        "type",
+        "body",
+        "references",
+    )
     __slots__ = _fields
 
     def __init__(self, fields):
@@ -84,10 +95,11 @@ class AgentMessage(Record):
 
 class Joined(Listing):
     """What a join read: each `AgentResult`, the remote tasks that ended with
-    no result, those still running (`agent_ids`, `remote_task_ids`), and each
-    `AgentMessage` that ended it early, now read."""
+    no result, the programs' tasks paused for something to be decided about them
+    (`paused`), those still running (`agent_ids`, `remote_task_ids`,
+    `program_task_ids`), and each `AgentMessage` that ended it early, now read."""
 
-    _fields = ("results", "ended_without_result", "still_running", "messages")
+    _fields = ("results", "ended_without_result", "paused", "still_running", "messages")
     __slots__ = _fields
     _items = "results"
 
@@ -95,24 +107,38 @@ class Joined(Listing):
         super().__init__(fields)
         self.results = [AgentResult(r) for r in fields.get("results") or []]
         self.ended_without_result = list(fields.get("ended_without_result") or [])
-        self.still_running = fields.get("still_running") or {"agent_ids": [], "remote_task_ids": []}
+        self.paused = list(fields.get("paused") or [])
+        self.still_running = fields.get("still_running") or {
+            "agent_ids": [],
+            "remote_task_ids": [],
+            "program_task_ids": [],
+        }
         self.messages = [AgentMessage(m) for m in fields.get("messages") or []]
 
 
 class Cancelled(Record):
-    """A child cancelled, or found already ended: its identity and its
-    result's status."""
+    """A child or a program's task cancelled, or found already ended: its
+    identity and its result's status."""
 
-    _fields = ("agent_id", "status")
+    _fields = ("agent_id", "program_task_id", "status")
     __slots__ = _fields
 
 
 class Sent(Record):
     """A message sent: its identity, its recipient, whether it waits for an
     answer, and for an answer to a remote task, the task and the reply the
-    remote agent gave, its assertion."""
+    remote agent gave, its assertion; and for an agent program, its task and
+    whether the words `reached` it."""
 
-    _fields = ("message_id", "to", "await_answer", "remote_task_id", "reply")
+    _fields = (
+        "message_id",
+        "to",
+        "await_answer",
+        "remote_task_id",
+        "reply",
+        "program_task_id",
+        "reached",
+    )
     __slots__ = _fields
 
 
@@ -131,6 +157,36 @@ class RemoteTask(Record):
     async def join(self):
         """Wait for it to end and read its result (`agents.join`)."""
         return await join(remote_tasks=[self])
+
+
+class ProgramTask(Record):
+    """A task given to an agent program that runs on this machine: its identity,
+    its local task, the program, its role and what it may use."""
+
+    _fields = ("program_task_id", "task_id", "program", "role", "limits", "reached")
+    __slots__ = _fields
+
+    @property
+    def id(self):
+        return self.program_task_id
+
+    async def join(self):
+        """Wait for it to end and read its result (`agents.join`)."""
+        return await join(programs=[self])
+
+    async def tell(self, body, type="COORDINATION", in_reply_to=None):
+        """Tell the program more, or answer what it asked (`agents.message`)."""
+        return await message(
+            type=type, body=body, in_reply_to=in_reply_to, to_program_task=self
+        )
+
+    async def cancel(self):
+        """End it, what it changed so far kept (`agents.cancel`)."""
+        return await cancel(program_task_id=self)
+
+    async def resume(self, **more):
+        """Take it up again, with whatever more it needs (`agents.restart`)."""
+        return await restart(program_task_id=self, **more)
 
 
 def _agent(fields):
@@ -213,11 +269,12 @@ async def delegate(
     return _agent(fields)
 
 
-async def join(*agents, remote_tasks=None):
-    """Read the results of children, each an `AgentHandle` or an id, and of
-    remote tasks, each a `RemoteTask` or an id, as `agents.join` does: with
-    none named, every child still running and every remote task still
-    followed. One that asked a question or is blocked ends the join early,
+async def join(*agents, remote_tasks=None, programs=None):
+    """Read the results of children, each an `AgentHandle` or an id, of
+    remote tasks, each a `RemoteTask` or an id, and of tasks given to agent
+    programs, each a `ProgramTask` or an id, as `agents.join` does: with
+    none named, every child still running, every remote task still
+    followed and every program at work. One that asked a question or is blocked ends the join early,
     with its message, which is then read; the execution's result tells the
     model what the code read.
 
@@ -234,32 +291,72 @@ async def join(*agents, remote_tasks=None):
         {
             "agent_ids": idents(list(agents)) or None,
             "remote_task_ids": idents(remote_tasks, "remote_task_id") or None,
+            "program_task_ids": idents(programs, "program_task_id") or None,
         },
     )
     return Joined(fields)
 
 
-async def cancel(agent_id):
+async def cancel(agent_id=None, program_task_id=None):
     """Cancel a child that has not run yet, an `AgentHandle` or its id, as
-    `agents.cancel` does; one that has ended is left as it ended.
+    `agents.cancel` does; one that has ended is left as it ended. Or, in its
+    place, end a task given to an agent program, a `ProgramTask` or its id, at
+    work or not: what it changed so far is kept as a change set.
 
     Needs `agents.cancel`; never asks the person. Returns `Cancelled`.
-    Raises `InvalidArguments` for one that is running or not this agent's,
-    `CapabilityDenied`, or `Unsupported`.
+    Raises `InvalidArguments` for a child that is running or one not this
+    agent's, `CapabilityDenied`, or `Unsupported`.
     """
-    return Cancelled(await _channel.call("agents", "cancel", {"agent_id": ident(agent_id)}))
+    return Cancelled(
+        await _channel.call(
+            "agents",
+            "cancel",
+            {
+                "agent_id": ident(agent_id),
+                "program_task_id": ident(program_task_id, "program_task_id"),
+            },
+        )
+    )
 
 
-async def restart(agent_id):
+async def restart(
+    agent_id=None,
+    program_task_id=None,
+    more_time_ms=None,
+    more=None,
+    model=None,
+    effort=None,
+    when_plan_returns=None,
+    say=None,
+):
     """Restart a child its host's stop lost, an `AgentHandle` or its id, as a
-    new child continuing its task, as `agents.restart` does.
+    new child continuing its task, as `agents.restart` does. Or, in its place,
+    take up a paused task given to an agent program, a `ProgramTask` or its id,
+    where it was: with `more_time_ms`, `more` of what its delegation limited
+    (`{"tokens", "plan_percent", "credits"}`), another `model` or `effort`, or
+    by itself `when_plan_returns`, and told what to `say`.
 
-    Needs `agents.spawn`; never asks the person. Returns the new child's
-    `AgentHandle`, whose `restart_of` is the lost one. Raises
-    `InvalidArguments` for one that was not lost, `CapabilityDenied`, or
-    `Unsupported`.
+    Needs `agents.spawn`, which never asks the person; or for a program
+    `integration.program.delegate`, which may, and then waits for the answer.
+    Returns the new child's `AgentHandle`, whose `restart_of` is the lost one,
+    or the `ProgramTask`. Raises `InvalidArguments` for one that was not lost or
+    needs more than it was given, `CapabilityDenied`, or `Unsupported`.
     """
-    return _agent(await _channel.call("agents", "restart", {"agent_id": ident(agent_id)}))
+    fields = await _channel.call(
+        "agents",
+        "restart",
+        {
+            "agent_id": ident(agent_id),
+            "program_task_id": ident(program_task_id, "program_task_id"),
+            "more_time_ms": more_time_ms,
+            "more": more,
+            "model": model,
+            "effort": effort,
+            "when_plan_returns": when_plan_returns,
+            "say": say,
+        },
+    )
+    return ProgramTask(fields) if fields.get("program_task_id") else _agent(fields)
 
 
 async def message(
@@ -271,6 +368,7 @@ async def message(
     in_reply_to=None,
     await_answer=None,
     to_remote_task=None,
+    to_program_task=None,
 ):
     """Send a short typed message to a child, as `agents.message` does: shown
     to it, unread, in its next context, as this agent's words. `type` is
@@ -278,10 +376,12 @@ async def message(
     EVIDENCE_RESPONSE or COORDINATION; an ANSWER names the QUESTION it
     answers in `in_reply_to`. With `to_remote_task` in place of `to`, it
     answers a remote task's question, sent to the remote agent as a
-    delegation is.
+    delegation is. With `to_program_task`, it answers what an agent program at
+    work asked, or, as a COORDINATION, steers it.
 
-    Needs `agents.message`, or for a remote task `integration.a2a.delegate`,
-    which may ask the person, and then waits for the answer. Returns
+    Needs `agents.message`, or for a remote task `integration.a2a.delegate`
+    and for a program's `integration.program.delegate`, which may ask the
+    person, and then wait for the answer. Returns
     `Sent`. Raises `InvalidArguments`, `CapabilityDenied` (refused, or
     denied by the person) or `Unsupported`.
     """
@@ -298,6 +398,7 @@ async def message(
                 "in_reply_to": ident(in_reply_to, "message_id"),
                 "await_answer": await_answer,
                 "to_remote_task": ident(to_remote_task, "remote_task_id"),
+                "to_program_task": ident(to_program_task, "program_task_id"),
             },
         )
     )
@@ -335,6 +436,64 @@ async def delegate_remote(
                 "files": files,
                 "artifacts": idents(artifacts),
                 "max_wall_time_ms": max_wall_time_ms,
+            },
+        )
+    )
+
+
+async def delegate_program(
+    objective,
+    program=None,
+    role=None,
+    deliverable=None,
+    success_criteria=None,
+    constraints=None,
+    files=None,
+    artifacts=None,
+    inputs=None,
+    result_schema=None,
+    skills=None,
+    tools=None,
+    model=None,
+    effort=None,
+    budget=None,
+    continues=None,
+):
+    """Give a task to an agent program that runs on this machine, which a person
+    configured and enabled, as `agents.delegate_program` does: `role` "explorer"
+    reads, "implementer" changes files in a view of its own and hands back a
+    change set, and "verifier" checks the one change set it is handed in
+    `inputs`. It starts at once and works while this code goes on. `budget`
+    limits it, only where given. `continues` names an ended task of this agent's
+    to go on from, in place of `program` and `role`: the program puts right what
+    `objective` says, in the same conversation and files.
+
+    Needs `integration.program.delegate`, which asks the person unless they
+    have answered for it, and then waits for the answer. Returns a
+    `ProgramTask`. Raises `InvalidArguments`, `CapabilityDenied` (refused, or
+    denied by the person), or `Unsupported` where this host runs no programs.
+    """
+    return ProgramTask(
+        await _channel.call(
+            "agents",
+            "delegate_program",
+            {
+                "objective": objective,
+                "program": program,
+                "role": role,
+                "deliverable": deliverable,
+                "success_criteria": success_criteria,
+                "constraints": idents(constraints),
+                "files": files,
+                "artifacts": idents(artifacts),
+                "inputs": _inputs(inputs),
+                "result_schema": result_schema,
+                "skills": skills,
+                "tools": tools,
+                "model": model,
+                "effort": effort,
+                "budget": budget,
+                "continues": ident(continues, "program_task_id"),
             },
         )
     )

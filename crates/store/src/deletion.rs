@@ -145,7 +145,8 @@ pub enum Running<'a> {
 
 /// Why `session_id` may not be deleted now, if it may not, as asked before
 /// the host ends what the session holds ([`Running::BeforeEnding`]): its
-/// kernel's process and those in `ended_first` are no refusal.
+/// kernel's process, an agent program's and what it runs, and those in
+/// `ended_first` are no refusal.
 ///
 /// # Errors
 ///
@@ -204,7 +205,9 @@ fn refusal_counting(
             match running {
                 Running::AfterEnding => "",
                 Running::BeforeEnding { .. } => {
-                    "AND id NOT IN (SELECT process_id FROM python_kernels WHERE session_id = ?1)"
+                    "AND id NOT IN (SELECT process_id FROM python_kernels WHERE session_id = ?1)
+                     AND (task_id IS NULL OR task_id NOT IN
+                          (SELECT task_id FROM program_tasks WHERE session_id = ?1))"
                 }
             }
         ),
@@ -231,10 +234,12 @@ fn refusal_counting(
     }
     let in_flight = strings(
         connection,
-        "SELECT o.id FROM operations o
+        &format!(
+            "SELECT o.id FROM operations o
          WHERE o.status IN ('REQUESTED', 'AUTHORIZED', 'STARTED')
            AND (o.task_id IN (SELECT id FROM tasks WHERE session_id = ?1)
                 OR o.agent_id IN (SELECT id FROM agents WHERE session_id = ?1))
+           {}
          UNION
          SELECT j.operation_id FROM publish_journals j
          WHERE j.status = 'OPEN'
@@ -253,6 +258,14 @@ fn refusal_counting(
                 OR r.target_restore_id IN (
                     SELECT t.id FROM restore_journals t WHERE t.fork_session_id = ?1))
          ORDER BY 1",
+            match running {
+                Running::AfterEnding => "",
+                Running::BeforeEnding { .. } => {
+                    "AND (o.task_id IS NULL OR o.task_id NOT IN
+                          (SELECT task_id FROM program_tasks WHERE session_id = ?1))"
+                }
+            }
+        ),
         &session,
     )?;
     if !in_flight.is_empty() {

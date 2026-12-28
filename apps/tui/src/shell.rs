@@ -315,6 +315,8 @@ impl Shell {
         // and how many `session.caught_up` frames are of an attach made only to
         // read the session, not shown.
         let mut questions = crate::questions::Questions::default();
+        // The tasks agent programs have, by name, which `:tell` names.
+        let mut programs = Programs::default();
         let mut verbose = false;
         let mut quiet_caught_up = 0u32;
         // Whether the replay of this run's attach is over, so a frame is
@@ -323,6 +325,7 @@ impl Shell {
         let mut live = false;
         if let Response::SessionAttach(result) = attached {
             questions.from_snapshot(&result.snapshot);
+            programs.from_snapshot(&result.snapshot);
             folder.clone_from(&result.snapshot.session.workspace);
             root_agent = result
                 .snapshot
@@ -411,6 +414,7 @@ impl Shell {
                         }
                         if mine {
                             questions.frame(&frame);
+                            programs.frame(&frame);
                         }
                         // The end of the replay of an attach made only to
                         // read the session: nothing was replayed.
@@ -596,6 +600,7 @@ impl Shell {
                                     outcome.recap_from = None;
                                     folder.clone_from(&result.snapshot.session.workspace);
                                     questions.from_snapshot(&result.snapshot);
+                                    programs.from_snapshot(&result.snapshot);
                                     waiting_sign_in = result
                                         .snapshot
                                         .pending_sign_ins
@@ -747,6 +752,31 @@ impl Shell {
                                         });
                                     }
                                 }
+                                continue;
+                            }
+                            Some(":tell") => {
+                                match programs.told(rest) {
+                                    Err(why) => renderer.line(&format!("({why})")),
+                                    Ok((task, words)) => {
+                                        let client = Arc::clone(&self.client);
+                                        let said = said_tx.clone();
+                                        tokio::spawn(async move {
+                                            let lines = tell(&client, task, words).await;
+                                            let _ = said.send(lines).await;
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                            Some(":programs") => {
+                                // Read as `:status` is.
+                                quiet_caught_up += 1;
+                                let client = Arc::clone(&self.client);
+                                let shown = overlay_tx.clone();
+                                tokio::spawn(async move {
+                                    let lines = program_tasks(&client, session_id).await;
+                                    let _ = shown.send(("programs".to_owned(), lines)).await;
+                                });
                                 continue;
                             }
                             Some(name @ (":status" | ":usage")) => {
@@ -1729,6 +1759,118 @@ async fn resume(client: &Client, session_id: SessionId) -> Vec<String> {
         Ok(Response::SessionResume) => Vec::new(),
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("(not resumed: {})", said_by_host(&error))],
+    }
+}
+
+/// The tasks the session gave agent programs that have not ended, as the shell
+/// follows them: each by its identity and its program's name.
+#[derive(Debug, Default)]
+struct Programs(Vec<(oath_core::ids::ProgramTaskId, String)>);
+
+impl Programs {
+    fn from_snapshot(&mut self, snapshot: &oath_protocol::dto::SessionSnapshot) {
+        self.0 = snapshot
+            .program_tasks
+            .iter()
+            .filter(|task| task.ended_at.is_none())
+            .map(|task| (task.program_task_id, task.program.clone()))
+            .collect();
+    }
+
+    fn frame(&mut self, frame: &EventFrame) {
+        let field = |name: &str| frame.data.get(name).and_then(serde_json::Value::as_str);
+        let Some(task) = field("program_task_id").and_then(|id| id.parse().ok()) else {
+            return;
+        };
+        match frame.event.as_str() {
+            "program_task.created" if !self.0.iter().any(|(id, _)| *id == task) => {
+                self.0
+                    .push((task, field("program").unwrap_or("a program").to_owned()));
+            }
+            "program_task.ended" => self.0.retain(|(id, _)| *id != task),
+            _ => {}
+        }
+    }
+
+    /// Read `:tell [<program's task>] <words>`: which task, the only one where
+    /// none is named, and what to tell it.
+    fn told(&self, rest: &str) -> Result<(oath_core::ids::ProgramTaskId, String), String> {
+        let (first, after) = rest
+            .split_once(char::is_whitespace)
+            .map_or((rest, ""), |(first, after)| (first, after.trim()));
+        let (task, words) = match (
+            oath_protocol::program_words::named(&self.0, first),
+            &self.0[..],
+        ) {
+            (Some(task), _) => (task, after),
+            (None, []) => {
+                return Err("no agent program of this session is at work or paused".to_owned());
+            }
+            (None, [(only, _)]) => (*only, rest),
+            (None, several) => {
+                let named: Vec<String> = several
+                    .iter()
+                    .map(|(task, program)| oath_protocol::program_words::label(program, task))
+                    .collect();
+                return Err(format!(
+                    "say which, by the end of its name: {}; `:tell <which> <words>`",
+                    named.join(", ")
+                ));
+            }
+        };
+        if words.trim().is_empty() {
+            return Err("say something to it: `:tell [<program's task>] <words>`".to_owned());
+        }
+        Ok((task, words.trim().to_owned()))
+    }
+}
+
+/// Tell a program something, as the person.
+async fn tell(
+    client: &Client,
+    program_task_id: oath_core::ids::ProgramTaskId,
+    words: String,
+) -> Vec<String> {
+    match client
+        .call(Request::ProgramTaskTell(
+            oath_protocol::command::ProgramTaskTellParams {
+                program_task_id,
+                words,
+            },
+        ))
+        .await
+    {
+        Ok(Response::ProgramTaskTell(told)) => {
+            vec![format!(
+                "({})",
+                oath_protocol::program_words::reached(told.reached)
+            )]
+        }
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not told: {})", said_by_host(&error))],
+    }
+}
+
+/// `:programs`: each task the session gave an agent program, and what it is at.
+async fn program_tasks(client: &Client, session_id: SessionId) -> Vec<String> {
+    match client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+    {
+        Ok(Response::SessionAttach(result)) if result.snapshot.program_tasks.is_empty() => {
+            vec!["no agent program of this session is at work, paused or unread".to_owned()]
+        }
+        Ok(Response::SessionAttach(result)) => result
+            .snapshot
+            .program_tasks
+            .iter()
+            .flat_map(|task| oath_protocol::program_words::lines(task, crate::render::TELL))
+            .collect(),
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("({})", said_by_host(&error))],
     }
 }
 

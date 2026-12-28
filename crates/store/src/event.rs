@@ -304,8 +304,6 @@ pub enum StateMutation {
         workspace_id: oath_core::ids::WorkspaceId,
         /// Its process.
         process_id: oath_core::ids::ProcessId,
-        /// The version it said it was, if it said one.
-        program_version: Option<String>,
     },
     /// Record that a program's conversation opened. Commits with
     /// `program_task.conversation.opened`.
@@ -318,6 +316,22 @@ pub enum StateMutation {
         model: Option<String>,
         /// The effort it says it uses, if it says one.
         effort: Option<String>,
+        /// The version it said it was, if it said one.
+        program_version: Option<String>,
+    },
+    /// Set what a program's task goes on with. Commits with
+    /// `program_task.extended`.
+    ExtendProgramTask {
+        /// The program's task.
+        program_task_id: oath_core::ids::ProgramTaskId,
+        /// What it may use, in all.
+        limits: oath_core::program_agent::ProgramLimits,
+        /// The model it goes on with, where another was named.
+        model: Option<String>,
+        /// The effort, likewise.
+        effort: Option<String>,
+        /// How it goes on, where it is paused.
+        goes_on: Option<oath_core::program_agent::ProgramGoesOn>,
     },
     /// Record that a program's task was paused. Commits with
     /// `program_task.paused`.
@@ -1994,26 +2008,34 @@ fn apply_mutation(
             program_task_id,
             workspace_id,
             process_id,
-            program_version,
-        } => program_task::start(
-            tx,
-            *program_task_id,
-            *workspace_id,
-            *process_id,
-            program_version.as_deref(),
-            now,
-        )?,
+        } => program_task::start(tx, *program_task_id, *workspace_id, *process_id, now)?,
         StateMutation::OpenProgramConversation {
             program_task_id,
             conversation_id,
             model,
             effort,
+            program_version,
         } => program_task::open_conversation(
             tx,
             *program_task_id,
             conversation_id,
             model.as_deref(),
             effort.as_deref(),
+            program_version.as_deref(),
+        )?,
+        StateMutation::ExtendProgramTask {
+            program_task_id,
+            limits,
+            model,
+            effort,
+            goes_on,
+        } => program_task::extend(
+            tx,
+            *program_task_id,
+            *limits,
+            model.as_deref(),
+            effort.as_deref(),
+            *goes_on,
         )?,
         StateMutation::PauseProgramTask {
             program_task_id,
@@ -2368,7 +2390,7 @@ pub trait EventStore: std::fmt::Debug + Send + Sync {
 /// rows" no longer describes. Bounding it needs a tail-ordered query this API
 /// cannot express today: `EventQuery::limit` orders by ascending `global_seq`,
 /// so it returns the first N rather than the last.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SqliteEventStore {
     db: Arc<Database>,
     upcasters: Arc<UpcasterRegistry>,

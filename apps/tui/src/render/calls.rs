@@ -51,7 +51,11 @@ pub fn call_summary(frame: &EventFrame) -> Option<String> {
         .and_then(|a| a.get("text"))
         .and_then(Value::as_str)
         .and_then(|text| serde_json::from_str(text).ok());
-    Some(summary(tool, arguments.as_ref(), changed_file(frame)))
+    Some(format!(
+        "{}{}",
+        oath_protocol::program_words::whose(frame),
+        summary(tool, arguments.as_ref(), changed_file(frame))
+    ))
 }
 
 /// `text` revealed, on one line, at most `most` characters, cut with an
