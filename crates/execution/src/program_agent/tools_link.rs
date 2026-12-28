@@ -35,6 +35,7 @@ pub const SOCKET_TARGET: &str = "/run/oath/tools.sock";
 pub struct ToolsLink {
     executable: HostExecutable,
     arguments: Vec<OsString>,
+    browser: Vec<OsString>,
 }
 
 impl ToolsLink {
@@ -43,15 +44,26 @@ impl ToolsLink {
     /// ([`HostExecutable::own`]).
     #[must_use]
     pub fn installed(executable: impl Into<HostExecutable>) -> Self {
-        Self::new(executable, vec![SUBCOMMAND.into()])
+        Self::new(
+            executable,
+            vec![SUBCOMMAND.into()],
+            vec![super::browser::SUBCOMMAND.into()],
+        )
     }
 
-    /// `executable`, given `arguments`.
+    /// `executable`, given `arguments` to reach the tools, and `browser` and a
+    /// page's address to ask for it in its person's browser
+    /// ([`super::browser`]).
     #[must_use]
-    pub fn new(executable: impl Into<HostExecutable>, arguments: Vec<OsString>) -> Self {
+    pub fn new(
+        executable: impl Into<HostExecutable>,
+        arguments: Vec<OsString>,
+        browser: Vec<OsString>,
+    ) -> Self {
         Self {
             executable: executable.into(),
             arguments,
+            browser,
         }
     }
 
@@ -64,14 +76,24 @@ impl ToolsLink {
     /// What the program is told to start, in its sandbox.
     #[must_use]
     pub fn command(&self) -> Vec<String> {
-        std::iter::once(TARGET.to_owned())
-            .chain(
-                self.arguments
-                    .iter()
-                    .map(|argument| argument.to_string_lossy().into_owned()),
-            )
-            .collect()
+        in_the_sandbox(&self.arguments)
     }
+
+    /// What it opens a page with there, given the page's address.
+    #[must_use]
+    pub fn browser(&self) -> Vec<String> {
+        in_the_sandbox(&self.browser)
+    }
+}
+
+fn in_the_sandbox(arguments: &[OsString]) -> Vec<String> {
+    std::iter::once(TARGET.to_owned())
+        .chain(
+            arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned()),
+        )
+        .collect()
 }
 
 /// The host's tools for one task, as its program's sandbox is given them.
@@ -84,9 +106,7 @@ pub struct ToolsBinding {
     pub link: ToolsLink,
 }
 
-/// The folder a run's socket is in, private and short in name, since a
-/// socket's whole path is held to about a hundred bytes; removed when this is
-/// let go.
+/// The folder a run's socket is in, private; removed when this is let go.
 #[derive(Debug)]
 pub struct SocketFolder(tempfile::TempDir);
 
@@ -110,6 +130,19 @@ impl SocketFolder {
     #[must_use]
     pub fn socket(&self) -> PathBuf {
         self.0.path().join("s")
+    }
+
+    /// Listen at it. A socket is made by a name of about a hundred bytes at
+    /// most, and a runtime directory's may be longer, so it is made by the
+    /// folder's own descriptor; its sandbox is shown it at a short name.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error that stopped it.
+    pub fn listen(&self) -> std::io::Result<tokio::net::UnixListener> {
+        use std::os::fd::AsRawFd as _;
+        let folder = std::fs::File::open(self.0.path())?;
+        tokio::net::UnixListener::bind(format!("/proc/self/fd/{}/s", folder.as_raw_fd()))
     }
 }
 
@@ -142,7 +175,7 @@ pub fn run() -> i32 {
 }
 
 /// Copy until `from` ends, each piece passed on as it comes.
-fn pass(from: &mut impl Read, to: &mut impl Write) -> std::io::Result<()> {
+pub(super) fn pass(from: &mut impl Read, to: &mut impl Write) -> std::io::Result<()> {
     let mut piece = vec![0u8; 64 * 1024];
     loop {
         let read = match from.read(&mut piece) {

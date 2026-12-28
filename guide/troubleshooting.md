@@ -22,6 +22,7 @@ says what each holds.
 oath status                  # the daemon, its log, its kernels, and what changed since it started
 oath doctor                  # the machine and the store, each finding with what it stops and its fix
 oath doctor --deployments    # also ask each deployment's provider for its model list
+oath doctor --agents         # also start each agent program and ask if it is signed in
 oath config validate         # every configuration file, the line and key of anything wrong
 oath daemon log              # the end of the daemon's log; --follow to watch it
 ```
@@ -47,6 +48,7 @@ every folder's path a short digest, the home `~`, and no credential.
 | `credential_source_missing` | a deployment with no key: the file its identity token is read from, or the program that prints it, is not there | put it there, or name where it is in `credentials.toml`; then `oath model probe <deployment>` |
 | `socket_path_too_long` | no daemon can start | set a shorter `XDG_RUNTIME_DIR`, or name a socket with `--socket` |
 | `deployment_unreachable` | a deployment whose provider did not list its model, with `--deployments` | `oath model probe <deployment>`; `oath model discover <deployment>` |
+| `program_agent_unready` | giving an agent program a task: it is not installed where its file says, lacks something of the system, or nobody is signed in to it | what the finding names: install it, `oath agents sign-in <name>`, or its file |
 | `executable_replaced` | nothing yet: the oath on disk is not the one the daemon runs | `oath daemon restart` |
 | `configuration_changed` | nothing yet: a file changed since the daemon started | `oath daemon restart`, after `oath config validate` |
 | `build_cache_size` | nothing: how much the build cache holds | `oath sandbox cache clear` |

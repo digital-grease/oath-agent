@@ -53,7 +53,7 @@
 //! keep_days = 30                      # how long an ended task may be gone on from
 //! wall_time_minutes = 30              # how long one may work
 //! pay_past_plan = false               # may it go on past its plan's quota
-//! # credits = 100                     # the most one task may then spend
+//! # past_plan_tokens = 500000         # the most tokens one task may then use
 //! # plan_share = 25                   # the most of a quota window, in percent
 //! own_rules = true                    # its person's own rules and skills
 //! description = "Small, well-tested fixes"
@@ -135,7 +135,7 @@ pub const KNOWN: &[&str] = &[
     "keep_days",
     "wall_time_minutes",
     "pay_past_plan",
-    "credits",
+    "past_plan_tokens",
     "plan_share",
     "own_rules",
     "own_files",
@@ -145,7 +145,7 @@ pub const KNOWN: &[&str] = &[
 ];
 
 /// The keys an agent program's configuration has, beside every integration's.
-const PROGRAM_KEYS: &[&str] = &[
+pub const PROGRAM_KEYS: &[&str] = &[
     "schema_version",
     "protocol",
     "description",
@@ -161,7 +161,7 @@ const PROGRAM_KEYS: &[&str] = &[
     "keep_days",
     "wall_time_minutes",
     "pay_past_plan",
-    "credits",
+    "past_plan_tokens",
     "plan_share",
     "own_rules",
     "own_files",
@@ -181,7 +181,7 @@ const PROGRAM_ONLY: &[&str] = &[
     "keep_days",
     "wall_time_minutes",
     "pay_past_plan",
-    "credits",
+    "past_plan_tokens",
     "plan_share",
     "own_rules",
     "own_files",
@@ -457,7 +457,7 @@ fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
             ProgramAgentConfig::DEFAULT_WALL_TIME_MINUTES,
         )?,
         pay_past_plan: boolean("pay_past_plan")?.unwrap_or(false),
-        credits: optional("credits")?,
+        past_plan_tokens: optional("past_plan_tokens")?.map(u64::from),
         plan_share: optional("plan_share")?,
         // Never shown by being left out: they are the person's own words,
         // and what a program is shown it may send to its vendor.
@@ -934,7 +934,7 @@ mod tests {
         );
         assert!(!config.pay_past_plan, "never without being told");
         assert!(!config.own_rules, "nor shown by being left out");
-        assert_eq!((config.credits, config.plan_share), (None, None));
+        assert_eq!((config.past_plan_tokens, config.plan_share), (None, None));
         assert_eq!((config.model, config.data), (None, None));
 
         let silent = PROGRAM.replace("commands = true\n", "");
@@ -945,14 +945,17 @@ mod tests {
 
         let all = program(&format!(
             "{PROGRAM}model = \"m\"\nmax_running = 1\nkeep_days = 7\nwall_time_minutes = 5\npay_past_plan = \
-             true\ncredits = 100\nplan_share = 25\nown_rules = true\ndescription = \" d \"\ndata = \
+             true\npast_plan_tokens = 100\nplan_share = 25\nown_rules = true\ndescription = \" d \"\ndata = \
              \"private\"\nexecutable = \"/opt/agy\"\n"
         ));
         assert_eq!(all.model.as_deref(), Some("m"));
         assert_eq!((all.max_running, all.wall_time_minutes), (1, 5));
         assert_eq!((config.keep_days, all.keep_days), (30, 7));
         assert!(all.pay_past_plan);
-        assert_eq!((all.credits, all.plan_share), (Some(100), Some(25)));
+        assert_eq!(
+            (all.past_plan_tokens, all.plan_share),
+            (Some(100), Some(25))
+        );
         assert!(all.own_rules);
         assert_eq!(all.description.as_deref(), Some("d"));
         assert_eq!(all.data, Some(DataClass::Private));
@@ -993,7 +996,7 @@ mod tests {
             "network = [\"example.com\"]",
             "network = [\"example.com:443\"]",
             "pay_past_plan = true",
-            "credits = 100",
+            "past_plan_tokens = 100",
             "plan_share = 0",
             "plan_share = \"25%\"",
             "own_rules = 1",

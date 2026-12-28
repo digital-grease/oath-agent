@@ -188,9 +188,9 @@ pub struct ProgramBudgetRequest {
     /// The share of a window of its plan's quota, in percent.
     #[serde(default)]
     pub max_plan_percent: Option<u32>,
-    /// What it may spend past its plan, in the program's own credits.
+    /// Tokens it may use past its plan.
     #[serde(default)]
-    pub max_credits: Option<u32>,
+    pub max_past_plan_tokens: Option<u64>,
 }
 
 impl ProgramBudgetRequest {
@@ -201,7 +201,7 @@ impl ProgramBudgetRequest {
             wall_time_ms: self.max_wall_time_ms.unwrap_or(most.wall_time_ms),
             tokens: self.max_tokens,
             plan_percent: self.max_plan_percent,
-            credits: self.max_credits,
+            past_plan_tokens: self.max_past_plan_tokens,
         }
         .intersect(most)
     }
@@ -213,7 +213,7 @@ pub(crate) fn most_of(config: &oath_core::program_agent::ProgramAgentConfig) -> 
         wall_time_ms: u64::from(config.wall_time_minutes) * 60_000,
         tokens: None,
         plan_percent: config.plan_share,
-        credits: config.credits,
+        past_plan_tokens: config.past_plan_tokens,
     }
 }
 
@@ -280,7 +280,7 @@ impl DelegateProgramRequest {
         ProgramLimits {
             tokens: self.budget.max_tokens,
             plan_percent: self.budget.max_plan_percent,
-            credits: self.budget.max_credits,
+            past_plan_tokens: self.budget.max_past_plan_tokens,
             ..ProgramLimits::default()
         }
         .validate()

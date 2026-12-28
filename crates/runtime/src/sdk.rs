@@ -137,7 +137,7 @@ pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("agents", "restart", "agents.restart"),
     SdkMethod::tool("agents", "message", "agents.message"),
     SdkMethod::tool("agents", "delegate_remote", "agents.delegate_remote"),
-    SdkMethod::tool("agents", "delegate_program", crate::program_tasks::TOOL),
+    SdkMethod::tool("agents", "delegate_program", "agents.delegate_program"),
     SdkMethod::tool("integrations", "search_tools", "integrations.search_tools"),
     SdkMethod::tool("integrations", "use", "integrations.use"),
     SdkMethod::tool("integrations", "activate_skill", "skills.activate"),
@@ -207,10 +207,12 @@ impl JoinRead {
             .into_iter()
             .flatten()
             .map(|result| {
-                let who = if result["remote_task_id"].is_null() {
-                    format!("child agent {}", word(&result["agent_id"]))
-                } else {
+                let who = if !result["program_task_id"].is_null() {
+                    format!("agent program's task {}", word(&result["program_task_id"]))
+                } else if !result["remote_task_id"].is_null() {
                     format!("remote task {}", word(&result["remote_task_id"]))
+                } else {
+                    format!("child agent {}", word(&result["agent_id"]))
                 };
                 format!("{who} ended {}", word(&result["status"]))
             })
@@ -224,6 +226,19 @@ impl JoinRead {
                             "remote task {} ended {} with no result",
                             word(&lost["remote_task_id"]),
                             word(&lost["ending"])
+                        )
+                    }),
+            )
+            .chain(
+                value["paused"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|paused| {
+                        format!(
+                            "agent program's task {} is paused, {}, for someone to decide",
+                            word(&paused["program_task_id"]),
+                            word(&paused["reason"])
                         )
                     }),
             );
@@ -741,8 +756,10 @@ mod tests {
         let value = serde_json::json!({
             "results": [
                 {"agent_id": "agent_a", "status": "COMPLETED"},
-                {"agent_id": null, "remote_task_id": "remote_r", "status": "FAILED"}
+                {"agent_id": null, "remote_task_id": "remote_r", "status": "FAILED"},
+                {"agent_id": null, "program_task_id": "program_p", "status": "FAILED"}
             ],
+            "paused": [{"program_task_id": "program_q", "reason": "PLAN_SPENT"}],
             "ended_without_result": [{"remote_task_id": "remote_s", "ending": "NOT_TAKEN"}],
             "messages": [
                 {"message_id": message, "from": "child agent agent_a", "type": "QUESTION",
@@ -758,7 +775,9 @@ mod tests {
             vec![
                 "child agent agent_a ended COMPLETED",
                 "remote task remote_r ended FAILED",
+                "agent program's task program_p ended FAILED",
                 "remote task remote_s ended NOT_TAKEN with no result",
+                "agent program's task program_q is paused, PLAN_SPENT, for someone to decide",
             ]
         );
         assert_eq!(

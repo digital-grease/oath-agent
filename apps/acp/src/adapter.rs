@@ -1832,41 +1832,20 @@ impl Adapter {
         let client = self.host(None).await?;
         self.refollow(&client, session_id).await?;
         self.usable(session_id)?;
-        let programs: Vec<(oath_core::ids::ProgramTaskId, String)> = self
+        let programs = self
             .state()
             .sessions
             .get(&session_id)
-            .map(|session| session.programs().map(|id| (id, String::new())).collect())
+            .map(Session::programs)
             .unwrap_or_default();
-        let (first, after) = rest
-            .split_once(char::is_whitespace)
-            .map_or((rest, ""), |(first, after)| (first, after.trim()));
-        let (program_task_id, words) = match (
-            oath_protocol::program_words::named(&programs, first),
-            &programs[..],
-        ) {
-            (Some(task), _) => (task, after),
-            (None, [(only, _)]) => (*only, rest),
-            (None, []) => {
-                return Err(RpcError::invalid_params(
-                    "no agent program of this session is at work or paused",
-                ));
-            }
-            (None, _) => {
-                return Err(RpcError::invalid_params(
-                    "several agent programs are at work: write /tell, the end of one's name \
-                         as its tool call shows it, and what to tell it",
-                ));
-            }
-        };
-        if words.is_empty() {
-            return Err(RpcError::invalid_params("say something after /tell"));
-        }
+        let (program_task_id, words) =
+            oath_protocol::program_words::spoken_to(&programs, rest, "/tell")
+                .map_err(RpcError::invalid_params)?;
         match client
             .call(Request::ProgramTaskTell(
                 oath_protocol::command::ProgramTaskTellParams {
                     program_task_id,
-                    words: words.to_owned(),
+                    words,
                 },
             ))
             .await

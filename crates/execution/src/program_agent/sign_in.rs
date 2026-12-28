@@ -32,8 +32,10 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use oath_core::program_agent::ProgramKind;
 use oath_core::time::Clock;
 
+use super::browser::{Door, Page};
 use super::known::{Program, Way};
 use super::start::{self, Contents, Files, How, StartFolder};
+use super::tools_link::{SocketFolder, ToolsBinding, ToolsLink};
 use crate::account::{SignInKind, SignInRecord, SignInTokens, TokenPlace};
 use crate::credential::Secret;
 use crate::egress::{EgressHost, EgressRefusal, EgressSink, EgressSummary};
@@ -41,6 +43,7 @@ use crate::sandbox::landlock::Landlock;
 use crate::sandbox::{
     HostBindings, SandboxBackend, SandboxRefusal, SandboxedChild, SystemLayout, WORKSPACE_TARGET,
     WorkspaceAccess, derive_spec, extension_bindings, with_extensions, with_gateway, with_landlock,
+    with_tools,
 };
 
 /// The schema version of a record this build writes and reads.
@@ -126,6 +129,7 @@ pub struct ProgramSignIn {
     password: Secret,
     keyring: bool,
     files: Files,
+    method: Option<String>,
 }
 
 /// [`ProgramSignIn`] as the one secret kept.
@@ -135,6 +139,8 @@ struct Kept {
     password: String,
     keyring: bool,
     files: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
 }
 
 impl std::fmt::Debug for ProgramSignIn {
@@ -159,6 +165,14 @@ impl ProgramSignIn {
         }
     }
 
+    /// The way its person signed in, by the program's own name for it, where the
+    /// program sees to that itself: one that asks to be told it again at each
+    /// start is.
+    #[must_use]
+    pub fn method(&self) -> Option<&str> {
+        self.method.as_deref()
+    }
+
     /// The first line of a signed-in run's standard input, for a program with a
     /// keyring: what opens it, and the end of the line.
     #[must_use]
@@ -178,6 +192,7 @@ impl SignInTokens for ProgramSignIn {
                 .iter()
                 .map(|(name, content)| (name.clone(), encoding.encode(content)))
                 .collect(),
+            method: self.method.clone(),
         };
         // A map of strings has no way to fail to be written.
         Secret::new(serde_json::to_string(&kept).unwrap_or_default())
@@ -193,6 +208,7 @@ impl SignInTokens for ProgramSignIn {
         Ok(Self {
             password: Secret::new(kept.password),
             keyring: kept.keyring,
+            method: kept.method,
             files: kept
                 .files
                 .into_iter()
@@ -226,6 +242,25 @@ pub trait Talks: Send {
     /// How many rows and columns the terminal it is drawn on has.
     fn size(&self) -> (u16, u16) {
         (24, 80)
+    }
+
+    /// The next page it has asked for in what it said, rather than by opening it;
+    /// it is then put to them as any other is ([`Talks::opens`]).
+    fn wants(&mut self) -> Option<Page> {
+        None
+    }
+
+    /// It asks for `page` in its person's browser, as it signs them in: whether
+    /// they were shown it, which is what it is told. Its person says whether
+    /// their browser goes there.
+    async fn opens(&mut self, page: &Page) -> bool {
+        let _ = page;
+        false
+    }
+
+    /// Something of the host's for whoever is there, about a page.
+    async fn told(&mut self, words: &str) {
+        let _ = words;
     }
 }
 
@@ -371,6 +406,9 @@ pub struct Outside<'a> {
     /// The host's own runtime directory, where what it is started from is
     /// written; the system's temporary directory when absent.
     pub runtime: Option<&'a Path>,
+    /// What a program opens a page with as it signs its person in, in their own
+    /// browser ([`super::browser`]); it opens none when absent.
+    pub browser: Option<&'a ToolsLink>,
 }
 
 impl std::fmt::Debug for Outside<'_> {
@@ -439,6 +477,7 @@ impl Outside<'_> {
             &contents,
             sign_in.filter(|s| s.keyring).map(|s| &s.password),
             folder.path(),
+            None,
             talks,
             ASK_WAIT,
         )
@@ -490,6 +529,9 @@ impl Outside<'_> {
             );
         }
         command.extend(command_of(program, &way.sign_in));
+        // One known to print its page's address is opened that, and no other.
+        let browser = self.browser.filter(|_| way.browser);
+        let opens_with = browser.map(ToolsLink::browser).unwrap_or_default();
         let contents = Contents {
             home: own.clone(),
             keyring: way.keyring,
@@ -498,6 +540,7 @@ impl Outside<'_> {
                 command: &command,
                 size: talks.size(),
             }),
+            browser: &opens_with,
             ..Contents::default()
         };
         let folder = self.empty_folder()?;
@@ -505,11 +548,16 @@ impl Outside<'_> {
         let answer = self
             .run(
                 program,
-                How::Keep,
+                if way.method.is_some() {
+                    How::KeepOnceTold
+                } else {
+                    How::Keep
+                },
                 if way.terminal { &at_terminal } else { &command },
                 &contents,
                 way.keyring.then_some(&password),
                 folder.path(),
+                browser,
                 Some(talks),
                 SIGN_IN_WAIT,
             )
@@ -542,6 +590,7 @@ impl Outside<'_> {
             password,
             keyring: way.keyring,
             files: kept,
+            method: way.method.clone(),
         };
         // Asked in a new sandbox, from what is kept and nothing else, as
         // every run is started.
@@ -579,16 +628,40 @@ impl Outside<'_> {
         contents: &Contents<'_>,
         opens: Option<&Secret>,
         folder: &Path,
+        browser: Option<&ToolsLink>,
         talks: Option<&mut dyn Talks>,
         wait: Duration,
     ) -> Result<Answer, ProgramError> {
         let host = |e: std::io::Error| ProgramError::Host(e.to_string());
         let start = StartFolder::write(self.runtime, contents).map_err(host)?;
+        // Held until the run has ended, as what it is started from is.
+        let pages = browser
+            .map(|_| match self.runtime {
+                Some(within) => SocketFolder::new(within),
+                None => SocketFolder::new(&std::env::temp_dir()),
+            })
+            .transpose()
+            .map_err(host)?;
+        let mut door = pages
+            .as_ref()
+            .map(|pages| pages.listen().map(Door::at))
+            .transpose()
+            .map_err(host)?;
+        let tools = pages
+            .as_ref()
+            .zip(browser)
+            .map(|(pages, link)| ToolsBinding {
+                socket: pages.socket(),
+                link: link.clone(),
+            });
         let mut mounts = start.mounts();
         mounts.extend(program.mounts.iter().cloned());
         let layout = SystemLayout::discover();
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &layout);
-        let spec = with_gateway(spec, &program.destinations, &layout);
+        let mut spec = with_gateway(spec, &program.destinations, &layout);
+        if tools.is_some() {
+            spec = with_tools(spec);
+        }
         let spec = with_landlock(with_extensions(spec, &mounts), self.landlock);
         let refused = Arc::new(Refused::default());
         let gateway = if program.destinations.is_empty() {
@@ -607,7 +680,7 @@ impl Outside<'_> {
         };
         let bindings = HostBindings {
             shared: None,
-            tools: None,
+            tools,
             workspace_root: folder.to_path_buf(),
             layout,
             python_runtime: None,
@@ -647,7 +720,7 @@ impl Outside<'_> {
             if talks.is_none() {
                 child.stdin = None;
             }
-            converse(&mut child, talks).await
+            converse(&mut child, talks, door.as_mut()).await
         };
         let ended = tokio::time::timeout(wait, talked).await;
         // Ended whole before anything it left is read, so nothing in it can
@@ -714,9 +787,12 @@ const KEYRING_FILES: &[&str] = &[
 
 /// Pass on what `child` prints to `talks`, and what they say to it, until it
 /// ends or they have heard enough; or, with nobody there, read what it prints.
+/// A page it asks for at `door` is put to them, and an address they give that one
+/// came back to is asked for there.
 async fn converse(
     child: &mut SandboxedChild,
     mut talks: Option<&mut dyn Talks>,
+    mut door: Option<&mut Door>,
 ) -> std::io::Result<Answer> {
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
@@ -732,6 +808,12 @@ async fn converse(
                         keep(&mut out, &from_out[..n]);
                         if let Some(talks) = talks.as_deref_mut() {
                             talks.hears(&from_out[..n]).await;
+                            while let Some(mut page) = talks.wants() {
+                                if let Some(door) = door.as_deref_mut() {
+                                    door.listens(&mut page);
+                                }
+                                talks.opens(&page).await;
+                            }
                             if talks.done() {
                                 return Ok(Answer {
                                     code: Some(0),
@@ -750,11 +832,34 @@ async fn converse(
                     n => keep(&mut err, &from_err[..n]),
                 }
             }
+            (page, answer) = next_page(&mut door), if door.is_some() => {
+                let shown = match talks.as_deref_mut() {
+                    Some(talks) => talks.opens(&page).await,
+                    None => false,
+                };
+                let _ = answer.send(shown);
+            }
             said = next_said(&mut talks), if stdin.is_some() => {
                 let Some(said) = said else {
                     stdin = None;
                     continue;
                 };
+                if let Some(door) = door.as_deref_mut()
+                    && let Some(back) = door.comes_back(&said)
+                {
+                    let brought = door.brings(&back).await;
+                    if let Some(talks) = talks.as_deref_mut() {
+                        talks
+                            .told(&match brought {
+                                Ok(()) => "That address was passed on to it.".to_owned(),
+                                Err(error) => {
+                                    format!("That address could not be passed on to it: {error}")
+                                }
+                            })
+                            .await;
+                    }
+                    continue;
+                }
                 if let Some(pipe) = stdin.as_mut()
                     && (pipe.write_all(&said).await.is_err() || pipe.flush().await.is_err())
                 {
@@ -779,6 +884,13 @@ async fn read_some(
 ) -> std::io::Result<usize> {
     match pipe {
         Some(pipe) => pipe.read(into).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_page(door: &mut Option<&mut Door>) -> (Page, tokio::sync::oneshot::Sender<bool>) {
+    match door {
+        Some(door) => door.asked().await,
         None => std::future::pending().await,
     }
 }
@@ -918,6 +1030,7 @@ mod tests {
             password: Secret::new("opens it".to_owned()),
             keyring: true,
             files: vec![("a/login.keyring".into(), vec![0, 159, 146, 150])],
+            method: None,
         }
     }
 

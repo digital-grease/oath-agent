@@ -9,8 +9,8 @@ what an agent you allowed writes there.
 | Directory | Default | What it holds |
 | --- | --- | --- |
 | configuration | `~/.config/oath/` (`$XDG_CONFIG_HOME/oath/`) | your files: [Configuration](configuration.md) |
-| data | `~/.local/share/oath/` (`$XDG_DATA_HOME/oath/`, or `--data-dir`) | `state.db`, every session's events, tasks and memory; `artifacts/`, large outputs and files kept by digest; `restore/`, undo's restore points; `python/`, the managed Python runtime; `embedders/`, a local embedding model; `eval/`, evaluation's records; `backups/`, the copies kept before a migration; `host.lock`, the record of the host working there |
-| state | `~/.local/state/oath/` (`$XDG_STATE_HOME/oath/`) | `accounts/`, ChatGPT sign-ins; `oauth/`, remote MCP servers' sign-ins; `keys/`, API keys kept where no keyring is; `workload/`, the hours-long access a deployment with no key was given; `egress-authority/`, the certificate the egress proxy signs with; `log/`, the daemon's log; `executables/`, a copy of the running build kept for its sandboxes after an install replaced it; `shell_history`, the shell's history; `host-id`, this machine's identity |
+| data | `~/.local/share/oath/` (`$XDG_DATA_HOME/oath/`, or `--data-dir`) | `state.db`, every session's events, tasks and memory; `artifacts/`, large outputs and files kept by digest; `restore/`, undo's restore points; `workspaces/`, each worker's copy of a project; `program-tasks/`, agent programs' conversations, each kept for its own task; `python/`, the managed Python runtime; `embedders/`, a local embedding model; `eval/`, evaluation's records; `backups/`, the copies kept before a migration; `host.lock`, the record of the host working there |
+| state | `~/.local/state/oath/` (`$XDG_STATE_HOME/oath/`) | `accounts/`, ChatGPT sign-ins; `oauth/`, remote MCP servers' sign-ins; `programs/`, agent programs' sign-ins; `keys/`, API keys kept where no keyring is; `workload/`, the hours-long access a deployment with no key was given; `egress-authority/`, the certificate the egress proxy signs with; `log/`, the daemon's log; `executables/`, a copy of the running build kept for its sandboxes after an install replaced it; `shell_history`, the shell's history; `host-id`, this machine's identity |
 | runtime | `$XDG_RUNTIME_DIR/oath/` (the data directory without one) | `oath.sock`, the daemon's socket, and what running sandboxes need; gone at logout |
 | cache | `~/.cache/oath/` (`$XDG_CACHE_HOME/oath/`) | `build-cache/`, the sandboxes' shared build cache |
 
@@ -49,6 +49,8 @@ first what it holds and what it leaves out:
 - the managed Python, which oath provisions again;
 - undo's restore points and the content they keep, unless
   `--with-restore-points`;
+- agent programs' conversations, which hold their projects' text: a task that
+  was paused is given again after a restore;
 - every token, key and keyring entry, unless `--with-credentials`, which
   adds your sign-ins, the protected key files and each keyring entry of
   service `oath`, read into files only you can read. Never `host-id` or the

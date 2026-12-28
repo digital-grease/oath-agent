@@ -121,7 +121,7 @@ pub(crate) struct Session {
     /// The agent programs at work for this session, each a tool call of its own
     /// that shows the last of what it did and said, sent again whole with each
     /// update as a display's is; let go when its task ends.
-    programs: HashMap<ProgramTaskId, VecDeque<String>>,
+    programs: HashMap<ProgramTaskId, (String, VecDeque<String>)>,
 }
 
 /// The most of a program's latest lines its tool call shows. **Provisional**: a
@@ -592,8 +592,9 @@ impl Session {
 
     /// The agent programs at work or paused, each with its program's name, which
     /// `/tell` names.
-    pub(crate) fn programs(&self) -> impl Iterator<Item = ProgramTaskId> + '_ {
-        self.programs.keys().copied()
+    pub(crate) fn programs(&self) -> Vec<(ProgramTaskId, String)> {
+        let named = self.programs.iter();
+        named.map(|(id, (name, _))| (*id, name.clone())).collect()
     }
 
     /// What an agent program did, shown in a tool call of its own under its
@@ -607,8 +608,8 @@ impl Session {
         let name = field("program").unwrap_or("an agent program");
         let ended = frame.event == PublicEvent::ProgramTaskEnded;
         let mut effects = Vec::new();
-        if !self.programs.contains_key(&task) {
-            self.programs.insert(task, VecDeque::new());
+        if let std::collections::hash_map::Entry::Vacant(new) = self.programs.entry(task) {
+            new.insert((name.to_owned(), VecDeque::new()));
             if show {
                 effects.push(Effect::Update(SessionUpdate::ToolCall(ToolCall {
                     tool_call_id: task.to_string(),
@@ -630,7 +631,7 @@ impl Session {
             }
         }
         let said = oath_protocol::program_words::words(frame, "/tell");
-        let Some(lines) = self.programs.get_mut(&task) else {
+        let Some((_, lines)) = self.programs.get_mut(&task) else {
             return effects;
         };
         if let Some(said) = &said {
@@ -1788,6 +1789,64 @@ mod tests {
         let mut session = Session::new(SessionId::generate(), PathBuf::from("/p"));
         session.root = Some(root);
         (session, root)
+    }
+
+    // Each agent program's task is a tool call of its own in the editor, under the
+    // program's name: begun when it is given, showing what it does as it does it,
+    // and done or failed as its task ends; and while it is not over it is one
+    // `/tell` can speak to.
+    #[test]
+    fn an_agent_programs_task_is_a_tool_call_of_its_own() {
+        let (mut session, root) = session();
+        let task = ProgramTaskId::generate();
+        let say = |session: &mut Session, event, more: Value| {
+            let mut data = json!({ "program_task_id": task, "program": "agy" });
+            data.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().cloned().unwrap_or_default());
+            session.observe(&frame(event, None, Some(root), data))
+        };
+        let begun = say(
+            &mut session,
+            PublicEvent::ProgramTaskCreated,
+            json!({ "objective": "Port the parser" }),
+        );
+        assert!(
+            matches!(
+                begun.as_slice(),
+                [Effect::Update(SessionUpdate::ToolCall(call)), ..]
+                    if call.tool_call_id == task.to_string()
+                        && call.title.starts_with("agy ")
+                        && call.title.ends_with(": Port the parser")
+                        && call.status == ToolCallStatus::InProgress
+            ),
+            "{begun:?}"
+        );
+        assert_eq!(session.programs(), [(task, "agy".to_owned())]);
+        let step = say(
+            &mut session,
+            PublicEvent::ProgramStepEnded,
+            json!({ "kind": "EDIT", "title": "src/parse.rs", "failed": false }),
+        );
+        let shown = format!("{step:?}");
+        assert!(
+            shown.contains(&task.to_string()) && shown.contains("src/parse.rs"),
+            "{shown}"
+        );
+        let ended = say(
+            &mut session,
+            PublicEvent::ProgramTaskEnded,
+            json!({ "state": "FAILED", "worked_ms": 1000 }),
+        );
+        assert!(
+            matches!(
+                ended.as_slice(),
+                [Effect::Update(SessionUpdate::ToolCallUpdate(call))]
+                    if call.status == Some(ToolCallStatus::Failed)
+            ),
+            "{ended:?}"
+        );
+        assert!(session.programs().is_empty(), "over, so told nothing more");
     }
 
     // The root's question is shown as the agent's words and ends the prompt

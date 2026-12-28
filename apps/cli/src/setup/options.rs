@@ -20,7 +20,7 @@ use super::{Asker, File, Files, Which};
 use crate::CliError;
 
 /// What a person answers to go back to a setting's default.
-const DEFAULT: &str = "-";
+pub(super) const DEFAULT: &str = "-";
 
 /// What a person answers for a list with nothing in it, which is a value and
 /// not the default.
@@ -65,7 +65,7 @@ fn located(setting: &Offered, subject: Option<Subject<'_>>) -> Option<(Which, Ve
 
 /// Put `value` at `path` under `root`, making the tables on the way, or take
 /// what is there out; the comment beside a value it replaces is kept.
-fn put(root: &mut Table, path: &[String], value: Option<Item>) {
+pub(super) fn put(root: &mut Table, path: &[String], value: Option<Item>) {
     let Some((last, tables)) = path.split_last() else {
         return;
     };
@@ -97,7 +97,12 @@ fn put(root: &mut Table, path: &[String], value: Option<Item>) {
 
 /// The value at `path` of `file` as it stands.
 fn held(file: &File, path: &[String]) -> Option<toml::Value> {
-    let mut at = toml::Value::Table(toml::from_str(&file.text()).ok()?);
+    held_in(&file.text(), path)
+}
+
+/// The value at `path` of a file that says `text`.
+pub(super) fn held_in(text: &str, path: &[String]) -> Option<toml::Value> {
+    let mut at = toml::Value::Table(toml::from_str(text).ok()?);
     for name in path {
         at = at.as_table_mut()?.remove(name)?;
     }
@@ -451,7 +456,7 @@ fn whole(answer: &str, from: u64, to: u64) -> Result<i64, String> {
 
 /// `answer` as `setting` takes it: as a person types it, or, for one that is a
 /// list or a table, as the file would hold it.
-fn read(setting: &Offered, answer: &str) -> Result<Item, String> {
+pub(super) fn read(setting: &Offered, answer: &str) -> Result<Item, String> {
     let needed = || format!("{} is needed", setting.takes.in_words());
     let as_written = || {
         answer
@@ -577,7 +582,7 @@ fn now(files: &Files, subject: Option<Subject<'_>>, setting: &Offered) -> String
 }
 
 /// `value` as a person would type it.
-fn shown(takes: Takes, value: &toml::Value) -> String {
+pub(super) fn shown(takes: Takes, value: &toml::Value) -> String {
     use toml::Value as V;
     match value {
         V::Boolean(true) => "yes".to_owned(),

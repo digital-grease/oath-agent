@@ -742,7 +742,7 @@ impl ToolCatalog {
                         "max_tokens": { "type": "integer", "minimum": 1 },
                         "max_plan_percent": { "type": "integer", "minimum": 1, "maximum": 100,
                                               "description": "The share of a quota window of its plan's." },
-                        "max_credits": { "type": "integer", "minimum": 1 }
+                        "max_past_plan_tokens": { "type": "integer", "minimum": 1 }
                     }
                 },
                 "continues": { "type": "string",
@@ -2900,7 +2900,7 @@ fn descriptor_for_programs(descriptor: &mut ToolDescriptor) {
                 "properties": {
                     "tokens": { "type": "integer", "minimum": 1 },
                     "plan_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "credits": { "type": "integer", "minimum": 1 }
+                    "past_plan_tokens": { "type": "integer", "minimum": 1 }
                 }
             });
             properties["model"] = task("Another of its models to go on with.");

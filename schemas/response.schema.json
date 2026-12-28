@@ -2631,7 +2631,7 @@
           ]
         },
         "worked_ms": {
-          "description": "How long it has worked, in milliseconds, up to its last stop.",
+          "description": "How long it has worked, in milliseconds, up to its last stop, or for one\nat work, to when this was read.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -2919,13 +2919,13 @@
           "format": "uint32",
           "minimum": 0
         },
-        "credits": {
-          "description": "What it may spend past its plan, in the program's own credits.",
+        "past_plan_tokens": {
+          "description": "Tokens it may use past its plan, once that has nothing left.",
           "type": [
             "integer",
             "null"
           ],
-          "format": "uint32",
+          "format": "uint64",
           "minimum": 0
         }
       },
@@ -2973,13 +2973,13 @@
           "format": "uint32",
           "minimum": 0
         },
-        "credits": {
-          "description": "What it spent past its plan, in its credits.",
+        "past_plan_tokens": {
+          "description": "Of its tokens, those it used once its plan had nothing left.",
           "type": [
             "integer",
             "null"
           ],
-          "format": "uint32",
+          "format": "uint64",
           "minimum": 0
         }
       }
@@ -9110,9 +9110,20 @@
           "description": "Whether the host holds a conversation with it, so that it may ask, be\ntold more, be corrected and be taken up again; otherwise it is given one\ntask for one answer.",
           "type": "boolean"
         },
+        "goes_on": {
+          "description": "Whether a task of its can be taken up again after a stop, and gone on\nwith after its end.",
+          "type": "boolean"
+        },
         "own_rules": {
           "description": "Whether it is shown its person's own rules and skills for it.",
           "type": "boolean"
+        },
+        "own_files": {
+          "description": "The files of its person's home it is shown, each by its path below it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "reaches": {
           "description": "Every host its sandbox may reach, `host:port`.",
@@ -9137,13 +9148,13 @@
           "description": "Whether it may go on past its plan's quota at a further price.",
           "type": "boolean"
         },
-        "credits": {
-          "description": "The most one task may spend past the plan, in the program's own credits.",
+        "past_plan_tokens": {
+          "description": "The most tokens one task may use past the plan.",
           "type": [
             "integer",
             "null"
           ],
-          "format": "uint32",
+          "format": "uint64",
           "minimum": 0
         },
         "plan_share": {
@@ -9168,6 +9179,7 @@
         "commands_apart",
         "holds_sign_in",
         "converses",
+        "goes_on",
         "own_rules",
         "reaches",
         "max_running",

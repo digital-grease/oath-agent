@@ -31,6 +31,9 @@
 //! `oath setup --settings`, which the first question offers once there is a
 //! deployment, is the list alone.
 //!
+//! Last, where an agent program oath knows is installed and not set up, it is
+//! offered as a worker ([`programs`]), as `oath agents add` sets one up.
+//!
 //! For an Anthropic deployment with no key ([`Workload`]) the binding written
 //! is a `CLOUD_IDENTITY`, and the models offered are the catalog's, since
 //! asking the endpoint would spend an identity token that is exchanged once,
@@ -65,6 +68,7 @@ use crate::CliError;
 
 mod access;
 mod options;
+pub(crate) mod programs;
 
 /// What a person sets up: the four kinds, equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -638,7 +642,11 @@ pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> 
     if !write(&mut files, Some(&plan), &args.answers)? {
         return Ok(());
     }
-    verify(cli, &plan)
+    let verified = verify(cli, &plan);
+    if asker.closed.is_none() && verified.is_ok() {
+        programs::offer_after_setup(cli, &asker)?;
+    }
+    verified
 }
 
 /// `oath model add`.

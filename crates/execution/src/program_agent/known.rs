@@ -303,7 +303,8 @@ impl KnownProgram {
 }
 
 /// Whether `path` is a file someone may run.
-pub(super) fn runnable(path: &Path) -> bool {
+#[must_use]
+pub fn runnable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
@@ -446,6 +447,12 @@ pub struct Way {
     /// Whether it signs them in at a terminal, as a program they would run
     /// themselves does. One known to need none is shown in plain words.
     pub terminal: bool,
+    /// Whether it may ask for a page in their browser as it does
+    /// ([`super::browser`]). One known to print its page's address does not.
+    pub browser: bool,
+    /// For one that sees to it itself once asked by its protocol, the way it is
+    /// asked for, by its own name for it.
+    pub method: Option<String>,
 }
 
 impl Way {
@@ -460,6 +467,8 @@ impl Way {
             files: words(known.sign_in_files),
             keyring: true,
             terminal: false,
+            browser: false,
+            method: None,
         }
     }
 
@@ -477,6 +486,8 @@ impl Way {
             files: way.files,
             keyring: way.keyring,
             terminal: true,
+            browser: true,
+            method: None,
         })
     }
 }
@@ -537,7 +548,7 @@ mod tests {
             keep_days: 30,
             wall_time_minutes: 30,
             pay_past_plan: false,
-            credits: None,
+            past_plan_tokens: None,
             plan_share: None,
             own_rules: false,
             sign_in: None,

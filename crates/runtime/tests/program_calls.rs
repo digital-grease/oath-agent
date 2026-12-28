@@ -202,7 +202,7 @@ impl Lab {
             keep_days: 30,
             wall_time_minutes: 30,
             pay_past_plan: false,
-            credits: None,
+            past_plan_tokens: None,
             plan_share: None,
             own_rules: false,
             sign_in: None,

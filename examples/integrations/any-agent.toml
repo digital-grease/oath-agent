@@ -1,0 +1,36 @@
+# Any other agent program that speaks the Agent Client Protocol, by its command:
+# ~/.config/oath/integrations/<name>.toml. `oath agents add acp` writes one by
+# asking. Check that the program's terms let another program run it.
+schema_version = 1
+protocol = "program"
+program = "acp"            # or "command", for one that takes a task and prints an answer
+
+# How it is started: its file, absolute, and what makes it speak the protocol.
+command = ["/usr/bin/example-agent", "acp"]
+# The folder its files are in, read-only to it, where that is not the system's:
+# directory = "/home/you/.local/share/example-agent"
+
+# The hosts it needs, each with its port.
+network = ["api.example.com:443"]
+commands = true
+
+# The folder below your home it keeps its conversations in, and nothing else: it
+# is kept for each task, so that one that stopped can go on.
+conversations = ".example/sessions"
+
+# Files of yours it is shown, each at the same place in its own home.
+own_files = [".example/settings.toml"]
+
+# How it signs you in. An empty [sign_in] is enough for one that says so itself,
+# and `method` there names which of its ways, where it has several; leave the
+# whole table out for one that takes a key.
+[sign_in]
+command = ["login"]                    # what it is given to sign you in at a terminal
+check = ["login", "--status"]          # and to say whether it is signed in
+files = [".example/auth.json"]         # what it keeps that in, below its home
+network = ["login.example.com:443"]    # the hosts only signing in needs
+
+# For one that takes a key: a variable, and the name of a `process` credential in
+# credentials.toml. The program is given a stand-in and never the key.
+# [env]
+# EXAMPLE_API_KEY = "example"

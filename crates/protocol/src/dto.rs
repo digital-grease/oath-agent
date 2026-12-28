@@ -878,9 +878,9 @@ pub struct ProgramLimitsSummary {
     /// The share of a quota window of its plan's, in percent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_percent: Option<u32>,
-    /// What it may spend past its plan, in the program's own credits.
+    /// Tokens it may use past its plan, once that has nothing left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<u32>,
+    pub past_plan_tokens: Option<u64>,
 }
 
 impl From<oath_core::program_agent::ProgramLimits> for ProgramLimitsSummary {
@@ -889,7 +889,7 @@ impl From<oath_core::program_agent::ProgramLimits> for ProgramLimitsSummary {
             wall_time_ms: limits.wall_time_ms,
             tokens: limits.tokens,
             plan_percent: limits.plan_percent,
-            credits: limits.credits,
+            past_plan_tokens: limits.past_plan_tokens,
         }
     }
 }
@@ -912,9 +912,9 @@ pub struct ProgramUseSummary {
     /// own use meanwhile counted with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_permille: Option<u32>,
-    /// What it spent past its plan, in its credits.
+    /// Of its tokens, those it used once its plan had nothing left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<u32>,
+    pub past_plan_tokens: Option<u64>,
 }
 
 impl From<&oath_core::program_agent::ProgramReport> for ProgramUseSummary {
@@ -924,7 +924,7 @@ impl From<&oath_core::program_agent::ProgramReport> for ProgramUseSummary {
             cached_tokens: report.cached_tokens,
             output_tokens: report.output_tokens,
             plan_permille: report.plan_permille,
-            credits: report.credits,
+            past_plan_tokens: report.past_plan_tokens,
         }
     }
 }
@@ -973,7 +973,8 @@ pub struct ProgramTaskSummary {
     /// The ended task it goes on from, where it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<oath_core::ids::ProgramTaskId>,
-    /// How long it has worked, in milliseconds, up to its last stop.
+    /// How long it has worked, in milliseconds, up to its last stop, or for one
+    /// at work, to when this was read.
     pub worked_ms: u64,
     /// What it may use.
     pub limits: ProgramLimitsSummary,

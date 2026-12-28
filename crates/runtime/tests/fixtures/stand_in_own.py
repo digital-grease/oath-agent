@@ -38,6 +38,53 @@ class Stopped(Exception):
     pass
 
 
+def in_a_browser(opens):
+    """Sign a person in by a page that comes back here, as many programs do."""
+    import http.server
+    import threading
+    import urllib.parse
+
+    codes = []
+
+    class Back(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked = urllib.parse.urlsplit(self.path)
+            codes.extend(urllib.parse.parse_qs(asked.query).get("code", []))
+            words = b"You may close this."
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(words)))
+            self.end_headers()
+            self.wfile.write(words)
+            threading.Thread(target=server.shutdown).start()
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Back)
+    back = f"http://localhost:{server.server_port}/back"
+    if not opens("https://vendor.test/in?" + urllib.parse.urlencode({"send_to": back})):
+        return False
+    server.serve_forever()
+    if codes != ["open"]:
+        return False
+    os.makedirs(os.path.dirname(KEPT), exist_ok=True)
+    open(KEPT, "w").write(json.dumps({"token": "made-up-token-3Rv"}))
+    return True
+
+
+def opens_itself(page):
+    return subprocess.run(["xdg-open", page], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def asks_for(page):
+    write({"id": "page", "method": "elicitation/create", "params": {
+        "mode": "url", "elicitationId": "p", "url": page, "message": "Sign in there"}})
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message.get("id") == "page":
+            return message["result"]["action"] == "accept"
+
+
 by_key = False
 talk = None
 servers = []
@@ -140,11 +187,21 @@ for line in sys.stdin:
     if method == "initialize":
         can = params["clientCapabilities"]
         ways = [{"id": "key", "name": "By a key"}]
+        if not os.environ.get("OWN_KEY"):
+            ways.append({"id": "web", "name": "In a browser"})
+            ways.append({"id": "asked", "name": "In a browser its client opens"})
         if can.get("auth", {}).get("terminal"):
             ways.append({"id": "here", "name": "At a terminal", "type": "terminal",
                          "args": ["--login"], "env": {"LOGIN": "1"}})
         result = {"protocolVersion": 1, "agentInfo": {"name": "Own", "version": "0.3"},
-                  "agentCapabilities": {"loadSession": True}, "authMethods": ways}
+                  "agentCapabilities": {"loadSession": True, "auth": {"logout": {}}},
+                  "authMethods": ways}
+    elif method == "logout":
+        os.remove(KEPT)
+    elif method == "authenticate" and params["methodId"] in ("web", "asked"):
+        way = opens_itself if params["methodId"] == "web" else asks_for
+        if not signed_in() and not in_a_browser(way):
+            error = {"code": -32603, "message": "the page did not sign you in"}
     elif method == "authenticate":
         by_key = params["methodId"] == "key" and bool(os.environ.get("OWN_KEY"))
         if not by_key:

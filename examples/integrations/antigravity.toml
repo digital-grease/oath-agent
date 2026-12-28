@@ -1,0 +1,32 @@
+# An agent program as a worker, here Google's Antigravity:
+# ~/.config/oath/integrations/<name>.toml, or /etc/oath/integrations/, never a
+# project's. `oath agents add` writes one by asking, signs you in and enables
+# it; `oath agents sign-in antigravity` signs in alone.
+schema_version = 1
+protocol = "program"
+program = "antigravity"
+
+# Whether it may have commands run, such as tests and builds. oath runs them, in
+# a sandbox with no sign-in in it, and asks you when one needs a website.
+commands = true
+
+# The one model it uses, by its own name for it. Without this line your main
+# agent chooses for each task.
+model = "gemini-4-neon-high"
+
+# Whether it is shown the rules and skills you wrote for it in ~/.gemini/config.
+# Never your hooks or its servers.
+own_rules = true
+
+# What your main agent is told it is good for.
+description = "large changes across a project"
+
+max_running = 2            # tasks at once, 1 to 8
+wall_time_minutes = 60     # the most one task may work, less what it waits for answers
+keep_days = 30             # how long an ended task can be gone on with
+plan_share = 50            # the most of a quota window one task may use, in percent
+
+# Going on past your plan's quota costs you more, so it is off. To allow it, for
+# so many tokens a task:
+# pay_past_plan = true
+# past_plan_tokens = 500000

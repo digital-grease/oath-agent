@@ -454,7 +454,8 @@ pub fn program_of(
 /// A task given to an agent program, as a person is shown it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramTaskInspection {
-    /// Its record.
+    /// Its record; for one at work, how long it has worked is as of when it was
+    /// read, or of the last thing it did ([`program_tasks`]).
     pub task: oath_core::program_agent::ProgramTask,
     /// The program, by its configured name.
     pub program: String,
@@ -467,7 +468,9 @@ pub struct ProgramTaskInspection {
 }
 
 /// The tasks `session_id` gave agent programs that have not ended, or whose
-/// results no turn has joined yet, oldest first.
+/// results no turn has joined yet, oldest first. `now` is a live host's own
+/// time, to which one at work has worked; with none, it is as of the last thing
+/// it did, since its host may be gone.
 ///
 /// # Errors
 ///
@@ -476,6 +479,7 @@ pub fn program_tasks(
     db: &Database,
     events: &dyn EventStore,
     session_id: SessionId,
+    now: Option<oath_core::Timestamp>,
 ) -> RuntimeResult<Vec<ProgramTaskInspection>> {
     use oath_store::repository::{
         agent as agent_repo, agent_message, extension as extension_repo,
@@ -486,11 +490,21 @@ pub fn program_tasks(
     if given.is_empty() {
         return Ok(Vec::new());
     }
-    let joined = joined_sources(&events.read(&EventQuery::for_session(session_id))?);
+    let all = events.read(&EventQuery::for_session(session_id))?;
+    let joined = joined_sources(&all);
     let mut out = Vec::new();
-    for task in given {
+    for mut task in given {
         if task.ended_at.is_some() && joined.contains(&task.id.to_string()) {
             continue;
+        }
+        if task.is_running() {
+            let last = || {
+                let its = all.iter().rfind(|e| e.task_id == Some(task.task_id));
+                its.map(|event| event.occurred_at)
+            };
+            if let Some(at) = now.or_else(last) {
+                task.worked_ms = crate::program_time::worked_until(db, &task, at)?;
+            }
         }
         let unread = if task.ended_at.is_some() {
             agent_repo::result_for_program_task(&reader, task.id)?

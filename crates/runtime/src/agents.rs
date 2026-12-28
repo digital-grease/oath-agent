@@ -2146,7 +2146,7 @@ struct MoreOf {
     #[serde(default)]
     plan_percent: Option<u32>,
     #[serde(default)]
-    credits: Option<u32>,
+    past_plan_tokens: Option<u64>,
 }
 
 /// What a restart is of.
@@ -2166,7 +2166,7 @@ impl RestartRequest {
             more_time_ms: self.more_time_ms,
             more_tokens: self.more.tokens,
             more_plan_percent: self.more.plan_percent,
-            more_credits: self.more.credits,
+            more_past_plan_tokens: self.more.past_plan_tokens,
             model: self.model,
             effort: self.effort,
             when_plan_returns: self.when_plan_returns,

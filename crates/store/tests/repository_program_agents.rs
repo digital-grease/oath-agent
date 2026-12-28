@@ -72,7 +72,7 @@ fn config() -> ProgramAgentConfig {
         keep_days: 30,
         wall_time_minutes: 30,
         pay_past_plan: false,
-        credits: None,
+        past_plan_tokens: None,
         plan_share: None,
         own_rules: true,
         sign_in: None,
@@ -471,7 +471,7 @@ fn report() -> ProgramReport {
         cached_tokens: Some(4_096),
         output_tokens: Some(51),
         plan_permille: Some(4),
-        credits: None,
+        past_plan_tokens: None,
         refused_actions: 1,
     }
 }

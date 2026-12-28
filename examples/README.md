@@ -13,7 +13,7 @@ eval.toml                     what evaluation's own agents may spend
 policies/*.toml               rules that allow, deny or ask, and protected and secret paths
 profiles/<name>.toml          an agent profile
 themes/<name>.toml            a theme for the full-screen client
-integrations/<name>.toml      an MCP server
+integrations/<name>.toml      an MCP server, or an agent program as a worker
 plugins/<name>/plugin.toml    a runtime plugin's manifest
 ```
 

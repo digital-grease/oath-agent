@@ -112,7 +112,8 @@
 //! person reading it does not have (`help_text`).
 //!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
-//! inside a sandbox (one installed executable), and `__program-tools` the one an
+//! inside a sandbox (one installed executable), and `__program-tools` and
+//! `__program-browser` those an
 //! agent program starts in its own to reach this host's tools.
 //!
 //! # The host's own process and files
@@ -530,6 +531,17 @@ enum Command {
     /// program's sandbox, so it is hidden.
     #[command(name = "__program-tools", hide = true)]
     ProgramTools,
+
+    /// What an agent program opens a page with as it signs its person in,
+    /// which asks the host for it in their browser and passes on what the
+    /// browser brings back. Run only in such a program's sandbox, so it is
+    /// hidden.
+    #[command(name = "__program-browser", hide = true)]
+    ProgramBrowser {
+        /// What a browser is given: a page's address, and any word beside it.
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+        given: Vec<std::ffi::OsString>,
+    },
 
     /// The shell's opening, what `oath` with no command runs: never named
     /// on the command line ([`Cli::finish`]).
@@ -2046,6 +2058,10 @@ fn main() -> ExitCode {
         let status = oath_runtime::run_program_tools();
         return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
     }
+    if let Command::ProgramBrowser { given } = &cli.command {
+        let status = oath_runtime::run_program_browser(given);
+        return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
+    }
     // A command's log goes to standard error, never standard output, which
     // is its answer, or `oath acp`'s editor's protocol; a daemon's to its
     // own file, opened before anything else it does, and it does not start
@@ -3303,33 +3319,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 | ExtensionCommand::Logout { .. }
                 | ExtensionCommand::Tools { .. } => unreachable!("answered above"),
             };
-            let response = match &remote {
-                Some(endpoint) => {
-                    block_on_client(endpoint, |client| async move { client.call(request).await })?
-                }
-                None => {
-                    // In-process, as the local user, by the function the
-                    // daemon answers.
-                    refuse_if_a_daemon_is_serving(cli)?;
-                    let host = local_extensions(cli)?;
-                    match request {
-                        // Reading a card is a request over the network.
-                        Request::ExtensionFetchCard(params) => block_on_multi(async {
-                            Ok(oath_daemon::answer_extension_fetch(
-                                &host,
-                                Some(oath_core::principal::LOCAL_USER),
-                                params,
-                            )
-                            .await?)
-                        })?,
-                        request => oath_daemon::answer_extension_request(
-                            &host,
-                            Some(oath_core::principal::LOCAL_USER),
-                            request,
-                        )?,
-                    }
-                }
-            };
+            let response = extension_answer(cli, &remote, request)?;
             print_extension_response(&response);
             Ok(())
         }
@@ -3920,7 +3910,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 }
             }
             // And the tasks its agents gave agent programs, likewise.
-            for task in oath_runtime::inspect::program_tasks(&db, &events, session.id())
+            for task in oath_runtime::inspect::program_tasks(&db, &events, session.id(), None)
                 .map_err(CliError::Runtime)?
             {
                 agents::print_task(&oath_daemon::snapshot::program_task_summary(&task));
@@ -4161,7 +4151,9 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         // `main` runs it, for its own exit codes; reached only if it did not.
         Command::Doctor(args) => std::process::exit(i32::from(doctor::run(cli, args))),
         // Run by `main` before anything else.
-        Command::EgressForwarder { .. } | Command::ProgramTools => Ok(()),
+        Command::EgressForwarder { .. }
+        | Command::ProgramTools
+        | Command::ProgramBrowser { .. } => Ok(()),
 
         Command::Eval(command) => eval::run(cli, command),
         Command::Profile(command) => profile::run(cli, command),
@@ -6927,6 +6919,36 @@ fn local_extensions(cli: &Cli) -> Result<oath_runtime::extensions::ExtensionHost
     Ok(host)
 }
 
+/// Answer `request`, one about the host's extensions, through the daemon that
+/// serves or in process, as the local user, by the function it answers with.
+pub(crate) fn extension_answer(
+    cli: &Cli,
+    remote: &Option<Endpoint>,
+    request: Request,
+) -> Result<Response, CliError> {
+    if let Some(endpoint) = remote {
+        return block_on_client(endpoint, |client| async move { client.call(request).await });
+    }
+    refuse_if_a_daemon_is_serving(cli)?;
+    let host = local_extensions(cli)?;
+    match request {
+        // Reading a card is a request over the network.
+        Request::ExtensionFetchCard(params) => block_on_multi(async {
+            Ok(oath_daemon::answer_extension_fetch(
+                &host,
+                Some(oath_core::principal::LOCAL_USER),
+                params,
+            )
+            .await?)
+        }),
+        request => Ok(oath_daemon::answer_extension_request(
+            &host,
+            Some(oath_core::principal::LOCAL_USER),
+            request,
+        )?),
+    }
+}
+
 fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
     // What a person reads before enabling it is a file's or a server's
     // words: every character no person can see written as its escape, and
@@ -7115,10 +7137,11 @@ fn print_program_agent(agent: &oath_protocol::command::ProgramAgentEntry) {
             .plan_share
             .map(|share| format!(", {share}% of a quota window each"))
             .unwrap_or_default(),
-        match (agent.pay_past_plan, agent.credits) {
-            (true, Some(credits)) => format!(
-                "; it may go on past its plan's quota, which costs you more, up to {credits} \
-                 credits a task"
+        match (agent.pay_past_plan, agent.past_plan_tokens) {
+            (true, Some(most)) => format!(
+                "; it may go on past its plan's quota, which costs you more, for up to {} tokens \
+                 a task",
+                oath_runtime::options::grouped(most)
             ),
             (true, None) => "; it may go on past its plan's quota, which costs you more".to_owned(),
             (false, _) => "; it never pays past its plan".to_owned(),

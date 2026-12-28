@@ -478,6 +478,30 @@ fn one_line(text: &str) -> String {
     line
 }
 
+/// Each configured agent program that could be given no task, and why: found
+/// without running one.
+#[must_use]
+pub fn program_agents(
+    directories: &oath_extensions::ExtensionDirectories,
+    programs: &crate::config::ProgramAgentsConfig,
+) -> Vec<EnvironmentFinding> {
+    crate::program_access::configured(directories)
+        .iter()
+        .flat_map(|(name, config)| {
+            crate::program_access::unready(programs, name, config)
+                .into_iter()
+                .map(move |unready| {
+                    EnvironmentFinding::new(
+                        FindingKind::ProgramAgentUnready,
+                        format!("agent program {name}"),
+                        format!("it could be given no task: {}", one_line(&unready.why)),
+                        Some(unready.fix),
+                    )
+                })
+        })
+        .collect()
+}
+
 /// What `--deployments` found: each finding, and each deployment reached
 /// or not asked, by name, for the report.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

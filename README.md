@@ -128,6 +128,15 @@ reaches your folder only after a verifier has passed it and you have
 approved it. Children get no more authority than their parent and a share
 of its budget, and several run at once.
 
+**Gives work to other agents you have.** Google's Antigravity, on the plan you
+pay Google for, or any program that speaks the Agent Client Protocol, takes
+whole tasks from your main agent, whatever model that runs on. It works in its
+own copy of the project, in a sandbox that holds its sign-in and runs no
+command; oath runs its commands in another. It asks when it is unsure, you can
+speak to it as it works, a task that stops goes on where it was, and what it
+changed is read from the files, reviewed and published like any worker's.
+`oath agents add` sets one up.
+
 **Uses your skills and MCP servers.** The agent searches a catalog of the
 skills and MCP servers you configured and takes only the tools it needs. A
 local server runs in a sandbox of its own; a remote one is reached over
@@ -202,6 +211,8 @@ exactly what `oath uninstall` removes.
 - [The shell](guide/shell.md): the full-screen client, its keys, commands
   and themes.
 - [Your editor](guide/editor.md): Neovim through ACP, and Fresh.
+- [Agent programs as workers](guide/agent-programs.md): giving tasks to
+  Antigravity, on the plan you have, or to any other agent you run.
 - [The sandbox](guide/sandbox.md): what an agent's commands can see, your
   toolchain, kernels, and answering what they ask.
 - [Data](guide/data.md): every place oath writes, backup, restore and

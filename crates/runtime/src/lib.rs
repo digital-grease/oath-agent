@@ -580,6 +580,7 @@ pub mod program_agents;
 pub mod program_calls;
 pub mod program_tasks;
 mod program_terminal;
+mod program_time;
 pub mod program_worker;
 pub mod python;
 pub mod questions;
@@ -788,6 +789,11 @@ pub use oath_execution::egress::forwarder::{
 /// fixtures do before their temporary directories are removed, the command
 /// line's among them, which reaches the execution crate only through this one.
 pub use oath_execution::isolation::make_removable;
+/// What an agent program signing its person in opens a page with in its
+/// sandbox, the body of the installed binary's hidden subcommand.
+pub use oath_execution::program_agent::browser::{
+    SUBCOMMAND as PROGRAM_BROWSER_SUBCOMMAND, run as run_program_browser,
+};
 /// What an agent program starts in its sandbox to reach this host's tools,
 /// the body of the installed binary's hidden subcommand.
 pub use oath_execution::program_agent::tools_link::{

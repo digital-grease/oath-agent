@@ -75,6 +75,48 @@ pub fn named(tasks: &[(ProgramTaskId, String)], named: &str) -> Option<ProgramTa
     }
 }
 
+/// Which of `programs` a person speaks to by `rest`, what they wrote after
+/// `tell`, and what they say: the one its first word names, or the only one
+/// there is.
+///
+/// # Errors
+///
+/// Returns what to tell them where there is none, several and none named, or
+/// nothing said.
+pub fn spoken_to(
+    programs: &[(ProgramTaskId, String)],
+    rest: &str,
+    tell: &str,
+) -> Result<(ProgramTaskId, String), String> {
+    let rest = rest.trim();
+    let (first, after) = rest
+        .split_once(char::is_whitespace)
+        .map_or((rest, ""), |(first, after)| (first, after.trim()));
+    let (task, words) = match (named(programs, first), programs) {
+        (Some(task), _) => (task, after),
+        (None, []) => {
+            return Err("no agent program of this session is at work or paused".to_owned());
+        }
+        (None, [(only, _)]) => (*only, rest),
+        (None, several) => {
+            let named: Vec<String> = several
+                .iter()
+                .map(|(task, program)| label(program, task))
+                .collect();
+            return Err(format!(
+                "say which, by the end of its name: {}; `{tell} <which> <words>`",
+                named.join(", ")
+            ));
+        }
+    };
+    if words.is_empty() {
+        return Err(format!(
+            "say something to it: `{tell} [<program's task>] <words>`"
+        ));
+    }
+    Ok((task, words.to_owned()))
+}
+
 /// A `program_task.*` frame in words, for a client whose person speaks to a
 /// program with `tell`; `None` for one that says nothing a person is not told
 /// otherwise.
@@ -224,7 +266,7 @@ fn pause_words(pause: &ProgramPauseSummary, task: &str, tell: &str) -> String {
         }
         ProgramPauseName::BudgetSpent => format!(
             "it has used what its task may; {again} --tokens <n>`, `--plan-percent <n>` or \
-             `--credits <n>` gives it more"
+             `--past-plan-tokens <n>` gives it more"
         ),
         ProgramPauseName::SessionPaused => {
             "its session is paused, and it goes on when that does".to_owned()
@@ -289,8 +331,8 @@ fn used_words(
                     .map_or_else(String::new, |most| format!(" of {most}%"))
             ));
         }
-        if let Some(credits) = used.credits {
-            parts.push(format!("{credits} credits past it"));
+        if let Some(past) = used.past_plan_tokens.filter(|past| *past > 0) {
+            parts.push(format!("{} tokens past it", tokens(past)));
         }
     }
     if parts.is_empty() {
@@ -422,6 +464,36 @@ mod tests {
         }
         for words in ["9b", "beef", "green", "antigravity"] {
             assert!(named(&tasks, words).is_none(), "{words}");
+        }
+    }
+    // One at work needs no naming; of several the person is told their names,
+    // and saying nothing is not telling.
+    #[test]
+    fn a_person_speaks_to_the_one_they_name_or_the_only_one() {
+        let one = (TASK.parse().unwrap(), "agy".to_owned());
+        let other: ProgramTaskId = "program_task_018f2c1e-0000-7000-8000-0000deadbeef"
+            .parse()
+            .unwrap();
+        let several = [one.clone(), (other, "own".to_owned())];
+        let alone = &several[..1];
+        let said = |programs, rest| spoken_to(programs, rest, "/tell");
+        assert_eq!(said(alone, "try  again"), Ok((one.0, "try  again".into())));
+        assert_eq!(
+            said(&several, "deadbeef try again"),
+            Ok((other, "try again".into()))
+        );
+        let which = said(&several, "try again").unwrap_err();
+        assert!(
+            which.contains(&label("agy", &one.0)) && which.contains("`/tell <which> <words>`"),
+            "{which}"
+        );
+        assert!(
+            said(&[], "try again")
+                .unwrap_err()
+                .contains("no agent program")
+        );
+        for nothing in ["", "  ", "4f2a1c9b"] {
+            assert!(said(alone, nothing).unwrap_err().contains("say something"));
         }
     }
 }

@@ -930,7 +930,7 @@ impl InProcessSessionRuntime {
         }
         let more = with.more_tokens.is_some()
             || with.more_plan_percent.is_some()
-            || with.more_credits.is_some();
+            || with.more_past_plan_tokens.is_some();
         let pause = given.pause;
         match pause.map(|pause| pause.reason) {
             None if given.is_running() && with.more_time_ms.is_none() && !more => {
@@ -1578,9 +1578,9 @@ impl InProcessSessionRuntime {
     /// where it had given its report and been told nothing since. One with no
     /// conversation to take up is `LOST`, what it changed kept. One recorded
     /// and never begun waits to be, with the turn that delegated it. How long
-    /// it worked before its host died is not known, so not counted: what stops
-    /// a task that kills its host is the count of its stops. Each change is
-    /// caused by `cause`, the host's recovery. Returns how many it stopped.
+    /// it worked before its host died counts against its time, as far as the
+    /// host is known to have lived. Each change is caused by `cause`, the
+    /// host's recovery. Returns how many it stopped.
     ///
     /// # Errors
     ///
@@ -1641,7 +1641,11 @@ impl InProcessSessionRuntime {
                     until: None,
                     goes_on: None,
                 };
-                records.paused(&task, pause, task.worked_ms, &used, caused_by)?;
+                let worked = match alive {
+                    Some(alive) => crate::program_time::worked_until(&self.db, &task, alive)?,
+                    None => task.worked_ms,
+                };
+                records.paused(&task, pause, worked, &used, caused_by)?;
             } else {
                 records.end(
                     &task,
@@ -1961,8 +1965,8 @@ pub struct GoingOn {
     pub more_tokens: Option<u64>,
     /// How much more of its plan's window, in percent of it.
     pub more_plan_percent: Option<u32>,
-    /// How much more past its plan, in its credits.
-    pub more_credits: Option<u32>,
+    /// How many more tokens past its plan.
+    pub more_past_plan_tokens: Option<u64>,
     /// Another model, by the program's name for it.
     pub model: Option<String>,
     /// Another effort.
@@ -1999,7 +2003,7 @@ impl GoingOn {
         if let (Some(tokens), Some(more)) = (now.tokens, self.more_tokens) {
             limits.tokens = Some(tokens.saturating_add(more));
         }
-        let add = |held: Option<u32>, more: Option<u32>, most: Option<u32>, what: &str| {
+        let add = |held: Option<u64>, more: Option<u64>, most: Option<u64>, what: &str| {
             let (Some(held), Some(more)) = (held, more) else {
                 return Ok(held);
             };
@@ -2013,13 +2017,18 @@ impl GoingOn {
             }
         };
         limits.plan_percent = add(
-            now.plan_percent,
-            self.more_plan_percent,
-            most.plan_percent,
+            now.plan_percent.map(u64::from),
+            self.more_plan_percent.map(u64::from),
+            most.plan_percent.map(u64::from),
             "percent of a window of its plan",
         )?
-        .map(|percent| percent.min(100));
-        limits.credits = add(now.credits, self.more_credits, most.credits, "credits")?;
+        .and_then(|percent| u32::try_from(percent.min(100)).ok());
+        limits.past_plan_tokens = add(
+            now.past_plan_tokens,
+            self.more_past_plan_tokens,
+            most.past_plan_tokens,
+            "tokens past its plan",
+        )?;
         limits
             .validate()
             .map_err(|error| cannot(error.to_string()))?;
@@ -2067,7 +2076,7 @@ pub fn persons_paused_words(
         ),
         Reason::BudgetSpent => format!(
             "It has used what its task may. To give it more: `oath agents resume {id} --tokens \
-             <n>`, `--plan-percent <n>` or `--credits <n>`."
+             <n>`, `--plan-percent <n>` or `--past-plan-tokens <n>`."
         ),
         Reason::Question => format!(
             "It waits for an answer to its question. To answer it: `oath agents tell {id} \

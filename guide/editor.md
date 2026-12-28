@@ -100,9 +100,13 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   already ended says how it ended instead.
 - **Why a turn failed.** A failed turn's error says why, in the same words
   the shell prints, and its data holds each deployment the turn tried.
-- **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>` and `/redo`,
-  and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as the
-  editor's commands.
+- **Agent programs.** A task your agent gives an [agent
+  program](agent-programs.md) is a tool call of its own, under the program's
+  name, showing what it says and does as it works. `/tell <words>` speaks to it,
+  or answers what it asked.
+- **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo` and
+  `/tell`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
+  the editor's commands.
 - **Usage.** ACP has no place for a turn's tokens and cost, so the editor
   does not show them: `oath session show <session>` and the shell's status
   bar do.

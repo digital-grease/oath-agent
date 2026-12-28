@@ -11,8 +11,9 @@
 //! The machine's checks ([`environment`]) run always, and beside a serving
 //! daemon too: bubblewrap, user namespaces, the cgroup, `prlimit`, `uv`, the
 //! keyring and the socket's path, a serving daemon's replaced executable
-//! and changed configuration, each declared deployment with
-//! `--deployments`, and each program `--run` names. Beside a serving daemon
+//! and changed configuration, each configured agent program, each declared
+//! deployment with `--deployments`, each agent program asked with `--agents`,
+//! and each program `--run` names. Beside a serving daemon
 //! doctor runs them alone and says the store's check waits for the daemon
 //! to stop, rather than refusing; `--environment` runs them alone anywhere,
 //! needing no store. They write nothing, start no daemon and record no
@@ -83,6 +84,12 @@ pub(crate) struct DoctorArgs {
     /// which no provider charges for, and say which cannot be reached.
     #[arg(long)]
     deployments: bool,
+
+    /// Also run each configured agent program in its sandbox and ask it its
+    /// version, whether it is signed in and the models its plan has, which takes
+    /// no model and nothing of its plan.
+    #[arg(long)]
+    agents: bool,
 
     /// Run PROGRAM's `--version` in a sandbox and say whether it ran; may be
     /// given more than once.
@@ -268,7 +275,7 @@ pub(crate) fn run(cli: &Cli, args: &DoctorArgs) -> u8 {
         // cgroup, so the orphans the store's check counts are read as a host
         // that has not looked for its own.
         match look(cli, args) {
-            Ok(report) => Store::Looked(report),
+            Ok(report) => Store::Looked(Box::new(report)),
             Err(error) => Store::CouldNotLook(error.to_string()),
         }
     };
@@ -316,7 +323,7 @@ enum Store {
     NotAsked,
     /// A daemon serves at this endpoint, so its lock is held.
     Waits(String),
-    Looked(Report),
+    Looked(Box<Report>),
     CouldNotLook(String),
 }
 

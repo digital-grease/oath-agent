@@ -200,7 +200,7 @@ impl Lab {
     pub(crate) fn programs(&self) -> ProgramAgentsConfig {
         ProgramAgentsConfig {
             sign_ins: self.sign_ins(),
-            tools: ToolsLink::new(self.at("bin/oath-tools"), Vec::new()),
+            tools: ToolsLink::new(self.at("bin/oath-tools"), Vec::new(), Vec::new()),
             home: Some(self.at("person")),
             runtime: self.at("run"),
             timing: self.timing,
@@ -246,6 +246,7 @@ impl Lab {
                 &name,
                 &config,
                 TokenPlace::File,
+                None,
                 &mut InLines::of(&mut typing),
             )
             .await
@@ -1156,6 +1157,7 @@ async fn a_program_whose_host_died_is_paused_where_it_was() {
     let recovered = recovery.finish(&next).unwrap();
     assert_eq!(recovered.counts.program_tasks_stopped, 1);
     let task = &lab.tasks(session)[0];
+    assert!(task.worked_ms > 0, "what it worked counts: {task:?}");
     assert_eq!(
         task.pause.map(|p| p.reason),
         Some(ProgramPauseReason::HostStopped)
@@ -1170,6 +1172,58 @@ async fn a_program_whose_host_died_is_paused_where_it_was() {
         Some(ProgramTaskEnding::Finished)
     );
     next.shutdown().await;
+}
+
+// A host down for long does not set a program to work again by itself: what it was
+// doing may no longer be wanted, so its session waits for its person, who has it go
+// on where it was. No more does one whose hosts keep stopping under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_stopped_for_long_or_again_and_again_waits_for_its_person() {
+    for (stops, away) in [(1, Duration::from_secs(2 * 60 * 60)), (3, Duration::ZERO)] {
+        let lab = Arc::new(Lab::new().await);
+        let mut lines = ["DO step one", "DO wait"].repeat(stops);
+        lines.push("DO report One.");
+        let (mut host, session) = begun(&lab, &lines).await;
+        for stop in 1..=stops {
+            let (interrupt, turn) = going(&host, session);
+            until("it is at work", || {
+                let events = lab.events(session);
+                let steps = events
+                    .iter()
+                    .filter(|e| matches!(e.payload, DomainEvent::ProgramStepEnded(_)));
+                steps.count() == stop
+            })
+            .await;
+            interrupt.interrupt();
+            let _ = tokio::time::timeout(PATIENCE, turn)
+                .await
+                .expect("a stopping turn ends");
+            host.shutdown().await;
+            drop(host);
+            if stop == stops {
+                lab.clock.advance(away);
+            }
+            host = lab.host(&model(vec![fixed(said("one is there"))]).await);
+            assert_eq!(
+                host.resumable_sessions().unwrap().is_empty(),
+                stop == stops,
+                "stopped {stop} of {stops} times, away {away:?}"
+            );
+        }
+        assert!(
+            lab.has(session, |e| matches!(
+                e,
+                DomainEvent::TaskContinuationHeld(_)
+            )),
+            "its person is told it waits for them"
+        );
+        let outcome = tokio::time::timeout(PATIENCE, host.resume(session, Cancellation::new()))
+            .await
+            .expect("it goes on at their word")
+            .unwrap();
+        assert_eq!(outcome.assistant_message.as_deref(), Some("one is there"));
+        host.shutdown().await;
+    }
 }
 
 // A question nobody answers soon does not keep a program running: it is paused,
@@ -1331,6 +1385,77 @@ async fn a_plan_that_runs_out_pauses_a_task_and_another_model_goes_on_with_it() 
         "{why}"
     );
     assert_eq!(task.runs, 0);
+    host.shutdown().await;
+}
+
+// Where its person lets it pay past its plan, a task goes on with nothing left of
+// it, for as many tokens as they said and no more; only they let it use more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_let_go_past_its_plan_is_stopped_at_the_tokens_it_was_given() {
+    let mut lab = Lab::configured(&format!(
+        "{CONFIGURED}pay_past_plan = true\npast_plan_tokens = 1000\n"
+    ))
+    .await;
+    lab.timing.looks = Duration::from_millis(200);
+    lab.plan(&[window("Gemini Neon", 0.0, Some("2036-01-01T00:00:00Z"))]);
+    let model = model(vec![
+        fixed(delegate(
+            "implementer",
+            &[
+                "DO use 400 100",
+                "DO write src/a.rs one",
+                "DO step one",
+                "DO use 900 200",
+                "DO wait",
+            ],
+        )),
+        fixed(call("agents.join", json!({}))),
+        Box::new(|body| {
+            call(
+                "agents.restart",
+                json!({"program_task_id": task_in(body),
+                       "more": {"past_plan_tokens": 5_000}}),
+            )
+        }),
+        fixed(said("it used what it was given")),
+    ])
+    .await;
+    let host = lab.host(&model);
+    let session = host.create_session("a").await.unwrap();
+    lab.say(&host, session, "write it").await;
+    let task = lab.tasks(session)[0].clone();
+    assert_eq!(
+        task.pause.map(|p| p.reason),
+        Some(ProgramPauseReason::BudgetSpent),
+        "{:?}",
+        lab.observed(session, "agents.join")
+    );
+    assert_eq!(
+        task.report.unwrap().past_plan_tokens,
+        Some(1_100),
+        "all of it was past the plan"
+    );
+    let refused = &lab.observed(session, "agents.restart")[0];
+    assert!(
+        !refused.0 && refused.1.contains("only they can let it use more"),
+        "{refused:?}"
+    );
+    host.go_on_with_program_as(
+        LOCAL_USER,
+        task.id,
+        &GoingOn {
+            more_past_plan_tokens: Some(5_000),
+            say: Some("DO report One.".into()),
+            ..GoingOn::default()
+        },
+    )
+    .await
+    .unwrap();
+    host.program_settled(task.id).await;
+    assert_eq!(
+        lab.tasks(session)[0].ending,
+        Some(ProgramTaskEnding::Finished)
+    );
     host.shutdown().await;
 }
 
@@ -1640,7 +1765,7 @@ async fn code_gives_a_program_a_task_and_joins_it() {
     let code = "from oath import agents\n\
                 task = await agents.delegate_program(\
                 'DO read src/lib.rs\\nDO report It adds.', 'antigravity', 'explorer')\n\
-                print('r=' + (await task.join()).summary)";
+                print('r=' + (await task.join())[0].summary)";
     let model = model(vec![
         fixed(call("python.execute", json!({ "code": code }))),
         fixed(said("done")),
@@ -1648,11 +1773,22 @@ async fn code_gives_a_program_a_task_and_joins_it() {
     .await;
     let host = lab.host(&model);
     let session = host.create_session("a").await.unwrap();
-    let outcome = lab.say(&host, session, "ask it").await;
+    // A call from code waits where it is for its person's answer.
+    let answered = async {
+        until("its question", || !lab.pending().is_empty()).await;
+        lab.answer(&lab.pending()[0], ApprovalResolution::AllowedSession);
+    };
+    let (outcome, ()) = tokio::join!(lab.say(&host, session, "ask it"), answered);
     assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
     let ran = lab.observed(session, "python.execute");
+    // What reached the code is said to the model as whose it is.
+    let named = format!(
+        "agent program's task {} ended COMPLETED",
+        lab.tasks(session)[0].id
+    );
     assert!(
-        ran.iter().any(|(_, said)| said.contains("r=It adds.")),
+        ran.iter()
+            .any(|(_, said)| said.contains("r=It adds.") && said.contains(&named)),
         "{ran:?}"
     );
     assert_eq!(

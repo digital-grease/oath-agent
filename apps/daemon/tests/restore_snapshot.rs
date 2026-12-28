@@ -102,9 +102,15 @@ async fn a_snapshot_names_the_session_its_conversation_continues_in() {
         .unwrap();
     let events = SqliteEventStore::from_writer(&writer);
     let snapshot = |session| {
-        oath_daemon::snapshot::build(&db, &events, artifacts.as_ref(), session)
-            .unwrap()
-            .continued_in
+        oath_daemon::snapshot::build(
+            &db,
+            &events,
+            artifacts.as_ref(),
+            session,
+            oath_core::Timestamp::UNIX_EPOCH,
+        )
+        .unwrap()
+        .continued_in
     };
     assert_eq!(snapshot(session_id), None, "continued by nothing");
     let turn = oath_store::repository::session::list_turns(&db.reader().unwrap(), session_id)

@@ -103,6 +103,7 @@ async fn a_program_signs_its_person_in_as_it_says_and_its_tasks_are_gone_on_with
             &name,
             &config,
             TokenPlace::File,
+            None,
             &mut AtTheirs::typing("shut"),
         )
         .await
@@ -118,7 +119,7 @@ async fn a_program_signs_its_person_in_as_it_says_and_its_tasks_are_gone_on_with
     );
     let mut theirs = AtTheirs::typing("open");
     let signed = access
-        .sign_in(&name, &config, TokenPlace::File, &mut theirs)
+        .sign_in(&name, &config, TokenPlace::File, None, &mut theirs)
         .await
         .unwrap();
     assert_eq!(signed.record.program_version.as_deref(), Some("0.3"));
@@ -191,7 +192,7 @@ async fn a_program_signs_its_person_in_as_it_says_and_its_tasks_are_gone_on_with
 
     assert_eq!(
         access.sign_out(&name, Some(&config)).await.unwrap(),
-        SignedOut::HereAlone(None)
+        SignedOut::ByTheProgram
     );
     assert_eq!(
         access.sign_out(&name, Some(&config)).await.unwrap(),
@@ -269,4 +270,60 @@ async fn a_program_given_a_key_holds_a_stand_in_and_its_task_ends_with_its_run()
         !refused.0 && refused.1.contains("`conversations`"),
         "{refused:?}"
     );
+}
+
+/// A program that speaks nothing: told its task as it starts, it works and
+/// prints what came of it.
+const SILENT: &str = "#!/bin/sh\ntask=$(cat)\necho \"$task\" > said.txt\n\
+    case $task in *FAIL*) echo 'it broke' >&2; exit 3;; esac\necho 'Did as told.'\n";
+
+// One that speaks nothing is given its task on its input, and what it prints is
+// its answer; what it changed is read from its view. It is told nothing more and
+// asked nothing, and one that ends badly says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_speaks_nothing_does_one_task_and_answers_by_what_it_prints() {
+    let lab = Lab::with_nothing();
+    lab.executable("bin/silent", SILENT);
+    std::fs::write(
+        lab.at("config/integrations/own.toml"),
+        format!(
+            "schema_version = 1\nprotocol = \"program\"\nprogram = \"command\"\n\
+             commands = false\nwall_time_minutes = 5\ntask_input = \"stdin\"\n\
+             command = [\"{program}\"]\ndirectory = \"{folder}\"\n",
+            program = lab.at("bin/silent").display(),
+            folder = lab.at("bin").display(),
+        ),
+    )
+    .unwrap();
+    let model = model(vec![
+        fixed(give(&["Write what you are told: marzipan."], json!({}))),
+        fixed(call("agents.join", json!({}))),
+        Box::new(|body| {
+            call(
+                "agents.message",
+                json!({"to_program_task": task_in(body), "type": "COORDINATION", "body": "More."}),
+            )
+        }),
+        fixed(give(&["FAIL at it."], json!({}))),
+        fixed(call("agents.join", json!({}))),
+        fixed(said("done")),
+    ])
+    .await;
+    let host = lab.host(&model);
+    let session = host.create_session("one task").await.unwrap();
+    let outcome = lab.say(&host, session, "have it done").await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let tasks = lab.tasks(session);
+    let [did, broke] = tasks.as_slice() else {
+        panic!("{:?}", lab.observed(session, "agents.delegate_program"));
+    };
+    assert_eq!(did.ending, Some(ProgramTaskEnding::Finished));
+    assert_eq!(broke.ending, Some(ProgramTaskEnding::Failed));
+    assert_eq!(lab.changes(did)[0].file_changes.len(), 1);
+    let joins = lab.observed(session, "agents.join");
+    assert!(joins[0].1.contains("Did as told."), "{joins:?}");
+    assert!(joins[1].1.contains("it broke"), "{joins:?}");
+    let told = &lab.observed(session, "agents.message")[0];
+    assert!(!told.0, "it is over, and could not have heard: {told:?}");
+    host.shutdown().await;
 }

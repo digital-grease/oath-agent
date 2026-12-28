@@ -1472,7 +1472,7 @@
           ]
         },
         "worked_ms": {
-          "description": "How long it has worked, in milliseconds, up to its last stop.",
+          "description": "How long it has worked, in milliseconds, up to its last stop, or for one\nat work, to when this was read.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -1760,13 +1760,13 @@
           "format": "uint32",
           "minimum": 0
         },
-        "credits": {
-          "description": "What it may spend past its plan, in the program's own credits.",
+        "past_plan_tokens": {
+          "description": "Tokens it may use past its plan, once that has nothing left.",
           "type": [
             "integer",
             "null"
           ],
-          "format": "uint32",
+          "format": "uint64",
           "minimum": 0
         }
       },
@@ -1814,13 +1814,13 @@
           "format": "uint32",
           "minimum": 0
         },
-        "credits": {
-          "description": "What it spent past its plan, in its credits.",
+        "past_plan_tokens": {
+          "description": "Of its tokens, those it used once its plan had nothing left.",
           "type": [
             "integer",
             "null"
           ],
-          "format": "uint32",
+          "format": "uint64",
           "minimum": 0
         }
       }

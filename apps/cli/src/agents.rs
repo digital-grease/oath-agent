@@ -89,6 +89,10 @@ pub(crate) enum AgentCommand {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Set up an agent program on this machine as a worker, such as
+    /// Antigravity: what it may do, your sign-in to it and its model, each
+    /// asked for, or given by a flag.
+    Add(crate::setup::programs::AddProgramArgs),
     /// Sign in to an agent program that signs you in itself.
     ///
     /// The program runs in a sandbox and signs you in as it does when you run
@@ -102,6 +106,10 @@ pub(crate) enum AgentCommand {
         /// Print the address to open rather than opening a browser.
         #[arg(long)]
         no_browser: bool,
+        /// The way of its own it signs you in by, where it has several: asked
+        /// for when not given.
+        #[arg(long, value_name = "WAY")]
+        method: Option<String>,
         /// Where the sign-in is kept: your keyring, or a protected file in the
         /// host's state directory.
         #[arg(long, value_enum, default_value = "keyring")]
@@ -128,9 +136,9 @@ pub(crate) struct GoingOnArgs {
     /// How much more of its plan's window it may use, in percent of it.
     #[arg(long, value_name = "N")]
     plan_percent: Option<u32>,
-    /// How many more credits it may spend past its plan.
+    /// How many more tokens it may use past its plan, which costs you more.
     #[arg(long, value_name = "N")]
-    credits: Option<u32>,
+    past_plan_tokens: Option<u64>,
     /// Another of the program's models, by its name for it.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
@@ -151,7 +159,7 @@ impl GoingOnArgs {
             more_time_ms: self.minutes.map(|minutes| u64::from(minutes) * 60_000),
             more_tokens: self.tokens,
             more_plan_percent: self.plan_percent,
-            more_credits: self.credits,
+            more_past_plan_tokens: self.past_plan_tokens,
             model: self.model.clone(),
             effort: self.effort.clone(),
             when_plan_returns: self.when_plan_returns,
@@ -194,6 +202,7 @@ impl AgentCommand {
             }
             Self::Tell { .. }
             | Self::Resume { .. }
+            | Self::Add(_)
             | Self::SignIn { .. }
             | Self::SignOut { .. } => None,
         }
@@ -217,9 +226,11 @@ impl AgentCommand {
             Self::Tell { run, .. } | Self::Resume { run, .. } | Self::Cancel { run, .. } => {
                 Some(run)
             }
-            Self::List { .. } | Self::Show { .. } | Self::SignIn { .. } | Self::SignOut { .. } => {
-                None
-            }
+            Self::List { .. }
+            | Self::Show { .. }
+            | Self::Add(_)
+            | Self::SignIn { .. }
+            | Self::SignOut { .. } => None,
         }
     }
 
@@ -293,12 +304,14 @@ pub(crate) fn run(
             Some(agent) => cancel_agent(cli, remote, in_session(of)?.id(), *agent, run),
             None => cancel_task(cli, remote, a_task(of)?.id(), run),
         },
+        AgentCommand::Add(args) => crate::setup::programs::add(cli, remote, args),
         AgentCommand::SignIn {
             program,
             no_browser,
+            method,
             store,
-        } => crate::program_sign_in::sign_in(cli, program, *no_browser, *store),
-        AgentCommand::SignOut { program } => crate::program_sign_in::sign_out(cli, program),
+        } => crate::program_sign_in::sign_in(program, *no_browser, method.as_deref(), *store),
+        AgentCommand::SignOut { program } => crate::program_sign_in::sign_out(program),
     }
 }
 
@@ -308,7 +321,7 @@ fn going_on(with: ProgramGoingOn) -> GoingOn {
         more_time_ms: with.more_time_ms,
         more_tokens: with.more_tokens,
         more_plan_percent: with.more_plan_percent,
-        more_credits: with.more_credits,
+        more_past_plan_tokens: with.more_past_plan_tokens,
         model: with.model,
         effort: with.effort,
         when_plan_returns: with.when_plan_returns,
@@ -446,7 +459,7 @@ pub(crate) fn workers(
                             )
                         })
                         .collect(),
-                        tasks: oath_runtime::inspect::program_tasks(&db, &events, session)
+                        tasks: oath_runtime::inspect::program_tasks(&db, &events, session, None)
                             .map_err(CliError::Runtime)?
                             .iter()
                             .map(oath_daemon::snapshot::program_task_summary)

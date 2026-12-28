@@ -206,7 +206,7 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("max_running", true),
             ("wall_time_minutes", true),
             ("pay_past_plan", true),
-            ("credits", true),
+            ("past_plan_tokens", true),
             ("plan_share", true),
             ("own_rules", true),
             // Shows it no file, keeps no conversation and gives it no way to
@@ -610,7 +610,7 @@ fn no_agent_programs_key_allows_more_empty_or_absent() {
             panic!("an agent program");
         };
         assert!(!config.commands && !config.pay_past_plan && !config.own_rules);
-        assert!(config.network.is_empty() && config.credits.is_none());
+        assert!(config.network.is_empty() && config.past_plan_tokens.is_none());
         assert!(config.max_running >= 1 && config.wall_time_minutes >= 1);
         assert_eq!(config.plan_share, None);
     }

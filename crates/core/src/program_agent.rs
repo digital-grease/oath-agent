@@ -113,10 +113,11 @@ pub struct ProgramAgentConfig {
     /// the program offers that.
     #[serde(default)]
     pub pay_past_plan: bool,
-    /// The most one task may spend past the plan, in the program's own
-    /// credits: given exactly when it may.
+    /// The most tokens one task may use past the plan: given exactly when it may.
+    /// In tokens and not in money or in the program's credits, neither of which
+    /// it says it spent, so no limit in them could be held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<u32>,
+    pub past_plan_tokens: Option<u64>,
     /// The most of a quota window one task may use, in percent. No limit when
     /// absent: a stop nobody asked for would be a surprise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,9 +351,10 @@ impl ProgramAgentConfig {
                  site when it needs one",
             );
         }
-        if self.pay_past_plan != self.credits.is_some() || self.credits == Some(0) {
+        if self.pay_past_plan != self.past_plan_tokens.is_some() || self.past_plan_tokens == Some(0)
+        {
             return malformed(
-                "program_agent.credits",
+                "program_agent.past_plan_tokens",
                 "a program that may pay past its plan is given the most one task may spend, and \
                  only such a program",
             );
@@ -472,9 +474,9 @@ pub struct ProgramLimits {
     /// The share of a quota window of its plan's, in percent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_percent: Option<u32>,
-    /// What it may spend past its plan, in the program's own credits.
+    /// Tokens it may use past its plan, once that has nothing left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<u32>,
+    pub past_plan_tokens: Option<u64>,
 }
 
 impl Default for ProgramLimits {
@@ -484,7 +486,7 @@ impl Default for ProgramLimits {
             wall_time_ms: ProgramAgentConfig::DEFAULT_WALL_TIME_MINUTES as u64 * 60_000,
             tokens: None,
             plan_percent: None,
-            credits: None,
+            past_plan_tokens: None,
         }
     }
 }
@@ -503,7 +505,7 @@ impl ProgramLimits {
             wall_time_ms: self.wall_time_ms.min(other.wall_time_ms),
             tokens: least(self.tokens, other.tokens),
             plan_percent: least(self.plan_percent, other.plan_percent),
-            credits: least(self.credits, other.credits),
+            past_plan_tokens: least(self.past_plan_tokens, other.past_plan_tokens),
         }
     }
 
@@ -514,7 +516,7 @@ impl ProgramLimits {
     /// Returns [`DomainError::Malformed`].
     pub fn validate(&self) -> Result<(), DomainError> {
         let malformed = |field, reason| Err(DomainError::Malformed { field, reason });
-        if self.wall_time_ms == 0 || self.tokens == Some(0) || self.credits == Some(0) {
+        if self.wall_time_ms == 0 || self.tokens == Some(0) || self.past_plan_tokens == Some(0) {
             return malformed("program_limits", "a limit of nothing is no task at all");
         }
         if self
@@ -533,10 +535,7 @@ impl ProgramLimits {
     /// an agent.
     #[must_use]
     pub fn reached(&self, used: &ProgramReport) -> Option<&'static str> {
-        let tokens = used
-            .input_tokens
-            .unwrap_or(0)
-            .saturating_add(used.output_tokens.unwrap_or(0));
+        let tokens = used.tokens();
         if self.tokens.is_some_and(|limit| tokens >= limit) {
             return Some("the tokens it was given");
         }
@@ -547,10 +546,10 @@ impl ProgramLimits {
             return Some("the share of its plan it was given");
         }
         if self
-            .credits
-            .is_some_and(|limit| used.credits.unwrap_or(0) >= limit)
+            .past_plan_tokens
+            .is_some_and(|limit| used.past_plan_tokens.unwrap_or(0) >= limit)
         {
-            return Some("the credits it was given");
+            return Some("the tokens it was given past its plan");
         }
         None
     }
@@ -610,7 +609,8 @@ pub enum ProgramPauseReason {
     PlanSpent,
     /// Its wall time ran out.
     OutOfTime,
-    /// It used the tokens, the credits or the share of the plan it was given.
+    /// It used the tokens, within its plan or past it, or the share of the plan
+    /// it was given.
     BudgetSpent,
     /// Its session was paused.
     SessionPaused,
@@ -784,12 +784,24 @@ pub struct ProgramReport {
     /// program told it before and after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_permille: Option<u32>,
-    /// What it spent past its plan, in its own credits, where it may.
+    /// Of its tokens, those it used once its plan had nothing left, where it may
+    /// go on past it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<u32>,
+    pub past_plan_tokens: Option<u64>,
     /// How many actions it was refused.
     #[serde(default)]
     pub refused_actions: u32,
+}
+
+impl ProgramReport {
+    /// The tokens its model read uncached and wrote together, which its limits
+    /// are held against.
+    #[must_use]
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.output_tokens.unwrap_or(0))
+    }
 }
 
 /// A task given to a program agent: what ran, in which view, and how it ended.
@@ -1016,7 +1028,7 @@ mod tests {
             keep_days: ProgramAgentConfig::DEFAULT_KEEP_DAYS,
             wall_time_minutes: ProgramAgentConfig::DEFAULT_WALL_TIME_MINUTES,
             pay_past_plan: false,
-            credits: None,
+            past_plan_tokens: None,
             plan_share: None,
             own_rules: false,
             sign_in: None,
@@ -1226,9 +1238,9 @@ mod tests {
         let mut paying = config();
         paying.pay_past_plan = true;
         assert!(paying.validate().is_err(), "no limit");
-        paying.credits = Some(0);
+        paying.past_plan_tokens = Some(0);
         assert!(paying.validate().is_err(), "a limit of nothing");
-        paying.credits = Some(100);
+        paying.past_plan_tokens = Some(100);
         paying.validate().unwrap();
         paying.pay_past_plan = false;
         assert!(paying.validate().is_err(), "a limit on what is not allowed");
@@ -1246,7 +1258,7 @@ mod tests {
             cached_tokens: Some(500_000),
             output_tokens: Some(1_000),
             plan_permille: Some(31),
-            credits: Some(4),
+            past_plan_tokens: Some(4),
             refused_actions: 0,
         };
         assert_eq!(ProgramLimits::default().reached(&used), None);
@@ -1281,14 +1293,14 @@ mod tests {
             ),
             (
                 ProgramLimits {
-                    credits: Some(4),
+                    past_plan_tokens: Some(4),
                     ..ProgramLimits::default()
                 },
                 true,
             ),
             (
                 ProgramLimits {
-                    credits: Some(5),
+                    past_plan_tokens: Some(5),
                     ..ProgramLimits::default()
                 },
                 false,
@@ -1296,11 +1308,11 @@ mod tests {
         ] {
             assert_eq!(limits.reached(&used).is_some(), reached, "{limits:?}");
         }
-        let limits = |wall_time_ms, tokens, plan_percent, credits| ProgramLimits {
+        let limits = |wall_time_ms, tokens, plan_percent, past_plan_tokens| ProgramLimits {
             wall_time_ms,
             tokens,
             plan_percent,
-            credits,
+            past_plan_tokens,
         };
         let theirs = limits(1_000, None, Some(20), Some(50));
         let asked = limits(5_000, Some(7), Some(40), None);
@@ -1319,7 +1331,7 @@ mod tests {
                 ..ProgramLimits::default()
             },
             ProgramLimits {
-                credits: Some(0),
+                past_plan_tokens: Some(0),
                 ..ProgramLimits::default()
             },
             ProgramLimits {

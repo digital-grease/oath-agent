@@ -138,6 +138,7 @@ impl Lab {
             egress: &self.egress,
             clock: &self.clock,
             runtime: Some(self.dir.path()),
+            browser: None,
         }
     }
 
@@ -624,7 +625,7 @@ impl TaskLab {
                 keep_days: 30,
                 wall_time_minutes: 1,
                 pay_past_plan: false,
-                credits: None,
+                past_plan_tokens: None,
                 plan_share: None,
                 own_rules: true,
                 sign_in: None,
@@ -655,7 +656,7 @@ impl TaskLab {
         ProgramRun {
             config: &self.config,
             home: Some(&self.lab.dir.path().join("person")),
-            sign_in: Some(&self.sign_in),
+            sign_in: Way::of(&self.config).map(|_| &self.sign_in),
             task,
             view: &self.view,
             role,
@@ -1007,6 +1008,7 @@ fn test_tools_link() -> ToolsLink {
         ]
         .map(std::ffi::OsString::from)
         .to_vec(),
+        Vec::new(),
     )
 }
 

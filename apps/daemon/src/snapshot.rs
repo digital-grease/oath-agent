@@ -52,6 +52,7 @@ pub fn build(
     events: &dyn EventStore,
     artifacts: &dyn oath_store::artifact::ArtifactStore,
     session_id: SessionId,
+    now: oath_core::Timestamp,
 ) -> DaemonResult<SessionSnapshot> {
     // First, per the module note.
     let cursor = session_head(events, session_id)?;
@@ -149,7 +150,7 @@ pub fn build(
             .iter()
             .filter_map(oath_protocol::dto::AgentResultSummary::from_domain)
             .collect(),
-        program_tasks: oath_runtime::inspect::program_tasks(db, events, session_id)?
+        program_tasks: oath_runtime::inspect::program_tasks(db, events, session_id, Some(now))?
             .iter()
             .map(program_task_summary)
             .collect(),

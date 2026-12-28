@@ -1823,13 +1823,13 @@
           "format": "uint32",
           "minimum": 0
         },
-        "more_credits": {
-          "description": "How much more past its plan, in its credits.",
+        "more_past_plan_tokens": {
+          "description": "How many more tokens past its plan.",
           "type": [
             "integer",
             "null"
           ],
-          "format": "uint32",
+          "format": "uint64",
           "minimum": 0
         },
         "model": {

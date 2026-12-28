@@ -559,6 +559,39 @@ pub(crate) struct Worker {
     pub(crate) asking: Asking,
 }
 
+/// What a task used past its plan, of the tokens it used in all: every one since
+/// its plan was last seen with something left, since when it ran out in between
+/// nobody says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PastPlan {
+    /// While it was out before.
+    before: u64,
+    /// What it had used in all when its plan was last seen with something left.
+    within: u64,
+    out: bool,
+}
+
+impl PastPlan {
+    /// Its plan was looked at, `out` or not, `used` tokens in.
+    fn look(&mut self, out: bool, used: u64) {
+        if !out {
+            self.before = self.past(used);
+            self.within = used;
+        }
+        self.out = out;
+    }
+
+    /// How many it has used past it, `used` tokens in.
+    fn past(&self, used: u64) -> u64 {
+        let now = if self.out {
+            used.saturating_sub(self.within)
+        } else {
+            0
+        };
+        self.before.saturating_add(now)
+    }
+}
+
 /// What a task came to so far, over every run here.
 #[derive(Default)]
 struct SoFar {
@@ -568,6 +601,8 @@ struct SoFar {
     used: ProgramReport,
     /// What its plan showed.
     plan: Used,
+    /// What it used past it.
+    past: PastPlan,
     report: Option<Reported>,
     /// The last it said, whole.
     said: String,
@@ -589,7 +624,7 @@ enum Next {
 
 /// What became of a task.
 enum Outcome {
-    Ended(Ending),
+    Ended(Box<Ending>),
     Paused {
         reason: ProgramPauseReason,
         until: Option<oath_core::Timestamp>,
@@ -600,11 +635,15 @@ enum Outcome {
 
 impl Outcome {
     fn failed(why: impl Into<String>) -> Self {
-        Self::Ended(Ending::plain(ProgramTaskEnding::Failed, why))
+        Self::ended(Ending::plain(ProgramTaskEnding::Failed, why))
+    }
+
+    fn ended(ending: Ending) -> Self {
+        Self::Ended(Box::new(ending))
     }
 
     fn cancelled(why: &str) -> Self {
-        Self::Ended(Ending::plain(ProgramTaskEnding::Cancelled, why))
+        Self::ended(Ending::plain(ProgramTaskEnding::Cancelled, why))
     }
 }
 
@@ -698,6 +737,8 @@ impl Worker {
             used: self.given.report.clone().unwrap_or_default(),
             ..SoFar::default()
         };
+        so_far.past.before = so_far.used.past_plan_tokens.unwrap_or(0);
+        so_far.past.within = so_far.used.tokens();
         let outcome = self.through(&mut inbox, &mut so_far).await;
         // Nothing of its may still write in its view as that is read.
         self.supervisor.shutdown_of(self.calls.starter()).await;
@@ -759,7 +800,7 @@ impl Worker {
                     made: so_far.made,
                     worked_ms,
                     used: so_far.used,
-                    ..ending
+                    ..*ending
                 };
                 self.programs.end(&self.given, ending, None).map(|_| ())
             }
@@ -921,7 +962,7 @@ impl Worker {
         let host = |error: std::io::Error| format!("this host could not start it: {error}");
         let folder = SocketFolder::new(&self.host.runtime).map_err(host)?;
         let socket = folder.socket();
-        let listener = tokio::net::UnixListener::bind(&socket).map_err(host)?;
+        let listener = folder.listen().map_err(host)?;
         let server = ToolsServer::of(listener, self.calls.clone());
         let tools = ToolsBinding {
             socket,
@@ -1148,7 +1189,7 @@ impl Worker {
         let (prepared, folder, server) = match prepared {
             Ok(prepared) => prepared,
             Err(why) => {
-                return Outcome::Ended(Ending::plain(ProgramTaskEnding::NotStarted, why));
+                return Outcome::ended(Ending::plain(ProgramTaskEnding::NotStarted, why));
             }
         };
         let (_folder, mut server) = (folder, server);
@@ -1168,7 +1209,7 @@ impl Worker {
             Ok(credentials) => credentials,
             Err(why) => {
                 server.finish().await;
-                return Outcome::Ended(Ending::plain(ProgramTaskEnding::NotStarted, why));
+                return Outcome::ended(Ending::plain(ProgramTaskEnding::NotStarted, why));
             }
         };
         let running = self.supervisor.run(self.launch(
@@ -1196,7 +1237,7 @@ impl Worker {
         let ran = match ran {
             Ok(ran) => ran,
             Err(error) => {
-                return Outcome::Ended(Ending::plain(
+                return Outcome::ended(Ending::plain(
                     if mark.started.is_some() {
                         ProgramTaskEnding::Failed
                     } else {
@@ -1230,7 +1271,7 @@ impl Worker {
             };
         }
         let note = (!answered.unresolved.is_empty()).then(|| answered.unresolved.join("; "));
-        Outcome::Ended(Ending {
+        Outcome::ended(Ending {
             note,
             ..Ending::plain(
                 if answered.finished {
@@ -1257,7 +1298,9 @@ impl Worker {
             && let Some(plan) = self.plan_look(known).await
         {
             so_far.plan.look(&plan, self.given.model.as_deref());
-            if let Some(until) = plan.spent(self.given.model.as_deref()) {
+            let spent = plan.spent(self.given.model.as_deref());
+            so_far.past.look(spent.is_some(), so_far.used.tokens());
+            if let Some(until) = spent.filter(|_| !self.pays()) {
                 return Next::Done(self.plan_spent(until));
             }
         }
@@ -1308,7 +1351,7 @@ impl Worker {
     /// Why a task that never began its first run does not, or one taken up
     /// again cannot go on.
     fn not_begun(&self, why: String) -> Outcome {
-        Outcome::Ended(Ending::plain(
+        Outcome::ended(Ending::plain(
             if self.given.runs == 0 {
                 ProgramTaskEnding::NotStarted
             } else {
@@ -1316,6 +1359,12 @@ impl Worker {
             },
             why,
         ))
+    }
+
+    /// Whether it goes on once its plan has nothing left, as its person's
+    /// configuration lets it, for so many tokens.
+    fn pays(&self) -> bool {
+        self.config.pay_past_plan && self.given.limits.past_plan_tokens.is_some()
     }
 
     /// Its plan has nothing left: a task that began waits for it, and one that
@@ -1328,7 +1377,7 @@ impl Worker {
             };
         }
         let when = until.map_or_else(String::new, |at| format!(" until {}", at.to_rfc3339()));
-        Outcome::Ended(Ending::plain(
+        Outcome::ended(Ending::plain(
             ProgramTaskEnding::NotStarted,
             format!(
                 "{}'s plan has nothing left for this model{when}, so it was not begun: give the \
@@ -1440,7 +1489,10 @@ impl Worker {
             _socket: folder,
             server,
         };
-        match self.open(&client, started).await {
+        match self
+            .open(&client, sign_in.and_then(ProgramSignIn::method), started)
+            .await
+        {
             Ok((abilities, opened, model)) => Ok(Talking {
                 client,
                 control,
@@ -1485,40 +1537,49 @@ impl Worker {
         known::known(self.config.program).is_none() && self.calls.runs()
     }
 
-    /// Open a conversation, asking the program first to take the key it was
-    /// started with as its sign-in, where it says it wants to be asked.
-    async fn open_new(
+    /// The way a program that wants to be told at each start how it is signed in
+    /// is told: the one its person signed in by, or for one given a key, the one
+    /// its configuration names or the only one it sees to itself.
+    fn way_signed_in(
         &self,
-        client: &AcpClient,
         abilities: &oath_extensions::acp::Abilities,
-        folder: &str,
-        servers: &[ToolServer],
-    ) -> Result<Opened, AcpError> {
-        let opened = client.open(folder, servers).await;
+        signed_in_by: Option<&str>,
+    ) -> Option<String> {
         let named = self
             .config
             .sign_in
             .as_ref()
-            .and_then(|way| way.method.as_deref());
-        if !matches!(opened, Err(AcpError::NotSignedIn))
-            || (named.is_none() && self.config.env.is_empty())
-        {
-            return opened;
-        }
+            .and_then(|way| way.method.as_deref())
+            .or(signed_in_by);
         let mut own = abilities
             .sign_ins
             .iter()
-            .filter(|method| method.terminal.is_none());
-        let method = match named {
-            Some(named) => own.find(|method| method.id == named),
+            .filter(|method| method.terminal.is_none())
+            .map(|method| method.id.clone());
+        match named {
+            Some(named) => own.find(|id| id == named),
+            None if self.config.env.is_empty() => None,
             // Which of several takes a key is its person's to say.
             None => own.next().filter(|_| own.next().is_none()),
-        };
-        let Some(method) = method else {
-            return opened;
-        };
-        client.authenticate(&method.id).await?;
-        client.open(folder, servers).await
+        }
+    }
+
+    /// Open a conversation, or take its own up again.
+    async fn conversation(
+        &self,
+        client: &AcpClient,
+        abilities: &oath_extensions::acp::Abilities,
+        servers: &[ToolServer],
+    ) -> Result<Opened, AcpError> {
+        let folder = oath_execution::sandbox::WORKSPACE_TARGET;
+        match &self.conversation {
+            None => client.open(folder, servers).await,
+            Some(conversation) => {
+                client
+                    .take_up(abilities, conversation, folder, servers)
+                    .await
+            }
+        }
     }
 
     /// Agree the protocol, open or take up the conversation, and set the model
@@ -1526,6 +1587,7 @@ impl Worker {
     async fn open(
         &mut self,
         client: &AcpClient,
+        signed_in_by: Option<&str>,
         started: EventId,
     ) -> Result<(oath_extensions::acp::Abilities, Opened, Option<String>), Opening> {
         let offers = ClientOffers {
@@ -1543,14 +1605,15 @@ impl Worker {
                 command: self.host.tools.command(),
             }]
         };
-        let folder = oath_execution::sandbox::WORKSPACE_TARGET;
-        let mut opened = match &self.conversation {
-            None => self.open_new(client, &abilities, folder, &servers).await?,
-            Some(conversation) => {
-                client
-                    .take_up(&abilities, conversation, folder, &servers)
-                    .await?
+        let mut opened = match self.conversation(client, &abilities, &servers).await {
+            Err(AcpError::NotSignedIn) => {
+                let way = self
+                    .way_signed_in(&abilities, signed_in_by)
+                    .ok_or(AcpError::NotSignedIn)?;
+                client.authenticate(&way).await?;
+                self.conversation(client, &abilities, &servers).await?
             }
+            other => other?,
         };
         self.remember_offers(&opened.settings);
         self.choose(client, &mut opened).await?;
@@ -1771,9 +1834,14 @@ impl Going {
         self.say(vec![Block::Text(words.to_owned())]);
     }
 
-    /// What it has used in all.
-    fn used(&self, before: &ProgramReport) -> ProgramReport {
-        add(before, self.turn)
+    /// What it has used in all, `so_far` and in the turn it is in.
+    fn used(&self, so_far: &SoFar) -> ProgramReport {
+        let mut used = add(&so_far.used, self.turn);
+        let past = so_far.past.past(used.tokens());
+        if past > 0 {
+            used.past_plan_tokens = Some(past);
+        }
+        used
     }
 }
 
@@ -1855,7 +1923,7 @@ impl Worker {
             .await;
         }
         self.flush(&mut going, so_far);
-        so_far.used = going.used(&so_far.used);
+        so_far.used = going.used(so_far);
         going
             .talking
             .client
@@ -1924,7 +1992,7 @@ impl Worker {
                     FromProgram::Update(update, step) => {
                         self.update(going, so_far, update, step);
                         if going.stopping.is_none()
-                            && let Some(what) = limits.reached(&going.used(&so_far.used))
+                            && let Some(what) = limits.reached(&going.used(so_far))
                         {
                             tracing::info!(task = %self.given.id, what, "a program used what its task may");
                             going.stopping = Some((
@@ -1953,15 +2021,18 @@ impl Worker {
                     }
                     FromProgram::MaySearch => {}
                     FromProgram::Plan(plan) => if let Some(plan) = plan {
-                        so_far.plan.look(&plan, going.talking.model.as_deref());
+                        let model = going.talking.model.as_deref();
+                        so_far.plan.look(&plan, model);
                         so_far.used.plan_permille = so_far.plan.permille();
+                        let used = going.used(so_far).tokens();
+                        so_far.past.look(plan.spent(model).is_some(), used);
                     },
                 },
                 Some((number, ended)) = going.prompts.next(), if !going.prompts.is_empty() => {
                     if let Ok(Stopped { usage: Some(usage), .. }) = &ended {
                         going.turn = *usage;
                     }
-                    so_far.used = going.used(&so_far.used);
+                    so_far.used = going.used(so_far);
                     going.turn = TurnUsage::default();
                     // One that a later prompt took over says nothing more.
                     if number != going.last || !going.prompts.is_empty() {
@@ -2021,7 +2092,9 @@ impl Worker {
                             until: None,
                         });
                     }
-                    if limits.plan_percent.is_some() && looked.elapsed() >= timing.looks {
+                    if (limits.plan_percent.is_some() || self.pays())
+                        && looked.elapsed() >= timing.looks
+                    {
                         looked = Instant::now();
                         self.look_at_plan();
                     }
@@ -2272,7 +2345,7 @@ impl Worker {
     fn fell(&self, going: &mut Going, so_far: &mut SoFar) -> Next {
         self.flush(going, so_far);
         if so_far.report.is_some() {
-            return Next::Done(Outcome::Ended(Ending {
+            return Next::Done(Outcome::ended(Ending {
                 note: None,
                 ..Ending::plain(ProgramTaskEnding::Finished, "")
             }));
@@ -2394,7 +2467,7 @@ impl Worker {
                 "it ended by itself part way, and once taken up again gave no result",
             )));
         }
-        Some(Next::Done(Outcome::Ended(Ending {
+        Some(Next::Done(Outcome::ended(Ending {
             note: None,
             ..Ending::plain(ProgramTaskEnding::Finished, "")
         })))
@@ -2408,7 +2481,10 @@ impl Worker {
         let model = going.talking.model.as_deref();
         so_far.plan.look(&plan, model);
         so_far.used.plan_permille = so_far.plan.permille();
-        plan.spent(model).map(|until| {
+        let used = going.used(so_far).tokens();
+        let spent = plan.spent(model);
+        so_far.past.look(spent.is_some(), used);
+        spent.filter(|_| !self.pays()).map(|until| {
             Next::Done(Outcome::Paused {
                 reason: ProgramPauseReason::PlanSpent,
                 until,
@@ -2433,3 +2509,25 @@ const WALL_LOOK: Duration = Duration::from_secs(60);
 
 /// How often what depends on the time is looked at.
 const TICK: Duration = Duration::from_millis(500);
+
+#[cfg(test)]
+mod tests {
+    use super::PastPlan;
+
+    // What was used before the plan ran out is not past it, and what was used
+    // since it was last seen with something left is, however it is looked at.
+    #[test]
+    fn what_a_task_used_past_its_plan_is_counted_from_when_it_was_last_seen_with_some() {
+        let mut past = PastPlan::default();
+        past.look(false, 100);
+        assert_eq!(past.past(500), 0, "not known to be out");
+        past.look(true, 500);
+        assert_eq!(past.past(700), 600);
+        past.look(true, 700);
+        assert_eq!(past.past(900), 800);
+        past.look(false, 900);
+        assert_eq!(past.past(2_000), 800, "its plan came back");
+        past.look(true, 2_000);
+        assert_eq!(past.past(2_000), 1_900);
+    }
+}

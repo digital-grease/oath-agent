@@ -14,6 +14,8 @@ use oath_core::program_agent::ProgramAgentConfig;
 use oath_core::time::Clock;
 use oath_execution::account::{SignInTokens as _, TokenPlace};
 use oath_execution::egress::EgressHost;
+/// A page a program asks its person's browser for as it signs them in.
+pub use oath_execution::program_agent::browser::{ComesBack, Page};
 use oath_execution::program_agent::known::{self, Program, Way};
 /// Who is at the other end of a sign-in, re-exported so the command line is
 /// through this crate alone.
@@ -26,11 +28,154 @@ use oath_execution::program_agent::task::own_files;
 use oath_execution::sandbox::SandboxBackend;
 use oath_execution::sandbox::landlock::Landlock;
 use oath_execution::secret_paths::SecretRules;
-use oath_extensions::acp::{AcpError, Introduction};
+pub use oath_extensions::acp::SignInMethod;
+use oath_extensions::acp::{AcpError, Asks, Introduction};
 pub use zeroize::Zeroizing;
 
 use crate::config::{ProgramAgentsConfig, RuntimeConfig};
 use crate::error::{RuntimeError, RuntimeResult};
+
+/// Every agent program the system's and the person's files configure, enabled or
+/// not, by its name. One whose file does not read is no program, which the
+/// extensions' own list says.
+#[must_use]
+pub fn configured(
+    directories: &oath_extensions::ExtensionDirectories,
+) -> Vec<(String, ProgramAgentConfig)> {
+    let supported = std::collections::BTreeSet::new();
+    oath_extensions::discovery::discover(directories, None, &supported)
+        .found
+        .into_iter()
+        .filter_map(|found| match found.kind {
+            oath_extensions::discovery::FoundKind::ProgramAgent { name, config } => {
+                Some((name, *config))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where the program `kind` is on this machine, or that it is not; `None` for
+/// one only its person can say.
+#[must_use]
+pub fn installed(
+    kind: oath_core::program_agent::ProgramKind,
+    home: Option<&std::path::Path>,
+) -> Option<Option<PathBuf>> {
+    let known = known::known(kind)?;
+    Some(home.and_then(|home| {
+        let file = std::fs::canonicalize(home.join(known.installed)).ok()?;
+        known::runnable(&file).then_some(file)
+    }))
+}
+
+/// Whether the program `config` names signs its person in itself.
+#[must_use]
+pub fn signs_in(config: &ProgramAgentConfig) -> bool {
+    Way::of(config).is_some()
+}
+
+/// `text` as an agent program's file, read as the host reads one.
+///
+/// # Errors
+///
+/// Returns why the host would refuse it.
+pub fn read_file(text: &str) -> Result<ProgramAgentConfig, String> {
+    match oath_extensions::integration::read(text) {
+        Ok(read) => match read.config {
+            oath_extensions::integration::Configured::Program(config) => Ok(config),
+            _ => Err("it is no agent program's file".to_owned()),
+        },
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// `text` as an MCP server's file, judged as the host judges one.
+///
+/// # Errors
+///
+/// Returns why the host would refuse it.
+pub fn read_server_file(text: &str) -> Result<(), String> {
+    match oath_extensions::integration::read(text) {
+        Ok(read) => match read.config {
+            oath_extensions::integration::Configured::Mcp(_) => Ok(()),
+            _ => Err("it is no server's file".to_owned()),
+        },
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// What stops a program being given a task here, and what its person can do
+/// about it; found without running it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unready {
+    /// What stops it.
+    pub why: String,
+    /// What to do.
+    pub fix: String,
+}
+
+/// Why the program `name`, configured as `config`, could be given no task now
+/// by a host of `programs`; empty for one that could.
+#[must_use]
+pub fn unready(
+    programs: &ProgramAgentsConfig,
+    name: &str,
+    config: &ProgramAgentConfig,
+) -> Vec<Unready> {
+    use oath_execution::program_agent::start;
+    let mut out = Vec::new();
+    let mut found = |why: String, fix: String| out.push(Unready { why, fix });
+    if let Err(error) = Program::find(config, programs.home.as_deref()) {
+        found(
+            error.to_string(),
+            match known::known(config.program) {
+                Some(known) => format!(
+                    "install {} for this user, or name its file as `executable`",
+                    known.label
+                ),
+                None => "name its own file, absolute, in `command`, and the folder it is in as \
+                         `directory`"
+                    .to_owned(),
+            },
+        );
+    }
+    let Some(way) = Way::of(config) else {
+        return out;
+    };
+    let missing = start::missing_keyring_programs();
+    if way.keyring && !missing.is_empty() {
+        found(
+            format!(
+                "it keeps its sign-in in a keyring of its own, which needs {}, not on this system",
+                missing.join(" and ")
+            ),
+            "install the system's packages for them (dbus and gnome-keyring)".to_owned(),
+        );
+    }
+    if way.terminal && !start::has_terminal_program() {
+        found(
+            "signing in to it needs `script`, not on this system".to_owned(),
+            "install util-linux's `script`".to_owned(),
+        );
+    }
+    let signed_in = programs
+        .sign_ins
+        .read::<ProgramSignInRecord>(name)
+        .map(|record| record.is_some_and(|record| record.tokens.is_some()));
+    match signed_in {
+        Ok(true) => {}
+        Ok(false) => found(
+            "nobody is signed in to it".to_owned(),
+            format!("`oath agents sign-in {name}`"),
+        ),
+        Err(error) => found(
+            format!("its sign-in could not be read: {error}"),
+            format!("`oath agents sign-in {name}` replaces it"),
+        ),
+    }
+    out
+}
 
 /// What begins the link a program this host knows prints to sign its person in,
 /// which is opened for them; `None` for any other, which signs them in at a
@@ -146,6 +291,7 @@ impl ProgramAccess {
             egress: &self.egress,
             clock: &self.clock,
             runtime: Some(&self.programs.runtime),
+            browser: Some(&self.programs.tools),
         })
     }
 
@@ -163,8 +309,65 @@ impl ProgramAccess {
         .0
     }
 
+    /// The ways the program `name` says, by its protocol, it signs its person in,
+    /// for them to choose from: the one its configuration names, where it names
+    /// one. Empty for one that is signed in as its configuration, or this host,
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] when it could not be asked, or says
+    /// none.
+    pub async fn ways(
+        &self,
+        name: &str,
+        config: &ProgramAgentConfig,
+    ) -> RuntimeResult<Vec<SignInMethod>> {
+        if !Way::of(config).is_some_and(|way| way.sign_in.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let program = self
+            .found(config)?
+            .signing_in(config)
+            .map_err(|error| refused(error.to_string()))?;
+        let introduced = self
+            .introduced(
+                &self.outside()?,
+                &program,
+                None,
+                &self.own(config),
+                Asks::Nothing,
+            )
+            .await
+            .map_err(|error| refused(format!("{name}: {error}")))?;
+        let mut offered = introduced
+            .abilities()
+            .map(|abilities| abilities.sign_ins.clone())
+            .unwrap_or_default();
+        if offered.is_empty() {
+            return Err(refused(format!("{name}: {}", ProgramError::NoWay)));
+        }
+        let named = config
+            .sign_in
+            .as_ref()
+            .and_then(|way| way.method.as_deref());
+        if let Some(named) = named {
+            let all = listed(&offered);
+            offered.retain(|method| method.id == named);
+            if offered.is_empty() {
+                return Err(refused(format!(
+                    "{name} does not sign in by {named}, which its configuration names; it does \
+                     by {all}"
+                )));
+            }
+        }
+        Ok(offered)
+    }
+
     /// Sign the person in to the program `name`, configured as `config`, with
-    /// `talks` at the other end of it, and keep the sign-in at `place`.
+    /// `talks` at the other end of it, and keep the sign-in at `place`. `by` is
+    /// the way of its own ([`ProgramAccess::ways`]) they chose; with none, the
+    /// one made at a terminal, or the only one.
     ///
     /// # Errors
     ///
@@ -175,6 +378,7 @@ impl ProgramAccess {
         name: &str,
         config: &ProgramAgentConfig,
         place: TokenPlace,
+        by: Option<&SignInMethod>,
         talks: &mut dyn Talks,
     ) -> RuntimeResult<SignedIn> {
         let said = |error: ProgramError| refused(format!("{name}: {error}"));
@@ -193,24 +397,56 @@ impl ProgramAccess {
         let by_protocol = known::known(config.program).is_none() && config.program.converses();
         let mut environment = Vec::new();
         if way.sign_in.is_empty() {
-            let (arguments, variables) = self
-                .way_it_says(name, config, &outside, &program, &own)
-                .await?;
-            way.sign_in = program.arguments.iter().cloned().chain(arguments).collect();
-            environment = variables;
+            let chosen = match by {
+                Some(by) => by.clone(),
+                None => the_one(name, self.ways(name, config).await?)?,
+            };
+            let more = match chosen.terminal {
+                Some((arguments, variables)) => {
+                    environment = variables;
+                    arguments
+                }
+                None => {
+                    way.terminal = false;
+                    way.method = Some(chosen.id);
+                    Vec::new()
+                }
+            };
+            way.sign_in = program.arguments.iter().cloned().chain(more).collect();
         }
-        let (sign_in, refused_hosts) = outside
-            .sign_in(&program, &way, &environment, &own, talks)
-            .await
-            .map_err(said)?;
+        let signed = if let Some(method) = way.method.clone() {
+            let mut by_itself = ByItself::by(method, talks);
+            let signed = outside
+                .sign_in(&program, &way, &environment, &own, &mut by_itself)
+                .await;
+            // What it says of it comes before what its ending says.
+            match by_itself.talk.failed().or_else(|| by_itself.failed()) {
+                Some(error) => Err(ProgramError::NotSignedIn {
+                    why: error.to_string(),
+                    refused: Vec::new(),
+                }),
+                None => signed,
+            }
+        } else {
+            outside
+                .sign_in(&program, &way, &environment, &own, talks)
+                .await
+        };
+        let (sign_in, refused_hosts) = signed.map_err(said)?;
         // One that says nothing of its own of whether it is signed in is
         // asked to open a conversation, which takes no model.
         let mut version = None;
         if by_protocol && way.check.is_empty() {
             let introduced = self
-                .introduced(&outside, &program, Some(&sign_in), &own, true)
+                .introduced(
+                    &outside,
+                    &program,
+                    Some(&sign_in),
+                    &own,
+                    Asks::ToOpen(way.method.clone()),
+                )
                 .await?;
-            match introduced.opened() {
+            match introduced.did() {
                 Some(Ok(())) => {}
                 Some(Err(AcpError::NotSignedIn)) => return Err(said(ProgramError::NotKept)),
                 Some(Err(error)) => {
@@ -258,66 +494,15 @@ impl ProgramAccess {
         })
     }
 
-    /// What the program says, by its protocol, it is given to sign a person in
-    /// at a terminal.
-    async fn way_it_says(
-        &self,
-        name: &str,
-        config: &ProgramAgentConfig,
-        outside: &Outside<'_>,
-        program: &Program,
-        own: &Files,
-    ) -> RuntimeResult<(Vec<String>, Vec<(String, String)>)> {
-        let introduced = self
-            .introduced(outside, program, None, own, false)
-            .await
-            .map_err(|error| refused(format!("{name}: {error}")))?;
-        let methods = introduced
-            .abilities()
-            .map(|abilities| abilities.sign_ins.clone())
-            .unwrap_or_default();
-        let named = config
-            .sign_in
-            .as_ref()
-            .and_then(|way| way.method.as_deref());
-        let chosen = methods
-            .iter()
-            .filter(|method| named.is_none_or(|named| method.id == named))
-            .find_map(|method| method.terminal.clone());
-        chosen.ok_or_else(|| {
-            let offered: Vec<String> = methods
-                .iter()
-                .map(|method| {
-                    format!(
-                        "{} ({})",
-                        oath_core::text::reveal(&method.id),
-                        oath_core::text::reveal(&method.name)
-                    )
-                })
-                .collect();
-            refused(if offered.is_empty() {
-                format!("{name}: {}", ProgramError::NoWay)
-            } else {
-                format!(
-                    "{name} says it signs in only by itself, by {}: where that takes a key, name \
-                     it as `method` below `[sign_in]` and give the key below `[env]`; otherwise \
-                     name what it is given to sign in at a terminal, as `command` below \
-                     `[sign_in]`",
-                    offered.join(", ")
-                )
-            })
-        })
-    }
-
     async fn introduced(
         &self,
         outside: &Outside<'_>,
         program: &Program,
         sign_in: Option<&ProgramSignIn>,
         own: &Files,
-        opening: bool,
+        asks: Asks,
     ) -> RuntimeResult<Introduction> {
-        let mut talk = Introducing(Introduction::new(env!("CARGO_PKG_VERSION"), opening));
+        let mut talk = Introducing(Introduction::new(env!("CARGO_PKG_VERSION"), asks));
         let answer = outside
             .once(program, &program.arguments, sign_in, own, Some(&mut talk))
             .await
@@ -355,7 +540,7 @@ impl ProgramAccess {
             return Ok(SignedOut::AlreadySignedOut);
         };
         let ended = match config.and_then(|config| Some((config, Way::of(config)?))) {
-            Some((config, way)) if !way.sign_out.is_empty() => {
+            Some((config, way)) if !way.sign_out.is_empty() || config.program.converses() => {
                 self.ended_with_its_vendor(config, &way, &record).await
             }
             _ => Err(None),
@@ -386,9 +571,26 @@ impl ProgramAccess {
                     .map_err(|error| refused(error.to_string()))
             })
             .map_err(|error| Some(error.to_string()))?;
-        let answer = self
-            .outside()
-            .map_err(|error| Some(error.to_string()))?
+        let outside = self.outside().map_err(|error| Some(error.to_string()))?;
+        if way.sign_out.is_empty() {
+            // Asked by its protocol, where it says it can.
+            let introduced = self
+                .introduced(
+                    &outside,
+                    &program,
+                    Some(&sign_in),
+                    &self.own(config),
+                    Asks::ToSignOut,
+                )
+                .await
+                .map_err(|error| Some(error.to_string()))?;
+            return match introduced.did() {
+                Some(Ok(())) => Ok(()),
+                Some(Err(error)) => Err(Some(error.to_string())),
+                None => Err(None),
+            };
+        }
+        let answer = outside
             .once(
                 &program,
                 &way.sign_out,
@@ -448,14 +650,18 @@ impl ProgramAccess {
             return Ok(standing);
         }
         if config.program.converses() && (way.is_none() || sign_in.is_some()) {
+            let asks = match &sign_in {
+                Some(sign_in) => Asks::ToOpen(sign_in.method().map(str::to_owned)),
+                None => Asks::Nothing,
+            };
             let introduced = self
-                .introduced(&outside, &program, sign_in.as_ref(), &own, way.is_some())
+                .introduced(&outside, &program, sign_in.as_ref(), &own, asks)
                 .await
                 .map_err(|error| refused(format!("{name}: {error}")))?;
             standing.version = introduced
                 .abilities()
                 .and_then(|abilities| abilities.version.clone());
-            if matches!(introduced.opened(), Some(Err(AcpError::NotSignedIn))) {
+            if matches!(introduced.did(), Some(Err(AcpError::NotSignedIn))) {
                 standing.signed_in = Some(false);
             }
         }
@@ -481,6 +687,121 @@ impl ProgramAccess {
     pub fn home(&self) -> Option<&PathBuf> {
         self.programs.home.as_ref()
     }
+}
+
+/// A program that sees to signing its person in itself, once it is asked to by
+/// its protocol. What it says is the protocol's and not its person's to read;
+/// what they give it is the address a page of its ended at, and nothing else.
+struct ByItself<'a> {
+    talk: Introduction,
+    person: &'a mut dyn Talks,
+    /// What the page it asked for by its protocol is answered by.
+    asked: Option<serde_json::Value>,
+    comes_back: Vec<u16>,
+}
+
+impl<'a> ByItself<'a> {
+    fn by(method: String, person: &'a mut dyn Talks) -> Self {
+        Self {
+            talk: Introduction::new(env!("CARGO_PKG_VERSION"), Asks::ToSignIn(method)),
+            person,
+            asked: None,
+            comes_back: Vec::new(),
+        }
+    }
+
+    fn failed(&self) -> Option<&AcpError> {
+        self.talk.did().and_then(|did| did.as_ref().err())
+    }
+}
+
+#[async_trait]
+impl Talks for ByItself<'_> {
+    async fn hears(&mut self, printed: &[u8]) {
+        self.talk.hears(printed);
+    }
+
+    async fn says(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+        if let Some(line) = self.talk.says() {
+            return Some(Zeroizing::new(line));
+        }
+        if self.talk.done() {
+            // Told no more, so it ends, and what it left is kept.
+            return None;
+        }
+        // Nothing is asked of them before a page is, whose question is theirs to
+        // answer first.
+        if self.comes_back.is_empty() {
+            return std::future::pending().await;
+        }
+        while let Some(said) = self.person.says().await {
+            if ComesBack::read(&said).is_some_and(|back| self.comes_back.contains(&back.port)) {
+                return Some(said);
+            }
+        }
+        // They will say no more, and it is still at it.
+        std::future::pending().await
+    }
+
+    fn done(&self) -> bool {
+        self.talk.failed().is_some() || self.failed().is_some()
+    }
+
+    fn wants(&mut self) -> Option<Page> {
+        while let Some((id, address)) = self.talk.wants() {
+            if let Some(page) = Page::read(&address, &[]) {
+                self.asked = Some(id);
+                return Some(page);
+            }
+            self.talk.opened(&id, false);
+        }
+        None
+    }
+
+    async fn opens(&mut self, page: &Page) -> bool {
+        self.comes_back.extend(&page.comes_back);
+        let shown = self.person.opens(page).await;
+        if let Some(id) = self.asked.take() {
+            self.talk.opened(&id, shown);
+        }
+        shown
+    }
+
+    async fn told(&mut self, words: &str) {
+        self.person.told(words).await;
+    }
+}
+
+/// The way taken where its person chose none: at a terminal, as they would sign
+/// in to it themselves, or the only one.
+fn the_one(name: &str, mut offered: Vec<SignInMethod>) -> RuntimeResult<SignInMethod> {
+    if let Some(at) = offered.iter().position(|method| method.terminal.is_some()) {
+        return Ok(offered.swap_remove(at));
+    }
+    if offered.len() > 1 {
+        return Err(refused(format!(
+            "{name} signs in by {}: say which",
+            listed(&offered)
+        )));
+    }
+    offered
+        .pop()
+        .ok_or_else(|| refused(format!("{name}: {}", ProgramError::NoWay)))
+}
+
+/// `offered`, as a person reads them.
+fn listed(offered: &[SignInMethod]) -> String {
+    let named: Vec<String> = offered
+        .iter()
+        .map(|method| {
+            format!(
+                "{} ({})",
+                oath_core::text::reveal(&method.id),
+                oath_core::text::reveal(&method.name)
+            )
+        })
+        .collect();
+    named.join(", ")
 }
 
 fn refused(why: impl Into<String>) -> RuntimeError {

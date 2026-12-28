@@ -331,8 +331,10 @@ decided as it is.
   check` checks one ([Themes](shell.md#themes)).
 - `integrations/<name>.toml`: an MCP server, run on this machine in a
   sandbox (`transport = "stdio"`, `command`, `network`, `[env]` naming
-  bindings) or reached over the network, or a remote agent. `oath
-  extension list` shows each, and what it can reach.
+  bindings) or reached over the network, a remote agent, or an agent program
+  as a worker (`protocol = "program"`, yours or the system's, never a
+  project's: [Agent programs](agent-programs.md)). `oath extension list` shows
+  each, and what it can reach.
 - `plugins/<name>/plugin.toml`: a runtime plugin's manifest, yours or the
   system's, never a project's. `plugins.toml` says where plugins' exporters
   send.

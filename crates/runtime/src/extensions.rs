@@ -942,21 +942,6 @@ impl ExtensionHost {
             })
     }
 
-    /// Every agent program found, enabled or not, by its configured name, with
-    /// its configuration as it is now.
-    #[must_use]
-    pub fn program_agents(&self) -> Vec<(String, oath_core::program_agent::ProgramAgentConfig)> {
-        self.records()
-            .iter()
-            .filter_map(|(found, _)| match &found.kind {
-                FoundKind::ProgramAgent { name, config } => {
-                    Some((name.clone(), config.as_ref().clone()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The integration found with the configured name `name`, if one was:
     /// discovery finds at most one of a name.
     #[must_use]

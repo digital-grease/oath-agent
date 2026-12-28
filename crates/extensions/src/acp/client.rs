@@ -90,6 +90,8 @@ pub struct Abilities {
     pub files: bool,
     /// The ways it says its person signs in to it.
     pub sign_ins: Vec<SignInMethod>,
+    /// It ends its sign-in with its vendor when told.
+    pub logout: bool,
 }
 
 /// A way a program says its person signs in to it.
@@ -99,11 +101,14 @@ pub struct SignInMethod {
     pub id: String,
     /// What a person is told it is.
     pub name: String,
-    /// For one made at a terminal, what the program is given beside its own
-    /// arguments, and the variables it is started with; `None` for one the
-    /// program sees to itself once asked.
-    pub terminal: Option<(Vec<String>, Vec<(String, String)>)>,
+    /// For one made at a terminal, what the program is started with there;
+    /// `None` for one the program sees to itself once asked.
+    pub terminal: Option<StartedWith>,
 }
+
+/// What a program is started with beside its own command: more arguments, and
+/// variables by name and value.
+pub type StartedWith = (Vec<String>, Vec<(String, String)>);
 
 impl SignInMethod {
     fn read(method: &Value) -> Option<Self> {
@@ -571,8 +576,8 @@ impl AcpClient {
         abilities(&answer)
     }
 
-    /// Have the program sign its person in by `method`, one it sees to itself:
-    /// a key it was started with, taken as its sign-in.
+    /// Tell the program how its person is signed in, by `method`, one it sees to
+    /// itself: a key it was started with, or a sign-in it was started from.
     ///
     /// # Errors
     ///
@@ -920,10 +925,11 @@ pub(super) fn abilities(answer: &Value) -> Result<Abilities, AcpError> {
             .flatten()
             .filter_map(SignInMethod::read)
             .collect(),
+        logout: can.get("auth").is_some_and(|auth| has(auth, "logout")),
     })
 }
 
-fn no_such_method(id: &Value, message: &str) -> Value {
+pub(super) fn no_such_method(id: &Value, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": message}})
 }
 
@@ -1124,6 +1130,7 @@ mod tests {
                 images: true,
                 files: false,
                 sign_ins: Vec::new(),
+                logout: false,
             }
         );
 

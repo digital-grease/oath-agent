@@ -16,6 +16,7 @@
 //! keep                the files of its home a sign-in keeps
 //! terminal            what is run at a terminal of its own, for a sign-in that
 //!                     wants one
+//! browser             what a sign-in opens a page with, which asks the host to
 //! users               the sandbox's user table, shown at `/etc/passwd`
 //! shown/, nothing     bound over what a project says to the program: what of it
 //!                     may be read, and nothing
@@ -126,14 +127,40 @@ if [ -f "$from/bus.conf" ]; then
   dbus-daemon --config-file="$from/bus.conf" --nopidfile --fork || refuse "its bus did not start"
   export DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/oath-program/bus
 fi
+if [ -f "$from/browser" ]; then
+  mkdir /tmp/oath-browser || refuse "its browser has no place"
+  for name in xdg-open x-www-browser www-browser sensible-browser; do
+    cp "$from/browser" "/tmp/oath-browser/$name" || refuse "its browser could not be laid"
+    chmod 700 "/tmp/oath-browser/$name"
+  done
+  export PATH="/tmp/oath-browser:$PATH" BROWSER=/tmp/oath-browser/xdg-open WAYLAND_DISPLAY=oath
+  (/tmp/oath-browser/xdg-open --wait </dev/null >/dev/null 2>&1 &)
+fi
+left=
 case $how in
   argument) exec "$@" "$(cat "$from/task")" ;;
   stdin) exec "$@" <"$from/task" ;;
   converse) exec "$@" ;;
-  keep)
+  keep | listened)
     status=0
-    "$@" || status=$?
-    [ "$status" -eq 0 ] || exit "$status"
+    if [ "$how" = listened ]; then
+      left=/tmp/oath-left
+      mkfifo /tmp/oath-told || refuse "it could not be spoken to"
+      exec 3<&0
+      "$@" </tmp/oath-told 3<&- &
+      program=$!
+      {
+        cat <&3 >/tmp/oath-told
+        : >"$left"
+        sleep 5
+        kill "$program"
+      } >/dev/null 2>&1 &
+      exec 3<&-
+      wait "$program" || status=$?
+    else
+      "$@" || status=$?
+    fi
+    [ "$status" -eq 0 ] || [ -f "$left" ] || exit "$status"
     if [ ! -s "$from/keep" ]; then
       cp -RP "$HOME/." . || refuse "what it kept could not be read"
       exit 0
@@ -198,6 +225,9 @@ pub enum How {
     /// the folder it runs in, each named by its place in the list; or, with no
     /// list, all it left in its home, as it left it.
     Keep,
+    /// The same of a program that is spoken to and does not end by itself: it is
+    /// ended once it is told no more, which it is only once it has signed in.
+    KeepOnceTold,
 }
 
 impl How {
@@ -208,6 +238,7 @@ impl How {
             Self::Converse => "converse",
             Self::Plain => "plain",
             Self::Keep => "keep",
+            Self::KeepOnceTold => "listened",
         }
     }
 }
@@ -235,6 +266,9 @@ pub struct Contents<'a> {
     /// What is run at a terminal of its own, with how many rows and columns:
     /// for a program that signs a person in as it would at theirs.
     pub terminal: Option<AtTerminal<'a>>,
+    /// What it opens a page with, given the page's address
+    /// ([`super::browser`]); empty for a run that opens none.
+    pub browser: &'a [String],
 }
 
 /// A command run at a terminal of its own inside the sandbox, which passes on
@@ -375,6 +409,17 @@ impl StartFolder {
                     words.join(" ")
                 )
                 .as_bytes(),
+            )?;
+        }
+        if !contents.browser.is_empty() {
+            let words: Vec<String> = contents
+                .browser
+                .iter()
+                .map(|word| oath_core::text::shell_word(word))
+                .collect();
+            private_file(
+                &root.join("browser"),
+                format!("#!/bin/sh\nexec {} \"$@\"\n", words.join(" ")).as_bytes(),
             )?;
         }
         Ok(Self { dir, fixed })
@@ -546,7 +591,7 @@ mod tests {
                 keyring: true,
                 task: Some("fix it"),
                 keep: &["a/b/c.json".to_owned()],
-                terminal: None,
+                ..Contents::default()
             },
         )
         .unwrap();

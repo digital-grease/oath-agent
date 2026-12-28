@@ -1187,9 +1187,9 @@ pub struct ProgramGoingOn {
     /// How much more of its plan's window, in percent of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more_plan_percent: Option<u32>,
-    /// How much more past its plan, in its credits.
+    /// How many more tokens past its plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub more_credits: Option<u32>,
+    pub more_past_plan_tokens: Option<u64>,
     /// Another model, by its own name for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -1983,9 +1983,9 @@ pub struct ProgramAgentEntry {
     pub wall_time_minutes: u32,
     /// Whether it may go on past its plan's quota at a further price.
     pub pay_past_plan: bool,
-    /// The most one task may spend past the plan, in the program's own credits.
+    /// The most tokens one task may use past the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credits: Option<u32>,
+    pub past_plan_tokens: Option<u64>,
     /// The most of a quota window one task may use, in percent; no limit when
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]

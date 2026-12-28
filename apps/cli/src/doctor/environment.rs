@@ -12,6 +12,7 @@ use oath_protocol::command::{Request, Response};
 use oath_protocol::dto::{ConfigFileEntry, ConfigFileState, ConfigLayer};
 use oath_protocol::transport::Endpoint;
 use oath_runtime::doctor::environment::{self, Deployments, EnvironmentFinding, Ran};
+use oath_runtime::program_access::Standing;
 use oath_store::doctor::{FindingKind, Weight};
 
 use crate::Cli;
@@ -30,6 +31,9 @@ pub(super) struct Machine {
     pub(super) deployments: Option<Deployments>,
     /// `--run`'s, in the order named.
     pub(super) ran: Vec<(String, Ran)>,
+    /// `--agents`': how each configured agent program stands, by its name, or
+    /// why it could not say.
+    pub(super) agents: Vec<(String, Result<Standing, String>)>,
 }
 
 impl Machine {
@@ -45,6 +49,7 @@ impl Machine {
     pub(super) fn fails(&self) -> bool {
         self.weighed(Weight::Defect) > 0
             || self.ran.iter().any(|(_, ran)| !matches!(ran, Ran::Ran(_)))
+            || self.agents.iter().any(|(_, asked)| asked.is_err())
     }
 }
 
@@ -66,6 +71,29 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
         found.extend(environment::credential_sources(
             &oath_runtime::extensions::ExtensionDirectories::host(),
         ));
+        let programs = oath_runtime::HostExecutable::own()
+            .ok()
+            .and_then(oath_runtime::ProgramAgentsConfig::installed);
+        if let Some(programs) = &programs {
+            found.extend(environment::program_agents(
+                &oath_runtime::extensions::ExtensionDirectories::host(),
+                programs,
+            ));
+        }
+        let mut agents = Vec::new();
+        if args.agents {
+            let access = crate::program_sign_in::access();
+            for (name, config) in crate::program_sign_in::every() {
+                let asked = match &access {
+                    Ok(access) => access
+                        .standing(&name, &config)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                agents.push((name, asked));
+            }
+        }
         let deployments = if args.deployments {
             Some(
                 environment::deployments(&oath_runtime::extensions::ExtensionDirectories::host())
@@ -101,10 +129,11 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
                 environment::run(program, toolchain.clone()).await,
             ));
         }
-        Ok((found, deployments, ran))
+        Ok((found, deployments, ran, agents))
     });
     match checked {
-        Ok((found, deployments, ran)) => {
+        Ok((found, deployments, ran, agents)) => {
+            machine.agents = agents;
             machine.findings = found;
             machine.deployments = deployments;
             machine.ran = ran;
@@ -287,6 +316,12 @@ pub(super) fn print_text(machine: &Machine) {
             println!("not asked    deployment {deployment}: {why}");
         }
     }
+    for (name, asked) in &machine.agents {
+        match asked {
+            Ok(standing) => println!("answered     agent program {name}: {}", stands(standing)),
+            Err(why) => println!("did not run  agent program {name}: {why}"),
+        }
+    }
     for (program, ran) in &machine.ran {
         match ran {
             Ran::Ran(line) => println!("ran          {program} --version: {line}"),
@@ -307,6 +342,30 @@ pub(super) fn print_text(machine: &Machine) {
         machine.weighed(Weight::Defect),
         machine.weighed(Weight::Information)
     );
+}
+
+/// How an agent program stands, in one line.
+fn stands(standing: &Standing) -> String {
+    let mut out = vec![standing.version.as_deref().map_or_else(
+        || "it gave no version".to_owned(),
+        |v| format!("version {v}"),
+    )];
+    out.extend(standing.signed_in.map(|signed_in| {
+        if signed_in {
+            "signed in".to_owned()
+        } else {
+            "not signed in".to_owned()
+        }
+    }));
+    if !standing.models.is_empty() {
+        let names: Vec<&str> = standing
+            .models
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        out.push(format!("models {}", names.join(", ")));
+    }
+    out.join("; ")
 }
 
 /// The machine's part of the JSON report.
@@ -350,6 +409,14 @@ pub(super) fn json(machine: &Machine) -> serde_json::Value {
                 .collect::<Vec<_>>(),
         })),
         "ran": ran,
+        "agents": machine.agents.iter().map(|(name, asked)| match asked {
+            Ok(standing) => serde_json::json!({
+                "program": name, "ran": true, "version": standing.version,
+                "signed_in": standing.signed_in,
+                "models": standing.models.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            }),
+            Err(why) => serde_json::json!({"program": name, "ran": false, "why": why}),
+        }).collect::<Vec<_>>(),
     })
 }
 

@@ -225,6 +225,10 @@ pub enum FindingKind {
     /// A declared deployment its provider's model listing could not be had
     /// from, or whose listing does not name its model, with `--deployments`.
     DeploymentUnreachable,
+    /// A configured agent program that could be given no task: it is not where
+    /// it should be, what its sandbox needs is missing, or nobody is signed in to
+    /// it.
+    ProgramAgentUnready,
     /// The `oath` on disk is not the build a serving daemon runs: a
     /// restart uses it.
     ExecutableReplaced,
@@ -298,6 +302,7 @@ impl FindingKind {
             Self::CredentialSourceMissing => "credential_source_missing",
             Self::SocketPathTooLong => "socket_path_too_long",
             Self::DeploymentUnreachable => "deployment_unreachable",
+            Self::ProgramAgentUnready => "program_agent_unready",
             Self::ExecutableReplaced => "executable_replaced",
             Self::ConfigurationChanged => "configuration_changed",
             Self::BuildCacheSize => "build_cache_size",
@@ -372,6 +377,7 @@ impl FindingKind {
             | Self::KeyringUnreachable
             | Self::CredentialSourceMissing
             | Self::DeploymentUnreachable
+            | Self::ProgramAgentUnready
             | Self::ExecutableReplaced
             | Self::ConfigurationChanged
             | Self::BuildCacheSize

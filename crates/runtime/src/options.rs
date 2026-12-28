@@ -911,6 +911,207 @@ pub const GROUPS: &[Group] = &[
     },
 ];
 
+/// Everything else an agent program's file says, each by its place in that file.
+/// What setup asks of every program it asks by a question of its own.
+pub const PROGRAM: &[Offered] = &[
+    Offered {
+        key: "description",
+        about: "what it is good for, told to the agent that gives it tasks",
+        takes: Takes::Text,
+        unset: "nothing",
+        example: "large changes across a project",
+    },
+    Offered {
+        key: "model",
+        about: "the one model it uses; without one your main agent chooses among its own",
+        takes: Takes::Text,
+        unset: "your main agent chooses",
+        example: "gemini-4-neon-high",
+    },
+    Offered {
+        key: "max_running",
+        about: "how many of its tasks may run at once",
+        takes: Takes::Whole { from: 1, to: 8 },
+        unset: "2",
+        example: "4",
+    },
+    Offered {
+        key: "wall_time_minutes",
+        about: "the most minutes one task may work, less what it waits for answers",
+        takes: Takes::Whole {
+            from: 1,
+            to: 24 * 60,
+        },
+        unset: "30",
+        example: "90",
+    },
+    Offered {
+        key: "keep_days",
+        about: "how many days an ended task can be gone on with",
+        takes: Takes::Whole { from: 1, to: 365 },
+        unset: "30",
+        example: "7",
+    },
+    Offered {
+        key: "plan_share",
+        about: "the most of a quota window of your plan's one task may use, in percent",
+        takes: Takes::Whole { from: 1, to: 100 },
+        unset: "no limit",
+        example: "25",
+    },
+    Offered {
+        key: "past_plan_tokens",
+        about: "let a task go on past your plan's quota, which costs you more, for up to this \
+                many tokens",
+        takes: Takes::Whole {
+            from: 1,
+            to: 1_000_000_000,
+        },
+        unset: "it never pays past your plan",
+        example: "500,000",
+    },
+    Offered {
+        key: "data",
+        about: "`private` where its vendor keeps what it reads, or it holds your own data",
+        takes: Takes::OneOf(private_alone),
+        unset: "not private",
+        example: "private",
+    },
+    Offered {
+        key: "executable",
+        about: "where its file is, when not where its own installer puts it",
+        takes: Takes::Text,
+        unset: "where its installer puts it",
+        example: "/opt/antigravity/agy",
+    },
+    Offered {
+        key: "network",
+        about: "the hosts it needs to work, each with its port",
+        takes: Takes::List,
+        unset: "none",
+        example: "api.example.com:443",
+    },
+    Offered {
+        key: "conversations",
+        about: "the folder it keeps its conversations in, below your home, so that a task can be \
+                taken up again",
+        takes: Takes::Text,
+        unset: "none, so a stopped task starts over",
+        example: ".example/sessions",
+    },
+    Offered {
+        key: "own_files",
+        about: "files and folders of yours it is shown, below your home, such as its settings",
+        takes: Takes::List,
+        unset: "none",
+        example: ".example/config.toml",
+    },
+    Offered {
+        key: "env",
+        about: "each variable it takes a key in, and the name `credentials.toml` gives that key; \
+                it is given a stand-in",
+        takes: Takes::Pairs,
+        unset: "none",
+        example: "EXAMPLE_API_KEY=example",
+    },
+    Offered {
+        key: "sign_in.command",
+        about: "what it is given to sign you in at a terminal, where it does not say itself",
+        takes: Takes::Program,
+        unset: "it says itself",
+        example: "login",
+    },
+    Offered {
+        key: "sign_in.method",
+        about: "which of the ways to sign in it offers, by its name for it",
+        takes: Takes::Text,
+        unset: "the first",
+        example: "api-key",
+    },
+    Offered {
+        key: "sign_in.check",
+        about: "what it is given to say whether it is signed in",
+        takes: Takes::Program,
+        unset: "it is asked to open a conversation",
+        example: "login status",
+    },
+    Offered {
+        key: "sign_in.sign_out",
+        about: "what it is given to end its sign-in with its vendor",
+        takes: Takes::Program,
+        unset: "nothing: its sign-in is only forgotten here",
+        example: "logout",
+    },
+    Offered {
+        key: "sign_in.files",
+        about: "the files it keeps its sign-in in, below your home",
+        takes: Takes::List,
+        unset: "whatever it leaves as it signs in",
+        example: ".example/auth.json",
+    },
+    Offered {
+        key: "sign_in.keyring",
+        about: "whether it keeps its sign-in in the desktop's keyring, and so needs one of its own",
+        takes: Takes::YesNo,
+        unset: "no",
+        example: "yes",
+    },
+    Offered {
+        key: "sign_in.network",
+        about: "the hosts only signing in needs, each with its port",
+        takes: Takes::List,
+        unset: "none",
+        example: "login.example.com:443",
+    },
+];
+
+/// The keys of an agent program's file setup asks for by a question of its own,
+/// or writes from the answers to one.
+pub const PROGRAM_ASKED: &[&str] = &[
+    "schema_version",
+    "protocol",
+    "program",
+    "command",
+    "directory",
+    "commands",
+    "own_rules",
+    "task_input",
+    // Given with `past_plan_tokens`, and only with it.
+    "pay_past_plan",
+];
+
+fn private_alone() -> Vec<String> {
+    vec!["private".to_owned()]
+}
+
+impl Offered {
+    /// Whether a program of `kind` has this setting of [`PROGRAM`].
+    #[must_use]
+    pub fn is_of(&self, kind: oath_core::program_agent::ProgramKind) -> bool {
+        use oath_core::program_agent::ProgramKind;
+        let of_the_known = ["plan_share", "past_plan_tokens", "executable"].contains(&self.key);
+        let of_any = [
+            "description",
+            "model",
+            "max_running",
+            "wall_time_minutes",
+            "keep_days",
+            "data",
+        ]
+        .contains(&self.key);
+        match kind {
+            ProgramKind::Antigravity => of_the_known || of_any,
+            ProgramKind::Acp => !of_the_known,
+            // Started for one answer: nothing goes on from it, and it speaks no
+            // protocol to say how it signs in by.
+            ProgramKind::Command => {
+                !of_the_known
+                    && !["conversations", "keep_days", "sign_in.method"].contains(&self.key)
+            }
+        }
+    }
+}
+
 /// The keys setup asks for by a question of its own, or writes from the
 /// answers to one, by the file or entry they are in.
 pub const ASKED: &[(&str, &[&str])] = &[
@@ -971,6 +1172,10 @@ pub const NOT_OFFERED: &[(&str, &str, &str)] = &[
 /// directory.
 pub const ELSEWHERE: &[(&str, &str)] = &[
     ("another deployment", "`oath model add`"),
+    (
+        "an agent program on this machine as a worker, such as Antigravity",
+        "`oath agents add`",
+    ),
     (
         "an MCP server, or an agent somewhere else",
         "a file in integrations/, then `oath extension list`",
@@ -1134,12 +1339,61 @@ mod tests {
         }
     }
 
+    // The same of an agent program's file: every key its reader takes is
+    // offered or asked, `sign_in`'s each by its own, and nothing else is.
+    #[test]
+    fn every_key_of_an_agent_programs_file_is_offered_or_asked() {
+        let whole = oath_core::program_agent::ProgramSignInWay {
+            command: vec!["a".into()],
+            method: Some("b".into()),
+            check: vec!["c".into()],
+            sign_out: vec!["d".into()],
+            files: vec!["e".into()],
+            keyring: true,
+            network: vec!["f:1".into()],
+        };
+        let of_signing_in: Vec<String> = serde_json::to_value(whole)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|key| format!("sign_in.{key}"))
+            .collect();
+        let read: BTreeSet<&str> = oath_extensions::integration::PROGRAM_KEYS
+            .iter()
+            .copied()
+            .filter(|key| *key != "sign_in")
+            .chain(of_signing_in.iter().map(String::as_str))
+            .collect();
+        let shown: Vec<&str> = PROGRAM
+            .iter()
+            .map(|setting| setting.key)
+            .chain(PROGRAM_ASKED.iter().copied())
+            .collect();
+        // And what is said to hold without a number is its compiled default.
+        use oath_core::program_agent::ProgramAgentConfig as Config;
+        for (key, default) in [
+            ("max_running", Config::DEFAULT_RUNNING),
+            ("wall_time_minutes", Config::DEFAULT_WALL_TIME_MINUTES),
+            ("keep_days", Config::DEFAULT_KEEP_DAYS),
+        ] {
+            let setting = PROGRAM.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(setting.unset, default.to_string(), "{key}");
+        }
+        assert_eq!(shown.len(), read.len(), "each once: {shown:?}");
+        assert_eq!(shown.into_iter().collect::<BTreeSet<_>>(), read);
+    }
+
     // Each setting is offered once, and says what it does, what holds without
     // it and an answer it takes, on lines a terminal shows whole.
     #[test]
     fn each_setting_is_offered_once_and_says_what_it_does() {
         let mut seen = BTreeSet::new();
-        for setting in GROUPS.iter().flat_map(|group| group.settings) {
+        for setting in GROUPS
+            .iter()
+            .flat_map(|group| group.settings)
+            .chain(PROGRAM)
+        {
             assert!(seen.insert(setting.key), "{} twice", setting.key);
             for text in [setting.about, setting.unset, setting.example] {
                 assert!(!text.is_empty() && !text.contains('\n'), "{}", setting.key);

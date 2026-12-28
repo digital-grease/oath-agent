@@ -325,7 +325,7 @@ impl Shell {
         let mut live = false;
         if let Response::SessionAttach(result) = attached {
             questions.from_snapshot(&result.snapshot);
-            programs.from_snapshot(&result.snapshot);
+            programs.is_at(&result.snapshot);
             folder.clone_from(&result.snapshot.session.workspace);
             root_agent = result
                 .snapshot
@@ -600,7 +600,7 @@ impl Shell {
                                     outcome.recap_from = None;
                                     folder.clone_from(&result.snapshot.session.workspace);
                                     questions.from_snapshot(&result.snapshot);
-                                    programs.from_snapshot(&result.snapshot);
+                                    programs.is_at(&result.snapshot);
                                     waiting_sign_in = result
                                         .snapshot
                                         .pending_sign_ins
@@ -755,7 +755,11 @@ impl Shell {
                                 continue;
                             }
                             Some(":tell") => {
-                                match programs.told(rest) {
+                                match oath_protocol::program_words::spoken_to(
+                                    &programs.0,
+                                    rest,
+                                    crate::render::TELL,
+                                ) {
                                     Err(why) => renderer.line(&format!("({why})")),
                                     Ok((task, words)) => {
                                         let client = Arc::clone(&self.client);
@@ -1768,7 +1772,7 @@ async fn resume(client: &Client, session_id: SessionId) -> Vec<String> {
 struct Programs(Vec<(oath_core::ids::ProgramTaskId, String)>);
 
 impl Programs {
-    fn from_snapshot(&mut self, snapshot: &oath_protocol::dto::SessionSnapshot) {
+    fn is_at(&mut self, snapshot: &oath_protocol::dto::SessionSnapshot) {
         self.0 = snapshot
             .program_tasks
             .iter()
@@ -1790,38 +1794,6 @@ impl Programs {
             "program_task.ended" => self.0.retain(|(id, _)| *id != task),
             _ => {}
         }
-    }
-
-    /// Read `:tell [<program's task>] <words>`: which task, the only one where
-    /// none is named, and what to tell it.
-    fn told(&self, rest: &str) -> Result<(oath_core::ids::ProgramTaskId, String), String> {
-        let (first, after) = rest
-            .split_once(char::is_whitespace)
-            .map_or((rest, ""), |(first, after)| (first, after.trim()));
-        let (task, words) = match (
-            oath_protocol::program_words::named(&self.0, first),
-            &self.0[..],
-        ) {
-            (Some(task), _) => (task, after),
-            (None, []) => {
-                return Err("no agent program of this session is at work or paused".to_owned());
-            }
-            (None, [(only, _)]) => (*only, rest),
-            (None, several) => {
-                let named: Vec<String> = several
-                    .iter()
-                    .map(|(task, program)| oath_protocol::program_words::label(program, task))
-                    .collect();
-                return Err(format!(
-                    "say which, by the end of its name: {}; `:tell <which> <words>`",
-                    named.join(", ")
-                ));
-            }
-        };
-        if words.trim().is_empty() {
-            return Err("say something to it: `:tell [<program's task>] <words>`".to_owned());
-        }
-        Ok((task, words.trim().to_owned()))
     }
 }
 
@@ -2564,6 +2536,36 @@ fn sign_in_waited_on(frame: &oath_protocol::envelope::EventFrame) -> Option<Exte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Whom `:tell` can speak to is followed as tasks are given and end, each once
+    // however it is heard of.
+    #[test]
+    fn the_programs_a_person_can_tell_are_those_not_ended() {
+        use oath_core::ids::ProgramTaskId;
+        use oath_protocol::event_name::PublicEvent;
+        let (one, two) = (ProgramTaskId::generate(), ProgramTaskId::generate());
+        let mut programs = Programs::default();
+        for (event, task) in [
+            (PublicEvent::ProgramTaskCreated, one),
+            (PublicEvent::ProgramTaskCreated, one),
+            (PublicEvent::ProgramTaskStarted, one),
+            (PublicEvent::ProgramTaskCreated, two),
+            (PublicEvent::ProgramTaskPaused, two),
+            (PublicEvent::ProgramTaskEnded, one),
+        ] {
+            programs.frame(&EventFrame {
+                protocol: 1,
+                cursor: None,
+                event,
+                session_id: None,
+                turn_id: None,
+                agent_id: None,
+                recorded_at: None,
+                data: serde_json::json!({ "program_task_id": task, "program": "agy" }),
+            });
+        }
+        assert_eq!(programs.0, [(two, "agy".to_owned())]);
+    }
 
     // A call held for a sign-in, from code whose turn never waits, names the
     // integration a bare `:signin` or `:decline` is for, as a turn's wait on

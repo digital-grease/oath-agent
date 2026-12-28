@@ -580,6 +580,7 @@ impl ProcessSupervisor {
             egress: self.egress.as_deref()?,
             clock: &self.clock,
             runtime,
+            browser: None,
         })
     }
 

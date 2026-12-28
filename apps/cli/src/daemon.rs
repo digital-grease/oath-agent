@@ -126,6 +126,7 @@ pub(crate) const fn reach_of(command: &Command) -> Reach {
         | Command::Python(PythonCommand::Restart { .. })
         | Command::Extension(ExtensionCommand::Login { .. }) => Reach::Daemon,
         Command::Agent(command) if command.is_of_a_program() => Reach::Here,
+        Command::Agent(crate::agents::AgentCommand::Add(_)) => Reach::Either,
         Command::Agent(command) if !command.reads() => Reach::Daemon,
         Command::Approval(_)
         | Command::Policy(_)

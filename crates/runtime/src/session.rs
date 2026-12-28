@@ -1505,7 +1505,7 @@ impl InProcessSessionRuntime {
         // A turn that ended, rather than waiting, takes the remote tasks it
         // still followed with it, and the agent programs at work for it.
         self.end_remote_of_ended_turns(session_id).await?;
-        self.end_programs_of_ended_turns(session_id).await?;
+        Box::pin(self.end_programs_of_ended_turns(session_id)).await?;
         if let Err(error) = self.let_go_of_old_programs() {
             tracing::warn!(%error, "what ended programs left could not be let go of");
         }
@@ -1799,7 +1799,7 @@ impl InProcessSessionRuntime {
         let checkpoint = self.checkpoint_before_turn(session_id);
         let admission = self.continuing(&interruption, by_person)?;
         // What its agent programs were at work on goes on with it.
-        self.take_up_programs(session_id).await?;
+        Box::pin(self.take_up_programs(session_id)).await?;
         self.run_root_turn(
             &identity,
             task,
@@ -2465,9 +2465,7 @@ impl InProcessSessionRuntime {
             let programs = !paused
                 && !draining
                 && !cancellation.is_interrupted()
-                && self
-                    .programs_at_work(identity, executing, cancellation)
-                    .await?;
+                && Box::pin(self.programs_at_work(identity, executing, cancellation)).await?;
             // A lent child is waited for until it ends, or, once the join
             // has what it waits for, until it parks.
             let lent_settled = lent.is_none_or(|lent| {
@@ -2547,8 +2545,7 @@ impl InProcessSessionRuntime {
                     if outcome.outcome != LoopOutcome::Waiting {
                         self.stop_children(identity, &active)?;
                         self.end_remote_of_ended_turns(identity.session_id).await?;
-                        self.end_programs_of_ended_turns(identity.session_id)
-                            .await?;
+                        Box::pin(self.end_programs_of_ended_turns(identity.session_id)).await?;
                     }
                     root_outcome = Some(outcome);
                 }
@@ -2851,13 +2848,13 @@ impl InProcessSessionRuntime {
             restore: self.turn_points(None),
         };
         let outcome = within_grace(
-            runner.run(
+            Box::pin(runner.run(
                 &scope.handle,
                 scope.task,
                 scope.state,
                 &scope.instruction,
                 admitted,
-            ),
+            )),
             &timer,
             CHILD_STOP_GRACE,
         )
@@ -3316,7 +3313,7 @@ impl InProcessSessionRuntime {
             restore: self.turn_points(None),
         };
         let outcome = within_grace(
-            runner.resume(&scope.handle, resumption),
+            Box::pin(runner.resume(&scope.handle, resumption)),
             &timer,
             CHILD_STOP_GRACE,
         )
@@ -3391,7 +3388,7 @@ impl InProcessSessionRuntime {
             }
         }
         self.end_remote_of_ended_turns(session_id).await?;
-        self.end_programs_of_ended_turns(session_id).await?;
+        Box::pin(self.end_programs_of_ended_turns(session_id)).await?;
         Ok((root_outcome, refusal))
     }
 
@@ -3694,13 +3691,14 @@ const MAX_RECORDED_REASON_CHARS: usize = 512;
 pub const CHILD_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Run `work` to its end, unless `cancellation` is raised and `work` then
-/// takes longer than `grace` to stop: `None` when it was given up on.
+/// takes longer than `grace` to stop: `None` when it was given up on. A child's
+/// whole turn is such work, and runs below its parent's on one stack, so it is
+/// held apart from both.
 async fn within_grace<T>(
-    work: impl std::future::Future<Output = T>,
+    mut work: std::pin::Pin<Box<impl std::future::Future<Output = T>>>,
     cancellation: &Cancellation,
     grace: std::time::Duration,
 ) -> Option<T> {
-    let mut work = std::pin::pin!(work);
     tokio::select! {
         out = &mut work => return Some(out),
         () = cancellation.cancelled() => {}
@@ -7440,7 +7438,7 @@ mod tests {
         let cancellation = Cancellation::new();
         cancellation.cancel();
         let given_up = within_grace(
-            std::future::pending::<()>(),
+            Box::pin(std::future::pending::<()>()),
             &cancellation,
             std::time::Duration::from_millis(20),
         )
@@ -7502,7 +7500,12 @@ mod tests {
         };
         cancellation.cancel();
         assert_eq!(
-            within_grace(stops, &cancellation, std::time::Duration::from_secs(5)).await,
+            within_grace(
+                Box::pin(stops),
+                &cancellation,
+                std::time::Duration::from_secs(5)
+            )
+            .await,
             Some("stopped")
         );
 
@@ -7512,7 +7515,12 @@ mod tests {
             "done"
         };
         assert_eq!(
-            within_grace(slow, &untouched, std::time::Duration::from_millis(1)).await,
+            within_grace(
+                Box::pin(slow),
+                &untouched,
+                std::time::Duration::from_millis(1)
+            )
+            .await,
             Some("done")
         );
     }

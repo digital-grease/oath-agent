@@ -1524,6 +1524,7 @@ impl Daemon {
                     self.events.as_ref(),
                     self.artifacts.as_ref(),
                     session_id,
+                    self.clock.now(),
                 )?;
                 // The host's default level, for a session with none of its
                 // own.
@@ -2308,7 +2309,7 @@ impl Daemon {
                             more_time_ms: with.more_time_ms,
                             more_tokens: with.more_tokens,
                             more_plan_percent: with.more_plan_percent,
-                            more_credits: with.more_credits,
+                            more_past_plan_tokens: with.more_past_plan_tokens,
                             model: with.model,
                             effort: with.effort,
                             when_plan_returns: with.when_plan_returns,
@@ -4409,7 +4410,7 @@ fn program_agent_entry(
         max_running: config.max_running,
         wall_time_minutes: config.wall_time_minutes,
         pay_past_plan: config.pay_past_plan,
-        credits: config.credits,
+        past_plan_tokens: config.past_plan_tokens,
         plan_share: config.plan_share,
         keep_days: config.keep_days,
     }

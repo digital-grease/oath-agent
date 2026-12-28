@@ -29,6 +29,6 @@ pub use client::{
     Abilities, AcpClient, AcpError, Block, ClientOffers, Exited, Opened, PermissionAsked, Setting,
     SignInMethod, Stopped, TerminalAnswer, TerminalAsked, TerminalCommand, ToolServer, Worker,
 };
-pub use introduction::Introduction;
+pub use introduction::{Asks, Introduction};
 pub use question::{Choice, Field, FieldKind, Question};
 pub use wire::{Step, StepUpdate, TurnUsage, Update};

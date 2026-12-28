@@ -12,13 +12,15 @@ How to install oath, set it up and use it day to day.
    its default and its layers, and where an error says it is.
 5. [The shell](shell.md): the full-screen client, its keys and commands.
 6. [Your editor](editor.md): Neovim through ACP, and Fresh.
-7. [The sandbox](sandbox.md): what an agent's commands can see, your
+7. [Agent programs as workers](agent-programs.md): giving tasks to
+   Antigravity, on the plan you have, or to any other agent you run.
+8. [The sandbox](sandbox.md): what an agent's commands can see, your
    toolchain, kernels, and answering what they ask.
-8. [Data](data.md): every place oath writes, backup, restore and
+9. [Data](data.md): every place oath writes, backup, restore and
    uninstall.
-9. [Headless use](headless.md): exit codes, JSON lines, `--no-wait` and
+10. [Headless use](headless.md): exit codes, JSON lines, `--no-wait` and
    standard input.
-10. [Troubleshooting](troubleshooting.md): where every file lives, what
+11. [Troubleshooting](troubleshooting.md): where every file lives, what
    doctor finds and what each provider failure means.
 
 Commented copies of every configuration file are in
