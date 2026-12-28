@@ -5782,6 +5782,14 @@ pub enum ArchiveEnding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_id: Option<oath_core::ids::OperationId>,
     },
+    /// A program agent's task, its program ended.
+    ProgramTask {
+        /// The program's task.
+        program_task_id: oath_core::ids::ProgramTaskId,
+        /// The tool call that delegated it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<oath_core::ids::OperationId>,
+    },
 }
 
 /// Another process still running with the folder writable, which the
@@ -5928,6 +5936,13 @@ impl From<&oath_core::restore::ArchiveEnding> for ArchiveEnding {
                 operation_id,
             } => Self::RemoteTask {
                 remote_task_id,
+                operation_id,
+            },
+            E::ProgramTask {
+                program_task_id,
+                operation_id,
+            } => Self::ProgramTask {
+                program_task_id,
                 operation_id,
             },
         }

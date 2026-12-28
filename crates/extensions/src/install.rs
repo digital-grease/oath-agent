@@ -157,7 +157,9 @@ pub fn install(
             FoundKind::Plugin(plugin) => {
                 return install_plugin(host, plugin, found.source, location, &canonical, by);
             }
-            FoundKind::Integration { .. } | FoundKind::RemoteAgent { .. } => {
+            FoundKind::Integration { .. }
+            | FoundKind::RemoteAgent { .. }
+            | FoundKind::ProgramAgent { .. } => {
                 return Err(InstallError::NotADirectory(path.to_path_buf()));
             }
         },

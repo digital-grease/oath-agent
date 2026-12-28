@@ -6821,6 +6821,7 @@ fn print_deleted(result: &oath_protocol::command::SessionDeleteResult) {
             "pieces of evidence it gave other memories",
         ),
         (r.remote_tasks, "remote tasks"),
+        (r.program_tasks, "agent programs' tasks"),
         (r.extensions, "extensions recorded for it alone"),
         (r.policy_rules, "policy rules scoped to it"),
         (
@@ -6883,12 +6884,18 @@ fn print_deleted(result: &oath_protocol::command::SessionDeleteResult) {
         println!("  {line}");
     }
     let b = &result.beyond_recall;
-    if b.remote_tasks_sent > 0 || b.telemetry_deliveries > 0 {
+    if b.remote_tasks_sent > 0 || b.program_tasks_started > 0 || b.telemetry_deliveries > 0 {
         println!("beyond this host's recall");
         if b.remote_tasks_sent > 0 {
             println!(
                 "  {} tasks it sent remote agents, which keep their own copy",
                 b.remote_tasks_sent
+            );
+        }
+        if b.program_tasks_started > 0 {
+            println!(
+                "  {} tasks it gave agent programs, whose vendors keep what they were sent",
+                b.program_tasks_started
             );
         }
         if b.telemetry_deliveries > 0 {
@@ -7051,6 +7058,9 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
             ),
         }
     }
+    if let Some(agent) = &entry.program_agent {
+        print_program_agent(agent);
+    }
     if let Some(sign_in) = &entry.sign_in {
         let again = format!("`oath extension login {}`", entry.name);
         if !sign_in.signed_in {
@@ -7097,6 +7107,68 @@ fn print_extension(entry: &oath_protocol::command::ExtensionEntry) {
             }
         );
     }
+}
+
+/// An agent program, for a person to read before enabling it: what enabling
+/// it agrees to is said plainly, whatever it is called.
+fn print_program_agent(agent: &oath_protocol::command::ProgramAgentEntry) {
+    use oath_core::text::reveal;
+    println!("  program   {}", reveal(&agent.program));
+    if let Some(model) = &agent.model {
+        println!("  model     {}", reveal(model));
+    }
+    println!("  reaches   {}", reveal(&agent.reaches.join(", ")));
+    println!(
+        "  reads     all of the project copy it is given but its secret files, and may send what \
+         it reads to those hosts"
+    );
+    println!(
+        "  commands  {}",
+        match (agent.commands, agent.commands_apart) {
+            (true, true) =>
+                "any, run by oath in a sandbox apart from the program; one that needs a site asks \
+                 you",
+            (true, false) => "any, run by the program inside its own sandbox",
+            (false, _) => "none: it only edits files",
+        }
+    );
+    println!(
+        "  talks     {}",
+        if agent.converses {
+            "it may ask questions, be told more as it works, and be taken up again after a stop"
+        } else {
+            "it is given one task for one answer: it cannot ask, and is started afresh each time"
+        }
+    );
+    if agent.holds_sign_in {
+        println!(
+            "  sign-in   its own is in its sandbox with it, where no command runs, and nothing \
+             else of yours that is secret"
+        );
+    }
+    if agent.own_rules {
+        println!(
+            "  rules     your own rules and skills for it are shown to it, and never your hooks \
+             or servers"
+        );
+    }
+    println!(
+        "  limits    {} at once, {} minutes each{}{}",
+        agent.max_running,
+        agent.wall_time_minutes,
+        agent
+            .plan_share
+            .map(|share| format!(", {share}% of a quota window each"))
+            .unwrap_or_default(),
+        match (agent.pay_past_plan, agent.credits) {
+            (true, Some(credits)) => format!(
+                "; it may go on past its plan's quota, which costs you more, up to {credits} \
+                 credits a task"
+            ),
+            (true, None) => "; it may go on past its plan's quota, which costs you more".to_owned(),
+            (false, _) => "; it never pays past its plan".to_owned(),
+        }
+    );
 }
 
 /// What an extension declares its launched process may reach and hold,

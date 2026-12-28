@@ -305,6 +305,11 @@ pub const NAMES_NO_ARTIFACT: &[(&str, &str, &str)] = &[
     ("plugin_instances", "interfaces", "interface names"),
     ("policy_rules", "resource_match", "a rule's match"),
     ("processes", "command", "argv"),
+    (
+        "program_tasks",
+        "report",
+        "what a program said of its own run, counts and a name",
+    ),
     // Migration 0044: a restore point's counts, the directories it left out and
     // the sessions that overlapped it, a scan's counts, and a journal's staging
     // directories, its paths in the folder; the restore

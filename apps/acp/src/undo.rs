@@ -257,6 +257,11 @@ pub(crate) fn plan_content(plan: &RestorePlan, cwd: &Path) -> Vec<ToolCallConten
                 ArchiveEnding::RemoteTask { remote_task_id, .. } => {
                     format!("  remote task {remote_task_id}, asked to cancel")
                 }
+                ArchiveEnding::ProgramTask {
+                    program_task_id, ..
+                } => {
+                    format!("  agent program's task {program_task_id}")
+                }
             });
         }
     }

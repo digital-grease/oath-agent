@@ -378,14 +378,18 @@ pub struct AgentUsage {
 pub struct AgentResult {
     /// Stable identity.
     pub id: AgentResultId,
-    /// The child, for a child's result; absent for a remote task's.
+    /// The child, for a child's result; absent for any other's.
     pub agent_id: Option<AgentId>,
-    /// The remote task, for a remote agent's result; absent for a child's.
+    /// The remote task, for a remote agent's result; absent for any other's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_task_id: Option<crate::ids::RemoteTaskId>,
-    /// The evidence authority its findings carry: a child's inference, or a
-    /// remote agent's assertion, never more whatever the findings call
-    /// themselves. Read as a child's from a result stored before results
+    /// The program's task, for a program agent's result; absent for any
+    /// other's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_task_id: Option<crate::ids::ProgramTaskId>,
+    /// The evidence authority its findings carry: a child's inference, or
+    /// the assertion of a remote agent or a program agent, never more
+    /// whatever the findings call themselves. Read as a child's from a result stored before results
     /// carried an authority, which only a child's could be.
     #[serde(default = "child_authority")]
     pub authority: crate::authority::EvidenceAuthority,
@@ -401,8 +405,8 @@ pub struct AgentResult {
     pub evidence: Vec<EvidenceRef>,
     /// The artifacts it stored.
     pub artifacts: Vec<ArtifactId>,
-    /// The change set an implementer's overlay was finalized into when its
-    /// task completed, if it changed anything.
+    /// The change set an implementer's overlay, or a program agent's, was
+    /// finalized into when its task completed, if it changed anything.
     pub changesets: Vec<ChangeSetId>,
     /// What it left open.
     pub unresolved: Vec<String>,
@@ -424,31 +428,32 @@ impl AgentResult {
     /// The authority a result of a child carries.
     pub const CHILD_AUTHORITY: crate::authority::EvidenceAuthority = child_authority();
 
-    /// The authority a result of a remote task carries.
+    /// The authority a result of a remote task, or of a program's, carries.
     pub const REMOTE_AUTHORITY: crate::authority::EvidenceAuthority =
         crate::authority::EvidenceAuthority::ExternalAgentAssertion;
 
-    /// Refuse a result that names both a child and a remote task, or
-    /// neither, or carries an authority other than its source's.
+    /// Refuse a result that names more than one of a child, a remote task and
+    /// a program's task, or none, or carries an authority other than its
+    /// source's.
     ///
     /// # Errors
     ///
     /// Returns [`crate::error::DomainError::Malformed`].
     pub fn validate(&self) -> Result<(), crate::error::DomainError> {
-        let authority = match (self.agent_id, self.remote_task_id) {
-            (Some(_), None) => Self::CHILD_AUTHORITY,
-            (None, Some(_)) => Self::REMOTE_AUTHORITY,
+        let authority = match (self.agent_id, self.remote_task_id, self.program_task_id) {
+            (Some(_), None, None) => Self::CHILD_AUTHORITY,
+            (None, Some(_), None) | (None, None, Some(_)) => Self::REMOTE_AUTHORITY,
             _ => {
                 return Err(crate::error::DomainError::Malformed {
                     field: "agent_result.agent_id",
-                    reason: "a result is a child's or a remote task's, exactly one",
+                    reason: "a result is a child's, a remote task's or a program's, exactly one",
                 });
             }
         };
         if self.authority != authority {
             return Err(crate::error::DomainError::Malformed {
                 field: "agent_result.authority",
-                reason: "a child's result is its inference, and a remote task's an assertion",
+                reason: "a child's result is its inference, and any other's an assertion",
             });
         }
         Ok(())
@@ -514,7 +519,8 @@ pub enum MessageReference {
 }
 
 /// Structured communication between a parent and one of its own children,
-/// either way round, or between a remote task and the agent that delegated it.
+/// either way round, or between a remote task or a program's and the agent that
+/// delegated it.
 ///
 /// Its words are its sender's and never instruct; it is not placed in its
 /// recipient's context until compiled there, at most ten at a time.
@@ -523,14 +529,17 @@ pub enum MessageReference {
 pub struct AgentMessage {
     /// Stable identity.
     pub id: AgentMessageId,
-    /// The sender; absent for a message from a remote task.
+    /// The sender; absent for a message from a remote task or a program's.
     pub from_agent_id: Option<AgentId>,
-    /// The recipient; absent for a message to a remote task.
+    /// The recipient; absent for a message to a remote task or a program's.
     pub to_agent_id: Option<AgentId>,
     /// The remote task at the other end, for a message between a remote
     /// task and the agent that delegated it, in place of a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_task_id: Option<crate::ids::RemoteTaskId>,
+    /// The program's task at the other end, in the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_task_id: Option<crate::ids::ProgramTaskId>,
     /// The sender's task.
     pub task_id: TaskId,
     /// What it is for.
@@ -585,15 +594,18 @@ impl AgentMessage {
                 "a message carries at most 16 references",
             );
         }
-        match (self.from_agent_id, self.to_agent_id, self.remote_task_id) {
-            (Some(from), Some(to), None) if from == to => {
+        let outside = usize::from(self.remote_task_id.is_some())
+            + usize::from(self.program_task_id.is_some());
+        match (self.from_agent_id, self.to_agent_id, outside) {
+            (Some(from), Some(to), 0) if from == to => {
                 return malformed("agent_message", "an agent does not message itself");
             }
-            (Some(_), Some(_), None) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {}
+            (Some(_), Some(_), 0) | (Some(_), None, 1) | (None, Some(_), 1) => {}
             _ => {
                 return malformed(
                     "agent_message.remote_task_id",
-                    "a message is between two agents, or between an agent and a remote task",
+                    "a message is between two agents, or between an agent and one remote task or \
+                     program's task",
                 );
             }
         }
@@ -623,6 +635,7 @@ mod tests {
             from_agent_id: Some(AgentId::generate()),
             to_agent_id: Some(AgentId::generate()),
             remote_task_id: None,
+            program_task_id: None,
             task_id: TaskId::generate(),
             r#type,
             body: "which test fixture covers the parser?".into(),

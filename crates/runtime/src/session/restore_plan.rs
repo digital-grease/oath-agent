@@ -62,13 +62,15 @@ use super::InProcessSessionRuntime;
 use crate::error::{RuntimeError, RuntimeResult};
 
 /// The capabilities whose effect reaches beyond the folder: an MCP call, a
-/// remote agent's task, and what a process granted the network sent. A call to
+/// remote agent's task or an agent program's, and what a process granted the
+/// network sent. A call to
 /// an executable skill's export reaches beyond it too, found by its tool's name
 /// ([`SKILL_TOOL_PREFIX`]).
 pub(crate) const OUTWARD_CAPABILITIES: &[&str] = &[
     "integration.mcp.read",
     "integration.mcp.write",
     "integration.a2a.delegate",
+    "integration.program.delegate",
     "network.connect",
 ];
 

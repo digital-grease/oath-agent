@@ -1030,6 +1030,67 @@ fn a_rule_naming_a_remote_agent_is_scoped_to_it() {
     assert!(refused.contains("no tools"), "{refused}");
 }
 
+// A rule for `integration.program.delegate` names an agent program the same way,
+// and never a remote agent of that name.
+#[test]
+fn a_rule_naming_an_agent_program_is_scoped_to_it() {
+    use oath_core::capability::{PolicyMatcher, ResourceMatch, ResourceScope};
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.path("extensions/integrations")).unwrap();
+    lab.write(
+        "extensions/integrations/worker.toml",
+        "schema_version = 1\nprotocol = \"program\"\nprogram = \"antigravity\"\n\
+         commands = true\n",
+    );
+    let (host, notices) = oath_runtime::extensions::ExtensionHost::load(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone(),
+        oath_extensions::ExtensionDirectories {
+            system: None,
+            user: Some(lab.path("extensions")),
+            project: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    let worker = host.found_program_agent("worker").unwrap();
+    assert_eq!(host.found_integration("worker"), None);
+    assert_eq!(host.found_remote_agent("worker"), None);
+    let rule = |capability: &str, more: &str| {
+        lab.write(
+            "user/program.toml",
+            &format!(
+                "schema_version = 1\n[[rule]]\neffect = \"deny\"\ncapability = \
+                 \"{capability}\"\nintegration = \"worker\"\n{more}"
+            ),
+        );
+    };
+    rule("integration.program.delegate", "");
+    let root = lab.root("project");
+    let report = lab.load(&root).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let scopes: Vec<ResourceScope> = lab
+        .in_force()
+        .into_iter()
+        .filter_map(|rule| match rule.matcher {
+            PolicyMatcher::Capability {
+                resource: ResourceMatch::Scope { resource_scope },
+                ..
+            } => Some(resource_scope),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scopes, [ResourceScope::integration(worker)]);
+
+    rule("integration.program.delegate", "tool = \"edit\"\n");
+    let refused = lab.load(&root).unwrap_err().to_string();
+    assert!(refused.contains("no tools"), "{refused}");
+    rule("integration.a2a.delegate", "");
+    assert_eq!(lab.load(&root).unwrap().warnings.len(), 1, "no such agent");
+}
+
 // `protected_paths` classifies paths at every layer, a project's honoured
 // before its root is trusted, since a protected path only restricts; and it is
 // no unknown key.

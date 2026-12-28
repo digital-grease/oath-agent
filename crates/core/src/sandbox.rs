@@ -67,6 +67,17 @@ pub enum MountSource {
     ExtensionPackage,
     /// An executable skill's environment, always read-only.
     ExtensionEnvironment,
+    /// What another vendor's agent program is started with, always read-only
+    /// at `/run/oath/program`: a copy of its own sign-in, its settings and its
+    /// task, and the step that lays them in its private home. The one mount
+    /// that carries a sign-in, and that program's alone. Symbolic: where the
+    /// copy is on the host is not recorded, nor what it holds.
+    ProgramStart,
+    /// Where another vendor's agent program keeps its conversation, writable,
+    /// at the one folder of its private home it keeps them in: the one thing
+    /// of its home that outlives it, for its own task to be taken up again.
+    /// Symbolic: where the folder is on the host is not recorded.
+    ProgramConversation,
     /// The packages a person added for the folder a kernel works in,
     /// always read-only at `/opt/oath/kernel-env`. Symbolic, like the runtime:
     /// where the environment is on the host is not recorded.

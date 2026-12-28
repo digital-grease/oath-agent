@@ -85,7 +85,7 @@ fn forwarder_arguments() -> Vec<OsString> {
 
 /// The forwarder the backend starts inside each sandbox with network: this
 /// test binary, re-run as the helper below.
-fn test_forwarder() -> Forwarder {
+pub(crate) fn test_forwarder() -> Forwarder {
     Forwarder::new(std::env::current_exe().unwrap(), forwarder_arguments())
 }
 

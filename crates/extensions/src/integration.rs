@@ -40,6 +40,32 @@
 //! data = "private"                    # what it returns taints the task
 //! ```
 //!
+//! An agent program names the program this host runs in a sandbox as a worker:
+//!
+//! ```toml
+//! schema_version = 1
+//! protocol = "program"
+//! program = "antigravity"             # one this host knows, "acp" or "command"
+//! executable = "/opt/agy/agy"         # where it is, if not where it installs
+//! model = "gemini-4-neon"             # pins one; else chosen for each task
+//! commands = true                     # may it have commands run
+//! max_running = 2                     # how many of its tasks at once
+//! wall_time_minutes = 30              # how long one may work
+//! pay_past_plan = false               # may it go on past its plan's quota
+//! # credits = 100                     # the most one task may then spend
+//! # plan_share = 25                   # the most of a quota window, in percent
+//! own_rules = true                    # its person's own rules and skills
+//! description = "Small, well-tested fixes"
+//! data = "private"                    # what it returns taints the task
+//!
+//! # program = "acp"                   # any that speaks it, by its command
+//! # program = "command"               # one that speaks nothing: one answer
+//! command = ["/opt/worker/run", "--print"]
+//! directory = "/opt/worker"           # its own files, shown to it read-only
+//! network = ["vendor.example:443"]    # every host it may reach
+//! task_input = "stdin"                # "stdin" | "argument", for "command"
+//! ```
+//!
 //! `data = "private"` marks a private source: what it returns taints the task
 //! that reads it, and while a task is tainted each of its sends outward is
 //! asked about. Unmarked when absent; any other value refuses the integration,
@@ -47,9 +73,9 @@
 //! unmarked. A project's marking taints and never exempts its destination from
 //! the question ([`oath_core::extension::keeps_private`]).
 //!
-//! A remote agent's file is read from the system's and the person's
-//! configuration only, never a project's ([`crate::discovery`]): naming
-//! where the person's work may be sent is the person's to do.
+//! A remote agent's file and an agent program's are read from the system's and
+//! the person's configuration only, never a project's ([`crate::discovery`]):
+//! naming where the person's work may be sent is the person's to do.
 //!
 //! An unknown key warns, as a policy file's does: an integration's
 //! configuration grants nothing, so a key ignored cannot widen anything.
@@ -61,6 +87,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use oath_core::extension::{DataClass, IntegrationConfig, IntegrationTransport, WorkspaceRequest};
+use oath_core::program_agent::{ProgramAgentConfig, ProgramKind, TaskInput};
 use oath_core::remote_agent::RemoteAgentConfig;
 
 use crate::refusal::Refusal;
@@ -99,6 +126,54 @@ pub const KNOWN: &[&str] = &[
     "network",
     "env",
     "pin",
+    "program",
+    "executable",
+    "model",
+    "commands",
+    "max_running",
+    "wall_time_minutes",
+    "pay_past_plan",
+    "credits",
+    "plan_share",
+    "own_rules",
+    "task_input",
+];
+
+/// The keys an agent program's configuration has, beside every integration's.
+const PROGRAM_KEYS: &[&str] = &[
+    "schema_version",
+    "protocol",
+    "description",
+    "data",
+    "network",
+    "command",
+    "directory",
+    "program",
+    "executable",
+    "model",
+    "commands",
+    "max_running",
+    "wall_time_minutes",
+    "pay_past_plan",
+    "credits",
+    "plan_share",
+    "own_rules",
+    "task_input",
+];
+
+/// Those of them no other integration's has.
+const PROGRAM_ONLY: &[&str] = &[
+    "program",
+    "executable",
+    "model",
+    "commands",
+    "max_running",
+    "wall_time_minutes",
+    "pay_past_plan",
+    "credits",
+    "plan_share",
+    "own_rules",
+    "task_input",
 ];
 
 /// Headers a credential may never be sent in: those the transport itself
@@ -140,6 +215,8 @@ pub enum Configured {
     Mcp(IntegrationConfig),
     /// A remote agent.
     A2a(RemoteAgentConfig),
+    /// An agent program this host runs.
+    Program(ProgramAgentConfig),
 }
 
 /// A configuration, read: what it says and the keys it held that this build
@@ -206,7 +283,19 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
             Some(_) => Err(refuse(format!("`{key}` is a list of strings"))),
         }
     };
-    match string("protocol")?.as_deref() {
+    let protocol = string("protocol")?;
+    if protocol.as_deref() != Some("program")
+        && let Some(key) = PROGRAM_ONLY.iter().find(|k| table.contains_key(**k))
+    {
+        return Err(refuse(format!("`{key}` is an agent program's")));
+    }
+    match protocol.as_deref() {
+        Some("program") => {
+            return Ok(Read {
+                config: Configured::Program(program(&table)?),
+                unknown_keys,
+            });
+        }
         None | Some("mcp") => {
             if table.contains_key("card") {
                 return Err(refuse("`card` is a remote agent's"));
@@ -233,7 +322,7 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
                 unknown_keys,
             });
         }
-        Some(_) => return Err(refuse("`protocol` is \"mcp\" or \"a2a\"")),
+        Some(_) => return Err(refuse("`protocol` is \"mcp\", \"a2a\" or \"program\"")),
     }
     let transport = match string("transport")?.as_deref() {
         Some("stdio") => IntegrationTransport::Stdio,
@@ -280,6 +369,96 @@ pub fn read(text: &str) -> Result<Read, Refusal> {
         config: Configured::Mcp(config),
         unknown_keys,
     })
+}
+
+/// Read an agent program's configuration. Whether it may run commands has no
+/// default here: a person answers it for each program, and a file that does not
+/// say is refused rather than read as either.
+fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
+    if let Some(key) = table
+        .keys()
+        .find(|k| KNOWN.contains(&k.as_str()) && !PROGRAM_KEYS.contains(&k.as_str()))
+    {
+        return Err(refuse(format!("`{key}` is not an agent program's")));
+    }
+    let string = |key: &str| match table.get(key) {
+        None => Ok(None),
+        Some(toml::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(refuse(format!("`{key}` is a string"))),
+    };
+    let strings = |key: &str| match table.get(key) {
+        None => Ok(Vec::new()),
+        Some(value) => value
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| refuse(format!("`{key}` is a list of strings"))),
+    };
+    let boolean = |key: &str| match table.get(key) {
+        None => Ok(None),
+        Some(toml::Value::Boolean(b)) => Ok(Some(*b)),
+        Some(_) => Err(refuse(format!("`{key}` is true or false"))),
+    };
+    let optional = |key: &str| match table.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_integer()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| refuse(format!("`{key}` is a whole number"))),
+    };
+    let number = |key: &str, default: u32| optional(key).map(|n| n.unwrap_or(default));
+    let config = ProgramAgentConfig {
+        program: match string("program")?.as_deref() {
+            Some("antigravity") => ProgramKind::Antigravity,
+            Some("acp") => ProgramKind::Acp,
+            Some("command") => ProgramKind::Command,
+            _ => {
+                return Err(refuse(
+                    "`program` is \"antigravity\", \"acp\" or \"command\"",
+                ));
+            }
+        },
+        command: strings("command")?,
+        directory: string("directory")?,
+        executable: string("executable")?,
+        task_input: match string("task_input")?.as_deref() {
+            None | Some("stdin") => TaskInput::Stdin,
+            Some("argument") => TaskInput::Argument,
+            Some(_) => return Err(refuse("`task_input` is \"stdin\" or \"argument\"")),
+        },
+        model: string("model")?,
+        network: strings("network")?,
+        commands: boolean("commands")?.ok_or_else(|| {
+            refuse("an agent program's file says whether it may run `commands`, true or false")
+        })?,
+        max_running: number("max_running", ProgramAgentConfig::DEFAULT_RUNNING)?,
+        wall_time_minutes: number(
+            "wall_time_minutes",
+            ProgramAgentConfig::DEFAULT_WALL_TIME_MINUTES,
+        )?,
+        pay_past_plan: boolean("pay_past_plan")?.unwrap_or(false),
+        credits: optional("credits")?,
+        plan_share: optional("plan_share")?,
+        // Never shown by being left out: they are the person's own words,
+        // and what a program is shown it may send to its vendor.
+        own_rules: boolean("own_rules")?.unwrap_or(false),
+        description: string("description")?
+            .map(|d| cut(d.trim(), MAX_DESCRIPTION_CHARS))
+            .filter(|d| !d.is_empty()),
+        data: data(string("data")?.as_deref())?,
+    };
+    config.validate().map_err(|e| match e {
+        oath_core::error::DomainError::Malformed { reason, .. } => refuse(reason),
+        other => refuse(other.to_string()),
+    })?;
+    oath_execution::program_agent::known::destinations(&config, false)
+        .map_err(|e| refuse(e.to_string()))?;
+    Ok(config)
 }
 
 /// What `data` says: `"private"`, or nothing. Any other value refuses, failing
@@ -545,7 +724,7 @@ mod tests {
     fn resources_and_prompts_are_shown_unless_hidden() {
         let mcp = |text: &str| match read(text).unwrap().config {
             Configured::Mcp(config) => config,
-            Configured::A2a(_) => panic!("an MCP server"),
+            _ => panic!("an MCP server"),
         };
         let shown = mcp(STDIO);
         assert!(shown.resources && shown.prompts);
@@ -691,6 +870,112 @@ mod tests {
         ] {
             let refused = read(&format!("{STDIO}{defining}")).unwrap_err();
             assert!(refused.to_string().contains("never here"), "{refused}");
+        }
+    }
+
+    const PROGRAM: &str = "schema_version = 1\nprotocol = \"program\"\nprogram = \
+                           \"antigravity\"\ncommands = true\n";
+
+    fn program(text: &str) -> ProgramAgentConfig {
+        let Configured::Program(config) = read(text).unwrap().config else {
+            panic!("an agent program");
+        };
+        config
+    }
+
+    // An agent program's file is read with the host's defaults for what it does
+    // not say, and never a default for whether it may run commands.
+    #[test]
+    fn an_agent_program_says_whether_it_may_run_commands_and_the_rest_has_defaults() {
+        let config = program(PROGRAM);
+        assert_eq!(config.program, ProgramKind::Antigravity);
+        assert!(config.commands);
+        assert_eq!(config.max_running, ProgramAgentConfig::DEFAULT_RUNNING);
+        assert_eq!(
+            config.wall_time_minutes,
+            ProgramAgentConfig::DEFAULT_WALL_TIME_MINUTES
+        );
+        assert!(!config.pay_past_plan, "never without being told");
+        assert!(!config.own_rules, "nor shown by being left out");
+        assert_eq!((config.credits, config.plan_share), (None, None));
+        assert_eq!((config.model, config.data), (None, None));
+
+        let silent = PROGRAM.replace("commands = true\n", "");
+        let Err(Refusal::Integration(why)) = read(&silent) else {
+            panic!("refused");
+        };
+        assert!(why.contains("`commands`"), "{why}");
+
+        let all = program(&format!(
+            "{PROGRAM}model = \"m\"\nmax_running = 1\nwall_time_minutes = 5\npay_past_plan = \
+             true\ncredits = 100\nplan_share = 25\nown_rules = true\ndescription = \" d \"\ndata = \
+             \"private\"\nexecutable = \"/opt/agy\"\n"
+        ));
+        assert_eq!(all.model.as_deref(), Some("m"));
+        assert_eq!((all.max_running, all.wall_time_minutes), (1, 5));
+        assert!(all.pay_past_plan);
+        assert_eq!((all.credits, all.plan_share), (Some(100), Some(25)));
+        assert!(all.own_rules);
+        assert_eq!(all.description.as_deref(), Some("d"));
+        assert_eq!(all.data, Some(DataClass::Private));
+    }
+
+    #[test]
+    fn any_other_program_is_given_by_its_command() {
+        let config = program(
+            "schema_version = 1\nprotocol = \"program\"\nprogram = \"command\"\ncommand = \
+             [\"/opt/w/run\", \"--print\"]\ndirectory = \"/opt/w\"\ntask_input = \
+             \"argument\"\ncommands = false\n",
+        );
+        assert_eq!(config.program, ProgramKind::Command);
+        assert_eq!(config.command, ["/opt/w/run", "--print"]);
+        assert_eq!(config.task_input, TaskInput::Argument);
+        assert!(!config.commands && !config.own_rules);
+        let speaks = program(
+            "schema_version = 1\nprotocol = \"program\"\nprogram = \"acp\"\ncommand = \
+             [\"/usr/bin/w\", \"acp\"]\nnetwork = [\"vendor.example:443\"]\ncommands = true\n",
+        );
+        assert_eq!(speaks.program, ProgramKind::Acp);
+        assert_eq!(speaks.network, ["vendor.example:443"]);
+    }
+
+    #[test]
+    fn an_agent_programs_keys_are_its_own_and_checked() {
+        for wrong in [
+            "command = [\"/bin/x\"]",
+            "card = \"https://a.example/c\"",
+            "transport = \"stdio\"",
+            "credential = \"k\"",
+            "max_running = 0",
+            "max_running = -1",
+            "wall_time_minutes = 100000",
+            "pay_past_plan = \"no\"",
+            "network = [\"*.example.com:443\"]",
+            "network = [\"example.com\"]",
+            "network = [\"example.com:443\"]",
+            "pay_past_plan = true",
+            "credits = 100",
+            "plan_share = 0",
+            "plan_share = \"25%\"",
+            "own_rules = 1",
+            "model = \"--dangerous\"",
+            "task_input = \"env\"",
+            "data = \"secret\"",
+            "executable = \"agy\"",
+        ] {
+            assert!(read(&format!("{PROGRAM}{wrong}\n")).is_err(), "{wrong}");
+        }
+        assert!(read(&PROGRAM.replace("antigravity", "other")).is_err());
+        for key in [
+            "commands = true",
+            "program = \"antigravity\"",
+            "max_running = 1",
+        ] {
+            let mcp = format!(
+                "schema_version = 1\ntransport = \"http\"\nurl = \
+                 \"https://m.example/mcp\"\n{key}\n"
+            );
+            assert!(read(&mcp).is_err(), "an MCP server's file: {key}");
         }
     }
 }

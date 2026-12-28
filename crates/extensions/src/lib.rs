@@ -79,6 +79,9 @@
 //!   host's end of A2A 1.0 over JSON-RPC, outbound only; a remote agent is
 //!   an integration whose protocol is A2A, configured by the system or the
 //!   person and never a project, and enabled at its card's digest;
+//! - [`acp`]: the host's end of the Agent Client Protocol as its client, how
+//!   it holds a conversation with an agent program it runs as a worker: its
+//!   questions as words, its permissions, and what it does as it does it;
 //! - [`http`]: the HTTP an MCP server, a remote agent and an exporter's
 //!   destination are reached over, which says whether a failed request may
 //!   have reached its server;
@@ -93,6 +96,7 @@
 #![forbid(unsafe_code)]
 
 pub mod a2a;
+pub mod acp;
 pub mod catalog;
 pub mod credentials;
 pub mod declaration;

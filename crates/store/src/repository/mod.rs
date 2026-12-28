@@ -38,6 +38,7 @@ pub mod plugin;
 pub mod policy;
 pub mod principal;
 pub mod process;
+pub mod program_task;
 pub mod projection;
 pub mod remote_task;
 pub mod restore;

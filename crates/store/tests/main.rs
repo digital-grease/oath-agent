@@ -25,6 +25,7 @@ mod repository_kernel_environment;
 mod repository_memory;
 mod repository_orchestration;
 mod repository_process_sandbox;
+mod repository_program_agents;
 mod repository_routing;
 mod repository_session_lifecycle;
 mod repository_session_task;

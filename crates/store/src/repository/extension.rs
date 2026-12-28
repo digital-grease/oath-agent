@@ -24,6 +24,7 @@ use oath_core::extension::{
     IntegrationPrompt, IntegrationResource, IntegrationSelection, IntegrationTool, SkillActivation,
 };
 use oath_core::ids::{AgentId, ArtifactId, ExtensionId, SessionId, TaskId, WorkspaceId};
+use oath_core::program_agent::ProgramAgent;
 use oath_core::remote_agent::{RemoteAgent, RemoteAgentCard};
 
 use super::{
@@ -237,6 +238,43 @@ pub(crate) fn record_remote_agent(tx: &Transaction<'_>, agent: &RemoteAgent) -> 
     )
     .map(|_| ())
     .map_err(|e| classify_insert_error("remote agent", id, e))
+}
+
+/// Record a program agent: its configuration as read. Commits with its
+/// extension's `extension.installed`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::MissingReference`] for an unknown extension, and
+/// [`StoreError::Domain`] when the extension is not an integration or the
+/// configuration is one no program agent may have.
+pub(crate) fn record_program_agent(tx: &Transaction<'_>, agent: &ProgramAgent) -> StoreResult<()> {
+    agent.config.validate()?;
+    let id = agent.extension_id.to_string();
+    an_integration(tx, &id)?;
+    // A configuration that changed protocol leaves nothing of the other
+    // behind: an MCP server's tools, or a remote agent's card.
+    tx.execute(
+        "UPDATE integration_tools SET available = 0 WHERE extension_id = ?1",
+        [&id],
+    )?;
+    tx.execute(
+        "INSERT INTO integrations (extension_id, name, protocol, config)
+         VALUES (?1, ?2, 'PROGRAM', ?3)
+         ON CONFLICT(extension_id) DO UPDATE SET
+            name = excluded.name, protocol = 'PROGRAM', config = excluded.config,
+            catalog_version = 0, protocol_version = NULL, server_description = NULL,
+            program = NULL, card_artifact_id = NULL, card_digest = NULL, card_name = NULL,
+            card_agent_version = NULL, card_description = NULL, card_endpoint = NULL,
+            card_tenant = NULL, card_streaming = NULL, card_fetched_at = NULL",
+        params![
+            &id,
+            agent.name,
+            json_to_sql(INTEGRATIONS, "config", &agent.config)?
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| classify_insert_error("program agent", id, e))
 }
 
 /// Refuse an integration row for anything but an integration's extension.
@@ -807,6 +845,68 @@ pub fn remote_agents(connection: &Connection) -> StoreResult<Vec<RemoteAgent>> {
     Ok(out)
 }
 
+/// The program agent configured under `name`, the most recently recorded
+/// where more than one record has it: what a policy rule naming one resolves to.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn find_program_agent(
+    connection: &Connection,
+    name: &str,
+) -> StoreResult<Option<ProgramAgent>> {
+    connection
+        .query_row(
+            "SELECT extension_id, name, config FROM integrations
+             WHERE name = ?1 AND protocol = 'PROGRAM'
+             ORDER BY (SELECT updated_at FROM extensions WHERE id = extension_id) DESC,
+                      extension_id DESC
+             LIMIT 1",
+            [name],
+            |row| Ok(program_agent_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// One program agent; `None` for any other integration, as for none.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn get_program_agent(
+    connection: &Connection,
+    extension_id: ExtensionId,
+) -> StoreResult<Option<ProgramAgent>> {
+    connection
+        .query_row(
+            "SELECT extension_id, name, config FROM integrations
+             WHERE extension_id = ?1 AND protocol = 'PROGRAM'",
+            [extension_id.to_string()],
+            |row| Ok(program_agent_from_row(row)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// Every program agent recorded, by name.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn program_agents(connection: &Connection) -> StoreResult<Vec<ProgramAgent>> {
+    let mut statement = connection.prepare(
+        "SELECT extension_id, name, config FROM integrations WHERE protocol = 'PROGRAM'
+         ORDER BY name, extension_id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(program_agent_from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// An integration's tools, by remote name; with `available_only`, only those
 /// its server still lists.
 ///
@@ -1095,6 +1195,23 @@ fn remote_agent_from_row(row: &rusqlite::Row<'_>) -> StoreResult<RemoteAgent> {
         card_version: u64_from_sql(INTEGRATIONS, "catalog_version", column::<i64>(row, 3)?)?,
         card,
     })
+}
+
+fn program_agent_from_row(row: &rusqlite::Row<'_>) -> StoreResult<ProgramAgent> {
+    let agent = ProgramAgent {
+        extension_id: id_from_sql::<ExtensionId>(
+            INTEGRATIONS,
+            "extension_id",
+            &column::<String>(row, 0)?,
+        )?,
+        name: column(row, 1)?,
+        config: json_from_sql(INTEGRATIONS, "config", &column::<String>(row, 2)?)?,
+    };
+    agent
+        .config
+        .validate()
+        .map_err(|e| StoreError::corrupt(INTEGRATIONS, "config", e))?;
+    Ok(agent)
 }
 
 fn tool_from_row(row: &rusqlite::Row<'_>) -> StoreResult<IntegrationTool> {

@@ -388,6 +388,7 @@ impl Messages {
             from_agent_id: Some(context.agent_id),
             to_agent_id: Some(to),
             remote_task_id: None,
+            program_task_id: None,
             task_id: context.task_id,
             r#type: request.kind,
             body: request.body.clone(),

@@ -30,6 +30,10 @@ pub enum IntegrationProtocol {
     Mcp,
     /// A remote agent, taking tasks over A2A 1.0.
     A2a,
+    /// Another vendor's agent program, run here in a sandbox and given a whole
+    /// task ([`crate::program_agent`]): no protocol on a wire, but what it is
+    /// started with and what it prints.
+    Program,
 }
 
 /// A remote agent's configuration, as read.

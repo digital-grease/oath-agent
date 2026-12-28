@@ -1592,6 +1592,7 @@ fn a_remote_tasks_result_and_question_name_it_in_place_of_a_child() {
         from_agent_id: None,
         to_agent_id: Some(b.agent_id),
         remote_task_id: Some(remote.id),
+        program_task_id: None,
         task_id: remote.task_id,
         r#type: MessageType::Question,
         body: "which branch?".into(),
@@ -1643,6 +1644,7 @@ fn a_remote_tasks_result_and_question_name_it_in_place_of_a_child() {
         id: h.world.next_id(),
         agent_id: None,
         remote_task_id: Some(remote.id),
+        program_task_id: None,
         authority: AgentResult::CHILD_AUTHORITY,
         task_id: remote.task_id,
         status: AgentResultStatus::Completed,
@@ -1665,6 +1667,7 @@ fn a_remote_tasks_result_and_question_name_it_in_place_of_a_child() {
                 result_id: result.id,
                 agent_id: None,
                 remote_task_id: Some(remote.id),
+                program_task_id: None,
                 task_id: remote.task_id,
                 status: result.status,
                 artifact_id: stored,
@@ -2065,12 +2068,19 @@ fn a_remote_agent_is_refused_resources_and_prompts() {
     )
     .unwrap_err();
     assert!(
-        resources.to_string().contains("no resources"),
+        resources
+            .to_string()
+            .contains("only an MCP server has resources"),
         "{resources}"
     );
     let prompts =
         list_at(&h, &agent, 1, None, Vec::new(), vec![prompt(agent.id, "p")]).unwrap_err();
-    assert!(prompts.to_string().contains("no prompts"), "{prompts}");
+    assert!(
+        prompts
+            .to_string()
+            .contains("only an MCP server has prompts"),
+        "{prompts}"
+    );
 }
 
 // An OAUTH binding is an integration's, read from its own session alone, and

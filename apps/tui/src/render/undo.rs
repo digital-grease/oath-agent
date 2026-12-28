@@ -200,6 +200,15 @@ pub fn plan_lines(plan: &RestorePlan) -> Vec<String> {
                         .map(|operation| format!(", delegated by operation {operation}"))
                         .unwrap_or_default()
                 ),
+                ArchiveEnding::ProgramTask {
+                    program_task_id,
+                    operation_id,
+                } => format!(
+                    "  agent program's task {program_task_id}{}",
+                    operation_id
+                        .map(|operation| format!(", delegated by operation {operation}"))
+                        .unwrap_or_default()
+                ),
             });
         }
     }

@@ -633,6 +633,15 @@ pub const BUILT_IN_REMOTE_DELEGATION_RULE: PolicyRuleId = PolicyRuleId::from_uui
     uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_6132_6100_0001),
 );
 
+/// The host's built-in rule that every delegation to an agent program is asked
+/// about: `REQUIRE_APPROVAL` for `integration.program.delegate` at the profile
+/// layer, as [`BUILT_IN_REMOTE_DELEGATION_RULE`] is for a remote agent, so a
+/// person's standing answer for a program waives it and a policy file's `DENY`
+/// still denies.
+pub const BUILT_IN_PROGRAM_DELEGATION_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
+    uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_7072_6700_0001),
+);
+
 /// The host's built-in issuance of `secrets.use` to a remote integration's
 /// `IntegrationSession`, for the credential binding its configuration names:
 /// what a grant the gateway holds names as its issuer. Not a rule the broker
@@ -684,7 +693,9 @@ pub const BUILT_IN_REVEAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uui
 /// person before every open-world send: an `integration.mcp.write` to an
 /// integration its system's or person's configuration does not mark private, an
 /// `integration.a2a.delegate` to a remote agent not marked private, the
-/// delegation and an answer to its task alike, and a process's own
+/// delegation and an answer to its task alike, an
+/// `integration.program.delegate` to an agent program not marked private,
+/// which sends what it reads to its vendor, and a process's own
 /// `network.connect`.
 ///
 /// Held at the profile layer, as [`BUILT_IN_INTEGRATION_RULE`] is, and not
@@ -779,6 +790,7 @@ pub fn answer_offered_for(
 /// [`BUILT_IN_PUBLISH_RULE`] for `workspace.publish`,
 /// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities,
 /// [`BUILT_IN_REMOTE_DELEGATION_RULE`] for `integration.a2a.delegate`,
+/// [`BUILT_IN_PROGRAM_DELEGATION_RULE`] for `integration.program.delegate`,
 /// [`BUILT_IN_PROTECTED_PATH_RULE`] for `workspace.protected_path_write`,
 /// [`BUILT_IN_SECRET_PATH_RULE`] for `workspace.secret_path_read`,
 /// [`BUILT_IN_PROCESS_ELEVATION_RULE`] for `network.connect` and
@@ -794,6 +806,7 @@ pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
             (BUILT_IN_INTEGRATION_RULE, PolicyLayer::Profile)
         }
         "integration.a2a.delegate" => (BUILT_IN_REMOTE_DELEGATION_RULE, PolicyLayer::Profile),
+        "integration.program.delegate" => (BUILT_IN_PROGRAM_DELEGATION_RULE, PolicyLayer::Profile),
         "network.connect" | "secrets.use" => {
             (BUILT_IN_PROCESS_ELEVATION_RULE, PolicyLayer::Profile)
         }
@@ -2025,6 +2038,7 @@ mod tests {
             BUILT_IN_PUBLISH_RULE,
             BUILT_IN_INTEGRATION_RULE,
             BUILT_IN_REMOTE_DELEGATION_RULE,
+            BUILT_IN_PROGRAM_DELEGATION_RULE,
             BUILT_IN_CREDENTIAL_RULE,
             BUILT_IN_PROTECTED_PATH_RULE,
             BUILT_IN_SECRET_PATH_RULE,

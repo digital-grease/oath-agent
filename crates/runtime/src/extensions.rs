@@ -917,6 +917,18 @@ impl ExtensionHost {
             })
     }
 
+    /// The agent program found with the configured name `name`, if one was: what
+    /// a policy rule naming it for `integration.program.delegate` scopes to.
+    #[must_use]
+    pub fn found_program_agent(&self, name: &str) -> Option<oath_core::ids::ExtensionId> {
+        self.records()
+            .iter()
+            .find_map(|(found, record)| match &found.kind {
+                FoundKind::ProgramAgent { name: n, .. } if n == name => Some(record.id),
+                _ => None,
+            })
+    }
+
     /// The integration found with the configured name `name`, if one was:
     /// discovery finds at most one of a name.
     #[must_use]
@@ -954,9 +966,15 @@ impl ExtensionHost {
         for (f, record) in &self.records() {
             // A runtime plugin is the host's to run and never an agent's to
             // see or use, so nothing an agent reads lists one. A remote agent
-            // takes part by a rule of its own, at its card's digest, and is
+            // takes part by a rule of its own, at its card's digest, and an
+            // agent program by one, at its configuration's, and each is
             // delegated to rather than called: nothing here offers one.
-            if matches!(f.kind, FoundKind::Plugin(_) | FoundKind::RemoteAgent { .. }) {
+            if matches!(
+                f.kind,
+                FoundKind::Plugin(_)
+                    | FoundKind::RemoteAgent { .. }
+                    | FoundKind::ProgramAgent { .. }
+            ) {
                 continue;
             }
             if let Some(current) = extension_repo::get(&reader, record.id)?
@@ -1001,7 +1019,10 @@ impl ExtensionHost {
                 }
                 // An executable skill's exports are tools, and a plugin is
                 // the host's, never offered to an agent.
-                FoundKind::Skill(_) | FoundKind::Plugin(_) | FoundKind::RemoteAgent { .. } => {}
+                FoundKind::Skill(_)
+                | FoundKind::Plugin(_)
+                | FoundKind::RemoteAgent { .. }
+                | FoundKind::ProgramAgent { .. } => {}
             }
         }
         Ok(catalog::render(&entries).map(|text| {
@@ -1966,7 +1987,10 @@ impl ExtensionHost {
                         description: skill.description.clone(),
                     });
                 }
-                FoundKind::Skill(_) | FoundKind::Plugin(_) | FoundKind::RemoteAgent { .. } => {}
+                FoundKind::Skill(_)
+                | FoundKind::Plugin(_)
+                | FoundKind::RemoteAgent { .. }
+                | FoundKind::ProgramAgent { .. } => {}
             }
         }
         // An executable skill's exports are tools of the same search, from
@@ -2362,6 +2386,8 @@ pub struct Listed {
     pub url: Option<String>,
     /// A remote agent's record: where its card is, and the card last read.
     pub remote_agent: Option<oath_core::remote_agent::RemoteAgent>,
+    /// An agent program's configuration, for one.
+    pub program_agent: Option<oath_core::program_agent::ProgramAgent>,
     /// A remote integration whose binding is `OAUTH`: its sign-in, never a
     /// token; `None` for every other extension, and for one whose sessions
     /// could not be read, which is logged.
@@ -3125,9 +3151,12 @@ impl ExtensionHost {
             // A remote agent takes part by its own rule, at its card's digest,
             // wherever it was found.
             let remote_agent = extension_repo::get_remote_agent(&reader, record.id)?;
-            let takes_part = match &remote_agent {
-                Some(agent) => found.contains_key(&record.id) && agent.takes_part(&record),
-                None => taking_part.contains(&record.id),
+            // An agent program by its own, at its configuration's.
+            let program_agent = extension_repo::get_program_agent(&reader, record.id)?;
+            let takes_part = match (&remote_agent, &program_agent) {
+                (Some(agent), _) => found.contains_key(&record.id) && agent.takes_part(&record),
+                (_, Some(agent)) => found.contains_key(&record.id) && agent.takes_part(&record),
+                (None, None) => taking_part.contains(&record.id),
             };
             let sign_in = integration
                 .as_ref()
@@ -3177,6 +3206,7 @@ impl ExtensionHost {
                 takes_part,
                 sign_in,
                 remote_agent,
+                program_agent,
                 transport: integration.map(|i| i.config.transport),
                 shown_as,
                 tools,

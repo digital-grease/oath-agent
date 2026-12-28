@@ -1,0 +1,319 @@
+//! One task given to an agent program: what its sandbox is started with.
+//!
+//! The program is given the task whole and works in its own loop, in a view
+//! made for it alone, so what is decided here is what it is told, what it is
+//! signed in by, what of the project it is not shown, and where it may
+//! connect. What confines it, how long it may run and what became of it are the
+//! supervisor's and the caller's.
+
+use std::path::{Path, PathBuf};
+
+use oath_core::agent::EpistemicRole;
+use oath_core::egress::NetworkDestination;
+use oath_core::process::CommandLine;
+use oath_core::program_agent::{ProgramAgentConfig, TaskInput};
+
+use super::kept::KeptConversation;
+use super::known::{self, KnownProgram, NotRunnable};
+use super::sign_in::ProgramSignIn;
+use super::start::{self, Contents, Files, How, StartFolder};
+use super::worker::{self, Worker};
+use crate::sandbox::ExtensionMount;
+use crate::secret_paths::SecretRules;
+
+/// What a program that holds no conversation is told before every task that
+/// writes, in this host's words. One that holds one is told what it is to be
+/// by [`super::worker`].
+const WRITING: &str = "You are working alone in /workspace, a copy of a project made for this \
+task. Do the task below there. Whoever gave it to you will read your changes from the files \
+themselves, so leave the files as you mean them to be, and do not commit, push or publish \
+anything. You cannot ask a question here, since you were started for one answer: where something \
+is unclear, choose what the task most likely means and say what you chose.";
+
+/// The same, before a task that only reads.
+const READING: &str = "You are working alone in /workspace, a copy of a project you may read and \
+not change. Do the task below. You cannot ask a question here, since you were started for one \
+answer: where something is unclear, choose what the task most likely means and say what you chose.";
+
+/// What a program that may run commands is told of its sandbox.
+const WITH_COMMANDS: &str = "You may run commands. They reach no network but your own service's, \
+so one that would download something fails: say so rather than working around it.";
+
+/// What one that may not is told, so its turn is not spent reaching for one.
+const WITHOUT_COMMANDS: &str = "You cannot run commands here. Do not try to: say at the end what \
+should be run to check your work.";
+
+/// What every such program is told to end with.
+const ENDING: &str = "End by saying what you did, what you checked and what is left.";
+
+/// The host's server of tools, for a program that holds a conversation.
+#[derive(Debug, Clone)]
+pub struct ToolsInside {
+    /// What the program starts to reach it, in its own sandbox.
+    pub command: Vec<String>,
+    /// What its sandbox shows for that.
+    pub mounts: Vec<ExtensionMount>,
+}
+
+/// One task to start.
+#[derive(Debug, Clone, Copy)]
+pub struct ProgramRun<'a> {
+    /// The program, as its person configured it.
+    pub config: &'a ProgramAgentConfig,
+    /// The person's home, where a known program's installer puts it and their
+    /// own words to it are.
+    pub home: Option<&'a Path>,
+    /// Its sign-in, for a program that has one.
+    pub sign_in: Option<&'a ProgramSignIn>,
+    /// The task's contract, in words: what a program that holds no
+    /// conversation is started with. Any other is told it once it has opened
+    /// one.
+    pub task: &'a str,
+    /// The view it works in.
+    pub view: &'a Path,
+    /// What it is asked to be.
+    pub role: EpistemicRole,
+    /// Whether the person trusts the project, so that what the project says
+    /// to such a program is shown to it.
+    pub trusted: bool,
+    /// Whether a person allowed it to search the web.
+    pub search: bool,
+    /// Where its conversation is kept, for a program that holds one.
+    pub kept: Option<&'a KeptConversation>,
+    /// The host's tools, offered to a program that holds a conversation.
+    pub tools: Option<&'a ToolsInside>,
+    /// What looks like it holds a secret here, left out of what it is shown.
+    pub secrets: &'a SecretRules,
+    /// The host's runtime directory.
+    pub runtime: Option<&'a Path>,
+}
+
+/// A task's launch, ready for the supervisor. Held until the program has
+/// ended, since dropping it removes what the program is started from.
+#[derive(Debug)]
+pub struct PreparedRun {
+    /// What its sandbox shows beside the view, each read-only.
+    pub mounts: Vec<ExtensionMount>,
+    /// What to run.
+    pub command: CommandLine,
+    /// Where it may connect.
+    pub destinations: Vec<NetworkDestination>,
+    /// What it is told first on its standard input, before any conversation:
+    /// what opens its keyring, for a program that has one.
+    pub first_line: Option<zeroize::Zeroizing<Vec<u8>>>,
+    /// How many of its person's and the project's files of words were not
+    /// shown to it, each past the bound, a program, a secret, or outside.
+    pub words_left_out: usize,
+    _start: StartFolder,
+}
+
+/// Why a task could not be started, for the person or the delegating agent.
+#[derive(Debug, thiserror::Error)]
+pub enum NotStarted {
+    /// The program cannot be run as configured.
+    #[error(transparent)]
+    NotRunnable(#[from] NotRunnable),
+    /// It is signed out, or was never signed in.
+    #[error("{0} is not signed in")]
+    NotSignedIn(String),
+    /// What it is started from could not be written.
+    #[error("what it is started from could not be written: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// What the program is told: this host's words, then the task's.
+#[must_use]
+pub fn words(task: &str, writes: bool, commands: bool) -> String {
+    let opening = if writes { WRITING } else { READING };
+    let running = if commands {
+        WITH_COMMANDS
+    } else {
+        WITHOUT_COMMANDS
+    };
+    format!("{opening}\n\n{running}\n\n{ENDING}\n\nThe task:\n\n{task}")
+}
+
+impl ProgramRun<'_> {
+    /// Write what the program is started from, and say how it is started.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotStarted`] when it cannot be: nothing has run.
+    pub fn prepare(&self) -> Result<PreparedRun, NotStarted> {
+        let destinations = known::destinations(self.config, false)?;
+        let Some(known) = known::known(self.config.program) else {
+            return self.prepare_command(destinations);
+        };
+        let file = known.find(self.config, self.home)?;
+        let sign_in = self
+            .sign_in
+            .ok_or_else(|| NotStarted::NotSignedIn(known.label.to_owned()))?;
+        let (configuration, shown, words_left_out) = self.words_shown(known);
+        let mut contents = sign_in.contents(vec![(
+            known.settings_file.to_owned(),
+            known.settings(self.config),
+        )]);
+        contents.fixed = Some((known.configuration, configuration));
+        contents.shown = shown;
+        let start = StartFolder::write(self.runtime, &contents)?;
+        let mut mounts = start.mounts();
+        mounts.push(ExtensionMount::package(known.place(), file));
+        mounts.extend(self.kept.map(|kept| kept.mount(known)));
+        mounts.extend(self.tools.into_iter().flat_map(|t| t.mounts.clone()));
+        let hidden: &[&str] = if self.trusted {
+            &[]
+        } else {
+            known.project_files
+        };
+        mounts.extend(start.hiding(self.view, &[known.project_folder], hidden));
+        Ok(PreparedRun {
+            mounts,
+            command: start::command(
+                How::Converse,
+                known.environment,
+                &known.place(),
+                &known.arguments(),
+            ),
+            destinations,
+            first_line: Some(sign_in.first_line()),
+            words_left_out,
+            _start: start,
+        })
+    }
+
+    /// What `known` is shown of its person's and the project's words to it:
+    /// the files of its configuration's folder, with the agents this host
+    /// writes and no hook or server but the host's own; those shown in the
+    /// project's folder for it; and how many were left out.
+    fn words_shown(&self, known: &KnownProgram) -> (Files, Files, usize) {
+        let mut left_out = 0;
+        let mut configuration = match self.home.filter(|_| self.config.own_rules) {
+            Some(home) => {
+                let (files, out) = worker::words_below(
+                    &home.join(known.configuration),
+                    known.own_words,
+                    home,
+                    self.secrets,
+                );
+                left_out += out;
+                files
+            }
+            None => Vec::new(),
+        };
+        let mut shown = Vec::new();
+        let mut helpers = Vec::new();
+        if self.trusted {
+            let (files, out) = worker::words_below(
+                &self.view.join(known.project_folder),
+                known.project_words,
+                self.view,
+                self.secrets,
+            );
+            left_out += out;
+            // Its agents are written again with the host's list of tools, and
+            // shown nowhere as the project has them.
+            helpers = worker::helpers(&files);
+            shown = files
+                .into_iter()
+                .filter(|(path, _)| !path.starts_with("agents/"))
+                .collect();
+        }
+        configuration.extend(
+            Worker {
+                role: self.role,
+                commands: self.config.commands,
+                search: self.search,
+                helpers: &helpers,
+            }
+            .files(),
+        );
+        // There whether or not the person has them, so that neither is made.
+        configuration.push(("hooks.json".to_owned(), b"{}".to_vec()));
+        configuration.push((
+            "mcp_config.json".to_owned(),
+            KnownProgram::servers(self.tools.map(|tools| tools.command.as_slice())),
+        ));
+        (configuration, shown, left_out)
+    }
+
+    /// The same, for a program its person gives the command of: run at its own
+    /// path, its folder shown there where it is not the system's.
+    fn prepare_command(
+        &self,
+        destinations: Vec<NetworkDestination>,
+    ) -> Result<PreparedRun, NotStarted> {
+        let (program, arguments) = self
+            .config
+            .command
+            .split_first()
+            .ok_or_else(|| NotRunnable::NotAProgram(PathBuf::new()))?;
+        let file = std::fs::canonicalize(program)
+            .map_err(|_| NotRunnable::NotAProgram(PathBuf::from(program)))?;
+        let converses = self.config.program.converses();
+        let words = words(
+            self.task,
+            self.role == EpistemicRole::Implementer,
+            self.config.commands,
+        );
+        let start = StartFolder::write(
+            self.runtime,
+            &Contents {
+                task: (!converses).then_some(words.as_str()),
+                ..Contents::default()
+            },
+        )?;
+        let mut mounts = start.mounts();
+        mounts.extend(self.tools.into_iter().flat_map(|t| t.mounts.clone()));
+        let shown = match &self.config.directory {
+            Some(directory) => {
+                let directory = std::fs::canonicalize(directory)
+                    .map_err(|_| NotRunnable::NotAProgram(PathBuf::from(directory)))?;
+                let within = file.starts_with(&directory);
+                mounts.push(ExtensionMount::package(
+                    directory.to_string_lossy().into_owned(),
+                    directory,
+                ));
+                within
+            }
+            None => false,
+        };
+        if !(shown || file.starts_with("/usr")) || !known::runnable(&file) {
+            return Err(NotRunnable::NotShown(file).into());
+        }
+        Ok(PreparedRun {
+            mounts,
+            command: start::command(
+                match self.config.task_input {
+                    _ if converses => How::Converse,
+                    TaskInput::Argument => How::Argument,
+                    TaskInput::Stdin => How::Stdin,
+                },
+                &[],
+                &file.to_string_lossy(),
+                arguments,
+            ),
+            destinations,
+            first_line: None,
+            words_left_out: 0,
+            _start: start,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_told_what_it_may_do_before_the_task_and_the_task_whole() {
+        for writes in [true, false] {
+            for commands in [true, false] {
+                let told = words("Fix the parser.\nKeep the tests.", writes, commands);
+                assert!(told.ends_with("The task:\n\nFix the parser.\nKeep the tests."));
+                assert_eq!(told.contains("may read and not change"), !writes);
+                assert_eq!(told.contains("You cannot run commands"), !commands);
+                assert!(told.len() < 2_000, "{} bytes of the host's own", told.len());
+            }
+        }
+    }
+}

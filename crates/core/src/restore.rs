@@ -1156,6 +1156,14 @@ pub enum ArchiveEnding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_id: Option<crate::ids::OperationId>,
     },
+    /// A program agent's task, its program ended.
+    ProgramTask {
+        /// The program's task.
+        program_task_id: crate::ids::ProgramTaskId,
+        /// The tool call that delegated it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<crate::ids::OperationId>,
+    },
 }
 
 /// Another process still running with the folder writable, which the

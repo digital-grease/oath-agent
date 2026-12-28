@@ -459,20 +459,20 @@ const FINDING_TABLE: &str = "agent_result_findings";
 
 const RESULT_COLUMNS: &str = "id, agent_id, task_id, status, summary, evidence, artifacts, \
                               changesets, unresolved, memory_proposals, usage, artifact_id, \
-                              created_at, remote_task_id, authority";
+                              created_at, remote_task_id, authority, program_task_id";
 const FINDING_COLUMNS: &str =
     "id, claim, epistemic_type, severity, evidence_refs, unresolved_evidence, scope";
 
-/// Record a child's result, or a remote task's, and its findings. Commits
-/// with `agent.result.recorded`.
+/// Record a child's result, a remote task's or a program's, and its findings.
+/// Commits with `agent.result.recorded`.
 ///
 /// # Errors
 ///
-/// Returns [`crate::StoreError::Domain`] for a result that names both a
-/// child and a remote task, or neither, or the wrong authority;
-/// [`crate::StoreError::AlreadyExists`] if its agent or remote task already
-/// has one, and [`crate::StoreError::MissingReference`] if its agent, remote
-/// task, task or artifact is not recorded.
+/// Returns [`crate::StoreError::Domain`] for a result that names more than one
+/// of a child, a remote task and a program's task, or none, or the wrong
+/// authority; [`crate::StoreError::AlreadyExists`] if its source already has
+/// one, and [`crate::StoreError::MissingReference`] if its source, task or
+/// artifact is not recorded.
 pub(crate) fn insert_result(
     tx: &Transaction<'_>,
     result: &oath_core::agent::AgentResult,
@@ -481,7 +481,7 @@ pub(crate) fn insert_result(
     let inserted = tx.execute(
         &format!(
             "INSERT INTO agent_results ({RESULT_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             result.id.to_string(),
@@ -499,6 +499,7 @@ pub(crate) fn insert_result(
             result.created_at.to_rfc3339(),
             result.remote_task_id.map(|id| id.to_string()),
             enum_to_sql(&result.authority)?,
+            result.program_task_id.map(|id| id.to_string()),
         ],
     );
     if let Err(e) = inserted {
@@ -673,6 +674,27 @@ pub fn result_for_remote_task(
     Ok(Some(result))
 }
 
+/// The result of the program's task `program_task_id`, once it has one.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn result_for_program_task(
+    connection: &Connection,
+    program_task_id: oath_core::ids::ProgramTaskId,
+) -> StoreResult<Option<oath_core::agent::AgentResult>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {RESULT_COLUMNS} FROM agent_results WHERE program_task_id = ?1"
+    ))?;
+    let mut rows = statement.query([program_task_id.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let mut result = result_from_row(row)?;
+    result.findings = findings(connection, result.id)?;
+    Ok(Some(result))
+}
+
 /// One result, by its identity.
 ///
 /// # Errors
@@ -730,6 +752,7 @@ fn result_from_row(row: &rusqlite::Row<'_>) -> StoreResult<oath_core::agent::Age
         id: id_from_sql(RESULT_TABLE, "id", &column::<String>(row, 0)?)?,
         agent_id: opt_id_from_sql(RESULT_TABLE, "agent_id", opt_text(row, 1)?)?,
         remote_task_id: opt_id_from_sql(RESULT_TABLE, "remote_task_id", opt_text(row, 13)?)?,
+        program_task_id: opt_id_from_sql(RESULT_TABLE, "program_task_id", opt_text(row, 15)?)?,
         authority: enum_from_sql(RESULT_TABLE, "authority", &column::<String>(row, 14)?)?,
         task_id: id_from_sql(RESULT_TABLE, "task_id", &column::<String>(row, 2)?)?,
         status: enum_from_sql(RESULT_TABLE, "status", &column::<String>(row, 3)?)?,

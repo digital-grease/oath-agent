@@ -225,6 +225,9 @@ pub struct DeletedRecords {
     pub memory_evidence: u64,
     /// Tasks it sent remote agents.
     pub remote_tasks: u64,
+    /// Tasks it gave program agents.
+    #[serde(default)]
+    pub program_tasks: u64,
     /// Extensions recorded for it alone, such as an editor's servers, with
     /// their tools, resources and prompts.
     pub extensions: u64,
@@ -255,6 +258,10 @@ pub struct KeptRecords {
 pub struct BeyondRecall {
     /// Tasks the session sent remote agents, which keep their own copy.
     pub remote_tasks_sent: u64,
+    /// Tasks the session gave program agents that started, whose vendors keep
+    /// what they were sent.
+    #[serde(default)]
+    pub program_tasks_started: u64,
     /// Telemetry deliveries whose watermark passed the session's first
     /// event: their destinations keep what was exported to them.
     pub telemetry_deliveries: u64,

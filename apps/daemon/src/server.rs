@@ -4250,6 +4250,9 @@ fn extension_entry(
             .into_iter()
             .map(oath_core::text::code_point)
             .collect(),
+        program_agent: listed
+            .program_agent
+            .map(|agent| program_agent_entry(&agent)),
         remote_agent: listed
             .remote_agent
             .map(|agent| oath_protocol::command::RemoteAgentEntry {
@@ -4268,6 +4271,31 @@ fn extension_entry(
                     }),
             }),
     })
+}
+
+/// An agent program as a person is shown it before enabling it: what it is,
+/// what it may do, where it may connect, and whether its own sign-in is in its
+/// sandbox with it.
+fn program_agent_entry(
+    agent: &oath_core::program_agent::ProgramAgent,
+) -> oath_protocol::command::ProgramAgentEntry {
+    use oath_runtime::program_agents;
+    let config = &agent.config;
+    oath_protocol::command::ProgramAgentEntry {
+        program: program_agents::called(config),
+        model: config.model.clone(),
+        commands: config.commands,
+        commands_apart: program_agents::commands_apart(config),
+        holds_sign_in: program_agents::holds_sign_in(config),
+        converses: config.program.converses(),
+        own_rules: config.own_rules,
+        reaches: program_agents::reaches(config),
+        max_running: config.max_running,
+        wall_time_minutes: config.wall_time_minutes,
+        pay_past_plan: config.pay_past_plan,
+        credits: config.credits,
+        plan_share: config.plan_share,
+    }
 }
 
 /// What an extension declares its launched process may reach and hold,

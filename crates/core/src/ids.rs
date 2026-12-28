@@ -472,6 +472,12 @@ define_id!(
     RemoteTaskId => "remote_task"
 );
 define_id!(
+    /// A task given to another vendor's agent program that this host runs,
+    /// as this host records it: never the program's own identity for its
+    /// conversation.
+    ProgramTaskId => "program_task"
+);
+define_id!(
     /// A session worker instance (daemon topology).
     WorkerId => "worker"
 );

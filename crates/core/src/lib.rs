@@ -35,7 +35,8 @@
 //!
 //! [`plugin`] holds the interfaces a runtime plugin implements, its runs, and what a telemetry
 //! exporter may; and [`remote_agent`] an agent another host runs, its card, and the states a task
-//! it was given reports. [`eval`] holds evaluation's vocabularies and records: what the evaluation
+//! it was given reports. [`program_agent`] holds another vendor's agent program, run here in a
+//! sandbox and given a whole task, and the record of each. [`eval`] holds evaluation's vocabularies and records: what the evaluation
 //! store indexes cases, runs and comparisons by, its held-out audit and its benchmarks;
 //! [`harness`] the typed policy a measured experiment may tune and a person promotes, its tables
 //! and their bounds; and [`mining`] what the daemon's mining queries find in the person's
@@ -163,6 +164,7 @@ pub mod operation;
 pub mod plugin;
 pub mod principal;
 pub mod process;
+pub mod program_agent;
 pub mod public_suffix;
 pub mod remote_agent;
 pub mod restore;

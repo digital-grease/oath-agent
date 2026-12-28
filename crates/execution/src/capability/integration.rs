@@ -7,7 +7,8 @@
 //! `integration.mcp.write`, decided per integration and tool where the call
 //! is made; invoking an executable skill is `integration.skill.invoke`; and
 //! delegating a task to a remote agent, or answering one it delegated, is
-//! `integration.a2a.delegate`, decided per remote agent.
+//! `integration.a2a.delegate`, decided per remote agent; and giving a task to
+//! an agent program is `integration.program.delegate`, decided per program.
 
 use std::sync::Arc;
 
@@ -47,6 +48,14 @@ pub fn remote_delegation_capability() -> Capability {
     "integration.a2a.delegate"
         .parse()
         .expect("integration.a2a.delegate is a valid capability")
+}
+
+/// The capability that gives a task to an agent program this host runs.
+#[must_use]
+pub fn program_delegation_capability() -> Capability {
+    "integration.program.delegate"
+        .parse()
+        .expect("integration.program.delegate is a valid capability")
 }
 
 /// Deciding the catalog's and skills' authority, behind the broker.
@@ -154,6 +163,20 @@ pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
         integration_id: oath_core::ids::ExtensionId,
     ) -> CapabilityResult<Authorization>;
 
+    /// Authorize giving a task to the agent program `integration_id`, under
+    /// `integration.program.delegate` over that integration: the program reads
+    /// the whole of the view it is given and sends what it reads to its vendor,
+    /// which is what is asked about.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::authorize_remote_delegation`].
+    fn authorize_program_delegation(
+        &self,
+        context: &CapabilityContext,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> CapabilityResult<Authorization>;
+
     /// Authorize the launch of `extension_id`'s process, a local MCP server
     /// or an executable skill's runner, holding what `declared` says, for
     /// the call `context` names ([`super::process::authorize_launch`]): joined
@@ -213,6 +236,15 @@ pub fn require_mcp(
 /// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
 pub fn require_remote_delegation(authorization: &Authorization) -> CapabilityResult<()> {
     authorization.require(&[remote_delegation_capability()])
+}
+
+/// Refuse unless `authorization` covers giving a task to an agent program.
+///
+/// # Errors
+///
+/// Returns [`crate::CapabilityError::NotAuthorized`] when it does not.
+pub fn require_program_delegation(authorization: &Authorization) -> CapabilityResult<()> {
+    authorization.require(&[program_delegation_capability()])
 }
 
 /// Refuse unless `authorization` covers the catalog: what the runtime checks
@@ -366,6 +398,18 @@ impl IntegrationCapability for BrokeredIntegration {
         context.authorize_scoped(
             self.broker.as_ref(),
             &remote_delegation_capability(),
+            oath_core::capability::ResourceScope::integration(integration_id),
+        )
+    }
+
+    fn authorize_program_delegation(
+        &self,
+        context: &CapabilityContext,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_scoped(
+            self.broker.as_ref(),
+            &program_delegation_capability(),
             oath_core::capability::ResourceScope::integration(integration_id),
         )
     }

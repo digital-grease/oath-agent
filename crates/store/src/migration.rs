@@ -377,6 +377,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0051_cloud_identity.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 52,
+        name: "program_agents",
+        sql: include_str!("migrations/0052_program_agents.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -3305,6 +3311,147 @@ mod tests {
                 "{kind} {target} {sources}"
             );
         }
+    }
+
+    // 0052 rebuilds `integrations` and `agent_results`, keeping their every
+    // column and row, an MCP server with its tools, a project's server's
+    // program, a remote agent with its card and a result of each kind among
+    // them, and the rows that name them; afterwards a program agent is
+    // admitted with nothing of a server's or a remote agent's, and the
+    // triggers it dropped stand again.
+    #[test]
+    fn migration_0052_keeps_every_integration_and_result_and_admits_a_program() {
+        let connection = store_before(Schema::Operational, 52);
+        connection
+            .execute_batch(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO artifacts (id, kind, mime_type, size, digest, compression,
+                                          sensitivity, storage_backend, storage_key,
+                                          retention_class, created_at)
+                   VALUES ('artifact_1', 'BLOB', 'application/json', 2, 'blake3:aa', 'none',
+                           'NORMAL', 'local', 'k', 'DURABLE', '2026-01-01T00:00:00Z');
+                   INSERT INTO extensions (id, class, publisher, name, version, digest, source,
+                       location, status, created_at, updated_at)
+                   VALUES ('ext_mcp', 'EXTERNAL_INTEGRATION', 'acme', 'github', '1', 'blake3:11',
+                           'USER', '/u/github', 'AVAILABLE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z'),
+                          ('ext_a2a', 'EXTERNAL_INTEGRATION', 'acme', 'helper', '1', 'blake3:22',
+                           'USER', '/u/helper', 'AVAILABLE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z'),
+                          ('ext_program', 'EXTERNAL_INTEGRATION', 'acme', 'worker', '1',
+                           'blake3:33', 'USER', '/u/worker', 'AVAILABLE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO integrations (extension_id, name, protocol, config, catalog_version,
+                       protocol_version, server_description, program)
+                   VALUES ('ext_mcp', 'github', 'MCP', '{}', 3, '2025-06-18', 'issues',
+                           '[{"path":"a.py","digest":"blake3:44"}]');
+                   INSERT INTO integrations (extension_id, name, protocol, config, catalog_version,
+                       protocol_version, card_artifact_id, card_digest, card_name,
+                       card_agent_version, card_description, card_endpoint, card_tenant,
+                       card_streaming, card_fetched_at)
+                   VALUES ('ext_a2a', 'helper', 'A2A', '{}', 1, '1.0', 'artifact_1', 'blake3:aa',
+                           'Helper', '2', 'helps', 'https://a.example/', 't', 1,
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO integration_resources (extension_id, uri, template, name,
+                       catalog_version)
+                   VALUES ('ext_mcp', 'file:///a', 0, 'a', 3);
+                   INSERT INTO integration_prompts (extension_id, name, catalog_version)
+                   VALUES ('ext_mcp', 'triage', 3);
+                   INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                   VALUES ('session_1', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO tasks (id, session_id, objective, success_criteria,
+                                      initial_constraints, contract_version, created_at)
+                   VALUES ('task_1', 'session_1', 'o', '[]', '[]', 1, '2026-01-01T00:00:00Z'),
+                          ('task_2', 'session_1', 'o', '[]', '[]', 1, '2026-01-01T00:00:00Z');
+                   INSERT INTO operations (id, kind, principal_id, status, recovery_strategy,
+                                           requested_at)
+                   VALUES ('operation_1', 'a2a', 'principal_1', 'REQUESTED',
+                           'NON_IDEMPOTENT_AMBIGUOUS', '2026-01-01T00:00:00Z');"#,
+            )
+            .unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO agent_profiles (id, name, version, role, epistemic_role,
+                     inference_requirements, capability_ceiling, status, created_at)
+                 VALUES ('profile_1', 'root', 1, 'r', 'IMPLEMENTER', '{}', '{}', 'ACTIVE',
+                         '2026-01-01T00:00:00Z');
+                 INSERT INTO agents (id, profile_id, principal_id, session_id, task_id,
+                     root_agent_id, depth, status, created_at)
+                 VALUES ('agent_1', 'profile_1', 'principal_1', 'session_1', 'task_1',
+                         'agent_1', 0, 'RUNNING', '2026-01-01T00:00:00Z');
+                 INSERT INTO remote_tasks (id, integration_id, task_id, operation_id,
+                     requested_by_agent_id, session_id, created_at, updated_at)
+                 VALUES ('remote_1', 'ext_a2a', 'task_2', 'operation_1', 'agent_1', 'session_1',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO agent_results (id, agent_id, remote_task_id, task_id, status,
+                     authority, summary, changesets, usage, artifact_id, created_at)
+                 VALUES ('result_1', 'agent_1', NULL, 'task_1', 'COMPLETED', 'SUBAGENT_INFERENCE',
+                         'done', '[\"changeset_1\"]', '{}', 'artifact_1', '2026-01-01T00:00:00Z'),
+                        ('result_2', NULL, 'remote_1', 'task_2', 'FAILED',
+                         'EXTERNAL_AGENT_ASSERTION', 'no', '[]', '{}', 'artifact_1',
+                         '2026-01-01T00:00:00Z');
+                 INSERT INTO agent_result_findings (id, result_id, ordinal, claim, epistemic_type,
+                     evidence_refs, unresolved_evidence)
+                 VALUES ('finding_1', 'result_1', 0, 'c', 'OBSERVATION', '[]', 0);",
+            )
+            .unwrap();
+        let before = every_row(&connection);
+        migrate_between(&connection, Schema::Operational, 52, 53);
+        let after = every_row(&connection);
+        for (table, columns, rows) in &before {
+            let (_, now_columns, now_rows) = after
+                .iter()
+                .find(|(name, ..)| name == table)
+                .unwrap_or_else(|| panic!("{table} is gone"));
+            let kept: Vec<usize> = columns
+                .iter()
+                .map(|c| {
+                    now_columns
+                        .iter()
+                        .position(|n| n == c)
+                        .unwrap_or_else(|| panic!("{table}.{c} is gone"))
+                })
+                .collect();
+            let now: Vec<Vec<String>> = now_rows
+                .iter()
+                .map(|row| kept.iter().map(|at| row[*at].clone()).collect())
+                .collect();
+            assert_eq!(&now, rows, "{table} keeps its every column and row");
+        }
+        let broken: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+
+        connection
+            .execute(
+                "INSERT INTO integrations (extension_id, name, protocol, config)
+                 VALUES ('ext_program', 'worker', 'PROGRAM', '{}')",
+                [],
+            )
+            .unwrap();
+        for sql in [
+            "INSERT INTO integration_resources (extension_id, uri, template, name,
+                 catalog_version) VALUES ('ext_a2a', 'file:///a', 0, 'a', 1)",
+            "INSERT INTO integration_prompts (extension_id, name, catalog_version)
+             VALUES ('ext_program', 'a', 1)",
+            "UPDATE extensions SET status = 'ENABLED' WHERE id = 'ext_a2a'",
+            "UPDATE extensions SET status = 'ENABLED' WHERE id = 'ext_program'",
+            "UPDATE integrations SET protocol = 'OTHER' WHERE extension_id = 'ext_program'",
+        ] {
+            assert!(connection.execute(sql, []).is_err(), "{sql}");
+        }
+        connection
+            .execute(
+                "UPDATE extensions SET status = 'ENABLED', enabled_digest = digest
+                 WHERE id = 'ext_program'",
+                [],
+            )
+            .unwrap();
     }
 
     // Migration 0044 adds its eight tables and keeps every other table's every

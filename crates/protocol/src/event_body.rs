@@ -352,6 +352,8 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "message_id": waiting.message_id,
             // The remote tasks a join waits for, additive.
             "remote_task_ids": waiting.remote_task_ids,
+            // The program agents' tasks it waits for, additive.
+            "program_task_ids": waiting.program_task_ids,
             // The background processes a `process.wait` waits for, the
             // question a root's turn waits to have answered, and whether it
             // waits on its session's pause, each additive, read from the

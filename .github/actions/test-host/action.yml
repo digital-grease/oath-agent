@@ -34,6 +34,22 @@ runs:
         zsh --version
         fish --version
 
+    # An agent program that keeps its sign-in in the desktop's keyring is given
+    # one of its own inside its sandbox, and its tests ask that one, and fail
+    # rather than skip without it. Only the programs are wanted: what would have
+    # the runner's own session start a keyring is removed, so every other test
+    # still meets a host with none.
+    - name: Install the keyring an agent program is given inside its sandbox
+      shell: bash
+      run: |
+        sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libsecret-tools
+        sudo rm -f /usr/share/dbus-1/services/org.freedesktop.secrets.service \
+          /usr/share/dbus-1/services/org.gnome.keyring*.service \
+          /usr/share/dbus-1/services/org.freedesktop.impl.portal.Secret.service \
+          /usr/lib/systemd/user/gnome-keyring-daemon.* \
+          /usr/lib/systemd/user/*.wants/gnome-keyring-daemon.*
+        gnome-keyring-daemon --version
+
     # Every sandbox runs in a cgroup of its own, in a subtree the host is
     # delegated: on a desktop, a transient scope the systemd user manager makes
     # for each test process when it asks over the user's session bus. A job runs

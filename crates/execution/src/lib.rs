@@ -204,6 +204,7 @@ pub mod oauth_session;
 pub mod package;
 pub mod policy;
 pub mod process_secrets;
+pub mod program_agent;
 pub mod protected;
 pub mod publication;
 pub mod python;

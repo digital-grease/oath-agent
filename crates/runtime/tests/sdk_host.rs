@@ -2298,6 +2298,7 @@ fn ask_while_running(
                 from_agent_id: Some(child),
                 to_agent_id: Some(root),
                 remote_task_id: None,
+                program_task_id: None,
                 task_id: child_task,
                 r#type: oath_core::agent::MessageType::Question,
                 body: body.clone(),

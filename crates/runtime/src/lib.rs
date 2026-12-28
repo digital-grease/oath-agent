@@ -574,6 +574,7 @@ pub mod plugins;
 pub mod policy_files;
 pub mod probe;
 pub mod profiles;
+pub mod program_agents;
 pub mod python;
 pub mod questions;
 pub mod recall;

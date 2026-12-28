@@ -639,6 +639,19 @@ pub const WITHHELD: &[&str] = &[
     "remote_task.ended",
     "remote_task.message.received",
     "remote_task.message.sent",
+    // A task given to a program agent, withheld for the same reasons: its
+    // record names the view and the process this host confines it with, and
+    // the call that gave it shows the person what it was given and what came
+    // back.
+    "program_task.created",
+    "program_task.started",
+    "program_task.conversation.opened",
+    "program_task.step.ended",
+    "program_task.message.received",
+    "program_task.message.sent",
+    "program_task.person_message.sent",
+    "program_task.paused",
+    "program_task.ended",
     // Runtime checkpoint: an accelerator of the host's own resume, which says nothing a
     // client renders. A client sees a session's pause, archive and fork through the
     // session events it is sent.

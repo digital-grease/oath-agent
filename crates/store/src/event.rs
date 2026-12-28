@@ -289,6 +289,60 @@ pub enum StateMutation {
         /// answer to the send already ended it.
         named: Option<(String, Option<String>)>,
     },
+    /// Record a program agent: its configuration as read. Commits with its
+    /// extension's `extension.installed`.
+    RecordProgramAgent(Box<oath_core::program_agent::ProgramAgent>),
+    /// Record a task given to a program agent, before anything starts.
+    /// Commits with `program_task.created`.
+    InsertProgramTask(Box<oath_core::program_agent::ProgramTask>),
+    /// Record that a program agent started on its task, or took it up again.
+    /// Commits with `program_task.started`.
+    StartProgramTask {
+        /// The program's task.
+        program_task_id: oath_core::ids::ProgramTaskId,
+        /// The view it works in.
+        workspace_id: oath_core::ids::WorkspaceId,
+        /// Its process.
+        process_id: oath_core::ids::ProcessId,
+        /// The version it said it was, if it said one.
+        program_version: Option<String>,
+    },
+    /// Record that a program's conversation opened. Commits with
+    /// `program_task.conversation.opened`.
+    OpenProgramConversation {
+        /// The program's task.
+        program_task_id: oath_core::ids::ProgramTaskId,
+        /// The program's identity for the conversation.
+        conversation_id: String,
+        /// The model it says it uses, if it says one.
+        model: Option<String>,
+        /// The effort it says it uses, if it says one.
+        effort: Option<String>,
+    },
+    /// Record that a program's task was paused. Commits with
+    /// `program_task.paused`.
+    PauseProgramTask {
+        /// The program's task.
+        program_task_id: oath_core::ids::ProgramTaskId,
+        /// Why, since when, and until when if that is known.
+        pause: oath_core::program_agent::ProgramPause,
+        /// How long it has worked in all, in milliseconds.
+        worked_ms: u64,
+        /// What the program said it has used in all, if it said.
+        report: Option<oath_core::program_agent::ProgramReport>,
+    },
+    /// Record that a program's task ended. Commits with
+    /// `program_task.ended`.
+    EndProgramTask {
+        /// The program's task.
+        program_task_id: oath_core::ids::ProgramTaskId,
+        /// How it ended.
+        ending: oath_core::program_agent::ProgramTaskEnding,
+        /// How long it worked in all, in milliseconds.
+        worked_ms: u64,
+        /// What the program said it used in all, if it said.
+        report: Option<oath_core::program_agent::ProgramReport>,
+    },
     /// Replace an integration's catalog with what its server listed. Commits
     /// with `integration.catalog.updated`.
     ReplaceIntegrationCatalog {
@@ -1563,9 +1617,9 @@ fn apply_mutation(
     use repository::{
         agent, agent_message, approval, budget, catalog, changeset, constraint, context,
         credential, extension, grant, inference, instruction, kernel, kernel_environment, memory,
-        operation, person_question, plugin, policy, principal, process, projection, remote_task,
-        restore, runtime_checkpoint, sandbox, session, session_deletion, taint, task, trust,
-        working_memory, workspace,
+        operation, person_question, plugin, policy, principal, process, program_task, projection,
+        remote_task, restore, runtime_checkpoint, sandbox, session, session_deletion, taint, task,
+        trust, working_memory, workspace,
     };
 
     match mutation {
@@ -1934,6 +1988,52 @@ fn apply_mutation(
             state,
             named,
         } => remote_task::end(tx, *remote_task_id, *ending, *state, named.as_ref(), now)?,
+        StateMutation::RecordProgramAgent(a) => extension::record_program_agent(tx, a)?,
+        StateMutation::InsertProgramTask(t) => program_task::insert(tx, t)?,
+        StateMutation::StartProgramTask {
+            program_task_id,
+            workspace_id,
+            process_id,
+            program_version,
+        } => program_task::start(
+            tx,
+            *program_task_id,
+            *workspace_id,
+            *process_id,
+            program_version.as_deref(),
+            now,
+        )?,
+        StateMutation::OpenProgramConversation {
+            program_task_id,
+            conversation_id,
+            model,
+            effort,
+        } => program_task::open_conversation(
+            tx,
+            *program_task_id,
+            conversation_id,
+            model.as_deref(),
+            effort.as_deref(),
+        )?,
+        StateMutation::PauseProgramTask {
+            program_task_id,
+            pause,
+            worked_ms,
+            report,
+        } => program_task::pause(tx, *program_task_id, *pause, *worked_ms, report.as_ref())?,
+        StateMutation::EndProgramTask {
+            program_task_id,
+            ending,
+            worked_ms,
+            report,
+        } => program_task::end(
+            tx,
+            *program_task_id,
+            *ending,
+            *worked_ms,
+            report.as_ref(),
+            now,
+        )?,
         StateMutation::ReplaceIntegrationCatalog {
             extension_id,
             catalog_version,

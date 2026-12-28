@@ -566,14 +566,46 @@ impl ExtensionMount {
         }
     }
 
+    /// What an agent program is started with, `host`, at `target`
+    /// ([`crate::program_agent::start`]).
+    #[must_use]
+    pub fn program_start(target: impl Into<String>, host: impl Into<PathBuf>) -> Self {
+        Self {
+            target: target.into(),
+            source: MountSource::ProgramStart,
+            host: host.into(),
+        }
+    }
+
+    /// The folder an agent program keeps its conversation in, `host`, at
+    /// `target`, a place in its private home: the one of these the process may
+    /// write ([`crate::program_agent::kept`]).
+    #[must_use]
+    pub fn program_conversation(target: impl Into<String>, host: impl Into<PathBuf>) -> Self {
+        Self {
+            target: target.into(),
+            source: MountSource::ProgramConversation,
+            host: host.into(),
+        }
+    }
+
     /// Where it appears inside the sandbox.
     #[must_use]
     pub fn target(&self) -> &str {
         &self.target
     }
+
+    /// Whether the process may write it.
+    const fn access(&self) -> MountAccess {
+        match self.source {
+            MountSource::ProgramConversation => MountAccess::ReadWrite,
+            _ => MountAccess::ReadOnly,
+        }
+    }
 }
 
-/// `spec` with `extensions` laid over it, each read-only, after everything
+/// `spec` with `extensions` laid over it, each read-only but for an agent
+/// program's folder of its own conversation, after everything
 /// else so that each lies over what it covers. The spec names each by its
 /// target and source only; where it is on the host is a binding.
 ///
@@ -602,7 +634,7 @@ pub fn with_extensions(mut spec: SandboxSpec, extensions: &[ExtensionMount]) -> 
             target: mount.target.clone(),
             source: mount.source,
             host_path: None,
-            access: MountAccess::ReadOnly,
+            access: mount.access(),
         };
         if mount.target.starts_with(&workspace) {
             spec.mounts.insert(beneath, laid);

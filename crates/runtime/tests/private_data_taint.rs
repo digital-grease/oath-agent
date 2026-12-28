@@ -806,6 +806,7 @@ async fn a_message_from_a_tainted_task_taints_the_task_that_reads_it() {
         from_agent_id: Some(child.id),
         to_agent_id: Some(root),
         remote_task_id: None,
+        program_task_id: None,
         task_id: child.task_id,
         r#type: oath_core::agent::MessageType::Status,
         body: "the notes say add is in src/lib.rs".into(),

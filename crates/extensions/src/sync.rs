@@ -24,6 +24,7 @@ use oath_core::extension::{
 };
 use oath_core::ids::{CredentialBindingId, ExtensionId, PrincipalId};
 use oath_core::inference::{CredentialBinding, CredentialStatus};
+use oath_core::program_agent::ProgramAgent;
 use oath_core::remote_agent::RemoteAgent;
 use oath_core::time::Clock;
 use oath_store::repository::{credential, extension};
@@ -141,9 +142,13 @@ fn sync_extension(
     ) {
         record.installed_identity = None;
     }
-    let remote_agent = matches!(found.kind, FoundKind::RemoteAgent { .. });
-    let digest_changed = if remote_agent {
-        // Found with another identity: its configuration changed.
+    let as_enabled = matches!(
+        found.kind,
+        FoundKind::RemoteAgent { .. } | FoundKind::ProgramAgent { .. }
+    );
+    let digest_changed = if as_enabled {
+        // Found with another identity: its configuration changed, and it
+        // takes part only as a person enabled it, whatever its source.
         record.status == ExtensionStatus::Enabled
     } else {
         matches!(
@@ -207,6 +212,13 @@ fn sync_extension(
             config: (**config).clone(),
             card: None,
             card_version: kept.map_or(0, |a| a.card_version),
+        })));
+    }
+    if let FoundKind::ProgramAgent { name, config } = &found.kind {
+        mutations.push(StateMutation::RecordProgramAgent(Box::new(ProgramAgent {
+            extension_id: record.id,
+            name: name.clone(),
+            config: (**config).clone(),
         })));
     }
     let stream = StreamRef::extension(record.id);

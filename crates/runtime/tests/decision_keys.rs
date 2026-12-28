@@ -196,6 +196,20 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("network", true),
             ("env", true),
             ("pin", true),
+            // An agent program's: what is run and as whom, what it may do and
+            // spend, how much of it at once, and what of its person's it is
+            // shown.
+            ("program", true),
+            ("executable", true),
+            ("model", false),
+            ("commands", true),
+            ("max_running", true),
+            ("wall_time_minutes", true),
+            ("pay_past_plan", true),
+            ("credits", true),
+            ("plan_share", true),
+            ("own_rules", true),
+            ("task_input", false),
         ],
     ),
 ];
@@ -540,7 +554,7 @@ fn server(text: &str) -> oath_core::extension::IntegrationConfig {
     .config
     {
         Configured::Mcp(config) => config,
-        Configured::A2a(_) => panic!("an MCP server"),
+        _ => panic!("an MCP server"),
     }
 }
 
@@ -563,4 +577,52 @@ fn no_integration_key_allows_more_empty_or_absent_than_today() {
         oath_core::extension::WorkspaceRequest::None
     );
     assert_eq!(absent.data, None);
+}
+
+// An agent program's deciding keys, empty and absent. Which program it is and
+// whether it may have commands run are always said, so neither is ever read
+// from its absence; it never pays past its plan, never without a limit where it
+// does, and is not shown its person's own rules unless told; how many run and
+// for how long are bounded where nothing is said. The one absence that bounds
+// nothing is a share of its plan's window, which no program has unless its
+// person gives one.
+#[test]
+fn no_agent_programs_key_allows_more_empty_or_absent() {
+    let read = |lines: &str| {
+        integration::read(&format!(
+            "schema_version = 1\nprotocol = \"program\"\n{lines}"
+        ))
+    };
+    let known = "program = \"antigravity\"\n";
+    assert!(read("commands = true\n").is_err(), "which program");
+    assert!(read(known).is_err(), "whether it may have commands run");
+    for lines in ["", "model = \"\"\n", "command = []\n", "network = []\n"] {
+        let Ok(found) = read(&format!("{known}commands = false\n{lines}")) else {
+            continue;
+        };
+        let Configured::Program(config) = found.config else {
+            panic!("an agent program");
+        };
+        assert!(!config.commands && !config.pay_past_plan && !config.own_rules);
+        assert!(config.network.is_empty() && config.credits.is_none());
+        assert!(config.max_running >= 1 && config.wall_time_minutes >= 1);
+        assert_eq!(config.plan_share, None);
+    }
+    for refused in [
+        "pay_past_plan = true\n",
+        "max_running = 0\n",
+        "wall_time_minutes = 0\n",
+        "plan_share = 0\n",
+    ] {
+        assert!(
+            read(&format!("{known}commands = true\n{refused}")).is_err(),
+            "{refused:?} is refused, never read as no limit"
+        );
+    }
+    // One given by its command reaches nothing where no host is named.
+    let named = "program = \"acp\"\ncommand = [\"/usr/bin/w\"]\ncommands = true\n";
+    let Configured::Program(config) = read(named).unwrap().config else {
+        panic!("an agent program");
+    };
+    assert!(oath_runtime::program_agents::reaches(&config).is_empty());
 }

@@ -439,6 +439,7 @@ async fn unread_messages_are_shown_highest_priority_first_and_the_rest_counted()
             from_agent_id: Some(named.child),
             to_agent_id: Some(named.root),
             remote_task_id: None,
+            program_task_id: None,
             task_id: named.child_task,
             r#type: MessageType::Status,
             body: format!("status {n}"),
@@ -1002,6 +1003,7 @@ async fn a_message_body_cannot_forge_another_entry_in_the_unread_fragment() {
             from_agent_id: Some(named.child),
             to_agent_id: Some(named.root),
             remote_task_id: None,
+            program_task_id: None,
             task_id: named.child_task,
             r#type: MessageType::Status,
             body: format!(

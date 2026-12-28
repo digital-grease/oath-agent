@@ -55,6 +55,7 @@ use oath_core::config_error::{
 };
 use oath_core::event::{DomainEvent, NewEvent, PolicyRuleCreated, PolicyRuleRevoked, StreamRef};
 use oath_core::ids::PolicyRuleId;
+use oath_core::remote_agent::IntegrationProtocol;
 use oath_core::time::Clock;
 use oath_core::workspace::{Workspace, WorkspaceTrustSubject};
 use oath_store::repository::{policy, trust};
@@ -199,25 +200,32 @@ pub fn load(
     // host found is the one meant, and without a host the most recently
     // recorded.
     let reader = db.reader()?;
-    // A remote agent is named for `integration.a2a.delegate`, an MCP server
-    // for the MCP capabilities.
-    let integration =
-        |name: &str, remote: bool| -> RuntimeResult<Option<oath_core::ids::ExtensionId>> {
-            if let Some(host) = extensions {
-                return Ok(if remote {
-                    host.found_remote_agent(name)
-                } else {
-                    host.found_integration(name)
-                });
+    // A remote agent is named for `integration.a2a.delegate`, an agent program
+    // for `integration.program.delegate`, an MCP server for the MCP
+    // capabilities.
+    let integration = |name: &str,
+                       protocol: IntegrationProtocol|
+     -> RuntimeResult<Option<oath_core::ids::ExtensionId>> {
+        use oath_store::repository::extension as extension_repo;
+        if let Some(host) = extensions {
+            return Ok(match protocol {
+                IntegrationProtocol::Mcp => host.found_integration(name),
+                IntegrationProtocol::A2a => host.found_remote_agent(name),
+                IntegrationProtocol::Program => host.found_program_agent(name),
+            });
+        }
+        Ok(match protocol {
+            IntegrationProtocol::Mcp => {
+                extension_repo::find_integration(&reader, name)?.map(|i| i.extension_id)
             }
-            Ok(if remote {
-                oath_store::repository::extension::find_remote_agent(&reader, name)?
-                    .map(|agent| agent.extension_id)
-            } else {
-                oath_store::repository::extension::find_integration(&reader, name)?
-                    .map(|i| i.extension_id)
-            })
-        };
+            IntegrationProtocol::A2a => {
+                extension_repo::find_remote_agent(&reader, name)?.map(|a| a.extension_id)
+            }
+            IntegrationProtocol::Program => {
+                extension_repo::find_program_agent(&reader, name)?.map(|a| a.extension_id)
+            }
+        })
+    };
     let mut warnings = Vec::new();
     for source in &sources {
         for file in policy_files(source)? {
@@ -833,7 +841,10 @@ fn parse_file(
     path: &Path,
     source: &Source,
     minting: &Minting<'_>,
-    integration: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
+    integration: &dyn Fn(
+        &str,
+        IntegrationProtocol,
+    ) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
     warnings: &mut Vec<ConfigError>,
     protected: &mut Vec<String>,
     (secret, exempt): (&mut Vec<String>, &mut Vec<String>),
@@ -1075,7 +1086,10 @@ enum Scoped {
 fn integration_scope(
     rule: &toml::Table,
     capability: &Capability,
-    resolve: &dyn Fn(&str, bool) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
+    resolve: &dyn Fn(
+        &str,
+        IntegrationProtocol,
+    ) -> RuntimeResult<Option<oath_core::ids::ExtensionId>>,
     file: &Parsed<'_>,
     at: &KeyPath,
 ) -> Result<Scoped, Failure> {
@@ -1093,8 +1107,8 @@ fn integration_scope(
             ))
         })?,
     };
-    let remote = match capability.to_string().as_str() {
-        "integration.mcp.read" | "integration.mcp.write" => false,
+    let protocol = match capability.to_string().as_str() {
+        "integration.mcp.read" | "integration.mcp.write" => IntegrationProtocol::Mcp,
         // A remote agent, delegated to as a whole: it has no tools.
         "integration.a2a.delegate" if rule.contains_key("tool") => {
             return Err(fail(
@@ -1102,12 +1116,20 @@ fn integration_scope(
                 "a remote agent has no tools for a rule to name",
             ));
         }
-        "integration.a2a.delegate" => true,
+        "integration.a2a.delegate" => IntegrationProtocol::A2a,
+        // An agent program, given its task as a whole: it has none either.
+        "integration.program.delegate" if rule.contains_key("tool") => {
+            return Err(fail(
+                "tool",
+                "an agent program has no tools for a rule to name",
+            ));
+        }
+        "integration.program.delegate" => IntegrationProtocol::Program,
         _ => {
             return Err(fail(
                 "integration",
-                "only integration.mcp.read, integration.mcp.write and integration.a2a.delegate \
-                 name an integration",
+                "only integration.mcp.read, integration.mcp.write, integration.a2a.delegate and \
+                 integration.program.delegate name an integration",
             ));
         }
     };
@@ -1121,7 +1143,7 @@ fn integration_scope(
                 .to_owned(),
         ),
     };
-    Ok(match resolve(name, remote)? {
+    Ok(match resolve(name, protocol)? {
         Some(integration_id) => Scoped::To(oath_core::capability::ResourceScope::Integration {
             integration_id,
             item: tool.map(oath_core::capability::IntegrationItem::Tool),
@@ -1171,7 +1193,8 @@ pub fn check(directories: &PolicyDirectories, folder: Option<&Path>) -> Vec<Chec
         next_id: &PolicyRuleId::generate,
         now: oath_core::Timestamp::UNIX_EPOCH,
     };
-    let recorded = |_: &str, _: bool| Ok(Some(oath_core::ids::ExtensionId::generate()));
+    let recorded =
+        |_: &str, _: IntegrationProtocol| Ok(Some(oath_core::ids::ExtensionId::generate()));
     for source in &sources {
         let files = match policy_files(source) {
             Ok(files) => files,

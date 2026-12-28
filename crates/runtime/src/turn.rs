@@ -1084,6 +1084,7 @@ impl TurnRunner<'_> {
                         message_id: progress.awaiting,
                         agent_ids: waiting_on_agents.clone(),
                         remote_task_ids: waited.remote.clone(),
+                        program_task_ids: Vec::new(),
                         turn_id,
                         approval_ids: waiting_on.clone(),
                     }),

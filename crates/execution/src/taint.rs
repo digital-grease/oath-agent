@@ -50,6 +50,12 @@ pub enum OpenWorldSend {
         /// The remote agent.
         integration_id: Option<ExtensionId>,
     },
+    /// `integration.program.delegate` to an agent program not marked private:
+    /// it reads the view it is given and sends what it reads to its vendor.
+    AgentProgram {
+        /// The program.
+        integration_id: Option<ExtensionId>,
+    },
     /// A process's own `network.connect`: a destination its egress gateway
     /// would let it reach.
     ProcessNetwork,
@@ -83,8 +89,8 @@ fn is(capability: &Capability, name: &str) -> bool {
 
 /// Whether `request` is an open-world send, and which.
 ///
-/// A write to an integration, or a send to a remote agent, whose record
-/// cannot be found is a send: what cannot be shown to keep data private is
+/// A write to an integration, or a task given to a remote agent or an agent
+/// program, whose record cannot be found is a send: what cannot be shown to keep data private is
 /// asked about, failing closed.
 ///
 /// # Errors
@@ -100,7 +106,8 @@ pub fn send_of(db: &Database, request: &CapabilityRequest) -> StoreResult<Option
     }
     let mcp = is(capability, "integration.mcp.write");
     let a2a = is(capability, "integration.a2a.delegate");
-    if !mcp && !a2a {
+    let program = is(capability, "integration.program.delegate");
+    if !mcp && !a2a && !program {
         return Ok(None);
     }
     let integration_id = integration_of(&request.resource_scope);
@@ -110,6 +117,8 @@ pub fn send_of(db: &Database, request: &CapabilityRequest) -> StoreResult<Option
             Some(extension) => {
                 let data = if mcp {
                     extension_repo::get_integration(&reader, id)?.and_then(|i| i.config.data)
+                } else if program {
+                    extension_repo::get_program_agent(&reader, id)?.and_then(|a| a.config.data)
                 } else {
                     extension_repo::get_remote_agent(&reader, id)?.and_then(|a| a.config.data)
                 };
@@ -124,6 +133,8 @@ pub fn send_of(db: &Database, request: &CapabilityRequest) -> StoreResult<Option
     }
     Ok(Some(if mcp {
         OpenWorldSend::McpWrite { integration_id }
+    } else if program {
+        OpenWorldSend::AgentProgram { integration_id }
     } else {
         OpenWorldSend::RemoteAgent { integration_id }
     }))

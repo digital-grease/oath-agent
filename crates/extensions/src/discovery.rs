@@ -38,6 +38,7 @@ use oath_core::extension::{
     ProgramFile,
 };
 use oath_core::ids::WorkspaceId;
+use oath_core::program_agent::ProgramAgentConfig;
 use oath_core::remote_agent::RemoteAgentConfig;
 use oath_execution::isolation::program::KeptProgram;
 use oath_execution::package::{PackageLimits, read_package, read_package_no_link};
@@ -119,6 +120,14 @@ pub enum FoundKind {
         name: String,
         /// Its configuration.
         config: Box<RemoteAgentConfig>,
+    },
+    /// An agent program this host runs: an integration whose protocol is
+    /// `PROGRAM`. Never a project's.
+    ProgramAgent {
+        /// Its configured name, its file's stem.
+        name: String,
+        /// Its configuration.
+        config: Box<ProgramAgentConfig>,
     },
 }
 
@@ -392,6 +401,11 @@ fn read_project(root: &ProjectRoot, supported: &BTreeSet<Capability>, discovery:
                         integration::Configured::A2a(_) => Err(Refusal::Integration(
                             "a project does not name a remote agent; the person's configuration \
                              does"
+                                .into(),
+                        )),
+                        integration::Configured::Program(_) => Err(Refusal::Integration(
+                            "a project does not name an agent program; the person's \
+                             configuration does"
                                 .into(),
                         )),
                     }
@@ -1011,6 +1025,10 @@ fn push_integration(
                     config: Box::new(config),
                 },
                 integration::Configured::A2a(config) => FoundKind::RemoteAgent {
+                    name,
+                    config: Box::new(config),
+                },
+                integration::Configured::Program(config) => FoundKind::ProgramAgent {
                     name,
                     config: Box::new(config),
                 },

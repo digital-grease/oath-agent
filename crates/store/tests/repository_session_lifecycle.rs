@@ -841,6 +841,7 @@ fn an_archive_is_refused_while_a_turn_of_the_session_waits() {
                     message_id: None,
                     agent_ids: Vec::new(),
                     remote_task_ids: Vec::new(),
+                    program_task_ids: Vec::new(),
                     process_ids: Vec::new(),
                     question_id: None,
                     paused: true,

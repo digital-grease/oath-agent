@@ -616,7 +616,8 @@ impl BubblewrapBackend {
                 }
                 MountSource::ExtensionPackage
                 | MountSource::ExtensionEnvironment
-                | MountSource::KernelEnvironment => {
+                | MountSource::KernelEnvironment
+                | MountSource::ProgramStart => {
                     // Read-only whatever the spec's access says: an extension
                     // never alters its own package or environment, nor a kernel
                     // the packages a person added for its folder.
@@ -630,6 +631,13 @@ impl BubblewrapBackend {
                         ));
                     };
                     push(&["--ro-bind".as_ref(), host.as_os_str(), target]);
+                }
+                // The one writable place an agent program has that outlives it:
+                // in its private home and nowhere else, from a folder that is
+                // the person's alone and no link to another.
+                MountSource::ProgramConversation => {
+                    let host = conversation_folder(mount, bindings)?;
+                    push(&["--bind".as_ref(), host.as_os_str(), target]);
                 }
                 // A person's toolchain folder, read-only whatever the spec's
                 // access says, from what the host judged, judged again here:
@@ -1009,6 +1017,44 @@ fn cache_variables<'a>(spec: &SandboxSpec, bindings: &'a HostBindings) -> Vec<(&
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Where `mount`, a `PROGRAM_CONVERSATION` mount, is on the host: below the
+/// sandbox's private home, writable, and a folder that is this process's
+/// user's alone and no link; otherwise refused.
+fn conversation_folder<'a>(
+    mount: &oath_core::sandbox::SandboxMount,
+    bindings: &'a HostBindings,
+) -> Result<&'a Path, SandboxRefusal> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let below_home = mount
+        .target
+        .strip_prefix(super::HOME_TARGET)
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'));
+    if !below_home || mount.access != MountAccess::ReadWrite {
+        return Err(unenforced(&format!(
+            "an agent program's conversation at {}, which is kept writable in its home alone",
+            mount.target
+        )));
+    }
+    let Some(host) = bindings.extensions.get(&mount.target) else {
+        return Err(unenforced(&format!(
+            "an agent program's conversation at {}, which this host binds nothing for",
+            mount.target
+        )));
+    };
+    let private = std::fs::symlink_metadata(host).is_ok_and(|meta| {
+        meta.is_dir()
+            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.permissions().mode() & 0o077 == 0
+    });
+    if !private {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::RestrictionUnavailable,
+            "the folder an agent program's conversation is kept in is not its person's alone",
+        ));
+    }
+    Ok(host)
 }
 
 /// Where `mount`, a `TOOLCHAIN` mount, is on the host, judged again as at

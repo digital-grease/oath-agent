@@ -3346,6 +3346,13 @@
           "format": "uint64",
           "minimum": 0
         },
+        "program_tasks": {
+          "description": "Tasks it gave program agents. Additive: absent from an older host.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
         "extensions": {
           "description": "Extensions recorded for it alone, with their tools, resources and\nprompts.",
           "type": "integer",
@@ -3434,6 +3441,13 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "program_tasks_started": {
+          "description": "Tasks it gave program agents that started, whose vendors keep what\nthey were sent. Additive: absent from an older host.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
         },
         "telemetry_deliveries": {
           "description": "Telemetry deliveries whose destinations keep what was exported.",
@@ -4414,6 +4428,35 @@
             "kind",
             "remote_task_id"
           ]
+        },
+        {
+          "description": "A program agent's task, its program ended.",
+          "type": "object",
+          "properties": {
+            "program_task_id": {
+              "description": "The program's task.",
+              "$ref": "#/$defs/ProgramTaskId"
+            },
+            "operation_id": {
+              "description": "The tool call that delegated it.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OperationId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "PROGRAM_TASK"
+            }
+          },
+          "required": [
+            "kind",
+            "program_task_id"
+          ]
         }
       ]
     },
@@ -4426,6 +4469,11 @@
       "description": "Opaque durable identifier of the form `remote_task_<uuid>`.",
       "type": "string",
       "pattern": "^remote_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ProgramTaskId": {
+      "description": "Opaque durable identifier of the form `program_task_<uuid>`.",
+      "type": "string",
+      "pattern": "^program_task_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "WritableProcess": {
       "description": "Another process still running with the folder writable, which the\narchive does not end.",
@@ -8128,6 +8176,17 @@
             }
           ]
         },
+        "program_agent": {
+          "description": "An agent program this host runs, for one. Additive.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramAgentEntry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sign_in": {
           "description": "A remote MCP server whose credential is an `OAUTH` binding: its\nsign-in, never a token.",
           "anyOf": [
@@ -8452,6 +8511,96 @@
         "streaming",
         "digest",
         "fetched_at"
+      ]
+    },
+    "ProgramAgentEntry": {
+      "description": "An agent program this host runs, as a person is shown it before enabling\nit.",
+      "type": "object",
+      "properties": {
+        "program": {
+          "description": "What the program is called, or the command its person gives for one\nthis host does not know.",
+          "type": "string"
+        },
+        "model": {
+          "description": "The model it is asked to use; its own choice when absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commands": {
+          "description": "Whether it may have commands run.",
+          "type": "boolean"
+        },
+        "commands_apart": {
+          "description": "Whether those are run by the host in a sandbox apart from it, rather\nthan by the program in its own.",
+          "type": "boolean"
+        },
+        "holds_sign_in": {
+          "description": "Whether its own sign-in is inside its sandbox with it.",
+          "type": "boolean"
+        },
+        "converses": {
+          "description": "Whether the host holds a conversation with it, so that it may ask, be\ntold more, be corrected and be taken up again; otherwise it is given one\ntask for one answer.",
+          "type": "boolean"
+        },
+        "own_rules": {
+          "description": "Whether it is shown its person's own rules and skills for it.",
+          "type": "boolean"
+        },
+        "reaches": {
+          "description": "Every host its sandbox may reach, `host:port`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_running": {
+          "description": "How many of its tasks may run at once.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "wall_time_minutes": {
+          "description": "How long one may take, in minutes.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "pay_past_plan": {
+          "description": "Whether it may go on past its plan's quota at a further price.",
+          "type": "boolean"
+        },
+        "credits": {
+          "description": "The most one task may spend past the plan, in the program's own credits.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "plan_share": {
+          "description": "The most of a quota window one task may use, in percent; no limit when\nabsent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "program",
+        "commands",
+        "commands_apart",
+        "holds_sign_in",
+        "converses",
+        "own_rules",
+        "reaches",
+        "max_running",
+        "wall_time_minutes",
+        "pay_past_plan"
       ]
     },
     "IntegrationSignInEntry": {

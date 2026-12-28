@@ -151,6 +151,9 @@ impl SupportedCapabilities {
             "integration.mcp.write",
             // Delegating a task to a remote agent, asked about first.
             "integration.a2a.delegate",
+            // Giving a task to an agent program this host runs, asked about
+            // first.
+            "integration.program.delegate",
             // A process's own `secrets.reveal`, the value of a binding declared
             // for revealing put in its environment, asked of the person for
             // each process.

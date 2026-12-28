@@ -928,6 +928,9 @@ pub struct DeletionRemoved {
     pub memory_evidence: u64,
     /// Tasks it sent remote agents.
     pub remote_tasks: u64,
+    /// Tasks it gave program agents. Additive: absent from an older host.
+    #[serde(default)]
+    pub program_tasks: u64,
     /// Extensions recorded for it alone, with their tools, resources and
     /// prompts.
     pub extensions: u64,
@@ -965,6 +968,7 @@ impl From<oath_core::session::DeletedRecords> for DeletionRemoved {
             memories_forgotten: r.memories_forgotten,
             memory_evidence: r.memory_evidence,
             remote_tasks: r.remote_tasks,
+            program_tasks: r.program_tasks,
             extensions: r.extensions,
             policy_rules: r.policy_rules,
             artifacts: r.artifacts,
@@ -1003,6 +1007,10 @@ impl From<oath_core::session::KeptRecords> for DeletionKept {
 pub struct DeletionBeyondRecall {
     /// Tasks it sent remote agents, which keep their own copy.
     pub remote_tasks_sent: u64,
+    /// Tasks it gave program agents that started, whose vendors keep what
+    /// they were sent. Additive: absent from an older host.
+    #[serde(default)]
+    pub program_tasks_started: u64,
     /// Telemetry deliveries whose destinations keep what was exported.
     pub telemetry_deliveries: u64,
 }
@@ -1011,6 +1019,7 @@ impl From<oath_core::session::BeyondRecall> for DeletionBeyondRecall {
     fn from(b: oath_core::session::BeyondRecall) -> Self {
         Self {
             remote_tasks_sent: b.remote_tasks_sent,
+            program_tasks_started: b.program_tasks_started,
             telemetry_deliveries: b.telemetry_deliveries,
         }
     }
@@ -1699,6 +1708,9 @@ pub struct ExtensionEntry {
     /// A remote agent's card, where it is and what was last read of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_agent: Option<RemoteAgentEntry>,
+    /// An agent program this host runs, for one. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_agent: Option<ProgramAgentEntry>,
     /// A remote MCP server whose credential is an `OAUTH` binding: its
     /// sign-in, never a token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1838,6 +1850,46 @@ pub struct RemoteAgentEntry {
     pub card_url: String,
     /// The card last read, if one has been.
     pub card: Option<RemoteAgentCardEntry>,
+}
+
+/// An agent program this host runs, as a person is shown it before enabling
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramAgentEntry {
+    /// What the program is called, or the command its person gives for one
+    /// this host does not know.
+    pub program: String,
+    /// The model it is asked to use; its own choice when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether it may have commands run.
+    pub commands: bool,
+    /// Whether those are run by the host in a sandbox apart from it, rather
+    /// than by the program in its own.
+    pub commands_apart: bool,
+    /// Whether its own sign-in is inside its sandbox with it.
+    pub holds_sign_in: bool,
+    /// Whether the host holds a conversation with it, so that it may ask, be
+    /// told more, be corrected and be taken up again; otherwise it is given one
+    /// task for one answer.
+    pub converses: bool,
+    /// Whether it is shown its person's own rules and skills for it.
+    pub own_rules: bool,
+    /// Every host its sandbox may reach, `host:port`.
+    pub reaches: Vec<String>,
+    /// How many of its tasks may run at once.
+    pub max_running: u32,
+    /// How long one may take, in minutes.
+    pub wall_time_minutes: u32,
+    /// Whether it may go on past its plan's quota at a further price.
+    pub pay_past_plan: bool,
+    /// The most one task may spend past the plan, in the program's own credits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<u32>,
+    /// The most of a quota window one task may use, in percent; no limit when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_share: Option<u32>,
 }
 
 /// What a remote agent's card declared, as the host read it.

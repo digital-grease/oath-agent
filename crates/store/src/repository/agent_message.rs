@@ -1,8 +1,8 @@
 //! The agent-message store.
 //!
 //! Owns `agent_messages`: messages between a parent and one of its own
-//! children, or between a remote task and the agent that delegated it, keyed by
-//! recipient, with their read state. A message is immutable once sent except
+//! children, or between a remote task or a program's and the agent that
+//! delegated it, keyed by recipient, with their read state. A message is immutable once sent except
 //! for `read_at`, which is set once, when it first enters a context sent to its
 //! recipient's model.
 
@@ -22,11 +22,12 @@ const TABLE: &str = "agent_messages";
 const ENTITY: &str = "agent message";
 
 const COLUMNS: &str = "id, from_agent_id, to_agent_id, task_id, type, body, refs, in_reply_to, \
-                       priority, read_at, created_at, remote_task_id";
+                       priority, read_at, created_at, remote_task_id, program_task_id";
 
 /// Record a message. Commits with `agent.message.sent`, or for one with a
 /// remote task at an end `remote_task.message.received` or
-/// `remote_task.message.sent`.
+/// `remote_task.message.sent`, and for one with a program's
+/// `program_task.message.received` or `program_task.message.sent`.
 ///
 /// # Errors
 ///
@@ -39,7 +40,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, message: &AgentMessage) -> StoreResul
     tx.execute(
         &format!(
             "INSERT INTO agent_messages ({COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
         ),
         params![
             message.id.to_string(),
@@ -54,6 +55,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, message: &AgentMessage) -> StoreResul
             message.read_at.map(|at| at.to_rfc3339()),
             message.created_at.to_rfc3339(),
             message.remote_task_id.map(|id| id.to_string()),
+            message.program_task_id.map(|id| id.to_string()),
         ],
     )
     .map(|_| ())
@@ -149,6 +151,28 @@ pub fn with_remote_task(
     Ok(out)
 }
 
+/// The messages between the program's task `program_task_id` and the agent that
+/// delegated it, oldest first.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn with_program_task(
+    connection: &Connection,
+    program_task_id: oath_core::ids::ProgramTaskId,
+) -> StoreResult<Vec<AgentMessage>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM agent_messages
+         WHERE program_task_id = ?1 ORDER BY created_at, rowid"
+    ))?;
+    let mut rows = statement.query([program_task_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// The answers to a question, oldest first.
 ///
 /// # Errors
@@ -176,6 +200,7 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<AgentMessage> {
         from_agent_id: opt_id_from_sql::<AgentId>(TABLE, "from_agent_id", opt_text(row, 1)?)?,
         to_agent_id: opt_id_from_sql::<AgentId>(TABLE, "to_agent_id", opt_text(row, 2)?)?,
         remote_task_id: opt_id_from_sql(TABLE, "remote_task_id", opt_text(row, 11)?)?,
+        program_task_id: opt_id_from_sql(TABLE, "program_task_id", opt_text(row, 12)?)?,
         task_id: id_from_sql::<TaskId>(TABLE, "task_id", &column::<String>(row, 3)?)?,
         r#type: enum_from_sql(TABLE, "type", &column::<String>(row, 4)?)?,
         body: column(row, 5)?,

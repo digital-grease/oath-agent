@@ -381,10 +381,11 @@ pub struct AgentEnded {
     pub status: crate::agent::AgentResultStatus,
 }
 
-/// A child's or a remote task's result was recorded.
+/// A child's, a remote task's or a program's result was recorded.
 ///
 /// A child's is on the agent's stream, caused by its `agent.ended`; a remote
-/// task's on its local task's, with its `remote_task.ended`. A joined parent
+/// task's on its local task's, with its `remote_task.ended`, and a program's
+/// on its own local task's, with its `program_task.ended`. A joined parent
 /// turn's `turn.resumed` is caused by this. The result itself is a row and
 /// an artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +399,9 @@ pub struct AgentResultRecorded {
     /// The remote task, for a remote agent's result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_task_id: Option<crate::ids::RemoteTaskId>,
+    /// The program's task, for a program agent's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_task_id: Option<crate::ids::ProgramTaskId>,
     /// Its task.
     pub task_id: crate::ids::TaskId,
     /// How it ended.
@@ -533,7 +537,9 @@ impl TryFrom<&crate::agent::AgentMessage> for AgentMessageSent {
     type Error = crate::error::DomainError;
 
     /// A message between two agents; one with a remote task at an end is
-    /// told by [`RemoteTaskMessageReceived`] or [`RemoteTaskMessageSent`].
+    /// told by [`RemoteTaskMessageReceived`] or [`RemoteTaskMessageSent`], and
+    /// one with a program's by [`ProgramMessageReceived`] or
+    /// [`ProgramMessageSent`].
     fn try_from(message: &crate::agent::AgentMessage) -> Result<Self, Self::Error> {
         let (Some(from_agent_id), Some(to_agent_id)) = (message.from_agent_id, message.to_agent_id)
         else {
@@ -823,6 +829,154 @@ pub struct RemoteTaskEnded {
     /// The context it placed the task in, with that answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_id: Option<String>,
+}
+
+/// A task was given to a program agent and recorded, before its view was made
+/// or anything started. On the stream of the local task carrying its
+/// contract, committed with that task's `task.created` and its budget's
+/// `budget.allocated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramTaskCreated {
+    /// The record as created: nothing started.
+    pub program_task: crate::program_agent::ProgramTask,
+}
+
+/// A program agent's process started on its task, in the view made for it, or
+/// took a paused one up again there. On the local task's stream, committed with
+/// the process's `process.started`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramTaskStarted {
+    /// The program's task.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// The view it works in.
+    pub workspace_id: WorkspaceId,
+    /// Its process.
+    pub process_id: ProcessId,
+    /// Which run of it this is, from 1.
+    pub run: u32,
+    /// The version the program said it was, if it said one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_version: Option<String>,
+}
+
+/// A program's conversation opened, so its task can be taken up again from
+/// here on. On the local task's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramConversationOpened {
+    /// The program's task.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// The program's identity for the conversation.
+    pub conversation_id: String,
+    /// The model the program says it uses, if it says one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The effort it says it uses, if it says one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// A program's task was paused: its program ended or was ended, its view and
+/// its conversation kept. On the local task's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramTaskPaused {
+    /// The program's task.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// Why, since when, and until when if that is known.
+    pub pause: crate::program_agent::ProgramPause,
+    /// How long it has worked in all, in milliseconds.
+    pub worked_ms: u64,
+    /// What the program said it has used in all, if it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::program_agent::ProgramReport>,
+}
+
+/// A program said it finished a step of its work. On the local task's stream;
+/// its words are the program's, and no record of what was done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramStepEnded {
+    /// The program's task.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// The step.
+    pub step: crate::program_agent::ProgramStep,
+}
+
+/// A program's task ended, as this host records it. On the local task's
+/// stream, committed with the local task's end and, for one that started, its
+/// result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramTaskEnded {
+    /// The program's task.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// How it ended.
+    pub ending: crate::program_agent::ProgramTaskEnding,
+    /// How long it worked in all, in milliseconds.
+    pub worked_ms: u64,
+    /// What the program said it used in all, if it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::program_agent::ProgramReport>,
+}
+
+/// A program asked the agent that delegated its task something, and the
+/// question was recorded as a message to that agent. On the receiving agent's
+/// stream; its words are the program's, past the secret gate, and never
+/// instruct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramMessageReceived {
+    /// The message.
+    pub message_id: crate::ids::AgentMessageId,
+    /// The program's task it came from.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// The agent it is to: the one that delegated the task.
+    pub to_agent_id: AgentId,
+    /// The local task carrying the contract.
+    pub task_id: crate::ids::TaskId,
+    /// What it is for.
+    pub r#type: crate::agent::MessageType,
+    /// Its words, the question's choices with them.
+    pub body: String,
+}
+
+/// The agent that delegated a program's task answered its question or told it
+/// more. On the sending agent's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramMessageSent {
+    /// The message.
+    pub message_id: crate::ids::AgentMessageId,
+    /// The agent that sent it.
+    pub from_agent_id: AgentId,
+    /// The program's task it went to.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// The sender's task.
+    pub task_id: crate::ids::TaskId,
+    /// What it is for.
+    pub r#type: crate::agent::MessageType,
+    /// Its words.
+    pub body: String,
+    /// The question it answers, for an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<crate::ids::AgentMessageId>,
+}
+
+/// A person told a program something themselves, as it worked or while its task
+/// was paused. On the local task's stream; the agent that delegated the task is
+/// shown it as the person's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramPersonMessageSent {
+    /// The program's task.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// Who said it.
+    pub principal_id: PrincipalId,
+    /// Their words, past the secret gate.
+    pub body: String,
 }
 
 /// A remote task asked the agent that delegated it something, and the
@@ -2825,6 +2979,10 @@ pub struct TurnWaiting {
     /// The remote tasks a join waits for. Additive, as `agent_ids` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_task_ids: Vec<crate::ids::RemoteTaskId>,
+    /// The program agents' tasks a join waits for. Additive, as `agent_ids`
+    /// is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_task_ids: Vec<crate::ids::ProgramTaskId>,
     /// The background processes a `process.wait` waits for, any one of whose
     /// ends wakes it. Additive, as `agent_ids` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4240,6 +4398,33 @@ pub enum DomainEvent {
     /// See [`RemoteTaskMessageSent`].
     #[serde(rename = "remote_task.message.sent")]
     RemoteTaskMessageSent(RemoteTaskMessageSent),
+    /// See [`ProgramTaskCreated`].
+    #[serde(rename = "program_task.created")]
+    ProgramTaskCreated(ProgramTaskCreated),
+    /// See [`ProgramTaskStarted`].
+    #[serde(rename = "program_task.started")]
+    ProgramTaskStarted(ProgramTaskStarted),
+    /// See [`ProgramTaskEnded`].
+    #[serde(rename = "program_task.ended")]
+    ProgramTaskEnded(ProgramTaskEnded),
+    /// See [`ProgramConversationOpened`].
+    #[serde(rename = "program_task.conversation.opened")]
+    ProgramConversationOpened(ProgramConversationOpened),
+    /// See [`ProgramTaskPaused`].
+    #[serde(rename = "program_task.paused")]
+    ProgramTaskPaused(ProgramTaskPaused),
+    /// See [`ProgramStepEnded`].
+    #[serde(rename = "program_task.step.ended")]
+    ProgramStepEnded(ProgramStepEnded),
+    /// See [`ProgramMessageReceived`].
+    #[serde(rename = "program_task.message.received")]
+    ProgramMessageReceived(ProgramMessageReceived),
+    /// See [`ProgramMessageSent`].
+    #[serde(rename = "program_task.message.sent")]
+    ProgramMessageSent(ProgramMessageSent),
+    /// See [`ProgramPersonMessageSent`].
+    #[serde(rename = "program_task.person_message.sent")]
+    ProgramPersonMessageSent(ProgramPersonMessageSent),
     /// See [`CredentialBindingRecorded`].
     #[serde(rename = "credential.binding.recorded")]
     CredentialBindingRecorded(CredentialBindingRecorded),
@@ -4487,6 +4672,15 @@ impl DomainEvent {
             Self::RemoteTaskEnded(_) => "remote_task.ended",
             Self::RemoteTaskMessageReceived(_) => "remote_task.message.received",
             Self::RemoteTaskMessageSent(_) => "remote_task.message.sent",
+            Self::ProgramTaskCreated(_) => "program_task.created",
+            Self::ProgramTaskStarted(_) => "program_task.started",
+            Self::ProgramTaskEnded(_) => "program_task.ended",
+            Self::ProgramConversationOpened(_) => "program_task.conversation.opened",
+            Self::ProgramTaskPaused(_) => "program_task.paused",
+            Self::ProgramStepEnded(_) => "program_task.step.ended",
+            Self::ProgramMessageReceived(_) => "program_task.message.received",
+            Self::ProgramMessageSent(_) => "program_task.message.sent",
+            Self::ProgramPersonMessageSent(_) => "program_task.person_message.sent",
             Self::CredentialBindingRecorded(_) => "credential.binding.recorded",
             Self::CredentialBindingRevoked(_) => "credential.binding.revoked",
             Self::InferenceModelRecorded(_) => "inference.model.recorded",
@@ -4976,6 +5170,7 @@ mod tests {
                 message_id: None,
                 agent_ids: Vec::new(),
                 remote_task_ids: Vec::new(),
+                program_task_ids: Vec::new(),
                 turn_id: TurnId::generate(),
                 approval_ids: vec![ApprovalRequestId::generate()],
             }),
@@ -5169,6 +5364,7 @@ mod tests {
                 result_id: crate::ids::AgentResultId::generate(),
                 agent_id: Some(crate::ids::AgentId::generate()),
                 remote_task_id: None,
+                program_task_id: None,
                 task_id: crate::ids::TaskId::generate(),
                 status: crate::agent::AgentResultStatus::Failed,
                 artifact_id: ArtifactId::generate(),
@@ -5349,6 +5545,97 @@ mod tests {
                 r#type: crate::agent::MessageType::Answer,
                 body: "main".into(),
                 in_reply_to: Some(crate::ids::AgentMessageId::generate()),
+            }),
+            DomainEvent::ProgramTaskCreated(ProgramTaskCreated {
+                program_task: crate::program_agent::ProgramTask {
+                    id: crate::ids::ProgramTaskId::generate(),
+                    integration_id: crate::ids::ExtensionId::generate(),
+                    task_id: crate::ids::TaskId::generate(),
+                    operation_id: crate::ids::OperationId::generate(),
+                    requested_by_agent_id: AgentId::generate(),
+                    session_id: crate::ids::SessionId::generate(),
+                    role: crate::agent::EpistemicRole::Implementer,
+                    continues: None,
+                    model: Some("gemini-4-neon".into()),
+                    effort: Some("high".into()),
+                    workspace_id: None,
+                    process_id: None,
+                    runs: 0,
+                    worked_ms: 0,
+                    program_version: None,
+                    conversation_id: None,
+                    pause: None,
+                    report: None,
+                    ending: None,
+                    created_at: Timestamp::from_unix_nanos(0).expect("in range"),
+                    started_at: None,
+                    ended_at: None,
+                },
+            }),
+            DomainEvent::ProgramTaskStarted(ProgramTaskStarted {
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                workspace_id: WorkspaceId::generate(),
+                process_id: ProcessId::generate(),
+                run: 1,
+                program_version: Some("1.6.4".into()),
+            }),
+            DomainEvent::ProgramTaskEnded(ProgramTaskEnded {
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                ending: crate::program_agent::ProgramTaskEnding::Finished,
+                worked_ms: 61_000,
+                report: Some(crate::program_agent::ProgramReport {
+                    input_tokens: Some(11_354),
+                    cached_tokens: Some(4_096),
+                    output_tokens: Some(51),
+                    plan_permille: Some(4),
+                    refused_actions: 1,
+                }),
+            }),
+            DomainEvent::ProgramConversationOpened(ProgramConversationOpened {
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                conversation_id: "conversation-1".into(),
+                model: Some("gemini-4-neon".into()),
+                effort: Some("high".into()),
+            }),
+            DomainEvent::ProgramTaskPaused(ProgramTaskPaused {
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                pause: crate::program_agent::ProgramPause {
+                    reason: crate::program_agent::ProgramPauseReason::PlanSpent,
+                    at: Timestamp::from_unix_nanos(0).expect("in range"),
+                    until: Some(Timestamp::from_unix_nanos(1_000).expect("in range")),
+                },
+                worked_ms: 61_000,
+                report: None,
+            }),
+            DomainEvent::ProgramStepEnded(ProgramStepEnded {
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                step: crate::program_agent::ProgramStep {
+                    kind: crate::program_agent::ProgramStepKind::Edit,
+                    title: "File calc.py".into(),
+                    failed: false,
+                },
+            }),
+            DomainEvent::ProgramMessageReceived(ProgramMessageReceived {
+                message_id: crate::ids::AgentMessageId::generate(),
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                to_agent_id: AgentId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                r#type: crate::agent::MessageType::Question,
+                body: "Which colour? red, green or blue".into(),
+            }),
+            DomainEvent::ProgramMessageSent(ProgramMessageSent {
+                message_id: crate::ids::AgentMessageId::generate(),
+                from_agent_id: AgentId::generate(),
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                task_id: crate::ids::TaskId::generate(),
+                r#type: crate::agent::MessageType::Answer,
+                body: "green".into(),
+                in_reply_to: Some(crate::ids::AgentMessageId::generate()),
+            }),
+            DomainEvent::ProgramPersonMessageSent(ProgramPersonMessageSent {
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                principal_id: crate::principal::LOCAL_USER,
+                body: "leave the tests alone".into(),
             }),
             DomainEvent::CredentialBindingRecorded(CredentialBindingRecorded {
                 binding: crate::inference::CredentialBinding {
@@ -6143,11 +6430,20 @@ mod tests {
                 DomainEvent::TaskContinuationHeld(_) => 153,
                 DomainEvent::StoreRestored(_) => 154,
                 DomainEvent::SessionReasoningSet(_) => 155,
+                DomainEvent::ProgramTaskCreated(_) => 156,
+                DomainEvent::ProgramTaskStarted(_) => 157,
+                DomainEvent::ProgramTaskEnded(_) => 158,
+                DomainEvent::ProgramConversationOpened(_) => 159,
+                DomainEvent::ProgramTaskPaused(_) => 160,
+                DomainEvent::ProgramStepEnded(_) => 161,
+                DomainEvent::ProgramMessageReceived(_) => 162,
+                DomainEvent::ProgramMessageSent(_) => 163,
+                DomainEvent::ProgramPersonMessageSent(_) => 164,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 156);
+        assert_eq!(listed.len(), 165);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -6374,7 +6670,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 156);
+        assert_eq!(all_variants().len(), 165);
     }
 
     #[test]
@@ -6566,6 +6862,15 @@ mod tests {
                 "policy.rule.revoked",
                 "process.ended",
                 "process.started",
+                "program_task.conversation.opened",
+                "program_task.created",
+                "program_task.ended",
+                "program_task.message.received",
+                "program_task.message.sent",
+                "program_task.paused",
+                "program_task.person_message.sent",
+                "program_task.started",
+                "program_task.step.ended",
                 "recovery.completed",
                 "recovery.started",
                 "remote_task.created",
@@ -6671,6 +6976,8 @@ mod tests {
                         // A task delegated to a remote agent is a durable
                         // object of its own, not an agent's.
                         | "remote_task"
+                        // And so is one given to a program this host runs.
+                        | "program_task"
                         // A runtime checkpoint is a durable object of the session's
                         // runtime, not a context checkpoint.
                         | "runtime"

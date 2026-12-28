@@ -353,6 +353,7 @@ struct Plan {
     grants: Vec<String>,
     budgets: Vec<String>,
     remote_tasks: Vec<String>,
+    program_tasks: Vec<String>,
     messages: Vec<String>,
     results: Vec<String>,
     extensions: Vec<String>,
@@ -729,6 +730,19 @@ fn plan(tx: &Connection, session_id: SessionId) -> StoreResult<Plan> {
         &[&plan.session, &t, &a, &o, &x],
     )?;
     let rt = json(&plan.remote_tasks);
+    plan.program_tasks = rows(
+        tx,
+        "SELECT id FROM program_tasks
+         WHERE session_id = ?1
+            OR task_id IN (SELECT value FROM json_each(?2))
+            OR requested_by_agent_id IN (SELECT value FROM json_each(?3))
+            OR operation_id IN (SELECT value FROM json_each(?4))
+            OR integration_id IN (SELECT value FROM json_each(?5))
+            OR workspace_id IN (SELECT value FROM json_each(?6))
+            OR process_id IN (SELECT value FROM json_each(?7))",
+        &[&plan.session, &t, &a, &o, &x, &w, &p],
+    )?;
+    let pt = json(&plan.program_tasks);
     plan.approvals = rows(
         tx,
         "SELECT id FROM approval_requests
@@ -782,8 +796,9 @@ fn plan(tx: &Connection, session_id: SessionId) -> StoreResult<Plan> {
              WHERE from_agent_id IN (SELECT value FROM json_each(?1))
                 OR to_agent_id IN (SELECT value FROM json_each(?1))
                 OR task_id IN (SELECT value FROM json_each(?2))
-                OR remote_task_id IN (SELECT value FROM json_each(?3))",
-            &[&a, &t, &rt],
+                OR remote_task_id IN (SELECT value FROM json_each(?3))
+                OR program_task_id IN (SELECT value FROM json_each(?4))",
+            &[&a, &t, &rt, &pt],
         )?,
         "SELECT id FROM agent_messages WHERE in_reply_to IN (SELECT value FROM json_each(?1))",
     )?;
@@ -792,8 +807,9 @@ fn plan(tx: &Connection, session_id: SessionId) -> StoreResult<Plan> {
         "SELECT id FROM agent_results
          WHERE agent_id IN (SELECT value FROM json_each(?1))
             OR task_id IN (SELECT value FROM json_each(?2))
-            OR remote_task_id IN (SELECT value FROM json_each(?3))",
-        &[&a, &t, &rt],
+            OR remote_task_id IN (SELECT value FROM json_each(?3))
+            OR program_task_id IN (SELECT value FROM json_each(?4))",
+        &[&a, &t, &rt, &pt],
     )?;
     plan.manifests = strings(
         tx,
@@ -866,7 +882,7 @@ fn plan(tx: &Connection, session_id: SessionId) -> StoreResult<Plan> {
 }
 
 /// What left the host for good: the tasks it sent remote agents that may
-/// have taken them, and the telemetry deliveries that read past its first
+/// have taken them, those it gave programs that started, and the telemetry deliveries that read past its first
 /// event. Counted before anything goes.
 fn beyond_recall(tx: &Connection, plan: &Plan, out: &mut BeyondRecall) -> StoreResult<()> {
     let sent: i64 = tx.query_row(
@@ -876,6 +892,13 @@ fn beyond_recall(tx: &Connection, plan: &Plan, out: &mut BeyondRecall) -> StoreR
         |row| row.get(0),
     )?;
     out.remote_tasks_sent = count(sent)?;
+    let started: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM program_tasks
+         WHERE id IN (SELECT value FROM json_each(?1)) AND started_at IS NOT NULL",
+        [json(&plan.program_tasks)],
+        |row| row.get(0),
+    )?;
+    out.program_tasks_started = count(started)?;
     if let Some(first) = plan.events.first() {
         // A projection's watermark is the only consumer of the ledger
         // outside the host's own readers: a telemetry exporter's delivery.
@@ -1253,6 +1276,12 @@ fn remove_records(tx: &Connection, plan: &Plan, removed: &mut DeletedRecords) ->
     removed.remote_tasks = delete(
         "DELETE FROM remote_tasks WHERE id IN (SELECT value FROM json_each(?1))",
         &plan.remote_tasks,
+    )?;
+    // Programs' tasks, after the results that name them and before the views
+    // and processes they name.
+    removed.program_tasks = delete(
+        "DELETE FROM program_tasks WHERE id IN (SELECT value FROM json_each(?1))",
+        &plan.program_tasks,
     )?;
     // Extensions recorded for the session alone, and what its agents
     // selected and activated.
