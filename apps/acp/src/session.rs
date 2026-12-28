@@ -597,6 +597,27 @@ impl Session {
         named.map(|(id, (name, _))| (*id, name.clone())).collect()
     }
 
+    /// What each of them is at, by the last that was said of it.
+    pub(crate) fn programs_at(&self) -> String {
+        let mut at: Vec<String> = self
+            .programs
+            .iter()
+            .map(|(id, (name, lines))| {
+                let label = oath_protocol::program_words::label(name, id);
+                match lines.back() {
+                    Some(last) => format!("- {last}"),
+                    None => format!("- {label} has a task"),
+                }
+            })
+            .collect();
+        at.sort_unstable();
+        if at.is_empty() {
+            "No agent program of this session is at work or paused.".to_owned()
+        } else {
+            at.join("\n")
+        }
+    }
+
     /// What an agent program did, shown in a tool call of its own under its
     /// name, begun with the first of it this client is shown.
     fn program(&mut self, frame: &EventFrame, show: bool) -> Vec<Effect> {
@@ -630,7 +651,8 @@ impl Session {
                 })));
             }
         }
-        let said = oath_protocol::program_words::words(frame, "/tell");
+        let said =
+            oath_protocol::program_words::words(frame, oath_protocol::program_words::Typed::EDITOR);
         let Some((_, lines)) = self.programs.get_mut(&task) else {
             return effects;
         };

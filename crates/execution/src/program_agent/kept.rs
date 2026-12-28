@@ -144,7 +144,7 @@ impl KeptConversation {
                 && name.to_str().is_some_and(|n| conversations(n, ending));
             if !plain {
                 if meta.is_dir() {
-                    std::fs::remove_dir_all(entry.path())?;
+                    crate::isolation::remove_whole(&entry.path())?;
                 } else {
                     std::fs::remove_file(entry.path())?;
                 }
@@ -192,7 +192,7 @@ impl KeptConversation {
                     total = total.saturating_add(meta.len());
                     files += 1;
                 } else if meta.is_dir() {
-                    std::fs::remove_dir_all(&path)?;
+                    crate::isolation::remove_whole(&path)?;
                 } else {
                     std::fs::remove_file(&path)?;
                 }
@@ -223,10 +223,7 @@ impl KeptConversation {
     ///
     /// Returns the I/O error that stopped it. One already gone is removed.
     pub fn remove(self) -> io::Result<()> {
-        match std::fs::remove_dir_all(&self.folder) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        crate::isolation::remove_whole(&self.folder)
     }
 }
 
@@ -241,7 +238,7 @@ pub const MAX_MADE_BYTES: u64 = 16 * 1024 * 1024;
 /// writable where it looks for it, new for each run and removed when it is let
 /// go: what is worth keeping is read out of it, once the run has ended.
 #[derive(Debug)]
-pub struct MadeFolder(tempfile::TempDir);
+pub struct MadeFolder(super::OwnFolder);
 
 impl MadeFolder {
     /// A new one below `within`, a folder of the host's own.
@@ -250,11 +247,7 @@ impl MadeFolder {
     ///
     /// Returns the I/O error that stopped it being made.
     pub fn new(within: &Path) -> io::Result<Self> {
-        tempfile::Builder::new()
-            .prefix("made-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(within)
-            .map(Self)
+        super::OwnFolder::new(Some(within), "made-").map(Self)
     }
 
     /// The mount that shows it to a run of `known`, writable.

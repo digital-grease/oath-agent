@@ -132,6 +132,22 @@ pub const POINTS: &[(&str, &str)] = &[
         "delivery.sent",
         "a telemetry batch accepted by its destination, the watermark not moved",
     ),
+    (
+        "programs.admitting",
+        "a copy of the project made for an agent program's task, the task not yet recorded",
+    ),
+    (
+        "programs.admitted",
+        "an agent program's task recorded, its program not yet set to work",
+    ),
+    (
+        "programs.told",
+        "words for an agent program recorded, the program not yet given them",
+    ),
+    (
+        "programs.ending",
+        "an agent program's task over, its end and its change set not recorded",
+    ),
     ("messages.sending", "a message not yet committed"),
     (
         "messages.sent",

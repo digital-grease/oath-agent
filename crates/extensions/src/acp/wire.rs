@@ -4,8 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use oath_core::program_agent::ProgramStepKind;
+use oath_core::program_agent::{ProgramCost, ProgramStepKind};
 use serde_json::Value;
+
+use super::client::{Setting, settings};
 
 /// Tokens a program says one turn used so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -66,8 +68,11 @@ pub enum Update {
     Step(StepUpdate),
     /// Its plan, whole: each entry and how far it is.
     Plan(Vec<(String, String)>),
-    /// The tokens its turn has used so far, where it says.
-    Usage(TurnUsage),
+    /// What it says it used: the tokens of its turn so far, and what its
+    /// conversation has cost in all, each where it says.
+    Usage(Option<TurnUsage>, Option<ProgramCost>),
+    /// The settings of its conversation as they now are, whole.
+    Settings(Vec<Setting>),
 }
 
 /// The most steps kept of one turn while they are open. **Provisional**: a
@@ -121,7 +126,7 @@ fn step_kind(word: &str) -> ProgramStepKind {
 
 impl StepUpdate {
     /// Read from a tool call, as an update or a permission's request has it.
-    pub(super) fn read(call: &Value) -> Option<Self> {
+    pub fn read(call: &Value) -> Option<Self> {
         let text = |name: &str| call.get(name).and_then(Value::as_str);
         Some(Self {
             id: text("toolCallId")?.to_owned(),
@@ -167,18 +172,32 @@ impl Update {
                     .take(MAX_PLAN)
                     .collect(),
             )),
-            // The protocol's own count is of the context's window. What a turn
-            // used is a program's own to say, in its `_meta`.
-            "usage_update" => update
-                .get("_meta")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|meta| meta.values())
-                .find_map(|vendor| TurnUsage::read(vendor.get("turnUsage")?))
-                .map(Self::Usage),
+            // The protocol's own counts are of the context's window and of what
+            // the conversation cost. What a turn used is a program's own to say,
+            // in its `_meta`.
+            "usage_update" => {
+                let turn = update
+                    .get("_meta")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(|meta| meta.values())
+                    .find_map(|vendor| TurnUsage::read(vendor.get("turnUsage")?));
+                let cost = update.get("cost").and_then(cost);
+                (turn.is_some() || cost.is_some()).then_some(Self::Usage(turn, cost))
+            }
+            "config_option_update" => Some(Self::Settings(settings(update))),
             _ => None,
         }
     }
+}
+
+/// An amount of money as the protocol says one.
+fn cost(said: &Value) -> Option<ProgramCost> {
+    let amount = said.get("amount")?.as_f64()?;
+    let currency = said.get("currency")?.as_str()?;
+    (amount.is_finite() && amount >= 0.0)
+        .then(|| format!("{amount:.6} {currency}").parse().ok())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -205,11 +224,31 @@ mod tests {
                 json!({"sessionUpdate": "usage_update", "used": 11006, "size": 1_048_576, "_meta":
                     {"antigravity": {"turnUsage": {"inputTokens": 13172, "outputTokens": 121,
                                                    "cachedReadTokens": 8614}}}}),
-                Some(Update::Usage(TurnUsage {
-                    input: 13172,
-                    cached: 8614,
-                    output: 121,
-                })),
+                Some(Update::Usage(
+                    Some(TurnUsage {
+                        input: 13172,
+                        cached: 8614,
+                        output: 121,
+                    }),
+                    None,
+                )),
+            ),
+            (
+                json!({"sessionUpdate": "usage_update", "used": 5, "size": 9,
+                       "cost": {"amount": 0.045, "currency": "USD"}}),
+                Some(Update::Usage(None, Some("0.045 USD".parse().unwrap()))),
+            ),
+            (
+                json!({"sessionUpdate": "config_option_update", "configOptions": [
+                    {"id": "m", "category": "model", "currentValue": "b", "options": [
+                        {"group": "one", "name": "One", "options": [
+                            {"value": "a", "name": "A"}, {"value": "b", "name": "B"}]}]}]}),
+                Some(Update::Settings(vec![Setting {
+                    id: "m".into(),
+                    category: "model".into(),
+                    current: "b".into(),
+                    options: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+                }])),
             ),
             (
                 json!({"sessionUpdate": "usage_update", "used": 5, "size": 9}),

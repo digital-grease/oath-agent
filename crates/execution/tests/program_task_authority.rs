@@ -173,11 +173,14 @@ fn given_to(
         pay_past_plan: false,
         past_plan_tokens: None,
         plan_share: None,
+        task_tokens: None,
+        task_cost: None,
         own_rules: false,
         sign_in: None,
         env: std::collections::BTreeMap::new(),
         conversations: None,
         own_files: Vec::new(),
+        project_files: Vec::new(),
         description: None,
         data,
     };
@@ -242,6 +245,7 @@ fn given_to(
         StreamRef::task(task.id),
         DomainEvent::ProgramTaskCreated(ProgramTaskCreated {
             program_task: program_task.clone(),
+            not_run: Vec::new(),
         }),
         vec![
             StateMutation::InsertTask(Box::new(task)),

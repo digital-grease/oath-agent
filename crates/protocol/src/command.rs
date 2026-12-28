@@ -1190,6 +1190,9 @@ pub struct ProgramGoingOn {
     /// How many more tokens past its plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more_past_plan_tokens: Option<u64>,
+    /// How much more it may cost, an amount and its currency, `1.00 USD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_cost: Option<String>,
     /// Another model, by its own name for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -1975,6 +1978,14 @@ pub struct ProgramAgentEntry {
     /// The files of its person's home it is shown, each by its path below it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_files: Vec<String>,
+    /// The files and folders of a project its person names as the program's
+    /// own, hidden from it in one they do not trust.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_files: Vec<String>,
+    /// What it said it cannot do that a program may, each in words for its
+    /// person; empty before it was ever asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lacks: Vec<String>,
     /// Every host its sandbox may reach, `host:port`.
     pub reaches: Vec<String>,
     /// How many of its tasks may run at once.
@@ -1990,6 +2001,12 @@ pub struct ProgramAgentEntry {
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_share: Option<u32>,
+    /// The most tokens one task may use; no limit when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_tokens: Option<u64>,
+    /// The most one task may cost, an amount and its currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_cost: Option<String>,
     /// How many days an ended task's files and conversation are kept to be gone
     /// on from.
     pub keep_days: u32,

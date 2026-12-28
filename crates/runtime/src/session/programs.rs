@@ -12,6 +12,7 @@ use oath_core::program_agent::{ProgramGoesOn, ProgramLimits, ProgramTask, Progra
 use oath_core::workspace::Workspace;
 use oath_execution::program_agent::known;
 use oath_execution::program_agent::sign_in::ProgramSignInRecord;
+use oath_execution::program_agent::task::{Hidden, own_skills};
 use oath_execution::sandbox::shared::Shared;
 use oath_execution::{
     Authorization, CapabilityContext, CapabilityError, DispatchMark, WorkspaceRoot,
@@ -370,13 +371,30 @@ impl InProcessSessionRuntime {
         }
         let name = &asked.target.agent.name;
         let minutes = given.limits.wall_time_ms.div_ceil(60_000);
+        // A hook may be the project's own safeguard, so its absence is said.
+        let not_run = match given.workspace_id {
+            Some(view) => oath_store::repository::workspace::get(&self.db.reader()?, view)?
+                .map(|view| records.not_run(&asked.target.agent.config, &view))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let not_run = if not_run.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " This project sets {} for {name}, which this host starts none of, since it \
+                 would run beside the program's sign-in: where one of them is a check, have it \
+                 run another way.",
+                not_run.join(", ")
+            )
+        };
         Ok(ToolResult {
             observation: format!(
                 "{name} was given task {} as {}, and works on it beside you for at most \
                  {minutes} minute(s), less what it waits for answers. Go on with your own work, or \
                  wait for it with agents.join; it may ask you something, which ends the wait. \
                  What it reports is its assertion, which this host has not verified; what it \
-                 changed, this host reads itself.",
+                 changed, this host reads itself.{not_run}",
                 given.id,
                 word(&given.role),
             ),
@@ -488,6 +506,14 @@ impl InProcessSessionRuntime {
         for folder in [&own, &place, &host.runtime] {
             private_folder(folder).map_err(of_the_host)?;
         }
+        let classified = self.roots.directories().classified(identity.workspace_id);
+        let secrets = classified.secrets().rules();
+        let root = self.roots.get(identity.workspace_id)?;
+        let trusted = crate::instructions::trusted(
+            &self.db,
+            self.clock.as_ref(),
+            &root.root.path().to_string_lossy(),
+        )?;
         let shared = Shared::make(
             self.supervisor
                 .backend()
@@ -496,7 +522,20 @@ impl InProcessSessionRuntime {
             place.join("tmp"),
         )
         .await
-        .map_err(of_the_host)?;
+        .map_err(of_the_host)?
+        // What its own sandbox hides of the project, no command takes away.
+        .holding(Hidden::from(&agent.config, trusted).names())
+        .showing(
+            own_skills(
+                &agent.config,
+                host.home.as_deref(),
+                &secrets,
+                &place.join("own"),
+            )
+            .map_err(of_the_host)?
+            .into_iter()
+            .collect(),
+        );
         let hearing = Hearing::new(&records, given);
         let calls = self.program_calls(ProgramAtWork {
             delegated_in: self.last_turn_of(given)?,
@@ -508,14 +547,6 @@ impl InProcessSessionRuntime {
             heard: Arc::new(hearing.ear.clone()),
             task: given.clone(),
         })?;
-        let classified = self.roots.directories().classified(identity.workspace_id);
-        let secrets = classified.secrets().rules();
-        let root = self.roots.get(identity.workspace_id)?;
-        let trusted = crate::instructions::trusted(
-            &self.db,
-            self.clock.as_ref(),
-            &root.root.path().to_string_lossy(),
-        )?;
         let skills = match root
             .extensions
             .as_ref()
@@ -534,10 +565,15 @@ impl InProcessSessionRuntime {
                 &records,
                 given,
                 &agent.config,
-                &folder,
-                &secrets,
-                if finds_skills { &[] } else { &skills },
-                oath_core::extension::keeps_private(extension.source, agent.config.data),
+                &Beside {
+                    view: &folder,
+                    secrets: &secrets,
+                    skills: if finds_skills { &[] } else { &skills },
+                    keeps_private: oath_core::extension::keeps_private(
+                        extension.source,
+                        agent.config.data,
+                    ),
+                },
             )?)
         };
         let context = CapabilityContext {
@@ -592,6 +628,14 @@ impl InProcessSessionRuntime {
             given: given.clone(),
         };
         self.programs.start(worker);
+        // Paused as this was made ready, the session told only the workers it
+        // had then.
+        if self.session_status(given.session_id)? == oath_core::session::SessionStatus::Paused {
+            self.programs.tell(
+                given.id,
+                Told::Pause(oath_core::program_agent::ProgramPauseReason::SessionPaused),
+            );
+        }
         Ok(())
     }
 
@@ -696,12 +740,38 @@ impl InProcessSessionRuntime {
         let asked = match (request.kind, request.in_reply_to) {
             (MessageType::Answer, question) => {
                 let thread = agent_message::with_program_task(&self.db.reader()?, id)?;
+                // What its person answered in words of their own is answered,
+                // though no message says it is the answer.
+                let by_its_person: Vec<AgentMessageId> = self
+                    .program_records()
+                    .and_then(|records| records.settled_questions(&given))
+                    .map_err(as_capability_error)?
+                    .into_iter()
+                    .filter_map(|(question, answered)| answered.then_some(question))
+                    .filter(|question| !thread.iter().any(|a| a.in_reply_to == Some(*question)))
+                    .collect();
+                let theirs = match question {
+                    Some(question) => by_its_person.contains(&question),
+                    // The answer to the last thing it asked, which has one.
+                    None => thread
+                        .iter()
+                        .rev()
+                        .find(|m| m.from_agent_id.is_none() && m.r#type == MessageType::Question)
+                        .is_some_and(|last| by_its_person.contains(&last.id)),
+                };
+                if theirs {
+                    return Err(cannot(format!(
+                        "its person has answered that question of task {id}, and it went on; to \
+                         tell it something else, send it as another kind of message"
+                    )));
+                }
                 let open: Vec<&AgentMessage> = thread
                     .iter()
                     .filter(|m| {
                         m.from_agent_id.is_none()
                             && m.r#type == MessageType::Question
                             && !thread.iter().any(|a| a.in_reply_to == Some(m.id))
+                            && !by_its_person.contains(&m.id)
                     })
                     .collect();
                 let named = match (question, open.as_slice()) {
@@ -900,11 +970,15 @@ impl InProcessSessionRuntime {
                     "task {id} is at work; its model is changed only while it is paused"
                 ));
             }
+            // Theirs to go past for one task, and nobody else's: a model pinned
+            // is pinned with how hard it thinks, which its name may say.
             if let Some(pinned) = &config.model
-                && with.model.as_ref() != Some(pinned)
+                && !beyond
+                && (with.effort.is_some() || with.model.as_ref() != Some(pinned))
             {
                 return refused(format!(
-                    "its person's configuration pins {}'s model to {pinned}",
+                    "its person's configuration pins {}'s model to {pinned}, and its effort with \
+                     it",
                     program.agent.name
                 ));
             }
@@ -930,7 +1004,8 @@ impl InProcessSessionRuntime {
         }
         let more = with.more_tokens.is_some()
             || with.more_plan_percent.is_some()
-            || with.more_past_plan_tokens.is_some();
+            || with.more_past_plan_tokens.is_some()
+            || with.more_cost.is_some();
         let pause = given.pause;
         match pause.map(|pause| pause.reason) {
             None if given.is_running() && with.more_time_ms.is_none() && !more => {
@@ -996,11 +1071,39 @@ impl InProcessSessionRuntime {
         let records = self.program_records()?;
         let later = extended.goes_on == Some(ProgramGoesOn::WhenItReturns);
         records.extended(given, extended, caused_by)?;
-        let now = records.task(given.id)?;
-        if self.programs.tell(given.id, Told::Extended) {
-            self.programs.tell(given.id, Told::Words);
-        } else {
-            self.take_up(&now).await?;
+        // Heard by the worker it has; or, where that one is letting it go, by
+        // the next, once that is done.
+        let host = self.clone();
+        let id = given.id;
+        let heard = tokio::spawn(async move {
+            loop {
+                let now = records.task(id)?;
+                if now.ended_at.is_some() {
+                    return Ok(Some(Reached::Ended));
+                }
+                let Some(mut over) = host.programs.over(id) else {
+                    host.take_up(&now).await?;
+                    return Ok(None);
+                };
+                let (heard, hears) = tokio::sync::oneshot::channel();
+                if host.programs.tell(id, Told::Extended(heard)) && hears.await.is_ok() {
+                    host.programs.tell(id, Told::Words);
+                    return Ok(None);
+                }
+                let _ = over.wait_for(|over| *over).await;
+            }
+        });
+        match tokio::time::timeout(DELIVERY, heard).await {
+            Ok(Ok(Ok(Some(ended)))) => return Ok(ended),
+            Ok(Ok(Ok(None))) => {}
+            Ok(Ok(Err(error))) => return Err(error),
+            Ok(Err(error)) => {
+                return Err(RuntimeError::Refused(format!(
+                    "it could not be told: {error}"
+                )));
+            }
+            // Still at it, by itself.
+            Err(_) => return Ok(Reached::Later),
         }
         Ok(if later {
             Reached::Later
@@ -1242,18 +1345,20 @@ impl InProcessSessionRuntime {
 
     /// What the program at work on `given` is told first: its contract, and
     /// what is shown with it.
-    #[allow(clippy::too_many_arguments)]
     fn briefed(
         &self,
         records: &Programs,
         given: &ProgramTask,
         config: &oath_core::program_agent::ProgramAgentConfig,
-        view: &std::path::Path,
-        secrets: &oath_execution::secret_paths::SecretRules,
-        skills: &[crate::extensions::ActiveSkill],
-        keeps_private: bool,
+        beside: &Beside<'_>,
     ) -> RuntimeResult<Vec<Block>> {
         use oath_store::artifact::ArtifactCatalog as _;
+        let Beside {
+            view,
+            secrets,
+            skills,
+            keeps_private,
+        } = *beside;
         let task = records.contract(given)?;
         let words: Vec<(String, String)> = skills
             .iter()
@@ -1624,7 +1729,13 @@ impl InProcessSessionRuntime {
             stopped += 1;
             let caused_by = cause.id()?;
             let used = ProgramReport::default();
-            if let Some(report) = records.last_report(&task)? {
+            // One whose changes cannot be handed back was told to put them
+            // right, so its report is not its result.
+            let unmade = matches!(
+                records.changes(&task),
+                Err(oath_execution::isolation::WorkspaceError::Unpublishable { .. })
+            );
+            if let Some(report) = records.last_report(&task)?.filter(|_| !unmade) {
                 records.end(
                     &task,
                     Ending {
@@ -1642,7 +1753,9 @@ impl InProcessSessionRuntime {
                     goes_on: None,
                 };
                 let worked = match alive {
-                    Some(alive) => crate::program_time::worked_until(&self.db, &task, alive)?,
+                    Some(alive) => {
+                        crate::program_time::worked_until(&self.db, &self.events, &task, alive)?
+                    }
                     None => task.worked_ms,
                 };
                 records.paused(&task, pause, worked, &used, caused_by)?;
@@ -1691,9 +1804,39 @@ impl InProcessSessionRuntime {
         }
         for task in program_repo::unended(&self.db.reader()?)? {
             if task.pause.is_some_and(goes_on_later)
+                && !self.programs.has(task.id)
                 && self.session_status(task.session_id)?
                     == oath_core::session::SessionStatus::Active
             {
+                self.take_up(&task).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The session goes on after a pause, and its programs with it, whether or
+    /// not a turn waits for them: each that was stopped with it, or was given its
+    /// task as it stopped and never began, and each that waits for its plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub(super) async fn resume_programs(
+        &self,
+        session_id: oath_core::ids::SessionId,
+    ) -> RuntimeResult<()> {
+        use oath_core::program_agent::ProgramPauseReason as Reason;
+        if !self.runs_programs() {
+            return Ok(());
+        }
+        for task in program_repo::for_session(&self.db.reader()?, session_id)? {
+            let due = task.ended_at.is_none()
+                && !self.programs.has(task.id)
+                && match task.pause {
+                    Some(pause) => pause.reason == Reason::SessionPaused || goes_on_later(pause),
+                    None => task.started_at.is_none(),
+                };
+            if due {
                 self.take_up(&task).await?;
             }
         }
@@ -1726,7 +1869,7 @@ impl InProcessSessionRuntime {
         for first in kept {
             // What a deleted session's left, or a restored store never had.
             let Some(mut task) = program_repo::get(&reader, first)? else {
-                let _ = std::fs::remove_dir_all(folder.join(first.to_string()));
+                let _ = oath_execution::isolation::remove_whole(&folder.join(first.to_string()));
                 continue;
             };
             while let Some(next) = program_repo::continued_by(&reader, task.id)? {
@@ -1848,15 +1991,19 @@ impl InProcessSessionRuntime {
         Ok(())
     }
 
-    /// End each of the session's programs at work here.
+    /// End each of the session's programs its turn goes on waiting for, its turn
+    /// cancelled: at work, or stopped for something that is over by itself. One
+    /// that waits for a decision goes on waiting for it.
     pub(super) async fn stop_programs_at_work(
         &self,
         session_id: oath_core::ids::SessionId,
         why: &str,
     ) -> RuntimeResult<()> {
         for task in program_repo::for_session(&self.db.reader()?, session_id)? {
-            if task.ended_at.is_none() && task.pause.is_none() {
-                self.end_program(&task, why).await?;
+            if crate::agents::is_waited_for(&task)
+                && let Err(error) = self.end_program(&task, why).await
+            {
+                tracing::warn!(%error, task = %task.id, "a program did not stop with its turn");
             }
         }
         Ok(())
@@ -1870,8 +2017,12 @@ impl InProcessSessionRuntime {
         why: &str,
     ) -> RuntimeResult<()> {
         let given = program_repo::for_session(&self.db.reader()?, session_id)?;
+        // One that will not stop keeps nothing else of the session: what is
+        // left of it is ended when it does, or by the next host's start.
         for task in given.iter().filter(|task| task.ended_at.is_none()) {
-            self.end_program(task, why).await?;
+            if let Err(error) = self.end_program(task, why).await {
+                tracing::warn!(%error, task = %task.id, "a program did not stop with its session");
+            }
         }
         if given.is_empty() || self.workspaces.is_none() {
             return Ok(());
@@ -1890,11 +2041,9 @@ impl InProcessSessionRuntime {
             return Ok(());
         };
         let (first, _) = chain(&self.db, task)?;
-        match std::fs::remove_dir_all(folder.join(first.to_string())) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(%error, task = %task.id, "a program's conversation could not be removed");
-            }
-            _ => {}
+        if let Err(error) = oath_execution::isolation::remove_whole(&folder.join(first.to_string()))
+        {
+            tracing::warn!(%error, task = %task.id, "a program's conversation could not be removed");
         }
         Ok(())
     }
@@ -1967,6 +2116,8 @@ pub struct GoingOn {
     pub more_plan_percent: Option<u32>,
     /// How many more tokens past its plan.
     pub more_past_plan_tokens: Option<u64>,
+    /// How much more it may cost, by its own count of money.
+    pub more_cost: Option<oath_core::program_agent::ProgramCost>,
     /// Another model, by the program's name for it.
     pub model: Option<String>,
     /// Another effort.
@@ -2000,9 +2151,6 @@ impl GoingOn {
             };
             limits.wall_time_ms = now.wall_time_ms.saturating_add(more);
         }
-        if let (Some(tokens), Some(more)) = (now.tokens, self.more_tokens) {
-            limits.tokens = Some(tokens.saturating_add(more));
-        }
         let add = |held: Option<u64>, more: Option<u64>, most: Option<u64>, what: &str| {
             let (Some(held), Some(more)) = (held, more) else {
                 return Ok(held);
@@ -2016,6 +2164,23 @@ impl GoingOn {
                 _ => Ok(Some(sum)),
             }
         };
+        limits.tokens = add(now.tokens, self.more_tokens, most.tokens, "tokens")?;
+        if let (Some(held), Some(more)) = (now.cost, self.more_cost) {
+            if more.currency != held.currency {
+                return Err(cannot(format!("its cost is limited in {}", held.currency)));
+            }
+            let sum = oath_core::program_agent::ProgramCost {
+                micros: held.micros.saturating_add(more.micros),
+                ..held
+            };
+            if let Some(most) = most.cost.filter(|most| sum.micros > most.micros && !beyond) {
+                return Err(cannot(format!(
+                    "its person's configuration lets one task cost {most}, and this one may cost \
+                     {held} already: only they can let it cost more"
+                )));
+            }
+            limits.cost = Some(sum);
+        }
         limits.plan_percent = add(
             now.plan_percent.map(u64::from),
             self.more_plan_percent.map(u64::from),
@@ -2116,7 +2281,7 @@ const CONVERSATION: &str = "talk";
 /// read where it is.
 const MAX_SHOWN_BYTES: u64 = 16 * 1024 * 1024;
 
-fn offers_file(folder: &std::path::Path, name: &str) -> PathBuf {
+pub(crate) fn offers_file(folder: &std::path::Path, name: &str) -> PathBuf {
     folder.join(format!("{name}.offers.json"))
 }
 
@@ -2159,12 +2324,24 @@ fn chain(
 /// and words as a file where `words` says to show them.
 fn shown(uri: &str, content: &[u8], words: bool) -> Option<Block> {
     if let Some(media_type) = oath_core::image::sniff(content) {
-        return Some(Block::image(media_type, content));
+        return Some(Block::image(uri, media_type, content));
     }
     if content.starts_with(b"%PDF-") {
         return Some(Block::file(uri, "application/pdf", content));
     }
     (words && std::str::from_utf8(content).is_ok()).then(|| Block::file(uri, "text/plain", content))
+}
+
+/// What a program's first words are put together from, beside its contract.
+struct Beside<'a> {
+    /// The view it works in.
+    view: &'a std::path::Path,
+    /// What looks like it holds a secret, and is not shown.
+    secrets: &'a oath_execution::secret_paths::SecretRules,
+    /// The skills it is told in words: none for one that finds them itself.
+    skills: &'a [crate::extensions::ActiveSkill],
+    /// Whether what is classed to stay here may be shown to it.
+    keeps_private: bool,
 }
 
 /// The files of `skills`, each below a folder a known program finds skills in:

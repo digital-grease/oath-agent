@@ -55,6 +55,8 @@
 //! pay_past_plan = false               # may it go on past its plan's quota
 //! # past_plan_tokens = 500000         # the most tokens one task may then use
 //! # plan_share = 25                   # the most of a quota window, in percent
+//! # task_tokens = 2000000             # the most tokens one task may use
+//! # task_cost = "5.00 USD"            # the most one may cost, by its own count
 //! own_rules = true                    # its person's own rules and skills
 //! description = "Small, well-tested fixes"
 //! data = "private"                    # what it returns taints the task
@@ -64,6 +66,7 @@
 //! command = ["/opt/worker/run", "--print"]
 //! directory = "/opt/worker"           # its own files, shown to it read-only
 //! network = ["vendor.example:443"]    # every host it may reach
+//! project_files = [".worker"]         # what in a project tells it what to do
 //! task_input = "stdin"                # "stdin" | "argument", for "command"
 //! ```
 //!
@@ -137,8 +140,11 @@ pub const KNOWN: &[&str] = &[
     "pay_past_plan",
     "past_plan_tokens",
     "plan_share",
+    "task_tokens",
+    "task_cost",
     "own_rules",
     "own_files",
+    "project_files",
     "conversations",
     "sign_in",
     "task_input",
@@ -163,8 +169,11 @@ pub const PROGRAM_KEYS: &[&str] = &[
     "pay_past_plan",
     "past_plan_tokens",
     "plan_share",
+    "task_tokens",
+    "task_cost",
     "own_rules",
     "own_files",
+    "project_files",
     "conversations",
     "sign_in",
     "env",
@@ -183,8 +192,11 @@ const PROGRAM_ONLY: &[&str] = &[
     "pay_past_plan",
     "past_plan_tokens",
     "plan_share",
+    "task_tokens",
+    "task_cost",
     "own_rules",
     "own_files",
+    "project_files",
     "conversations",
     "sign_in",
     "task_input",
@@ -459,6 +471,11 @@ fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
         pay_past_plan: boolean("pay_past_plan")?.unwrap_or(false),
         past_plan_tokens: optional("past_plan_tokens")?.map(u64::from),
         plan_share: optional("plan_share")?,
+        task_tokens: optional("task_tokens")?.map(u64::from),
+        task_cost: string("task_cost")?
+            .map(|cost| cost.parse())
+            .transpose()
+            .map_err(|e: oath_core::error::DomainError| refuse(e.to_string()))?,
         // Never shown by being left out: they are the person's own words,
         // and what a program is shown it may send to its vendor.
         own_rules: boolean("own_rules")?.unwrap_or(false),
@@ -484,6 +501,7 @@ fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
             .env,
         conversations: string("conversations")?,
         own_files: strings("own_files")?,
+        project_files: strings("project_files")?,
         description: string("description")?
             .map(|d| cut(d.trim(), MAX_DESCRIPTION_CHARS))
             .filter(|d| !d.is_empty()),

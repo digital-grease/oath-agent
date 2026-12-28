@@ -17,6 +17,13 @@ pub const MAX_FIELDS: usize = 16;
 /// The most choices read of one field. **Provisional**.
 pub const MAX_CHOICES: usize = 64;
 
+/// The longest address of a page put to a person. **Provisional**: a sign-in's
+/// is a few hundred bytes.
+pub const MAX_ADDRESS: usize = 4096;
+
+/// The one field of a question whether a page was opened.
+const OPENED: &str = "opened";
+
 /// One choice of a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -106,6 +113,50 @@ impl Question {
             message: message.trim().to_owned(),
             fields,
         }
+    }
+
+    /// That its person open the page `url` as it works: put as a question of yes
+    /// or no, since only a person opens one, having read where it leads. `None`
+    /// for an address that is no page's.
+    #[must_use]
+    pub fn page(message: &str, url: &str) -> Option<Self> {
+        let is_a_page = ["https://", "http://"].iter().any(|web| {
+            url.get(..web.len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(web))
+        });
+        if !is_a_page
+            || url.len() > MAX_ADDRESS
+            || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let message = message.trim();
+        let said = if message.is_empty() {
+            String::new()
+        } else {
+            format!("What it says of it: {message}\n")
+        };
+        Some(Self {
+            message: String::new(),
+            fields: vec![Field {
+                key: OPENED.to_owned(),
+                title: format!(
+                    "It asks that its person open a page in their browser: {url}\n{said}Only a \
+                     person can: ask yours, showing them the whole address, and say that signing \
+                     in there, or allowing something, may give it to this program. Has it been \
+                     opened?"
+                ),
+                kind: FieldKind::YesNo,
+                other: None,
+            }],
+        })
+    }
+
+    /// Whether `filled`, the answer to a question [`Question::page`] put, says
+    /// that it was opened.
+    #[must_use]
+    pub fn opened(filled: &Value) -> bool {
+        filled.get(OPENED).and_then(Value::as_bool) == Some(true)
     }
 
     /// The question in words, with what each part of it takes: what an agent or

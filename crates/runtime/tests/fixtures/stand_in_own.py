@@ -85,6 +85,19 @@ def asks_for(page):
             return message["result"]["action"] == "accept"
 
 
+model = "swift"
+
+
+def settings():
+    """Its models, in groups, as a program with several vendors' lists them."""
+    groups = {"Ours": ["swift", "deep"], "Theirs": ["other"]}
+    return {"configOptions": [{
+        "id": "m", "category": "model", "name": "Model", "currentValue": model,
+        "options": [{"group": name, "name": name,
+                     "options": [{"value": one, "name": one.title()} for one in models]}
+                    for name, models in groups.items()]}]}
+
+
 by_key = False
 talk = None
 servers = []
@@ -163,12 +176,27 @@ def do(line):
         shown = ask("terminal/output", its)
         ask("terminal/release", its)
         say(f"it ended {ended['exitCode']} and showed {shown['output']!r}")
+    elif word == "look":
+        may = ask("session/request_permission", {
+            "toolCall": {"toolCallId": "l", "title": rest, "kind": "fetch"},
+            "options": [{"optionId": "yes", "kind": "allow_once"},
+                        {"optionId": "no", "kind": "reject_once"}]})
+        say(f"to look: {may['outcome'].get('optionId')}")
+    elif word == "cost":
+        write({"method": "session/update", "params": {"sessionId": talk["id"], "update": {
+            "sessionUpdate": "usage_update", "used": 1, "size": 9,
+            "cost": {"amount": float(rest), "currency": "USD"}}}})
+    elif word == "project":
+        try:
+            say(f"{rest} says: {open('/workspace/' + rest).read()!r}")
+        except OSError as error:
+            say(f"{rest}: {error.strerror}")
     elif word == "key":
         say(f"the key it has: {os.environ.get('OWN_KEY')}")
     elif word == "shown":
         say("shown: " + open(HOME + "/" + rest).read())
     elif word == "heard":
-        say(f"heard {len(talk['heard'])} prompts in {talk['id']}")
+        say(f"heard {len(talk['heard'])} prompts in {talk['id']} as {model}")
     elif word == "report":
         say(tool("report", {"summary": rest}))
     elif word == "wait":
@@ -212,13 +240,17 @@ for line in sys.stdin:
         servers = params["mcpServers"]
         talk = {"id": "own-" + os.urandom(4).hex(), "heard": []}
         keep()
-        result = {"sessionId": talk["id"]}
+        result = {"sessionId": talk["id"], **settings()}
     elif method == "session/load":
         servers = params["mcpServers"]
         try:
             talk = json.load(open(f"{TALKS}/2026/{params['sessionId']}/talk.json"))
+            result = settings()
         except FileNotFoundError:
             error = {"code": -32002, "message": "gone"}
+    elif method == "session/set_config_option":
+        model = params["value"]
+        result = settings()
     elif method == "session/prompt":
         words = "\n".join(part.get("text", "") for part in params["prompt"])
         talk["heard"].append(words)

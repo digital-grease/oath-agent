@@ -23,7 +23,6 @@ use crate::reference::{Ref, SessionRef};
 use crate::{Cli, CliError, RunArgs};
 
 /// What a person speaks to a program with here.
-const TELL: &str = "oath agents tell <its task>";
 
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
@@ -139,6 +138,9 @@ pub(crate) struct GoingOnArgs {
     /// How many more tokens it may use past its plan, which costs you more.
     #[arg(long, value_name = "N")]
     past_plan_tokens: Option<u64>,
+    /// How much more it may cost, for one that says: `1.00 USD`.
+    #[arg(long, value_name = "AMOUNT")]
+    cost: Option<oath_core::program_agent::ProgramCost>,
     /// Another of the program's models, by its name for it.
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
@@ -160,6 +162,7 @@ impl GoingOnArgs {
             more_tokens: self.tokens,
             more_plan_percent: self.plan_percent,
             more_past_plan_tokens: self.past_plan_tokens,
+            more_cost: self.cost.map(|cost| cost.to_string()),
             model: self.model.clone(),
             effort: self.effort.clone(),
             when_plan_returns: self.when_plan_returns,
@@ -322,6 +325,8 @@ fn going_on(with: ProgramGoingOn) -> GoingOn {
         more_tokens: with.more_tokens,
         more_plan_percent: with.more_plan_percent,
         more_past_plan_tokens: with.more_past_plan_tokens,
+        // Written by this command from one it read.
+        more_cost: with.more_cost.and_then(|cost| cost.parse().ok()),
         model: with.model,
         effort: with.effort,
         when_plan_returns: with.when_plan_returns,
@@ -371,7 +376,7 @@ fn list(cli: &Cli, remote: &Option<Endpoint>, session: Option<SessionId>) -> Res
 
 pub(crate) fn print_task(task: &ProgramTaskSummary) {
     println!("program   {}", task.program_task_id);
-    for line in program_words::lines(task, TELL) {
+    for line in program_words::lines(task, program_words::Typed::TERMINAL) {
         println!("  {line}");
     }
 }

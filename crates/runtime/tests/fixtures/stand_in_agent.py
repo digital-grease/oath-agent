@@ -117,6 +117,7 @@ class Turn(threading.Thread):
         self.asked_as = asked_as
         self.before = before
         self.over = None
+        self.late = False
 
     def look(self):
         if self.over:
@@ -184,6 +185,16 @@ class Turn(threading.Thread):
             open(path, "w").write(text + "\n")
         elif word == "read":
             say(open("/workspace/" + rest).read())
+        elif word == "list":
+            say("\nlisted: " + " ".join(sorted(os.listdir("/workspace/" + rest))) + "\n")
+        elif word == "page":
+            answer = self.ask("elicitation/create", {
+                "sessionId": talk.name, "mode": "url", "elicitationId": "p", "url": rest,
+                "message": "Join the board"})
+            say(f"the page: {answer['action']}")
+        elif word == "late":
+            self.late = True
+            self.wait(lambda: False)
         elif word == "run":
             say(self.tool("run", {"command": rest}))
         elif word == "reach":
@@ -258,7 +269,17 @@ class Turn(threading.Thread):
         except Stopped:
             reason = self.over
         talk.save()
-        write({"id": self.asked_as, "result": {"stopReason": reason}})
+        ended = {"id": self.asked_as, "result": {"stopReason": reason}}
+        if self.late:
+            # Answered only once the prompt after it has been.
+            def after():
+                while turn is self or turn.is_alive():
+                    time.sleep(0.02)
+                write(ended)
+
+            threading.Thread(target=after, daemon=True).start()
+        else:
+            write(ended)
 
 
 turn = None

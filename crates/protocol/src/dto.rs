@@ -868,7 +868,7 @@ impl From<oath_core::event::ProgramPlanStatus> for ProgramPlanState {
 
 /// What a program's task may use, as a client is shown it: only its time always
 /// has a limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProgramLimitsSummary {
     /// How long it may work, in milliseconds, less what it waits for answers.
     pub wall_time_ms: u64,
@@ -881,6 +881,9 @@ pub struct ProgramLimitsSummary {
     /// Tokens it may use past its plan, once that has nothing left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_plan_tokens: Option<u64>,
+    /// What it may cost, an amount and its currency, `2.50 USD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
 }
 
 impl From<oath_core::program_agent::ProgramLimits> for ProgramLimitsSummary {
@@ -890,6 +893,7 @@ impl From<oath_core::program_agent::ProgramLimits> for ProgramLimitsSummary {
             tokens: limits.tokens,
             plan_percent: limits.plan_percent,
             past_plan_tokens: limits.past_plan_tokens,
+            cost: limits.cost.map(|cost| cost.to_string()),
         }
     }
 }
@@ -897,7 +901,7 @@ impl From<oath_core::program_agent::ProgramLimits> for ProgramLimitsSummary {
 /// What a program says it used, in its own numbers: nothing this host measured
 /// but the share of the plan, which it read from the program's plan before and
 /// after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProgramUseSummary {
     /// Tokens it read uncached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -915,6 +919,10 @@ pub struct ProgramUseSummary {
     /// Of its tokens, those it used once its plan had nothing left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_plan_tokens: Option<u64>,
+    /// What it says its conversation has cost so far, an amount and its
+    /// currency; for one that says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
 }
 
 impl From<&oath_core::program_agent::ProgramReport> for ProgramUseSummary {
@@ -925,6 +933,7 @@ impl From<&oath_core::program_agent::ProgramReport> for ProgramUseSummary {
             output_tokens: report.output_tokens,
             plan_permille: report.plan_permille,
             past_plan_tokens: report.past_plan_tokens,
+            cost: report.cost.map(|cost| cost.to_string()),
         }
     }
 }
@@ -973,6 +982,9 @@ pub struct ProgramTaskSummary {
     /// The ended task it goes on from, where it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<oath_core::ids::ProgramTaskId>,
+    /// The step it says it is at, for one at work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
     /// How long it has worked, in milliseconds, up to its last stop, or for one
     /// at work, to when this was read.
     pub worked_ms: u64,

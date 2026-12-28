@@ -797,8 +797,10 @@ impl Adapter {
             return self.undo(session_id, command?).await;
         }
         // What the person tells an agent program at work, likewise.
-        if let Some(rest) = crate::undo::told(&text) {
-            return self.tell_program(session_id, rest).await;
+        for name in ["/tell", "/programs"] {
+            if let Some(rest) = crate::undo::after(&text, name) {
+                return self.ask_of_programs(session_id, name, rest).await;
+            }
         }
         // One of the commands offered, an MCP prompt the person invokes
         // with their words after `--`.
@@ -1820,40 +1822,73 @@ impl Adapter {
         })
     }
 
-    /// Tell an agent program at work what the person says after `/tell`: the one
-    /// their first word names, or the only one there is. The prompt ends once
-    /// the host has the words; what comes of them is shown as the program's.
-    async fn tell_program(
+    /// What the person tells an agent program at work with `/tell`, or asks of
+    /// one with `/programs`: the one they name, or the only one there is. The
+    /// prompt ends once the host has it; what comes of it is shown as the
+    /// program's.
+    async fn ask_of_programs(
         self: &Arc<Self>,
         session_id: SessionId,
+        name: &str,
         rest: &str,
     ) -> Result<PromptResponse, RpcError> {
+        use oath_protocol::command::{
+            ProgramTaskCancelParams, ProgramTaskResumeParams, ProgramTaskTellParams,
+        };
+        use oath_protocol::program_words::{OfPrograms, of_programs, spoken_to};
         self.held(session_id)?;
         let client = self.host(None).await?;
         self.refollow(&client, session_id).await?;
         self.usable(session_id)?;
-        let programs = self
+        let (programs, at) = self
             .state()
             .sessions
             .get(&session_id)
-            .map(Session::programs)
+            .map(|session| (session.programs(), session.programs_at()))
             .unwrap_or_default();
-        let (program_task_id, words) =
-            oath_protocol::program_words::spoken_to(&programs, rest, "/tell")
-                .map_err(RpcError::invalid_params)?;
-        match client
-            .call(Request::ProgramTaskTell(
-                oath_protocol::command::ProgramTaskTellParams {
-                    program_task_id,
-                    words,
-                },
-            ))
-            .await
-        {
-            Ok(Response::ProgramTaskTell(_)) => Ok(PromptResponse {
+        let request = if name == "/tell" {
+            let (program_task_id, words) =
+                spoken_to(&programs, rest, name).map_err(RpcError::invalid_params)?;
+            Request::ProgramTaskTell(ProgramTaskTellParams {
+                program_task_id,
+                words,
+            })
+        } else {
+            match of_programs(&programs, rest, name).map_err(RpcError::invalid_params)? {
+                OfPrograms::Resume(program_task_id, with) => {
+                    Request::ProgramTaskResume(ProgramTaskResumeParams {
+                        program_task_id,
+                        with: *with,
+                    })
+                }
+                OfPrograms::Cancel(program_task_id) => {
+                    Request::ProgramTaskCancel(ProgramTaskCancelParams { program_task_id })
+                }
+                OfPrograms::List => {
+                    self.update(
+                        session_id,
+                        SessionUpdate::AgentMessageChunk {
+                            content: ContentBlock::text(at),
+                            message_id: None,
+                        },
+                    )
+                    .await;
+                    return Ok(PromptResponse {
+                        stop_reason: StopReason::EndTurn,
+                    });
+                }
+            }
+        };
+        let method = request.method().as_str();
+        match client.call(request).await {
+            Ok(
+                Response::ProgramTaskTell(_)
+                | Response::ProgramTaskResume(_)
+                | Response::ProgramTaskCancel(_),
+            ) => Ok(PromptResponse {
                 stop_reason: StopReason::EndTurn,
             }),
-            Ok(_) => Err(mismatched("program_task.tell")),
+            Ok(_) => Err(mismatched(method)),
             Err(error) => Err(host_error(error)),
         }
     }

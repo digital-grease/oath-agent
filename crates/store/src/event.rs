@@ -345,6 +345,16 @@ pub enum StateMutation {
         /// What the program said it has used in all, if it said.
         report: Option<oath_core::program_agent::ProgramReport>,
     },
+    /// Record how far a program's task has come. Commits with what it did:
+    /// `program_task.step.ended` or `program_task.said`.
+    ProgramTaskSoFar {
+        /// The program's task.
+        program_task_id: oath_core::ids::ProgramTaskId,
+        /// How long it has worked in all, in milliseconds.
+        worked_ms: u64,
+        /// What the program said it has used in all.
+        report: oath_core::program_agent::ProgramReport,
+    },
     /// Record that a program's task ended. Commits with
     /// `program_task.ended`.
     EndProgramTask {
@@ -2043,6 +2053,11 @@ fn apply_mutation(
             worked_ms,
             report,
         } => program_task::pause(tx, *program_task_id, *pause, *worked_ms, report.as_ref())?,
+        StateMutation::ProgramTaskSoFar {
+            program_task_id,
+            worked_ms,
+            report,
+        } => program_task::so_far(tx, *program_task_id, *worked_ms, report)?,
         StateMutation::EndProgramTask {
             program_task_id,
             ending,

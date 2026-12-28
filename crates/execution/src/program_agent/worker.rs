@@ -90,11 +90,26 @@ server `oath`: `run` for one that ends, `start` for one that stays, such as a se
 later commands reach on localhost. A command that needs a site names it in `sites`, and the person \
 is asked. The folder .agents is hidden from your file tools: read or change it with `run`.";
 
-/// How it looks beyond the project, which it cannot by itself.
-const LOOKING: &str = "What this host has kept is there to read with other tools of `oath`: what \
-was found out before in `memory_search`, this session's own history and files. You cannot search \
-the web until the person says so, which you ask for with `ask_to_search`; to read one page, `run` a \
-command that fetches it and name its site.";
+/// What it may look at beyond the project.
+const KEPT: &str = "What this host has kept is there to read with other tools of `oath`: what was \
+found out before in `memory_search`, this session's own history and files.";
+
+/// How it searches the web, for one whose search is taken from it until a
+/// person says.
+const SEARCHING: &str = "You cannot search the web until the person says so, which you ask for with \
+`ask_to_search`.";
+
+/// The same, for one with a search of its own.
+const OWN_SEARCHING: &str = "Before you look something up on the web, ask for permission as you do \
+for any step: the person is asked, once for this task.";
+
+/// How it reads a page, where it may have commands run.
+const READING_PAGES: &str = "To read one page of the web, `run` a command that fetches it and name \
+its site.";
+
+/// The same, where it may not.
+const NO_PAGES: &str = "You can read no page of the web: say what you would look up, and whoever \
+gave you the task can.";
 
 /// The same, where it may not.
 const NO_COMMANDS: &str = "You cannot run commands here. Say at the end what should be run to check \
@@ -161,13 +176,22 @@ pub fn briefing(role: EpistemicRole, commands: bool) -> String {
     } else {
         OPENING_READING
     };
-    let commands = if commands { OWN_COMMANDS } else { NO_COMMANDS };
-    [opening, commands, LOOKING, ENDING].join("\n\n")
+    let (commands, pages) = if commands && role != EpistemicRole::Explorer {
+        (OWN_COMMANDS, READING_PAGES)
+    } else {
+        (NO_COMMANDS, NO_PAGES)
+    };
+    [opening, commands, KEPT, OWN_SEARCHING, pages, ENDING].join("\n\n")
 }
 
 impl Worker<'_> {
     fn writes(&self) -> bool {
         self.role == EpistemicRole::Implementer
+    }
+
+    /// Whether it may have commands run: a reader has none.
+    fn runs(&self) -> bool {
+        self.commands && self.role != EpistemicRole::Explorer
     }
 
     fn tools(&self, leads: bool) -> Vec<&'static str> {
@@ -225,8 +249,12 @@ impl Worker<'_> {
         } else {
             OPENING_READING
         };
-        let commands = if self.commands { COMMANDS } else { NO_COMMANDS };
-        let body = [opening, ASKING, commands, LOOKING, ENDING].join("\n\n");
+        let (commands, pages) = if self.runs() {
+            (COMMANDS, READING_PAGES)
+        } else {
+            (NO_COMMANDS, NO_PAGES)
+        };
+        let body = [opening, ASKING, commands, KEPT, SEARCHING, pages, ENDING].join("\n\n");
         let helping = [
             opening,
             commands,
@@ -265,9 +293,20 @@ impl Worker<'_> {
     }
 }
 
+/// Files found below a folder.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// Each by its path below it, and its content.
+    pub files: Files,
+    /// Those of them a system would run.
+    pub programs: std::collections::BTreeSet<String>,
+    /// How many were left out.
+    pub left_out: usize,
+}
+
 /// The files of the folders `names` below `root`, each by its path below it:
-/// words alone, so never one a system would run, and none that holds a secret
-/// by its name.
+/// words alone, so never one a system would run unless `programs` asks for those
+/// too, and none that holds a secret by its name.
 ///
 /// A link is followed, since a person keeps rules and skills in one place and
 /// links to them, and only so far: what it leads to stays below `within`, the
@@ -284,11 +323,13 @@ pub fn words_below(
     names: &[&str],
     within: &Path,
     secrets: &SecretRules,
-) -> (Files, usize) {
+    programs: bool,
+) -> Found {
     let mut out: Files = Vec::new();
+    let mut runnable = std::collections::BTreeSet::new();
     let (mut bytes, mut left_out) = (0u64, 0usize);
     let (Ok(within), Ok(own)) = (std::fs::canonicalize(within), std::fs::canonicalize(root)) else {
-        return (out, 0);
+        return Found::default();
     };
     let mut open: Vec<(std::path::PathBuf, String, usize)> = names
         .iter()
@@ -333,9 +374,10 @@ pub fn words_below(
             continue;
         }
         let elsewhere = !real.starts_with(&own);
+        let runs = meta.permissions().mode() & 0o111 != 0;
         let fits = meta.is_file()
             && out.len() < MAX_WORDS_FILES
-            && meta.permissions().mode() & 0o111 == 0
+            && (programs || !runs)
             && (!elsewhere || real.extension().is_some_and(|e| e == "md"));
         let room = MAX_WORDS_BYTES - bytes;
         let mut content = Vec::new();
@@ -346,12 +388,19 @@ pub fn words_below(
                 .is_ok_and(|read| read as u64 <= room);
         if whole {
             bytes += content.len() as u64;
+            if runs {
+                runnable.insert(shown.clone());
+            }
             out.push((shown, content));
         } else {
             left_out += 1;
         }
     }
-    (out, left_out)
+    Found {
+        files: out,
+        programs: runnable,
+        left_out,
+    }
 }
 
 /// `path` opened, and where what was opened really is. Asked of the open file
@@ -572,11 +621,14 @@ mod tests {
         std::fs::write(place.path().join("elsewhere.md"), "theirs").unwrap();
         symlink(place.path().join("elsewhere.md"), root.join("rules/out.md")).unwrap();
         symlink(root.join("rules/style.md"), root.join("rules/in.md")).unwrap();
-        let (files, left_out) = words_below(
+        let Found {
+            files, left_out, ..
+        } = words_below(
             &root,
             &["rules", "skills"],
             &place.path().join("project"),
             &SecretRules::built_in(),
+            false,
         );
         let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
@@ -628,7 +680,9 @@ mod tests {
         ] {
             symlink(project.join(target), root.join("rules").join(link)).unwrap();
         }
-        let (files, left_out) = words_below(&root, &["rules"], &project, &SecretRules::built_in());
+        let Found {
+            files, left_out, ..
+        } = words_below(&root, &["rules"], &project, &SecretRules::built_in(), false);
         let shown: Vec<(&str, &str)> = files
             .iter()
             .map(|(name, content)| (name.as_str(), std::str::from_utf8(content).unwrap()))
@@ -657,8 +711,15 @@ mod tests {
             0,
         )
         .unwrap();
-        let (files, left_out) =
-            words_below(&root, &["rules"], place.path(), &SecretRules::built_in());
+        let Found {
+            files, left_out, ..
+        } = words_below(
+            &root,
+            &["rules"],
+            place.path(),
+            &SecretRules::built_in(),
+            false,
+        );
         assert_eq!((files.len(), left_out), (0, 1));
     }
 }

@@ -147,8 +147,8 @@ pub fn send_of(db: &Database, request: &CapabilityRequest) -> StoreResult<Option
 /// its task's private-data taint, when the request is an open-world send
 /// ([`send_of`]) and the task is tainted; the taint its answer would carry,
 /// when it is an agent program's call of a private integration
-/// ([`told_to_a_program`]); and the session's, when more of it would be read to
-/// a program at work ([`more_of_the_session`]); `None` otherwise.
+/// (`told_to_a_program`); and the session's, when more of it would be read to
+/// a program at work (`more_of_the_session`); `None` otherwise.
 ///
 /// # Errors
 ///

@@ -248,6 +248,7 @@ pub fn program_task_summary(
         model: task.model.clone(),
         effort: task.effort.clone(),
         continues: task.continues,
+        doing: found.doing.clone(),
         worked_ms: task.worked_ms,
         limits: task.limits.into(),
         used: task.report.as_ref().map(Into::into),

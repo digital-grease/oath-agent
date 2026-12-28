@@ -9,7 +9,7 @@
 //!
 //! # A call like any other
 //!
-//! Each goes the way every call goes ([`crate::calls`]): asked for on the
+//! Each goes the way every call goes (`crate::calls`): asked for on the
 //! ledger, authorized by the broker, asked about where it needs a person,
 //! started, sent, ended. It is made in the name of the agent that delegated the
 //! task, for the program's own task, and answered by what that task holds
@@ -978,6 +978,15 @@ impl ProgramCalls {
             .ok_or_else(|| "this host did not say what it started".to_owned())
     }
 
+    /// Whether its person lets it look on the web, for one with a search of its
+    /// own that asks before it uses it: asked where they have not answered for
+    /// this task, as one this host knows asks by a tool.
+    pub(crate) async fn may_look(&self, why: &str) -> bool {
+        self.made(ASK_TO_SEARCH, json!({ "why": why }))
+            .await
+            .is_ok()
+    }
+
     /// The call of this host's own that the program's call `name` is.
     fn called(&self, name: &str, arguments: Value) -> Result<Asked, String> {
         fn parsed<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, String> {
@@ -996,9 +1005,7 @@ impl ProgramCalls {
                 parsed(arguments).map(Asked::Report)
             }
             TELL => parsed(arguments).map(Asked::Telling),
-            ASK_TO_SEARCH if parts.could_search.load(Ordering::Relaxed) => {
-                control(PROGRAM_SEARCH, &arguments)
-            }
+            ASK_TO_SEARCH => control(PROGRAM_SEARCH, &arguments),
             RUN if parts.runs() => parsed::<Command>(arguments)?.call("exec").map(Asked::Tool),
             START if parts.runs() => parsed::<Command>(arguments)?
                 .call("process.start")
@@ -1063,9 +1070,8 @@ impl Inner {
                             operation_id,
                             call,
                             refused,
-                            private.of,
-                            asks,
-                            &mut last,
+                            asks.then_some(private.of),
+                            last,
                             &mut stop,
                         )
                         .await?
@@ -1085,9 +1091,8 @@ impl Inner {
                             operation_id,
                             call,
                             *refused,
-                            parts.task.task_id,
-                            asks,
-                            &mut last,
+                            asks.then_some(parts.task.task_id),
+                            last,
                             &mut stop,
                         )
                         .await?
@@ -1163,17 +1168,15 @@ impl Inner {
         Ok(outcome)
     }
 
-    /// A call that authority did not let through as it stands: asked about
-    /// where `asks` says a person may be, and otherwise ended.
-    #[allow(clippy::too_many_arguments)]
+    /// A call that authority did not let through as it stands: asked about, for
+    /// the task `asked_for`, where a person may be, and otherwise ended.
     async fn refused(
         &self,
         operation_id: OperationId,
         call: &ToolCall,
         refused: ToolOutcome,
-        asked_for: TaskId,
-        asks: bool,
-        last: &mut EventId,
+        asked_for: Option<TaskId>,
+        last: EventId,
         stop: &mut watch::Receiver<bool>,
     ) -> RuntimeResult<Cut> {
         use crate::waits::Answer;
@@ -1183,12 +1186,12 @@ impl Inner {
             ledger.ended(&outcome, last)?;
             RuntimeResult::Ok(Cut::Ended(Box::new(outcome)))
         };
-        let Some(asked) = refused.approval_required.as_ref().filter(|_| asks) else {
-            return end(refused, *last);
+        let Some((asked, task_id)) = refused.approval_required.as_ref().zip(asked_for) else {
+            return end(refused, last);
         };
         let raised = CallLedger {
             of: CallOf {
-                task_id: asked_for,
+                task_id,
                 ..ledger.of
             },
             ..ledger
@@ -1246,7 +1249,7 @@ impl Inner {
         };
         end(
             crate::turn::not_run(&parts.catalog, operation_id, call, why, status),
-            *last,
+            last,
         )
     }
 
@@ -1382,11 +1385,19 @@ impl Parts {
         {
             return Ok(None);
         }
-        if taint_repo::get(&reader, self.task.task_id, TaintKind::PrivateData)?.is_some() {
+        // What passed to it from its delegator its person let it have: with its
+        // task, or by an answer here since. What it read itself says nothing of
+        // what the session holds from elsewhere.
+        let own = taint_repo::get(&reader, self.task.task_id, TaintKind::PrivateData)?;
+        if own.is_some_and(|taint| taint.from_task_id == Some(self.delegated_by)) {
             return Ok(None);
         }
         let held = taint_repo::in_session(&reader, self.task.session_id)?;
-        let private = |taint: &&oath_core::task::TaskTaint| taint.kind == TaintKind::PrivateData;
+        let private = |taint: &&oath_core::task::TaskTaint| {
+            taint.kind == TaintKind::PrivateData
+                && taint.task_id != self.task.task_id
+                && taint.from_task_id != Some(self.task.task_id)
+        };
         let Some(first) = held.iter().find(private) else {
             return Ok(None);
         };

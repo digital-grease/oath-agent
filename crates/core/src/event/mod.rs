@@ -80,8 +80,9 @@ pub use payload::{
 pub use payload::{
     ProgramConversationOpened, ProgramMessageReceived, ProgramMessageSent,
     ProgramPersonMessageRead, ProgramPersonMessageSent, ProgramPlanEntry, ProgramPlanStatus,
-    ProgramPlanned, ProgramReported, ProgramSaid, ProgramStepEnded, ProgramTaskCreated,
-    ProgramTaskEnded, ProgramTaskExtended, ProgramTaskPaused, ProgramTaskStarted,
+    ProgramPlanned, ProgramQuestionSettled, ProgramReported, ProgramSaid, ProgramSoFar,
+    ProgramStepBegan, ProgramStepEnded, ProgramTaskCreated, ProgramTaskEnded, ProgramTaskExtended,
+    ProgramTaskPaused, ProgramTaskStarted,
 };
 pub use payload::{
     RemoteTaskCreated, RemoteTaskEnded, RemoteTaskMessageReceived, RemoteTaskMessageSent,

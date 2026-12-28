@@ -44,6 +44,8 @@ impl Env {
         command
             .arg("--data-dir")
             .arg(self.dir.path().join("data"))
+            // What is installed for the person is offered once a setup is done.
+            .env("HOME", self.dir.path())
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env("XDG_STATE_HOME", self.dir.path().join("state"))
             .env("XDG_RUNTIME_DIR", self.dir.path().join("run"))

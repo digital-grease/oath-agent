@@ -104,6 +104,23 @@ impl Lab {
         command
     }
 
+    /// Whether the lab's ledger holds an event `found` finds.
+    pub(crate) fn has(&self, found: impl Fn(&oath_core::event::DomainEvent) -> bool) -> bool {
+        use oath_store::EventStore as _;
+        let db = oath_store::Database::open(oath_store::DatabaseConfig::new(
+            oath_store::paths::database_path(&self.path("data")),
+        ))
+        .unwrap();
+        oath_store::SqliteEventStore::new(
+            std::sync::Arc::new(db),
+            std::sync::Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+        )
+        .read(&oath_store::EventQuery::default())
+        .unwrap()
+        .iter()
+        .any(|event| found(&event.payload))
+    }
+
     /// A daemon serving the lab, its model the script.
     pub(crate) fn daemon(&self) -> crate::scratch::Started {
         let script = self.path("m.json").display().to_string();

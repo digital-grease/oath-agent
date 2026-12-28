@@ -54,3 +54,38 @@ pub mod start;
 pub mod task;
 pub mod tools_link;
 pub mod worker;
+
+/// A folder of the host's own for one run, the person's alone, that a program
+/// may have written in. Dropped, it is removed whole, whatever modes the
+/// program left in it: it may hold a copy of a sign-in.
+#[derive(Debug)]
+pub(crate) struct OwnFolder(tempfile::TempDir);
+
+impl OwnFolder {
+    /// A new one named from `prefix`, below `within` or the system's temporary
+    /// directory.
+    pub(crate) fn new(within: Option<&std::path::Path>, prefix: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut builder = tempfile::Builder::new();
+        builder
+            .prefix(prefix)
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        match within {
+            Some(within) => builder.tempdir_in(within),
+            None => builder.tempdir(),
+        }
+        .map(Self)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl Drop for OwnFolder {
+    fn drop(&mut self) {
+        if let Err(error) = crate::isolation::remove_whole(self.0.path()) {
+            tracing::warn!(%error, "what a run of an agent program used could not be removed");
+        }
+    }
+}

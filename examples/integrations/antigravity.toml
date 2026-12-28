@@ -25,6 +25,7 @@ max_running = 2            # tasks at once, 1 to 8
 wall_time_minutes = 60     # the most one task may work, less what it waits for answers
 keep_days = 30             # how long an ended task can be gone on with
 plan_share = 50            # the most of a quota window one task may use, in percent
+task_tokens = 5000000      # the most tokens one task may use
 
 # Going on past your plan's quota costs you more, so it is off. To allow it, for
 # so many tokens a task:

@@ -2674,11 +2674,27 @@ fn killed_asking_git_what_a_view_ignores_leaves_no_git_and_no_change_set() {
         "unkilled, the scenario makes its change set"
     );
 
+    // Asked first of what the child's view leaves out as it is made: killed
+    // there, there is no child.
     let lab = Lab::new();
     lab.without_undo();
     a_git_project(&lab);
     let session = lab.session();
     lab.prompt(session, &implementer(&names), Some("git.ignore_asked"));
+    assert!(
+        within_twenty_seconds(|| !git_running_for(&lab)),
+        "a dead host's Git ends with it"
+    );
+    lab.start_a_host();
+    assert!(children(&lab, session).is_empty(), "nothing was admitted");
+    assert!(!git_running_for(&lab));
+
+    // And again of what its change set leaves out.
+    let lab = Lab::new();
+    lab.without_undo();
+    a_git_project(&lab);
+    let session = lab.session();
+    lab.prompt(session, &implementer(&names), Some("git.ignore_asked#2"));
     assert!(
         within_twenty_seconds(|| !git_running_for(&lab)),
         "a dead host's Git ends with it"

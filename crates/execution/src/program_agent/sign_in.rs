@@ -165,6 +165,11 @@ impl ProgramSignIn {
         }
     }
 
+    /// The files it is, each by its path below the program's home.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|(name, _)| name.as_str())
+    }
+
     /// The way its person signed in, by the program's own name for it, where the
     /// program sees to that itself: one that asks to be told it again at each
     /// start is.
@@ -258,6 +263,18 @@ pub trait Talks: Send {
         false
     }
 
+    /// It asked for `page`, which is not opened: at the port of another program
+    /// on this machine, whose page it is. Always `false`, for the program.
+    async fn refuses(&mut self, page: &Page) -> bool {
+        self.told(&format!(
+            "It asked for a page at {}, which is another program's on this machine, so it is not \
+             opened.",
+            page.site
+        ))
+        .await;
+        false
+    }
+
     /// Something of the host's for whoever is there, about a page.
     async fn told(&mut self, words: &str) {
         let _ = words;
@@ -335,7 +352,7 @@ pub enum ProgramError {
     NoWay,
     /// It left more than a sign-in is, and which of it is one is its person's
     /// to say.
-    #[error("it left more than a sign-in: name the files that hold it, as `files` below `[sign_in]`, among: {}", .0.join(", "))]
+    #[error("it left more than a sign-in: name the files that hold it, as `files` below `[sign_in]`, among: {}", shown(.0))]
     LeftTooMuch(Vec<String>),
     /// The system lacks what a separate keyring needs.
     #[error("a program's own keyring needs {}, which this system does not have", .0.join(" and "))]
@@ -378,6 +395,12 @@ fn said(why: &str) -> String {
     }
 }
 
+/// `names`, which the program chose, as a person may be shown them.
+fn shown(names: &[String]) -> String {
+    let names: Vec<_> = names.iter().map(|n| oath_core::text::reveal(n)).collect();
+    names.join(", ")
+}
+
 /// The hosts a program was refused, as whoever configures it is told them.
 fn turned_away(refused: &[String]) -> String {
     if refused.is_empty() {
@@ -385,7 +408,7 @@ fn turned_away(refused: &[String]) -> String {
     } else {
         format!(
             "; it asked for {}, which its configuration does not name",
-            refused.join(", ")
+            shown(refused)
         )
     }
 }
@@ -472,14 +495,16 @@ impl Outside<'_> {
         let folder = self.empty_folder()?;
         self.run(
             program,
-            How::Plain,
-            &command_of(program, arguments),
-            &contents,
-            sign_in.filter(|s| s.keyring).map(|s| &s.password),
-            folder.path(),
-            None,
+            Start {
+                how: How::Plain,
+                command: &command_of(program, arguments),
+                contents: &contents,
+                opens: sign_in.filter(|s| s.keyring).map(|s| &s.password),
+                folder: folder.path(),
+                browser: None,
+                wait: ASK_WAIT,
+            },
             talks,
-            ASK_WAIT,
         )
         .await
     }
@@ -548,18 +573,20 @@ impl Outside<'_> {
         let answer = self
             .run(
                 program,
-                if way.method.is_some() {
-                    How::KeepOnceTold
-                } else {
-                    How::Keep
+                Start {
+                    how: if way.method.is_some() {
+                        How::KeepOnceTold
+                    } else {
+                        How::Keep
+                    },
+                    command: if way.terminal { &at_terminal } else { &command },
+                    contents: &contents,
+                    opens: way.keyring.then_some(&password),
+                    folder: folder.path(),
+                    browser,
+                    wait: SIGN_IN_WAIT,
                 },
-                if way.terminal { &at_terminal } else { &command },
-                &contents,
-                way.keyring.then_some(&password),
-                folder.path(),
-                browser,
                 Some(talks),
-                SIGN_IN_WAIT,
             )
             .await?;
         if answer.code != Some(0) {
@@ -605,33 +632,27 @@ impl Outside<'_> {
         Ok((kept, answer.refused))
     }
 
-    fn empty_folder(&self) -> Result<tempfile::TempDir, ProgramError> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut builder = tempfile::Builder::new();
-        builder
-            .prefix("oath-program-work-")
-            .permissions(std::fs::Permissions::from_mode(0o700));
-        match self.runtime {
-            Some(within) => builder.tempdir_in(within),
-            None => builder.tempdir(),
-        }
-        .map_err(|e| ProgramError::Host(e.to_string()))
+    fn empty_folder(&self) -> Result<super::OwnFolder, ProgramError> {
+        super::OwnFolder::new(self.runtime, "oath-program-work-")
+            .map_err(|e| ProgramError::Host(e.to_string()))
     }
 
-    /// Run the program once, in `folder`, the caller's own and empty.
-    #[allow(clippy::too_many_arguments)]
+    /// Run the program once, as `start` says.
     async fn run(
         &self,
         program: &Program,
-        how: How,
-        command: &[String],
-        contents: &Contents<'_>,
-        opens: Option<&Secret>,
-        folder: &Path,
-        browser: Option<&ToolsLink>,
+        start: Start<'_>,
         talks: Option<&mut dyn Talks>,
-        wait: Duration,
     ) -> Result<Answer, ProgramError> {
+        let Start {
+            how,
+            command,
+            contents,
+            opens,
+            folder,
+            browser,
+            wait,
+        } = start;
         let host = |e: std::io::Error| ProgramError::Host(e.to_string());
         let start = StartFolder::write(self.runtime, contents).map_err(host)?;
         // Held until the run has ended, as what it is started from is.
@@ -736,6 +757,24 @@ impl Outside<'_> {
     }
 }
 
+/// One run of a program outside any task.
+struct Start<'a> {
+    /// What is done with what it leaves.
+    how: How,
+    /// Its command.
+    command: &'a [String],
+    /// What its home holds.
+    contents: &'a Contents<'a>,
+    /// What opens its keyring, for one that has one.
+    opens: Option<&'a Secret>,
+    /// The folder it works in, the caller's own and empty.
+    folder: &'a Path,
+    /// How a page it asks for reaches the person, where one may.
+    browser: Option<&'a ToolsLink>,
+    /// The longest it may take.
+    wait: Duration,
+}
+
 /// What a gateway outside a session records: the hosts it refused, for whoever
 /// asked, and a line for the host's own log.
 #[derive(Debug, Default)]
@@ -808,11 +847,8 @@ async fn converse(
                         keep(&mut out, &from_out[..n]);
                         if let Some(talks) = talks.as_deref_mut() {
                             talks.hears(&from_out[..n]).await;
-                            while let Some(mut page) = talks.wants() {
-                                if let Some(door) = door.as_deref_mut() {
-                                    door.listens(&mut page);
-                                }
-                                talks.opens(&page).await;
+                            while let Some(page) = talks.wants() {
+                                put(page, &mut door, talks).await;
                             }
                             if talks.done() {
                                 return Ok(Answer {
@@ -834,7 +870,7 @@ async fn converse(
             }
             (page, answer) = next_page(&mut door), if door.is_some() => {
                 let shown = match talks.as_deref_mut() {
-                    Some(talks) => talks.opens(&page).await,
+                    Some(talks) => put(page, &mut door, talks).await,
                     None => false,
                 };
                 let _ = answer.send(shown);
@@ -886,6 +922,22 @@ async fn read_some(
         Some(pipe) => pipe.read(into).await,
         None => std::future::pending().await,
     }
+}
+
+/// Put `page` to whoever is there: whether they were shown it. What it comes back
+/// to is the program's from their yes on.
+async fn put(mut page: Page, door: &mut Option<&mut Door>, talks: &mut dyn Talks) -> bool {
+    let Some(door) = door.as_deref_mut() else {
+        return talks.opens(&page).await;
+    };
+    let Some(held) = door.holds(&mut page) else {
+        return talks.refuses(&page).await;
+    };
+    let shown = talks.opens(&page).await;
+    if shown {
+        door.opened(&page, held);
+    }
+    shown
 }
 
 async fn next_page(door: &mut Option<&mut Door>) -> (Page, tokio::sync::oneshot::Sender<bool>) {

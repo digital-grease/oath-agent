@@ -333,8 +333,9 @@ async def restart(
     new child continuing its task, as `agents.restart` does. Or, in its place,
     take up a paused task given to an agent program, a `ProgramTask` or its id,
     where it was: with `more_time_ms`, `more` of what its delegation limited
-    (`{"tokens", "plan_percent", "past_plan_tokens"}`), another `model` or `effort`, or
-    by itself `when_plan_returns`, and told what to `say`.
+    (`{"tokens", "plan_percent", "past_plan_tokens", "cost"}`, the last an amount
+    and its currency, `"1.50 USD"`), another `model` or `effort`, or by itself
+    `when_plan_returns`, and told what to `say`.
 
     Needs `agents.spawn`, which never asks the person; or for a program
     `integration.program.delegate`, which may, and then waits for the answer.

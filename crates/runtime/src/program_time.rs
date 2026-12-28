@@ -1,46 +1,62 @@
 //! How long an agent program has worked on its task, read from what is recorded.
 //!
-//! Its worker counts as it goes and records the sum at each stop. Where there is
-//! no such sum, for a run under way or one whose host died, it is read from the
-//! records: when the run began, and when it waited.
+//! Its worker counts as it goes: each start says how long its task had worked
+//! before, and each step and word how long by then. For a run under way, or one
+//! whose host died, it is read on from the last of those, less each stretch it
+//! waited for a person or for its delegator in.
 
 use oath_core::Timestamp;
 use oath_core::agent::MessageType;
+use oath_core::event::{DomainEvent, StreamRef};
 use oath_core::program_agent::ProgramTask;
-use oath_store::repository::{agent_message, approval, process};
-use oath_store::{Database, StoreResult};
+use oath_store::repository::{agent_message, approval};
+use oath_store::{Database, EventQuery, EventStore, StoreResult};
 
 /// How long the program of `task` has worked in all, in milliseconds, its run
-/// under way counted from its start to `alive`, less each stretch it waited
-/// for a person or for its delegator in: what its host would have recorded,
-/// had it lived to.
+/// under way counted to `alive`: what its host would have recorded, had it lived
+/// to.
 pub(crate) fn worked_until(
     db: &Database,
+    events: &dyn EventStore,
     task: &ProgramTask,
     alive: Timestamp,
 ) -> StoreResult<u64> {
-    let reader = &db.reader()?;
-    let Some(process_id) = task.process_id else {
+    let stream = events.read(&EventQuery::for_stream(StreamRef::task(task.task_id)))?;
+    let counted = stream.iter().rev().find_map(|event| {
+        let worked = match &event.payload {
+            DomainEvent::ProgramTaskStarted(started) => started.worked_ms,
+            DomainEvent::ProgramStepEnded(step) => step.so_far.as_ref()?.worked_ms,
+            DomainEvent::ProgramSaid(said) => said.so_far.as_ref()?.worked_ms,
+            _ => return None,
+        };
+        Some((worked, event.occurred_at))
+    });
+    let Some((worked, from)) = counted else {
         return Ok(task.worked_ms);
     };
-    let Some(began) = process::get(reader, process_id)?.map(|process| process.started_at) else {
-        return Ok(task.worked_ms);
+    let settled = |id| {
+        stream.iter().find_map(|event| match &event.payload {
+            DomainEvent::ProgramQuestionSettled(settled) if settled.message_id == id => {
+                Some(event.occurred_at)
+            }
+            _ => None,
+        })
     };
-    let mut waits: Vec<(Timestamp, Timestamp)> = approval::list_for_task(reader, task.task_id)?
+    let reader = db.reader()?;
+    let asked = agent_message::with_program_task(&reader, task.id)?
         .into_iter()
-        .map(|asked| (asked.created_at, asked.resolved_at.unwrap_or(alive)))
+        // Its own, which its delegator or its person answers.
+        .filter(|m| m.from_agent_id.is_none() && m.r#type == MessageType::Question)
+        .map(|m| (m.created_at, settled(m.id)));
+    let waits = approval::list_for_task(&reader, task.task_id)?
+        .into_iter()
+        .map(|asked| (asked.created_at, asked.resolved_at))
+        .chain(asked)
+        .map(|(from, until)| (from, until.unwrap_or(alive)))
         .collect();
-    for asked in agent_message::with_program_task(reader, task.id)? {
-        // Its own, which its delegator answers.
-        if asked.from_agent_id.is_none() && asked.r#type == MessageType::Question {
-            let answered = agent_message::answers_to(reader, asked.id)?;
-            let until = answered.first().map_or(alive, |answer| answer.created_at);
-            waits.push((asked.created_at, until));
-        }
-    }
-    Ok(task
-        .worked_ms
-        .saturating_add(worked_between(began, alive, waits)))
+    Ok(worked
+        .max(task.worked_ms)
+        .saturating_add(worked_between(from, alive, waits)))
 }
 
 /// How long there is from `began` to `ended` outside every one of `waits`, in

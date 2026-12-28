@@ -34,6 +34,7 @@ pub use zeroize::Zeroizing;
 
 use crate::config::{ProgramAgentsConfig, RuntimeConfig};
 use crate::error::{RuntimeError, RuntimeResult};
+use crate::program_worker::Offers;
 
 /// Every agent program the system's and the person's files configure, enabled or
 /// not, by its name. One whose file does not read is no program, which the
@@ -191,6 +192,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// The agent programs of this host's person, as they deal with them.
 pub struct ProgramAccess {
     programs: ProgramAgentsConfig,
+    /// Where what each offers is remembered, for a host of the same state.
+    offers: Option<PathBuf>,
     backend: Arc<dyn SandboxBackend>,
     landlock: Landlock,
     egress: EgressHost,
@@ -257,6 +260,7 @@ impl ProgramAccess {
         })?;
         Ok(Self {
             programs,
+            offers: crate::program_agents::folder(config),
             backend: Arc::new(oath_execution::BubblewrapBackend::locate()),
             landlock: crate::session::landlock_at_start(config),
             egress,
@@ -275,6 +279,7 @@ impl ProgramAccess {
     ) -> Self {
         Self {
             programs,
+            offers: None,
             backend,
             landlock,
             egress,
@@ -332,6 +337,7 @@ impl ProgramAccess {
             .map_err(|error| refused(error.to_string()))?;
         let introduced = self
             .introduced(
+                name,
                 &self.outside()?,
                 &program,
                 None,
@@ -439,6 +445,7 @@ impl ProgramAccess {
         if by_protocol && way.check.is_empty() {
             let introduced = self
                 .introduced(
+                    name,
                     &outside,
                     &program,
                     Some(&sign_in),
@@ -451,7 +458,8 @@ impl ProgramAccess {
                 Some(Err(AcpError::NotSignedIn)) => return Err(said(ProgramError::NotKept)),
                 Some(Err(error)) => {
                     return Err(refused(format!(
-                        "{name}: it signed in, and opened no conversation: {error}"
+                        "{name}: it signed in, and opened no conversation: {}",
+                        shown(error)
                     )));
                 }
                 None => {
@@ -463,7 +471,7 @@ impl ProgramAccess {
             }
             version = introduced
                 .abilities()
-                .and_then(|abilities| abilities.version.clone());
+                .and_then(|abilities| one_line(abilities.version.as_deref()?));
         }
         if let Some(known) = known::known(config.program) {
             version = outside
@@ -496,6 +504,7 @@ impl ProgramAccess {
 
     async fn introduced(
         &self,
+        name: &str,
         outside: &Outside<'_>,
         program: &Program,
         sign_in: Option<&ProgramSignIn>,
@@ -510,10 +519,22 @@ impl ProgramAccess {
         if talk.0.abilities().is_none() {
             let why = one_line(&answer.stderr).unwrap_or_default();
             return Err(refused(match talk.0.failed() {
-                Some(error) => error.to_string(),
+                Some(error) => shown(error),
                 None if why.is_empty() => "it ended without speaking its protocol".to_owned(),
                 None => format!("it ended without speaking its protocol: {why}"),
             }));
+        }
+        if let (Some(folder), Some(can)) = (&self.offers, talk.0.abilities()) {
+            let at = crate::session::offers_file(folder, name);
+            let mut seen = Offers::seen(talk.0.settings(), can);
+            if talk.0.settings().is_empty() {
+                // It opened no conversation, so what it listed in one stands.
+                let before = Offers::read(&at);
+                (seen.models, seen.efforts) = (before.models, before.efforts);
+            }
+            if crate::session::private_folder(folder).is_ok() {
+                seen.remember(&at);
+            }
         }
         Ok(talk.0)
     }
@@ -576,6 +597,7 @@ impl ProgramAccess {
             // Asked by its protocol, where it says it can.
             let introduced = self
                 .introduced(
+                    &record.name,
                     &outside,
                     &program,
                     Some(&sign_in),
@@ -586,7 +608,7 @@ impl ProgramAccess {
                 .map_err(|error| Some(error.to_string()))?;
             return match introduced.did() {
                 Some(Ok(())) => Ok(()),
-                Some(Err(error)) => Err(Some(error.to_string())),
+                Some(Err(error)) => Err(Some(shown(error))),
                 None => Err(None),
             };
         }
@@ -655,15 +677,22 @@ impl ProgramAccess {
                 None => Asks::Nothing,
             };
             let introduced = self
-                .introduced(&outside, &program, sign_in.as_ref(), &own, asks)
+                .introduced(name, &outside, &program, sign_in.as_ref(), &own, asks)
                 .await
                 .map_err(|error| refused(format!("{name}: {error}")))?;
             standing.version = introduced
                 .abilities()
-                .and_then(|abilities| abilities.version.clone());
+                .and_then(|abilities| one_line(abilities.version.as_deref()?));
             if matches!(introduced.did(), Some(Err(AcpError::NotSignedIn))) {
                 standing.signed_in = Some(false);
             }
+            standing.models = introduced
+                .settings()
+                .iter()
+                .filter(|setting| setting.category == "model")
+                .flat_map(|setting| setting.options.iter().take(64))
+                .map(|(name, title)| (name.clone(), oath_core::text::reveal(title).into_owned()))
+                .collect();
         }
         Ok(standing)
     }
@@ -806,6 +835,11 @@ fn listed(offered: &[SignInMethod]) -> String {
 
 fn refused(why: impl Into<String>) -> RuntimeError {
     RuntimeError::Refused(why.into())
+}
+
+/// What a program said went wrong, as a person may be shown it.
+fn shown(error: &AcpError) -> String {
+    oath_core::text::reveal(&error.to_string()).into_owned()
 }
 
 /// The first line with anything on it, as a person may be shown it.

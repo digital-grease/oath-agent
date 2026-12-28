@@ -67,3 +67,44 @@ pub fn reaches(config: &ProgramAgentConfig) -> Vec<String> {
         .map(ToString::to_string)
         .collect()
 }
+
+/// The folder of a host's state its programs' tasks, and what each program
+/// offers, are kept in.
+pub(crate) fn folder(config: &crate::config::RuntimeConfig) -> Option<std::path::PathBuf> {
+    let state = config.state_dir.as_ref()?;
+    Some(state.join(TASKS_DIRECTORY))
+}
+
+/// What the program `name`, configured as `config`, said it cannot do that a
+/// program may, each in words for its person; nothing for one this host knows,
+/// and for one never spoken to yet, which is spoken to as it is signed in to or
+/// asked how it stands.
+#[must_use]
+pub fn lacks(
+    state: Option<&std::path::Path>,
+    name: &str,
+    config: &ProgramAgentConfig,
+) -> Vec<String> {
+    if !config.program.converses() || known::known(config.program).is_some() {
+        return Vec::new();
+    }
+    let Some(can) = state
+        .map(|state| crate::session::offers_file(&state.join(TASKS_DIRECTORY), name))
+        .and_then(|at| crate::program_worker::Offers::read(&at).can)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if !can.resume && keeps_conversations(config) {
+        out.push(
+            "it cannot take a conversation up again, so a task that stops starts over".to_owned(),
+        );
+    }
+    if !can.images {
+        out.push("it takes no pictures: each is named to it instead".to_owned());
+    }
+    if !can.files {
+        out.push("it takes no files but words: any other is named to it instead".to_owned());
+    }
+    out
+}

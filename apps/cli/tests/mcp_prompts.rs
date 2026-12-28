@@ -309,15 +309,19 @@ async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person
     let first = editor
         .until(|m| m["params"]["update"]["sessionUpdate"] == "available_commands_update")
         .await;
-    // Undo, redo and telling an agent program something, every session's: no
-    // server reached yet.
+    // Undo, redo and speaking to an agent program, every session's: no server
+    // reached yet.
     let names: Vec<&str> = first["params"]["update"]["availableCommands"]
         .as_array()
         .unwrap()
         .iter()
         .map(|command| command["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["redo", "tell", "undo"], "no server reached yet");
+    assert_eq!(
+        names,
+        ["programs", "redo", "tell", "undo"],
+        "no server reached yet"
+    );
 
     let id = editor
         .ask(

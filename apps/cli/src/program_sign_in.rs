@@ -243,9 +243,16 @@ async fn put_to_them(
     typed: &mut Typed,
     by_key: bool,
 ) -> bool {
-    // A terminal lent to the program does not begin a line anew by itself.
+    // At a terminal lent to the program it may have left anything on: hidden
+    // words, another set of characters, a screen within the screen. All of it is
+    // put off, so that this is read as it is written.
+    let plain = if by_key {
+        "\x1b[?1049l\x1b[r\x1b(B\x0f\x1b[0m\x1b[?25h"
+    } else {
+        ""
+    };
     let mut said = format!(
-        "\r\n{name} asks for a page at {} in your browser:\r\n\r\n  {}\r\n\r\n",
+        "{plain}\r\n{name} asks for a page at {} in your browser:\r\n\r\n  {}\r\n\r\n",
         page.site, page.address
     );
     if !page.comes_back.is_empty() {
@@ -256,17 +263,21 @@ async fn put_to_them(
                 taken.join(" and ")
             ));
         }
-        said.push_str(
-            "If the page ends at an address beginning with http://localhost or \
-             http://127.0.0.1 that does not open, copy that address here.\r\n",
-        );
+        let ports: Vec<String> = page.comes_back.iter().map(u16::to_string).collect();
+        said.push_str(&format!(
+            "It ends at an address of this machine, http://localhost:{}, which reaches {name} until \
+             you are signed in. If that address does not open, copy it here whole.\r\n",
+            ports.join(" or http://localhost:")
+        ));
     }
     if no_browser {
         print!("{said}");
         let _ = std::io::stdout().flush();
         return true;
     }
-    print!("{said}Open it in your browser? [Y/n] ");
+    // A key someone is told to press for the program is no answer to this.
+    let how = if by_key { "[y to open it]" } else { "[Y/n]" };
+    print!("{said}Open it in your browser? {how} ");
     let _ = std::io::stdout().flush();
     // At a terminal lent to the program a key is an answer; elsewhere, a line.
     let answer = if by_key {
@@ -274,9 +285,10 @@ async fn put_to_them(
     } else {
         typed.line().await
     };
-    let opens = answer
-        .as_deref()
-        .is_some_and(|answer| matches!(answer.first(), Some(b'y' | b'Y' | b'\r' | b'\n')));
+    let opens = answer.as_deref().is_some_and(|answer| {
+        matches!(answer.first(), Some(b'y' | b'Y'))
+            || (!by_key && matches!(answer.first(), Some(b'\r' | b'\n')))
+    });
     print!("\r\n");
     let _ = std::io::stdout().flush();
     if opens {
@@ -311,6 +323,19 @@ impl Talks for AtTheirBrowser<'_> {
     }
 }
 
+/// How much is read at once.
+const READ: usize = 1024;
+
+/// The longest paste held back until it has all arrived. **Provisional**: an
+/// address a sign-in ends at is one or two thousand characters.
+const MAX_PASTE: usize = 32 * 1024;
+
+/// How long the rest of a paste whose end is marked is waited for.
+const PASTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the rest of what filled a read is waited for.
+const MOMENT: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// What is typed at standard input, read on a thread of its own, which the
 /// command's end takes with it.
 struct Typed {
@@ -324,7 +349,7 @@ impl Typed {
         let (to, from) = mpsc::unbounded_channel();
         std::thread::spawn(move || {
             use std::io::Read as _;
-            let mut piece = Zeroizing::new([0u8; 1024]);
+            let mut piece = Zeroizing::new([0u8; READ]);
             while let Ok(read) = std::io::stdin().lock().read(piece.as_mut()) {
                 if read == 0 || to.send(Zeroizing::new(piece[..read].to_vec())).is_err() {
                     break;
@@ -337,13 +362,39 @@ impl Typed {
         }
     }
 
-    /// The next of it, as it arrived; `None` once there will be no more. Loses
-    /// nothing to being dropped unfinished.
+    /// The next of it, as it arrived; `None` once there will be no more. What is
+    /// pasted is one piece however it arrives: a terminal that marks a paste is
+    /// waited for until its end, and of one that does not, what follows a full
+    /// read within a moment is the same paste. Loses nothing to being dropped
+    /// unfinished.
     async fn piece(&mut self) -> Option<Zeroizing<Vec<u8>>> {
-        if self.held.is_empty() {
-            self.from.recv().await
-        } else {
-            Some(std::mem::take(&mut self.held))
+        const PASTED: &[u8] = b"\x1b[200~";
+        const ENDED: &[u8] = b"\x1b[201~";
+        loop {
+            let held = self.held.as_slice();
+            let unfinished = held.starts_with(PASTED)
+                && held.len() < MAX_PASTE
+                && !held.windows(ENDED.len()).any(|at| at == ENDED);
+            let more = if held.is_empty() {
+                self.from.recv().await
+            } else if unfinished {
+                tokio::time::timeout(PASTE_WAIT, self.from.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            } else if held.len().is_multiple_of(READ) && held.len() < MAX_PASTE {
+                tokio::time::timeout(MOMENT, self.from.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            match more {
+                Some(piece) => self.held.extend_from_slice(&piece),
+                None if self.held.is_empty() => return None,
+                None => return Some(std::mem::take(&mut self.held)),
+            }
         }
     }
 
@@ -471,5 +522,52 @@ impl Talks for TheirTerminal<'_> {
             .ok()
             .filter(|size| size.ws_row > 0 && size.ws_col > 0)
             .map_or((24, 80), |size| (size.ws_row, size.ws_col))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed(pieces: &[&[u8]]) -> Typed {
+        let (to, from) = mpsc::unbounded_channel();
+        for piece in pieces {
+            to.send(Zeroizing::new(piece.to_vec())).unwrap();
+        }
+        // Kept open, as a terminal is.
+        std::mem::forget(to);
+        Typed {
+            from,
+            held: Zeroizing::default(),
+        }
+    }
+
+    // An address a page ended at is longer than one read holds, and is judged
+    // whole or not at all: a paste is one piece, marked by the terminal or not,
+    // and what is typed after it is another.
+    #[tokio::test]
+    async fn a_paste_is_one_piece_however_it_arrives() {
+        let full = [b'a'; READ];
+        for (pieces, whole) in [
+            (
+                vec![&b"\x1b[200~http://"[..], b"localhost:1/", b"cb\x1b[201~"],
+                b"\x1b[200~http://localhost:1/cb\x1b[201~".to_vec(),
+            ),
+            (
+                vec![&full[..], &full[..], b"b"],
+                [&full[..], &full[..], b"b"].concat(),
+            ),
+            (vec![&b"y"[..], b"n"], b"y".to_vec()),
+        ] {
+            assert_eq!(*typed(&pieces).piece().await.unwrap(), whole);
+        }
+    }
+
+    // Two lines that arrive at once are two answers.
+    #[tokio::test]
+    async fn lines_that_arrive_together_are_answers_of_their_own() {
+        let mut typed = typed(&[b"y\nth", b"e code\n"]);
+        assert_eq!(*typed.line().await.unwrap(), b"y\n");
+        assert_eq!(*typed.line().await.unwrap(), b"the code\n");
     }
 }

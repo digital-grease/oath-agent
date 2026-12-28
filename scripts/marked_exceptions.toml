@@ -19,6 +19,12 @@ count = 1
 reason = "a build script speaks to cargo through its standard output"
 
 [[exception]]
+file = "apps/cli/src/agents.rs"
+marker = "#[allow(clippy::large_enum_variant)]"
+count = 1
+reason = "a command-line enum parsed once per process; its size costs nothing worth a box"
+
+[[exception]]
 file = "apps/cli/src/descriptors.rs"
 marker = "#[allow(unsafe_code)]"
 count = 1
@@ -51,7 +57,7 @@ reason = "a command-line program: what it prints is its output"
 [[exception]]
 file = "apps/cli/src/main.rs"
 marker = "#[allow(clippy::large_enum_variant)]"
-count = 7
+count = 6
 reason = "a command-line enum parsed once per process; its size costs nothing worth a box"
 
 [[exception]]
@@ -217,6 +223,12 @@ count = 1
 reason = "each argument is a separate input the function needs; a struct built only to carry them into this one call would be a type with no meaning of its own"
 
 [[exception]]
+file = "crates/execution/src/program_agent/plan.rs"
+marker = "#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]"
+count = 1
+reason = "a share rounded and held between 0 and a million before it is cast, so it fits and has no sign"
+
+[[exception]]
 file = "crates/execution/src/protected.rs"
 marker = "#[allow(clippy::useless_conversion)]"
 count = 5
@@ -287,6 +299,18 @@ file = "crates/execution/tests/process_grants.rs"
 marker = "#[allow(dead_code)]"
 count = 1
 reason = "a test helper only some of the file's tests call"
+
+[[exception]]
+file = "crates/execution/tests/program_agents.rs"
+marker = "#[ignore = \"needs Antigravity's own program installed\"]"
+count = 1
+reason = "needs another vendor's own program, which no runner has; run by hand where it is installed"
+
+[[exception]]
+file = "crates/execution/tests/program_agents.rs"
+marker = "#[ignore = \"run inside a program's sandbox, as what it reaches the host's tools by\"]"
+count = 1
+reason = "not a check of its own: another test starts it inside the sandbox it builds"
 
 [[exception]]
 file = "crates/execution/tests/restore_races.rs"

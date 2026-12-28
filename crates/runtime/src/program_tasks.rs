@@ -31,9 +31,9 @@ use oath_core::event::{
     AgentResultRecorded, CapabilityGrantIssued, CapabilityGrantRevoked, ChangeSetVerified,
     ContentRef, DomainEvent, NewEvent, ProgramConversationOpened, ProgramMessageReceived,
     ProgramMessageSent, ProgramPersonMessageSent, ProgramPlanEntry, ProgramPlanned,
-    ProgramReported, ProgramSaid, ProgramStepEnded, ProgramTaskCreated, ProgramTaskEnded,
-    ProgramTaskExtended, ProgramTaskPaused, ProgramTaskStarted, StreamRef, TaskCreated,
-    TaskStateUpdated,
+    ProgramQuestionSettled, ProgramReported, ProgramSaid, ProgramSoFar, ProgramStepBegan,
+    ProgramStepEnded, ProgramTaskCreated, ProgramTaskEnded, ProgramTaskExtended, ProgramTaskPaused,
+    ProgramTaskStarted, StreamRef, TaskCreated, TaskStateUpdated,
 };
 use oath_core::extension::Extension;
 use oath_core::ids::{
@@ -42,8 +42,8 @@ use oath_core::ids::{
 };
 use oath_core::memory::EvidenceRef;
 use oath_core::program_agent::{
-    ProgramAgent, ProgramLimits, ProgramPause, ProgramReport, ProgramStep, ProgramTask,
-    ProgramTaskEnding,
+    ProgramAgent, ProgramCost, ProgramLimits, ProgramPause, ProgramReport, ProgramStep,
+    ProgramTask, ProgramTaskEnding,
 };
 use oath_core::task::{
     ContextInput, ContextSpec, RequestedCapability, SiblingReasoning, Task, TaskState,
@@ -59,7 +59,7 @@ use oath_store::repository::{
     grant as grant_repo, operation as operation_repo, program_task as program_repo,
     task as task_repo, workspace as workspace_repo,
 };
-use oath_store::{Database, EventWriter, StateMutation};
+use oath_store::{Database, EventQuery, EventStore as _, EventWriter, StateMutation};
 
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::program_calls::{Reported, Telling, TellingKind};
@@ -191,6 +191,18 @@ pub struct ProgramBudgetRequest {
     /// Tokens it may use past its plan.
     #[serde(default)]
     pub max_past_plan_tokens: Option<u64>,
+    /// What it may cost, by its own count of money: an amount and its currency.
+    #[serde(default, deserialize_with = "money")]
+    pub max_cost: Option<ProgramCost>,
+}
+
+/// An amount of money as an agent writes one, `1.00 USD`.
+pub(crate) fn money<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Option<ProgramCost>, D::Error> {
+    <Option<String> as Deserialize>::deserialize(from)?
+        .map(|said| said.parse().map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 impl ProgramBudgetRequest {
@@ -202,6 +214,7 @@ impl ProgramBudgetRequest {
             tokens: self.max_tokens,
             plan_percent: self.max_plan_percent,
             past_plan_tokens: self.max_past_plan_tokens,
+            cost: self.max_cost,
         }
         .intersect(most)
     }
@@ -211,9 +224,19 @@ impl ProgramBudgetRequest {
 pub(crate) fn most_of(config: &oath_core::program_agent::ProgramAgentConfig) -> ProgramLimits {
     ProgramLimits {
         wall_time_ms: u64::from(config.wall_time_minutes) * 60_000,
-        tokens: None,
+        tokens: config.task_tokens,
         plan_percent: config.plan_share,
         past_plan_tokens: config.past_plan_tokens,
+        cost: config.task_cost,
+    }
+}
+
+/// How far `given` has come, as its state holds it.
+fn come_to(given: &ProgramTask, so_far: ProgramSoFar) -> StateMutation {
+    StateMutation::ProgramTaskSoFar {
+        program_task_id: given.id,
+        worked_ms: so_far.worked_ms,
+        report: so_far.used,
     }
 }
 
@@ -281,6 +304,7 @@ impl DelegateProgramRequest {
             tokens: self.budget.max_tokens,
             plan_percent: self.budget.max_plan_percent,
             past_plan_tokens: self.budget.max_past_plan_tokens,
+            cost: self.budget.max_cost,
             ..ProgramLimits::default()
         }
         .validate()
@@ -652,9 +676,13 @@ fn earlier_task(
         ));
     }
     if task.conversation_id.is_none() {
-        return Err(refused(format!(
-            "task {id} left no conversation to go on in; delegate anew"
-        )));
+        return Err(refused(match task.continues {
+            Some(earlier) => format!(
+                "task {id} left no conversation of its own; continue {earlier}, which it was to \
+                 go on from"
+            ),
+            None => format!("task {id} left no conversation to go on in; delegate anew"),
+        }));
     }
     if let Some(next) = program_repo::continued_by(&reader, id)? {
         return Err(refused(format!(
@@ -842,12 +870,12 @@ impl Programs {
         let recorded = self
             .admission(
                 context,
-                operation.requested_by,
                 asked,
                 &given,
                 &view,
                 handed,
                 Contract {
+                    caused_by: operation.requested_by,
                     terms,
                     inherited_ids,
                     reasoning,
@@ -937,12 +965,20 @@ impl Programs {
             .map_err(could_not)
     }
 
+    /// What the project in `view` sets for the program `config` names that this
+    /// host starts none of.
+    pub(crate) fn not_run(
+        &self,
+        config: &oath_core::program_agent::ProgramAgentConfig,
+        view: &oath_core::workspace::Workspace,
+    ) -> Vec<String> {
+        oath_execution::program_agent::task::not_run(config, &self.workspaces.directory(view))
+    }
+
     /// The batch that records a task and all it is given.
-    #[allow(clippy::too_many_arguments)]
     fn admission(
         &self,
         context: &oath_execution::CapabilityContext,
-        caused_by: EventId,
         asked: &Asked,
         given: &ProgramTask,
         view: &oath_core::workspace::Workspace,
@@ -1033,7 +1069,7 @@ impl Programs {
                 .task(given.task_id)
                 .agent(given.requested_by_agent_id)
                 .workspace(context.workspace_id)
-                .caused_by(caused_by)
+                .caused_by(contract.caused_by)
                 .build()
         };
         let own = || StreamRef::task(given.task_id);
@@ -1067,6 +1103,7 @@ impl Programs {
                 own(),
                 DomainEvent::ProgramTaskCreated(ProgramTaskCreated {
                     program_task: given.clone(),
+                    not_run: self.not_run(config, view),
                 }),
             ),
             created,
@@ -1104,7 +1141,7 @@ impl Programs {
                 .session(given.session_id)
                 .task(given.task_id)
                 .agent(given.requested_by_agent_id)
-                .caused_by(caused_by)
+                .caused_by(contract.caused_by)
         }));
         Ok(batch)
     }
@@ -1112,6 +1149,8 @@ impl Programs {
 
 /// What a task's contract holds besides what its delegation says.
 struct Contract<'a> {
+    /// The delegation it was asked for by.
+    caused_by: EventId,
     terms: Vec<oath_core::task::ContractConstraint>,
     inherited_ids: Vec<TaskConstraintId>,
     reasoning: SiblingReasoning,
@@ -1496,6 +1535,7 @@ impl Programs {
                 workspace_id,
                 process_id,
                 run: given.runs + 1,
+                worked_ms: given.worked_ms,
             }),
             None,
             vec![StateMutation::StartProgramTask {
@@ -1542,6 +1582,7 @@ impl Programs {
         &self,
         given: &ProgramTask,
         words: &str,
+        so_far: ProgramSoFar,
         caused_by: EventId,
     ) -> RuntimeResult<()> {
         let words = screened(words.trim(), usize::MAX);
@@ -1563,6 +1604,7 @@ impl Programs {
             DomainEvent::ProgramSaid(ProgramSaid {
                 program_task_id: given.id,
                 content,
+                so_far: Some(so_far.clone()),
             }),
             Some(caused_by),
         )?;
@@ -1572,15 +1614,40 @@ impl Programs {
                 oath_core::artifact::ArtifactRole::Output,
             ));
         }
-        self.writer.commit(event.build(), Vec::new())?;
+        self.writer
+            .commit(event.build(), vec![come_to(given, so_far)])?;
         Ok(())
     }
 
-    /// Record a step the program said it finished.
+    /// Record that a step the program says it takes began.
+    pub(crate) fn step_began(
+        &self,
+        given: &ProgramTask,
+        kind: oath_core::program_agent::ProgramStepKind,
+        title: String,
+        caused_by: EventId,
+    ) -> RuntimeResult<()> {
+        self.on_task(
+            given,
+            DomainEvent::ProgramStepBegan(ProgramStepBegan {
+                program_task_id: given.id,
+                kind,
+                title,
+            }),
+            Some(caused_by),
+            Vec::new(),
+        )
+        .map(|_| ())
+    }
+
+    /// Record a step the program said it took, `began` said before or not, and
+    /// how far its task had come by then.
     pub(crate) fn step(
         &self,
         given: &ProgramTask,
         step: ProgramStep,
+        began: bool,
+        so_far: ProgramSoFar,
         caused_by: EventId,
     ) -> RuntimeResult<()> {
         self.on_task(
@@ -1588,11 +1655,66 @@ impl Programs {
             DomainEvent::ProgramStepEnded(ProgramStepEnded {
                 program_task_id: given.id,
                 step,
+                began,
+                so_far: Some(so_far.clone()),
             }),
             Some(caused_by),
+            vec![come_to(given, so_far)],
+        )
+        .map(|_| ())
+    }
+
+    /// Record that the question `message_id` of `given`'s program is waited on no
+    /// more, `answered` or let go of.
+    pub(crate) fn settled(
+        &self,
+        given: &ProgramTask,
+        message_id: AgentMessageId,
+        answered: bool,
+    ) -> RuntimeResult<()> {
+        self.on_task(
+            given,
+            DomainEvent::ProgramQuestionSettled(ProgramQuestionSettled {
+                program_task_id: given.id,
+                message_id,
+                answered,
+            }),
+            None,
             Vec::new(),
         )
         .map(|_| ())
+    }
+
+    /// The questions `given`'s program asked that are waited on still, oldest
+    /// first.
+    pub(crate) fn open_questions(&self, given: &ProgramTask) -> RuntimeResult<Vec<AgentMessageId>> {
+        let settled = self.settled_questions(given)?;
+        Ok(
+            oath_store::repository::agent_message::with_program_task(&self.db.reader()?, given.id)?
+                .into_iter()
+                .filter(|m| m.from_agent_id.is_none() && m.r#type == MessageType::Question)
+                .map(|m| m.id)
+                .filter(|id| !settled.iter().any(|(settled, _)| settled == id))
+                .collect(),
+        )
+    }
+
+    /// Each question `given`'s program asked that is waited on no more, and
+    /// whether it was answered.
+    pub(crate) fn settled_questions(
+        &self,
+        given: &ProgramTask,
+    ) -> RuntimeResult<Vec<(AgentMessageId, bool)>> {
+        Ok(oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::for_stream(StreamRef::task(given.task_id)))?
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                DomainEvent::ProgramQuestionSettled(settled) => {
+                    Some((settled.message_id, settled.answered))
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     /// Record the program's plan as it now is.
@@ -1649,11 +1771,8 @@ impl Programs {
     /// The last report recorded of `given`, if it gave one and nothing was told
     /// it since.
     pub(crate) fn last_report(&self, given: &ProgramTask) -> RuntimeResult<Option<Reported>> {
-        use oath_store::EventStore as _;
         let last = oath_store::SqliteEventStore::from_writer(&self.writer)
-            .read(&oath_store::EventQuery::for_stream(StreamRef::task(
-                given.task_id,
-            )))?
+            .read(&EventQuery::for_stream(StreamRef::task(given.task_id)))?
             .into_iter()
             .rev()
             .find_map(|event| match event.payload {
@@ -1940,7 +2059,6 @@ impl Programs {
     /// What `given`'s program was told and has not been given yet, oldest first:
     /// by the agent that delegated it, and by its person.
     pub(crate) fn unsaid(&self, given: &ProgramTask) -> RuntimeResult<Vec<Unsaid>> {
-        use oath_store::EventStore as _;
         let mut out: Vec<(Timestamp, Unsaid)> = Vec::new();
         let messages =
             oath_store::repository::agent_message::with_program_task(&self.db.reader()?, given.id)?;
@@ -1962,9 +2080,9 @@ impl Programs {
         }
         let mut read = Vec::new();
         let mut persons = Vec::new();
-        for event in oath_store::SqliteEventStore::from_writer(&self.writer).read(
-            &oath_store::EventQuery::for_stream(StreamRef::task(given.task_id)),
-        )? {
+        for event in oath_store::SqliteEventStore::from_writer(&self.writer)
+            .read(&EventQuery::for_stream(StreamRef::task(given.task_id)))?
+        {
             match event.payload {
                 DomainEvent::ProgramPersonMessageSent(sent) => {
                     let body = match &sent.content {
@@ -2227,7 +2345,17 @@ impl Programs {
         }
         let now = self.clock.now();
         let task = self.contract(&current)?;
-        let (changeset, unmade) = match self.changes(&current) {
+        // One that never ran changed nothing, nor did one that was to go on in
+        // another's conversation and never took it up, whatever the view holds
+        // of that other's.
+        let worked = current.started_at.is_some()
+            && (current.continues.is_none() || current.conversation_id.is_some());
+        let changes = if worked {
+            self.changes(&current)
+        } else {
+            Ok(None)
+        };
+        let (changeset, unmade) = match changes {
             Ok(changeset) => (changeset, None),
             Err(WorkspaceError::Unpublishable { reason }) => (None, Some(reason)),
             Err(error) => {

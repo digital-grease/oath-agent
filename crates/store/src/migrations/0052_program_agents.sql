@@ -144,7 +144,7 @@ CREATE TABLE program_tasks (
     requested_by_agent_id  TEXT NOT NULL REFERENCES agents(id),
     session_id             TEXT NOT NULL REFERENCES sessions(id),
     role                   TEXT NOT NULL CHECK (role IN ('EXPLORER', 'IMPLEMENTER', 'VERIFIER')),
-    continues              TEXT UNIQUE REFERENCES program_tasks(id),
+    continues              TEXT REFERENCES program_tasks(id),
     model                  TEXT CHECK (model IS NULL
                                        OR length(CAST(model AS BLOB)) BETWEEN 1 AND 256),
     effort                 TEXT CHECK (effort IS NULL
@@ -206,6 +206,10 @@ CREATE TABLE program_tasks (
 ) STRICT;
 
 CREATE INDEX program_tasks_session_idx ON program_tasks(session_id, ended_at);
+-- Gone on from once: a task that was to and ended before it took its
+-- conversation up left it as it was.
+CREATE UNIQUE INDEX program_tasks_continues_idx ON program_tasks(continues)
+    WHERE continues IS NOT NULL AND (ended_at IS NULL OR conversation_id IS NOT NULL);
 CREATE INDEX program_tasks_open_idx ON program_tasks(ended_at, integration_id);
 CREATE INDEX program_tasks_view_idx ON program_tasks(workspace_id);
 

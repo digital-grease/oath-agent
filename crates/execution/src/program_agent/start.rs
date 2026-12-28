@@ -18,8 +18,8 @@
 //!                     wants one
 //! browser             what a sign-in opens a page with, which asks the host to
 //! users               the sandbox's user table, shown at `/etc/passwd`
-//! shown/, nothing     bound over what a project says to the program: what of it
-//!                     may be read, and nothing
+//! shown/, empty/,     bound over what a project says to the program: what of it
+//! nothing             may be read, and nothing
 //! ```
 //!
 //! # The step
@@ -91,7 +91,7 @@ pub fn remove_dead_hosts(
     root: &Path,
     processes: &dyn crate::sandbox::orphans::ProcessTable,
 ) -> crate::egress::Sweep {
-    crate::egress::sweep_dead_hosts(root, processes, |folder| std::fs::remove_dir_all(folder))
+    crate::egress::sweep_dead_hosts(root, processes, crate::isolation::remove_whole)
 }
 
 /// Where the separate bus is inside the sandbox: its private `/tmp`.
@@ -305,7 +305,7 @@ pub fn at_terminal() -> Vec<String> {
 /// until the run's sandbox has ended.
 #[derive(Debug)]
 pub struct StartFolder {
-    dir: tempfile::TempDir,
+    dir: super::OwnFolder,
     /// Where in the home its fixed folder is shown, if it has one.
     fixed: Option<String>,
 }
@@ -342,18 +342,10 @@ impl StartFolder {
     /// [`std::io::ErrorKind::InvalidInput`] for a file that is not below the
     /// home, or a task too long.
     pub fn write(within: Option<&Path>, contents: &Contents<'_>) -> std::io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt as _;
         let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
-        let mut builder = tempfile::Builder::new();
-        builder
-            .prefix("oath-program-")
-            .permissions(std::fs::Permissions::from_mode(0o700));
-        let dir = match within {
-            Some(within) => builder.tempdir_in(within)?,
-            None => builder.tempdir()?,
-        };
+        let dir = super::OwnFolder::new(within, "oath-program-")?;
         let root = dir.path();
-        for name in ["home", "shown"] {
+        for name in ["home", "shown", "empty"] {
             private_directory(&root.join(name))?;
         }
         private_file(&root.join("start"), STEP.as_bytes())?;
@@ -448,28 +440,46 @@ impl StartFolder {
         out
     }
 
-    /// The mounts that keep a project's own words to a program from it, laid
-    /// over the workspace at `view`: `folders` always shown as
-    /// [`Contents::shown`] has them, there or not, so nothing else in one is
-    /// read and none is made; and each of `files` that is there shown empty.
-    #[must_use]
-    pub fn hiding(&self, view: &Path, folders: &[&str], files: &[&str]) -> Vec<ExtensionMount> {
+    /// The mounts that keep what `hidden` names of the project at `view` from a
+    /// program: its folder shown as [`Contents::shown`] has it, there or not,
+    /// so nothing else in it is read and none is made; and each other that is
+    /// there shown empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::task::NotStarted::Linked`] for one that is a link.
+    pub fn hiding(
+        &self,
+        view: &Path,
+        hidden: &super::task::Hidden,
+    ) -> Result<Vec<ExtensionMount>, super::task::NotStarted> {
+        let found = |name: &String| match std::fs::symlink_metadata(view.join(name)) {
+            Ok(found) if found.file_type().is_symlink() => {
+                Err(super::task::NotStarted::Linked(name.clone()))
+            }
+            Ok(found) => Ok(Some(found)),
+            Err(_) => Ok(None),
+        };
         let over = |name: &str, with: &str| {
             ExtensionMount::program_start(
                 crate::sandbox::workspace_path(name),
                 self.dir.path().join(with),
             )
         };
-        folders
-            .iter()
-            .map(|name| over(name, "shown"))
-            .chain(
-                files
-                    .iter()
-                    .filter(|name| std::fs::symlink_metadata(view.join(name)).is_ok())
-                    .map(|name| over(name, "nothing")),
-            )
-            .collect()
+        let mut out = Vec::new();
+        if let Some(name) = &hidden.folder
+            && found(name)?.is_some()
+        {
+            out.push(over(name, "shown"));
+        }
+        for name in &hidden.others {
+            match found(name)? {
+                Some(found) if found.is_dir() => out.push(over(name, "empty")),
+                Some(_) => out.push(over(name, "nothing")),
+                None => {}
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -690,13 +700,26 @@ mod tests {
     }
 
     #[test]
-    fn a_projects_folder_of_hooks_is_hidden_there_or_not_and_its_files_where_they_are() {
+    fn a_projects_folder_of_hooks_and_its_files_are_hidden_where_they_are_and_no_link_is() {
         let view = tempfile::tempdir().unwrap();
         std::fs::write(view.path().join("AGENTS.md"), "do this").unwrap();
+        std::fs::create_dir(view.path().join(".agents")).unwrap();
         let folder = StartFolder::write(None, &Contents::default()).unwrap();
-        let mounts = folder.hiding(view.path(), &[".agents"], &["AGENTS.md", "GEMINI.md"]);
-        let targets: Vec<&str> = mounts.iter().map(ExtensionMount::target).collect();
-        assert_eq!(targets, ["/workspace/.agents", "/workspace/AGENTS.md"]);
+        let hidden = crate::program_agent::task::Hidden {
+            folder: Some(".agents".into()),
+            others: ["AGENTS.md", "GEMINI.md", ".own"].map(Into::into).into(),
+        };
+        let targets = |mounts: &[ExtensionMount]| -> Vec<String> {
+            mounts.iter().map(|m| m.target().to_owned()).collect()
+        };
+        assert_eq!(
+            targets(&folder.hiding(view.path(), &hidden).unwrap()),
+            ["/workspace/.agents", "/workspace/AGENTS.md"]
+        );
+        // A link could be replaced under what is laid over it.
+        std::os::unix::fs::symlink("elsewhere", view.path().join(".own")).unwrap();
+        let refused = folder.hiding(view.path(), &hidden).unwrap_err();
+        assert!(refused.to_string().contains("`.own`"), "{refused}");
     }
 
     #[test]
@@ -727,7 +750,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "bus.conf", "home", "keep", "nothing", "services", "shown", "start", "users"
+                "bus.conf", "empty", "home", "keep", "nothing", "services", "shown", "start",
+                "users"
             ]
         );
         assert!(STEP.contains("unset opens"));

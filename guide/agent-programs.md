@@ -74,7 +74,12 @@ While the program works:
   told that you did.
 - **A command that needs a website** asks you, for that command.
 - **Searching the web** is yours to allow, once for the task or always: a
-  program's own search asks nobody and does not pass through oath.
+  program's own search does not pass through oath.
+- **A page it asks you to open** comes to you the same way, with its whole
+  address. oath opens none for it.
+- **What your project would run beside it**, its hooks, servers and plugins for
+  that program, is not started, since it would run beside your sign-in. You are
+  told which were left out: one may be a check your project relies on.
 
 When it is done, its changes are a change set like any other worker's, read
 from the files themselves whatever it says of them. Your main agent can send
@@ -86,17 +91,23 @@ one checking, works well.
 
 A task that stops keeps its work, and can be taken up where it was:
 
-| Why it stopped | What happens |
+| Why it stopped | How it goes on |
 | --- | --- |
-| your plan has nothing left | it says when it returns. `oath agents resume <task> --when-plan-returns` has it go on by itself then; `--model <another>` now |
-| it used the time it had | `oath agents resume <task> --minutes 30` |
-| it used the tokens or share it was given | `oath agents resume <task> --tokens 500000`, `--plan-percent 10` or `--past-plan-tokens 500000` |
+| your plan has nothing left | it says when it returns. `--when-plan-returns` has it go on by itself then; `--model <another>` now |
+| it used the time it had | `--minutes 30` |
+| it used the tokens, share or cost it was given | `--tokens 500000`, `--plan-percent 10`, `--past-plan-tokens 500000` or `--cost "2.00 USD"` |
 | nobody answered its question | your answer takes it up again |
+| you paused the session | it goes on when the session does |
 | oath stopped | it goes on with the task that waited for it, at the next start |
 
-`oath agents list` shows what is at work, paused or not yet read, with the
-command that goes on from there. `oath agents cancel <task>` ends one and
-keeps what it had changed. An ended task can be gone on with for thirty days,
+You say so where you are, with the same words after each: `:programs resume` in
+the shell, `/programs resume` in an editor, `oath agents resume <task>` from a
+terminal. `--say <words>`, last, tells it something as it goes on. The first two
+take the end of a task's name after them where several are at work.
+
+`:programs`, `/programs` and `oath agents list` show what is at work or paused,
+with the command that goes on from there. `cancel` in place of `resume` ends one
+and keeps what it had changed. An ended task can be gone on with for thirty days,
 or as long as `keep_days` in its file says; its changes stay after that.
 
 ## What it costs
@@ -106,6 +117,9 @@ before a task begins and as it goes, without using any. In the program's file
 (`~/.config/oath/integrations/<name>.toml`):
 
 - `plan_share = 25` stops a task that has used a quarter of a quota window;
+- `task_tokens = 2000000` stops a task that has used that many tokens;
+- `task_cost = "5.00 USD"` stops one that has cost that much, for a program that
+  says what its work costs;
 - `pay_past_plan = true` with `past_plan_tokens = 500000` lets a task go on
   when your plan has nothing left, which costs you more, for that many tokens.
   Without both, it never does. The limit is in tokens because Antigravity does
@@ -138,8 +152,12 @@ enable it:
 - **Its commands** run apart from it where it asks its client to run them, as
   the protocol allows. One that runs them itself runs them in its own
   sandbox, where a command could read its sign-in; you are told so.
-- `own_files` lists files of yours it is shown, such as its settings, and
-  `network` the hosts it needs.
+- **Its own search of the web** asks you first where it asks oath, as the
+  protocol has it. One that does not ask still reaches no host but those you
+  named.
+- `own_files` lists files of yours it is shown, such as its settings, `network`
+  the hosts it needs, and `project_files` what in a project tells it what to do,
+  hidden from it in one you have not trusted.
 
 `oath agents add command` takes one that speaks nothing: it is given one task
 and its answer is what it prints. It cannot ask, be told more, or go on after a
@@ -156,8 +174,9 @@ your other projects, your other sign-ins or oath's data. In a project you have
 not trusted, it is not shown what the project says to agents.
 
 Its sign-in is in its sandbox with it, since it signs in as itself. That is
-why it is given no way to run a command there: oath runs its commands in
-another sandbox. A program can still send what it reads to its own company,
+why a program oath knows, as Antigravity, is given no way to run a command there:
+oath runs its commands in another sandbox. A skill of yours that runs a file of
+its own finds it there. A program can still send what it reads to its own company,
 as it does when you run it yourself.
 
 ## Signing out

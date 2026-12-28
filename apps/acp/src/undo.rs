@@ -56,10 +56,7 @@ pub(crate) enum Command {
 /// that are the person's to send.
 pub(crate) fn command(text: &str) -> Option<Result<Command, RpcError>> {
     let text = text.trim();
-    let after = |name: &str| -> Option<&str> {
-        let rest = text.strip_prefix(name)?;
-        (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
-    };
+    let after = |name: &str| -> Option<&str> { after(text, name) };
     if let Some(rest) = after("/redo") {
         return Some(if rest.is_empty() {
             Ok(Command::Redo)
@@ -82,16 +79,17 @@ pub(crate) fn command(text: &str) -> Option<Result<Command, RpcError>> {
     })
 }
 
-/// The words after `/tell` in a prompt's, if they are one: what the person
-/// tells an agent program at work, never sent as a prompt.
-pub(crate) fn told(text: &str) -> Option<&str> {
-    let rest = text.trim().strip_prefix("/tell")?;
+/// The words after `name`, `/tell` or `/programs`, in a prompt's, if they are
+/// one: what the person tells an agent program at work or asks of one, never
+/// sent as a prompt.
+pub(crate) fn after<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let rest = text.trim().strip_prefix(name)?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
 /// The commands every session offers beside its MCP prompts: those the one
-/// table of client commands marks the editor's, `/undo`, `/redo` and `/tell`,
-/// each with
+/// table of client commands marks the editor's, `/undo`, `/redo`, `/tell` and
+/// `/programs`, each with
 /// the table's help and arguments, so the editor offers what its parser takes
 /// and no other. The MCP prompts' own entry stands for each prompt an
 /// integration offers, which the adapter lists from the host.
@@ -439,7 +437,7 @@ mod tests {
         }
         let mut offered: Vec<String> = commands().into_iter().map(|c| c.name).collect();
         offered.sort();
-        assert_eq!(offered, ["redo", "tell", "undo"]);
+        assert_eq!(offered, ["programs", "redo", "tell", "undo"]);
         assert!(makes("restore"));
         assert!(!makes("cancel") && !makes("allow-once") && !makes(""));
     }
@@ -475,7 +473,7 @@ mod tests {
                 (!command.arguments.is_empty()).then_some(command.arguments)
             );
             assert!(
-                matches!(command_of(&typed), Some(Ok(_))) || told(&typed).is_some(),
+                matches!(command_of(&typed), Some(Ok(_))) || of_programs(&typed),
                 "{typed} is not read as a command"
             );
         }
@@ -491,10 +489,14 @@ mod tests {
         {
             let typed = format!("/{}", command.bare());
             assert!(
-                command_of(&typed).is_none() && told(&typed).is_none(),
+                command_of(&typed).is_none() && !of_programs(&typed),
                 "{typed} is read as a command"
             );
         }
+    }
+
+    fn of_programs(text: &str) -> bool {
+        after(text, "/tell").or(after(text, "/programs")).is_some()
     }
 
     fn command_of(text: &str) -> Option<Result<Command, RpcError>> {

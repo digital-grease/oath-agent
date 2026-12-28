@@ -131,8 +131,8 @@ of its budget, and several run at once.
 **Gives work to other agents you have.** Google's Antigravity, on the plan you
 pay Google for, or any program that speaks the Agent Client Protocol, takes
 whole tasks from your main agent, whatever model that runs on. It works in its
-own copy of the project, in a sandbox that holds its sign-in and runs no
-command; oath runs its commands in another. It asks when it is unsure, you can
+own copy of the project, in a sandbox that holds its sign-in and nothing else
+of yours, and oath runs its commands in another. It asks when it is unsure, you can
 speak to it as it works, a task that stops goes on where it was, and what it
 changed is read from the files, reviewed and published like any worker's.
 `oath agents add` sets one up.

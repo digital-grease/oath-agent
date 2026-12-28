@@ -980,9 +980,18 @@ impl LocalProcess {
 
     /// The extensions' directories a process `context` launches sees.
     fn extensions(&self, context: &CapabilityContext) -> CapabilityResult<Vec<ExtensionMount>> {
-        self.mounts
-            .as_ref()
-            .map_or_else(|| Ok(Vec::new()), |mounts| mounts.mounts(context))
+        let mut out = match &self.mounts {
+            Some(mounts) => mounts.mounts(context)?,
+            None => Vec::new(),
+        };
+        // And what its worker's commands are all shown.
+        out.extend(
+            self.shared
+                .iter()
+                .flat_map(|shared| shared.shows())
+                .cloned(),
+        );
+        Ok(out)
     }
 
     /// The same capability over a child's view: `root` is the view's

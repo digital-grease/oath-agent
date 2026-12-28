@@ -1832,6 +1832,13 @@
           "format": "uint64",
           "minimum": 0
         },
+        "more_cost": {
+          "description": "How much more it may cost, an amount and its currency, `1.00 USD`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "model": {
           "description": "Another model, by its own name for it.",
           "type": [

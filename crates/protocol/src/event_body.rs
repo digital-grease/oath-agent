@@ -599,6 +599,7 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 "model": task.model,
                 "effort": task.effort,
                 "continues": task.continues,
+                "not_run": created.not_run,
                 "limits": crate::dto::ProgramLimitsSummary::from(task.limits),
             }))
         }
@@ -627,11 +628,22 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 }))
                 .collect::<Vec<_>>(),
         })),
+        DomainEvent::ProgramStepBegan(began) => Some(json!({
+            "program_task_id": began.program_task_id,
+            "kind": crate::dto::ProgramStepName::from(began.kind),
+            "title": began.title,
+        })),
         DomainEvent::ProgramStepEnded(ended) => Some(json!({
             "program_task_id": ended.program_task_id,
             "kind": crate::dto::ProgramStepName::from(ended.step.kind),
             "title": ended.step.title,
             "failed": ended.step.failed,
+            "began": ended.began,
+        })),
+        DomainEvent::ProgramQuestionSettled(settled) => Some(json!({
+            "program_task_id": settled.program_task_id,
+            "message_id": settled.message_id,
+            "answered": settled.answered,
         })),
         DomainEvent::ProgramMessageReceived(received) => Some(json!({
             "program_task_id": received.program_task_id,

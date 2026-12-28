@@ -103,9 +103,10 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
 - **Agent programs.** A task your agent gives an [agent
   program](agent-programs.md) is a tool call of its own, under the program's
   name, showing what it says and does as it works. `/tell <words>` speaks to it,
-  or answers what it asked.
-- **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo` and
-  `/tell`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
+  or answers what it asked. `/programs` says what each is at, `/programs resume`
+  has a paused one go on and `/programs cancel` ends one.
+- **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`,
+  `/tell` and `/programs`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
   the editor's commands.
 - **Usage.** ACP has no place for a turn's tokens and cost, so the editor
   does not show them: `oath session show <session>` and the shell's status

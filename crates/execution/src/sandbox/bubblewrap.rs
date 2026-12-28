@@ -125,7 +125,7 @@ use oath_core::sandbox::{
 
 use super::{
     ENVIRONMENT, HostBindings, PreparedSandbox, ProcessSignal, SandboxBackend, SandboxRefusal,
-    SandboxedChild, Spawned,
+    SandboxedChild, Spawned, workspace_path,
 };
 
 /// Where bubblewrap is looked for.
@@ -552,7 +552,31 @@ impl BubblewrapBackend {
                     }
                     push(&["--ro-bind".as_ref(), host.as_ref(), target]);
                 }
-                MountSource::Workspace => push(&[bind.as_ref(), workspace.as_os_str(), target]),
+                MountSource::Workspace => {
+                    push(&[bind.as_ref(), workspace.as_os_str(), target]);
+                    // What is held in place is bound onto itself, which
+                    // changes nothing a command may do in it, and the kernel
+                    // refuses to remove or rename what something is mounted
+                    // on. Before every mask and protection, each of which is
+                    // laid over what is there by then.
+                    for name in bindings.shared.iter().flat_map(|shared| shared.held()) {
+                        let host = workspace.join(name);
+                        match std::fs::symlink_metadata(&host) {
+                            Ok(found) if !found.file_type().is_symlink() => push(&[
+                                bind.as_ref(),
+                                host.as_os_str(),
+                                workspace_path(name).as_ref(),
+                            ]),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            _ => {
+                                return Err(SandboxRefusal::new(
+                                    SandboxDenialReason::BackendFailed,
+                                    format!("{name}, which is held in place, is a link now"),
+                                ));
+                            }
+                        }
+                    }
+                }
                 MountSource::GitMetadata => {
                     // Read-only whatever the spec's access says: `.git` is
                     // never writable from a sandbox. An existing one is bound
@@ -1567,7 +1591,7 @@ impl BubblewrapBackend {
     /// its step next, which restricts itself and then replaces itself with
     /// what follows, so the forwarder and the command are restricted alike,
     /// what this host puts there to be connected to alone allowed
-    /// ([`allowed_sockets`]); and for a
+    /// (`allowed_sockets`); and for a
     /// sandbox with network the forwarder's start before the command
     /// ([`EGRESS_SCRIPT`]): `/bin/sh` inside the sandbox, under its filter, in
     /// its cgroup and its limits, runs the forwarder's first step and waits for

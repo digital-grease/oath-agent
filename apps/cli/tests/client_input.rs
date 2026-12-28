@@ -308,6 +308,11 @@ fn ctrl_z_gives_the_screen_back_and_ctrl_c_twice_leaves_with_the_output_kept() {
     let mut terminal = opened(&lab, lab.command(&[], true), 24);
     terminal.type_in(b"fix the build\r");
     terminal.wait_for(b"fixed", 1);
+    // Its answer is drawn before its turn has ended, and leaving a turn that is
+    // still running cancels it.
+    wait_until("the turn never ended", &terminal, || {
+        lab.has(|event| matches!(event, oath_core::event::DomainEvent::TurnCompleted(_)))
+    });
     terminal.type_in(b"\x1a");
     terminal.wait_for(NORMAL, 1);
     // A stop a terminal's job control would make, continued; where the

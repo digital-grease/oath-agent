@@ -213,6 +213,7 @@ pub(crate) fn add(
         }
     };
     doc["commands"] = value(commands);
+    ask_hosts(which, &mut doc, &asker)?;
     if which == Which::Antigravity {
         let own = match (args.own_rules, own_words()) {
             (Some(own), _) => own,
@@ -272,7 +273,11 @@ pub(super) fn offer_after_setup(cli: &Cli, asker: &Asker) -> Result<(), CliError
          own copy of a project, on your Google AI plan rather than an API's price.",
         tilde(&file)
     );
-    if !asker.confirm("Set it up now?", false, "`oath agents add`")? {
+    // Setup is done by now: nobody there to answer is no failure of it.
+    let now = asker
+        .confirm("Set it up now?", false, "`oath agents add`")
+        .unwrap_or(false);
+    if !now {
         println!("`oath agents add` does it whenever you like.");
         return Ok(());
     }
@@ -432,6 +437,36 @@ fn by_command(
     } else {
         name
     })
+}
+
+/// Ask which hosts a program given by its command needs. There is no default
+/// that works: it reaches nothing it is not given.
+fn ask_hosts(which: Which, doc: &mut DocumentMut, asker: &Asker) -> Result<(), CliError> {
+    let hosts = settings(which).into_iter().find(|s| s.key == "network");
+    let Some(hosts) = hosts.filter(|_| doc.get("network").is_none() && asker.closed.is_none())
+    else {
+        return Ok(());
+    };
+    println!(
+        "It reaches no site but those named here: its vendor's, for one, which its own pages name. \
+         What it is refused is said as it signs in and works."
+    );
+    loop {
+        let answer = asker.line(
+            &format!(
+                "The hosts it needs, each with its port, as {}",
+                hosts.example
+            ),
+            "--set network=...",
+        )?;
+        if answer.is_empty() {
+            return Ok(());
+        }
+        match read(hosts, &answer).and_then(|to| set(doc, hosts, Some(to))) {
+            Ok(()) => return Ok(()),
+            Err(why) => println!("  {why}"),
+        }
+    }
 }
 
 /// `program` as a file that can be run: itself where it is a path, else the

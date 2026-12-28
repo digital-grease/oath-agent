@@ -279,7 +279,7 @@ pub trait Renderer: Send {
         }
         // The tasks its agent gave agent programs, each under its own name.
         for task in &snapshot.program_tasks {
-            for line in oath_protocol::program_words::lines(task, TELL) {
+            for line in oath_protocol::program_words::lines(task, TYPED) {
                 self.line(&line);
             }
         }
@@ -416,7 +416,8 @@ pub fn describe(frame: &EventFrame) -> String {
 }
 
 /// What a person speaks to an agent program with, in either shell.
-pub(crate) const TELL: &str = ":tell";
+pub(crate) const TYPED: oath_protocol::program_words::Typed =
+    oath_protocol::program_words::Typed::SHELL;
 
 /// How one frame reads in words, or `None` for one no words describe: a
 /// person's transcript shows no raw dotted event name, which `:verbose`
@@ -426,7 +427,7 @@ pub(crate) const TELL: &str = ":tell";
 #[must_use]
 pub fn words(frame: &EventFrame) -> Option<String> {
     if frame.event.as_str().starts_with("program_task.") {
-        return oath_protocol::program_words::words(frame, TELL);
+        return oath_protocol::program_words::words(frame, TYPED);
     }
     // A command a program had run, and what came of it, is under its name.
     let whose = oath_protocol::program_words::whose(frame);

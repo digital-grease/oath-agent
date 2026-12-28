@@ -73,7 +73,7 @@ pub use fork::Forked;
 pub(crate) use fork::fork_notice;
 pub(crate) use programs::ProgramWords;
 pub use programs::{GoingOn, ProgramAtWork, Reached, persons_paused_words};
-pub(crate) use programs::{PROGRAM_TASKS, private_folder};
+pub(crate) use programs::{PROGRAM_TASKS, offers_file, private_folder};
 pub use restore::RestoreMade;
 pub use restore_listing::{FIRST_LINE_CHARS, HistoryRestore, HistoryTurn, RestoreListing};
 pub use restore_plan::RestoreAsk;
@@ -1877,6 +1877,9 @@ impl InProcessSessionRuntime {
         cancellation: Cancellation,
     ) -> RuntimeResult<Option<TurnOutcome>> {
         let unpaused = self.resume_paused(by, session_id)?;
+        if unpaused {
+            Box::pin(self.resume_programs(session_id)).await?;
+        }
         match self
             .resume_with(session_id, cancellation, Some(intent))
             .await
@@ -3989,7 +3992,8 @@ impl InProcessSessionRuntime {
             .with_tool_policy(config.harness.tools)
             // Its brokers hold the checks a person requires of a folder's
             // pass, as every broker the runtime builds does.
-            .with_required_checks(config.required_checks.clone());
+            .with_required_checks(config.required_checks.clone())
+            .with_state(config.state_dir.clone());
             // A remote agent's card is read through the same client.
             if let Some(http) = http {
                 host = host.with_remote_agents(Arc::clone(&artifacts), http);

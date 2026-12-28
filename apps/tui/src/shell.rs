@@ -758,7 +758,7 @@ impl Shell {
                                 match oath_protocol::program_words::spoken_to(
                                     &programs.0,
                                     rest,
-                                    crate::render::TELL,
+                                    crate::render::TYPED.tell,
                                 ) {
                                     Err(why) => renderer.line(&format!("({why})")),
                                     Ok((task, words)) => {
@@ -772,15 +772,29 @@ impl Shell {
                                 }
                                 continue;
                             }
-                            Some(":programs") => {
-                                // Read as `:status` is.
-                                quiet_caught_up += 1;
+                            Some(name @ ":programs") => {
+                                use oath_protocol::program_words::{OfPrograms, of_programs};
                                 let client = Arc::clone(&self.client);
-                                let shown = overlay_tx.clone();
-                                tokio::spawn(async move {
-                                    let lines = program_tasks(&client, session_id).await;
-                                    let _ = shown.send(("programs".to_owned(), lines)).await;
-                                });
+                                match of_programs(&programs.0, rest, name) {
+                                    Err(why) => renderer.line(&format!("({why})")),
+                                    Ok(OfPrograms::List) => {
+                                        // Read as `:status` is.
+                                        quiet_caught_up += 1;
+                                        let shown = overlay_tx.clone();
+                                        tokio::spawn(async move {
+                                            let lines = program_tasks(&client, session_id).await;
+                                            let _ =
+                                                shown.send(("programs".to_owned(), lines)).await;
+                                        });
+                                    }
+                                    Ok(asked) => {
+                                        let said = said_tx.clone();
+                                        tokio::spawn(async move {
+                                            let lines = ask_of_program(&client, asked).await;
+                                            let _ = said.send(lines).await;
+                                        });
+                                    }
+                                }
                                 continue;
                             }
                             Some(name @ (":status" | ":usage")) => {
@@ -1823,6 +1837,34 @@ async fn tell(
     }
 }
 
+/// `:programs resume` and `:programs cancel`: a task goes on, or ends.
+async fn ask_of_program(
+    client: &Client,
+    asked: oath_protocol::program_words::OfPrograms,
+) -> Vec<String> {
+    use oath_protocol::command::{ProgramTaskCancelParams, ProgramTaskResumeParams};
+    use oath_protocol::program_words::{OfPrograms, reached};
+    let request = match asked {
+        OfPrograms::Resume(program_task_id, with) => {
+            Request::ProgramTaskResume(ProgramTaskResumeParams {
+                program_task_id,
+                with: *with,
+            })
+        }
+        OfPrograms::Cancel(program_task_id) => {
+            Request::ProgramTaskCancel(ProgramTaskCancelParams { program_task_id })
+        }
+        OfPrograms::List => return Vec::new(),
+    };
+    vec![match client.call(request).await {
+        Ok(Response::ProgramTaskResume(went)) => format!("({})", reached(went.reached)),
+        // That it ended, and how, is told as it does.
+        Ok(Response::ProgramTaskCancel(_)) => "(it is stopped)".to_owned(),
+        Ok(_) => "(the host answered something else)".to_owned(),
+        Err(error) => format!("(not done: {})", said_by_host(&error)),
+    }]
+}
+
 /// `:programs`: each task the session gave an agent program, and what it is at.
 async fn program_tasks(client: &Client, session_id: SessionId) -> Vec<String> {
     match client
@@ -1839,7 +1881,7 @@ async fn program_tasks(client: &Client, session_id: SessionId) -> Vec<String> {
             .snapshot
             .program_tasks
             .iter()
-            .flat_map(|task| oath_protocol::program_words::lines(task, crate::render::TELL))
+            .flat_map(|task| oath_protocol::program_words::lines(task, crate::render::TYPED))
             .collect(),
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("({})", said_by_host(&error))],

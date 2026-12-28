@@ -2713,6 +2713,19 @@ fn bounded(reason: &str) -> String {
 /// writable again first, since a directory without its write bit cannot have
 /// its entries removed.
 fn remove_dir(dir: &Path) {
+    if let Err(error) = remove_whole(dir) {
+        tracing::warn!(%error, "a workspace directory could not be removed");
+    }
+}
+
+/// Remove `dir` and all in it, a folder a process could write: one it left
+/// unwritable is made writable first ([`make_removable`]). One already gone is
+/// removed.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped it.
+pub fn remove_whole(dir: &Path) -> std::io::Result<()> {
     let removed = match std::fs::remove_dir_all(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             make_writable(dir);
@@ -2720,10 +2733,9 @@ fn remove_dir(dir: &Path) {
         }
         other => other,
     };
-    if let Err(error) = removed
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(%error, "a workspace directory could not be removed");
+    match removed {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 

@@ -2147,6 +2147,8 @@ struct MoreOf {
     plan_percent: Option<u32>,
     #[serde(default)]
     past_plan_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "crate::program_tasks::money")]
+    cost: Option<oath_core::program_agent::ProgramCost>,
 }
 
 /// What a restart is of.
@@ -2167,6 +2169,7 @@ impl RestartRequest {
             more_tokens: self.more.tokens,
             more_plan_percent: self.more.plan_percent,
             more_past_plan_tokens: self.more.past_plan_tokens,
+            more_cost: self.more.cost,
             model: self.model,
             effort: self.effort,
             when_plan_returns: self.when_plan_returns,
@@ -2341,11 +2344,27 @@ impl AgentHost {
                 // One paused for a decision is waited for by nobody: naming it
                 // is what asks where it stands. One that ended as its delegator
                 // worked on is read here, or it might never be.
+                // Nor is one its host's stop left before this turn began and
+                // nobody has taken up since: it waits for a word about it, and
+                // a turn about something else is not one.
                 programs: {
                     let unread = self.unread_programs(session, &given)?;
+                    let began = oath_store::repository::session::list_turns(&reader, session)?
+                        .into_iter()
+                        .rfind(|turn| turn.agent_id.unwrap_or(turn.root_agent_id) == caller)
+                        .map(|turn| turn.started_at);
+                    let left_before = |task: &oath_core::program_agent::ProgramTask| {
+                        task.pause.is_some_and(|pause| {
+                            pause.reason
+                                == oath_core::program_agent::ProgramPauseReason::HostStopped
+                                && began.is_some_and(|began| began > pause.at)
+                        })
+                    };
                     given
                         .iter()
-                        .filter(|task| is_waited_for(task) || unread.contains(&task.id))
+                        .filter(|task| {
+                            (is_waited_for(task) && !left_before(task)) || unread.contains(&task.id)
+                        })
                         .map(|task| task.id)
                         .collect()
                 },
@@ -2672,7 +2691,16 @@ impl AgentHost {
         } else {
             self.render_results(&ended, budget.saturating_sub(reserved))?
         };
-        let mut text = head;
+        // The line that names whose results these are stays the first, where
+        // what has been read is told from what has not.
+        let (named, results) = match results.split_once('\n') {
+            Some((named, rest)) if named.starts_with(JOINED_HEADER) => {
+                (format!("{named}\n"), rest.to_owned())
+            }
+            _ => (String::new(), results),
+        };
+        let mut text = named;
+        text.push_str(&head);
         text.push_str(&results);
         text.push_str(&running);
         let word = |value: serde_json::Value| value.as_str().map(str::to_owned).unwrap_or_default();

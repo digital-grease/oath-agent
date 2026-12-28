@@ -10,12 +10,17 @@ use std::collections::VecDeque;
 use serde_json::{Value, json};
 
 use super::client::{
-    Abilities, AcpError, abilities, introduction, no_such_method, refused, session,
+    Abilities, AcpError, Setting, abilities, introduction, no_such_method, refused, session,
+    settings,
 };
 
 /// The most of what a program says heard before it has answered. **Provisional**:
 /// an answer is a kilobyte or two.
 const MOST: usize = 1024 * 1024;
+
+/// The most questions of its own it may have open. **Provisional**: a page or
+/// two.
+const MOST_ASKED: usize = 32;
 
 /// What a program is asked once it has said what it can do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +44,7 @@ pub struct Introduction {
     unread: Vec<u8>,
     abilities: Option<Result<Abilities, AcpError>>,
     did: Option<Result<(), AcpError>>,
+    settings: Vec<Setting>,
     pages: VecDeque<(Value, String)>,
 }
 
@@ -70,6 +76,7 @@ impl Introduction {
             unread: Vec::new(),
             abilities: None,
             did: None,
+            settings: Vec::new(),
             pages: VecDeque::new(),
         };
         talk.ask(
@@ -106,10 +113,19 @@ impl Introduction {
                 self.takes(&message);
             }
         }
-        if self.unread.len() > MOST {
-            self.abilities
-                .get_or_insert(Err(AcpError::Protocol("a line that does not end")));
-        }
+        // Either way it is done with: nothing it says is held without end.
+        let wrong = if self.unread.len() > MOST {
+            "a line that does not end"
+        } else if self.to_say.len() + self.pages.len() > MOST_ASKED {
+            "more questions than are answered"
+        } else {
+            return;
+        };
+        self.unread.clear();
+        self.to_say.clear();
+        self.pages.clear();
+        self.abilities.get_or_insert(Err(AcpError::Protocol(wrong)));
+        self.did.get_or_insert(Err(AcpError::Protocol(wrong)));
     }
 
     fn takes(&mut self, message: &Value) {
@@ -123,7 +139,11 @@ impl Introduction {
             Some(error) => Err(refused(error)),
             None => Ok(message.get("result").cloned().unwrap_or_default()),
         };
-        match message.get("id").and_then(Value::as_u64) {
+        let id = message.get("id").and_then(Value::as_u64);
+        if let (Some(asked::TO_OPEN | asked::TO_OPEN_AGAIN), Ok(opened)) = (id, &result) {
+            self.settings = settings(opened);
+        }
+        match id {
             Some(asked::WHAT_IT_CAN) if self.abilities.is_none() => {
                 let can = result.and_then(|answer| abilities(&answer));
                 if let Ok(can) = &can {
@@ -204,6 +224,12 @@ impl Introduction {
     #[must_use]
     pub fn abilities(&self) -> Option<&Abilities> {
         self.abilities.as_ref()?.as_ref().ok()
+    }
+
+    /// The settings of the conversation it opened, where it opened one.
+    #[must_use]
+    pub fn settings(&self) -> &[Setting] {
+        &self.settings
     }
 
     /// Why it did not say, where it refused to.

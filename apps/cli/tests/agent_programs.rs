@@ -353,6 +353,8 @@ fn a_program_is_set_up_by_its_questions_and_enabled() {
         "Not A Name",              // asked again
         "helper",                  // its name
         "y",                       // commands
+        "own.test",                // a host with no port: asked again
+        "own.test:443",            // what it reaches
         "2",                       // a setting of the list
         "",                        // left as it is
         "3",                       // max_running

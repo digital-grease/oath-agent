@@ -122,6 +122,14 @@ pub struct ProgramAgentConfig {
     /// absent: a stop nobody asked for would be a surprise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_share: Option<u32>,
+    /// The most tokens one task may use, whoever gives it: no limit when absent,
+    /// as of a share of the plan. Its delegator may set a tighter one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_tokens: Option<u64>,
+    /// The most money one task may cost, for a program given by its command that
+    /// says what it costs as it works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_cost: Option<ProgramCost>,
     /// Whether it is shown its person's own rules and skills for it, as when
     /// they run it themselves. Never their hooks or servers, which are
     /// programs.
@@ -151,6 +159,12 @@ pub struct ProgramAgentConfig {
     /// at its place in its own: its settings, or its person's words to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_files: Vec<String>,
+    /// The files and folders of a project a program given by its command is
+    /// configured in or takes instructions from, each by its path below the
+    /// project: hidden from it in one its person does not trust, as `AGENTS.md`
+    /// always is there. What they start, the program starts beside its sign-in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_files: Vec<String>,
     /// What its person says it is good for, shown to the delegating agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -336,7 +350,8 @@ impl ProgramAgentConfig {
             && (self.sign_in.is_some()
                 || !self.env.is_empty()
                 || self.conversations.is_some()
-                || !self.own_files.is_empty())
+                || !self.own_files.is_empty()
+                || !self.project_files.is_empty())
         {
             return malformed(
                 "program_agent",
@@ -364,6 +379,16 @@ impl ProgramAgentConfig {
             .is_some_and(|share| !(1..=100).contains(&share))
         {
             return malformed("program_agent.plan_share", "1 to 100 percent of a window");
+        }
+        if self.task_tokens == Some(0) || self.task_cost.is_some_and(|cost| cost.micros == 0) {
+            return malformed("program_agent", "a limit of nothing is no task at all");
+        }
+        if self.task_cost.is_some() && self.program != ProgramKind::Acp {
+            return malformed(
+                "program_agent.task_cost",
+                "only a program that speaks the protocol can say what it costs, and none that \
+                 works on a plan does",
+            );
         }
         Ok(())
     }
@@ -395,18 +420,22 @@ impl ProgramAgentConfig {
         let below = |path: &String| below_home(path);
         if !(kept.iter().all(below)
             && self.own_files.iter().all(below)
+            && self.project_files.iter().all(below)
             && self.conversations.iter().all(below))
         {
             return malformed(
                 "program_agent",
-                "a file or folder of a program's home is named by its path below it, with no \
-                 `..` in it",
+                "a file or folder of a program's home, or of a project, is named by its path \
+                 below it, with no `..` in it",
             );
         }
-        if self.own_files.len() > Self::MAX_OWN_FILES || self.env.len() > Self::MAX_CREDENTIALS {
+        if self.own_files.len() > Self::MAX_OWN_FILES
+            || self.project_files.len() > Self::MAX_OWN_FILES
+            || self.env.len() > Self::MAX_CREDENTIALS
+        {
             return malformed(
                 "program_agent",
-                "at most 32 files of its person's and 8 credentials",
+                "at most 32 files of its person's, 32 of a project's and 8 credentials",
             );
         }
         // What holds the sign-in is copied for each run and never written back,
@@ -477,6 +506,91 @@ pub struct ProgramLimits {
     /// Tokens it may use past its plan, once that has nothing left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_plan_tokens: Option<u64>,
+    /// What it may cost, by its own count of money.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ProgramCost>,
+}
+
+/// An amount of money, as a program says what it cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ProgramCost {
+    /// How much, in millionths of the currency's unit.
+    pub micros: u64,
+    /// In which currency.
+    pub currency: Currency,
+}
+
+/// A currency by its three-letter code (ISO 4217), such as `USD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+#[cfg_attr(feature = "schemars", schemars(with = "String"))]
+pub struct Currency([u8; 3]);
+
+impl TryFrom<String> for Currency {
+    type Error = DomainError;
+
+    fn try_from(code: String) -> Result<Self, DomainError> {
+        <[u8; 3]>::try_from(code.as_bytes())
+            .ok()
+            .filter(|code| code.iter().all(u8::is_ascii_uppercase))
+            .map(Self)
+            .ok_or(DomainError::Malformed {
+                field: "currency",
+                reason: "three capital letters, such as USD",
+            })
+    }
+}
+
+impl From<Currency> for String {
+    fn from(currency: Currency) -> Self {
+        currency.to_string()
+    }
+}
+
+impl std::fmt::Display for Currency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|c| write!(f, "{}", *c as char))
+    }
+}
+
+impl std::fmt::Display for ProgramCost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // To the cent, or as far as there is anything to say.
+        let (whole, rest) = (self.micros / 1_000_000, self.micros % 1_000_000);
+        let rest = format!("{rest:06}");
+        let digits = rest.trim_end_matches('0').len().max(2);
+        write!(f, "{whole}.{} {}", &rest[..digits], self.currency)
+    }
+}
+
+impl std::str::FromStr for ProgramCost {
+    type Err = DomainError;
+
+    /// An amount and its currency, such as `2.50 USD`.
+    fn from_str(said: &str) -> Result<Self, DomainError> {
+        let malformed = || DomainError::Malformed {
+            field: "cost",
+            reason: "an amount and its currency, such as \"2.50 USD\"",
+        };
+        let (amount, currency) = said.trim().split_once(' ').ok_or_else(malformed)?;
+        let (whole, rest) = amount.split_once('.').unwrap_or((amount, "0"));
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(whole) || !digits(rest) || rest.len() > 6 {
+            return Err(malformed());
+        }
+        let rest: u64 = format!("{rest:0<6}").parse().map_err(|_| malformed())?;
+        Ok(Self {
+            micros: whole
+                .parse::<u64>()
+                .ok()
+                .and_then(|whole| whole.checked_mul(1_000_000)?.checked_add(rest))
+                .ok_or_else(malformed)?,
+            currency: Currency::try_from(currency.trim().to_owned())?,
+        })
+    }
 }
 
 impl Default for ProgramLimits {
@@ -487,6 +601,7 @@ impl Default for ProgramLimits {
             tokens: None,
             plan_percent: None,
             past_plan_tokens: None,
+            cost: None,
         }
     }
 }
@@ -506,6 +621,11 @@ impl ProgramLimits {
             tokens: least(self.tokens, other.tokens),
             plan_percent: least(self.plan_percent, other.plan_percent),
             past_plan_tokens: least(self.past_plan_tokens, other.past_plan_tokens),
+            // Of two in different currencies neither is known to be the less.
+            cost: match (self.cost, other.cost) {
+                (Some(a), Some(b)) if a.currency == b.currency && b.micros < a.micros => Some(b),
+                (a, b) => a.or(b),
+            },
         }
     }
 
@@ -516,7 +636,11 @@ impl ProgramLimits {
     /// Returns [`DomainError::Malformed`].
     pub fn validate(&self) -> Result<(), DomainError> {
         let malformed = |field, reason| Err(DomainError::Malformed { field, reason });
-        if self.wall_time_ms == 0 || self.tokens == Some(0) || self.past_plan_tokens == Some(0) {
+        if self.wall_time_ms == 0
+            || self.tokens == Some(0)
+            || self.past_plan_tokens == Some(0)
+            || self.cost.is_some_and(|cost| cost.micros == 0)
+        {
             return malformed("program_limits", "a limit of nothing is no task at all");
         }
         if self
@@ -550,6 +674,13 @@ impl ProgramLimits {
             .is_some_and(|limit| used.past_plan_tokens.unwrap_or(0) >= limit)
         {
             return Some("the tokens it was given past its plan");
+        }
+        // One counted in another currency cannot be held to, so nothing more
+        // is spent under it.
+        if let (Some(limit), Some(cost)) = (self.cost, used.cost)
+            && (cost.currency != limit.currency || cost.micros >= limit.micros)
+        {
+            return Some("the money it was given");
         }
         None
     }
@@ -788,6 +919,9 @@ pub struct ProgramReport {
     /// go on past it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_plan_tokens: Option<u64>,
+    /// What it says its conversation has cost so far, for one that says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ProgramCost>,
     /// How many actions it was refused.
     #[serde(default)]
     pub refused_actions: u32,
@@ -1030,11 +1164,14 @@ mod tests {
             pay_past_plan: false,
             past_plan_tokens: None,
             plan_share: None,
+            task_tokens: None,
+            task_cost: None,
             own_rules: false,
             sign_in: None,
             env: std::collections::BTreeMap::new(),
             conversations: None,
             own_files: Vec::new(),
+            project_files: Vec::new(),
             description: None,
             data: None,
         }
@@ -1259,6 +1396,7 @@ mod tests {
             output_tokens: Some(1_000),
             plan_permille: Some(31),
             past_plan_tokens: Some(4),
+            cost: None,
             refused_actions: 0,
         };
         assert_eq!(ProgramLimits::default().reached(&used), None);
@@ -1313,6 +1451,7 @@ mod tests {
             tokens,
             plan_percent,
             past_plan_tokens,
+            cost: None,
         };
         let theirs = limits(1_000, None, Some(20), Some(50));
         let asked = limits(5_000, Some(7), Some(40), None);

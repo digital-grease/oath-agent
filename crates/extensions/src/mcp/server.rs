@@ -36,6 +36,10 @@ use super::jsonrpc::{METHOD_NOT_FOUND, McpError};
 /// protocol here is the same in each.
 pub const REVISIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// The most answers written for a program and not yet taken by it.
+/// **Provisional**: one that reads takes each as it comes.
+const MAX_UNTAKEN: usize = 256;
+
 /// The most calls one connection has open. **Provisional**: a program and its
 /// helpers ask for a few at once; past it one is told to wait its turn.
 pub const MAX_OPEN_CALLS: usize = 32;
@@ -114,8 +118,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut from = BufReader::new(from);
-    // One writer for every call's answer, so none is written into another.
-    let (say, mut said) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    // One writer for every call's answer, so none is written into another. What
+    // waits to be written is bounded: a program that takes no answer is not
+    // heard either.
+    let (say, mut said) = tokio::sync::mpsc::channel::<Value>(MAX_UNTAKEN);
     let writing = tokio::spawn(async move {
         let mut to = to;
         while let Some(message) = said.recv().await {
@@ -148,11 +154,15 @@ where
             // Several at once, which one revision allowed.
             Ok(Value::Array(messages)) => {
                 for message in messages {
-                    connection.take(message, &mut calls);
+                    connection.take(message, &mut calls).await;
                 }
             }
-            Ok(message) => connection.take(message, &mut calls),
-            Err(_) => connection.refuse(&Value::Null, PARSE_ERROR, "not JSON"),
+            Ok(message) => connection.take(message, &mut calls).await,
+            Err(_) => {
+                connection
+                    .refuse(&Value::Null, PARSE_ERROR, "not JSON")
+                    .await
+            }
         }
     };
     for stop in lock(&connection.open).values() {
@@ -166,25 +176,27 @@ where
 
 struct Connection {
     tools: Arc<dyn Tools>,
-    say: tokio::sync::mpsc::UnboundedSender<Value>,
+    say: tokio::sync::mpsc::Sender<Value>,
     open: Open,
 }
 
 impl Connection {
-    fn answer(&self, id: &Value, result: &Value) {
+    async fn answer(&self, id: &Value, result: &Value) {
         let _ = self
             .say
-            .send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            .send(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            .await;
     }
 
-    fn refuse(&self, id: &Value, code: i64, message: &str) {
-        let _ = self.say.send(json!({
+    async fn refuse(&self, id: &Value, code: i64, message: &str) {
+        let refused = json!({
             "jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}
-        }));
+        });
+        let _ = self.say.send(refused).await;
     }
 
     /// Take one message: answer it, begin its call, or pass over it.
-    fn take(&self, message: Value, calls: &mut tokio::task::JoinSet<()>) {
+    async fn take(&self, message: Value, calls: &mut tokio::task::JoinSet<()>) {
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str);
         let params = message.get("params").cloned().unwrap_or(Value::Null);
@@ -203,53 +215,60 @@ impl Connection {
             (None, Some(_)) => return,
             (Some(_), None) if message.get("result").or(message.get("error")).is_some() => return,
             (id, _) => {
-                self.refuse(&id.unwrap_or(Value::Null), INVALID_REQUEST, "not a request");
+                self.refuse(&id.unwrap_or(Value::Null), INVALID_REQUEST, "not a request")
+                    .await;
                 return;
             }
         };
         match method {
-            "initialize" => self.answer(&id, &initialized(&params)),
-            "ping" => self.answer(&id, &json!({})),
+            "initialize" => self.answer(&id, &initialized(&params)).await,
+            "ping" => self.answer(&id, &json!({})).await,
             "tools/list" => {
                 let tools: Vec<Value> = self.tools.offered().iter().map(described).collect();
-                self.answer(&id, &json!({ "tools": tools }));
+                self.answer(&id, &json!({ "tools": tools })).await;
             }
-            "tools/call" => self.call(id, &params, calls),
-            _ => self.refuse(&id, METHOD_NOT_FOUND, "this server has no such method"),
+            "tools/call" => self.call(id, &params, calls).await,
+            _ => {
+                self.refuse(&id, METHOD_NOT_FOUND, "this server has no such method")
+                    .await
+            }
         }
     }
 
-    fn call(&self, id: Value, params: &Value, calls: &mut tokio::task::JoinSet<()>) {
+    async fn call(&self, id: Value, params: &Value, calls: &mut tokio::task::JoinSet<()>) {
         let name = params
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
         if !self.tools.offered().iter().any(|tool| tool.name == name) {
-            self.refuse(&id, INVALID_PARAMS, "this server offers no such tool");
+            self.refuse(&id, INVALID_PARAMS, "this server offers no such tool")
+                .await;
             return;
         }
         let key = id.to_string();
         let (stop, stopped) = watch::channel(false);
-        {
+        let refused = {
             let mut open = lock(&self.open);
             if open.contains_key(&key) {
-                drop(open);
-                self.refuse(&id, INVALID_REQUEST, "a call of that id is still open");
-                return;
+                Some(None)
+            } else if open.len() >= MAX_OPEN_CALLS {
+                Some(Some(format!(
+                    "{MAX_OPEN_CALLS} calls are already being worked on; ask again once one of \
+                     them has ended"
+                )))
+            } else {
+                open.insert(key.clone(), stop);
+                None
             }
-            if open.len() >= MAX_OPEN_CALLS {
-                drop(open);
-                self.answer(
-                    &id,
-                    &result(&Answered::failed(format!(
-                        "{MAX_OPEN_CALLS} calls are already being worked on; ask again once one \
-                         of them has ended"
-                    ))),
-                );
-                return;
+        };
+        match refused {
+            None => {}
+            Some(None) => {
+                let why = "a call of that id is still open";
+                return self.refuse(&id, INVALID_REQUEST, why).await;
             }
-            open.insert(key.clone(), stop);
+            Some(Some(why)) => return self.answer(&id, &result(&Answered::failed(why))).await,
         }
         let arguments = params
             .get("arguments")
@@ -279,16 +298,18 @@ impl Connection {
                         let _ = say.send(json!({
                             "jsonrpc": "2.0", "method": "notifications/progress",
                             "params": {"progressToken": token, "progress": told},
-                        }));
+                        })).await;
                     }
                 }
             };
             lock(&open).remove(&key);
             // One it gave up on is not answered.
             if !*given_up.borrow() {
-                let _ = say.send(json!({
-                    "jsonrpc": "2.0", "id": id, "result": result(&answered),
-                }));
+                let _ = say
+                    .send(json!({
+                        "jsonrpc": "2.0", "id": id, "result": result(&answered),
+                    }))
+                    .await;
             }
         });
     }
@@ -560,5 +581,39 @@ mod tests {
             McpError::TooLarge("a line")
         );
         assert_eq!(*lock(&talk.tools.stopped), MAX_OPEN_CALLS);
+    }
+
+    // One that asks without end and takes no answer is not heard past a bound.
+    #[tokio::test]
+    async fn a_program_that_takes_no_answer_is_not_heard_without_end() {
+        const ASKED: usize = 20_000;
+        let Talk {
+            mut to, mut from, ..
+        } = Talk::new();
+        let said = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&said);
+        let asking = tokio::spawn(async move {
+            for id in 0..ASKED {
+                let ask = json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+                to.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+                count.store(id + 1, std::sync::atomic::Ordering::SeqCst);
+            }
+            to
+        });
+        let heard = || said.load(std::sync::atomic::Ordering::SeqCst);
+        let mut before = usize::MAX;
+        while heard() != before {
+            before = heard();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(before < ASKED, "all {before} were taken");
+        let mut line = String::new();
+        for id in 0..ASKED {
+            line.clear();
+            from.read_line(&mut line).await.unwrap();
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(answer["id"], id);
+        }
+        asking.await.unwrap();
     }
 }

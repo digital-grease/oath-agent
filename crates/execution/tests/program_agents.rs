@@ -627,11 +627,14 @@ impl TaskLab {
                 pay_past_plan: false,
                 past_plan_tokens: None,
                 plan_share: None,
+                task_tokens: None,
+                task_cost: None,
                 own_rules: true,
                 sign_in: None,
                 env: std::collections::BTreeMap::new(),
                 conversations: None,
                 own_files: Vec::new(),
+                project_files: Vec::new(),
                 description: None,
                 data: None,
             },
@@ -1118,6 +1121,7 @@ async fn a_program_that_speaks_nothing_runs_by_its_command_with_its_task_on_its_
         env: std::collections::BTreeMap::new(),
         conversations: None,
         own_files: Vec::new(),
+        project_files: Vec::new(),
         ..tasks.config
     };
     tasks.config.validate().unwrap();

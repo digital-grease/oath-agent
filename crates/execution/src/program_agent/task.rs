@@ -107,6 +107,55 @@ pub struct PreparedRun {
     _start: StartFolder,
 }
 
+/// What of a project a program is not shown as it is, each by its path below
+/// the project.
+///
+/// Its own sandbox shows something in place of each, and its commands' hold each
+/// in place, so that none of them can take away what hides it
+/// ([`crate::sandbox::shared::Shared::holding`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hidden {
+    /// The folder shown as the host wrote it, there or not: a known program's.
+    pub folder: Option<String>,
+    /// What is shown empty where it is there: a file, or a folder.
+    pub others: Vec<String>,
+}
+
+impl Hidden {
+    /// What the program `config` names is not shown of a project its person
+    /// trusts, or does not.
+    #[must_use]
+    pub fn from(config: &ProgramAgentConfig, trusted: bool) -> Self {
+        let owned = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        match super::known::known(config.program) {
+            Some(known) => Self {
+                folder: Some(known.project_folder.to_owned()),
+                others: if trusted {
+                    Vec::new()
+                } else {
+                    owned(known.project_files)
+                },
+            },
+            None if trusted => Self::default(),
+            None => Self {
+                folder: None,
+                others: owned(&["AGENTS.md"])
+                    .into_iter()
+                    .chain(config.project_files.iter().cloned())
+                    .collect::<std::collections::BTreeSet<String>>()
+                    .into_iter()
+                    .collect(),
+            },
+        }
+    }
+
+    /// Each of them that is in the project at `view`.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.folder.iter().chain(&self.others).cloned().collect()
+    }
+}
+
 /// Why a task could not be started, for the person or the delegating agent.
 #[derive(Debug, thiserror::Error)]
 pub enum NotStarted {
@@ -116,6 +165,13 @@ pub enum NotStarted {
     /// It is signed out, or was never signed in.
     #[error("{0} is not signed in")]
     NotSignedIn(String),
+    /// Something of the project that is hidden from it is a link, which nothing
+    /// can hold in place: a command could put another in its stead.
+    #[error(
+        "`{0}` in this project is a link, which cannot be hidden from it safely: make it a file or \
+         a folder of its own"
+    )]
+    Linked(String),
     /// What it is started from could not be written.
     #[error("what it is started from could not be written: {0}")]
     Io(#[from] std::io::Error),
@@ -159,23 +215,20 @@ impl ProgramRun<'_> {
         mounts.extend(program.mounts);
         mounts.extend(self.conversations());
         mounts.extend(self.made.map(|made| made.mount(known)));
-        let hidden: &[&str] = if self.trusted {
-            &[]
-        } else {
-            known.project_files
-        };
-        // What is laid over the project's folder for it needs that folder to be
+        let hidden = Hidden::from(self.config, self.trusted);
+        // What is laid over a folder of the project needs that folder to be
         // there: a sandbox that may not write the view cannot make it, and a
         // command run beside this may make it later, with a hook in it. In a
         // view nobody may write, the host included, nobody does.
-        let folders: &[&str] = match std::fs::create_dir(self.view.join(known.project_folder)) {
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => &[],
-            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(error.into());
-            }
-            _ => &[known.project_folder],
-        };
-        mounts.extend(start.hiding(self.view, folders, hidden));
+        if let Err(error) = std::fs::create_dir(self.view.join(known.project_folder))
+            && !matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+            )
+        {
+            return Err(error.into());
+        }
+        mounts.extend(start.hiding(self.view, &hidden)?);
         Ok(PreparedRun {
             mounts,
             command: start::command(
@@ -200,25 +253,33 @@ impl ProgramRun<'_> {
         let mut left_out = 0;
         let mut configuration = match self.home.filter(|_| self.config.own_rules) {
             Some(home) => {
-                let (files, out) = worker::words_below(
+                // A skill's programs are shown as the words they are, and run
+                // apart from it ([`own_skills`]).
+                let found = worker::words_below(
                     &home.join(known.configuration),
                     known.own_words,
                     home,
                     self.secrets,
+                    true,
                 );
-                left_out += out;
-                files
+                left_out += found.left_out;
+                found.files
             }
             None => Vec::new(),
         };
         let mut shown = Vec::new();
         let mut helpers = Vec::new();
         if self.trusted {
-            let (files, out) = worker::words_below(
+            let worker::Found {
+                files,
+                left_out: out,
+                ..
+            } = worker::words_below(
                 &self.view.join(known.project_folder),
                 known.project_words,
                 self.view,
                 self.secrets,
+                true,
             );
             left_out += out;
             // Its agents are written again with the host's list of tools, and
@@ -285,6 +346,7 @@ impl ProgramRun<'_> {
         let mut mounts = start.mounts();
         mounts.extend(program.mounts);
         mounts.extend(self.conversations());
+        mounts.extend(start.hiding(self.view, &Hidden::from(self.config, self.trusted))?);
         Ok(PreparedRun {
             mounts,
             command: start::command(
@@ -320,8 +382,87 @@ pub fn own_files(
         return (Files::new(), 0);
     };
     let names: Vec<&str> = config.own_files.iter().map(String::as_str).collect();
-    worker::words_below(home, &names, home, secrets)
+    let found = worker::words_below(home, &names, home, secrets, false);
+    (found.files, found.left_out)
 }
+
+/// Its person's own skills for the program `config` names, copied below `into`,
+/// a folder of the host's own, with what each runs: shown to the commands it has
+/// run where the program finds them, so that a skill which says to run a file of
+/// its own can. `None` where there are none, or the person does not show it
+/// theirs.
+///
+/// # Errors
+///
+/// Returns the I/O error that stopped them being copied.
+pub fn own_skills(
+    config: &ProgramAgentConfig,
+    home: Option<&Path>,
+    secrets: &SecretRules,
+    into: &Path,
+) -> std::io::Result<Option<ExtensionMount>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some((known, home)) = super::known::known(config.program)
+        .zip(home)
+        .filter(|_| config.own_rules && config.commands)
+    else {
+        return Ok(None);
+    };
+    let from = home.join(known.configuration);
+    let found = worker::words_below(&from, &[SKILLS], home, secrets, true);
+    if found.programs.is_empty() {
+        return Ok(None);
+    }
+    crate::isolation::remove_whole(into)?;
+    for (path, content) in &found.files {
+        let place = into.join(path);
+        if let Some(parent) = place.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&place, content)?;
+        let mode = if found.programs.contains(path) {
+            0o700
+        } else {
+            0o600
+        };
+        std::fs::set_permissions(&place, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(Some(ExtensionMount::package(
+        format!(
+            "{}/{}/{SKILLS}",
+            crate::sandbox::HOME_TARGET,
+            known.configuration
+        ),
+        into.join(SKILLS),
+    )))
+}
+
+/// The folder skills are in, of a known program's configuration.
+const SKILLS: &str = "skills";
+
+/// What the project at `view` sets for the program `config` names that this host
+/// starts none of: its hooks, servers and plugins, each by its path in the
+/// project. A hook may be the project's own safeguard, so whoever gives the task
+/// and its person are told.
+#[must_use]
+pub fn not_run(config: &ProgramAgentConfig, view: &Path) -> Vec<String> {
+    let Some(known) = super::known::known(config.program) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = std::fs::read_dir(view.join(known.project_folder))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| !known.project_words.contains(&name.as_str()))
+        .map(|name| format!("{}/{name}", known.project_folder))
+        .collect();
+    out.sort_unstable();
+    out.truncate(MOST_NAMED);
+    out
+}
+
+/// The most of them named.
+const MOST_NAMED: usize = 8;
 
 #[cfg(test)]
 mod tests {
@@ -338,5 +479,80 @@ mod tests {
                 assert!(told.len() < 2_000, "{} bytes of the host's own", told.len());
             }
         }
+    }
+
+    fn antigravity(commands: bool) -> ProgramAgentConfig {
+        let mut config = known::tests::config();
+        config.commands = commands;
+        config.own_rules = true;
+        config
+    }
+
+    // A skill that says to run a file of its own works as it does for its person:
+    // what the commands are shown keeps which files are run, and holds nothing that
+    // looks like a secret.
+    #[test]
+    fn a_persons_skill_is_shown_to_commands_with_what_it_runs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let place = tempfile::tempdir().unwrap();
+        let known = known::known(antigravity(true).program).unwrap();
+        let home = place.path().join("home");
+        let skill = home.join(known.configuration).join("skills/greet");
+        std::fs::create_dir_all(&skill).unwrap();
+        let secrets = SecretRules::built_in();
+        let into = place.path().join("own");
+        std::fs::write(skill.join("SKILL.md"), "Run greet.sh.").unwrap();
+        let shown = |config| own_skills(&config, Some(&home), &secrets, &into).unwrap();
+        assert_eq!(
+            shown(antigravity(true)),
+            None,
+            "words alone are its own to read"
+        );
+        for (name, mode) in [("greet.sh", 0o755), (".env", 0o755)] {
+            std::fs::write(skill.join(name), "x").unwrap();
+            std::fs::set_permissions(skill.join(name), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        assert_eq!(shown(antigravity(false)), None, "it runs nothing");
+        let mount = shown(antigravity(true)).unwrap();
+        assert_eq!(
+            mount.target(),
+            format!(
+                "{}/{}/skills",
+                crate::sandbox::HOME_TARGET,
+                known.configuration
+            )
+        );
+        let mode = |name: &str| {
+            std::fs::metadata(into.join("skills/greet").join(name))
+                .map(|meta| meta.permissions().mode() & 0o777)
+                .ok()
+        };
+        assert_eq!(mode("greet.sh"), Some(0o700));
+        assert_eq!(mode("SKILL.md"), Some(0o600));
+        assert_eq!(mode(".env"), None);
+    }
+
+    // What a project sets that is not started is named, and what it says in words is
+    // not; and what a project nobody trusts says is hidden, whoever's program it is.
+    #[test]
+    fn what_is_not_started_is_named_and_what_is_not_trusted_is_hidden() {
+        let view = tempfile::tempdir().unwrap();
+        let config = antigravity(true);
+        let known = known::known(config.program).unwrap();
+        let folder = view.path().join(known.project_folder);
+        std::fs::create_dir_all(folder.join(known.project_words[0])).unwrap();
+        assert_eq!(not_run(&config, view.path()), Vec::<String>::new());
+        std::fs::write(folder.join("hooks.json"), "{}").unwrap();
+        assert_eq!(
+            not_run(&config, view.path()),
+            [format!("{}/hooks.json", known.project_folder)]
+        );
+        let mut own = config.clone();
+        own.program = oath_core::program_agent::ProgramKind::Acp;
+        own.project_files = vec![".own".to_owned()];
+        assert_eq!(Hidden::from(&own, true), Hidden::default());
+        assert_eq!(Hidden::from(&own, false).names(), [".own", "AGENTS.md"]);
+        assert!(not_run(&own, view.path()).is_empty(), "none it is known by");
     }
 }

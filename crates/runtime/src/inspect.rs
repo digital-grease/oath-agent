@@ -461,6 +461,8 @@ pub struct ProgramTaskInspection {
     pub program: String,
     /// What the task is for, its first words.
     pub objective: String,
+    /// The step it says it is at, for one at work.
+    pub doing: Option<String>,
     /// What it asks and waits for the answer to, oldest first.
     pub questions: Vec<oath_core::agent::AgentMessage>,
     /// Its result, where it ended and no agent has read it yet.
@@ -503,7 +505,7 @@ pub fn program_tasks(
                 its.map(|event| event.occurred_at)
             };
             if let Some(at) = now.or_else(last) {
-                task.worked_ms = crate::program_time::worked_until(db, &task, at)?;
+                task.worked_ms = crate::program_time::worked_until(db, events, &task, at)?;
             }
         }
         let unread = if task.ended_at.is_some() {
@@ -512,12 +514,19 @@ pub fn program_tasks(
             None
         };
         let thread = agent_message::with_program_task(&reader, task.id)?;
+        let settled = |id: oath_core::ids::AgentMessageId| {
+            all.iter().any(|event| {
+                matches!(&event.payload, DomainEvent::ProgramQuestionSettled(settled)
+                    if settled.message_id == id)
+            })
+        };
         let questions = thread
             .iter()
             .filter(|message| {
                 task.ended_at.is_none()
                     && message.from_agent_id.is_none()
                     && message.r#type == oath_core::agent::MessageType::Question
+                    && !settled(message.id)
                     && !thread.iter().any(|m| m.in_reply_to == Some(message.id))
             })
             .cloned()
@@ -528,6 +537,24 @@ pub fn program_tasks(
             objective: task_repo::get(&reader, task.task_id)?
                 .map(|task| first_words(&task.objective))
                 .unwrap_or_default(),
+            doing: task
+                .is_running()
+                .then(|| {
+                    all.iter().rev().find_map(|event| {
+                        if event.task_id != Some(task.task_id) {
+                            return None;
+                        }
+                        match &event.payload {
+                            DomainEvent::ProgramStepBegan(began) => Some(Some(began.title.clone())),
+                            DomainEvent::ProgramStepEnded(_)
+                            | DomainEvent::ProgramSaid(_)
+                            | DomainEvent::ProgramTaskStarted(_) => Some(None),
+                            _ => None,
+                        }
+                    })
+                })
+                .flatten()
+                .flatten(),
             questions,
             unread,
             task,

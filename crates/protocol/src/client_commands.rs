@@ -399,11 +399,12 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
     ClientCommand {
         name: ":programs",
         aliases: &[],
-        arguments: "",
-        help: "list the tasks the session gave agent programs, and what each is at",
+        arguments: "[resume|cancel [<program's task>] [--minutes <n> ...]]",
+        help: "list the tasks the session gave agent programs and what each is at; have a paused \
+               one go on, with more to work with if you say so; or cancel one",
         line_shell: SHELL,
         client: CLIENT,
-        editor: Offered::No("the editor shows each as its own tool call"),
+        editor: EDITOR,
         example: ":programs",
     },
     ClientCommand {

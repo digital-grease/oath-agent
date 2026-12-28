@@ -73,24 +73,24 @@ host.shutdown(socket.SHUT_WR)
 threading.Event().wait()
 "#;
 
-const CONFIGURED: &str = "schema_version = 1\nprotocol = \"program\"\nprogram = \"antigravity\"\n\
+pub(crate) const CONFIGURED: &str = "schema_version = 1\nprotocol = \"program\"\nprogram = \"antigravity\"\n\
                           commands = true\nwall_time_minutes = 5\n";
 
 /// A window of the stand-in's plan, with `left` of it.
-fn window(models: &str, left: f64, until: Option<&str>) -> Value {
+pub(crate) fn window(models: &str, left: f64, until: Option<&str>) -> Value {
     json!({"name": models, "description": format!("Models within this group: {models}"),
            "buckets": [{"id": format!("{models}-week"), "window": "7d",
                         "remaining_fraction": left, "reset_time": until}]})
 }
 
 pub(crate) struct Lab {
-    dir: crate::scratch::Scratch,
+    pub(crate) dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<FixedClock>,
     keyring: Arc<MemoryKeyring>,
-    timing: ProgramTiming,
+    pub(crate) timing: ProgramTiming,
     /// Whether its hosts run Python.
     python: bool,
 }
@@ -491,7 +491,7 @@ impl Lab {
 }
 
 /// Longer than anything here takes on a loaded host.
-const PATIENCE: Duration = Duration::from_secs(120);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(120);
 
 /// A model's answer that calls `tool`.
 pub(crate) fn call(tool: &str, arguments: Value) -> Value {
@@ -504,7 +504,7 @@ pub(crate) fn call(tool: &str, arguments: Value) -> Value {
     )
 }
 
-fn delegate(role: &str, objective: &[&str]) -> Value {
+pub(crate) fn delegate(role: &str, objective: &[&str]) -> Value {
     call(
         "agents.delegate_program",
         json!({"program": "antigravity", "role": role, "objective": objective.join("\n")}),
@@ -544,7 +544,7 @@ pub(crate) fn fixed(answer: Value) -> Box<dyn Fn(&Value) -> Value + Send + Sync>
 }
 
 /// Wait until `done`, however long a loaded host takes.
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let began = std::time::Instant::now();
     while !done() {
         assert!(began.elapsed() < PATIENCE, "never: {what}");
@@ -1027,7 +1027,10 @@ async fn a_task_out_of_time_is_paused_and_goes_on_with_more() {
 
 /// The host a program is at work in, stopped as a host stops: what it leaves is
 /// what the next finds.
-async fn begun(lab: &Arc<Lab>, objective: &[&str]) -> (InProcessSessionRuntime, SessionId) {
+pub(crate) async fn begun(
+    lab: &Arc<Lab>,
+    objective: &[&str],
+) -> (InProcessSessionRuntime, SessionId) {
     let model = model(vec![
         fixed(delegate("implementer", objective)),
         fixed(call("agents.join", json!({}))),
@@ -1045,7 +1048,7 @@ async fn begun(lab: &Arc<Lab>, objective: &[&str]) -> (InProcessSessionRuntime, 
 }
 
 /// Run the session's waiting turn in the background.
-fn going(
+pub(crate) fn going(
     host: &InProcessSessionRuntime,
     session: SessionId,
 ) -> (
@@ -1127,6 +1130,7 @@ async fn a_program_whose_host_died_is_paused_where_it_was() {
         &lab,
         &[
             "DO write src/a.rs one",
+            "DO use 900 200",
             "DO step one",
             "DO wait",
             "DO report One.",
@@ -1158,6 +1162,11 @@ async fn a_program_whose_host_died_is_paused_where_it_was() {
     assert_eq!(recovered.counts.program_tasks_stopped, 1);
     let task = &lab.tasks(session)[0];
     assert!(task.worked_ms > 0, "what it worked counts: {task:?}");
+    let used = task.report.as_ref().expect("and what it used");
+    assert_eq!(
+        (used.input_tokens, used.output_tokens),
+        (Some(900), Some(200))
+    );
     assert_eq!(
         task.pause.map(|p| p.reason),
         Some(ProgramPauseReason::HostStopped)

@@ -35,10 +35,10 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
-use oath_core::event::{DomainEvent, ProgramPlanEntry, ProgramPlanStatus};
+use oath_core::event::{DomainEvent, ProgramPlanEntry, ProgramPlanStatus, ProgramSoFar};
 use oath_core::ids::{AgentMessageId, EventId, ExtensionId, ProcessId, ProgramTaskId, SessionId};
 use oath_core::program_agent::{
-    ProgramAgentConfig, ProgramPause, ProgramPauseReason, ProgramReport, ProgramStep,
+    ProgramAgentConfig, ProgramCost, ProgramPause, ProgramPauseReason, ProgramReport, ProgramStep,
     ProgramStepKind, ProgramTask, ProgramTaskEnding,
 };
 use oath_execution::background::ChannelControl;
@@ -139,8 +139,9 @@ pub(crate) const GO_ON: &str = "Go on with your task from where you were.";
 pub(crate) enum Told {
     /// Its program was told something.
     Words,
-    /// What its task goes on with was changed; it is read again.
-    Extended,
+    /// What its task goes on with was changed; it is read again, and this is
+    /// answered once it was. A worker that is letting go never answers.
+    Extended(oneshot::Sender<()>),
     /// Its task is cancelled, and why.
     Cancel(String),
     /// Its task is paused.
@@ -384,6 +385,8 @@ struct Side {
     may: May,
     /// The terminals it was offered, where it was.
     terminals: Option<crate::program_terminal::Terminals>,
+    /// This host's tools for its task.
+    calls: ProgramCalls,
 }
 
 /// What a program's steps are judged by.
@@ -399,19 +402,44 @@ struct May {
 }
 
 impl May {
-    fn of(config: &ProgramAgentConfig, writes: bool) -> Self {
+    /// What a program configured as `config`, started from `sign_in`, may do.
+    fn of(config: &ProgramAgentConfig, sign_in: Option<&ProgramSignIn>, writes: bool) -> Self {
         let home = oath_execution::sandbox::HOME_TARGET;
-        let files = known::Way::of(config).map_or_else(Vec::new, |way| way.files);
+        // What was kept is what is there, whether or not anybody names it.
+        let files = sign_in.into_iter().flat_map(ProgramSignIn::files);
         Self {
             writes,
             own: known::known(config.program)
                 .is_none()
                 .then_some(config.commands),
             sign_in: std::iter::once(oath_execution::program_agent::start::TARGET.to_owned())
-                .chain(files.into_iter().map(|file| format!("{home}/{file}")))
+                .chain(files.map(|file| format!("{home}/{file}")))
                 .collect(),
         }
     }
+}
+
+/// The place in its sandbox that a program names as `path`: from the folder it
+/// works in where that is not absolute, and with no `.` or `..` in it.
+fn placed(path: &str) -> String {
+    let path = path.strip_prefix("file://").unwrap_or(path);
+    let whole = match path.strip_prefix("~/") {
+        Some(below) => format!("{}/{below}", oath_execution::sandbox::HOME_TARGET),
+        None if path == "~" => oath_execution::sandbox::HOME_TARGET.to_owned(),
+        None if path.starts_with('/') => path.to_owned(),
+        None => format!("{}/{path}", oath_execution::sandbox::WORKSPACE_TARGET),
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in whole.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }
 
 /// Whether a program may take a step it asks permission for: reading its view,
@@ -425,12 +453,12 @@ impl May {
 /// lets it run none, changes a file where its task changes none or outside its
 /// view, or touches its sign-in.
 fn may(asked: &PermissionAsked, may: &May) -> bool {
-    let in_view = |path: &String| {
-        let below = path
-            .strip_prefix(oath_execution::sandbox::WORKSPACE_TARGET)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-        below && !path.split('/').any(|part| part == "..")
+    // Everything is below the root, whose name ends where theirs begins.
+    let below = |path: &str, folder: &str| {
+        path.strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || folder == "/")
     };
+    let in_view = |path: &String| below(path, oath_execution::sandbox::WORKSPACE_TARGET);
     // A path only its arguments name is judged as one it touches.
     let named: Vec<String> = asked
         .input
@@ -442,23 +470,28 @@ fn may(asked: &PermissionAsked, may: &May) -> bool {
             name.contains("path") || name.contains("file") || name.contains("dir")
         })
         .filter_map(|(_, value)| value.as_str())
-        .filter(|value| value.starts_with('/'))
         .map(str::to_owned)
         .collect();
-    let paths: Vec<&String> = asked.paths.iter().chain(&named).collect();
+    // Each as the place it names, however it is written.
+    let paths: Vec<String> = asked
+        .paths
+        .iter()
+        .chain(&named)
+        .map(|p| placed(p))
+        .collect();
     let writes = may.writes;
     if let Some(commands) = may.own {
-        let of_the_sign_in = |path: &&String| {
-            may.sign_in.iter().any(|kept| {
-                path.strip_prefix(kept.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
+        // One of its files, or a folder one of them is in.
+        let of_the_sign_in = |path: &String| {
+            may.sign_in
+                .iter()
+                .any(|kept| below(path, kept) || below(kept, path))
         };
         return !paths.iter().any(of_the_sign_in)
             && match asked.step.kind {
                 Some(ProgramStepKind::Execute) => commands,
                 Some(ProgramStepKind::Edit | ProgramStepKind::Delete | ProgramStepKind::Move) => {
-                    writes && paths.iter().all(|path| in_view(path))
+                    writes && paths.iter().all(&in_view)
                 }
                 _ => true,
             };
@@ -468,7 +501,7 @@ fn may(asked: &PermissionAsked, may: &May) -> bool {
         Some(ProgramStepKind::Edit | ProgramStepKind::Delete | ProgramStepKind::Move) => writes,
         _ => false,
     };
-    allowed && !paths.is_empty() && paths.iter().all(|path| in_view(path))
+    allowed && !paths.is_empty() && paths.iter().all(in_view)
 }
 
 #[async_trait]
@@ -484,7 +517,16 @@ impl AcpWorker for Side {
     }
 
     async fn permits(&self, asked: PermissionAsked) -> bool {
-        let permitted = may(&asked, &self.may);
+        let mut permitted = may(&asked, &self.may);
+        // Looking on the web is its person's to allow, whoever's tool does it.
+        if permitted && self.may.own.is_some() && asked.step.kind == Some(ProgramStepKind::Fetch) {
+            let why = asked
+                .step
+                .title
+                .as_deref()
+                .unwrap_or("something it did not name");
+            permitted = self.calls.may_look(why).await;
+        }
         if !permitted {
             let _ = self.to.send(FromProgram::Refused);
         }
@@ -599,10 +641,14 @@ struct SoFar {
     worked: Duration,
     /// What it used before this turn.
     used: ProgramReport,
-    /// What its plan showed.
+    /// What its plan showed since this worker began.
     plan: Used,
+    /// The share of its plan it had used before that, in tenths of a percent.
+    plan_before: u32,
     /// What it used past it.
     past: PastPlan,
+    /// What it last said its conversation cost.
+    cost_said: Option<ProgramCost>,
     report: Option<Reported>,
     /// The last it said, whole.
     said: String,
@@ -612,6 +658,46 @@ struct SoFar {
     /// Whether it has said nothing since, so that what it said before is not
     /// taken for its result.
     silent_since: bool,
+}
+
+impl SoFar {
+    /// Take one more look at its plan, for a task on `model`.
+    fn look_at(&mut self, plan: &Plan, model: Option<&str>) {
+        self.plan.look(plan, model);
+        // Added to what earlier workers saw, whichever window each saw most of:
+        // never less than it used of any one.
+        if let Some(now) = self.plan.permille() {
+            self.used.plan_permille = Some(self.plan_before.saturating_add(now));
+        }
+    }
+
+    /// What it says its conversation cost, by a count that starts again
+    /// whenever the program does or goes on, as the program likes.
+    fn costs(&mut self, said: ProgramCost) {
+        let before = self.cost_said.replace(said);
+        let more = match before {
+            Some(before) if before.currency == said.currency && said.micros >= before.micros => {
+                said.micros - before.micros
+            }
+            // Its count began anew, or this is the first of it since this
+            // worker began.
+            _ => match self.used.cost {
+                Some(held) if before.is_none() && said.micros >= held.micros => {
+                    said.micros - held.micros
+                }
+                _ => said.micros,
+            },
+        };
+        self.used.cost = Some(ProgramCost {
+            micros: self
+                .used
+                .cost
+                .filter(|held| held.currency == said.currency)
+                .map_or(0, |held| held.micros)
+                .saturating_add(more),
+            currency: said.currency,
+        });
+    }
 }
 
 /// What is to become of a task once a run is over.
@@ -737,6 +823,7 @@ impl Worker {
             used: self.given.report.clone().unwrap_or_default(),
             ..SoFar::default()
         };
+        so_far.plan_before = so_far.used.plan_permille.unwrap_or(0);
         so_far.past.before = so_far.used.past_plan_tokens.unwrap_or(0);
         so_far.past.within = so_far.used.tokens();
         let outcome = self.through(&mut inbox, &mut so_far).await;
@@ -835,7 +922,10 @@ impl Worker {
                             Outcome::Left
                         };
                     }
-                    Some(Told::Extended) => self.look_again(),
+                    Some(Told::Extended(heard)) => {
+                        self.look_again();
+                        let _ = heard.send(());
+                    }
                     // Said when it starts.
                     Some(Told::Words) => {}
                 },
@@ -897,8 +987,9 @@ impl Worker {
                     Some(Told::Cancel(why)) => return Some(Outcome::cancelled(&why)),
                     Some(Told::Words) => {}
                     // Told to go on now, with another model or on a word.
-                    Some(Told::Extended) => {
+                    Some(Told::Extended(heard)) => {
                         self.look_again();
+                        let _ = heard.send(());
                         if !self.given.pause.is_some_and(goes_on_later) {
                             return None;
                         }
@@ -1081,6 +1172,43 @@ impl Worker {
     }
 }
 
+/// What a program that is only starting was told that stops it.
+enum ToldToStop {
+    Cancelled(String),
+    Paused(ProgramPauseReason),
+}
+
+impl ToldToStop {
+    /// What its task comes to, `begun` or not.
+    fn outcome(self, begun: bool) -> Outcome {
+        match self {
+            Self::Cancelled(why) => Outcome::cancelled(&why),
+            Self::Paused(reason) if begun => Outcome::Paused {
+                reason,
+                until: None,
+            },
+            // Left as it is recorded, to be started later.
+            Self::Paused(_) => Outcome::Left,
+        }
+    }
+}
+
+/// Wait until a program that is only starting is told to stop. Whatever else it
+/// is told is read again once it has begun.
+async fn told_to_stop(inbox: &mut mpsc::UnboundedReceiver<Told>) -> ToldToStop {
+    loop {
+        match inbox.recv().await {
+            None => return ToldToStop::Paused(ProgramPauseReason::HostStopped),
+            Some(Told::Cancel(why)) => return ToldToStop::Cancelled(why),
+            Some(Told::Pause(reason)) => return ToldToStop::Paused(reason),
+            Some(Told::Extended(heard)) => {
+                let _ = heard.send(());
+            }
+            Some(Told::Words) => {}
+        }
+    }
+}
+
 /// Records a program's start once its process is registered and before it runs.
 struct StartMark {
     programs: Programs,
@@ -1193,7 +1321,7 @@ impl Worker {
             }
         };
         let (_folder, mut server) = (folder, server);
-        let wall = Duration::from_millis(self.given.limits.wall_time_ms);
+        let mut wall = Duration::from_millis(self.given.limits.wall_time_ms);
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let process_id = self.supervisor.next_process_id();
         let mut mark = StartMark {
@@ -1215,25 +1343,45 @@ impl Worker {
         let running = self.supervisor.run(self.launch(
             &prepared,
             process_id,
-            wall.saturating_sub(so_far.worked),
+            // Held to its time here, where it may be given more.
+            Duration::MAX,
             Some(stopped),
             credentials,
             &mut mark,
         ));
         let mut running = Box::pin(running);
         let mut asked: Option<Told> = None;
+        let mut out_of_time = false;
+        let counted = self.host.timing.counted;
         let ran = loop {
+            let left = wall
+                .saturating_sub(so_far.worked)
+                .saturating_sub(began.elapsed().saturating_mul(counted))
+                / counted.max(1);
             tokio::select! {
                 ran = &mut running => break ran,
-                Some(told) = inbox.recv() => if matches!(told, Told::Cancel(_) | Told::Pause(_)) {
-                    let _ = stop.send(true);
-                    asked.get_or_insert(told);
+                Some(told) = inbox.recv() => match told {
+                    Told::Cancel(_) | Told::Pause(_) => {
+                        let _ = stop.send(true);
+                        asked.get_or_insert(told);
+                    }
+                    Told::Extended(heard) => if !out_of_time {
+                        if let Ok(now) = self.programs.task(self.given.id) {
+                            wall = Duration::from_millis(now.limits.wall_time_ms);
+                        }
+                        let _ = heard.send(());
+                    },
+                    Told::Words => {}
                 },
+                () = tokio::time::sleep(left), if !out_of_time => {
+                    out_of_time = true;
+                    let _ = stop.send(true);
+                }
             }
         };
         drop(running);
         server.finish().await;
-        so_far.worked += began.elapsed();
+        so_far.worked += began.elapsed().saturating_mul(counted);
         let ran = match ran {
             Ok(ran) => ran,
             Err(error) => {
@@ -1264,7 +1412,7 @@ impl Worker {
             }
             _ => {}
         }
-        if ran.timed_out() {
+        if out_of_time {
             return Outcome::Paused {
                 reason: ProgramPauseReason::OutOfTime,
                 until: None,
@@ -1294,10 +1442,21 @@ impl Worker {
         };
         // Its plan is looked at before anything is asked of it, which takes no
         // model: a task on a plan that has run out is not begun.
-        if let Some(known) = known
-            && let Some(plan) = self.plan_look(known).await
-        {
-            so_far.plan.look(&plan, self.given.model.as_deref());
+        let look = async {
+            match known {
+                Some(known) => self.plan_look(known).await,
+                None => None,
+            }
+        };
+        let look = tokio::select! {
+            biased;
+            stopped = told_to_stop(inbox) => {
+                return Next::Done(stopped.outcome(self.conversation.is_some()));
+            }
+            look = look => look,
+        };
+        if let Some(plan) = look {
+            so_far.look_at(&plan, self.given.model.as_deref());
             let spent = plan.spent(self.given.model.as_deref());
             so_far.past.look(spent.is_some(), so_far.used.tokens());
             if let Some(until) = spent.filter(|_| !self.pays()) {
@@ -1315,6 +1474,9 @@ impl Worker {
         });
         let began = Instant::now();
         let waited_before = waited(&self.calls);
+        // What its start says it had worked before.
+        let before = u64::try_from(so_far.worked.as_millis()).unwrap_or(u64::MAX);
+        self.given.worked_ms = self.given.worked_ms.max(before);
         let next = self
             .converse(
                 inbox,
@@ -1413,9 +1575,11 @@ impl Worker {
         }
     }
 
-    /// Start the program and open its conversation, or take it up again.
+    /// Start the program and open its conversation, or take it up again, unless
+    /// it is told to stop meanwhile.
     async fn begin(
         &mut self,
+        inbox: &mut mpsc::UnboundedReceiver<Told>,
         sign_in: Option<&ProgramSignIn>,
         kept: Option<&KeptConversation>,
         made: Option<&MadeFolder>,
@@ -1475,7 +1639,8 @@ impl Worker {
             channel.stdin,
             Arc::new(Side {
                 to: self.hearing.ear.to.clone(),
-                may: May::of(&self.config, self.given.writes()),
+                may: May::of(&self.config, sign_in, self.given.writes()),
+                calls: self.calls.clone(),
                 terminals: self.offers_terminals().then(|| {
                     crate::program_terminal::Terminals::of(
                         self.calls.clone(),
@@ -1489,10 +1654,43 @@ impl Worker {
             _socket: folder,
             server,
         };
-        match self
-            .open(&client, sign_in.and_then(ProgramSignIn::method), started)
-            .await
-        {
+        // Paused before it has a conversation to take up, it is let open one
+        // first, so that nothing is lost by it.
+        let had_one = self.conversation.is_some();
+        let mut pausing = None;
+        let opened = {
+            let opening = self.open(&client, sign_in.and_then(ProgramSignIn::method), started);
+            let mut opening = std::pin::pin!(opening);
+            loop {
+                tokio::select! {
+                    biased;
+                    stopped = told_to_stop(inbox), if pausing.is_none() => match stopped {
+                        ToldToStop::Paused(reason) if !had_one => pausing = Some(reason),
+                        stopped => break Err(stopped.outcome(true)),
+                    },
+                    opened = &mut opening => break Ok(opened),
+                }
+            }
+        };
+        let opened = match (opened, pausing) {
+            (Ok(Ok(_)), Some(reason)) => Err(Outcome::Paused {
+                reason,
+                until: None,
+            }),
+            (opened, _) => opened,
+        };
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(outcome) => {
+                drop(client);
+                control.stop();
+                control.ended().await;
+                let mut held = held;
+                held.server.finish().await;
+                return Err(outcome);
+            }
+        };
+        match opened {
             Ok((abilities, opened, model)) => Ok(Talking {
                 client,
                 control,
@@ -1615,7 +1813,7 @@ impl Worker {
             }
             other => other?,
         };
-        self.remember_offers(&opened.settings);
+        self.remember_offers(&opened.settings, &abilities);
         self.choose(client, &mut opened).await?;
         let of = |category: &str| {
             setting(&opened.settings, category).map(|s| {
@@ -1713,27 +1911,8 @@ impl Worker {
 
     /// Remember what models and efforts the program offers, for the next
     /// delegation to name them. What cannot be written is found again.
-    fn remember_offers(&self, settings: &[Setting]) {
-        let names = |category: &str| {
-            setting(settings, category)
-                .map(|s| {
-                    s.options
-                        .iter()
-                        .take(64)
-                        .map(|(value, _)| cut_bytes(value, 128).to_owned())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        let offers = Offers {
-            models: names("model"),
-            efforts: names("thought_level"),
-        };
-        if offers != Offers::read(&self.places.offers)
-            && let Err(error) = offers.write(&self.places.offers)
-        {
-            tracing::debug!(%error, "a program's models could not be remembered");
-        }
+    fn remember_offers(&self, settings: &[Setting], can: &oath_extensions::acp::Abilities) {
+        Offers::seen(settings, can).remember(&self.places.offers);
     }
 }
 
@@ -1751,18 +1930,58 @@ impl From<AcpError> for Opening {
     }
 }
 
-/// What a program offered when its conversation last opened, remembered so a
-/// delegation can name one before it starts. Never relied on: a name it does
-/// not have is refused by the program's own list.
+/// What a program offered when it was last spoken to, remembered so a delegation
+/// can name a model before it starts and its person is told what it lacks before
+/// they enable it. Never relied on: a name it does not have is refused by the
+/// program's own list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Offers {
     /// Its models, by its names for them.
     pub(crate) models: Vec<String>,
     /// The efforts its models take, by its words for them.
     pub(crate) efforts: Vec<String>,
+    /// What it said it can do.
+    #[serde(default)]
+    pub(crate) can: Option<Can>,
+}
+
+/// What a program that speaks the protocol said it can do of what one may.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Can {
+    /// It takes a conversation up again.
+    pub(crate) resume: bool,
+    /// It takes pictures.
+    pub(crate) images: bool,
+    /// It takes files that are not words.
+    pub(crate) files: bool,
 }
 
 impl Offers {
+    /// What a program with `settings` for its conversation, that said it `can`
+    /// so much, offers.
+    pub(crate) fn seen(settings: &[Setting], can: &oath_extensions::acp::Abilities) -> Self {
+        let names = |category: &str| {
+            setting(settings, category)
+                .map(|s| {
+                    s.options
+                        .iter()
+                        .take(64)
+                        .map(|(value, _)| cut_bytes(value, 128).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            models: names("model"),
+            efforts: names("thought_level"),
+            can: Some(Can {
+                resume: can.resume || can.load,
+                images: can.images,
+                files: can.files,
+            }),
+        }
+    }
+
     /// What is remembered at `path`; nothing where nothing is.
     pub(crate) fn read(path: &std::path::Path) -> Self {
         std::fs::read(path)
@@ -1771,8 +1990,17 @@ impl Offers {
             .unwrap_or_default()
     }
 
-    fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
-        std::fs::write(path, serde_json::to_vec(self)?)
+    /// Remember it at `path`. What cannot be written is found again.
+    pub(crate) fn remember(self, path: &std::path::Path) {
+        if self == Self::read(path) {
+            return;
+        }
+        let written = serde_json::to_vec(&self)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| std::fs::write(path, bytes));
+        if let Err(error) = written {
+            tracing::debug!(%error, "what a program offers could not be remembered");
+        }
     }
 }
 
@@ -1793,10 +2021,17 @@ struct Going {
     prompts: FuturesUnordered<Prompting>,
     /// The number of the last prompt sent.
     last: u64,
+    /// How that one ended, while one before it has not been answered.
+    ended: Option<Result<Stopped, AcpError>>,
     /// What it said since its last step.
     words: String,
     /// What this turn used so far, as it says.
     turn: TurnUsage,
+    /// When its conversation was gone on with, and how long it had waited by
+    /// then.
+    since: (Instant, Duration),
+    /// Its steps whose beginning is recorded, by its identities for them.
+    begun: std::collections::BTreeSet<String>,
     waiting: Vec<Waiting>,
     /// What it is told when its turn ends, for a program that takes no more
     /// words within one.
@@ -1818,7 +2053,14 @@ struct Going {
 impl Going {
     /// Say `blocks`, its turn beginning or, in one it is in, steered.
     fn say(&mut self, blocks: Vec<Block>) {
+        let can = &self.talking.abilities;
+        // What it said it cannot take is named to it in words, and where it is.
+        let blocks: Vec<Block> = blocks
+            .into_iter()
+            .map(|block| block.within(can.images, can.files))
+            .collect();
         self.last += 1;
+        self.ended = None;
         let number = self.last;
         self.moved = false;
         // Said now, so that nothing said after it overtakes it.
@@ -1876,16 +2118,19 @@ impl Worker {
         kept: Option<&KeptConversation>,
         made: Option<&MadeFolder>,
     ) -> Next {
-        let talking = match self.begin(sign_in, kept, made).await {
+        let talking = match self.begin(inbox, sign_in, kept, made).await {
             Ok(talking) => talking,
             Err(outcome) => return Next::Done(outcome),
         };
         let mut going = Going {
             talking,
             prompts: FuturesUnordered::new(),
+            ended: None,
             last: 0,
             words: String::new(),
             turn: TurnUsage::default(),
+            since: (Instant::now(), waited(&self.calls)),
+            begun: std::collections::BTreeSet::new(),
             waiting: Vec::new(),
             queued: Vec::new(),
             interrupted: false,
@@ -1904,8 +2149,20 @@ impl Worker {
         let next = self.listen(inbox, so_far, &mut going).await;
         // Whatever it was asked is asked no more, and it is let go so that
         // what it was doing is saved.
+        let answer_awaited = matches!(
+            next,
+            Next::Done(Outcome::Paused {
+                reason: ProgramPauseReason::Question,
+                ..
+            })
+        );
         for waiting in going.waiting.drain(..) {
             let _ = waiting.reply.send(None);
+            // Asked again if it still matters, but for what it is paused to
+            // wait for.
+            if !answer_awaited {
+                self.settle(waiting.id, false);
+            }
         }
         lock(&self.asking).clear();
         if !going.prompts.is_empty() {
@@ -1943,8 +2200,7 @@ impl Worker {
         if let Some(known) = known::known(self.config.program)
             && let Some(plan) = self.plan_look(known).await
         {
-            so_far.plan.look(&plan, going.talking.model.as_deref());
-            so_far.used.plan_permille = so_far.plan.permille().or(so_far.used.plan_permille);
+            so_far.look_at(&plan, going.talking.model.as_deref());
         }
         next
     }
@@ -1959,8 +2215,11 @@ impl Worker {
     ) -> Next {
         let timing = self.host.timing;
         let mut limits = self.given.limits;
-        let began = Instant::now();
-        let waited_before = waited(&self.calls);
+        // Read as it is now: it may have been given more as it started.
+        if let Ok(now) = self.programs.task(self.given.id) {
+            limits = now.limits;
+        }
+        let (began, waited_before) = going.since;
         let mut bus = self.programs.writer.subscribe();
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1981,11 +2240,12 @@ impl Worker {
                     Some(Told::Words) => {
                         self.pass_on(going, so_far).await;
                     }
-                    Some(Told::Extended) => {
+                    Some(Told::Extended(heard)) => {
                         if let Ok(now) = self.programs.task(self.given.id) {
                             limits = now.limits;
                         }
                         going.stopping = None;
+                        let _ = heard.send(());
                     }
                 },
                 Some(heard) = self.hearing.from.recv() => match heard {
@@ -2022,8 +2282,7 @@ impl Worker {
                     FromProgram::MaySearch => {}
                     FromProgram::Plan(plan) => if let Some(plan) = plan {
                         let model = going.talking.model.as_deref();
-                        so_far.plan.look(&plan, model);
-                        so_far.used.plan_permille = so_far.plan.permille();
+                        so_far.look_at(&plan, model);
                         let used = going.used(so_far).tokens();
                         so_far.past.look(plan.spent(model).is_some(), used);
                     },
@@ -2034,10 +2293,18 @@ impl Worker {
                     }
                     so_far.used = going.used(so_far);
                     going.turn = TurnUsage::default();
-                    // One that a later prompt took over says nothing more.
-                    if number != going.last || !going.prompts.is_empty() {
+                    // One that a later prompt took over says nothing more: how
+                    // the last ended is how its turn did, whichever of them it
+                    // answers first.
+                    if number == going.last {
+                        going.ended = Some(ended);
+                    }
+                    if !going.prompts.is_empty() {
                         continue;
                     }
+                    let Some(ended) = going.ended.take() else {
+                        continue;
+                    };
                     self.flush(going, so_far);
                     if let Some(next) = self.after_turn(going, so_far, ended).await {
                         return next;
@@ -2123,15 +2390,26 @@ impl Worker {
         }
     }
 
+    /// How far its task has come.
+    fn come(&self, going: &Going, so_far: &SoFar) -> ProgramSoFar {
+        let (began, waited_before) = going.since;
+        let worked = so_far.worked + self.worked(began, waited_before);
+        ProgramSoFar {
+            worked_ms: u64::try_from(worked.as_millis()).unwrap_or(u64::MAX),
+            used: going.used(so_far),
+        }
+    }
+
     /// Record what it said since its last step.
     fn flush(&self, going: &mut Going, so_far: &mut SoFar) {
         let words = std::mem::take(&mut going.words);
         if words.trim().is_empty() {
             return;
         }
+        let come = self.come(going, so_far);
         if let Err(error) = self
             .programs
-            .said(&self.given, &words, going.talking.started)
+            .said(&self.given, &words, come, going.talking.started)
         {
             tracing::warn!(%error, "what a program said could not be recorded");
         }
@@ -2150,9 +2428,17 @@ impl Worker {
             }
             // Its reasoning is its own, as a provider's is: never recorded.
             Update::Thought(_) => Ok(()),
-            Update::Usage(usage) => {
-                going.turn = usage;
+            Update::Usage(turn, cost) => {
+                going.turn = turn.unwrap_or(going.turn);
+                if let Some(cost) = cost {
+                    so_far.costs(cost);
+                }
                 Ok(())
+            }
+            // It may have taken another model by itself, or lists others now.
+            Update::Settings(settings) => {
+                self.remember_offers(&settings, &going.talking.abilities);
+                self.uses(going, &settings)
             }
             Update::Plan(entries) => {
                 let entries: Vec<ProgramPlanEntry> = entries
@@ -2174,23 +2460,41 @@ impl Worker {
                     self.programs.planned(&self.given, entries, started)
                 }
             }
-            Update::Step(_) => {
+            Update::Step(heard) => {
                 going.moved = true;
                 self.flush(going, so_far);
+                let unnamed = || "a step it gave no name".to_owned();
                 match step {
                     Some(Step {
                         title: named,
                         kind,
                         ended: Some(failed),
-                    }) => self.programs.step(
-                        &self.given,
-                        ProgramStep {
+                    }) => {
+                        let began = going.begun.remove(&heard.id);
+                        let come = self.come(going, so_far);
+                        self.programs.step(
+                            &self.given,
+                            ProgramStep {
+                                kind,
+                                title: title(&named).unwrap_or_else(unnamed),
+                                failed,
+                            },
+                            began,
+                            come,
+                            started,
+                        )
+                    }
+                    // Once it says what it is.
+                    Some(Step {
+                        title: named, kind, ..
+                    }) if heard.title.is_some() && going.begun.insert(heard.id.clone()) => {
+                        self.programs.step_began(
+                            &self.given,
                             kind,
-                            title: title(&named).unwrap_or_else(|| "a step it gave no name".into()),
-                            failed,
-                        },
-                        started,
-                    ),
+                            title(&named).unwrap_or_else(unnamed),
+                            started,
+                        )
+                    }
                     _ => Ok(()),
                 }
             }
@@ -2198,6 +2502,39 @@ impl Worker {
         if let Err(error) = recorded {
             tracing::warn!(%error, "a program's step could not be recorded");
         }
+    }
+
+    /// Record the model and the effort it says it now uses, where either is
+    /// another than before.
+    fn uses(&self, going: &mut Going, settings: &[Setting]) -> RuntimeResult<()> {
+        let of = |category| {
+            let setting = setting(settings, category)?;
+            let titled = setting.options.iter().find(|(v, _)| *v == setting.current);
+            let title = titled.map_or_else(|| setting.current.clone(), |(_, title)| title.clone());
+            Some((setting.current.clone(), title))
+        };
+        let (model, effort) = (of("model"), of("thought_level"));
+        let now = self.programs.task(self.given.id)?;
+        let named = |of: &Option<(String, String)>| {
+            let (value, _) = of.as_ref()?;
+            Some(cut_bytes(value, ProgramTask::MAX_NAMED_BYTES).to_owned())
+        };
+        let (model_named, effort_named) = (
+            named(&model).or_else(|| now.model.clone()),
+            named(&effort).or_else(|| now.effort.clone()),
+        );
+        if model_named == now.model && effort_named == now.effort {
+            return Ok(());
+        }
+        going.talking.model = model.map(|(_, title)| title).or(going.talking.model.take());
+        self.programs.opened(
+            &self.given,
+            &going.talking.conversation,
+            model_named,
+            effort_named,
+            now.program_version,
+            going.talking.started,
+        )
     }
 
     /// Put its question to the agent that delegated its task.
@@ -2227,6 +2564,15 @@ impl Worker {
     /// not run.
     fn begin_with(&self, going: &mut Going, mut first: Vec<Block>) {
         let unsaid = self.unsaid();
+        // What it asked before it stopped is answered by what it is told now,
+        // or by nobody.
+        for asked in self
+            .programs
+            .open_questions(&self.given)
+            .unwrap_or_default()
+        {
+            self.settle(asked, !unsaid.is_empty());
+        }
         first.extend(unsaid.iter().map(|words| Block::Text(words.words())));
         going.say(first);
         self.given_to_it(going, &unsaid);
@@ -2313,7 +2659,16 @@ impl Worker {
         let filled = waiting.question.fill(body).ok();
         let answered = filled.is_some();
         let _ = waiting.reply.send(filled);
+        // Declined, it is told the words instead, which answer it no less.
+        self.settle(waiting.id, true);
         answered
+    }
+
+    /// Record that the question `id` is waited on no more.
+    fn settle(&self, id: AgentMessageId, answered: bool) {
+        if let Err(error) = self.programs.settled(&self.given, id, answered) {
+            tracing::warn!(%error, "that a program's question is settled could not be recorded");
+        }
     }
 
     /// Let go of each question nobody will answer now: the agent that
@@ -2331,6 +2686,7 @@ impl Worker {
                 Ok(false) => {
                     lock(&self.asking).retain(|(id, _)| *id != waiting.id);
                     let _ = waiting.reply.send(None);
+                    self.settle(waiting.id, false);
                 }
                 Err(error) => {
                     tracing::warn!(%error, "whether a question is still open could not be read");
@@ -2479,8 +2835,7 @@ impl Worker {
         let known = known::known(self.config.program)?;
         let plan = self.plan_look(known).await?;
         let model = going.talking.model.as_deref();
-        so_far.plan.look(&plan, model);
-        so_far.used.plan_permille = so_far.plan.permille();
+        so_far.look_at(&plan, model);
         let used = going.used(so_far).tokens();
         let spent = plan.spent(model);
         so_far.past.look(spent.is_some(), used);
@@ -2512,7 +2867,7 @@ const TICK: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
 mod tests {
-    use super::PastPlan;
+    use super::*;
 
     // What was used before the plan ran out is not past it, and what was used
     // since it was last seen with something left is, however it is looked at.
@@ -2529,5 +2884,56 @@ mod tests {
         assert_eq!(past.past(2_000), 800, "its plan came back");
         past.look(true, 2_000);
         assert_eq!(past.past(2_000), 1_900);
+    }
+
+    fn asked(kind: &str, paths: &[&str], input: Value) -> PermissionAsked {
+        let step = serde_json::json!({"toolCallId": "1", "title": "t", "kind": kind});
+        PermissionAsked {
+            step: oath_extensions::acp::StepUpdate::read(&step).unwrap(),
+            paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            input,
+        }
+    }
+
+    // Its sign-in is no file of its work, however a program writes where it is: by
+    // a path beside its folder, its home's sign, a link's scheme, an argument of
+    // the step, or a folder that holds it.
+    #[test]
+    fn a_program_may_not_touch_its_sign_in_however_the_path_is_written() {
+        let home = oath_execution::sandbox::HOME_TARGET;
+        let its = May {
+            writes: true,
+            own: Some(true),
+            sign_in: vec![format!("{home}/.own/auth.json")],
+        };
+        let none = Value::Null;
+        for path in [
+            format!("{home}/.own/auth.json"),
+            format!("{home}/.own"),
+            format!("{home}//.own/./auth.json"),
+            format!("file://{home}/.own/auth.json"),
+            format!("..{home}/.own/auth.json"),
+            "~/.own/auth.json".to_owned(),
+            "~".to_owned(),
+            "/".to_owned(),
+        ] {
+            assert!(!may(&asked("read", &[&path], none.clone()), &its), "{path}");
+            let named = serde_json::json!({ "file_path": path });
+            assert!(!may(&asked("other", &[], named), &its), "{path}");
+        }
+        for path in ["src/lib.rs", "/workspace/src/../a", "~/.own/settings.json"] {
+            assert!(may(&asked("read", &[path], none.clone()), &its), "{path}");
+        }
+        assert!(may(&asked("execute", &[], none.clone()), &its));
+        assert!(!may(&asked("edit", &["/etc/motd"], none.clone()), &its));
+        assert!(!may(&asked("edit", &["../out"], none.clone()), &its));
+        assert!(may(&asked("edit", &["in"], none.clone()), &its));
+        let reads = May {
+            writes: false,
+            own: Some(false),
+            sign_in: Vec::new(),
+        };
+        assert!(!may(&asked("edit", &["in"], none.clone()), &reads));
+        assert!(!may(&asked("execute", &[], none), &reads));
     }
 }

@@ -74,11 +74,14 @@ fn config() -> ProgramAgentConfig {
         pay_past_plan: false,
         past_plan_tokens: None,
         plan_share: None,
+        task_tokens: None,
+        task_cost: None,
         own_rules: true,
         sign_in: None,
         env: std::collections::BTreeMap::new(),
         conversations: None,
         own_files: Vec::new(),
+        project_files: Vec::new(),
         description: None,
         data: None,
     }
@@ -217,6 +220,7 @@ fn given_as(
         StreamRef::task(task.id),
         DomainEvent::ProgramTaskCreated(ProgramTaskCreated {
             program_task: given.clone(),
+            not_run: Vec::new(),
         }),
         vec![
             StateMutation::InsertTask(Box::new(task)),
@@ -366,6 +370,7 @@ fn start(
             workspace_id,
             process_id,
             run: 1,
+            worked_ms: 0,
         }),
         vec![StateMutation::StartProgramTask {
             program_task_id: given.id,
@@ -472,6 +477,7 @@ fn report() -> ProgramReport {
         output_tokens: Some(51),
         plan_permille: Some(4),
         past_plan_tokens: None,
+        cost: None,
         refused_actions: 1,
     }
 }

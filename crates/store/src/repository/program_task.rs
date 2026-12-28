@@ -208,6 +208,29 @@ pub(crate) fn extend(
     write(tx, &task)
 }
 
+/// Record that the program's task, at work, has worked `worked_ms` in all and says
+/// it has used what `report` says. Commits with what it did by then. Never less
+/// than before: a count that comes late is passed over.
+///
+/// # Errors
+///
+/// Returns [`StoreError::NotFound`] for an unknown program's task and
+/// [`StoreError::InvalidTransition`] for one that is not at work.
+pub(crate) fn so_far(
+    tx: &Transaction<'_>,
+    program_task_id: ProgramTaskId,
+    worked_ms: u64,
+    report: &ProgramReport,
+) -> StoreResult<()> {
+    let mut task = existing(tx, program_task_id)?;
+    if !task.is_running() {
+        return Err(invalid(&task, "counted"));
+    }
+    task.worked_ms = task.worked_ms.max(worked_ms);
+    task.report = Some(report.clone());
+    write(tx, &task)
+}
+
 /// Record that the program's task was paused, having worked `worked_ms` in all.
 /// Commits with `program_task.paused`. One already paused may be paused for
 /// another reason, as when its host stops while it waits.
@@ -376,7 +399,8 @@ pub fn for_operation(
     one(connection, "operation_id", &operation_id.to_string())
 }
 
-/// The program's task that `program_task_id` was continued by, if any.
+/// The program's task that `program_task_id` was continued by, if any: never
+/// one that was to and ended before it took its conversation up.
 ///
 /// # Errors
 ///
@@ -385,7 +409,15 @@ pub fn continued_by(
     connection: &Connection,
     program_task_id: ProgramTaskId,
 ) -> StoreResult<Option<ProgramTask>> {
-    one(connection, "continues", &program_task_id.to_string())
+    Ok(list(
+        connection,
+        &format!(
+            "SELECT {COLUMNS} FROM program_tasks
+             WHERE continues = ?1 AND (ended_at IS NULL OR conversation_id IS NOT NULL)"
+        ),
+        [program_task_id.to_string()],
+    )?
+    .pop())
 }
 
 /// The program's tasks that worked in the view `workspace_id`, oldest first:

@@ -2300,6 +2300,13 @@ impl Daemon {
             Request::ProgramTaskResume(params) => {
                 let by = identified(connection.principal)?;
                 let with = params.with;
+                let more_cost = with
+                    .more_cost
+                    .map(|cost| cost.parse())
+                    .transpose()
+                    .map_err(|e: oath_core::error::DomainError| {
+                        oath_runtime::RuntimeError::Refused(e.to_string())
+                    })?;
                 let reached = self
                     .runtime
                     .person_resumes_program(
@@ -2310,6 +2317,7 @@ impl Daemon {
                             more_tokens: with.more_tokens,
                             more_plan_percent: with.more_plan_percent,
                             more_past_plan_tokens: with.more_past_plan_tokens,
+                            more_cost,
                             model: with.model,
                             effort: with.effort,
                             when_plan_returns: with.when_plan_returns,
@@ -4355,7 +4363,7 @@ fn extension_entry(
             .collect(),
         program_agent: listed
             .program_agent
-            .map(|agent| program_agent_entry(&agent)),
+            .map(|agent| program_agent_entry(&agent, listed.program_lacks)),
         remote_agent: listed
             .remote_agent
             .map(|agent| oath_protocol::command::RemoteAgentEntry {
@@ -4393,6 +4401,7 @@ fn reached_by(reached: oath_runtime::session::Reached) -> oath_protocol::dto::Pr
 /// sandbox with it.
 fn program_agent_entry(
     agent: &oath_core::program_agent::ProgramAgent,
+    lacks: Vec<String>,
 ) -> oath_protocol::command::ProgramAgentEntry {
     use oath_runtime::program_agents;
     let config = &agent.config;
@@ -4406,12 +4415,16 @@ fn program_agent_entry(
         goes_on: program_agents::keeps_conversations(config),
         own_rules: config.own_rules,
         own_files: config.own_files.clone(),
+        project_files: config.project_files.clone(),
+        lacks,
         reaches: program_agents::reaches(config),
         max_running: config.max_running,
         wall_time_minutes: config.wall_time_minutes,
         pay_past_plan: config.pay_past_plan,
         past_plan_tokens: config.past_plan_tokens,
         plan_share: config.plan_share,
+        task_tokens: config.task_tokens,
+        task_cost: config.task_cost.map(|cost| cost.to_string()),
         keep_days: config.keep_days,
     }
 }

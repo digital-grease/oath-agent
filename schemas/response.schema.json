@@ -2630,6 +2630,13 @@
             }
           ]
         },
+        "doing": {
+          "description": "The step it says it is at, for one at work.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "worked_ms": {
           "description": "How long it has worked, in milliseconds, up to its last stop, or for one\nat work, to when this was read.",
           "type": "integer",
@@ -2927,6 +2934,13 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "cost": {
+          "description": "What it may cost, an amount and its currency, `2.50 USD`.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2981,6 +2995,13 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "cost": {
+          "description": "What it says its conversation has cost so far, an amount and its\ncurrency; for one that says.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -9125,6 +9146,20 @@
             "type": "string"
           }
         },
+        "project_files": {
+          "description": "The files and folders of a project its person names as the program's\nown, hidden from it in one they do not trust.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "lacks": {
+          "description": "What it said it cannot do that a program may, each in words for its\nperson; empty before it was ever asked.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "reaches": {
           "description": "Every host its sandbox may reach, `host:port`.",
           "type": "array",
@@ -9165,6 +9200,22 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "task_tokens": {
+          "description": "The most tokens one task may use; no limit when absent.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "task_cost": {
+          "description": "The most one task may cost, an amount and its currency.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "keep_days": {
           "description": "How many days an ended task's files and conversation are kept to be gone\non from.",

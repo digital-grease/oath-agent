@@ -656,7 +656,7 @@ impl ToolCatalog {
                 listed.push_str(&format!(": {said}"));
             }
             listed.push_str(if config.commands {
-                ". It runs commands"
+                ". It runs commands, but as an explorer"
             } else {
                 ". It runs no commands, so it is no verifier"
             });
@@ -742,7 +742,9 @@ impl ToolCatalog {
                         "max_tokens": { "type": "integer", "minimum": 1 },
                         "max_plan_percent": { "type": "integer", "minimum": 1, "maximum": 100,
                                               "description": "The share of a quota window of its plan's." },
-                        "max_past_plan_tokens": { "type": "integer", "minimum": 1 }
+                        "max_past_plan_tokens": { "type": "integer", "minimum": 1 },
+                        "max_cost": { "type": "string",
+                                      "description": "For one that says what it costs: an amount and its currency, `1.00 USD`." }
                     }
                 },
                 "continues": { "type": "string",
@@ -2900,7 +2902,8 @@ fn descriptor_for_programs(descriptor: &mut ToolDescriptor) {
                 "properties": {
                     "tokens": { "type": "integer", "minimum": 1 },
                     "plan_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "past_plan_tokens": { "type": "integer", "minimum": 1 }
+                    "past_plan_tokens": { "type": "integer", "minimum": 1 },
+                    "cost": { "type": "string" }
                 }
             });
             properties["model"] = task("Another of its models to go on with.");

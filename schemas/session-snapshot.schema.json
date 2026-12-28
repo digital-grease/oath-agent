@@ -1471,6 +1471,13 @@
             }
           ]
         },
+        "doing": {
+          "description": "The step it says it is at, for one at work.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "worked_ms": {
           "description": "How long it has worked, in milliseconds, up to its last stop, or for one\nat work, to when this was read.",
           "type": "integer",
@@ -1768,6 +1775,13 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "cost": {
+          "description": "What it may cost, an amount and its currency, `2.50 USD`.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1822,6 +1836,13 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "cost": {
+          "description": "What it says its conversation has cost so far, an amount and its\ncurrency; for one that says.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },

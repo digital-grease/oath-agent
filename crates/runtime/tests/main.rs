@@ -76,6 +76,8 @@ mod process_secrets;
 mod program_by_command;
 mod program_calls;
 mod program_delegation;
+mod program_limits;
+mod program_projects;
 mod project_instructions;
 mod project_servers;
 mod prompt_prefix;

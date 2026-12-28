@@ -474,12 +474,14 @@ fn program_samples() -> Vec<DomainEvent> {
                 started_at: None,
                 ended_at: None,
             },
+            not_run: Vec::new(),
         }),
         DomainEvent::ProgramTaskStarted(e::ProgramTaskStarted {
             program_task_id: id,
             workspace_id: oath_core::ids::WorkspaceId::generate(),
             process_id: oath_core::ids::ProcessId::generate(),
             run: 1,
+            worked_ms: 0,
         }),
         DomainEvent::ProgramConversationOpened(e::ProgramConversationOpened {
             program_task_id: id,
@@ -533,6 +535,17 @@ fn program_samples() -> Vec<DomainEvent> {
         DomainEvent::ProgramSaid(e::ProgramSaid {
             program_task_id: id,
             content: ContentRef::inline("looking").unwrap(),
+            so_far: None,
+        }),
+        DomainEvent::ProgramStepBegan(e::ProgramStepBegan {
+            program_task_id: id,
+            kind: p::ProgramStepKind::Edit,
+            title: "src/lib.rs".into(),
+        }),
+        DomainEvent::ProgramQuestionSettled(e::ProgramQuestionSettled {
+            program_task_id: id,
+            message_id: oath_core::ids::AgentMessageId::generate(),
+            answered: false,
         }),
         DomainEvent::ProgramStepEnded(e::ProgramStepEnded {
             program_task_id: id,
@@ -541,6 +554,8 @@ fn program_samples() -> Vec<DomainEvent> {
                 title: "src/lib.rs".into(),
                 failed: false,
             },
+            began: true,
+            so_far: None,
         }),
         DomainEvent::ProgramPlanned(e::ProgramPlanned {
             program_task_id: id,

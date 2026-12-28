@@ -971,6 +971,23 @@ pub const PROGRAM: &[Offered] = &[
         example: "500,000",
     },
     Offered {
+        key: "task_tokens",
+        about: "the most tokens one task may use",
+        takes: Takes::Whole {
+            from: 1,
+            to: 1_000_000_000,
+        },
+        unset: "no limit",
+        example: "2,000,000",
+    },
+    Offered {
+        key: "task_cost",
+        about: "the most one task may cost, for a program that says what it costs as it works",
+        takes: Takes::Text,
+        unset: "no limit",
+        example: "2.50 USD",
+    },
+    Offered {
         key: "data",
         about: "`private` where its vendor keeps what it reads, or it holds your own data",
         takes: Takes::OneOf(private_alone),
@@ -986,9 +1003,9 @@ pub const PROGRAM: &[Offered] = &[
     },
     Offered {
         key: "network",
-        about: "the hosts it needs to work, each with its port",
+        about: "the hosts it needs to work, each with its port: its vendor's, for one",
         takes: Takes::List,
-        unset: "none",
+        unset: "none, so it reaches only where a key of `env` is good",
         example: "api.example.com:443",
     },
     Offered {
@@ -1005,6 +1022,14 @@ pub const PROGRAM: &[Offered] = &[
         takes: Takes::List,
         unset: "none",
         example: ".example/config.toml",
+    },
+    Offered {
+        key: "project_files",
+        about: "the files and folders a project has for it, such as its settings, which it is not \
+                shown in a project you do not trust",
+        takes: Takes::List,
+        unset: "none, so it is shown them all but AGENTS.md",
+        example: ".example, EXAMPLE.md",
     },
     Offered {
         key: "env",
@@ -1025,7 +1050,7 @@ pub const PROGRAM: &[Offered] = &[
         key: "sign_in.method",
         about: "which of the ways to sign in it offers, by its name for it",
         takes: Takes::Text,
-        unset: "the first",
+        unset: "you are asked as you sign in",
         example: "api-key",
     },
     Offered {
@@ -1096,6 +1121,7 @@ impl Offered {
             "max_running",
             "wall_time_minutes",
             "keep_days",
+            "task_tokens",
             "data",
         ]
         .contains(&self.key);
@@ -1106,7 +1132,8 @@ impl Offered {
             // protocol to say how it signs in by.
             ProgramKind::Command => {
                 !of_the_known
-                    && !["conversations", "keep_days", "sign_in.method"].contains(&self.key)
+                    && !["conversations", "keep_days", "sign_in.method", "task_cost"]
+                        .contains(&self.key)
             }
         }
     }

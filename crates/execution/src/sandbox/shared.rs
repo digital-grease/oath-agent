@@ -46,6 +46,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::ExtensionMount;
+
 /// The descriptors each launch maps the two namespaces onto: one digit each,
 /// which is what every `sh` can close.
 pub(super) const USER_DESCRIPTOR: std::os::fd::RawFd = 7;
@@ -77,6 +79,8 @@ pub struct Shared {
     namespaces: Arc<Namespaces>,
     tmp: Arc<Path>,
     proxy: Ipv4Addr,
+    held: Arc<[String]>,
+    shows: Arc<[ExtensionMount]>,
 }
 
 impl PartialEq for Shared {
@@ -84,6 +88,8 @@ impl PartialEq for Shared {
         Arc::ptr_eq(&self.namespaces, &other.namespaces)
             && self.tmp == other.tmp
             && self.proxy == other.proxy
+            && self.held == other.held
+            && self.shows == other.shows
     }
 }
 
@@ -179,7 +185,42 @@ impl Shared {
             tmp: tmp.into(),
             namespaces: Arc::new(namespaces),
             proxy: Ipv4Addr::LOCALHOST,
+            held: Arc::new([]),
+            shows: Arc::new([]),
         })
+    }
+
+    /// The same, `names` of the workspace held in place in each of its commands'
+    /// sandboxes: what is in one is changed as ever, and it is not itself
+    /// removed, renamed or replaced.
+    ///
+    /// For a worker whose own sandbox shows something in place of one. The two
+    /// sandboxes show one folder, and the kernel lets go of what is mounted over
+    /// a name in every one of them once the name is removed in any: a command
+    /// that made such a folder anew would show the worker its own.
+    #[must_use]
+    pub fn holding(mut self, names: Vec<String>) -> Self {
+        self.held = names.into();
+        self
+    }
+
+    /// The same, `shows` in each of its commands' sandboxes, read-only.
+    #[must_use]
+    pub fn showing(mut self, shows: Vec<ExtensionMount>) -> Self {
+        self.shows = shows.into();
+        self
+    }
+
+    /// What each of its commands is shown beside the workspace.
+    #[must_use]
+    pub fn shows(&self) -> &[ExtensionMount] {
+        &self.shows
+    }
+
+    /// What of the workspace is held in place, each by its path below it.
+    #[must_use]
+    pub fn held(&self) -> &[String] {
+        &self.held
     }
 
     /// The same network, for the process `process`: its proxy, if it has one,
@@ -192,6 +233,8 @@ impl Shared {
         Self {
             tmp: Arc::clone(&self.tmp),
             namespaces: Arc::clone(&self.namespaces),
+            held: Arc::clone(&self.held),
+            shows: Arc::clone(&self.shows),
             // Never 127.0.x.x, where a command's own servers listen, nor an
             // address that ends in what some tools take for a broadcast.
             proxy: Ipv4Addr::new(127, a % 254 + 1, b, c % 254 + 1),

@@ -7120,8 +7120,28 @@ fn print_program_agent(agent: &oath_protocol::command::ProgramAgentEntry) {
             }
         );
     }
+    for lack in &agent.lacks {
+        println!("  lacks     {}", reveal(lack));
+    }
     if !agent.own_files.is_empty() {
         println!("  shown     yours: {}", reveal(&agent.own_files.join(", ")));
+    }
+    if agent.converses && !agent.commands_apart {
+        // One oath knows has its folder of a project written for it, with
+        // nothing in it that runs.
+        println!(
+            "  project   {}; in one you trust it sees them, and starts itself what they start",
+            if agent.project_files.is_empty() {
+                "the files a project has for it are shown to it, since its own file does not name \
+                 them as `project_files`"
+                    .to_owned()
+            } else {
+                format!(
+                    "in one you do not trust it is not shown {} or AGENTS.md",
+                    reveal(&agent.project_files.join(", "))
+                )
+            }
+        );
     }
     if agent.own_rules {
         println!(
@@ -7130,9 +7150,18 @@ fn print_program_agent(agent: &oath_protocol::command::ProgramAgentEntry) {
         );
     }
     println!(
-        "  limits    {} at once, {} minutes each{}{}",
+        "  limits    {} at once, {} minutes each{}{}{}{}",
         agent.max_running,
         agent.wall_time_minutes,
+        agent
+            .task_tokens
+            .map(|most| format!(", {} tokens each", oath_runtime::options::grouped(most)))
+            .unwrap_or_default(),
+        agent
+            .task_cost
+            .as_ref()
+            .map(|most| format!(", {most} each by its own count"))
+            .unwrap_or_default(),
         agent
             .plan_share
             .map(|share| format!(", {share}% of a quota window each"))

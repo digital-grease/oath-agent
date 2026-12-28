@@ -106,6 +106,9 @@ pub struct ExtensionHost {
     /// it builds holds, as every broker the runtime builds does; none for a
     /// host given none.
     pub(crate) required: crate::required_checks::VerifySettings,
+    /// The folder of its host's state, where what each agent program was last
+    /// seen to offer is remembered; `None` for a host with none.
+    pub(crate) state: Option<std::path::PathBuf>,
 }
 
 /// The most selected tools offered at once under the built-in harness
@@ -618,7 +621,15 @@ impl ExtensionHost {
             sessions: crate::mcp_sign_in::slot(None),
             links: Arc::default(),
             required: crate::required_checks::VerifySettings::none(),
+            state: None,
         }
+    }
+
+    /// The same host, its state kept in the folder `state`.
+    #[must_use]
+    pub fn with_state(mut self, state: Option<std::path::PathBuf>) -> Self {
+        self.state = state;
+        self
     }
 
     /// The same host, every broker it builds holding `required`, the checks
@@ -2295,7 +2306,9 @@ pub fn host_for_directory(
         ExtensionDirectories::host(),
         project.as_ref(),
     )?;
-    let host = host.with_required_checks(required.clone());
+    let host = host
+        .with_required_checks(required.clone())
+        .with_state(Some(data_dir.clone()));
     host.run_skills_with(crate::skills::SkillLauncher::new(
         Arc::new(oath_execution::ProcessSupervisor::new(
             Arc::new(oath_execution::BubblewrapBackend::locate()),
@@ -2426,6 +2439,8 @@ pub struct Listed {
     pub remote_agent: Option<oath_core::remote_agent::RemoteAgent>,
     /// An agent program's configuration, for one.
     pub program_agent: Option<oath_core::program_agent::ProgramAgent>,
+    /// What that program said it cannot do of what one may, in words.
+    pub program_lacks: Vec<String>,
     /// A remote integration whose binding is `OAUTH`: its sign-in, never a
     /// token; `None` for every other extension, and for one whose sessions
     /// could not be read, which is logged.
@@ -3258,6 +3273,9 @@ impl ExtensionHost {
                 takes_part,
                 sign_in,
                 remote_agent,
+                program_lacks: program_agent.as_ref().map_or_else(Vec::new, |agent| {
+                    crate::program_agents::lacks(self.state.as_deref(), &agent.name, &agent.config)
+                }),
                 program_agent,
                 transport: integration.map(|i| i.config.transport),
                 shown_as,

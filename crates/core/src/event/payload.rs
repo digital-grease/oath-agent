@@ -845,6 +845,10 @@ pub struct RemoteTaskEnded {
 pub struct ProgramTaskCreated {
     /// The record as created: nothing started.
     pub program_task: crate::program_agent::ProgramTask,
+    /// What the project sets for the program that this host starts none of, each
+    /// by its path in the project: hooks, servers and plugins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<String>,
 }
 
 /// A program agent's process is about to start on its task, in the view made
@@ -861,6 +865,48 @@ pub struct ProgramTaskStarted {
     pub process_id: ProcessId,
     /// Which run of it this is, from 1.
     pub run: u32,
+    /// How long it had worked before this run, in milliseconds.
+    #[serde(default)]
+    pub worked_ms: u64,
+}
+
+/// How far a program's task had come when it did something, kept with that, so
+/// that a host that dies loses neither its time nor what it had used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramSoFar {
+    /// How long it had worked in all, in milliseconds.
+    pub worked_ms: u64,
+    /// What it said it had used in all.
+    pub used: crate::program_agent::ProgramReport,
+}
+
+/// A program said it began a step of its work. On the local task's stream, once
+/// for a step and only for one not already ended when it was first heard of;
+/// its words are the program's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramStepBegan {
+    /// The program's task.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// What kind of step it is.
+    pub kind: crate::program_agent::ProgramStepKind,
+    /// The program's title for it.
+    pub title: String,
+}
+
+/// A question a program asked is waited on no more: it was given an answer, by
+/// the agent that delegated its task or by its person, or let go of. On the
+/// local task's stream. One it was paused with stays open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ProgramQuestionSettled {
+    /// The program's task.
+    pub program_task_id: crate::ids::ProgramTaskId,
+    /// The question.
+    pub message_id: crate::ids::AgentMessageId,
+    /// Whether it was answered, rather than let go of.
+    pub answered: bool,
 }
 
 /// A program's conversation opened, so its task can be taken up again from
@@ -941,6 +987,12 @@ pub struct ProgramStepEnded {
     pub program_task_id: crate::ids::ProgramTaskId,
     /// The step.
     pub step: crate::program_agent::ProgramStep,
+    /// Whether its beginning was recorded before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub began: bool,
+    /// How far its task had come by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub so_far: Option<ProgramSoFar>,
 }
 
 /// A program said something as it worked: its words between two of its steps,
@@ -953,6 +1005,9 @@ pub struct ProgramSaid {
     pub program_task_id: crate::ids::ProgramTaskId,
     /// Its words, in an artifact where they are long.
     pub content: ContentRef,
+    /// How far its task had come by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub so_far: Option<ProgramSoFar>,
 }
 
 /// A program gave its report, checked against its task's contract, and it was
@@ -4541,6 +4596,12 @@ pub enum DomainEvent {
     /// See [`ProgramPersonMessageRead`].
     #[serde(rename = "program_task.person_message.read")]
     ProgramPersonMessageRead(ProgramPersonMessageRead),
+    /// See [`ProgramStepBegan`].
+    #[serde(rename = "program_task.step.began")]
+    ProgramStepBegan(ProgramStepBegan),
+    /// See [`ProgramQuestionSettled`].
+    #[serde(rename = "program_task.question.settled")]
+    ProgramQuestionSettled(ProgramQuestionSettled),
     /// See [`ProgramMessageReceived`].
     #[serde(rename = "program_task.message.received")]
     ProgramMessageReceived(ProgramMessageReceived),
@@ -4808,6 +4869,8 @@ impl DomainEvent {
             Self::ProgramReported(_) => "program_task.reported",
             Self::ProgramTaskExtended(_) => "program_task.extended",
             Self::ProgramPersonMessageRead(_) => "program_task.person_message.read",
+            Self::ProgramStepBegan(_) => "program_task.step.began",
+            Self::ProgramQuestionSettled(_) => "program_task.question.settled",
             Self::ProgramMessageReceived(_) => "program_task.message.received",
             Self::ProgramMessageSent(_) => "program_task.message.sent",
             Self::ProgramPersonMessageSent(_) => "program_task.person_message.sent",
@@ -5701,6 +5764,7 @@ mod tests {
                         tokens: Some(500_000),
                         plan_percent: Some(20),
                         past_plan_tokens: None,
+                        cost: None,
                     },
                     program_version: None,
                     conversation_id: None,
@@ -5711,12 +5775,14 @@ mod tests {
                     started_at: None,
                     ended_at: None,
                 },
+                not_run: Vec::new(),
             }),
             DomainEvent::ProgramTaskStarted(ProgramTaskStarted {
                 program_task_id: crate::ids::ProgramTaskId::generate(),
                 workspace_id: WorkspaceId::generate(),
                 process_id: ProcessId::generate(),
                 run: 1,
+                worked_ms: 0,
             }),
             DomainEvent::ProgramTaskEnded(ProgramTaskEnded {
                 program_task_id: crate::ids::ProgramTaskId::generate(),
@@ -5728,6 +5794,7 @@ mod tests {
                     output_tokens: Some(51),
                     plan_permille: Some(4),
                     past_plan_tokens: Some(2),
+                    cost: None,
                     refused_actions: 1,
                 }),
             }),
@@ -5752,6 +5819,7 @@ mod tests {
             DomainEvent::ProgramSaid(ProgramSaid {
                 program_task_id: crate::ids::ProgramTaskId::generate(),
                 content: ContentRef::inline("I will read the tests first.").unwrap(),
+                so_far: None,
             }),
             DomainEvent::ProgramPlanned(ProgramPlanned {
                 program_task_id: crate::ids::ProgramTaskId::generate(),
@@ -5775,6 +5843,16 @@ mod tests {
                 program_task_id: crate::ids::ProgramTaskId::generate(),
                 artifact_id: ArtifactId::generate(),
             }),
+            DomainEvent::ProgramStepBegan(ProgramStepBegan {
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                kind: crate::program_agent::ProgramStepKind::Edit,
+                title: "File calc.py".into(),
+            }),
+            DomainEvent::ProgramQuestionSettled(ProgramQuestionSettled {
+                program_task_id: crate::ids::ProgramTaskId::generate(),
+                message_id: crate::ids::AgentMessageId::generate(),
+                answered: true,
+            }),
             DomainEvent::ProgramStepEnded(ProgramStepEnded {
                 program_task_id: crate::ids::ProgramTaskId::generate(),
                 step: crate::program_agent::ProgramStep {
@@ -5782,6 +5860,11 @@ mod tests {
                     title: "File calc.py".into(),
                     failed: false,
                 },
+                began: true,
+                so_far: Some(ProgramSoFar {
+                    worked_ms: 5_000,
+                    used: crate::program_agent::ProgramReport::default(),
+                }),
             }),
             DomainEvent::ProgramMessageReceived(ProgramMessageReceived {
                 message_id: crate::ids::AgentMessageId::generate(),
@@ -6614,11 +6697,13 @@ mod tests {
                 DomainEvent::ProgramReported(_) => 167,
                 DomainEvent::ProgramTaskExtended(_) => 168,
                 DomainEvent::ProgramPersonMessageRead(_) => 169,
+                DomainEvent::ProgramStepBegan(_) => 170,
+                DomainEvent::ProgramQuestionSettled(_) => 171,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 170);
+        assert_eq!(listed.len(), 172);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -6845,7 +6930,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 170);
+        assert_eq!(all_variants().len(), 172);
     }
 
     #[test]
@@ -7047,9 +7132,11 @@ mod tests {
                 "program_task.person_message.read",
                 "program_task.person_message.sent",
                 "program_task.planned",
+                "program_task.question.settled",
                 "program_task.reported",
                 "program_task.said",
                 "program_task.started",
+                "program_task.step.began",
                 "program_task.step.ended",
                 "recovery.completed",
                 "recovery.started",

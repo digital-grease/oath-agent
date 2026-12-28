@@ -294,7 +294,7 @@ pub fn status_lines(snapshot: &SessionSnapshot) -> Vec<String> {
         snapshot
             .program_tasks
             .iter()
-            .flat_map(|task| oath_protocol::program_words::lines(task, super::TELL)),
+            .flat_map(|task| oath_protocol::program_words::lines(task, super::TYPED)),
     );
     lines.extend(
         usage_lines(&snapshot.usage)

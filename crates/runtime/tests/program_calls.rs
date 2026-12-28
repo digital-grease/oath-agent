@@ -204,11 +204,14 @@ impl Lab {
             pay_past_plan: false,
             past_plan_tokens: None,
             plan_share: None,
+            task_tokens: None,
+            task_cost: None,
             own_rules: false,
             sign_in: None,
             env: std::collections::BTreeMap::new(),
             conversations: None,
             own_files: Vec::new(),
+            project_files: Vec::new(),
             description: None,
             data: None,
         };
@@ -272,6 +275,7 @@ impl Lab {
             StreamRef::task(local.id),
             DomainEvent::ProgramTaskCreated(oath_core::event::ProgramTaskCreated {
                 program_task: task.clone(),
+                not_run: Vec::new(),
             }),
             vec![
                 StateMutation::InsertTask(Box::new(local)),
@@ -384,6 +388,7 @@ impl Lab {
                 workspace_id,
                 process_id,
                 run: 1,
+                worked_ms: 0,
             }),
             vec![StateMutation::StartProgramTask {
                 program_task_id: task.id,

@@ -10,8 +10,8 @@
 //!   sandbox, the installed binary's hidden subcommand ([`SUBCOMMAND`]), found
 //!   by the names a browser is opened by. It passes the address to the host,
 //!   which puts it to the person, whose browser it is.
-//! - **A way back.** While its sign-in runs, the host listens at the ports the
-//!   program listens at, on this machine's loopback alone, and passes what
+//! - **A way back.** Once they have said yes to a page, the host listens where
+//!   the page comes back to, on this machine's loopback alone, and passes what
 //!   comes there to the program through the same subcommand. A browser on
 //!   another machine cannot reach it, so the address it ended at can be given
 //!   by the person in words instead, and is asked for in the sandbox.
@@ -46,8 +46,12 @@ const WAITS: &str = "--wait";
 /// thousand characters.
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
 
-/// The most ports a program's own page may come back to. **Provisional**: one.
-const MAX_PORTS: usize = 8;
+/// The most ports a page may come back to. **Provisional**: one is usual, and
+/// some programs listen at two.
+const MAX_PORTS: usize = 2;
+
+/// The least port a program may be heard from at: below it are the system's.
+const LEAST_PORT: u16 = 1024;
 
 /// How long what is asked for the person of the program's own page may take to
 /// come. **Provisional**: it exchanges a code with its vendor meanwhile.
@@ -168,11 +172,14 @@ pub struct Page {
     /// The site it is at.
     pub site: String,
     /// The ports of this machine's loopback the browser may be sent on to, which
-    /// reach the program: none for a page the program does not hear back from by.
+    /// reach the program once the page is opened: none for a page the program
+    /// does not hear back from by.
     pub comes_back: Vec<u16>,
     /// Those of them something else on this machine has, so that a browser here
     /// does not reach the program there.
     pub taken: Vec<u16>,
+    /// Whether it is the program's own page, at one of those ports.
+    own: bool,
 }
 
 /// One asked for, and where the program is told whether it was opened.
@@ -219,50 +226,47 @@ impl Door {
         }
     }
 
-    /// The next page asked for, and how to answer it, what it comes back to
-    /// listened at from here on. Loses nothing to being dropped unfinished.
+    /// The next page asked for, and how to answer it. Loses nothing to being
+    /// dropped unfinished.
     pub(super) async fn asked(&mut self) -> (Page, oneshot::Sender<bool>) {
-        let Some(Asked { mut page, answer }) = self.asked.recv().await else {
-            return std::future::pending().await;
-        };
-        self.listens(&mut page);
-        (page, answer)
+        match self.asked.recv().await {
+            Some(Asked { page, answer }) => (page, answer),
+            None => std::future::pending().await,
+        }
     }
 
-    /// Listen at what `page` comes back to, and say in it which are taken.
-    pub(super) fn listens(&mut self, page: &mut Page) {
+    /// Hold the ports `page` comes back to, for its person to be asked about it:
+    /// each is either this host's from here on or said in it to be taken, and
+    /// nothing that connects to one is heard before they say yes
+    /// ([`Door::opened`]). `None` for a page that cannot be asked for: the
+    /// program's own, at a port another program has, which is that program's.
+    pub(super) fn holds(&self, page: &mut Page) -> Option<Held> {
+        let mut held = Held(Vec::new());
         for port in &page.comes_back {
-            if !self.ports.insert(*port) {
+            if self.ports.contains(port) {
                 continue;
             }
-            let mut any = false;
-            for at in [
-                SocketAddr::from((Ipv4Addr::LOCALHOST, *port)),
-                SocketAddr::from((Ipv6Addr::LOCALHOST, *port)),
-            ] {
-                let bound = std::net::TcpListener::bind(at).and_then(|listener| {
-                    listener.set_nonblocking(true)?;
-                    TcpListener::from_std(listener)
-                });
-                match bound {
-                    Ok(listener) => {
-                        any = true;
-                        self.tasks
-                            .spawn(passes(listener, *port, Arc::clone(&self.waiting)));
-                    }
-                    // A machine may have no IPv6; one whose IPv4 is another's
-                    // would take a browser elsewhere.
-                    Err(_) if at.is_ipv6() => {}
-                    Err(_) => {
-                        any = false;
-                        break;
-                    }
-                }
-            }
-            if !any {
-                page.taken.push(*port);
+            match bound(*port) {
+                Some(listeners) => held.0.push((*port, listeners)),
+                None => page.taken.push(*port),
             }
         }
+        (!page.own || page.taken.is_empty()).then_some(held)
+    }
+
+    /// Its person said yes to `page`: what comes to the ports in `held` is the
+    /// program's from here on, and so is an address given for one of them, taken
+    /// or not. They are let go of where they said no.
+    pub(super) fn opened(&mut self, page: &Page, held: Held) {
+        for (port, listeners) in held.0 {
+            for listener in listeners {
+                if let Ok(listener) = TcpListener::from_std(listener) {
+                    self.tasks
+                        .spawn(passes(listener, port, Arc::clone(&self.waiting)));
+                }
+            }
+        }
+        self.ports.extend(&page.comes_back);
     }
 
     /// What `said` is, if it is an address a page came back to: asked for in the
@@ -299,6 +303,40 @@ impl Door {
         });
         Ok(())
     }
+}
+
+/// The ports held for one page until its person answers. Dropped, they are let
+/// go of.
+pub(super) struct Held(Vec<(u16, Vec<std::net::TcpListener>)>);
+
+/// `port` of this machine's loopback, held: by both of its addresses, or by the
+/// one there is where the machine has no other. `None` where another program has
+/// either: a browser may try that one first, and what it carries is a sign-in's.
+fn bound(port: u16) -> Option<Vec<std::net::TcpListener>> {
+    let mut out = Vec::new();
+    for at in [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ] {
+        let listener = std::net::TcpListener::bind(at)
+            .and_then(|listener| listener.set_nonblocking(true).map(|()| listener));
+        match listener {
+            Ok(listener) => out.push(listener),
+            // Only where the machine has no such address is it nobody's.
+            Err(error)
+                if at.is_ipv6()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                    ) => {}
+            Err(error)
+                if at.is_ipv6()
+                    && error.raw_os_error()
+                        == Some(rustix::io::Errno::AFNOSUPPORT.raw_os_error()) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Take what one connection from the sandbox says it is for.
@@ -376,22 +414,25 @@ impl Page {
             Some("http") if own.as_ref().is_some_and(|own| ports.contains(&own.port)) => {}
             _ => return None,
         }
-        let mut comes_back: BTreeSet<u16> = own.map(|own| own.port).into_iter().collect();
-        // Where a vendor is told to send the browser on to, by whatever name.
-        comes_back.extend(
-            parsed
-                .query()
-                .into_iter()
-                .flat_map(|query| query.split('&'))
-                .filter_map(|pair| ComesBack::read(&decoded(pair.split_once('=')?.1)))
-                .map(|back| back.port),
-        );
-        comes_back.extend(ports);
+        // Where a vendor is told to send the browser on to, by whatever name;
+        // and what the program listens at only where nothing says.
+        let mut comes_back: BTreeSet<u16> = parsed
+            .query()
+            .into_iter()
+            .flat_map(|query| query.split('&'))
+            .filter_map(|pair| ComesBack::read(&decoded(pair.split_once('=')?.1)))
+            .map(|back| back.port)
+            .chain(own.as_ref().map(|own| own.port))
+            .collect();
+        if comes_back.is_empty() {
+            comes_back.extend(ports.iter().filter(|port| **port >= LEAST_PORT));
+        }
         Some(Self {
             address: address.to_owned(),
             site: authority.host().to_owned(),
             comes_back: comes_back.into_iter().take(MAX_PORTS).collect(),
             taken: Vec::new(),
+            own: own.is_some(),
         })
     }
 }
@@ -422,7 +463,7 @@ impl ComesBack {
         if parsed.scheme_str() != Some("http") || !loopback {
             return None;
         }
-        let port = authority.port_u16().filter(|port| *port >= 1024)?;
+        let port = authority.port_u16().filter(|port| *port >= LEAST_PORT)?;
         Some(Self {
             port,
             host: format!("{}:{port}", authority.host()),
@@ -527,5 +568,35 @@ mod tests {
                      0: 0100007F:05AF 00000000:0000 0A 00000000:00000000 00:00000000\n   \
                      1: 0100007F:C350 0100007F:05AF 01 00000000:00000000 00:00000000\n";
         assert_eq!(listened(table), [1455]);
+    }
+
+    // A browser may try either address of a port first, and what it carries there is
+    // a sign-in's: a port another program has by one of them is not the program's.
+    #[test]
+    fn a_port_another_program_has_by_either_address_is_not_taken() {
+        for at in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+        ] {
+            // A machine without the other address has nothing there to take.
+            let Ok(theirs) = std::net::TcpListener::bind(at) else {
+                assert!(at.is_ipv6());
+                continue;
+            };
+            assert!(bound(theirs.local_addr().unwrap().port()).is_none(), "{at}");
+        }
+    }
+
+    // What a page is told to come back to is a few ports, none of them the
+    // system's, however many it names.
+    #[test]
+    fn a_page_comes_back_to_a_few_ports_and_never_to_one_of_the_systems() {
+        let many: String = (0..100)
+            .map(|n| format!("&back=http%3A%2F%2Flocalhost%3A{}%2F", 2000 + n))
+            .collect();
+        let page = Page::read(&format!("https://vendor.test/in?a=1{many}"), &[]).unwrap();
+        assert_eq!(page.comes_back.len(), MAX_PORTS);
+        let page = Page::read("https://vendor.test/in?back=http://localhost:80/", &[22]).unwrap();
+        assert!(page.comes_back.is_empty(), "{page:?}");
     }
 }

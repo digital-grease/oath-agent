@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::question::Question;
 use super::wire::{OpenSteps, Step, StepUpdate, TurnUsage, Update};
@@ -326,6 +326,8 @@ pub enum Block {
     Text(String),
     /// A picture, as its media type and its bytes in base 64.
     Image {
+        /// Its name, as an address.
+        uri: String,
         /// `image/png` or its like.
         media_type: String,
         /// Base 64.
@@ -393,7 +395,19 @@ type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AcpError>>>>
 type Answered = oneshot::Receiver<Result<Value, AcpError>>;
 /// What is still to be written to the program, in the order it was said; `None`
 /// once nothing more is.
-type Pipe = Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>;
+type Pipe = Arc<Mutex<Option<Out>>>;
+
+/// What is said to the program: each line, in the order said, and how many it
+/// has yet to take.
+struct Out {
+    lines: mpsc::UnboundedSender<Vec<u8>>,
+    untaken: Arc<watch::Sender<usize>>,
+}
+
+/// The most lines written for a program and not yet taken by it before nothing
+/// more it says is read. **Provisional**: one that reads its input takes each as
+/// it comes.
+const MAX_UNTAKEN: usize = 256;
 
 /// The host's end of one conversation. Dropped, the reader ends and the
 /// program's standard input closes.
@@ -427,18 +441,23 @@ fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn write(pipe: &Pipe, message: &Value) -> Result<(), AcpError> {
     let mut line = serde_json::to_vec(message).map_err(|_| AcpError::Protocol("unwritable"))?;
     line.push(b'\n');
-    lock(pipe)
-        .as_ref()
-        .and_then(|out| out.send(line).ok())
-        .ok_or(AcpError::Closed)
+    let pipe = lock(pipe);
+    let out = pipe.as_ref().ok_or(AcpError::Closed)?;
+    out.untaken.send_modify(|untaken| *untaken += 1);
+    out.lines.send(line).map_err(|_| AcpError::Closed)
 }
 
 /// Write each line to the program until there are no more, or it takes none.
-async fn write_out(mut out: impl AsyncWrite + Unpin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
+async fn write_out(
+    mut out: impl AsyncWrite + Unpin,
+    mut lines: mpsc::UnboundedReceiver<Vec<u8>>,
+    untaken: Arc<watch::Sender<usize>>,
+) {
     while let Some(line) = lines.recv().await {
         if out.write_all(&line).await.is_err() || out.flush().await.is_err() {
             return;
         }
+        untaken.send_modify(|untaken| *untaken -= 1);
     }
 }
 
@@ -492,13 +511,19 @@ impl AcpClient {
     ) -> Self {
         let waiting: Waiting = Arc::default();
         let (out, lines) = mpsc::unbounded_channel();
-        let pipe: Pipe = Arc::new(Mutex::new(Some(out)));
-        let writer = tokio::spawn(write_out(input, lines));
+        let (untaken, taken) = watch::channel(0);
+        let untaken = Arc::new(untaken);
+        let pipe: Pipe = Arc::new(Mutex::new(Some(Out {
+            lines: out,
+            untaken: Arc::clone(&untaken),
+        })));
+        let writer = tokio::spawn(write_out(input, lines, untaken));
         let reader = tokio::spawn(read(
             BufReader::new(output),
             Arc::clone(&waiting),
             Arc::clone(&pipe),
             worker,
+            taken,
         ));
         Self {
             waiting,
@@ -550,7 +575,7 @@ impl AcpClient {
     }
 
     /// Agree the protocol, and learn what the program can do. The host offers
-    /// it forms for its questions and `offers`, and never its files: the
+    /// it forms and pages for its questions and `offers`, and never its files: the
     /// program's own file tools act on the very files its commands do.
     ///
     /// # Errors
@@ -562,7 +587,7 @@ impl AcpClient {
         host_version: &str,
         offers: ClientOffers,
     ) -> Result<Abilities, AcpError> {
-        let mut can = json!({"elicitation": {"form": {}}});
+        let mut can = json!({"elicitation": {"form": {}, "url": {}}});
         if offers.terminal {
             can["terminal"] = json!(true);
         }
@@ -728,10 +753,11 @@ impl AcpClient {
 }
 
 impl Block {
-    /// A picture of `bytes`.
+    /// A picture of `bytes`, called `uri`.
     #[must_use]
-    pub fn image(media_type: impl Into<String>, bytes: &[u8]) -> Self {
+    pub fn image(uri: impl Into<String>, media_type: impl Into<String>, bytes: &[u8]) -> Self {
         Self::Image {
+            uri: uri.into(),
             media_type: media_type.into(),
             data: crate::encoding::encode_base64(bytes),
         }
@@ -752,12 +778,31 @@ impl Block {
         }
     }
 
+    /// The same for a program that takes pictures where `images` says so and
+    /// files where `files` does: what it does not take is told it in words, the
+    /// words of a file as they are and anything else by its name.
+    #[must_use]
+    pub fn within(self, images: bool, files: bool) -> Self {
+        match self {
+            Self::Image { uri, .. } if !images => {
+                Self::Text(format!("(a picture you cannot be shown here: {uri})"))
+            }
+            Self::File { uri, content, .. } if !files => Self::Text(match content {
+                Err(text) => format!("{uri}:\n\n{text}"),
+                Ok(_) => format!("(a file you cannot be given here: {uri})"),
+            }),
+            taken => taken,
+        }
+    }
+
     fn to_wire(&self) -> Value {
         match self {
             Self::Text(text) => json!({"type": "text", "text": text}),
-            Self::Image { media_type, data } => {
-                json!({"type": "image", "mimeType": media_type, "data": data})
-            }
+            Self::Image {
+                uri,
+                media_type,
+                data,
+            } => json!({"type": "image", "mimeType": media_type, "data": data, "uri": uri}),
             Self::File {
                 uri,
                 media_type,
@@ -789,7 +834,13 @@ pub(super) fn session(cwd: &str, servers: &[ToolServer], conversation: Option<&s
     params
 }
 
-fn settings(answer: &Value) -> Vec<Setting> {
+pub(super) fn settings(answer: &Value) -> Vec<Setting> {
+    fn values(of: &Value) -> impl Iterator<Item = &Value> {
+        of.get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    }
     let text = |of: &Value, name: &str| of.get(name).and_then(Value::as_str).map(str::to_owned);
     answer
         .get("configOptions")
@@ -801,11 +852,9 @@ fn settings(answer: &Value) -> Vec<Setting> {
             Some(Setting {
                 category: text(option, "category").unwrap_or_else(|| id.clone()),
                 current: text(option, "currentValue")?,
-                options: option
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
+                // One list of them, or lists in groups.
+                options: values(option)
+                    .flat_map(|choice| std::iter::once(choice).chain(values(choice)))
                     .filter_map(|choice| {
                         let value = text(choice, "value")?;
                         Some((value.clone(), text(choice, "name").unwrap_or(value)))
@@ -822,12 +871,16 @@ async fn read(
     waiting: Waiting,
     pipe: Pipe,
     worker: Arc<dyn Worker>,
+    mut taken: watch::Receiver<usize>,
 ) {
     let mut open = OpenSteps::default();
     // Dropped as this ends, which ends every question still waiting.
     let mut asked = tokio::task::JoinSet::new();
     while let Some(line) = next_line(&mut from).await {
         while asked.try_join_next().is_some() {}
+        // One that asks without end and takes no answer is not heard either,
+        // so what is held for it is bounded.
+        let _ = taken.wait_for(|untaken| *untaken <= MAX_UNTAKEN).await;
         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             // A program may print before it speaks; nothing is read of it.
             continue;
@@ -937,15 +990,26 @@ pub(super) fn no_such_method(id: &Value, message: &str) -> Value {
 async fn answer(id: &Value, method: &str, params: &Value, worker: &dyn Worker) -> Value {
     let result = match method {
         "elicitation/create" => {
-            // Only a form: the host sends nobody to an address a program
-            // names.
-            let form = params.get("mode").and_then(Value::as_str).unwrap_or("form") == "form";
-            let filled = if form {
-                let message = params.get("message").and_then(Value::as_str).unwrap_or("");
-                let schema = params.get("requestedSchema").cloned().unwrap_or_default();
-                worker.asked(Question::read(message, &schema)).await
-            } else {
-                None
+            let said = |name: &str| params.get(name).and_then(Value::as_str);
+            let message = said("message").unwrap_or("");
+            let filled = match said("mode").unwrap_or("form") {
+                "form" => {
+                    let schema = params.get("requestedSchema").cloned().unwrap_or_default();
+                    worker.asked(Question::read(message, &schema)).await
+                }
+                // Put to whoever answers it, who opens it or does not: the host
+                // sends nobody to an address a program names.
+                "url" => {
+                    let opened = match Question::page(message, said("url").unwrap_or("")) {
+                        Some(page) => worker.asked(page).await,
+                        None => None,
+                    };
+                    return json!({"jsonrpc": "2.0", "id": id, "result": {"action": match opened {
+                        Some(answer) if Question::opened(&answer) => "accept",
+                        _ => "decline",
+                    }}});
+                }
+                _ => None,
             };
             match filled {
                 Some(content) => json!({"action": "accept", "content": content}),
@@ -1116,7 +1180,7 @@ mod tests {
             .await;
         assert_eq!(
             offered["clientCapabilities"],
-            json!({"elicitation": {"form": {}}}),
+            json!({"elicitation": {"form": {}, "url": {}}}),
             "no terminal and no files of the host's"
         );
         assert_eq!(
@@ -1232,7 +1296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_hosts_terminal_and_files_are_never_the_programs_and_no_address_is_opened() {
+    async fn the_hosts_terminal_and_files_are_never_the_programs() {
         let (_client, mut program, _) = pair(Heard {
             answer: Some("yes"),
             ..Heard::default()
@@ -1243,15 +1307,42 @@ mod tests {
                 .await;
             assert_eq!(program.hears().await["error"]["code"], -32601, "{method}");
         }
-        program
-            .says(
-                json!({"jsonrpc": "2.0", "id": 2, "method": "elicitation/create",
-                "params": {"mode": "url", "url": "https://example.com", "message": "sign in"}}),
-            )
-            .await;
-        assert_eq!(
-            program.hears().await["result"],
-            json!({"action": "decline"})
+    }
+
+    // A page is a question like any other: whoever answers reads its whole
+    // address and says whether it was opened, and what is no page's address is
+    // put to nobody.
+    #[tokio::test]
+    async fn a_page_a_program_asks_for_is_put_to_whoever_answers_and_opened_by_no_one_else() {
+        for (answer, url, action) in [
+            ("yes", "https://example.com/in?a=1", "accept"),
+            ("no", "https://example.com/in?a=1", "decline"),
+            ("yes", "file:///etc/passwd", "decline"),
+            ("yes", "javascript:alert(1)", "decline"),
+            ("yes", "https://example.com/ and more", "decline"),
+        ] {
+            let (_client, mut program, _) = pair(Heard {
+                answer: Some(answer),
+                ..Heard::default()
+            });
+            program
+                .says(
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "elicitation/create",
+                    "params": {"mode": "url", "url": url, "message": "Join the board"}}),
+                )
+                .await;
+            assert_eq!(
+                program.hears().await["result"],
+                json!({"action": action}),
+                "{answer} to {url}"
+            );
+        }
+        let words = Question::page("Join the board", "https://example.com/in?a=1")
+            .unwrap()
+            .words();
+        assert!(
+            words.contains("https://example.com/in?a=1") && words.contains("Join the board"),
+            "{words}"
         );
     }
 
@@ -1431,5 +1522,41 @@ mod tests {
                 .await;
             assert_eq!(opened.await.unwrap(), Err(expected));
         }
+    }
+
+    // One that asks without end and takes none of its answers is not heard past a
+    // bound, so nothing is held for it without end; and one that takes them again is
+    // answered whole.
+    #[tokio::test]
+    async fn a_program_that_takes_no_answer_is_not_heard_without_end() {
+        const ASKED: usize = 20_000;
+        let (_client, program, _) = pair(Heard::default());
+        let Program { mut from, mut to } = program;
+        let said = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&said);
+        let asking = tokio::spawn(async move {
+            for id in 0..ASKED {
+                let ask = json!({"jsonrpc": "2.0", "id": id, "method": "no/such"});
+                to.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+                count.store(id + 1, std::sync::atomic::Ordering::SeqCst);
+            }
+            to
+        });
+        let heard = || said.load(std::sync::atomic::Ordering::SeqCst);
+        // Until it goes no further.
+        let mut before = usize::MAX;
+        while heard() != before {
+            before = heard();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(before < ASKED, "all {before} were taken");
+        let mut answered = std::collections::HashSet::new();
+        for _ in 0..ASKED {
+            let answer: Value =
+                serde_json::from_slice(&next_line(&mut from).await.expect("a line")).unwrap();
+            answered.insert(answer["id"].as_u64().unwrap());
+        }
+        assert_eq!(answered.len(), ASKED, "each once");
+        asking.await.unwrap();
     }
 }

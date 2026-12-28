@@ -9,6 +9,7 @@ use oath_core::ids::ProgramTaskId;
 use oath_core::text::{reveal, reveal_keeping_lines};
 use serde_json::Value;
 
+use crate::command::ProgramGoingOn;
 use crate::dto::{
     ProgramGoesOnName, ProgramLimitsSummary, ProgramPauseName, ProgramPauseSummary, ProgramReached,
     ProgramTaskState, ProgramTaskSummary, ProgramUseSummary,
@@ -75,6 +76,68 @@ pub fn named(tasks: &[(ProgramTaskId, String)], named: &str) -> Option<ProgramTa
     }
 }
 
+/// How a client's person speaks to a program there, and has a task of one go on,
+/// as they type it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Typed {
+    /// What they say follows it, after which program where there are several.
+    pub tell: &'static str,
+    /// The task that goes on follows it, and what it goes on with.
+    pub resume: &'static str,
+}
+
+impl Typed {
+    /// In a shell.
+    pub const SHELL: Self = Self {
+        tell: ":tell",
+        resume: ":programs resume",
+    };
+    /// In an editor.
+    pub const EDITOR: Self = Self {
+        tell: "/tell",
+        resume: "/programs resume",
+    };
+    /// At a terminal.
+    pub const TERMINAL: Self = Self {
+        tell: "oath agents tell <its task>",
+        resume: "oath agents resume",
+    };
+}
+
+/// The first word of `text`, and the rest.
+fn first_word(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    text.split_once(char::is_whitespace)
+        .map_or((text, ""), |(first, rest)| (first, rest.trim()))
+}
+
+/// Which of `programs` is meant by `rest`, which may begin by naming one, and
+/// what is left of it: the one it names, or the only one there is. `how` is what
+/// is typed where one is named.
+fn meant<'a>(
+    programs: &[(ProgramTaskId, String)],
+    rest: &'a str,
+    how: &str,
+) -> Result<(ProgramTaskId, &'a str), String> {
+    let rest = rest.trim();
+    let (first, after) = first_word(rest);
+    match (named(programs, first), programs) {
+        (Some(task), _) => Ok((task, after)),
+        (None, []) => Err("no agent program of this session is at work or paused".to_owned()),
+        (None, [(only, _)]) => Ok((*only, rest)),
+        (None, several) => {
+            let named: Vec<String> = several
+                .iter()
+                .map(|(task, program)| label(program, task))
+                .collect();
+            Err(format!(
+                "say which, by the end of its name: {}; `{how}`",
+                named.join(", ")
+            ))
+        }
+    }
+}
+
 /// Which of `programs` a person speaks to by `rest`, what they wrote after
 /// `tell`, and what they say: the one its first word names, or the only one
 /// there is.
@@ -88,27 +151,7 @@ pub fn spoken_to(
     rest: &str,
     tell: &str,
 ) -> Result<(ProgramTaskId, String), String> {
-    let rest = rest.trim();
-    let (first, after) = rest
-        .split_once(char::is_whitespace)
-        .map_or((rest, ""), |(first, after)| (first, after.trim()));
-    let (task, words) = match (named(programs, first), programs) {
-        (Some(task), _) => (task, after),
-        (None, []) => {
-            return Err("no agent program of this session is at work or paused".to_owned());
-        }
-        (None, [(only, _)]) => (*only, rest),
-        (None, several) => {
-            let named: Vec<String> = several
-                .iter()
-                .map(|(task, program)| label(program, task))
-                .collect();
-            return Err(format!(
-                "say which, by the end of its name: {}; `{tell} <which> <words>`",
-                named.join(", ")
-            ));
-        }
-    };
+    let (task, words) = meant(programs, rest, &format!("{tell} <which> <words>"))?;
     if words.is_empty() {
         return Err(format!(
             "say something to it: `{tell} [<program's task>] <words>`"
@@ -117,11 +160,169 @@ pub fn spoken_to(
     Ok((task, words.to_owned()))
 }
 
-/// A `program_task.*` frame in words, for a client whose person speaks to a
-/// program with `tell`; `None` for one that says nothing a person is not told
+/// What a person asks of the programs at work in their session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfPrograms {
+    /// To see what each is at.
+    List,
+    /// That a task go on where it stopped, with this.
+    Resume(ProgramTaskId, Box<ProgramGoingOn>),
+    /// That a task end.
+    Cancel(ProgramTaskId),
+}
+
+/// What a task may go on with, as a person writes each: the same here as at a
+/// terminal.
+pub const GOING_ON: &[(&str, &str)] = &[
+    ("--minutes", "<n>"),
+    ("--tokens", "<n>"),
+    ("--plan-percent", "<n>"),
+    ("--past-plan-tokens", "<n>"),
+    ("--cost", "<amount and currency>"),
+    ("--model", "<name>"),
+    ("--effort", "<name>"),
+    ("--when-plan-returns", ""),
+    ("--say", "<words>"),
+];
+
+/// What `rest`, written after `name`, asks of `programs`.
+///
+/// # Errors
+///
+/// Returns what to tell the person where it asks for nothing that can be done.
+pub fn of_programs(
+    programs: &[(ProgramTaskId, String)],
+    rest: &str,
+    name: &str,
+) -> Result<OfPrograms, String> {
+    let (what, rest) = first_word(rest);
+    match what {
+        "" => Ok(OfPrograms::List),
+        "resume" => {
+            let (task, with) = meant(programs, rest, &format!("{name} resume <which>"))?;
+            Ok(OfPrograms::Resume(task, Box::new(going_on(with)?)))
+        }
+        "cancel" => {
+            let (task, more) = meant(programs, rest, &format!("{name} cancel <which>"))?;
+            if more.is_empty() {
+                Ok(OfPrograms::Cancel(task))
+            } else {
+                Err(format!(
+                    "{:?} names no agent program of this session at work or paused",
+                    reveal(more)
+                ))
+            }
+        }
+        other => Err(format!(
+            "{:?} is nothing to do with them: `{name}` lists them, `{name} resume [<which>]` has \
+             one go on and `{name} cancel [<which>]` ends one",
+            reveal(other)
+        )),
+    }
+}
+
+/// What `written`, a person's own flags, has a task go on with.
+fn going_on(written: &str) -> Result<ProgramGoingOn, String> {
+    let mut with = ProgramGoingOn::default();
+    let mut rest = written.trim();
+    while !rest.is_empty() {
+        let (flag, after) = first_word(rest);
+        // `--minutes=10` is `--minutes 10`.
+        let (flag, after) = match flag.split_once('=') {
+            Some((flag, _)) => (flag, rest[flag.len() + 1..].trim()),
+            None => (flag, after),
+        };
+        if !GOING_ON.iter().any(|(name, _)| *name == flag) {
+            let all: Vec<String> = GOING_ON
+                .iter()
+                .map(|(name, takes)| format!("`{}`", format!("{name} {takes}").trim()))
+                .collect();
+            return Err(format!(
+                "{:?} is nothing it can go on with: {}",
+                reveal(flag),
+                all.join(", ")
+            ));
+        }
+        rest = after;
+        match flag {
+            "--when-plan-returns" => with.when_plan_returns = true,
+            // All that is left of the line.
+            "--say" => {
+                with.say = Some(unquoted(rest).to_owned()).filter(|say| !say.is_empty());
+                if with.say.is_none() {
+                    return Err("`--say` takes what to tell it".to_owned());
+                }
+                rest = "";
+            }
+            "--cost" => {
+                let (amount, after) = value(rest, flag)?;
+                // An amount and its currency are two words.
+                let (currency, further) = first_word(after);
+                let (cost, after) = if amount.contains(char::is_whitespace)
+                    || currency.is_empty()
+                    || currency.starts_with("--")
+                {
+                    (amount.to_owned(), after)
+                } else {
+                    (format!("{amount} {currency}"), further)
+                };
+                let cost: oath_core::program_agent::ProgramCost =
+                    cost.parse().map_err(|why| format!("`--cost`: {why}"))?;
+                with.more_cost = Some(cost.to_string());
+                rest = after;
+            }
+            _ => {
+                let (value, after) = value(rest, flag)?;
+                rest = after;
+                match flag {
+                    "--minutes" => {
+                        with.more_time_ms = Some(u64::from(number::<u32>(value, flag)?) * 60_000);
+                    }
+                    "--tokens" => with.more_tokens = Some(number(value, flag)?),
+                    "--plan-percent" => with.more_plan_percent = Some(number(value, flag)?),
+                    "--past-plan-tokens" => {
+                        with.more_past_plan_tokens = Some(number(value, flag)?);
+                    }
+                    "--model" => with.model = Some(value.to_owned()),
+                    _ => with.effort = Some(value.to_owned()),
+                }
+            }
+        }
+    }
+    Ok(with)
+}
+
+/// What `flag` is given at the beginning of `rest`, a word or words in double
+/// quotes, and what follows it.
+fn value<'a>(rest: &'a str, flag: &str) -> Result<(&'a str, &'a str), String> {
+    let (value, after) = match rest.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+        Some((quoted, after)) => (quoted.trim(), after.trim()),
+        None => first_word(rest),
+    };
+    if value.is_empty() || value.starts_with("--") {
+        return Err(format!("`{flag}` takes a value after it"));
+    }
+    Ok((value, after))
+}
+
+fn number<T: std::str::FromStr>(value: &str, flag: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("`{flag}` takes a whole number, not {:?}", reveal(value)))
+}
+
+/// `text` without the double quotes around the whole of it, if it has them.
+fn unquoted(text: &str) -> &str {
+    text.strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .unwrap_or(text)
+        .trim()
+}
+
+/// A `program_task.*` frame in words, for a client whose person types `typed`; `None` for one that says nothing a person is not told
 /// otherwise.
 #[must_use]
-pub fn words(frame: &EventFrame, tell: &str) -> Option<String> {
+pub fn words(frame: &EventFrame, typed: Typed) -> Option<String> {
     let field = |name: &str| frame.data.get(name).and_then(Value::as_str);
     let label = label_of(frame).unwrap_or_else(|| "an agent program".to_owned());
     let under = |text: &str| {
@@ -147,6 +348,18 @@ pub fn words(frame: &EventFrame, tell: &str) -> Option<String> {
                 }
             ) + &field("objective")
                 .map_or_else(String::new, |objective| format!(": {}", reveal(objective)))
+                + &frame
+                    .data
+                    .get("not_run")
+                    .and_then(Value::as_array)
+                    .map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                    .filter(|names| !names.is_empty())
+                    .map_or_else(String::new, |names| {
+                        format!(
+                            "\n    what this project sets for it is not started here: {}",
+                            reveal(&names.join(", "))
+                        )
+                    })
         }
         "program_task.started" => match frame.data.get("run").and_then(Value::as_u64) {
             Some(run) if run > 1 => format!("  {label} goes on"),
@@ -179,15 +392,16 @@ pub fn words(frame: &EventFrame, tell: &str) -> Option<String> {
             }
             lines
         }
-        "program_task.step.ended" => format!(
-            "  {label}: {}{}",
-            reveal(field("title")?),
-            if frame.data.get("failed").and_then(Value::as_bool) == Some(true) {
-                " (failed)"
-            } else {
-                ""
+        "program_task.step.began" => format!("  {label}: {}", reveal(field("title")?)),
+        "program_task.step.ended" => {
+            let is = |name: &str| frame.data.get(name).and_then(Value::as_bool) == Some(true);
+            match (is("failed"), is("began")) {
+                (true, _) => format!("  {label}: {} (failed)", reveal(field("title")?)),
+                (false, false) => format!("  {label}: {}", reveal(field("title")?)),
+                // Shown as it began, and done as expected.
+                (false, true) => return None,
             }
-        ),
+        }
         "program_task.message.received" => {
             // The host's own words of a pause or an end, which each has its line.
             if frame.data.get("from_host").and_then(Value::as_bool) == Some(true) {
@@ -197,7 +411,8 @@ pub fn words(frame: &EventFrame, tell: &str) -> Option<String> {
             match field("type") {
                 Some("QUESTION") => format!(
                     "? {label} asks: {body}\n    (whoever gave it the task answers it, or you: \
-                     `{tell} <answer>`)"
+                     `{} <answer>`)",
+                    typed.tell
                 ),
                 Some("BLOCKED") => format!("  {label} is blocked: {body}"),
                 _ => format!("  {label} says: {body}"),
@@ -211,7 +426,7 @@ pub fn words(frame: &EventFrame, tell: &str) -> Option<String> {
             let pause: ProgramPauseSummary =
                 serde_json::from_value(frame.data.get("pause")?.clone()).ok()?;
             let task = field("program_task_id")?;
-            format!("  {label} is paused: {}", pause_words(&pause, task, tell))
+            format!("  {label} is paused: {}", pause_words(&pause, task, typed))
         }
         "program_task.extended" => match field("goes_on") {
             Some("WHEN_IT_RETURNS") => {
@@ -239,8 +454,13 @@ pub fn words(frame: &EventFrame, tell: &str) -> Option<String> {
 }
 
 /// What a paused task waits for, and what its person may do.
-fn pause_words(pause: &ProgramPauseSummary, task: &str, tell: &str) -> String {
-    let again = format!("`oath agents resume {task}");
+fn pause_words(pause: &ProgramPauseSummary, task: &str, typed: Typed) -> String {
+    let Typed { tell, resume } = typed;
+    let named = task.parse().map_or_else(
+        |_| task.to_owned(),
+        |id: ProgramTaskId| oath_core::ids::short_form(&id),
+    );
+    let again = format!("`{resume} {named}");
     match pause.reason {
         ProgramPauseName::Question => {
             format!("it waits for the answer to its question: `{tell} <answer>` gives it one")
@@ -265,8 +485,8 @@ fn pause_words(pause: &ProgramPauseSummary, task: &str, tell: &str) -> String {
             format!("it has used its time; {again} --minutes <n>` gives it more")
         }
         ProgramPauseName::BudgetSpent => format!(
-            "it has used what its task may; {again} --tokens <n>`, `--plan-percent <n>` or \
-             `--past-plan-tokens <n>` gives it more"
+            "it has used what its task may; {again} --tokens <n>`, `--plan-percent <n>`, \
+             `--past-plan-tokens <n>` or `--cost <n>` gives it more"
         ),
         ProgramPauseName::SessionPaused => {
             "its session is paused, and it goes on when that does".to_owned()
@@ -334,6 +554,13 @@ fn used_words(
         if let Some(past) = used.past_plan_tokens.filter(|past| *past > 0) {
             parts.push(format!("{} tokens past it", tokens(past)));
         }
+        if let Some(cost) = &used.cost {
+            let most = limits.and_then(|limits| limits.cost.as_ref());
+            parts.push(format!(
+                "{cost} by its own count{}",
+                most.map_or_else(String::new, |most| format!(" of {most}"))
+            ));
+        }
     }
     if parts.is_empty() {
         String::new()
@@ -343,10 +570,10 @@ fn used_words(
 }
 
 /// A program's task as a list shows it: what it is at, what it asks, and what
-/// it came to where nobody has read that yet; for a client whose person speaks
-/// to a program with `tell`.
+/// it came to where nobody has read that yet; for a client whose person types
+/// `typed`.
 #[must_use]
-pub fn lines(task: &ProgramTaskSummary, tell: &str) -> Vec<String> {
+pub fn lines(task: &ProgramTaskSummary, typed: Typed) -> Vec<String> {
     let label = label(&task.program, &task.program_task_id);
     let mut lines = vec![format!(
         "program   {label} {}{}: {}",
@@ -354,10 +581,13 @@ pub fn lines(task: &ProgramTaskSummary, tell: &str) -> Vec<String> {
         used_words(task.worked_ms, task.used.as_ref(), Some(&task.limits)),
         reveal(&task.objective)
     )];
+    if let Some(doing) = &task.doing {
+        lines.push(format!("          now: {}", cut(doing)));
+    }
     if let Some(pause) = &task.pause {
         lines.push(format!(
             "          {}",
-            pause_words(pause, &task.program_task_id.to_string(), tell)
+            pause_words(pause, &task.program_task_id.to_string(), typed)
         ));
     }
     for question in &task.questions {
@@ -449,7 +679,7 @@ mod tests {
                 )),
             ),
         ] {
-            assert_eq!(words(&frame(event, data), ":tell"), expected);
+            assert_eq!(words(&frame(event, data), Typed::SHELL), expected);
         }
         let ran = frame(PublicEvent::ToolCallRequested, json!({"tool_name": "exec"}));
         assert_eq!(whose(&ran), format!("{label}: "));
@@ -494,6 +724,71 @@ mod tests {
         );
         for nothing in ["", "  ", "4f2a1c9b"] {
             assert!(said(alone, nothing).unwrap_err().contains("say something"));
+        }
+    }
+
+    // A person has a paused task go on, or ends one, where they are: with what
+    // it goes on with written as at a terminal, and told what is not understood
+    // rather than having it go on with something else.
+    #[test]
+    fn a_task_goes_on_with_what_its_person_writes_or_nothing_is_done() {
+        let one = (TASK.parse().unwrap(), "agy".to_owned());
+        let other: ProgramTaskId = "program_task_018f2c1e-0000-7000-8000-0000deadbeef"
+            .parse()
+            .unwrap();
+        let several = [one.clone(), (other, "own".to_owned())];
+        let alone = &several[..1];
+        fn asks(programs: &[(ProgramTaskId, String)], rest: &str) -> Result<OfPrograms, String> {
+            of_programs(programs, rest, ":programs")
+        }
+        let with = |written: &str| match asks(alone, &format!("resume {written}")).unwrap() {
+            OfPrograms::Resume(task, with) if task == one.0 => *with,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(asks(&several, " "), Ok(OfPrograms::List));
+        assert_eq!(asks(alone, "cancel"), Ok(OfPrograms::Cancel(one.0)));
+        assert_eq!(
+            asks(&several, "cancel deadbeef"),
+            Ok(OfPrograms::Cancel(other))
+        );
+        assert_eq!(with(""), ProgramGoingOn::default());
+        assert_eq!(
+            with(
+                "4f2a1c9b --minutes=10 --tokens 5000 --plan-percent 3 --past-plan-tokens 7 --cost \
+                 1.5 USD --model \"Big One\" --effort high --when-plan-returns --say leave --minutes \
+                 alone"
+            ),
+            ProgramGoingOn {
+                more_time_ms: Some(600_000),
+                more_tokens: Some(5_000),
+                more_plan_percent: Some(3),
+                more_past_plan_tokens: Some(7),
+                more_cost: Some("1.50 USD".to_owned()),
+                model: Some("Big One".to_owned()),
+                effort: Some("high".to_owned()),
+                when_plan_returns: true,
+                say: Some("leave --minutes alone".to_owned()),
+            }
+        );
+        assert_eq!(
+            with("--cost \"2 USD\"").more_cost,
+            with("--cost 2 USD").more_cost
+        );
+        for (programs, rest, why) in [
+            (&several[..], "resume", "`:programs resume <which>`"),
+            (&several, "cancel --now", "`:programs cancel <which>`"),
+            (alone, "cancel deadbeef", "names no agent program"),
+            (&[], "resume", "no agent program"),
+            (alone, "stop", "`:programs cancel [<which>]`"),
+            (alone, "resume --hours 2", "`--minutes <n>`"),
+            (alone, "resume --minutes", "takes a value"),
+            (alone, "resume --minutes --tokens 3", "takes a value"),
+            (alone, "resume --tokens many", "a whole number"),
+            (alone, "resume --cost 3", "`--cost`"),
+            (alone, "resume --say", "what to tell it"),
+        ] {
+            let told = asks(programs, rest).unwrap_err();
+            assert!(told.contains(why), "{rest}: {told}");
         }
     }
 }

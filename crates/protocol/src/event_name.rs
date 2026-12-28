@@ -195,8 +195,12 @@ pub enum PublicEvent {
     ProgramSaid,
     /// It said what it means to do, or how far along it is.
     ProgramPlanned,
+    /// It began a step of its work.
+    ProgramStepBegan,
     /// It finished a step of its work.
     ProgramStepEnded,
+    /// A question of its is waited on no more.
+    ProgramQuestionSettled,
     /// It asked or told the agent that gave it its task something.
     ProgramMessageReceived,
     /// That agent answered it, or told it more.
@@ -322,7 +326,9 @@ impl PublicEvent {
             Self::ProgramConversationOpened => "program_task.conversation.opened",
             Self::ProgramSaid => "program_task.said",
             Self::ProgramPlanned => "program_task.planned",
+            Self::ProgramStepBegan => "program_task.step.began",
             Self::ProgramStepEnded => "program_task.step.ended",
+            Self::ProgramQuestionSettled => "program_task.question.settled",
             Self::ProgramMessageReceived => "program_task.message.received",
             Self::ProgramMessageSent => "program_task.message.sent",
             Self::ProgramPersonMessageSent => "program_task.person_message.sent",
@@ -369,7 +375,9 @@ impl PublicEvent {
         Self::ProgramConversationOpened,
         Self::ProgramSaid,
         Self::ProgramPlanned,
+        Self::ProgramStepBegan,
         Self::ProgramStepEnded,
+        Self::ProgramQuestionSettled,
         Self::ProgramMessageReceived,
         Self::ProgramMessageSent,
         Self::ProgramPersonMessageSent,
@@ -897,7 +905,9 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::ProgramConversationOpened(_) => Some(PublicEvent::ProgramConversationOpened),
         DomainEvent::ProgramSaid(_) => Some(PublicEvent::ProgramSaid),
         DomainEvent::ProgramPlanned(_) => Some(PublicEvent::ProgramPlanned),
+        DomainEvent::ProgramStepBegan(_) => Some(PublicEvent::ProgramStepBegan),
         DomainEvent::ProgramStepEnded(_) => Some(PublicEvent::ProgramStepEnded),
+        DomainEvent::ProgramQuestionSettled(_) => Some(PublicEvent::ProgramQuestionSettled),
         DomainEvent::ProgramMessageReceived(_) => Some(PublicEvent::ProgramMessageReceived),
         DomainEvent::ProgramMessageSent(_) => Some(PublicEvent::ProgramMessageSent),
         DomainEvent::ProgramPersonMessageSent(_) => Some(PublicEvent::ProgramPersonMessageSent),
