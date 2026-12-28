@@ -112,7 +112,7 @@ fn ceiling(capability: &str) -> CapabilityCeiling {
 
 fn request(child: AgentId, capability: &str, view: Option<&Workspace>) -> ChildGrantRequest {
     ChildGrantRequest {
-        child_agent_id: child,
+        delegate: oath_execution::delegation::Delegate::Child(child),
         capability: capability.parse().unwrap(),
         resource_scope: ResourceScope::Workspace {
             workspace_id: view.map_or_else(WorkspaceId::generate, |v| v.id),

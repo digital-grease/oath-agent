@@ -58,6 +58,14 @@ pub fn program_delegation_capability() -> Capability {
         .expect("integration.program.delegate is a valid capability")
 }
 
+/// The capability an agent program searches the web itself under.
+#[must_use]
+pub fn program_search_capability() -> Capability {
+    "integration.program.search"
+        .parse()
+        .expect("integration.program.search is a valid capability")
+}
+
 /// Deciding the catalog's and skills' authority, behind the broker.
 pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
     /// Authorize searching the catalog or selecting a tool from it.
@@ -172,6 +180,18 @@ pub trait IntegrationCapability: Send + Sync + std::fmt::Debug {
     ///
     /// As [`Self::authorize_remote_delegation`].
     fn authorize_program_delegation(
+        &self,
+        context: &CapabilityContext,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> CapabilityResult<Authorization>;
+
+    /// Authorize the agent program `integration_id` to search the web itself
+    /// while it works on the task `context` names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CapabilityError::Denied`] if authority refuses.
+    fn authorize_program_search(
         &self,
         context: &CapabilityContext,
         integration_id: oath_core::ids::ExtensionId,
@@ -410,6 +430,18 @@ impl IntegrationCapability for BrokeredIntegration {
         context.authorize_scoped(
             self.broker.as_ref(),
             &program_delegation_capability(),
+            oath_core::capability::ResourceScope::integration(integration_id),
+        )
+    }
+
+    fn authorize_program_search(
+        &self,
+        context: &CapabilityContext,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> CapabilityResult<Authorization> {
+        context.authorize_scoped(
+            self.broker.as_ref(),
+            &program_search_capability(),
             oath_core::capability::ResourceScope::integration(integration_id),
         )
     }

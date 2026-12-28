@@ -1809,7 +1809,8 @@ fn a_process_not_granted_a_reference_never_sees_it() {
                 dispatch: None,
                 protection: oath_execution::protected::Protection::fixed(),
                 elevated: oath_execution::supervisor::Elevated {
-                    shared_loopback: None,
+                    shared: None,
+                    tools: None,
                     process_id: None,
                     destinations: Vec::new(),
                     secrets: vec![(
@@ -1839,7 +1840,8 @@ fn a_launch_delivers_only_the_values_its_spec_names() {
     let backend = bubblewrap();
     let layout = SystemLayout::discover();
     let bindings = HostBindings {
-        shared_loopback: None,
+        shared: None,
+        tools: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout: layout.clone(),
         python_runtime: None,

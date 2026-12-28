@@ -1459,7 +1459,8 @@ mod tests {
 
     fn bindings(placed: &Placed) -> HostBindings {
         HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: PathBuf::from("/host/projects/app"),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,

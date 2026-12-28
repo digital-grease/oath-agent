@@ -79,13 +79,14 @@ use oath_core::event::{
 };
 use oath_core::ids::{ApprovalRequestId, EventId, GrantId, PolicyRuleId};
 use oath_core::time::Clock;
-use oath_store::repository::{agent, approval, grant as grant_repo, policy, task};
+use oath_store::repository::{agent, approval, grant as grant_repo, policy, program_task, task};
 use oath_store::{Database, EventWriter, SqliteEventStore, StateMutation, StoreError};
 
 use crate::denial::{NOT_ANOTHER_WAY, already_constrained, constraint_for, describe_resource};
 
 use crate::broker::{AuthorizationDecision, CapabilityBroker, CapabilityRequest, DenialReason};
 use crate::grant::mismatch;
+use crate::holder::Holder;
 use crate::policy::{PolicyVerdict, evaluate};
 
 /// The capabilities this build can enforce.
@@ -154,6 +155,8 @@ impl SupportedCapabilities {
             // Giving a task to an agent program this host runs, asked about
             // first.
             "integration.program.delegate",
+            // Such a program searching the web itself, asked about first.
+            "integration.program.search",
             // A process's own `secrets.reveal`, the value of a binding declared
             // for revealing put in its environment, asked of the person for
             // each process.
@@ -329,12 +332,13 @@ impl PolicyBroker {
         }
         let evaluation = self.policy_for(request)?;
         let reader = self.db.reader()?;
+        let holder = crate::holder::holder_of(&self.db, request.agent_id, request.task_id)?;
 
         // A delegated agent's profile ceiling bounds its authority at use, not
         // only when its grants were derived. Before any grant, any rule that
         // would mint one and any question a person would be asked: a child is
         // never given, by policy or by approval, what its profile may not hold.
-        if self.above_ceiling(request)? {
+        if self.above_ceiling(&holder, request)? {
             return Ok(AuthorizationDecision::Denied {
                 reason: DenialReason::AboveProfileCeiling,
             });
@@ -343,7 +347,7 @@ impl PolicyBroker {
         // handed it, by a grant derived for that item, before any rule or
         // question: a policy that allows, or a person's answer, never gives
         // a child a tool, a skill or an export its parent did not hand it.
-        if self.beyond_reach(request)? {
+        if self.beyond_reach(&holder, request)? {
             return Ok(AuthorizationDecision::Denied {
                 reason: DenialReason::NoMatchingGrant,
             });
@@ -383,8 +387,7 @@ impl PolicyBroker {
             verdict,
             ..evaluation
         };
-        let stored =
-            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
+        let stored = grant_repo::list_active_for_subject(&reader, holder.subject())?;
         let mut candidates: Vec<Candidate<'_>> = self
             .host_grants
             .iter()
@@ -414,7 +417,7 @@ impl PolicyBroker {
 
         let mut refusal = DenialReason::NoMatchingGrant;
         for candidate in &candidates {
-            match self.try_use(candidate, request, &evaluation.verdict) {
+            match self.try_use(candidate, &holder, request, &evaluation.verdict) {
                 // A request made for a process is answered by the agent's
                 // grant and held by the process: its own grant, derived from
                 // the one that answered.
@@ -466,7 +469,7 @@ impl PolicyBroker {
             PolicyVerdict::Allow {
                 rule_id,
                 constraints,
-            } => self.mint(request, rule_id, constraints)?,
+            } => self.mint(&holder, request, rule_id, constraints)?,
             PolicyVerdict::NoApplicableRule | PolicyVerdict::Deny { .. } => {
                 AuthorizationDecision::Denied { reason: refusal }
             }
@@ -477,11 +480,17 @@ impl PolicyBroker {
     fn try_use(
         &self,
         candidate: &Candidate<'_>,
+        holder: &Holder,
         request: &CapabilityRequest,
         verdict: &PolicyVerdict,
     ) -> Result<GrantId, Refusal> {
         let grant = candidate.grant;
-        match mismatch(&under(grant, verdict), request, self.clock.now()) {
+        match mismatch(
+            &under(grant, verdict),
+            holder.subject(),
+            request,
+            self.clock.now(),
+        ) {
             None => {}
             Some(DenialReason::NoMatchingGrant) => return Err(Refusal::NotApplicable),
             Some(other) => return Err(Refusal::Specific(other)),
@@ -529,7 +538,19 @@ impl PolicyBroker {
     /// agent with a parent is held to it here: a root's authority is what
     /// its host configures. A child whose profile cannot be read is held to
     /// nothing, which is to say refused.
-    fn above_ceiling(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+    ///
+    /// A program's task is held to what its role may hold
+    /// ([`crate::program_agent::ceiling`]), whoever delegated it.
+    fn above_ceiling(
+        &self,
+        holder: &Holder,
+        request: &CapabilityRequest,
+    ) -> Result<bool, StoreError> {
+        if let Some(task) = holder.program() {
+            return Ok(!crate::program_agent::ceiling::ceiling(task.role)
+                .allowed
+                .contains(&request.capability));
+        }
         let reader = self.db.reader()?;
         let Some(agent) = agent::get_agent(&reader, request.agent_id)? else {
             return Ok(false);
@@ -553,20 +574,24 @@ impl PolicyBroker {
     /// delegation covers the item asked for. A root's reach is its host's to
     /// configure, and is never held to this, as [`Self::above_ceiling`] reads
     /// an agent with no record as one with no parent.
-    fn beyond_reach(&self, request: &CapabilityRequest) -> Result<bool, StoreError> {
+    /// A program's task is held to it as a child is.
+    fn beyond_reach(
+        &self,
+        holder: &Holder,
+        request: &CapabilityRequest,
+    ) -> Result<bool, StoreError> {
         if !crate::delegation::item_only(&request.capability) {
             return Ok(false);
         }
         let reader = self.db.reader()?;
-        let Some(agent) = agent::get_agent(&reader, request.agent_id)? else {
-            return Ok(false);
-        };
-        if agent.lineage.parent_agent_id.is_none() {
+        if holder.program().is_none()
+            && agent::get_agent(&reader, request.agent_id)?
+                .is_none_or(|agent| agent.lineage.parent_agent_id.is_none())
+        {
             return Ok(false);
         }
         let now = self.clock.now();
-        let held =
-            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
+        let held = grant_repo::list_active_for_subject(&reader, holder.subject())?;
         for grant in &held {
             let handed = matches!(grant.issued_by, GrantIssuer::Delegation { .. })
                 && grant.capability == request.capability
@@ -597,7 +622,7 @@ impl PolicyBroker {
     /// "Task cancellation/completion invalidates it." a grant no task field, so the binding is
     /// read from what minted it: the approval that answered a task's request
     /// (`ApprovalRequest.task_id` is required), or, for a grant delegated to a child, the task
-    /// the child was admitted for. A task grant with neither behind it names no task, and is
+    /// the child was admitted for, and to a program, the task it was given. A task grant with neither behind it names no task, and is
     /// refused.
     fn task_grant_is_live(
         &self,
@@ -613,6 +638,11 @@ impl PolicyBroker {
                 agent::get_agent(&reader, holder)
                     .map_err(|_| Refusal::Store)?
                     .map(|instance| instance.task_id)
+            }
+            (GrantIssuer::Delegation { .. }, GrantSubject::ProgramTask(holder)) => {
+                program_task::get(&reader, holder)
+                    .map_err(|_| Refusal::Store)?
+                    .map(|task| task.task_id)
             }
             _ => return Err(Refusal::Specific(DenialReason::unenforceable("lifetime"))),
         };
@@ -702,6 +732,7 @@ impl PolicyBroker {
     /// intersection of every honoured allow's constraints.
     fn mint(
         &self,
+        holder: &Holder,
         request: &CapabilityRequest,
         rule_id: PolicyRuleId,
         constraints: GrantConstraints,
@@ -709,7 +740,7 @@ impl PolicyBroker {
         let minted = CapabilityGrant {
             id: self.writer.ids().next(),
             principal_id: request.principal_id,
-            subject: GrantSubject::Agent(request.agent_id),
+            subject: holder.subject(),
             capability: request.capability.clone(),
             resource_scope: request.resource_scope.clone(),
             constraints,
@@ -727,7 +758,7 @@ impl PolicyBroker {
         // A bound the rule set carries and this build cannot enforce would make
         // the minted grant one that authorizes nothing. Refuse now, saying so,
         // rather than store a grant that can never be used.
-        if let Some(reason) = mismatch(&minted, request, self.clock.now()) {
+        if let Some(reason) = mismatch(&minted, holder.subject(), request, self.clock.now()) {
             return Ok(AuthorizationDecision::Denied { reason });
         }
         let event = attribute(
@@ -808,7 +839,7 @@ impl PolicyBroker {
             held_for_operation_id: Some(operation.operation_id),
             status: GrantStatus::Active,
         };
-        if let Some(reason) = mismatch(&minted, request, self.clock.now()) {
+        if let Some(reason) = mismatch(&minted, minted.subject, request, self.clock.now()) {
             return Ok(AuthorizationDecision::Denied { reason });
         }
         let event = attribute(
@@ -1159,7 +1190,8 @@ impl PolicyBroker {
         // whatever it was minted. Nothing held answers a request on a public
         // suffix's wildcard, since no scope covers one, and with no rule to
         // mint, nothing here need refuse it first.
-        if self.above_ceiling(request)? || self.beyond_reach(request)? {
+        let holder = crate::holder::holder_of(&self.db, request.agent_id, request.task_id)?;
+        if self.above_ceiling(&holder, request)? || self.beyond_reach(&holder, request)? {
             return Ok(false);
         }
         let mut evaluation = self.policy_for(request)?;
@@ -1176,8 +1208,7 @@ impl PolicyBroker {
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
             return Ok(false);
         }
-        let stored =
-            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
+        let stored = grant_repo::list_active_for_subject(&reader, holder.subject())?;
         let now = self.clock.now();
         let host = self.host_grants.iter().map(|grant| (grant, false));
         for (grant, is_stored) in host.chain(stored.iter().map(|grant| (grant, true))) {
@@ -1188,7 +1219,13 @@ impl PolicyBroker {
             if !eligible(grant, &evaluation.verdict)
                 || (tainted && !self.answers_taint(&candidate, request))
                 || unevidenced
-                || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
+                || mismatch(
+                    &under(grant, &evaluation.verdict),
+                    holder.subject(),
+                    request,
+                    now,
+                )
+                .is_some()
             {
                 continue;
             }
@@ -1220,7 +1257,11 @@ impl PolicyBroker {
         // As [`Self::decide`]: refused on a public suffix's wildcard, and
         // past a delegated agent's ceiling or reach, before anything else is
         // asked.
-        if unjudged(request) || self.above_ceiling(request)? || self.beyond_reach(request)? {
+        let holder = crate::holder::holder_of(&self.db, request.agent_id, request.task_id)?;
+        if unjudged(request)
+            || self.above_ceiling(&holder, request)?
+            || self.beyond_reach(&holder, request)?
+        {
             return Ok(false);
         }
         let mut evaluation = self.policy_for(request)?;
@@ -1239,8 +1280,7 @@ impl PolicyBroker {
         if let PolicyVerdict::Deny { .. } = evaluation.verdict {
             return Ok(false);
         }
-        let stored =
-            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(request.agent_id))?;
+        let stored = grant_repo::list_active_for_subject(&reader, holder.subject())?;
         let now = self.clock.now();
         let host = self.host_grants.iter().map(|grant| (grant, false));
         for (grant, is_stored) in host.chain(stored.iter().map(|grant| (grant, true))) {
@@ -1252,7 +1292,13 @@ impl PolicyBroker {
                 || !answers_reveal(&candidate, request)
                 || (tainted && !self.answers_taint(&candidate, request))
                 || unevidenced
-                || mismatch(&under(grant, &evaluation.verdict), request, now).is_some()
+                || mismatch(
+                    &under(grant, &evaluation.verdict),
+                    holder.subject(),
+                    request,
+                    now,
+                )
+                .is_some()
             {
                 continue;
             }

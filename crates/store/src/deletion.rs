@@ -766,9 +766,11 @@ fn plan(tx: &Connection, session_id: SessionId) -> StoreResult<Plan> {
                 OR (subject_kind = 'INTEGRATION_SESSION' AND subject_id LIKE ?4)
                 OR (subject_kind = 'PLUGIN_INSTANCE'
                     AND subject_id IN (SELECT value FROM json_each(?5)))
+                OR (subject_kind = 'PROGRAM_TASK'
+                    AND subject_id IN (SELECT value FROM json_each(?7)))
                 OR held_for_operation_id IN (SELECT value FROM json_each(?3))
                 OR (issuer_kind = 'APPROVAL' AND issuer_id IN (SELECT value FROM json_each(?6)))",
-            &[&a, &p, &o, &integration_sessions, &pi, &ar],
+            &[&a, &p, &o, &integration_sessions, &pi, &ar, &pt],
         )?,
         "SELECT id FROM capability_grants
          WHERE parent_grant_id IN (SELECT value FROM json_each(?1))

@@ -60,7 +60,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimator, plan_demand};
 use oath_cognition::task::TaskStateProposal;
-use oath_core::artifact::{ArtifactRef, ArtifactRole};
 use oath_core::checkpoint::{CheckpointBody, ContextCheckpoint};
 use oath_core::context::ContextUnsatisfied;
 use oath_core::event::{ContentRef, DomainEvent, EventEnvelope, NewEvent, StreamRef};
@@ -73,7 +72,7 @@ use oath_core::inference::{
     InvocationStatus, OutputRejectionReason, RetryReason, StructuredOutputMechanism, Usage,
     WorkloadClass, first_attempt,
 };
-use oath_core::operation::{Operation, OperationStatus};
+use oath_core::operation::OperationStatus;
 use oath_core::session::{LoopOutcome, Turn, TurnStatus};
 use oath_core::task::{Task, TaskConstraint, TaskConstraintStatus, TaskState, TaskStatus};
 use oath_core::time::Clock;
@@ -3830,6 +3829,29 @@ impl TurnRunner<'_> {
         .await
     }
 
+    /// What records a call of this agent's, for its task, made in `turn_id`.
+    fn ledger(
+        &self,
+        handle: &SessionHandle,
+        turn_id: impl Into<Option<TurnId>>,
+        progress: &TurnProgress,
+    ) -> crate::calls::CallLedger<'_> {
+        crate::calls::CallLedger {
+            writer: self.writer,
+            clock: self.clock,
+            artifacts: self.artifacts,
+            catalog: self.catalog,
+            of: crate::calls::CallOf {
+                principal_id: handle.principal_id,
+                session_id: handle.session_id,
+                turn_id: turn_id.into(),
+                task_id: progress.task.id,
+                agent_id: handle.agent_id,
+                workspace_id: handle.workspace_id,
+            },
+        }
+    }
+
     /// Journal a call as requested, an operation in `REQUESTED`, caused by
     /// `caused_by`.
     fn request_operation(
@@ -3856,92 +3878,10 @@ impl TurnRunner<'_> {
         recorded: &str,
         caused_by: EventId,
     ) -> Result<OperationId, StopReason> {
-        let operation_id: OperationId = self.writer.ids().next();
-        let (arguments, input_ref) = if call.name == "memory.note" {
-            note_arguments(self.artifacts, &call.arguments).map_err(StopReason::Host)?
-        } else if let Some(withheld) = match call.name.as_str() {
-            "agents.message" => crate::working_memory::screen(&call.arguments).map(|reason| {
-                format!("withheld: the message holds {reason}, so its words were not recorded")
-            }),
-            // A delegation's words pass the secret gate before anything
-            // records them, as a message's do.
-            crate::remote_tasks::TOOL => {
-                crate::remote_tasks::screen(&call.arguments).map(|reason| {
-                    format!("withheld: the message holds {reason}, so its words were not recorded")
-                })
-            }
-            // So do the arguments of every call the host itself sends off
-            // the host: an MCP tool's, a local server's included, and a
-            // resource read's URI, from the model and from code alike. A
-            // person's MCP prompt arguments are their own words and never a
-            // call; a `patch`'s content and an `exec`'s command stay on the
-            // host, and what a process sends is the egress gateway's.
-            name if name.starts_with("mcp.") || name == crate::resources::TOOL => {
-                crate::extensions::screen_sent(&call.arguments).map(|reason| {
-                    format!(
-                        "withheld: the call's arguments hold {reason}, so they were not recorded \
-                         and the call was not sent"
-                    )
-                })
-            }
-            _ => None,
-        } {
-            // A message's words pass the secret gate before anything records
-            // them, its call included; the tool then refuses it.
-            (
-                ContentRef::inline(withheld).map_err(|e| StopReason::Host(e.into()))?,
-                None,
-            )
-        } else {
-            let arguments = externalize(
-                self.artifacts,
-                recorded,
-                oath_core::artifact::ArtifactKind::Blob,
-            )
-            .map_err(StopReason::Host)?;
-            (arguments, None)
-        };
-
-        progress.last_event = self
-            .commit(
-                NewEvent::builder(
-                    StreamRef::turn(turn_id),
-                    self.clock.now(),
-                    DomainEvent::ToolCallRequested(oath_core::event::ToolCallRequested {
-                        operation_id,
-                        tool_name: call.name.clone(),
-                        arguments,
-                    }),
-                )
-                .principal(handle.principal_id)
-                .session(handle.session_id)
-                .turn(turn_id)
-                .task(progress.task.id)
-                .agent(handle.agent_id)
-                .workspace(handle.workspace_id)
-                .caused_by(caused_by),
-                vec![StateMutation::InsertOperation(Box::new(Operation {
-                    id: operation_id,
-                    kind: call.name.clone(),
-                    principal_id: handle.principal_id,
-                    agent_id: Some(handle.agent_id),
-                    task_id: Some(progress.task.id),
-                    status: OperationStatus::Requested,
-                    idempotency_key: None,
-                    recovery_strategy: self.catalog.recovery_of(&call.name, &call.arguments),
-                    input_ref,
-                    output_ref: None,
-                    requested_at: self.clock.now(),
-                    started_at: None,
-                    finished_at: None,
-                    error: None,
-                    dispatched_at: None,
-                    resolution: None,
-                    resolved_by: None,
-                    resolved_at: None,
-                }))],
-            )?
-            .id;
+        let (operation_id, requested) = self
+            .ledger(handle, turn_id, progress)
+            .requested(call, recorded, caused_by)?;
+        progress.last_event = requested;
         // The paths it names are reached, for the instruction files of
         // their directories from the next call.
         if let Some(held) = progress.instructions.as_mut()
@@ -4377,62 +4317,12 @@ impl TurnRunner<'_> {
         // The gate: nothing of an operation starts, a read's included, before
         // its span's restore point is taken.
         self.restore_gate(progress).await;
-        progress.last_event = self
-            .commit(
-                NewEvent::builder(
-                    StreamRef::operation(operation_id),
-                    self.clock.now(),
-                    DomainEvent::OperationAuthorized(oath_core::event::OperationAuthorized {
-                        operation_id,
-                        capabilities: prepared.authorization().capabilities(),
-                        grant_ids: prepared.authorization().grant_ids(),
-                    }),
-                )
-                .principal(handle.principal_id)
-                .session(handle.session_id)
-                .turn(turn_id)
-                .task(progress.task.id)
-                .agent(handle.agent_id)
-                .workspace(handle.workspace_id)
-                .caused_by(progress.last_event),
-                vec![StateMutation::SetOperationStatus {
-                    operation_id,
-                    status: OperationStatus::Authorized,
-                    error: None,
-                }],
-            )?
-            .id;
-
-        // Authorized, and `operation.started` not yet committed.
-        oath_core::failpoint!("turn.operation_authorized");
-
-        progress.last_event = self
-            .commit(
-                NewEvent::builder(
-                    StreamRef::operation(operation_id),
-                    self.clock.now(),
-                    DomainEvent::OperationStarted(oath_core::event::OperationStarted {
-                        operation_id,
-                        kind: call.name.clone(),
-                        recovery_strategy: self.catalog.recovery_of(&call.name, &call.arguments),
-                    }),
-                )
-                .principal(handle.principal_id)
-                .session(handle.session_id)
-                .turn(turn_id)
-                .task(progress.task.id)
-                .agent(handle.agent_id)
-                .workspace(handle.workspace_id)
-                .caused_by(progress.last_event),
-                vec![StateMutation::SetOperationStatus {
-                    operation_id,
-                    status: OperationStatus::Started,
-                    error: None,
-                }],
-            )?
-            .id;
-        // Started, and not yet marked dispatched: its effect never left.
-        oath_core::failpoint!("turn.operation_started");
+        progress.last_event = self.ledger(handle, turn_id, progress).began(
+            operation_id,
+            call,
+            prepared,
+            progress.last_event,
+        )?;
         Ok(())
     }
 
@@ -4448,34 +4338,11 @@ impl TurnRunner<'_> {
         operation_id: OperationId,
         files: Vec<oath_core::event::DispatchedFile>,
     ) -> Result<(), StopReason> {
-        // The answers held for it are spent in the same commit: "spent" and
-        // "sent" are one fact.
-        let attribute = |builder: oath_core::event::NewEventBuilder| {
-            builder
-                .principal(handle.principal_id)
-                .session(handle.session_id)
-                .turn(turn_id)
-                .task(progress.task.id)
-                .agent(handle.agent_id)
-                .workspace(handle.workspace_id)
-        };
-        progress.last_event = self.commit_with_held(
-            attribute(NewEvent::builder(
-                StreamRef::operation(operation_id),
-                self.clock.now(),
-                DomainEvent::OperationDispatched(oath_core::event::OperationDispatched {
-                    operation_id,
-                    files,
-                }),
-            ))
-            .caused_by(progress.last_event),
-            vec![StateMutation::DispatchOperation { operation_id }],
+        progress.last_event = self.ledger(handle, turn_id, progress).dispatched(
             operation_id,
-            crate::grants::Held::Spent,
-            attribute,
+            files,
+            progress.last_event,
         )?;
-        // Marked dispatched, and its effect not yet sent.
-        oath_core::failpoint!("turn.operation_dispatched");
         Ok(())
     }
 
@@ -5063,87 +4930,14 @@ impl TurnRunner<'_> {
         ),
         from_code: bool,
     ) -> Result<oath_core::capability::ApprovalRequest, StopReason> {
-        let (capability, workspace_id, resource_scope) = asked;
-        let workspace_id = *workspace_id;
-        let request = oath_execution::CapabilityRequest {
-            principal_id: handle.principal_id,
-            agent_id: handle.agent_id,
-            task_id: progress.task.id,
-            session_id: Some(handle.session_id),
-            workspace_id: Some(workspace_id),
-            capability: capability.clone(),
-            resource_scope: resource_scope.clone(),
-            operation: None,
-            process: None,
-            launching: None,
-            // A publish's question says what the pass rests on.
-            publishing: crate::tools::publication_of(call),
+        let asker = if from_code {
+            crate::calls::Asker::Code
+        } else {
+            crate::calls::Asker::Model
         };
-        // The question names the extension whose tool it is, for an MCP
-        // tool's or a skill's, and the remote agent a delegation or an answer
-        // goes to, whose integration its scope names.
-        let extension_id = self
-            .catalog
-            .extensions()
-            .and_then(|host| host.extension_of(&call.name))
-            .or(match resource_scope {
-                oath_core::capability::ResourceScope::Integration { integration_id, .. } => {
-                    Some(*integration_id)
-                }
-                _ => None,
-            });
-        // A binding is named as the person declared it.
-        let binding_name = match resource_scope {
-            oath_core::capability::ResourceScope::Credential { binding_id } => self
-                .writer
-                .database()
-                .reader()
-                .ok()
-                .and_then(|reader| oath_store::repository::credential::list(&reader).ok())
-                .and_then(|bindings| bindings.into_iter().find(|b| b.id == *binding_id))
-                .map(|binding| binding.name),
-            _ => None,
-        };
-        let mut reason = question_reason(
-            &call.name,
-            from_code,
-            capability,
-            resource_scope,
-            binding_name.as_deref(),
-        );
-        // A question about an integration whose last sign-in was as another
-        // account says what that withdrew, so the person at the shell and
-        // the editor learns why they are asked again
-        // (`integration.account_changed` is withheld from clients).
-        if let oath_core::capability::ResourceScope::Integration { integration_id, .. } =
-            resource_scope
-            && let Some(host) = self.catalog.extensions()
-            && let Some((rules, grants)) = host.last_sign_in_withdrew(*integration_id)
-        {
-            reason.push_str(&account_change_note(
-                &host
-                    .integration_name(*integration_id)
-                    .unwrap_or_else(|| integration_id.to_string()),
-                rules,
-                grants,
-            ));
-        }
-        let raised = self
-            .approvals
-            .raise_for(
-                &request,
-                Some(operation_id),
-                reason,
-                // No classifier rates a call's risk yet; saying so is better
-                // than a guess a person might trust.
-                oath_core::capability::ApprovalRisk::Unknown,
-                extension_id,
-            )
-            .map_err(|error| match error {
-                oath_execution::ApprovalError::Store(error) => StopReason::Host(error.into()),
-                other => StopReason::Host(RuntimeError::Refused(other.to_string())),
-            })?;
-        Ok(raised)
+        self.ledger(handle, None, progress)
+            .asked(self.approvals, operation_id, call, asked, asker)
+            .map_err(StopReason::Host)
     }
 
     /// Wait inside an execution for the person's answer to the question a
@@ -5371,28 +5165,13 @@ impl TurnRunner<'_> {
         integration_id: oath_core::ids::ExtensionId,
         from_code: bool,
     ) -> Result<EventEnvelope, StopReason> {
-        let held = self.commit(
-            NewEvent::builder(
-                StreamRef::session(handle.session_id),
-                self.clock.now(),
-                DomainEvent::IntegrationSignInRequested(
-                    oath_core::event::IntegrationSignInRequested {
-                        integration_id,
-                        operation_id,
-                        turn_id,
-                        agent_id: handle.agent_id,
-                        tool: call.name.clone(),
-                        from_code,
-                    },
-                ),
-            )
-            .principal(handle.principal_id)
-            .session(handle.session_id)
-            .turn(turn_id)
-            .task(progress.task.id)
-            .agent(handle.agent_id)
-            .caused_by(progress.last_event),
-            Vec::new(),
+        let held = self.ledger(handle, turn_id, progress).held_for_sign_in(
+            turn_id,
+            operation_id,
+            call,
+            integration_id,
+            from_code,
+            progress.last_event,
         )?;
         progress.last_event = held.id;
         Ok(held)
@@ -5444,41 +5223,16 @@ impl TurnRunner<'_> {
             integration_id,
             integration: integration.to_owned(),
         });
-        // A sign-in counts from no later than the need was found, as the
-        // snapshot counts it, so one committed before this hold still wakes
-        // the call.
-        let since = {
-            use oath_store::EventStore as _;
-            let store = oath_store::SqliteEventStore::from_writer(self.writer);
-            let events = store
-                .read(&oath_store::EventQuery {
-                    session_id: Some(handle.session_id),
-                    task_id: Some(progress.task.id),
-                    ..oath_store::EventQuery::default()
-                })
-                .map_err(|e| StopReason::Host(e.into()))?;
-            crate::session::code_hold_since(&store, &events, &held).map_err(StopReason::Host)?
-        };
         // Held, and nothing of the call sent: a host that ends here leaves
         // the execution `UNKNOWN` and the call, never marked dispatched,
         // settled `CANCELLED` at the next start (row).
         oath_core::failpoint!("sdk.waiting_for_sign_in");
         let mut stop = origin.stop(self);
         inside.person.begin();
-        let settled = crate::waits::sign_in(
-            self.writer,
-            self.clock,
-            crate::waits::HeldSignIn {
-                session_id: handle.session_id,
-                operation_id,
-                integration_id,
-                held_seq: held.global_seq,
-                since,
-                held_at: held.occurred_at,
-            },
-            &mut stop,
-        )
-        .await;
+        let settled = self
+            .ledger(handle, turn_id, progress)
+            .sign_in(&held, operation_id, integration_id, &mut stop)
+            .await;
         inside.person.end();
         let mut ended = match settled.map_err(StopReason::Host)? {
             SignInSettled::SignedIn => return Ok(None),
@@ -5525,27 +5279,7 @@ impl TurnRunner<'_> {
         why: &str,
         status: OperationStatus,
     ) -> ToolOutcome {
-        let cancelled = status == OperationStatus::Cancelled;
-        ToolOutcome {
-            operation_id,
-            kind: call.name.clone(),
-            recovery_strategy: self.catalog.recovery_of(&call.name, &call.arguments),
-            status,
-            observation: format!("{} was not run: {why}", call.name),
-            error: Some(why.to_owned()),
-            artifacts: Vec::new(),
-            denied: !cancelled,
-            approval_required: None,
-            value: None,
-            error_kind: Some(if cancelled { "failed" } else { "denied" }),
-            sources: Vec::new(),
-            read_messages: Vec::new(),
-            state: Vec::new(),
-            evidence_authority: None,
-            viewed: None,
-            needs_sign_in: false,
-            taints: Vec::new(),
-        }
+        not_run(self.catalog, operation_id, call, why, status)
     }
 
     /// Bring recorded constraints into force, and load the ones in force.
@@ -5646,7 +5380,13 @@ impl TurnRunner<'_> {
             return Vec::new();
         }
         self.catalog
-            .end_networks_before_taint(progress.task.id, handle.agent_id)
+            .end_networks_before_taint(
+                progress.task.id,
+                oath_execution::background::Starter {
+                    agent_id: handle.agent_id,
+                    workspace_id: handle.workspace_id,
+                },
+            )
             .await
     }
 
@@ -5704,105 +5444,9 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         outcome: &ToolOutcome,
     ) -> Result<(), StopReason> {
-        let payload = if outcome.status == OperationStatus::Completed {
-            DomainEvent::OperationCompleted(oath_core::event::OperationCompleted {
-                operation_id: outcome.operation_id,
-                observation: outcome
-                    .content()
-                    .map_err(|e| StopReason::Host(RuntimeError::Domain(e)))?,
-                sources: outcome.sources.clone(),
-                evidence_authority: outcome.evidence_authority,
-            })
-        } else {
-            operation_ending(
-                outcome.operation_id,
-                outcome.status,
-                outcome.error.clone().unwrap_or_default(),
-            )
-        };
-
-        // Every artifact the tool produced is declared, not just the first.
-        // `EventWriter::commit` records the union of declared references and
-        // those the payload names, and that union is what stops the artifact
-        // collector reclaiming a blob an event still points at — so an
-        // undeclared one is unreachable from the ledger and collectable. An
-        // `exec` produces two, and the stderr of a failing build is exactly the
-        // evidence worth keeping.
-        let mut builder = NewEvent::builder(
-            StreamRef::operation(outcome.operation_id),
-            self.clock.now(),
-            payload,
-        );
-        for artifact_id in &outcome.artifacts {
-            builder = builder.artifact(ArtifactRef::new(*artifact_id, ArtifactRole::FullReport));
-        }
-
-        // An answer still held for the call is spent with a read's outcome,
-        // which is never marked dispatched, and ends with any other call's
-        // that ends unsent.
-        let held = match oath_store::repository::operation::get(
-            &self
-                .writer
-                .database()
-                .reader()
-                .map_err(RuntimeError::from)?,
-            outcome.operation_id,
-        )
-        .map_err(RuntimeError::from)?
-        {
-            Some(operation) => crate::grants::Held::at_ending(
-                operation.recovery_strategy,
-                operation.status == OperationStatus::Started,
-                outcome.status,
-            ),
-            None => crate::grants::Held::EndedUnsent,
-        };
-        let attribute = |builder: oath_core::event::NewEventBuilder| {
-            builder
-                .principal(handle.principal_id)
-                .session(handle.session_id)
-                .turn(turn_id)
-                .task(progress.task.id)
-                .agent(handle.agent_id)
-                .workspace(handle.workspace_id)
-        };
-        // What its result carried into the task, a taint, commits with it,
-        // caused by its outcome's event, whatever its status: a failure carries
-        // one only when its server answered with words the agent then reads, a
-        // private MCP server's error result, and every other failure carries
-        // none.
-        let outcome_event = self.writer.ids().next();
-        let taints = crate::taint::record(
-            self.writer.database(),
-            progress.task.id,
-            &outcome.taints,
-            self.clock.now(),
-            |builder| attribute(builder).caused_by(outcome_event),
-        )?;
-        progress.last_event = crate::grants::commit_with_held_and(
-            self.writer,
-            attribute(builder.id(outcome_event))
-                .caused_by(progress.last_event)
-                .build(),
-            std::iter::once(StateMutation::SetOperationStatus {
-                operation_id: outcome.operation_id,
-                status: outcome.status,
-                error: outcome.error.clone(),
-            })
-            .chain(
-                (outcome.status == OperationStatus::Completed)
-                    .then(|| outcome.state.iter().cloned())
-                    .into_iter()
-                    .flatten(),
-            )
-            .collect(),
-            outcome.operation_id,
-            held,
-            self.clock.now(),
-            attribute,
-            taints,
-        )?
-        .id;
+        progress.last_event = self
+            .ledger(handle, turn_id, progress)
+            .ended(outcome, progress.last_event)?;
         Ok(())
     }
 
@@ -8065,36 +7709,6 @@ fn unsatisfied_detail(unsatisfied: &ContextUnsatisfied) -> String {
     )
 }
 
-/// How a `memory.note` call's arguments are recorded: screened by the secret
-/// gate before anything is written, and then either withheld, for a note the
-/// gate refuses, which the tool then refuses in turn, or always held apart in
-/// an artifact, whatever their size, which the operation names as its input so
-/// expiry can purge it. The reference's description quotes nothing of the note.
-fn note_arguments(
-    artifacts: &Arc<dyn oath_store::artifact::ArtifactStore>,
-    text: &str,
-) -> RuntimeResult<(ContentRef, Option<oath_core::ids::ArtifactId>)> {
-    if let Some(reason) = crate::working_memory::screen(text) {
-        return Ok((
-            ContentRef::inline(format!(
-                "withheld: the note holds {reason}, so its words were not recorded"
-            ))?,
-            None,
-        ));
-    }
-    let artifact = artifacts.put(
-        text.as_bytes(),
-        oath_store::artifact::PutRequest::new(
-            oath_core::artifact::ArtifactKind::Blob,
-            "application/json",
-        ),
-    )?;
-    Ok((
-        ContentRef::artifact(artifact.id, crate::working_memory::ARGUMENTS_DESCRIPTION)?,
-        Some(artifact.id),
-    ))
-}
-
 /// A content reference for `text`, storing it when it is too large to inline.
 ///
 /// Large content must not sit in an event payload. Truncating instead would be
@@ -8201,120 +7815,41 @@ async fn streamed(
     })
 }
 
-/// Why a held call is asked about, in the words a person reads beside the
-/// question's resource. A process's own authority says what it would approve,
-/// as the question's resource does: the value of a binding, named as the person
-/// declared it, for that process alone; the use of a binding's stand-in; the
-/// destinations a process would reach; the protected path a write would reach;
-/// and the secret path a read would reach, by a tool or a process. Anything
-/// else, the tool and the capability. What a question about integration
-/// `name`'s call adds when its last sign-in, as another account, withdrew
-/// `rules` standing answers and `grants` grants.
-fn account_change_note(name: &str, rules: u32, grants: u32) -> String {
-    format!(
-        "; integration {} was last signed in as another account, or one its server does not \
-         name, so the {rules} standing answer(s) and {grants} grant(s) given for it before \
-         were withdrawn and this is asked again",
-        oath_core::text::reveal(name)
-    )
-}
-
-fn question_reason(
-    tool: &str,
-    from_code: bool,
-    capability: &oath_core::capability::Capability,
-    scope: &oath_core::capability::ResourceScope,
-    binding_name: Option<&str>,
-) -> String {
-    use oath_core::capability::ResourceScope;
-    // A call from an execution's code says so, so a person knows the
-    // question comes from Python and not from the model's own call
-    // ("`changeset.publish` from Python needs `workspace.publish` for ...").
-    let tool = if from_code {
-        format!("`{tool}` from Python")
-    } else {
-        format!("`{tool}`")
-    };
-    let named = |binding_id: &oath_core::ids::CredentialBindingId| {
-        binding_name.map_or_else(|| binding_id.to_string(), str::to_owned)
-    };
-    // The process a call of an MCP tool, a resource's read or a skill's
-    // export asks for is the one it starts, as the extension declared it, so a
-    // person knows whose network and secrets these are.
-    let (process, declared) = if tool.starts_with("`mcp.")
-        || tool.starts_with(&format!("`{}`", crate::resources::TOOL))
-    {
-        (
-            "the local MCP server it starts",
-            "; the server's configuration declares it",
-        )
-    } else if tool.starts_with("`skill.") {
-        (
-            "the skill's runner it starts",
-            "; the skill's manifest declares it",
-        )
-    } else {
-        ("its process", "")
-    };
-    match (capability.to_string().as_str(), scope) {
-        ("secrets.reveal", ResourceScope::Credential { binding_id }) => format!(
-            "{tool} asks for the value of credential binding {}, in the environment of \
-             {process}, for this process alone (secrets.reveal){declared}",
-            named(binding_id)
-        ),
-        ("secrets.use", ResourceScope::Credential { binding_id }) => format!(
-            "{tool} asks that {process} use credential binding {} through a stand-in, \
-             which the host's egress gateway swaps for the credential only in requests to the \
-             binding's own destinations (secrets.use){declared}",
-            named(binding_id)
-        ),
-        ("network.connect", ResourceScope::Network { destinations }) => {
-            let named: Vec<String> = destinations.iter().map(ToString::to_string).collect();
-            format!(
-                "{tool} asks that {process} reach {} through the host's egress gateway \
-                 (network.connect){declared}",
-                named.join(", ")
-            )
-        }
-        ("workspace.protected_path_write", ResourceScope::WorkspacePath { path, .. }) => {
-            // A control character, which a path may hold, and every character
-            // no person can see, as its escape, so the reason stays one line
-            // and hides nothing.
-            let path = oath_core::text::reveal(path);
-            // An editor's settings say what they are: a person's editor runs
-            // them when the folder is opened.
-            if oath_execution::protected::editor_configuration(&path).is_some() {
-                return format!(
-                    "{tool} would write {path}, an editor's settings, which the editor runs on \
-                     this machine when the folder is opened, and which no write reaches without \
-                     a person's answer (workspace.protected_path_write)"
-                );
-            }
-            format!(
-                "{tool} would write {path}, a protected path, which no write reaches \
-                 without a person's answer (workspace.protected_path_write)"
-            )
-        }
-        // A secret path's read, by a file tool or by the process a call starts.
-        ("workspace.secret_path_read", ResourceScope::WorkspacePath { path, .. }) => {
-            let path = oath_core::text::reveal(path);
-            let reader = if tool.starts_with("`exec`") || tool.starts_with("`process.start`") {
-                format!("{tool} asks that {process} read")
-            } else {
-                format!("{tool} would read")
-            };
-            format!(
-                "{reader} {path}, which looks like it holds a secret, and which nothing reads \
-                 without a person's answer (workspace.secret_path_read)"
-            )
-        }
-        _ => format!("{tool} needs {capability}"),
+/// A call that was never run, for `why`: `CANCELLED` where whoever made it gave
+/// it up, and otherwise a definite failure.
+pub(crate) fn not_run(
+    catalog: &ToolCatalog,
+    operation_id: OperationId,
+    call: &oath_inference::contract::ToolCall,
+    why: &str,
+    status: OperationStatus,
+) -> ToolOutcome {
+    let cancelled = status == OperationStatus::Cancelled;
+    ToolOutcome {
+        operation_id,
+        kind: call.name.clone(),
+        recovery_strategy: catalog.recovery_of(&call.name, &call.arguments),
+        status,
+        observation: format!("{} was not run: {why}", call.name),
+        error: Some(why.to_owned()),
+        artifacts: Vec::new(),
+        denied: !cancelled,
+        approval_required: None,
+        value: None,
+        error_kind: Some(if cancelled { "failed" } else { "denied" }),
+        sources: Vec::new(),
+        read_messages: Vec::new(),
+        state: Vec::new(),
+        evidence_authority: None,
+        viewed: None,
+        needs_sign_in: false,
+        taints: Vec::new(),
     }
 }
 
 /// What the agent is told of the processes `ended` because its task's
 /// private-data taint did not answer the network each held.
-fn ended_for_taint(ended: &[oath_core::ids::ProcessId]) -> String {
+pub(crate) fn ended_for_taint(ended: &[oath_core::ids::ProcessId]) -> String {
     let named: Vec<String> = ended.iter().map(ToString::to_string).collect();
     format!(
         "\n[process {} stopped: this task read private data, and the network each was granted \

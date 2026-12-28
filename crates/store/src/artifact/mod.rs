@@ -73,6 +73,27 @@ pub fn referenced_in_session(
     Ok(false)
 }
 
+/// Whether an event of `task_id`'s references `artifact_id`: one its own work
+/// made, or was shown.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::Sqlite`] if the ledger cannot be read.
+pub fn referenced_in_task(
+    connection: &rusqlite::Connection,
+    artifact_id: oath_core::ids::ArtifactId,
+    task_id: oath_core::ids::TaskId,
+) -> crate::StoreResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM event_artifact_refs r JOIN events e ON e.global_seq = r.event_global_seq
+             WHERE r.artifact_id = ?1 AND e.task_id = ?2
+         )",
+        rusqlite::params![artifact_id.to_string(), task_id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 /// Whether a client attached to `session_id` may read `artifact_id` by its
 /// identity alone, through `artifact.get`: an artifact
 /// [`referenced_in_session`] finds, through the session's lineage to each

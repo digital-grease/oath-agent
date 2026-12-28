@@ -59,6 +59,7 @@ mod fork;
 mod kernel_restart;
 mod lifecycle;
 mod measured_span;
+mod programs;
 mod restore;
 mod restore_listing;
 mod restore_plan;
@@ -70,6 +71,7 @@ pub use delete::{Deleted, finish_deletions};
 pub(crate) use fork::ForkRecords;
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
+pub use programs::ProgramAtWork;
 pub use restore::RestoreMade;
 pub use restore_listing::{FIRST_LINE_CHARS, HistoryRestore, HistoryTurn, RestoreListing};
 pub use restore_plan::RestoreAsk;
@@ -1052,7 +1054,7 @@ pub struct InProcessSessionRuntime {
     resolver: Arc<dyn oath_inference::credential::CredentialResolver>,
     /// How a call from an execution's code waits inside its execution, and
     /// who hears of each question it waits on.
-    waits: crate::waits::ExecutionWaits,
+    waits: Arc<crate::waits::ExecutionWaits>,
     /// The sign-ins its clients started that are in flight, one per
     /// integration.
     client_sign_ins: crate::client_sign_in::ClientSignIns,
@@ -1895,7 +1897,7 @@ impl InProcessSessionRuntime {
         extensions: Option<&crate::extensions::ExtensionHost>,
         classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
-        self.catalog_with(root, delegates, None, extensions, classified)
+        self.catalog_with(root, delegates, None, None, extensions, classified)
     }
 
     /// A catalogue rooted at `root`, over `view` when it is a child's, its
@@ -1905,6 +1907,7 @@ impl InProcessSessionRuntime {
         root: WorkspaceRoot,
         delegates: bool,
         view: Option<&oath_core::workspace::Workspace>,
+        shared: Option<oath_execution::sandbox::shared::Shared>,
         extensions: Option<&crate::extensions::ExtensionHost>,
         classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
@@ -1939,6 +1942,9 @@ impl InProcessSessionRuntime {
         if let Some(view) = view {
             filesystem = filesystem.in_view(view.id);
             process = process.in_view(view.id, ephemeral);
+            if let Some(shared) = shared {
+                process = process.sharing(shared);
+            }
             if let Some(extensions) = extensions {
                 // A child's processes see the skills its delegation handed
                 // it, activated for its task.
@@ -2033,17 +2039,19 @@ impl InProcessSessionRuntime {
         }
     }
 
-    /// A child's catalogue: rooted at its view's directory, with file and
-    /// process authority asked over the view, and an `EPHEMERAL` view mounted
-    /// read-write. It delegates nothing.
+    /// A child's catalogue, or an agent program's: rooted at its view's
+    /// directory, with file and process authority asked over the view, and an
+    /// `EPHEMERAL` view mounted read-write. It delegates nothing. Its processes
+    /// share what `shared` says a program's do.
     fn catalog_in_view(
         &self,
         root: WorkspaceRoot,
         view: &oath_core::workspace::Workspace,
+        shared: Option<oath_execution::sandbox::shared::Shared>,
         extensions: Option<&crate::extensions::ExtensionHost>,
         classified: oath_execution::protected::ClassifiedPaths,
     ) -> ToolCatalog {
-        let catalog = self.catalog_with(root, false, Some(view), extensions, classified);
+        let catalog = self.catalog_with(root, false, Some(view), shared, extensions, classified);
         // The session's extensions, of which a child uses only what its
         // delegation handed it: no catalog and no discovery tool.
         match extensions {
@@ -2173,6 +2181,7 @@ impl InProcessSessionRuntime {
                     .catalog_in_view(
                         root,
                         &view,
+                        None,
                         extensions.as_ref(),
                         self.roots.directories().classified(identity.workspace_id),
                     )
@@ -4074,7 +4083,7 @@ impl InProcessSessionRuntime {
             messages_sent: Arc::new(tokio::sync::watch::Sender::new(0)),
             pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
             resolver,
-            waits: crate::waits::ExecutionWaits::new(config_asks_a_person),
+            waits: Arc::new(crate::waits::ExecutionWaits::new(config_asks_a_person)),
             client_sign_ins: crate::client_sign_in::ClientSignIns::default(),
             restoring: restore::Restoring::default(),
         };
@@ -4316,7 +4325,7 @@ impl InProcessSessionRuntime {
     /// one waits on: an embedded command prints it, with the `oath approval
     /// resolve` line that answers it from another terminal.
     #[must_use]
-    pub const fn execution_waits(&self) -> &crate::waits::ExecutionWaits {
+    pub fn execution_waits(&self) -> &crate::waits::ExecutionWaits {
         &self.waits
     }
 

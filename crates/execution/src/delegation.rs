@@ -36,7 +36,7 @@ use oath_core::capability::{
     GrantLifetime, GrantStatus, GrantSubject, ResourceScope,
 };
 use oath_core::event::{CapabilityGrantIssued, DomainEvent, NewEvent, StreamRef};
-use oath_core::ids::{AgentId, GrantId};
+use oath_core::ids::{AgentId, GrantId, ProgramTaskId};
 use oath_core::time::{Clock, Timestamp};
 use oath_core::workspace::Workspace;
 use oath_store::repository::grant as grant_repo;
@@ -54,6 +54,8 @@ pub const VIEW_ONLY: &[&str] = &[
     "filesystem.delete",
     "filesystem.rename",
     "process.exec",
+    "process.spawn_background",
+    "process.signal",
 ];
 
 /// Whether `capability` is delegable only over a child's own view.
@@ -106,11 +108,48 @@ fn narrows_to_item(
     matches!(granted, ResourceScope::Workspace { .. }) || scope_covers(granted, requested)
 }
 
-/// What a child is asked to receive.
+/// Who a delegation passes authority to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delegate {
+    /// A child agent of this host's.
+    Child(AgentId),
+    /// A task given to an agent program, which holds what it is given itself:
+    /// the program is no agent of this host's, and what its task holds is
+    /// neither the delegating agent's nor any other task's.
+    Program {
+        /// The task.
+        program_task_id: ProgramTaskId,
+        /// The agent that delegated it, which its view belongs to.
+        delegated_by: AgentId,
+    },
+}
+
+impl Delegate {
+    /// What the grant it is given names as its holder.
+    #[must_use]
+    pub const fn subject(self) -> GrantSubject {
+        match self {
+            Self::Child(agent_id) => GrantSubject::Agent(agent_id),
+            Self::Program {
+                program_task_id, ..
+            } => GrantSubject::ProgramTask(program_task_id),
+        }
+    }
+
+    /// The agent a view made for it is owned by.
+    const fn owner(self) -> AgentId {
+        match self {
+            Self::Child(agent_id) => agent_id,
+            Self::Program { delegated_by, .. } => delegated_by,
+        }
+    }
+}
+
+/// What a child, or a program's task, is asked to receive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildGrantRequest {
-    /// The child agent that will hold the grant.
-    pub child_agent_id: AgentId,
+    /// Who will hold the grant.
+    pub delegate: Delegate,
     /// The capability, which must be the parent's own.
     pub capability: Capability,
     /// What it applies to, which the parent must cover, or the child's own
@@ -182,7 +221,7 @@ pub fn derive_child_grant(
                 )
             });
             let childs = view.host_path.is_none()
-                && view.owner_agent_id == Some(request.child_agent_id)
+                && view.owner_agent_id == Some(request.delegate.owner())
                 && !view.status.is_terminal();
             if !(asked_for_view && of_parent && childs) {
                 return Err(DenialReason::NoMatchingGrant);
@@ -247,7 +286,7 @@ pub fn derive_child_grant(
     Ok(CapabilityGrant {
         id: grant_id,
         principal_id: parent.principal_id,
-        subject: GrantSubject::Agent(request.child_agent_id),
+        subject: request.delegate.subject(),
         capability: request.capability.clone(),
         resource_scope: request.resource_scope.clone(),
         constraints: parent.constraints.intersect(request.constraints),
@@ -279,12 +318,12 @@ pub enum DelegationError {
     /// The receiving agent is not a child of the grant's holder: no agent
     /// may claim unrelated lineage, so a grant passes only to its holder's own
     /// children.
-    #[error("agent {child} is not a child of the holder of grant {parent}")]
+    #[error("{delegate:?} was not delegated to by the holder of grant {parent}")]
     NotTheHoldersChild {
         /// The grant.
         parent: GrantId,
-        /// The agent that was to receive it.
-        child: AgentId,
+        /// Who was to receive it.
+        delegate: Delegate,
     },
     /// The intersection refused.
     #[error("delegation refused: {0:?}")]
@@ -328,17 +367,34 @@ impl GrantDelegator {
         let reader = self.db.reader()?;
         let parent = grant_repo::get(&reader, parent_id)?
             .ok_or(DelegationError::ParentNotFound(parent_id))?;
-        let child_agent =
-            oath_store::repository::agent::get_agent(&reader, request.child_agent_id)?;
+        let delegated_by = match request.delegate {
+            Delegate::Child(agent_id) => {
+                oath_store::repository::agent::get_agent(&reader, agent_id)?
+                    .and_then(|agent| agent.lineage.parent_agent_id)
+            }
+            // A program's task is given what the agent recorded as delegating
+            // it holds, over the view recorded as its own.
+            Delegate::Program {
+                program_task_id,
+                delegated_by,
+            } => oath_store::repository::program_task::get(&reader, program_task_id)?
+                .filter(|task| {
+                    task.requested_by_agent_id == delegated_by
+                        && request
+                            .view
+                            .as_ref()
+                            .is_none_or(|view| task.workspace_id == Some(view.id))
+                })
+                .map(|task| task.requested_by_agent_id),
+        };
         let holder = match parent.subject {
             GrantSubject::Agent(agent) => Some(agent),
             _ => None,
         };
-        if holder.is_none() || child_agent.and_then(|agent| agent.lineage.parent_agent_id) != holder
-        {
+        if holder.is_none() || delegated_by != holder {
             return Err(DelegationError::NotTheHoldersChild {
                 parent: parent_id,
-                child: request.child_agent_id,
+                delegate: request.delegate,
             });
         }
         // A view named for the grant is the one stored, not a description of
@@ -363,7 +419,7 @@ impl GrantDelegator {
                 DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&child)),
             )
             .principal(child.principal_id)
-            .agent(request.child_agent_id)
+            .agent(request.delegate.owner())
             .build(),
             vec![StateMutation::InsertCapabilityGrant(Box::new(
                 child.clone(),

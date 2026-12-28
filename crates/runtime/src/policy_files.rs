@@ -1118,18 +1118,22 @@ fn integration_scope(
         }
         "integration.a2a.delegate" => IntegrationProtocol::A2a,
         // An agent program, given its task as a whole: it has none either.
-        "integration.program.delegate" if rule.contains_key("tool") => {
+        "integration.program.delegate" | "integration.program.search"
+            if rule.contains_key("tool") =>
+        {
             return Err(fail(
                 "tool",
                 "an agent program has no tools for a rule to name",
             ));
         }
-        "integration.program.delegate" => IntegrationProtocol::Program,
+        "integration.program.delegate" | "integration.program.search" => {
+            IntegrationProtocol::Program
+        }
         _ => {
             return Err(fail(
                 "integration",
-                "only integration.mcp.read, integration.mcp.write, integration.a2a.delegate and \
-                 integration.program.delegate name an integration",
+                "only integration.mcp.read, integration.mcp.write, integration.a2a.delegate, \
+                 integration.program.delegate and integration.program.search name an integration",
             ));
         }
     };

@@ -28,6 +28,7 @@ mod policy_settings;
 mod private_data_taint;
 mod process_grants;
 mod program_agents;
+mod program_task_authority;
 #[cfg(target_os = "linux")]
 mod protected_paths;
 mod publish_rule;

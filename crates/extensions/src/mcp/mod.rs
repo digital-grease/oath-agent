@@ -5,12 +5,16 @@
 //! [`oath_core::extension::IntegrationTool`] and the rest, and nothing inward
 //! speaks MCP. It uses a server's tools, resources and prompts; sampling, roots
 //! and elicitation are not answered, and no resource is subscribed.
+//!
+//! The one thing this host serves by MCP itself is its own tools, to an agent
+//! program it runs ([`server`]): the same edge, the other way round.
 
 pub mod auth;
 pub mod catalog;
 pub mod client;
 pub mod http;
 pub mod jsonrpc;
+pub mod server;
 pub mod stdio;
 pub mod template;
 pub mod transport;

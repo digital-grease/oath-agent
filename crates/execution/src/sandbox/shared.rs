@@ -1,12 +1,13 @@
-//! A network of one worker's own, that its commands share.
+//! A loopback and a `/tmp` of one worker's own, that its commands share.
 //!
 //! Every sandbox has a network namespace of its own with loopback alone, so a
-//! server one command starts is reached by nothing another command does. A
-//! delegated worker's commands may be given one between them instead: the same
-//! nothing, a namespace with loopback and no way out, joined by each of its
-//! sandboxes and by nobody else's. A test then reaches the server started
-//! before it at `localhost`, and neither reaches the host or any other
-//! worker's.
+//! server one command starts is reached by nothing another command does, and a
+//! `/tmp` of its own, so what one leaves there the next does not find. A
+//! delegated worker's commands may be given one of each between them instead:
+//! the same nothing, a namespace with loopback and no way out, and an empty
+//! folder, joined by each of its sandboxes and by nobody else's. A test then
+//! reaches the server started before it at `localhost`, or at a socket in
+//! `/tmp`, and neither reaches the host or any other worker's.
 //!
 //! # Made once, joined by each launch
 //!
@@ -19,8 +20,15 @@
 //! A launch joins it with `nsenter`, before bubblewrap builds the sandbox in a
 //! user namespace nested in the owning one. The sandbox's processes hold no
 //! capability over either, may make no namespace of their own as ever, and
-//! are given neither descriptor. Everything else a sandbox is, its files,
+//! are given neither descriptor. Everything else a sandbox is, its other files,
 //! processes, limits and filter, is each command's own.
+//!
+//! # The folder
+//!
+//! Its caller's to place and to remove, beside the view the worker works in. It
+//! is a folder of the person's alone where nothing of theirs is, so nothing on
+//! the host makes a socket there for a command to reach, and what a command
+//! leaves in it the host never reads.
 //!
 //! # A site is still one command's
 //!
@@ -34,7 +42,7 @@
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,31 +70,38 @@ struct Namespaces {
     network: OwnedFd,
 }
 
-/// A network one worker's commands share, and the address one of its launches
-/// is given for its proxy. Cloned, it is the same network.
+/// What one worker's commands share, a network and a folder, and the address
+/// one of its launches is given for its proxy. Cloned, it is the same.
 #[derive(Debug, Clone)]
-pub struct SharedLoopback {
+pub struct Shared {
     namespaces: Arc<Namespaces>,
+    tmp: Arc<Path>,
     proxy: Ipv4Addr,
 }
 
-impl PartialEq for SharedLoopback {
+impl PartialEq for Shared {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.namespaces, &other.namespaces) && self.proxy == other.proxy
+        Arc::ptr_eq(&self.namespaces, &other.namespaces)
+            && self.tmp == other.tmp
+            && self.proxy == other.proxy
     }
 }
 
-impl Eq for SharedLoopback {}
+impl Eq for Shared {}
 
-impl SharedLoopback {
-    /// Make one, with the bubblewrap at `launcher`. Must be called within a
-    /// Tokio runtime.
+impl Shared {
+    /// Make one, with the bubblewrap at `launcher`, whose `/tmp` is the folder
+    /// at `tmp`, made if it is not there. Must be called within a Tokio
+    /// runtime.
     ///
     /// # Errors
     ///
-    /// Returns why it could not be made; nothing is left running.
-    pub async fn make(launcher: &Path) -> io::Result<Self> {
+    /// Returns why it could not be made, a folder at `tmp` that is not this
+    /// user's alone among the reasons; nothing is left running.
+    pub async fn make(launcher: &Path, tmp: impl Into<PathBuf>) -> io::Result<Self> {
         use tokio::io::AsyncReadExt as _;
+        let tmp: PathBuf = tmp.into();
+        folder_of_its_own(&tmp)?;
         if !Path::new(NSENTER).is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -161,6 +176,7 @@ impl SharedLoopback {
             }
         };
         Ok(Self {
+            tmp: tmp.into(),
             namespaces: Arc::new(namespaces),
             proxy: Ipv4Addr::LOCALHOST,
         })
@@ -174,6 +190,7 @@ impl SharedLoopback {
         let digest = blake3::hash(process.to_string().as_bytes());
         let [a, b, c, ..] = *digest.as_bytes();
         Self {
+            tmp: Arc::clone(&self.tmp),
             namespaces: Arc::clone(&self.namespaces),
             // Never 127.0.x.x, where a command's own servers listen, nor an
             // address that ends in what some tools take for a broadcast.
@@ -185,6 +202,12 @@ impl SharedLoopback {
     #[must_use]
     pub const fn proxy(&self) -> Ipv4Addr {
         self.proxy
+    }
+
+    /// The folder shown as `/tmp`, as it is on the host.
+    #[must_use]
+    pub fn tmp(&self) -> &Path {
+        &self.tmp
     }
 
     /// The words before bubblewrap's own path that join it.
@@ -213,4 +236,34 @@ impl SharedLoopback {
             (NETWORK_DESCRIPTOR, self.namespaces.network.try_clone()?),
         ])
     }
+}
+
+/// The folder at `tmp`, made if it is not there: this user's alone, and no
+/// link to another.
+fn folder_of_its_own(tmp: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    match std::fs::DirBuilder::new().mode(0o700).create(tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if private(tmp) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the folder a worker's commands share as /tmp is not its person's alone",
+        ))
+    }
+}
+
+/// Whether `folder` is a folder, no link, that this process's user owns and
+/// nobody else may enter.
+pub(super) fn private(folder: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    std::fs::symlink_metadata(folder).is_ok_and(|meta| {
+        meta.is_dir()
+            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.permissions().mode() & 0o077 == 0
+    })
 }

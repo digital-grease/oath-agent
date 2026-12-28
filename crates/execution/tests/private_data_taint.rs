@@ -97,7 +97,7 @@ fn extension(w: &World, name: &str, source: ExtensionSource) -> Extension {
 }
 
 /// An MCP integration from `source`, marked `data`.
-fn integration(
+pub(crate) fn integration(
     w: &World,
     name: &str,
     source: ExtensionSource,
@@ -204,7 +204,7 @@ fn desk(w: &World) -> ApprovalDesk {
     )
 }
 
-fn item(integration: ExtensionId, tool: &str) -> ResourceScope {
+pub(crate) fn item(integration: ExtensionId, tool: &str) -> ResourceScope {
     ResourceScope::integration_item(integration, IntegrationItem::Tool(tool.into()))
 }
 
@@ -279,7 +279,7 @@ fn request(
 
 /// A person's standing answer, "from now on", for `capability` over
 /// `scope`, given while the task is clean, as a person gives one.
-fn standing(w: &World, capability: &str, scope: ResourceScope) {
+pub(crate) fn standing(w: &World, capability: &str, scope: ResourceScope) {
     let desk = desk(w);
     let asked = desk
         .raise(

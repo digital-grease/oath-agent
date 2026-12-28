@@ -112,7 +112,8 @@
 //! person reading it does not have (`help_text`).
 //!
 //! `__egress-forwarder` is the hidden subcommand an egress forwarder runs as
-//! inside a sandbox (one installed executable).
+//! inside a sandbox (one installed executable), and `__program-tools` the one an
+//! agent program starts in its own to reach this host's tools.
 //!
 //! # The host's own process and files
 //!
@@ -514,9 +515,17 @@ enum Command {
     /// by a sandbox's launch, so it is hidden.
     #[command(name = "__egress-forwarder", hide = true)]
     EgressForwarder {
-        /// `start` or `serve`.
-        step: String,
+        /// `start` or `serve`, after `at` and the address it listens at where
+        /// its sandbox shares its loopback.
+        #[arg(required = true, num_args = 1..)]
+        step: Vec<String>,
     },
+
+    /// What an agent program starts to reach this host's tools, passing bytes
+    /// between it and the socket the host listens at. Run only in such a
+    /// program's sandbox, so it is hidden.
+    #[command(name = "__program-tools", hide = true)]
+    ProgramTools,
 
     /// The shell's opening, what `oath` with no command runs: never named
     /// on the command line ([`Cli::finish`]).
@@ -2053,6 +2062,10 @@ fn main() -> ExitCode {
     if let Command::EgressForwarder { .. } = &cli.command {
         let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let status = oath_runtime::run_egress_forwarder(&arguments);
+        return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
+    }
+    if let Command::ProgramTools = &cli.command {
+        let status = oath_runtime::run_program_tools();
         return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
     }
     // A command's log goes to standard error, never standard output, which
@@ -4230,7 +4243,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         // `main` runs it, for its own exit codes; reached only if it did not.
         Command::Doctor(args) => std::process::exit(i32::from(doctor::run(cli, args))),
         // Run by `main` before anything else.
-        Command::EgressForwarder { .. } => Ok(()),
+        Command::EgressForwarder { .. } | Command::ProgramTools => Ok(()),
 
         Command::Eval(command) => eval::run(cli, command),
         Command::Profile(command) => profile::run(cli, command),

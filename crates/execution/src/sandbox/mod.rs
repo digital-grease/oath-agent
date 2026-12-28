@@ -40,7 +40,7 @@ pub mod names;
 pub mod orphans;
 #[cfg(target_os = "linux")]
 pub mod secret_environment;
-pub mod shared_loopback;
+pub mod shared;
 #[cfg(target_os = "linux")]
 pub mod syscall_filter;
 // The person's toolchain folders and build cache.
@@ -73,6 +73,10 @@ use crate::capability::CapabilityContext;
 /// name the host path. "private paths" are about the environment, which carries
 /// none.
 pub const WORKSPACE_TARGET: &str = "/workspace";
+
+/// Where a sandbox's own temporary files go: private to it, or shared by one
+/// worker's commands ([`shared`]).
+pub const TMP_TARGET: &str = "/tmp";
 
 /// The sandbox's private HOME.
 pub const HOME_TARGET: &str = "/home/agent";
@@ -898,6 +902,39 @@ pub fn with_landlock(mut spec: SandboxSpec, landlock: &landlock::Landlock) -> Sa
     spec
 }
 
+/// `spec` for a command of a delegated worker, whose commands share a loopback
+/// and a `/tmp` ([`shared`]).
+#[must_use]
+pub fn with_shared(mut spec: SandboxSpec) -> SandboxSpec {
+    spec.shared_loopback = true;
+    for mount in &mut spec.mounts {
+        if mount.target == TMP_TARGET {
+            mount.source = MountSource::WorkerTmp;
+        }
+    }
+    spec
+}
+
+/// `spec` for an agent program that is given this host's tools: the socket
+/// they are reached at and what it starts to reach it, each read-only
+/// ([`crate::program_agent::tools_link`]).
+#[must_use]
+pub fn with_tools(mut spec: SandboxSpec) -> SandboxSpec {
+    use crate::program_agent::tools_link;
+    for (target, source) in [
+        (tools_link::SOCKET_TARGET, MountSource::ToolsSocket),
+        (tools_link::TARGET, MountSource::HostBinary),
+    ] {
+        spec.mounts.push(SandboxMount {
+            target: target.to_owned(),
+            source,
+            host_path: None,
+            access: MountAccess::ReadOnly,
+        });
+    }
+    spec
+}
+
 /// Whether `spec`'s process holds a stand-in.
 #[must_use]
 pub fn holds_stand_in(spec: &SandboxSpec) -> bool {
@@ -952,7 +989,7 @@ pub fn derive_spec(
         host_path: None,
         access: MountAccess::ReadOnly,
     });
-    mounts.push(private("/tmp", MountSource::PrivateTmpfs));
+    mounts.push(private(TMP_TARGET, MountSource::PrivateTmpfs));
     mounts.push(private(HOME_TARGET, MountSource::PrivateTmpfs));
     let workspace = match access {
         WorkspaceAccess::Hidden => None,
@@ -1052,10 +1089,14 @@ pub struct HostBindings {
     /// cache's variables: `None` for a process that binds none, whose spec
     /// naming either is then refused.
     pub toolchain: Option<toolchain::ToolchainBinding>,
-    /// The network the process shares with the other commands of its worker,
-    /// and where its proxy listens there: `None` for a process whose loopback
-    /// is its own, whose spec naming it shared is then refused.
-    pub shared_loopback: Option<shared_loopback::SharedLoopback>,
+    /// The network and the `/tmp` the process shares with the other commands of
+    /// its worker, and where its proxy listens there: `None` for a process
+    /// whose own they are, whose spec naming them shared is then refused.
+    pub shared: Option<shared::Shared>,
+    /// The host's tools for the task an agent program was given, for
+    /// [`MountSource::ToolsSocket`]: `None` for every other process, whose spec
+    /// naming them is then refused.
+    pub tools: Option<crate::program_agent::tools_link::ToolsBinding>,
 }
 
 /// Where a process's gateway and the forwarder it starts are on the host.
@@ -1118,8 +1159,8 @@ pub struct PreparedSandbox {
     /// The host's own executable, for each mount its options bind from a
     /// descriptor, with the descriptor number each launch maps it onto.
     executables: Vec<(std::os::fd::RawFd, executable::HostExecutable)>,
-    /// The network each launch joins, where its loopback is shared.
-    shared_loopback: Option<shared_loopback::SharedLoopback>,
+    /// The network each launch joins, where its worker's commands share one.
+    shared: Option<shared::Shared>,
     #[cfg(target_os = "linux")]
     syscall_filter: syscall_filter::SyscallFilterProgram,
     /// The program, sealed, for the trampoline to open.

@@ -532,6 +532,7 @@ pub mod accounts;
 pub mod action;
 pub mod agents;
 pub mod budget;
+mod calls;
 pub mod checkpoint;
 pub mod client_sign_in;
 pub mod cloud_identity;
@@ -575,6 +576,7 @@ pub mod policy_files;
 pub mod probe;
 pub mod profiles;
 pub mod program_agents;
+pub mod program_calls;
 pub mod python;
 pub mod questions;
 pub mod recall;
@@ -782,6 +784,11 @@ pub use oath_execution::egress::forwarder::{
 /// fixtures do before their temporary directories are removed, the command
 /// line's among them, which reaches the execution crate only through this one.
 pub use oath_execution::isolation::make_removable;
+/// What an agent program starts in its sandbox to reach this host's tools,
+/// the body of the installed binary's hidden subcommand.
+pub use oath_execution::program_agent::tools_link::{
+    SUBCOMMAND as PROGRAM_TOOLS_SUBCOMMAND, ToolsLink as ProgramToolsLink, run as run_program_tools,
+};
 /// The host's own executable, opened at its start and bound into its
 /// sandboxes from that descriptor, never its path.
 pub use oath_execution::sandbox::executable::HostExecutable;

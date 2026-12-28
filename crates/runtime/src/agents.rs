@@ -157,7 +157,7 @@ pub const fn workspace_mode(role: EpistemicRole) -> WorkspaceMode {
 #[must_use]
 pub fn scoped_to_view(capability: &Capability) -> bool {
     let name = capability.to_string();
-    name.starts_with("filesystem.") || name == "process.exec"
+    name.starts_with("filesystem.") || name.starts_with("process.")
 }
 
 /// How deep a tree may grow: the root and its children.
@@ -1351,7 +1351,7 @@ impl AgentHost {
             };
             let in_view = scoped_to_view(capability);
             let child_request = ChildGrantRequest {
-                child_agent_id: child_id,
+                delegate: oath_execution::delegation::Delegate::Child(child_id),
                 capability: capability.clone(),
                 resource_scope: if in_view {
                     oath_core::capability::ResourceScope::Workspace {
@@ -1426,7 +1426,7 @@ impl AgentHost {
                 )));
             };
             let child_request = ChildGrantRequest {
-                child_agent_id: child_id,
+                delegate: oath_execution::delegation::Delegate::Child(child_id),
                 capability: item.capability.clone(),
                 resource_scope: item.scope.clone(),
                 view: None,

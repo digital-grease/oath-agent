@@ -44,7 +44,7 @@ fn ceiling(capabilities: &[&str]) -> CapabilityCeiling {
 
 fn asked(child: AgentId, capability: &str, scope: ResourceScope) -> ChildGrantRequest {
     ChildGrantRequest {
-        child_agent_id: child,
+        delegate: oath_execution::delegation::Delegate::Child(child),
         capability: capability.parse().unwrap(),
         resource_scope: scope,
         view: None,

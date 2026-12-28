@@ -510,7 +510,7 @@ async fn a_child_cannot_exceed_its_parents_grant() {
         call(
             "agents.delegate",
             serde_json::json!({ "profile": "explorer", "objective": "x",
-                                "capabilities": ["process.spawn_background"] }),
+                                "capabilities": ["agents.spawn"] }),
         ),
         explore(),
         join(),

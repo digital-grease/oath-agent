@@ -98,6 +98,34 @@ pub fn for_task(connection: &Connection, task_id: TaskId) -> StoreResult<Vec<Tas
     Ok(out)
 }
 
+/// Every taint of any task of a session, the earliest first: whether what the
+/// session's history and artifacts hold may be private.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::CorruptRow`] if a stored value cannot be
+/// decoded.
+pub fn in_session(
+    connection: &Connection,
+    session_id: oath_core::ids::SessionId,
+) -> StoreResult<Vec<TaskTaint>> {
+    let columns: Vec<String> = COLUMNS
+        .split(',')
+        .map(|column| format!("t.{}", column.trim()))
+        .collect();
+    let mut statement = connection.prepare(&format!(
+        "SELECT {} FROM task_taints t JOIN tasks ON tasks.id = t.task_id
+         WHERE tasks.session_id = ?1 ORDER BY t.tainted_at, t.task_id, t.kind",
+        columns.join(", ")
+    ))?;
+    let mut rows = statement.query([session_id.to_string()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
 fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<TaskTaint> {
     let taint = TaskTaint {
         task_id: id_from_sql::<TaskId>(TABLE, "task_id", &column::<String>(row, 0)?)?,

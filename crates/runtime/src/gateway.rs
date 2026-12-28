@@ -953,9 +953,9 @@ impl McpGateway {
         }
     }
 
-    /// The root agent and the task that delegated `context`'s agent's task,
-    /// when that agent is a child; `None` for a root. An agent or a task the
-    /// store does not hold is a child's, failing closed.
+    /// The root agent and the task that delegated `context`'s task, when that is
+    /// a child's or an agent program's; `None` for a root's own. An agent or a
+    /// task the store does not hold is a child's, failing closed.
     fn delegators_root(
         &self,
         context: &CapabilityContext,
@@ -965,7 +965,11 @@ impl McpGateway {
         let Some(agent) = agent else {
             return Ok(Some((context.agent_id, context.task_id)));
         };
-        if agent.lineage.parent_agent_id.is_none() {
+        let programs = matches!(
+            oath_execution::holder::subject_of(&self.db, context)?,
+            GrantSubject::ProgramTask(_)
+        );
+        if agent.lineage.parent_agent_id.is_none() && !programs {
             return Ok(None);
         }
         let task = oath_store::repository::task::get(&reader, context.task_id)?
@@ -1134,8 +1138,10 @@ impl McpGateway {
                 session_id: context.session_id,
             },
         )?;
-        let root_grants =
-            grant_repo::list_active_for_subject(&reader, GrantSubject::Agent(context.agent_id))?;
+        let root_grants = grant_repo::list_active_for_subject(
+            &reader,
+            oath_execution::holder::subject_of(&self.db, context)?,
+        )?;
         for access in candidates {
             let sources: Option<Vec<(Capability, Source)>> = needed(access)
                 .into_iter()

@@ -27,8 +27,8 @@ use oath_core::session::SessionStatus;
 use oath_core::time::{Clock, Timestamp};
 use oath_store::repository::{
     agent as agent_repo, approval as approval_repo, grant as grant_repo,
-    operation as operation_repo, process as process_repo, session as session_repo,
-    task as task_repo,
+    operation as operation_repo, process as process_repo, program_task as program_task_repo,
+    session as session_repo, task as task_repo,
 };
 use oath_store::{Database, DeferredCause, EventWriter, StateMutation, StoreError};
 
@@ -370,6 +370,11 @@ fn task_of(db: &Database, grant: &CapabilityGrant) -> RuntimeResult<Option<TaskI
         {
             agent_repo::get_agent(&reader, holder)?.map(|agent| agent.task_id)
         }
+        (GrantIssuer::Delegation { .. }, GrantSubject::ProgramTask(holder))
+            if grant.lifetime == GrantLifetime::Task =>
+        {
+            program_task_repo::get(&reader, holder)?.map(|task| task.task_id)
+        }
         _ => None,
     })
 }
@@ -397,6 +402,9 @@ pub(crate) fn session_of(
             agent_repo::get_agent(&reader, holder)?.map(|agent| agent.session_id)
         }
         GrantSubject::IntegrationSession { session_id, .. } => Some(session_id),
+        GrantSubject::ProgramTask(holder) => {
+            program_task_repo::get(&reader, holder)?.map(|task| task.session_id)
+        }
         // A plugin's process serves no session. A process's own grant names
         // its operation, which a process never registered is found.
         GrantSubject::Process(process) => {

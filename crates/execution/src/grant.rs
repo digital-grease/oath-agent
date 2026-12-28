@@ -34,9 +34,11 @@ const READ_ONLY_CAPABILITIES: &[&str] =
 ///
 /// [`DenialReason::UnenforceableConstraint`] means the grant would otherwise
 /// have applied, which is worth telling a caller; every other mismatch is
-/// [`DenialReason::NoMatchingGrant`].
+/// [`DenialReason::NoMatchingGrant`]. `holder` is whose request it is
+/// ([`crate::holder::holder_of`]).
 pub(crate) fn mismatch(
     grant: &CapabilityGrant,
+    holder: GrantSubject,
     request: &CapabilityRequest,
     now: Timestamp,
 ) -> Option<DenialReason> {
@@ -52,7 +54,7 @@ pub(crate) fn mismatch(
         return Some(DenialReason::NoMatchingGrant);
     }
     match grant.subject {
-        GrantSubject::Agent(agent_id) if agent_id == request.agent_id => {}
+        subject if subject == holder => {}
         // A grant issued to a process authorizes that process, not the agent
         // that supervises it, and only for a request made for it.
         GrantSubject::Process(process_id) if request.process == Some(process_id) => {}
@@ -166,7 +168,13 @@ mod tests {
     }
 
     fn covers(grant: &CapabilityGrant, request: &CapabilityRequest) -> bool {
-        mismatch(grant, request, Timestamp::UNIX_EPOCH).is_none()
+        mismatch(
+            grant,
+            GrantSubject::Agent(request.agent_id),
+            request,
+            Timestamp::UNIX_EPOCH,
+        )
+        .is_none()
     }
 
     #[test]
@@ -292,6 +300,7 @@ mod tests {
             assert!(matches!(
                 mismatch(
                     &bounded,
+                    GrantSubject::Agent(w.agent_id),
                     &w.request("filesystem.read"),
                     Timestamp::UNIX_EPOCH
                 ),

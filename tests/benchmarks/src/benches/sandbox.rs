@@ -165,7 +165,8 @@ async fn preparations(world: &World, runs: usize) -> BenchResult<Vec<Duration>> 
     let layout = SystemLayout::discover();
     let spec = derive_spec(WorkspaceAccess::ReadOnly, false, &layout);
     let bindings = HostBindings {
-        shared_loopback: None,
+        shared: None,
+        tools: None,
         workspace_root: world.workspace.clone(),
         layout,
         python_runtime: None,

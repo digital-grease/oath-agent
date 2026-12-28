@@ -39,11 +39,36 @@ use crate::capability::CapabilityContext;
 use crate::protected::{ProtectedWatch, Walked};
 use crate::sandbox::{ProcessSignal, SandboxBackend, SandboxedChild};
 
-/// How many processes one session may have running at once.
+/// How many processes one agent, or one program's task, may have running at
+/// once.
 ///
 /// **Provisional**. A dev server and a watcher fit with room to spare, and a
-/// loop that starts processes stops early rather than filling the host.
-pub const MAX_RUNNING_PER_SESSION: usize = 8;
+/// loop that starts processes stops early rather than filling the host. Each
+/// has its own, so a worker is never told to stop what another started.
+pub const MAX_RUNNING: usize = 8;
+
+/// Whose a process is: the agent that started it and the folder it works on.
+///
+/// Both, since a task given to an agent program acts in the name of the agent
+/// that delegated it, in a view of its own: neither reaches what the other
+/// started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Starter {
+    /// The agent.
+    pub agent_id: AgentId,
+    /// The folder: a session's, or the view of one that a child or a program
+    /// works in.
+    pub workspace_id: oath_core::ids::WorkspaceId,
+}
+
+impl From<&CapabilityContext> for Starter {
+    fn from(context: &CapabilityContext) -> Self {
+        Self {
+            agent_id: context.agent_id,
+            workspace_id: context.workspace_id,
+        }
+    }
+}
 
 /// The most of each stream kept, the latest bytes.
 ///
@@ -167,7 +192,7 @@ pub struct Report {
 /// One held process.
 #[derive(Debug)]
 struct Held {
-    owner: AgentId,
+    owner: Starter,
     session: SessionId,
     program: String,
     launcher_pid: Option<u32>,
@@ -216,8 +241,8 @@ pub enum HeldError {
     /// It has ended, so it cannot be written to or signalled.
     #[error("process {0} has ended")]
     Ended(ProcessId),
-    /// The session already has as many running as it may.
-    #[error("this session already has {MAX_RUNNING_PER_SESSION} processes running; stop one first")]
+    /// It already has as many running as it may.
+    #[error("{MAX_RUNNING} of your processes are already running; stop one first")]
     TooMany,
     /// Writing to its standard input failed, or it has none any more.
     #[error("process {process_id}'s standard input is closed")]
@@ -318,7 +343,7 @@ impl HeldProcesses {
 
     /// The processes `owner` started that this host holds and that still
     /// run, each with its session.
-    pub(crate) fn running_of(&self, owner: AgentId) -> Vec<(ProcessId, SessionId)> {
+    pub(crate) fn running_of(&self, owner: Starter) -> Vec<(ProcessId, SessionId)> {
         let mut running: Vec<(ProcessId, SessionId)> = lock(&self.held)
             .iter()
             .filter(|(_, h)| h.owner == owner && h.ending().is_none())
@@ -328,11 +353,11 @@ impl HeldProcesses {
         running
     }
 
-    /// How many of `session`'s processes are running.
-    pub(crate) fn running_in(&self, session: SessionId) -> usize {
+    /// How many processes `owner` started are running.
+    pub(crate) fn running(&self, owner: Starter) -> usize {
         lock(&self.held)
             .values()
-            .filter(|h| h.session == session && h.ending().is_none())
+            .filter(|h| h.owner == owner && h.ending().is_none())
             .count()
     }
 
@@ -360,7 +385,7 @@ impl HeldProcesses {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (ended_tx, ended_rx) = tokio::sync::watch::channel(None);
         let held = Arc::new(Held {
-            owner: context.agent_id,
+            owner: Starter::from(&context),
             session: context.session_id,
             program,
             launcher_pid: child.id(),
@@ -459,7 +484,7 @@ impl HeldProcesses {
         });
     }
 
-    fn get(&self, process_id: ProcessId, owner: AgentId) -> Result<Arc<Held>, HeldError> {
+    fn get(&self, process_id: ProcessId, owner: Starter) -> Result<Arc<Held>, HeldError> {
         lock(&self.held)
             .get(&process_id)
             .filter(|h| h.owner == owner)
@@ -468,7 +493,7 @@ impl HeldProcesses {
     }
 
     /// Whether this host holds `process_id` for `owner`.
-    pub(crate) fn holds(&self, process_id: ProcessId, owner: AgentId) -> bool {
+    pub(crate) fn holds(&self, process_id: ProcessId, owner: Starter) -> bool {
         self.get(process_id, owner).is_ok()
     }
 
@@ -476,7 +501,7 @@ impl HeldProcesses {
     pub(crate) fn read(
         &self,
         process_id: ProcessId,
-        owner: AgentId,
+        owner: Starter,
         stdout_from: u64,
         stderr_from: u64,
         limit: usize,
@@ -492,7 +517,7 @@ impl HeldProcesses {
     pub(crate) async fn write(
         &self,
         process_id: ProcessId,
-        owner: AgentId,
+        owner: Starter,
         data: &[u8],
         close: bool,
     ) -> Result<(), HeldError> {
@@ -521,7 +546,7 @@ impl HeldProcesses {
         &self,
         backend: &dyn SandboxBackend,
         process_id: ProcessId,
-        owner: AgentId,
+        owner: Starter,
         signal: ProcessSignal,
     ) -> Result<(), HeldError> {
         let held = self.get(process_id, owner)?;
@@ -542,7 +567,7 @@ impl HeldProcesses {
         &self,
         backend: &dyn SandboxBackend,
         process_id: ProcessId,
-        owner: AgentId,
+        owner: Starter,
         grace: Duration,
     ) -> Result<Report, HeldError> {
         let held = self.get(process_id, owner)?;
@@ -569,7 +594,7 @@ impl HeldProcesses {
     pub(crate) async fn end(
         &self,
         process_id: ProcessId,
-        owner: AgentId,
+        owner: Starter,
     ) -> Result<Report, HeldError> {
         let held = self.get(process_id, owner)?;
         if held.ending().is_none() {
@@ -584,7 +609,7 @@ impl HeldProcesses {
     pub(crate) fn report(
         &self,
         process_id: ProcessId,
-        owner: AgentId,
+        owner: Starter,
     ) -> Result<Report, HeldError> {
         Ok(self.get(process_id, owner)?.report(process_id))
     }
@@ -606,9 +631,18 @@ impl HeldProcesses {
     /// stopping records it: its session is closing. Returns once every end
     /// is recorded.
     pub(crate) async fn shutdown_session(&self, session: SessionId) {
+        self.end_where(|h| h.session == session).await;
+    }
+
+    /// The same, for every process `owner` started: its work is over.
+    pub(crate) async fn shutdown_of(&self, owner: Starter) {
+        self.end_where(|h| h.owner == owner).await;
+    }
+
+    async fn end_where(&self, which: impl Fn(&Held) -> bool) {
         let held: Vec<Arc<Held>> = lock(&self.held)
             .values()
-            .filter(|h| h.session == session)
+            .filter(|h| which(h))
             .cloned()
             .collect();
         for process in &held {

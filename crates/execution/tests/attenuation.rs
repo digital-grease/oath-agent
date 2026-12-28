@@ -29,15 +29,23 @@ use oath_core::capability::{
     GrantStatus, GrantSubject, PolicyEffect, PolicyLayer, ResourceScope,
 };
 use oath_core::event::{CapabilityGrantRevoked, DomainEvent, NewEvent, StreamRef};
-use oath_core::ids::{AgentId, GrantId, PrincipalId, TaskId, WorkspaceId};
+use oath_core::ids::{AgentId, GrantId, PrincipalId, ProgramTaskId, TaskId, WorkspaceId};
 use oath_core::time::Timestamp;
 use oath_core::workspace::{Workspace, WorkspaceBackendKind, WorkspaceMode, WorkspaceStatus};
-use oath_execution::delegation::view_only;
+use oath_execution::delegation::{Delegate, view_only};
 use oath_execution::{
     AuthorizationDecision, CapabilityBroker, CapabilityRequest, ChildGrantRequest, GrantDelegator,
     derive_child_grant, may_delegate_lifetime,
 };
 use oath_store::StateMutation;
+
+/// The agent a view made for `delegate` belongs to.
+fn owner_of(delegate: Delegate) -> AgentId {
+    match delegate {
+        Delegate::Child(agent_id) => agent_id,
+        Delegate::Program { delegated_by, .. } => delegated_by,
+    }
+}
 
 /// SplitMix64: small, seedable, and the same on every platform.
 struct Rng(u64);
@@ -183,7 +191,7 @@ impl Universe {
             owner_agent_id: Some(if rng.chance(8) {
                 AgentId::generate()
             } else {
-                request.child_agent_id
+                owner_of(request.delegate)
             }),
             status: if rng.chance(8) {
                 WorkspaceStatus::Discarded
@@ -202,7 +210,16 @@ impl Universe {
 
     fn plain_request(&self, parent: &CapabilityGrant, rng: &mut Rng) -> ChildGrantRequest {
         ChildGrantRequest {
-            child_agent_id: AgentId::generate(),
+            // A child agent of this host's, or as often a task given to an
+            // agent program: what either may be given is one rule.
+            delegate: if rng.chance(2) {
+                Delegate::Child(AgentId::generate())
+            } else {
+                Delegate::Program {
+                    program_task_id: ProgramTaskId::generate(),
+                    delegated_by: AgentId::generate(),
+                }
+            },
             // Mostly the parent's own capability and scope, sometimes another:
             // a generator that only ever asked for what was held would never
             // test the refusal.
@@ -295,7 +312,7 @@ fn check_derivation(
                 panic!("a view was delegated from a grant over no workspace");
             };
             assert_eq!(view.parent_workspace_id, Some(workspace_id));
-            assert_eq!(view.owner_agent_id, Some(request.child_agent_id));
+            assert_eq!(owner_of(request.delegate), view.owner_agent_id.unwrap());
             assert_eq!(view.status, WorkspaceStatus::Ready);
         }
         None => {
@@ -407,7 +424,7 @@ fn a_child_asks_for_what_it_likes_and_gets_no_more_than_the_parent_holds() {
         },
     };
     let ok = || ChildGrantRequest {
-        child_agent_id: AgentId::generate(),
+        delegate: Delegate::Child(AgentId::generate()),
         capability: parent.capability.clone(),
         resource_scope: parent.resource_scope.clone(),
         view: None,
@@ -524,7 +541,7 @@ fn stored_tree(w: &World, rng: &mut Rng, leaf: GrantLifetime) -> StoredTree {
                     .delegate(
                         parent.id,
                         &ChildGrantRequest {
-                            child_agent_id: w.child_of(holder(parent)),
+                            delegate: Delegate::Child(w.child_of(holder(parent))),
                             capability: parent.capability.clone(),
                             resource_scope: parent.resource_scope.clone(),
                             view: None,
@@ -688,8 +705,8 @@ fn a_grant_passes_only_to_its_holders_own_child() {
         w.writer.clone(),
         w.clock.clone() as std::sync::Arc<dyn oath_core::time::Clock>,
     );
-    let request = |child_agent_id| ChildGrantRequest {
-        child_agent_id,
+    let request = |child| ChildGrantRequest {
+        delegate: Delegate::Child(child),
         capability: root.capability.clone(),
         resource_scope: root.resource_scope.clone(),
         view: None,

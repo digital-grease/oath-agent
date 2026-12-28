@@ -43,7 +43,7 @@ use oath_store::repository::process::ProcessEnd;
 use oath_store::{EventWriter, StateMutation};
 
 use crate::background::{
-    Adoption, HeldError, HeldProcesses, MAX_RUNNING_PER_SESSION, Report, StreamRead, record_end,
+    Adoption, HeldError, HeldProcesses, MAX_RUNNING, Report, Starter, StreamRead, record_end,
 };
 use crate::capability::dispatch::DispatchMark;
 use crate::capability::{CapabilityContext, ResultPayload, classify};
@@ -141,10 +141,13 @@ pub struct Elevated {
     /// The secret paths it was granted the read of, which its sandbox
     /// leaves unmasked.
     pub secret_paths: Vec<String>,
-    /// The loopback it shares with the other commands of its delegated
-    /// worker; `None` for a process whose loopback is its own. Not a grant:
-    /// nothing is on it but what that worker's commands serve.
-    pub shared_loopback: Option<crate::sandbox::shared_loopback::SharedLoopback>,
+    /// The loopback and the `/tmp` it shares with the other commands of its
+    /// delegated worker; `None` for a process whose own they are. Not a grant:
+    /// nothing is on either but what that worker's commands put there.
+    pub shared: Option<crate::sandbox::shared::Shared>,
+    /// This host's tools, for an agent program given a task; `None` for every
+    /// other process. Not a grant either: each call is authorized as it comes.
+    pub tools: Option<crate::program_agent::tools_link::ToolsBinding>,
 }
 
 impl Elevated {
@@ -672,11 +675,11 @@ impl ProcessSupervisor {
     /// # Errors
     ///
     /// As [`ProcessSupervisor::run`], and
-    /// [`CapabilityError::InvalidArguments`] when the session already has
-    /// [`crate::background::MAX_RUNNING_PER_SESSION`] running.
+    /// [`CapabilityError::InvalidArguments`] when whoever starts it already has
+    /// [`crate::background::MAX_RUNNING`] running.
     pub async fn start(&self, mut launch: Launch<'_>) -> CapabilityResult<Started> {
         let context = launch.context;
-        if self.held.running_in(context.session_id) >= MAX_RUNNING_PER_SESSION {
+        if self.held.running(Starter::from(context)) >= MAX_RUNNING {
             return Err(CapabilityError::InvalidArguments {
                 detail: HeldError::TooMany.to_string(),
             });
@@ -892,7 +895,8 @@ impl ProcessSupervisor {
         spec = self.restricted(spec);
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             // Hidden: the sandbox mounts no workspace, so none is bound.
             workspace_root: PathBuf::new(),
             layout: self.layout.clone(),
@@ -1110,7 +1114,7 @@ impl ProcessSupervisor {
     pub async fn end_networks_before_taint(
         &self,
         task_id: oath_core::ids::TaskId,
-        owner: oath_core::ids::AgentId,
+        owner: Starter,
     ) -> Vec<ProcessId> {
         let database = self.writer.database();
         let mut ended = Vec::new();
@@ -1211,6 +1215,12 @@ impl ProcessSupervisor {
         self.held.shutdown_session(session).await;
     }
 
+    /// End every process `owner` started that this supervisor holds,
+    /// recording each: its work is over. Returns once every end is recorded.
+    pub async fn shutdown_of(&self, owner: Starter) {
+        self.held.shutdown_of(owner).await;
+    }
+
     /// Derive, prepare and register a process and its sandbox, before anything
     /// runs (the module documentation's steps 1 to 3). A mounted workspace is
     /// walked first: a writable one's protected paths are bound read-only over
@@ -1242,7 +1252,12 @@ impl ProcessSupervisor {
             .map(|(reference, _)| reference.clone())
             .collect();
         spec = crate::sandbox::with_gateway(spec, &elevated.destinations, &self.layout);
-        spec.shared_loopback = elevated.shared_loopback.is_some();
+        if elevated.shared.is_some() {
+            spec = crate::sandbox::with_shared(spec);
+        }
+        if elevated.tools.is_some() {
+            spec = crate::sandbox::with_tools(spec);
+        }
         // The person's toolchain, for a command's or a kernel's sandbox:
         // each folder judged again and walked for its secrets, and the
         // build cache.
@@ -1377,9 +1392,10 @@ impl ProcessSupervisor {
                 .map(crate::sandbox::toolchain::Placed::binding),
             // Its proxy, where it has one, at an address of the process's
             // own.
-            shared_loopback: elevated.shared_loopback.as_ref().map(|shared| {
+            shared: elevated.shared.as_ref().map(|shared| {
                 gateway_process.map_or_else(|| shared.clone(), |id| shared.for_process(id))
             }),
+            tools: elevated.tools.clone(),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {
@@ -1795,7 +1811,7 @@ pub struct HeldHandle<'a> {
 impl HeldHandle<'_> {
     /// Whether this host holds `process_id` for `owner`.
     #[must_use]
-    pub fn holds(&self, process_id: ProcessId, owner: oath_core::ids::AgentId) -> bool {
+    pub fn holds(&self, process_id: ProcessId, owner: Starter) -> bool {
         self.supervisor.held.holds(process_id, owner)
     }
 
@@ -1809,7 +1825,7 @@ impl HeldHandle<'_> {
     pub fn read(
         &self,
         process_id: ProcessId,
-        owner: oath_core::ids::AgentId,
+        owner: Starter,
         stdout_from: u64,
         stderr_from: u64,
         limit: usize,
@@ -1846,7 +1862,7 @@ impl HeldHandle<'_> {
     pub async fn write(
         &self,
         process_id: ProcessId,
-        owner: oath_core::ids::AgentId,
+        owner: Starter,
         data: &[u8],
         close: bool,
     ) -> Result<(), HeldError> {
@@ -1865,7 +1881,7 @@ impl HeldHandle<'_> {
     pub fn signal(
         &self,
         process_id: ProcessId,
-        owner: oath_core::ids::AgentId,
+        owner: Starter,
         signal: ProcessSignal,
     ) -> Result<(), HeldError> {
         self.supervisor
@@ -1881,7 +1897,7 @@ impl HeldHandle<'_> {
     pub async fn stop(
         &self,
         process_id: ProcessId,
-        owner: oath_core::ids::AgentId,
+        owner: Starter,
         grace: Duration,
     ) -> Result<Report, HeldError> {
         self.supervisor
@@ -1899,22 +1915,14 @@ impl HeldHandle<'_> {
     /// # Errors
     ///
     /// As [`HeldHandle::read`].
-    pub fn report(
-        &self,
-        process_id: ProcessId,
-        owner: oath_core::ids::AgentId,
-    ) -> Result<Report, HeldError> {
+    pub fn report(&self, process_id: ProcessId, owner: Starter) -> Result<Report, HeldError> {
         match self.supervisor.held.report(process_id, owner) {
             Err(HeldError::NotFound(_)) => self.recorded(process_id, owner),
             other => other,
         }
     }
 
-    fn recorded(
-        &self,
-        process_id: ProcessId,
-        owner: oath_core::ids::AgentId,
-    ) -> Result<Report, HeldError> {
+    fn recorded(&self, process_id: ProcessId, owner: Starter) -> Result<Report, HeldError> {
         let process = self
             .supervisor
             .writer
@@ -1926,7 +1934,10 @@ impl HeldHandle<'_> {
                     .ok()
                     .flatten()
             })
-            .filter(|p| p.owner_agent_id == Some(owner))
+            .filter(|p| {
+                p.owner_agent_id == Some(owner.agent_id)
+                    && p.workspace_id == Some(owner.workspace_id)
+            })
             .ok_or(HeldError::NotFound(process_id))?;
         Ok(Report {
             process_id,

@@ -6,6 +6,7 @@ use super::python_result::{
     PYTHON_RESULT_BYTES,
 };
 use super::*;
+use crate::calls::{Asker, question_reason};
 
 // A file read's observation is the largest a tool records, as large as
 // an event's inline content less what the loop may add after it: the
@@ -15,8 +16,7 @@ use super::*;
 // could not be recorded and the turn would stop.
 #[test]
 fn a_file_read_at_its_bound_with_every_process_a_taint_stops_is_still_recorded_inline() {
-    let ended: Vec<oath_core::ids::ProcessId> = (0
-        ..oath_execution::background::MAX_RUNNING_PER_SESSION)
+    let ended: Vec<oath_core::ids::ProcessId> = (0..oath_execution::background::MAX_RUNNING)
         .map(|_| oath_core::ids::ProcessId::generate())
         .collect();
     let mut observation = "x".repeat(crate::tools::MAX_FILE_OBSERVATION_BYTES);
@@ -326,7 +326,7 @@ fn a_processs_question_says_what_it_would_approve() {
     let credential = ResourceScope::Credential { binding_id };
     let reveal = question_reason(
         "exec",
-        false,
+        Asker::Model,
         &"secrets.reveal".parse().unwrap(),
         &credential,
         Some("signer"),
@@ -335,7 +335,7 @@ fn a_processs_question_says_what_it_would_approve() {
     assert!(reveal.contains("for this process alone"), "{reveal}");
     let used = question_reason(
         "exec",
-        false,
+        Asker::Model,
         &"secrets.use".parse().unwrap(),
         &credential,
         Some("deploy-token"),
@@ -344,7 +344,7 @@ fn a_processs_question_says_what_it_would_approve() {
     assert!(used.contains("stand-in"), "{used}");
     let unnamed = question_reason(
         "exec",
-        false,
+        Asker::Model,
         &"secrets.use".parse().unwrap(),
         &credential,
         None,
@@ -352,7 +352,7 @@ fn a_processs_question_says_what_it_would_approve() {
     assert!(unnamed.contains(&binding_id.to_string()), "{unnamed}");
     let network = question_reason(
         "process.start",
-        false,
+        Asker::Model,
         &"network.connect".parse().unwrap(),
         &ResourceScope::Network {
             destinations: vec![
@@ -370,7 +370,7 @@ fn a_processs_question_says_what_it_would_approve() {
     // asks, never "its process".
     let server = question_reason(
         "mcp.github.search",
-        false,
+        Asker::Model,
         &"network.connect".parse().unwrap(),
         &ResourceScope::Network {
             destinations: vec!["api.github.com:443".parse().unwrap()],
@@ -387,7 +387,7 @@ fn a_processs_question_says_what_it_would_approve() {
     );
     let runner = question_reason(
         "skill.fetch.get",
-        false,
+        Asker::Model,
         &"secrets.reveal".parse().unwrap(),
         &credential,
         Some("signer"),
@@ -397,7 +397,7 @@ fn a_processs_question_says_what_it_would_approve() {
     let workspace = oath_core::ids::WorkspaceId::generate();
     let path = question_reason(
         "fs.write",
-        false,
+        Asker::Model,
         &"workspace.protected_path_write".parse().unwrap(),
         &ResourceScope::workspace_path(workspace, "sub/.git/config\nallowed").unwrap(),
         None,
@@ -408,7 +408,7 @@ fn a_processs_question_says_what_it_would_approve() {
     // secret, and whose read it is.
     let secret = question_reason(
         "inspect.file",
-        false,
+        Asker::Model,
         &"workspace.secret_path_read".parse().unwrap(),
         &ResourceScope::workspace_path(workspace, "app/.env\nx").unwrap(),
         None,
@@ -418,7 +418,7 @@ fn a_processs_question_says_what_it_would_approve() {
     assert!(!secret.contains('\n'), "{secret}");
     let process = question_reason(
         "exec",
-        true,
+        Asker::Code,
         &"workspace.secret_path_read".parse().unwrap(),
         &ResourceScope::workspace_path(workspace, ".env").unwrap(),
         None,
@@ -437,7 +437,7 @@ fn a_processs_question_says_what_it_would_approve() {
     ] {
         let reason = question_reason(
             "patch",
-            false,
+            Asker::Model,
             &"workspace.protected_path_write".parse().unwrap(),
             &ResourceScope::workspace_path(workspace, editor).unwrap(),
             None,
@@ -452,7 +452,7 @@ fn a_processs_question_says_what_it_would_approve() {
     assert_eq!(
         question_reason(
             "patch",
-            false,
+            Asker::Model,
             &"filesystem.write".parse().unwrap(),
             &ResourceScope::Workspace {
                 workspace_id: workspace
@@ -461,11 +461,42 @@ fn a_processs_question_says_what_it_would_approve() {
         ),
         "`patch` needs filesystem.write"
     );
+    // One from an agent program names it, and says what searching, or reading
+    // more of the session, sends to its vendor.
+    let asked = |tool: &str, capability: &str| {
+        question_reason(
+            tool,
+            Asker::Program("antigravity"),
+            &capability.parse().unwrap(),
+            &ResourceScope::integration(oath_core::ids::ExtensionId::generate()),
+            None,
+        )
+    };
+    let more = asked("history.search", "integration.program.delegate");
+    assert_eq!(more.matches("antigravity").count(), 1, "{more}");
+    assert!(
+        more.contains("with `history.search`") && more.contains("to its vendor"),
+        "{more}"
+    );
+    let search = asked("program.search", "integration.program.search");
+    assert!(search.contains("its vendor's servers"), "{search}");
+    assert!(
+        question_reason(
+            "exec",
+            Asker::Program("antigravity"),
+            &"network.connect".parse().unwrap(),
+            &ResourceScope::Network {
+                destinations: vec!["registry.npmjs.org:443".parse().unwrap()],
+            },
+            None,
+        )
+        .starts_with("`exec` from the agent program antigravity asks that its process reach"),
+    );
     // A question from an execution's code says it comes from Python.
     assert_eq!(
         question_reason(
             "changeset.publish",
-            true,
+            Asker::Code,
             &"workspace.publish".parse().unwrap(),
             &ResourceScope::Workspace {
                 workspace_id: workspace

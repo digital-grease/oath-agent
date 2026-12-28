@@ -198,6 +198,7 @@ mod denial;
 pub mod egress;
 pub mod error;
 mod grant;
+pub mod holder;
 pub mod host_environment;
 pub mod isolation;
 pub mod oauth_session;

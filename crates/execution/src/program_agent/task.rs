@@ -17,6 +17,7 @@ use super::kept::KeptConversation;
 use super::known::{self, KnownProgram, NotRunnable};
 use super::sign_in::ProgramSignIn;
 use super::start::{self, Contents, Files, How, StartFolder};
+use super::tools_link::ToolsBinding;
 use super::worker::{self, Worker};
 use crate::sandbox::ExtensionMount;
 use crate::secret_paths::SecretRules;
@@ -46,15 +47,6 @@ should be run to check your work.";
 /// What every such program is told to end with.
 const ENDING: &str = "End by saying what you did, what you checked and what is left.";
 
-/// The host's server of tools, for a program that holds a conversation.
-#[derive(Debug, Clone)]
-pub struct ToolsInside {
-    /// What the program starts to reach it, in its own sandbox.
-    pub command: Vec<String>,
-    /// What its sandbox shows for that.
-    pub mounts: Vec<ExtensionMount>,
-}
-
 /// One task to start.
 #[derive(Debug, Clone, Copy)]
 pub struct ProgramRun<'a> {
@@ -81,7 +73,7 @@ pub struct ProgramRun<'a> {
     /// Where its conversation is kept, for a program that holds one.
     pub kept: Option<&'a KeptConversation>,
     /// The host's tools, offered to a program that holds a conversation.
-    pub tools: Option<&'a ToolsInside>,
+    pub tools: Option<&'a ToolsBinding>,
     /// What looks like it holds a secret here, left out of what it is shown.
     pub secrets: &'a SecretRules,
     /// The host's runtime directory.
@@ -101,6 +93,8 @@ pub struct PreparedRun {
     /// What it is told first on its standard input, before any conversation:
     /// what opens its keyring, for a program that has one.
     pub first_line: Option<zeroize::Zeroizing<Vec<u8>>>,
+    /// The host's tools, for its sandbox to be given.
+    pub tools: Option<ToolsBinding>,
     /// How many of its person's and the project's files of words were not
     /// shown to it, each past the bound, a program, a secret, or outside.
     pub words_left_out: usize,
@@ -159,7 +153,6 @@ impl ProgramRun<'_> {
         let mut mounts = start.mounts();
         mounts.push(ExtensionMount::package(known.place(), file));
         mounts.extend(self.kept.map(|kept| kept.mount(known)));
-        mounts.extend(self.tools.into_iter().flat_map(|t| t.mounts.clone()));
         let hidden: &[&str] = if self.trusted {
             &[]
         } else {
@@ -176,6 +169,7 @@ impl ProgramRun<'_> {
             ),
             destinations,
             first_line: Some(sign_in.first_line()),
+            tools: self.tools.cloned(),
             words_left_out,
             _start: start,
         })
@@ -231,7 +225,7 @@ impl ProgramRun<'_> {
         configuration.push(("hooks.json".to_owned(), b"{}".to_vec()));
         configuration.push((
             "mcp_config.json".to_owned(),
-            KnownProgram::servers(self.tools.map(|tools| tools.command.as_slice())),
+            KnownProgram::servers(self.tools.map(|tools| tools.link.command()).as_deref()),
         ));
         (configuration, shown, left_out)
     }
@@ -263,7 +257,6 @@ impl ProgramRun<'_> {
             },
         )?;
         let mut mounts = start.mounts();
-        mounts.extend(self.tools.into_iter().flat_map(|t| t.mounts.clone()));
         let shown = match &self.config.directory {
             Some(directory) => {
                 let directory = std::fs::canonicalize(directory)
@@ -294,6 +287,7 @@ impl ProgramRun<'_> {
             ),
             destinations,
             first_line: None,
+            tools: self.tools.filter(|_| converses).cloned(),
             words_left_out: 0,
             _start: start,
         })

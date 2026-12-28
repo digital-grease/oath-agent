@@ -136,6 +136,8 @@ async fn a_sessions_root_grants_are_stored_and_only_the_read_ones_delegate() {
                 | "filesystem.delete"
                 | "filesystem.rename"
                 | "process.exec"
+                | "process.spawn_background"
+                | "process.signal"
                 | "agents.message"
         );
         assert_eq!(

@@ -15,8 +15,8 @@
 //! stored gets its grants this way on its next turn.
 //!
 //! The read capabilities, with `memory.propose` and `memory.note`, are
-//! delegable one level down; so are every filesystem mutation and `process.exec`,
-//! but only over a child's own view, which the derivation itself enforces
+//! delegable one level down; so are every filesystem mutation, `process.exec`,
+//! and the starting and signalling of a process that stays running, but only over a child's own view, which the derivation itself enforces
 //! (`oath_execution::delegation::VIEW_ONLY`). So are `integration.skill.read`,
 //! `integration.skill.invoke`, `integration.mcp.read` and
 //! `integration.mcp.write`, but only over the items a delegation hands, each a
@@ -68,6 +68,10 @@ pub const DELEGABLE: &[&str] = &[
     "filesystem.delete",
     "filesystem.rename",
     "process.exec",
+    // The same, and held by no built-in profile: what a program's task tests a
+    // server of its own with.
+    "process.spawn_background",
+    "process.signal",
     // Delegable only over the items a delegation hands.
     "integration.skill.read",
     "integration.skill.invoke",

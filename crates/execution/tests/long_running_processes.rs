@@ -332,22 +332,23 @@ fn a_signal_reaches_the_command_not_only_its_launcher() {
 #[test]
 fn another_agents_process_is_not_found() {
     // Only the agent that started it may act on it, and another's is not
-    // disclosed.
+    // disclosed. Nor is its own from another folder: a task given to an agent
+    // program works in a view of its own in the name of the agent that
+    // delegated it, and neither reaches the other's.
     let lab = Lab::with(EVERYTHING);
     runtime().block_on(async {
         let id = lab.start("while true; do sleep 0.05; done").await.unwrap();
-        let mut stranger = lab.context;
-        stranger.agent_id = lab.world.ids.next_id();
-        // The stranger holds no grant of its own, so authority refuses first;
-        // the ownership check is the supervisor's, asked directly.
-        assert!(lab.supervisor.held().report(id, stranger.agent_id).is_err());
-        assert!(
-            lab.supervisor
-                .held()
-                .write(id, stranger.agent_id, b"x", false)
-                .await
-                .is_err()
-        );
+        let (mut another, mut elsewhere) = (lab.context, lab.context);
+        another.agent_id = lab.world.ids.next_id();
+        elsewhere.workspace_id = lab.world.ids.next_id();
+        // Neither holds a grant of its own, so authority refuses first; the
+        // ownership check is the supervisor's, asked directly.
+        for stranger in [another, elsewhere] {
+            let stranger = (&stranger).into();
+            let held = lab.supervisor.held();
+            assert!(held.report(id, stranger).is_err());
+            assert!(held.write(id, stranger, b"x", false).await.is_err());
+        }
         lab.supervisor.shutdown().await;
     });
 }
@@ -386,7 +387,7 @@ fn a_session_runs_a_bounded_number_and_a_stopping_host_ends_them_all() {
     let lab = Lab::with(EVERYTHING);
     runtime().block_on(async {
         let mut started = Vec::new();
-        for _ in 0..oath_execution::background::MAX_RUNNING_PER_SESSION {
+        for _ in 0..oath_execution::background::MAX_RUNNING {
             started.push(lab.start("while true; do sleep 0.05; done").await.unwrap());
         }
         let ninth = lab.start("true").await.unwrap_err();
@@ -529,7 +530,7 @@ fn a_host_that_starts_records_what_its_predecessor_left_as_lost() {
     assert_eq!(
         successor
             .held()
-            .report(id, lab.context.agent_id)
+            .report(id, (&lab.context).into())
             .unwrap()
             .status,
         ProcessStatus::Lost
@@ -537,7 +538,13 @@ fn a_host_that_starts_records_what_its_predecessor_left_as_lost() {
     assert!(
         successor
             .held()
-            .report(id, lab.world.ids.next_id())
+            .report(
+                id,
+                oath_execution::background::Starter {
+                    agent_id: lab.world.ids.next_id(),
+                    workspace_id: lab.context.workspace_id,
+                }
+            )
             .is_err(),
         "and nobody else can"
     );
@@ -908,7 +915,8 @@ fn a_wait_reports_each_process_it_names_and_whether_any_has_ended() {
 
         // Another agent's is not found, as for a status; and a wait names at
         // least one and at most a bound.
-        let stranger: oath_core::ids::AgentId = lab.world.ids.next_id();
+        let mut stranger = oath_execution::background::Starter::from(&lab.context);
+        stranger.agent_id = lab.world.ids.next_id();
         assert!(lab.supervisor.held().report(running, stranger).is_err());
         assert!(
             lab.process

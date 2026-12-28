@@ -91,7 +91,7 @@ pub const MAX_FILE_OBSERVATION_BYTES: usize =
 /// free under the inline bound so the largest observation a tool records,
 /// a file read's, is still recorded inline: the line naming the processes a
 /// tainted task's call stopped first, at most
-/// [`oath_execution::background::MAX_RUNNING_PER_SESSION`] of them, which
+/// [`oath_execution::background::MAX_RUNNING`] of them, which
 /// comes to under 600 bytes.
 const APPENDED_RESERVE_BYTES: usize = 1024;
 
@@ -255,7 +255,17 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::agents::AgentsCapability>,
         crate::messages::Messages,
     )>,
+    /// The agent program this catalogue's calls are made for, if they are
+    /// one's ([`crate::program_calls`]), and what may let it search.
+    program: Option<(
+        Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
+        oath_core::ids::ExtensionId,
+    )>,
 }
+
+/// An agent program's request to search the web itself while it works: no
+/// model's tool, and refused in any catalogue but a program's.
+pub(crate) const PROGRAM_SEARCH: &str = "program.search";
 
 impl ToolCatalog {
     /// A catalogue over `filesystem`, `process` and `artifacts`.
@@ -279,7 +289,20 @@ impl ToolCatalog {
             extensions: None,
             child: None,
             overlay: None,
+            program: None,
         }
+    }
+
+    /// The same catalogue, for what the agent program `integration_id` has
+    /// this host do for it, its searching authorized by `capability`.
+    #[must_use]
+    pub(crate) fn for_program(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
+        integration_id: oath_core::ids::ExtensionId,
+    ) -> Self {
+        self.program = Some((capability, integration_id));
+        self
     }
 
     /// The same catalogue, for an implementer whose task's completion makes
@@ -599,7 +622,7 @@ impl ToolCatalog {
     pub async fn end_networks_before_taint(
         &self,
         task_id: oath_core::ids::TaskId,
-        owner: oath_core::ids::AgentId,
+        owner: oath_execution::background::Starter,
     ) -> Vec<oath_core::ids::ProcessId> {
         self.process.end_networks_before_taint(task_id, owner).await
     }
@@ -836,6 +859,11 @@ impl ToolCatalog {
     ) -> Self {
         self.mining = Some((capability, source));
         self
+    }
+
+    /// What looks like it holds a secret in this catalogue's workspace.
+    pub(crate) fn secret_rules(&self) -> Arc<oath_execution::secret_paths::SecretRules> {
+        self.filesystem.secret_rules()
     }
 
     /// Whether this catalogue offers `history.mine`.
@@ -1560,6 +1588,14 @@ impl ToolCatalog {
                     }),
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this agent has no children to restart".to_owned(),
+                }),
+            },
+            PROGRAM_SEARCH => match &self.program {
+                Some((capability, program)) => capability
+                    .authorize_program_search(context, *program)
+                    .map(|authorization| (authorization, PreparedRequest::ProgramSearch)),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "an agent program alone asks to search by itself".to_owned(),
                 }),
             },
             "agents.cancel" => match &self.agents {
@@ -2476,6 +2512,13 @@ impl ToolCatalog {
             PreparedRequest::Skill(_) => Err(CapabilityError::UnsupportedOperation {
                 detail: "a skill's export runs with the host calls the loop answers".to_owned(),
             }),
+            // What a person answered is the whole of it: whoever runs the
+            // program gives it its search.
+            PreparedRequest::ProgramSearch => Ok(Success::text(
+                "you may search the web. You are given your search tool in a moment: end your \
+                 turn now and you are told to go on"
+                    .to_owned(),
+            )),
             PreparedRequest::ArtifactRead(request) => {
                 let lines = self.artifacts.read_authorized(authorization, &request)?;
                 Ok(Success::text(render_lines(request.artifact_id, &lines))
@@ -2981,6 +3024,8 @@ enum PreparedRequest {
     Note(crate::working_memory::NoteRequest),
     /// `agents.message`, checked.
     Message(Box<crate::messages::MessageRequest>),
+    /// [`PROGRAM_SEARCH`]: what a person answered is the whole of it.
+    ProgramSearch,
 }
 
 /// Whether a child working in a view of `mode` is offered the direct tool
@@ -3319,6 +3364,7 @@ pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
         | "history.event"
         | "history.mine"
         | "integrations.search_tools"
+        | PROGRAM_SEARCH
         | crate::resources::TOOL => RecoveryStrategy::SafeRetry,
         // Taking up a skill records its activation once: done again, it
         // finds the activation and records nothing. Selecting an integration's

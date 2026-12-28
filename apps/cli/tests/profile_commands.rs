@@ -91,9 +91,9 @@ fn a_person_adopts_a_profile_version_into_their_own_configuration() {
     );
     std::fs::write(
         &implementer,
-        "schema_version = 1\nname = \"implementer\"\nversion = 3\nrole = \"Changes files\"\n\
+        "schema_version = 1\nname = \"implementer\"\nversion = 4\nrole = \"Changes files\"\n\
          epistemic_role = \"IMPLEMENTER\"\ncapability_ceiling = [\"filesystem.read\", \
-         \"network.connect\"]\n",
+         \"process.spawn_background\"]\n",
     )
     .unwrap();
     let wider = oath(

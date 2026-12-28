@@ -97,8 +97,9 @@ pub enum MountSource {
     /// directory is not recorded.
     EgressSocket,
     /// The installed `oath` binary, always read-only, for the forwarder it
-    /// starts inside the sandbox and, at a place of its own, for the step that
-    /// applies Landlock's restriction on named sockets before the command.
+    /// starts inside the sandbox and, each at a place of its own, for the step
+    /// that applies Landlock's restriction on named sockets before the command
+    /// and for what an agent program starts to reach the host's tools.
     /// Symbolic, like the Python runtime.
     HostBinary,
     /// An empty read-only file bound over a secret path a process holds no
@@ -135,6 +136,14 @@ pub enum MountSource {
     HostSystem,
     /// A private, empty, writable filesystem that ends with the sandbox.
     PrivateTmpfs,
+    /// The folder one delegated worker's commands share, writable, at `/tmp`:
+    /// kept as long as the worker's view is and shown to nobody else's
+    /// sandbox. Symbolic: where the folder is on the host is not recorded.
+    WorkerTmp,
+    /// The Unix socket of the host's server of tools for one task given to an
+    /// agent program, always read-only at `/run/oath/tools.sock` and in that
+    /// program's sandbox alone. Symbolic, like the gateway's.
+    ToolsSocket,
     /// The sandbox's own `/proc`, for its own PID namespace.
     Proc,
     /// Minimal pseudo-devices.

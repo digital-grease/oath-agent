@@ -563,7 +563,7 @@ pub trait ProcessCapability: Send + Sync + std::fmt::Debug {
     async fn end_networks_before_taint(
         &self,
         task_id: oath_core::ids::TaskId,
-        owner: oath_core::ids::AgentId,
+        owner: crate::background::Starter,
     ) -> Vec<oath_core::ids::ProcessId>;
 
     /// Whether any of `process_ids`, each the caller's, has ended, under an
@@ -679,7 +679,7 @@ pub const MAX_STOP_GRACE_MS: u64 = 60_000;
 ///
 /// **Provisional**: as many as a session may have running at once, so a wait
 /// can name every one.
-pub const MAX_WAITED: usize = crate::background::MAX_RUNNING_PER_SESSION;
+pub const MAX_WAITED: usize = crate::background::MAX_RUNNING;
 
 /// The most standard input one write carries. **Provisional**: a write is a
 /// tool argument, which an event bounds.
@@ -838,7 +838,7 @@ pub struct LocalProcess {
     secrets: Option<Arc<dyn crate::process_secrets::ProcessSecrets>>,
     /// The loopback its processes share with one another, for a delegated
     /// worker's; `None` gives each its own.
-    shared_loopback: Option<crate::sandbox::shared_loopback::SharedLoopback>,
+    shared: Option<crate::sandbox::shared::Shared>,
 }
 
 impl LocalProcess {
@@ -858,7 +858,7 @@ impl LocalProcess {
             mounts: None,
             classified: crate::protected::ClassifiedPaths::none(),
             secrets: None,
-            shared_loopback: None,
+            shared: None,
         }
     }
 
@@ -939,7 +939,7 @@ impl LocalProcess {
     ) -> CapabilityResult<crate::supervisor::Elevated> {
         elevate(authorization, self.secrets.as_deref()).map(|elevated| {
             crate::supervisor::Elevated {
-                shared_loopback: self.shared_loopback.clone(),
+                shared: self.shared.clone(),
                 ..elevated
             }
         })
@@ -949,8 +949,8 @@ impl LocalProcess {
     /// one delegated worker's, so that a test reaches the server started
     /// before it.
     #[must_use]
-    pub fn sharing(mut self, loopback: crate::sandbox::shared_loopback::SharedLoopback) -> Self {
-        self.shared_loopback = Some(loopback);
+    pub fn sharing(mut self, loopback: crate::sandbox::shared::Shared) -> Self {
+        self.shared = Some(loopback);
         self
     }
 
@@ -1130,7 +1130,7 @@ impl ProcessCapability for LocalProcess {
         mark: &mut dyn DispatchMark,
     ) -> CapabilityResult<ControlOutcome> {
         authorization.require(&[control.capability()])?;
-        let owner = authorization.context().agent_id;
+        let owner = crate::background::Starter::from(authorization.context());
         let held = self.supervisor.held();
         let held_error = |error: crate::background::HeldError| match error {
             crate::background::HeldError::NotFound(_) => CapabilityError::NotFound {
@@ -1230,8 +1230,12 @@ impl ProcessCapability for LocalProcess {
     async fn end_networks_before_taint(
         &self,
         task_id: oath_core::ids::TaskId,
-        owner: oath_core::ids::AgentId,
+        owner: crate::background::Starter,
     ) -> Vec<oath_core::ids::ProcessId> {
+        let owner = crate::background::Starter {
+            workspace_id: self.view.unwrap_or(owner.workspace_id),
+            ..owner
+        };
         self.supervisor
             .end_networks_before_taint(task_id, owner)
             .await
@@ -1243,7 +1247,7 @@ impl ProcessCapability for LocalProcess {
         process_ids: &[oath_core::ids::ProcessId],
     ) -> CapabilityResult<bool> {
         authorization.require(&[spawn_background_capability()])?;
-        let owner = authorization.context().agent_id;
+        let owner = crate::background::Starter::from(authorization.context());
         let held = self.supervisor.held();
         let mut ended = false;
         // Every one is looked up, so another agent's is not found whether or
@@ -1665,7 +1669,8 @@ pub fn elevate(
         }
     }
     Ok(crate::supervisor::Elevated {
-        shared_loopback: None,
+        shared: None,
+        tools: None,
         process_id: Some(process.process_id),
         destinations: process.destinations.clone(),
         secrets: values,

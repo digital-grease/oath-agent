@@ -32,8 +32,11 @@
 //! not the workspace's tree alone: Landlock's rules only allow, so a
 //! workspace mounted beneath `/` cannot be refused while `/` is allowed,
 //! and nothing else a sandbox is shown is a channel a host program made,
-//! but for the egress gateway's socket, which a sandbox with network is
-//! allowed by a rule of its own ([`crate::egress::SOCKET_TARGET`]). A socket
+//! but for the egress gateway's socket and the host's tools', which a sandbox
+//! that has either is allowed by a rule of its own
+//! ([`crate::egress::SOCKET_TARGET`],
+//! [`crate::program_agent::tools_link::SOCKET_TARGET`]). A delegated worker's
+//! commands are allowed the `/tmp` they share, where only they make one. A socket
 //! the sandbox made, in the workspace or its private `/tmp`, is reached as
 //! before.
 //!

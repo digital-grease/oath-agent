@@ -53,7 +53,9 @@ async fn write_line<W: AsyncWrite + Unpin>(input: &mut W, message: &Value) -> Re
 }
 
 /// One line, at most [`MAX_LINE_BYTES`] before its newline.
-async fn read_line<R: AsyncRead + Unpin>(output: &mut BufReader<R>) -> Result<Vec<u8>, McpError> {
+pub(super) async fn read_line<R: AsyncRead + Unpin>(
+    output: &mut BufReader<R>,
+) -> Result<Vec<u8>, McpError> {
     let mut line = Vec::new();
     loop {
         let available = output

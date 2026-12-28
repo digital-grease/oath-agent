@@ -1835,7 +1835,8 @@ fn the_hosts_probe_says_offered_exactly_where_a_sandbox_can_be_restricted() {
         &Landlock::new(Probe::Offered, Some(test_landlock_step())),
     );
     let bindings = HostBindings {
-        shared_loopback: None,
+        shared: None,
+        tools: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,

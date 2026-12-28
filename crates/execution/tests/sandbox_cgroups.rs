@@ -302,7 +302,8 @@ fn launched(
     let layout = SystemLayout::discover();
     let spec = derive_spec(WorkspaceAccess::Hidden, false, &layout);
     let bindings = HostBindings {
-        shared_loopback: None,
+        shared: None,
+        tools: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,
@@ -663,7 +664,7 @@ for _ in range(64):
             loop {
                 let report = supervisor
                     .held()
-                    .report(process_id, lab.world.agent_id)
+                    .report(process_id, (&lab.context()).into())
                     .unwrap();
                 if report.status.is_terminal() {
                     return report;
@@ -682,7 +683,7 @@ for _ in range(64):
     );
     // A host that no longer holds it reads it from its record.
     let later = lab.supervisor(shrunk);
-    let recorded = later.held().report(process_id, lab.world.agent_id).unwrap();
+    let recorded = later.held().report(process_id, (&context).into()).unwrap();
     assert_eq!(recorded.limit_reached, Some(LimitReached::Tasks));
     runtime.block_on(supervisor.shutdown());
 }
@@ -708,11 +709,11 @@ fn a_stop_ends_every_process_of_a_sandbox_at_once_and_removes_its_cgroup() {
     let cgroup = cgroup_of(sandbox);
     assert!(cgroup.exists());
     let report = runtime
-        .block_on(supervisor.held().stop(
-            process_id,
-            lab.world.agent_id,
-            Duration::from_millis(200),
-        ))
+        .block_on(
+            supervisor
+                .held()
+                .stop(process_id, (&context).into(), Duration::from_millis(200)),
+        )
         .unwrap();
     assert_eq!(report.status, ProcessStatus::Cancelled);
     assert!(
@@ -1043,7 +1044,7 @@ fn ended(
             loop {
                 let report = supervisor
                     .held()
-                    .report(process_id, lab.world.agent_id)
+                    .report(process_id, (&lab.context()).into())
                     .unwrap();
                 if report.status.is_terminal() {
                     return report;
@@ -1120,7 +1121,7 @@ fn written(
             loop {
                 let report = supervisor
                     .held()
-                    .report(process_id, lab.world.agent_id)
+                    .report(process_id, (&lab.context()).into())
                     .unwrap();
                 if report.stdout_total > 0 {
                     return;
@@ -1335,7 +1336,8 @@ fn spawned_by(
     let layout = SystemLayout::discover();
     let spec = derive_spec(WorkspaceAccess::Hidden, false, &layout);
     let bindings = HostBindings {
-        shared_loopback: None,
+        shared: None,
+        tools: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,

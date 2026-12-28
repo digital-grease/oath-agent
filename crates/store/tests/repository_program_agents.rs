@@ -10,11 +10,15 @@ use oath_core::agent::{
     MessageType,
 };
 use oath_core::artifact::{ArtifactKind, ContentDigest, DigestAlgorithm};
+use oath_core::capability::{
+    CapabilityGrant, DelegationPolicy, GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus,
+    GrantSubject, ResourceScope,
+};
 use oath_core::event::{
-    AgentResultRecorded, DomainEvent, ExtensionEnabled, ExtensionInstalled, InstallCause, NewEvent,
-    OperationStarted, ProcessStarted, ProgramConversationOpened, ProgramMessageReceived,
-    ProgramMessageSent, ProgramTaskCreated, ProgramTaskEnded, ProgramTaskPaused,
-    ProgramTaskStarted, StreamRef, WorkspaceCreated,
+    AgentResultRecorded, CapabilityGrantIssued, DomainEvent, ExtensionEnabled, ExtensionInstalled,
+    InstallCause, NewEvent, OperationStarted, ProcessStarted, ProgramConversationOpened,
+    ProgramMessageReceived, ProgramMessageSent, ProgramTaskCreated, ProgramTaskEnded,
+    ProgramTaskPaused, ProgramTaskStarted, StreamRef, WorkspaceCreated,
 };
 use oath_core::extension::{
     Extension, ExtensionClass, ExtensionIdentity, ExtensionSource, ExtensionStatus,
@@ -31,7 +35,7 @@ use oath_core::sandbox::{
 };
 use oath_core::workspace::{Workspace, WorkspaceBackendKind, WorkspaceMode, WorkspaceStatus};
 use oath_store::artifact::{ArtifactStore as _, PutRequest};
-use oath_store::repository::{agent, agent_message, extension, program_task};
+use oath_store::repository::{agent, agent_message, extension, grant, program_task};
 use oath_store::{StateMutation, StoreError};
 
 fn digest(byte: u8) -> ContentDigest {
@@ -980,7 +984,7 @@ fn a_program_agent_has_nothing_of_a_servers_or_a_remote_agents() {
 }
 
 // Deleting a session removes the tasks it gave programs, whatever they had
-// come to, and says how many had started, since what those were sent their
+// come to, and what each held, and says how many had started, since what those were sent their
 // vendors keep. The program agent itself is the person's and stays.
 #[test]
 fn deleting_a_session_removes_its_programs_tasks_and_says_which_had_started() {
@@ -1015,6 +1019,42 @@ fn deleting_a_session_removes_its_programs_tasks_and_says_which_had_started() {
     .unwrap();
     let unstarted = given(&h, b, &program);
     end(&h, &unstarted, ProgramTaskEnding::NotStarted, None).unwrap();
+    // What its task held is found by the task and goes with it.
+    let holder = GrantSubject::ProgramTask(finished.id);
+    let held = CapabilityGrant {
+        id: h.world.next_id(),
+        principal_id: b.principal_id,
+        subject: holder,
+        capability: "history.read".parse().unwrap(),
+        resource_scope: ResourceScope::Workspace {
+            workspace_id: h.world.next_id(),
+        },
+        constraints: GrantConstraints::default(),
+        issued_by: GrantIssuer::Policy {
+            rule_id: h.world.next_id(),
+        },
+        reason: "a fixture".into(),
+        parent_grant_id: None,
+        lifetime: GrantLifetime::Task,
+        delegation_policy: DelegationPolicy::default(),
+        created_at: h.now(),
+        expires_at: None,
+        consumed_at: None,
+        held_for_operation_id: None,
+        status: GrantStatus::Active,
+    };
+    commit(
+        &h,
+        StreamRef::capability(held.id),
+        DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&held)),
+        vec![StateMutation::InsertCapabilityGrant(Box::new(held.clone()))],
+    )
+    .unwrap();
+    assert_eq!(
+        grant::list_active_for_subject(&h.db.reader().unwrap(), holder).unwrap(),
+        std::slice::from_ref(&held),
+        "as it was recorded"
+    );
     // A delegation in flight refuses the deletion, whatever became of its
     // task.
     let delete = || {
@@ -1050,6 +1090,7 @@ fn deleting_a_session_removes_its_programs_tasks_and_says_which_had_started() {
     for task in [finished, unstarted] {
         assert_eq!(program_task::get(&reader, task.id).unwrap(), None);
     }
+    assert_eq!(grant::get(&reader, held.id).unwrap(), None);
     assert!(
         extension::get_program_agent(&reader, program.id)
             .unwrap()

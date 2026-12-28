@@ -56,8 +56,8 @@ use std::sync::Arc;
 use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
     ApprovalRequest, ApprovalResolution, ApprovalRisk, ApprovalStatus, CapabilityGrant,
-    DelegationPolicy, GrantConstraints, GrantIssuer, GrantStatus, GrantSubject, PolicyEffect,
-    PolicyLayer, PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch,
+    DelegationPolicy, GrantConstraints, GrantIssuer, GrantStatus, PolicyEffect, PolicyLayer,
+    PolicyMatcher, PolicyRule, PolicyScope, ResourceMatch,
 };
 use oath_core::event::{
     ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted, ApprovalPresented,
@@ -281,10 +281,13 @@ impl ApprovalDesk {
         // and named, with its source, in the question its person reads. Read
         // here, where every question is raised, so no caller can raise one
         // without it.
-        let taint = crate::taint::constraining(&self.db, request)?;
+        let taint = crate::taint::constraining_for(&self.db, request, operation_id)?;
         let mut reason = reason.into();
         if let Some(taint) = &taint {
-            reason = format!("{reason}; {}", crate::taint::describe(&self.db, taint)?);
+            reason = format!(
+                "{reason}; {}",
+                crate::taint::describe_for(&self.db, request, taint)?
+            );
         }
         // A publish's question says what the pass it would publish on rests
         // on, read here, as the taint is, so no caller raises one without it.
@@ -474,7 +477,13 @@ impl ApprovalDesk {
         let grant = CapabilityGrant {
             id: self.writer.ids().next(),
             principal_id: request.principal_id,
-            subject: GrantSubject::Agent(request.requesting_agent_id),
+            // The agent's that asked, or the program's task it was asked for.
+            subject: crate::holder::holder_of(
+                &self.db,
+                request.requesting_agent_id,
+                request.task_id,
+            )?
+            .subject(),
             capability: request.capability.clone(),
             resource_scope: request.resource_scope.clone(),
             constraints: GrantConstraints::default(),

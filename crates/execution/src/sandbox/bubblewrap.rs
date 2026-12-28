@@ -295,6 +295,16 @@ const STEP_FD: &str = "5";
 /// from and binds no descriptor twice.
 const FORWARDER_FD: &str = "6";
 
+/// The descriptor the host maps its own executable onto for what an agent
+/// program starts to reach the host's tools. The number a shared network's
+/// launch maps its user namespace onto: such a program runs in no such network
+/// ([`check_tools`]), and each number is one digit, which is what every `sh`
+/// can close.
+const TOOLS_FD: &str = "7";
+
+/// [`TOOLS_FD`] as a number, for the mapping.
+const TOOLS_DESCRIPTOR: std::os::fd::RawFd = 7;
+
 /// The options that bind the host's executable `executable` read-only at
 /// `target`: from the descriptor the host holds, mapped onto `descriptor`,
 /// never its path, for the host's own ([`super::executable`]); by its path for
@@ -324,7 +334,7 @@ fn host_binary(
 }
 
 /// The host's executables a launch of `spec` maps onto their descriptors,
-/// [`STEP_FD`] and [`FORWARDER_FD`], for the mounts [`host_binary`] binds
+/// [`STEP_FD`], [`FORWARDER_FD`] and [`TOOLS_FD`], for the mounts [`host_binary`] binds
 /// from them: each held by a descriptor, and only where `spec` mounts it.
 fn host_binary_descriptors(
     spec: &SandboxSpec,
@@ -350,6 +360,12 @@ fn host_binary_descriptors(
             FORWARDER_DESCRIPTOR,
             egress.forwarder.host_executable().clone(),
         ));
+    }
+    if mounts(crate::program_agent::tools_link::TARGET)
+        && let Some(tools) = &bindings.tools
+        && tools.link.host_executable().has_descriptor()
+    {
+        out.push((TOOLS_DESCRIPTOR, tools.link.host_executable().clone()));
     }
     out
 }
@@ -412,12 +428,8 @@ impl BubblewrapBackend {
         bindings: &HostBindings,
     ) -> Result<Vec<OsString>, SandboxRefusal> {
         refuse_unenforced(spec)?;
-        if spec.shared_loopback != bindings.shared_loopback.is_some() {
-            return Err(SandboxRefusal::new(
-                SandboxDenialReason::BackendFailed,
-                "whether a sandbox shares its loopback is not what this host bound for it",
-            ));
-        }
+        check_shared(spec, bindings)?;
+        check_tools(spec, bindings)?;
         // Before the gateway's check, whose environment holds the cache's
         // variables.
         check_toolchain(spec, bindings)?;
@@ -484,14 +496,14 @@ impl BubblewrapBackend {
         }
         // A namespace of its own with loopback alone, unless its launch
         // joined one its worker's commands share, which has no more in it.
-        if bindings.shared_loopback.is_none() {
+        if bindings.shared.is_none() {
             push(&["--unshare-net".as_ref()]);
         }
         // The proxy, for a sandbox with network: constants too, but for where
         // it listens in a shared network and what is reached beside it there.
         if spec.network != oath_core::sandbox::NetworkPolicy::Off {
             let shared = bindings
-                .shared_loopback
+                .shared
                 .as_ref()
                 .map(|shared| crate::egress::proxy_url_at(shared.proxy()));
             for (name, value) in crate::egress::PROXY_ENVIRONMENT {
@@ -679,6 +691,31 @@ impl BubblewrapBackend {
                     push(&["--bind".as_ref(), host.as_os_str(), target]);
                 }
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
+                // The folder a worker's commands share, checked above.
+                MountSource::WorkerTmp => {
+                    let Some(shared) = &bindings.shared else {
+                        return Err(unenforced("a /tmp its worker's commands share"));
+                    };
+                    push(&["--bind".as_ref(), shared.tmp().as_os_str(), target]);
+                }
+                // The host's tools for an agent program: their socket, and what
+                // it starts to reach it, each read-only whatever the spec says,
+                // checked above.
+                MountSource::ToolsSocket => {
+                    let Some(tools) = &bindings.tools else {
+                        return Err(unenforced("the host's tools, which it does not serve"));
+                    };
+                    push(&["--ro-bind".as_ref(), tools.socket.as_os_str(), target]);
+                }
+                MountSource::HostBinary
+                    if mount.target == crate::program_agent::tools_link::TARGET =>
+                {
+                    let Some(tools) = &bindings.tools else {
+                        return Err(unenforced("the host's tools, which it does not serve"));
+                    };
+                    let bound = host_binary(tools.link.host_executable(), TOOLS_FD, target)?;
+                    push(&bound.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+                }
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
                 // Copied from the descriptor each launch maps, so it is no
@@ -1057,7 +1094,6 @@ fn conversation_folder<'a>(
     mount: &oath_core::sandbox::SandboxMount,
     bindings: &'a HostBindings,
 ) -> Result<&'a Path, SandboxRefusal> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let below_home = mount
         .target
         .strip_prefix(super::HOME_TARGET)
@@ -1074,12 +1110,7 @@ fn conversation_folder<'a>(
             mount.target
         )));
     };
-    let private = std::fs::symlink_metadata(host).is_ok_and(|meta| {
-        meta.is_dir()
-            && meta.uid() == rustix::process::getuid().as_raw()
-            && meta.permissions().mode() & 0o077 == 0
-    });
-    if !private {
+    if !super::shared::private(host) {
         return Err(SandboxRefusal::new(
             SandboxDenialReason::RestrictionUnavailable,
             "the folder an agent program's conversation is kept in is not its person's alone",
@@ -1196,11 +1227,17 @@ fn masked_host(spec: &SandboxSpec, bindings: &HostBindings, target: &str) -> Opt
 fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
     use oath_core::sandbox::NetworkPolicy;
     let failed = |why: &str| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
-    // The gateway's own mounts: the Landlock step's executable, a
-    // `HOST_BINARY` at its own place, is checked apart ([`check_landlock`]).
+    // The gateway's own mounts: the Landlock step's executable and the one an
+    // agent program reaches the host's tools by, each a `HOST_BINARY` at its
+    // own place, are checked apart ([`check_landlock`], [`check_tools`]).
     let gateways = || {
         spec.mounts.iter().filter(|m| {
-            !(m.source == MountSource::HostBinary && m.target == super::landlock::TARGET)
+            !(m.source == MountSource::HostBinary
+                && [
+                    super::landlock::TARGET,
+                    crate::program_agent::tools_link::TARGET,
+                ]
+                .contains(&m.target.as_str()))
         })
     };
     let count = |source: MountSource| gateways().filter(|m| m.source == source).count();
@@ -1307,6 +1344,89 @@ fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sand
     Ok(())
 }
 
+/// What a worker's commands share holds together, or is refused: a spec saying
+/// its loopback is shared names the `/tmp` they share once, writable, at its
+/// place, and one that does not names none; and it is what this host bound, a
+/// folder of its person's alone.
+fn check_shared(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
+    let failed = |why: &str| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
+    if spec.shared_loopback != bindings.shared.is_some() {
+        return Err(failed(
+            "whether a sandbox shares its loopback is not what this host bound for it",
+        ));
+    }
+    let folders: Vec<&oath_core::sandbox::SandboxMount> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.source == MountSource::WorkerTmp)
+        .collect();
+    let held_together = match folders.as_slice() {
+        [] => !spec.shared_loopback,
+        [folder] => {
+            spec.shared_loopback
+                && folder.target == super::TMP_TARGET
+                && folder.access == MountAccess::ReadWrite
+        }
+        _ => false,
+    };
+    if !held_together {
+        return Err(failed(
+            "a sandbox that shares its loopback names the /tmp shared with it once, writable, \
+             at its place, and no other does",
+        ));
+    }
+    if bindings
+        .shared
+        .as_ref()
+        .is_some_and(|shared| !super::shared::private(shared.tmp()))
+    {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::RestrictionUnavailable,
+            "the folder a worker's commands share as /tmp is not its person's alone",
+        ));
+    }
+    Ok(())
+}
+
+/// The host's tools for an agent program hold together, or are refused: their
+/// socket and what reaches it, once each, read-only, at their places, or
+/// neither; and in no sandbox that shares its loopback, which is a command's
+/// and never the program's.
+fn check_tools(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
+    use crate::program_agent::tools_link;
+    let failed = |why: &str| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
+    let named = |source: MountSource, target: &str| {
+        spec.mounts
+            .iter()
+            .filter(|m| {
+                (m.source == source && source == MountSource::ToolsSocket) || m.target == target
+            })
+            .map(|m| m.source == source && m.target == target && m.access == MountAccess::ReadOnly)
+            .collect::<Vec<_>>()
+    };
+    let socket = named(MountSource::ToolsSocket, tools_link::SOCKET_TARGET);
+    let link = named(MountSource::HostBinary, tools_link::TARGET);
+    match (socket.as_slice(), link.as_slice()) {
+        ([], []) => return Ok(()),
+        ([true], [true]) => {}
+        _ => {
+            return Err(failed(
+                "the host's tools are not one socket and what reaches it, read-only, at their \
+                 places",
+            ));
+        }
+    }
+    if spec.shared_loopback {
+        return Err(failed(
+            "a sandbox that shares its loopback, a command's, names the host's tools",
+        ));
+    }
+    if bindings.tools.is_none() {
+        return Err(unenforced("the host's tools, which it does not serve"));
+    }
+    Ok(())
+}
+
 /// A spec's `landlock?` holds together, or is refused: `APPLIED` names the
 /// step's executable once, read-only, at its place, which the mount's own arm
 /// binds from the host's step, refusing it `RESTRICTION_UNAVAILABLE` without
@@ -1404,6 +1524,22 @@ fn require_cgroup_limits(spec: &SandboxSpec) -> Result<(), SandboxRefusal> {
     Ok(())
 }
 
+/// Where a restricted sandbox may still connect to a named socket made outside
+/// it: its gateway's, the host's tools', and those another command of its
+/// worker made in the `/tmp` they share, where nothing but such a command makes
+/// one ([`super::shared`]).
+fn allowed_sockets(spec: &SandboxSpec) -> Vec<&'static str> {
+    spec.mounts
+        .iter()
+        .filter_map(|m| match m.source {
+            MountSource::EgressSocket => Some(crate::egress::SOCKET_TARGET),
+            MountSource::ToolsSocket => Some(crate::program_agent::tools_link::SOCKET_TARGET),
+            MountSource::WorkerTmp => Some(super::TMP_TARGET),
+            _ => None,
+        })
+        .collect()
+}
+
 fn unenforced(what: &str) -> SandboxRefusal {
     SandboxRefusal::new(
         SandboxDenialReason::RestrictionUnavailable,
@@ -1430,7 +1566,8 @@ impl BubblewrapBackend {
     /// [`BubblewrapBackend::wrapper`]; for a sandbox restricted by Landlock
     /// its step next, which restricts itself and then replaces itself with
     /// what follows, so the forwarder and the command are restricted alike,
-    /// the gateway's socket alone allowed ([`super::landlock`]); and for a
+    /// what this host puts there to be connected to alone allowed
+    /// ([`allowed_sockets`]); and for a
     /// sandbox with network the forwarder's start before the command
     /// ([`EGRESS_SCRIPT`]): `/bin/sh` inside the sandbox, under its filter, in
     /// its cgroup and its limits, runs the forwarder's first step and waits for
@@ -1442,12 +1579,7 @@ impl BubblewrapBackend {
         if spec.landlock == Some(oath_core::sandbox::LandlockRestriction::Applied)
             && let Some(step) = &bindings.landlock
         {
-            let allowed: &[&str] = if spec.network == oath_core::sandbox::NetworkPolicy::Off {
-                &[]
-            } else {
-                &[crate::egress::SOCKET_TARGET]
-            };
-            out.extend(step.command(allowed));
+            out.extend(step.command(&allowed_sockets(spec)));
         }
         if spec.network == oath_core::sandbox::NetworkPolicy::Off {
             return out;
@@ -1457,7 +1589,7 @@ impl BubblewrapBackend {
         };
         let start = egress
             .forwarder
-            .start_command(bindings.shared_loopback.as_ref().map(|s| s.proxy()));
+            .start_command(bindings.shared.as_ref().map(|s| s.proxy()));
         out.extend([
             TRAMPOLINE_SHELL.into(),
             "-c".into(),
@@ -1498,8 +1630,8 @@ impl BubblewrapBackend {
         ];
         // Joined before bubblewrap builds anything, so everything it builds
         // is in it.
-        if prepared.shared_loopback.is_some() {
-            out.extend(super::shared_loopback::SharedLoopback::joining());
+        if prepared.shared.is_some() {
+            out.extend(super::shared::Shared::joining());
         }
         out.push(prepared.launcher.clone().into());
         out.extend(prepared.options.iter().cloned());
@@ -1574,7 +1706,7 @@ impl BubblewrapBackend {
                 });
             }
         }
-        if let Some(shared) = &prepared.shared_loopback {
+        if let Some(shared) = &prepared.shared {
             for (child_fd, parent_fd) in shared.descriptors()? {
                 mappings.push(FdMapping {
                     parent_fd,
@@ -1688,7 +1820,7 @@ impl BubblewrapBackend {
             wrapper: Self::wrapper_with(spec, bindings),
             masks: bindings.masks.clone(),
             executables: host_binary_descriptors(spec, bindings),
-            shared_loopback: bindings.shared_loopback.clone(),
+            shared: bindings.shared.clone(),
             syscall_filter,
             sealed_filter,
         })
@@ -1917,7 +2049,8 @@ impl SandboxBackend for BubblewrapBackend {
         let layout = super::SystemLayout::discover();
         let spec = super::derive_spec(super::WorkspaceAccess::Hidden, false, &layout);
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
@@ -2256,7 +2389,8 @@ mod tests {
         let layout = SystemLayout::discover();
         let spec = derive_spec(WorkspaceAccess::Hidden, false, &layout);
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
@@ -2319,7 +2453,8 @@ mod tests {
 
     fn bindings() -> HostBindings {
         HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: PathBuf::from("/host/projects/secret-name"),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2380,7 +2515,8 @@ mod tests {
         std::fs::write(folder.join("bin/ant"), "").unwrap();
         let bound = |reserved: crate::reserved::ReservedDirectories| {
             let bindings = HostBindings {
-                shared_loopback: None,
+                shared: None,
+                tools: None,
                 reserved,
                 toolchain: Some(super::super::toolchain::ToolchainBinding {
                     folders: [(TARGET.to_owned(), folder.clone())].into(),
@@ -2473,7 +2609,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join(".git")).unwrap();
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2503,7 +2640,8 @@ mod tests {
     /// The options for a writable workspace at `root`.
     fn writable_options(root: &Path) -> Result<Vec<String>, SandboxRefusal> {
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2588,7 +2726,8 @@ mod tests {
         reserved: crate::reserved::ReservedDirectories,
     ) -> Result<Vec<String>, SandboxRefusal> {
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2669,7 +2808,8 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2762,7 +2902,8 @@ mod tests {
     fn a_spec_binding_more_than_a_thousand_protected_paths_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2870,7 +3011,8 @@ mod tests {
             &launch,
         );
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             ..bindings()
@@ -2919,7 +3061,8 @@ mod tests {
             );
         }
         let without = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             masks: None,
             ..bindings.clone()
         };
@@ -2996,7 +3139,8 @@ mod tests {
             (MountSource::HostBinary, MountAccess::ReadOnly, None)
         );
         let bound = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..bindings()
@@ -3020,7 +3164,8 @@ mod tests {
         // the forwarder's script.
         let gateway = crate::sandbox::with_landlock(gateway_spec(), &applied);
         let bound = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..gateway_bindings(true)
@@ -3117,7 +3262,8 @@ mod tests {
             &Landlock::new(Probe::Offered, Some(step.clone())),
         );
         let bound = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             landlock: Some(step),
             toolchain: None,
             ..bindings()
@@ -3152,7 +3298,8 @@ mod tests {
             &Landlock::new(Probe::Offered, Some(landlock_step())),
         );
         let bound = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..bindings()
@@ -3244,7 +3391,8 @@ mod tests {
             &launch,
         );
         let bindings = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             landlock: None,
@@ -3363,7 +3511,8 @@ mod tests {
         // was not judged.
         let (root, spec, bindings) = masked_launch();
         let without = HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             masks: None,
             landlock: None,
             toolchain: None,
@@ -3560,7 +3709,8 @@ mod tests {
 
     fn gateway_bindings(egress: bool) -> HostBindings {
         HostBindings {
-            shared_loopback: None,
+            shared: None,
+            tools: None,
             layout: gateway_layout(),
             egress: egress.then(|| crate::sandbox::EgressBinding {
                 socket: PathBuf::from("/run/user/1000/oath/egress/1-2/p.sock"),
@@ -4237,7 +4387,7 @@ mod tests {
         // holding references reads them from descriptor 4.
         let spec = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         let prepared = PreparedSandbox {
-            shared_loopback: None,
+            shared: None,
             spec: spec.clone(),
             launcher: PathBuf::from("/usr/bin/bwrap"),
             options: BubblewrapBackend::options(&spec, &bindings()).unwrap(),

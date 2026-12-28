@@ -2563,7 +2563,7 @@ fn an_extensions_launch_reaches_only_its_declared_destinations_and_no_refused_ad
     assert!(lab.sockets().is_empty(), "its gateway's socket removed");
 }
 
-// ── A worker's shared loopback ─────────────────────────────────────────────
+// ── What a worker's commands share ─────────────────────────────────────────
 
 /// Run each script at once, each a command of its own through the process
 /// capability beside it, and return what each printed.
@@ -2621,12 +2621,16 @@ def raw(address, port, said):
     except OSError as e: return "no: " + type(e).__name__
 "#;
 
+/// What the commands of the worker `name` share, its folder in `lab`'s.
 fn shared(
     rt: &tokio::runtime::Runtime,
-) -> oath_execution::sandbox::shared_loopback::SharedLoopback {
-    rt.block_on(
-        oath_execution::sandbox::shared_loopback::SharedLoopback::make(Path::new("/usr/bin/bwrap")),
-    )
+    lab: &Lab,
+    name: &str,
+) -> oath_execution::sandbox::shared::Shared {
+    rt.block_on(oath_execution::sandbox::shared::Shared::make(
+        Path::new("/usr/bin/bwrap"),
+        lab.world.dir.path().join(name),
+    ))
     .unwrap()
 }
 
@@ -2640,7 +2644,7 @@ fn a_workers_commands_reach_one_anothers_servers_and_nobody_elses_do() {
     let lab = Lab::new();
     bubblewrap();
     let rt = runtime();
-    let (own, other) = (shared(&rt), shared(&rt));
+    let (own, other) = (shared(&rt, &lab, "own"), shared(&rt, &lab, "other"));
     let hosts = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let hosts_port = hosts.local_addr().unwrap().port();
     let script = |body: &str| format!("{SHARED}\n{body}");
@@ -2702,7 +2706,7 @@ fn a_site_granted_to_one_of_a_workers_commands_serves_no_other_of_them() {
     let site = format!("service.example.com:{p}");
     lab.allow_network(std::slice::from_ref(&site));
     let rt = runtime();
-    let own = shared(&rt);
+    let own = shared(&rt, &lab, "own");
     let script = |body: String| format!("{SHARED}\n{body}");
     let connect = format!("CONNECT {site} HTTP/1.1\\r\\nHost: {site}\\r\\n\\r\\n");
     let said = rt.block_on(at_once(
@@ -2747,4 +2751,99 @@ fn a_site_granted_to_one_of_a_workers_commands_serves_no_other_of_them() {
         said[1]
     );
     assert_eq!(lab.used().iter().map(|u| u.connections).sum::<u32>(), 1);
+}
+
+// What one of a worker's commands leaves in /tmp the next finds, and a server
+// listening at a socket there answers it, under Landlock's restriction on such
+// sockets as without it. Nobody else's command finds either; a socket in a
+// folder no worker's alone is as refused as ever.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workers_commands_share_their_tmp_and_the_sockets_in_it() {
+    use oath_execution::sandbox::landlock::{Landlock, Probe, probe};
+    let mut lab = Lab::new();
+    bubblewrap();
+    let offered = probe() == Probe::Offered;
+    if offered {
+        lab.landlock = Some(Landlock::new(
+            Probe::Offered,
+            Some(crate::sandbox_adversarial::test_landlock_step()),
+        ));
+    }
+    let rt = runtime();
+    let (own, other) = (shared(&rt, &lab, "own"), shared(&rt, &lab, "other"));
+    let script = |body: &str| format!("{SHARED}\n{body}");
+    let look = script(
+        "def at(path):\n\
+         \x20   for _ in range(60):\n\
+         \x20       try:\n\
+         \x20           s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(path)\n\
+         \x20           return s.recv(20).decode()\n\
+         \x20       except OSError as e: why = type(e).__name__; time.sleep(0.05)\n\
+         \x20   return 'no: ' + why\n\
+         answered = at('/tmp/db.sock')\n\
+         print('said=' + answered + ', ' + ' '.join(sorted(os.listdir('/tmp'))))",
+    );
+    let said = rt.block_on(at_once(
+        &lab,
+        vec![
+            (
+                lab.process(false).sharing(own.clone()),
+                script(
+                    "open('/tmp/left', 'w').write('by the first')\n\
+                     s = socket.socket(socket.AF_UNIX); s.bind('/tmp/db.sock'); s.listen()\n\
+                     s.settimeout(20)\n\
+                     c, _ = s.accept(); c.sendall(b'a row'); time.sleep(1)\n\
+                     print('said=' + open('/tmp/left').read())",
+                ),
+                Vec::new(),
+            ),
+            (
+                lab.process(false).sharing(own.clone()),
+                look.clone(),
+                Vec::new(),
+            ),
+            (lab.process(false).sharing(other), look.clone(), Vec::new()),
+            (lab.process(false), look, Vec::new()),
+        ],
+    ));
+    assert_eq!(said[0], "by the first");
+    assert_eq!(said[1], "a row, db.sock left");
+    assert_eq!(said[2], "no: FileNotFoundError,", "another worker's");
+    assert_eq!(said[3], "no: FileNotFoundError,", "a command of its own");
+    // Kept as long as the worker is, for its next command.
+    let next = rt.block_on(at_once(
+        &lab,
+        vec![(
+            lab.process(false).sharing(own.clone()),
+            script("print('said=' + open('/tmp/left').read())"),
+            Vec::new(),
+        )],
+    ));
+    assert_eq!(next, ["by the first"]);
+
+    // A folder others may enter is no worker's own, whenever it became so.
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(own.tmp(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let context = lab.context(lab.operation("exec"));
+    let refused = rt
+        .block_on(lab.process(false).sharing(own).exec(
+            &context,
+            &ExecRequest {
+                argv: vec!["/usr/bin/true".into()],
+                cwd: None,
+                timeout_ms: None,
+                elevation: network(&[]),
+            },
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            oath_execution::CapabilityError::SandboxDenied {
+                reason: oath_core::sandbox::SandboxDenialReason::RestrictionUnavailable
+            }
+        ),
+        "{refused}"
+    );
 }

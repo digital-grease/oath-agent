@@ -761,7 +761,7 @@ impl ExtensionHost {
         let now = self.clock.now();
         let caller = grant_repo::list_active_for_subject(
             &self.db.reader()?,
-            GrantSubject::Agent(context.agent_id),
+            oath_execution::holder::subject_of(&self.db, context)?,
         )?;
         let subject = GrantSubject::SkillInvocation(operation_id);
         let mut held = Vec::new();

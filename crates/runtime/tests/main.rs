@@ -73,6 +73,7 @@ mod plugin_host;
 mod policy_files;
 mod private_data_taint;
 mod process_secrets;
+mod program_calls;
 mod project_instructions;
 mod project_servers;
 mod prompt_prefix;

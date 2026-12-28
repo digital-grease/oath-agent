@@ -32,6 +32,7 @@ use oath_execution::program_agent::sign_in::{
     Answer, Installed, Outside, Person, ProgramError, ProgramSignIn,
 };
 use oath_execution::program_agent::task::{NotStarted, PreparedRun, ProgramRun};
+use oath_execution::program_agent::tools_link::{self, ToolsBinding, ToolsLink};
 use oath_execution::sandbox::landlock::{Landlock, probe};
 use oath_execution::sandbox::{SandboxBackend, WorkspaceAccess};
 use oath_execution::secret_paths::SecretRules;
@@ -477,6 +478,16 @@ def do(words):
             "/etc/passwd", TALKS + "/hooks.json", TALKS + "/plugins/x", HOME + "/.bashrc") if writes(path)])
     if "DO:SEARCH" in words:
         return json.dumps(holding(words.split()[-1].encode()))
+    if "DO:TOOLS" in words:
+        # As the program itself starts the servers it is told of.
+        import subprocess
+        servers = json.loads(read(CONFIG + "/mcp_config.json"))["mcpServers"]
+        return json.dumps({
+            "answers": {name: [server["command"], subprocess.run(
+                [server["command"], *server["args"]], input=words, capture_output=True,
+                text=True, timeout=30).stdout] for name, server in servers.items()},
+            "shown": [path for path in ("/run/oath/tools.sock", "/opt/oath/bin/oath-tools")
+                      if os.path.exists(path)]})
     return "nothing to do"
 if not signed_in():
     sys.exit("not signed in")
@@ -537,6 +548,7 @@ struct TaskLab {
     config: ProgramAgentConfig,
     sign_in: ProgramSignIn,
     kept: KeptConversation,
+    tools: Option<ToolsBinding>,
     view: PathBuf,
 }
 
@@ -586,6 +598,7 @@ impl TaskLab {
         }
         Self {
             kept: KeptConversation::at(lab.dir.path().join("kept")).unwrap(),
+            tools: None,
             config: ProgramAgentConfig {
                 program: ProgramKind::Antigravity,
                 command: Vec::new(),
@@ -632,7 +645,7 @@ impl TaskLab {
             trusted,
             search: false,
             kept: Some(&self.kept),
-            tools: None,
+            tools: self.tools.as_ref(),
             secrets: &SecretRules::built_in(),
             runtime: Some(self.lab.dir.path()),
         }
@@ -670,6 +683,7 @@ impl TaskLab {
             protection: oath_execution::protected::Protection::fixed(),
             elevated: Elevated {
                 destinations: prepared.destinations.clone(),
+                tools: prepared.tools.clone(),
                 ..Elevated::none()
             },
         }
@@ -953,6 +967,105 @@ async fn a_runs_record_says_what_it_carried_and_names_no_place_on_the_host() {
         serde_json::to_string(&sandbox.spec).unwrap()
     );
     assert!(!recorded.contains(tasks.lab.dir.path().to_str().unwrap()));
+}
+
+/// What a program's sandbox starts to reach the host's tools: this test
+/// binary, re-run as the helper below.
+fn test_tools_link() -> ToolsLink {
+    ToolsLink::new(
+        std::env::current_exe().unwrap(),
+        [
+            "--exact",
+            "program_agents::tools_link_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+            "--",
+            "reach",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec(),
+    )
+}
+
+#[test]
+#[ignore = "run inside a program's sandbox, as what it reaches the host's tools by"]
+fn tools_link_helper() {
+    if std::env::args().next_back().as_deref() == Some("reach") {
+        std::process::exit(tools_link::run());
+    }
+}
+
+// The one server the program is told of is the host's, reached by a command its
+// sandbox shows it, through a socket the host listens at for its task: under
+// Landlock's restriction on such sockets, and past nothing else of the host's.
+// It names no place on the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_reaches_the_hosts_tools_by_what_its_sandbox_shows_it() {
+    let mut tasks = TaskLab::new().await;
+    let socket = tasks.lab.dir.path().join("tools.sock");
+    let host = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        // It asks once, and is answered after it has said all it will.
+        let (mut asked, _) = host.accept().await.unwrap();
+        let mut heard = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut asked, &mut heard)
+            .await
+            .unwrap();
+        let answer = format!("HOST heard {}\n", heard.trim());
+        asked.write_all(answer.as_bytes()).await.unwrap();
+    });
+    tasks.tools = Some(ToolsBinding {
+        socket: socket.clone(),
+        link: test_tools_link(),
+    });
+    let mut talk = tasks.talk(EpistemicRole::Implementer, false).await;
+    talk.open().await;
+    let used: serde_json::Value = serde_json::from_str(&talk.say("DO:TOOLS a call").await).unwrap();
+    let answers = used["answers"].as_object().unwrap();
+    assert_eq!(answers.keys().collect::<Vec<_>>(), ["oath"]);
+    assert_eq!(answers["oath"][0], tools_link::TARGET);
+    let answered = answers["oath"][1].as_str().unwrap();
+    assert!(
+        answered.contains("HOST heard DO:TOOLS a call"),
+        "{answered}"
+    );
+
+    let reader = tasks.world.db.reader().unwrap();
+    let process = oath_store::repository::process::get(&reader, talk.process_id)
+        .unwrap()
+        .unwrap();
+    let sandbox = oath_store::repository::sandbox::get(&reader, process.sandbox_id)
+        .unwrap()
+        .unwrap();
+    talk.end().await;
+    let given: Vec<_> = sandbox
+        .spec
+        .mounts
+        .iter()
+        .filter(|m| m.target.contains("tools"))
+        .map(|m| (m.source, m.access, m.host_path.is_none()))
+        .collect();
+    assert_eq!(
+        given,
+        [
+            (MountSource::ToolsSocket, MountAccess::ReadOnly, true),
+            (MountSource::HostBinary, MountAccess::ReadOnly, true),
+        ]
+    );
+}
+
+// Given none, it is told of none and its sandbox has neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_given_no_tools_is_told_of_none() {
+    let tasks = TaskLab::new().await;
+    let mut talk = tasks.talk(EpistemicRole::Explorer, false).await;
+    talk.open().await;
+    assert_eq!(
+        talk.say("DO:TOOLS").await,
+        r#"{"answers": {}, "shown": []}"#
+    );
+    talk.end().await;
 }
 
 // A program that speaks nothing is run by its own command, its folder shown at

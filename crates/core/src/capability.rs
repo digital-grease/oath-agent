@@ -642,6 +642,17 @@ pub const BUILT_IN_PROGRAM_DELEGATION_RULE: PolicyRuleId = PolicyRuleId::from_uu
     uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_7072_6700_0001),
 );
 
+/// The host's built-in rule that an agent program searching the web itself is
+/// asked about: `REQUIRE_APPROVAL` for `integration.program.search` at the
+/// profile layer, as [`BUILT_IN_PROGRAM_DELEGATION_RULE`] is for giving it a
+/// task. The program's own search goes by its vendor's servers and past the
+/// host's gateway, and asks nobody, so what is asked about is whether it may
+/// search at all. A person's standing answer for a program waives it and a
+/// policy file's `DENY` still denies.
+pub const BUILT_IN_PROGRAM_SEARCH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
+    uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_7072_6700_0002),
+);
+
 /// The host's built-in issuance of `secrets.use` to a remote integration's
 /// `IntegrationSession`, for the credential binding its configuration names:
 /// what a grant the gateway holds names as its issuer. Not a rule the broker
@@ -695,8 +706,8 @@ pub const BUILT_IN_REVEAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uui
 /// `integration.a2a.delegate` to a remote agent not marked private, the
 /// delegation and an answer to its task alike, an
 /// `integration.program.delegate` to an agent program not marked private,
-/// which sends what it reads to its vendor, and a process's own
-/// `network.connect`.
+/// which sends what it reads to its vendor, an `integration.program.search` by
+/// one, whose words go further still, and a process's own `network.connect`.
 ///
 /// Held at the profile layer, as [`BUILT_IN_INTEGRATION_RULE`] is, and not
 /// a stored rule: the broker evaluates it where the request's task is
@@ -791,6 +802,7 @@ pub fn answer_offered_for(
 /// [`BUILT_IN_INTEGRATION_RULE`] for the two MCP capabilities,
 /// [`BUILT_IN_REMOTE_DELEGATION_RULE`] for `integration.a2a.delegate`,
 /// [`BUILT_IN_PROGRAM_DELEGATION_RULE`] for `integration.program.delegate`,
+/// [`BUILT_IN_PROGRAM_SEARCH_RULE`] for `integration.program.search`,
 /// [`BUILT_IN_PROTECTED_PATH_RULE`] for `workspace.protected_path_write`,
 /// [`BUILT_IN_SECRET_PATH_RULE`] for `workspace.secret_path_read`,
 /// [`BUILT_IN_PROCESS_ELEVATION_RULE`] for `network.connect` and
@@ -807,6 +819,7 @@ pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
         }
         "integration.a2a.delegate" => (BUILT_IN_REMOTE_DELEGATION_RULE, PolicyLayer::Profile),
         "integration.program.delegate" => (BUILT_IN_PROGRAM_DELEGATION_RULE, PolicyLayer::Profile),
+        "integration.program.search" => (BUILT_IN_PROGRAM_SEARCH_RULE, PolicyLayer::Profile),
         "network.connect" | "secrets.use" => {
             (BUILT_IN_PROCESS_ELEVATION_RULE, PolicyLayer::Profile)
         }
@@ -868,6 +881,10 @@ pub enum GrantSubject {
     },
     /// One run of a runtime plugin.
     PluginInstance(crate::ids::PluginInstanceId),
+    /// One task given to an agent program: what the program has this host do
+    /// for it is done under what this task holds, never under what the agent
+    /// that delegated it does, nor the other way.
+    ProgramTask(crate::ids::ProgramTaskId),
 }
 
 /// Who issued a grant.
@@ -2039,6 +2056,7 @@ mod tests {
             BUILT_IN_INTEGRATION_RULE,
             BUILT_IN_REMOTE_DELEGATION_RULE,
             BUILT_IN_PROGRAM_DELEGATION_RULE,
+            BUILT_IN_PROGRAM_SEARCH_RULE,
             BUILT_IN_CREDENTIAL_RULE,
             BUILT_IN_PROTECTED_PATH_RULE,
             BUILT_IN_SECRET_PATH_RULE,
