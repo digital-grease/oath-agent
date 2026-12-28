@@ -138,6 +138,9 @@ pub const KNOWN: &[&str] = &[
     "credits",
     "plan_share",
     "own_rules",
+    "own_files",
+    "conversations",
+    "sign_in",
     "task_input",
 ];
 
@@ -161,6 +164,10 @@ const PROGRAM_KEYS: &[&str] = &[
     "credits",
     "plan_share",
     "own_rules",
+    "own_files",
+    "conversations",
+    "sign_in",
+    "env",
     "task_input",
 ];
 
@@ -177,6 +184,9 @@ const PROGRAM_ONLY: &[&str] = &[
     "credits",
     "plan_share",
     "own_rules",
+    "own_files",
+    "conversations",
+    "sign_in",
     "task_input",
 ];
 
@@ -452,6 +462,28 @@ fn program(table: &toml::Table) -> Result<ProgramAgentConfig, Refusal> {
         // Never shown by being left out: they are the person's own words,
         // and what a program is shown it may send to its vendor.
         own_rules: boolean("own_rules")?.unwrap_or(false),
+        sign_in: match table.get("sign_in") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .clone()
+                    .try_into::<oath_core::program_agent::ProgramSignInWay>()
+                    .map_err(|_| {
+                        refuse(
+                            "`sign_in` holds `command`, `check`, `sign_out`, `files` and \
+                             `network`, each a list of strings, `method`, a string, and \
+                             `keyring`, true or false",
+                        )
+                    })?,
+            ),
+        },
+        // By the rules a server's own variables are read: each names a binding,
+        // never a value.
+        env: crate::declaration::read(None, table.get("env"))
+            .map_err(|why| why.into_refusal(refuse))?
+            .env,
+        conversations: string("conversations")?,
+        own_files: strings("own_files")?,
         description: string("description")?
             .map(|d| cut(d.trim(), MAX_DESCRIPTION_CHARS))
             .filter(|d| !d.is_empty()),

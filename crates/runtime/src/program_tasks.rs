@@ -17,6 +17,7 @@
 //! of its own, that goes on in the same conversation, and in the same view
 //! until what it changed was published.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -373,6 +374,20 @@ impl std::fmt::Debug for Programs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Programs").finish_non_exhaustive()
     }
+}
+
+/// What a program's process holds of its person's credentials.
+#[derive(Debug, Default)]
+pub(crate) struct Credentials {
+    /// Each variable's reference, and the stand-in in it.
+    pub(crate) secrets: Vec<(
+        oath_core::sandbox::SecretReference,
+        oath_core::secret::Secret,
+    )>,
+    /// What each stand-in stands for, for its gateway alone.
+    pub(crate) stand_ins: Vec<oath_execution::egress::stand_in::StandIn>,
+    /// Where they are used.
+    pub(crate) destinations: Vec<oath_core::egress::NetworkDestination>,
 }
 
 /// Something a program was told and has not been given yet.
@@ -1362,6 +1377,107 @@ impl Programs {
     ) -> RuntimeResult<EventId> {
         let event = self.event(given, StreamRef::task(given.task_id), payload, caused_by)?;
         Ok(self.writer.commit(event.build(), mutations)?.id)
+    }
+
+    /// The credentials `env` names for a program about to run as `process_id`,
+    /// each a stand-in that process alone holds, and the use of each recorded as
+    /// its own grant: its person's configuration of it, enabled by them, is what
+    /// allows it, as it is for a server's credential. Never a value.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the program cannot be started, for its person.
+    pub(crate) fn credentials(
+        &self,
+        given: &ProgramTask,
+        name: &str,
+        process_id: ProcessId,
+        env: &BTreeMap<String, String>,
+        source: &dyn oath_execution::process_secrets::ProcessSecrets,
+    ) -> Result<Credentials, String> {
+        use oath_core::capability::{
+            BUILT_IN_CREDENTIAL_RULE, CapabilityGrant, DelegationPolicy, GrantConstraints,
+            GrantIssuer, GrantLifetime, GrantStatus, ResourceScope,
+        };
+        use oath_core::sandbox::{SecretForm, SecretReference};
+        let mut out = Credentials::default();
+        let mut batch = Vec::new();
+        for (variable, binding) in env {
+            let of = |why: String| format!("{name}'s `{variable}` cannot be given to it: {why}");
+            let found = source
+                .binding(binding)
+                .map_err(|error| of(error.to_string()))?
+                .ok_or_else(|| {
+                    of(format!(
+                        "no binding for processes named {binding} is in your credentials.toml"
+                    ))
+                })?;
+            let (injection, destinations, credential) = source
+                .stand_in(found.id)
+                .map_err(|error| of(error.to_string()))?;
+            let token = oath_execution::egress::stand_in::new_token().map_err(of)?;
+            let reference = SecretReference {
+                variable: variable.clone(),
+                binding_id: found.id,
+                form: SecretForm::StandIn,
+            };
+            out.secrets
+                .push((reference, oath_core::secret::Secret::new(token.to_string())));
+            out.stand_ins
+                .push(oath_execution::egress::stand_in::StandIn::new(
+                    found.id,
+                    token,
+                    &credential,
+                    injection,
+                    destinations.clone(),
+                ));
+            out.destinations.extend(destinations);
+            let grant = CapabilityGrant {
+                id: self.writer.ids().next(),
+                principal_id: found.principal_id,
+                subject: GrantSubject::Process(process_id),
+                capability: "secrets.use"
+                    .parse()
+                    .expect("a constant capability is valid"),
+                resource_scope: ResourceScope::Credential {
+                    binding_id: found.id,
+                },
+                constraints: GrantConstraints::default(),
+                issued_by: GrantIssuer::Policy {
+                    rule_id: BUILT_IN_CREDENTIAL_RULE,
+                },
+                reason: format!(
+                    "agent program {name}'s own configuration names it, held by its process for \
+                     task {}",
+                    given.id
+                ),
+                parent_grant_id: None,
+                lifetime: GrantLifetime::Operation,
+                delegation_policy: DelegationPolicy::default(),
+                created_at: self.clock.now(),
+                expires_at: None,
+                consumed_at: None,
+                held_for_operation_id: Some(given.operation_id),
+                status: GrantStatus::Active,
+            };
+            batch.push((
+                self.event(
+                    given,
+                    StreamRef::capability(grant.id),
+                    DomainEvent::CapabilityGrantIssued(CapabilityGrantIssued::from(&grant)),
+                    None,
+                )
+                .map_err(|error| of(error.to_string()))?
+                .build(),
+                vec![StateMutation::InsertCapabilityGrant(Box::new(grant))],
+            ));
+        }
+        if !batch.is_empty() {
+            self.writer
+                .commit_all(batch)
+                .map_err(|error| format!("{name} could not be given its credentials: {error}"))?;
+        }
+        Ok(out)
     }
 
     /// Record that `process_id` is about to run on `given`.

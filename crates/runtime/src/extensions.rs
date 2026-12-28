@@ -942,6 +942,21 @@ impl ExtensionHost {
             })
     }
 
+    /// Every agent program found, enabled or not, by its configured name, with
+    /// its configuration as it is now.
+    #[must_use]
+    pub fn program_agents(&self) -> Vec<(String, oath_core::program_agent::ProgramAgentConfig)> {
+        self.records()
+            .iter()
+            .filter_map(|(found, _)| match &found.kind {
+                FoundKind::ProgramAgent { name, config } => {
+                    Some((name.clone(), config.as_ref().clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The integration found with the configured name `name`, if one was:
     /// discovery finds at most one of a name.
     #[must_use]
@@ -3213,9 +3228,13 @@ impl ExtensionHost {
             };
             // What its launch declares: a local server's, from its
             // configuration as recorded; an executable skill's, from the
-            // manifest found, else the one installed.
+            // manifest found, else the one installed; an agent program's, the
+            // credentials its configuration names.
             let declaration = match (&integration, found.get(&record.id)) {
                 (Some(i), _) => Some(i.config.declared.clone()),
+                _ if program_agent.is_some() => program_agent
+                    .as_ref()
+                    .map(|agent| crate::program_agents::declared(&agent.config)),
                 (None, Some(f)) => match &f.kind {
                     FoundKind::Skill(skill) => skill.manifest.as_ref().map(|m| m.declared.clone()),
                     _ => None,
@@ -3225,10 +3244,20 @@ impl ExtensionHost {
                     .find(|i| i.extension.id == record.id)
                     .and_then(|i| i.skill.manifest.as_ref().map(|m| m.declared.clone())),
             };
-            let declared = match declaration.filter(|d| !d.is_empty()) {
+            let mut declared = match declaration.filter(|d| !d.is_empty()) {
                 Some(declaration) => Some(resolve_declared(&self.db, &declaration)?),
                 None => None,
             };
+            if let Some(declared) = declared.as_mut().filter(|_| program_agent.is_some()) {
+                for reference in &mut declared.env {
+                    if reference.delivery == DeclaredDelivery::Value {
+                        reference.delivery = DeclaredDelivery::Unavailable(
+                            "an agent program is given a stand-in and never a value: the \
+                             binding names no destinations with their form",
+                        );
+                    }
+                }
+            }
             // What its file holds that no person can see, named for the
             // person who enables it.
             let invisible = found

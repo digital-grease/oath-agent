@@ -71,9 +71,9 @@ pub use delete::{Deleted, finish_deletions};
 pub(crate) use fork::ForkRecords;
 pub use fork::Forked;
 pub(crate) use fork::fork_notice;
-pub(crate) use programs::PROGRAM_TASKS;
 pub(crate) use programs::ProgramWords;
 pub use programs::{GoingOn, ProgramAtWork, Reached, persons_paused_words};
+pub(crate) use programs::{PROGRAM_TASKS, private_folder};
 pub use restore::RestoreMade;
 pub use restore_listing::{FIRST_LINE_CHARS, HistoryRestore, HistoryTurn, RestoreListing};
 pub use restore_plan::RestoreAsk;
@@ -3811,7 +3811,9 @@ pub(crate) fn build_embedder(
 /// of the kernel once, at the host's start, unless a test says: applied through
 /// the configured step where the kernel offers it, and said to be unavailable,
 /// in the log as in every spec, where it does not, the residual.
-fn landlock_at_start(config: &RuntimeConfig) -> oath_execution::sandbox::landlock::Landlock {
+pub(crate) fn landlock_at_start(
+    config: &RuntimeConfig,
+) -> oath_execution::sandbox::landlock::Landlock {
     use oath_execution::sandbox::landlock::{Landlock, Probe, SOCKET_RESTRICTION_ABI, probe};
     let probed = config.landlock_probe.unwrap_or_else(probe);
     match (probed, &config.landlock_step) {
@@ -3874,25 +3876,27 @@ fn supervisor_over(
     // such a process is refused its sandbox. Its certificate authority, for a
     // process holding a stand-in, in the host's state directory when the host
     // names one.
-    match (
-        config.egress_forwarder.clone(),
-        config
-            .egress_root
-            .clone()
-            .or_else(oath_execution::egress::default_root),
-    ) {
-        (Some(forwarder), Some(root)) => {
-            let host = oath_execution::egress::EgressHost::new(root, forwarder);
-            let host = match &config.egress_authority {
-                Some(state) => host.with_authority(
-                    oath_execution::egress::authority::HostAuthority::in_state_directory(state),
-                ),
-                None => host,
-            };
-            supervisor.with_egress(Arc::new(host))
-        }
-        _ => supervisor,
+    match egress_host(config) {
+        Some(host) => supervisor.with_egress(Arc::new(host)),
+        None => supervisor,
     }
+}
+
+/// The gateways of a host configured as `config`; `None` for one that names no
+/// forwarder, or on a platform with no runtime directory.
+pub(crate) fn egress_host(config: &RuntimeConfig) -> Option<oath_execution::egress::EgressHost> {
+    let forwarder = config.egress_forwarder.clone()?;
+    let root = config
+        .egress_root
+        .clone()
+        .or_else(oath_execution::egress::default_root)?;
+    let host = oath_execution::egress::EgressHost::new(root, forwarder);
+    Some(match &config.egress_authority {
+        Some(state) => host.with_authority(
+            oath_execution::egress::authority::HostAuthority::in_state_directory(state),
+        ),
+        None => host,
+    })
 }
 
 impl InProcessSessionRuntime {

@@ -151,6 +151,7 @@ mod keys;
 mod mcp_accounts;
 mod open;
 mod profile;
+mod program_sign_in;
 mod python_packages;
 mod reference;
 mod sandbox;
@@ -7066,23 +7067,39 @@ fn print_program_agent(agent: &oath_protocol::command::ProgramAgentEntry) {
             (true, true) =>
                 "any, run by oath in a sandbox apart from the program; one that needs a site asks \
                  you",
+            (true, false) if agent.converses =>
+                "any, run by oath apart from the program where it asks oath to, and otherwise by \
+                 the program inside its own sandbox",
             (true, false) => "any, run by the program inside its own sandbox",
             (false, _) => "none: it only edits files",
         }
     );
     println!(
         "  talks     {}",
-        if agent.converses {
-            "it may ask questions, be told more as it works, and be taken up again after a stop"
-        } else {
-            "it is given one task for one answer: it cannot ask, and is started afresh each time"
+        match (agent.converses, agent.goes_on) {
+            (true, true) =>
+                "it may ask questions, be told more as it works, and be taken up again after a stop",
+            (true, false) =>
+                "it may ask questions and be told more as it works; it cannot be taken up again \
+                 after a stop, since its file names no folder of its `conversations`",
+            (false, _) =>
+                "it is given one task for one answer: it cannot ask, and is started afresh each \
+                 time",
         }
     );
     if agent.holds_sign_in {
         println!(
-            "  sign-in   its own is in its sandbox with it, where no command runs, and nothing \
-             else of yours that is secret"
+            "  sign-in   its own is in its sandbox with it, {}, and nothing else of yours that is \
+             secret",
+            if agent.commands_apart || !agent.commands {
+                "where no command runs"
+            } else {
+                "beside any command it runs there itself, which could read it"
+            }
         );
+    }
+    if !agent.own_files.is_empty() {
+        println!("  shown     yours: {}", reveal(&agent.own_files.join(", ")));
     }
     if agent.own_rules {
         println!(

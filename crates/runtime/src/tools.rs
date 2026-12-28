@@ -1865,10 +1865,11 @@ impl ToolCatalog {
             // its task is.
             "agents.message" if crate::messages::addresses_program_task(&call.arguments) => {
                 serde_json::from_str::<crate::messages::MessageRequest>(&call.arguments)
-                    .map_err(|_| CapabilityError::InvalidArguments {
-                        detail: "agents.message to a program's task takes to_program_task, type \
-                                 and body, with in_reply_to for an ANSWER"
-                            .to_owned(),
+                    .map_err(|error| CapabilityError::InvalidArguments {
+                        detail: format!(
+                            "agents.message to a program's task takes to_program_task, type and \
+                             body, with in_reply_to for an ANSWER: {error}"
+                        ),
                     })
                     .and_then(|request| {
                         let (capability, host) = self.program_host()?;

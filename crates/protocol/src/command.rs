@@ -1967,8 +1967,14 @@ pub struct ProgramAgentEntry {
     /// told more, be corrected and be taken up again; otherwise it is given one
     /// task for one answer.
     pub converses: bool,
+    /// Whether a task of its can be taken up again after a stop, and gone on
+    /// with after its end.
+    pub goes_on: bool,
     /// Whether it is shown its person's own rules and skills for it.
     pub own_rules: bool,
+    /// The files of its person's home it is shown, each by its path below it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_files: Vec<String>,
     /// Every host its sandbox may reach, `host:port`.
     pub reaches: Vec<String>,
     /// How many of its tasks may run at once.

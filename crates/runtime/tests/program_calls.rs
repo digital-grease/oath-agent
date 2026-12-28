@@ -205,6 +205,10 @@ impl Lab {
             credits: None,
             plan_share: None,
             own_rules: false,
+            sign_in: None,
+            env: std::collections::BTreeMap::new(),
+            conversations: None,
+            own_files: Vec::new(),
             description: None,
             data: None,
         };
@@ -706,6 +710,7 @@ async fn a_program_is_offered_what_its_role_and_its_person_let_it_do() {
         "memory_search",
         "memory_why",
         "report",
+        "tell",
     ];
     let mut running: Vec<&str> = reading.to_vec();
     running.extend([

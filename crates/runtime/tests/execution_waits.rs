@@ -603,7 +603,10 @@ fn a_join_from_python_waits_inside_its_execution_while_its_children_run() {
     // Each child ran to its end while the code waited: an explorer that
     // answers in words alone ends its loop without completing its task.
     assert_eq!(j[0], json!(["FAILED"]), "{observation}");
-    assert_eq!(j[1], json!({"agent_ids": [], "remote_task_ids": []}));
+    assert_eq!(
+        j[1],
+        json!({"agent_ids": [], "remote_task_ids": [], "program_task_ids": []})
+    );
     assert_eq!(j[2], json!(["FAILED"]), "{observation}");
     for child in lab.children_of(seeded.session_id, "explorer") {
         assert!(child.status.is_terminal(), "{child:?}");

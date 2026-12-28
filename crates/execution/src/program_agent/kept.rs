@@ -17,13 +17,22 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use super::known::KnownProgram;
+use super::known::{Conversations, KnownProgram};
 use crate::sandbox::ExtensionMount;
 
 /// The most a task's conversations may hold when they are taken up.
 /// **Provisional**: a long one seen is a megabyte, and a picture in one a few
 /// more.
 pub const MAX_KEPT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The most files and folders of a program's own naming one may hold.
+/// **Provisional**: a program that keeps each message in a file of its own
+/// writes thousands.
+const MAX_KEPT_ENTRIES: usize = 20_000;
+
+/// How deep they may go. **Provisional**: a year, a month and a day below a
+/// project are four.
+const MAX_KEPT_DEPTH: usize = 12;
 
 /// A task's folder of conversations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,12 +65,16 @@ fn conversations(name: &str, ending: &str) -> bool {
         .or_else(|| name.strip_suffix("-shm"))
         .or_else(|| name.strip_suffix("-journal"))
         .unwrap_or(name);
-    name.strip_suffix(ending).is_some_and(|identity| {
-        !identity.is_empty()
-            && identity
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    })
+    name.strip_suffix(ending).is_some_and(names_one)
+}
+
+/// Whether `identity` can name a file: a program's own word for its
+/// conversation, read before it is made part of a path.
+fn names_one(identity: &str) -> bool {
+    !identity.is_empty()
+        && identity
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Whether the folder at `path` is this process's user's and nobody else's,
@@ -102,14 +115,17 @@ impl KeptConversation {
     ///
     /// # Errors
     ///
-    /// Returns [`NotKept::Gone`] when `known` keeps no conversation
-    /// `identity` there, and [`NotKept::TooLarge`] past the bound.
-    pub fn ready(&self, known: &KnownProgram, identity: &str) -> Result<(), NotKept> {
-        let (_, ending) = known.conversations;
-        let wanted = known
-            .conversation_file(identity)
-            .and_then(|path| Some(path.rsplit_once('/')?.1.to_owned()))
-            .ok_or(NotKept::Gone)?;
+    /// Returns [`NotKept::Gone`] when a program that keeps them as `how` keeps
+    /// no conversation `identity` there, and [`NotKept::TooLarge`] past the
+    /// bound.
+    pub fn ready(&self, how: &Conversations, identity: &str) -> Result<(), NotKept> {
+        let Some(ending) = how.ending else {
+            return self.ready_as_named_by_it();
+        };
+        if !names_one(identity) {
+            return Err(NotKept::Gone);
+        }
+        let wanted = format!("{identity}{ending}");
         let own = rustix::process::getuid().as_raw();
         let (mut total, mut found) = (0u64, false);
         let entries = match std::fs::read_dir(&self.folder) {
@@ -147,11 +163,56 @@ impl KeptConversation {
         Ok(())
     }
 
-    /// The mount that shows it to a run of `known`, writable.
+    /// The same, for a program whose files this host does not know the names
+    /// of: folders and plain files, none of them one a system would run, and
+    /// at least one of them, since which holds a conversation only the program
+    /// can say.
+    fn ready_as_named_by_it(&self) -> Result<(), NotKept> {
+        let own = rustix::process::getuid().as_raw();
+        let (mut total, mut files, mut seen) = (0u64, 0usize, 0usize);
+        let mut open = vec![(self.folder.clone(), 0usize)];
+        while let Some((folder, depth)) = open.pop() {
+            let entries = match std::fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(NotKept::Gone),
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let path = entry?.path();
+                seen += 1;
+                if seen > MAX_KEPT_ENTRIES {
+                    return Err(NotKept::TooLarge);
+                }
+                let meta = std::fs::symlink_metadata(&path)?;
+                if meta.is_dir() && meta.uid() == own && depth < MAX_KEPT_DEPTH {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+                    open.push((path, depth + 1));
+                } else if meta.is_file() && meta.uid() == own && meta.nlink() == 1 {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                    total = total.saturating_add(meta.len());
+                    files += 1;
+                } else if meta.is_dir() {
+                    std::fs::remove_dir_all(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+        }
+        if files == 0 {
+            return Err(NotKept::Gone);
+        }
+        if total > MAX_KEPT_BYTES {
+            return Err(NotKept::TooLarge);
+        }
+        Ok(())
+    }
+
+    /// The mount that shows it to a run of a program that keeps them as `how`,
+    /// writable.
     #[must_use]
-    pub fn mount(&self, known: &KnownProgram) -> ExtensionMount {
+    pub fn mount(&self, how: &Conversations) -> ExtensionMount {
         ExtensionMount::program_conversation(
-            format!("{}/{}", crate::sandbox::HOME_TARGET, known.conversations.0),
+            format!("{}/{}", crate::sandbox::HOME_TARGET, how.folder),
             &self.folder,
         )
     }
@@ -258,6 +319,44 @@ mod tests {
 
     const ID: &str = "75b96c25-c5b9-41ab-b617-0fbd2b5814c9";
 
+    fn antigravity() -> Conversations {
+        Conversations {
+            folder: ANTIGRAVITY.conversations.0.to_owned(),
+            ending: Some(ANTIGRAVITY.conversations.1),
+        }
+    }
+
+    // One whose files only the program knows the names of keeps folders and
+    // plain files, and nothing that would run or lead elsewhere; and with none
+    // left there is no conversation to go on in.
+    #[test]
+    fn what_a_program_names_itself_is_kept_as_plain_files_alone() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let (place, kept) = kept();
+        let how = Conversations {
+            folder: ".agent/sessions".into(),
+            ending: None,
+        };
+        assert!(matches!(kept.ready(&how, "any"), Err(NotKept::Gone)));
+        let at = |name: &str| place.path().join("task").join(name);
+        std::fs::create_dir_all(at("2026/12")).unwrap();
+        std::fs::write(at("2026/12/talk.jsonl"), "talk").unwrap();
+        std::fs::write(at("run.sh"), "#!/bin/sh").unwrap();
+        std::fs::set_permissions(at("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("/etc/passwd", at("2026/link")).unwrap();
+        std::fs::hard_link(at("2026/12/talk.jsonl"), place.path().join("another")).unwrap();
+        std::fs::write(at("index"), "talks").unwrap();
+        kept.ready(&how, "any").unwrap();
+        let mode = |name: &str| std::fs::metadata(at(name)).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode("run.sh"), mode("2026")), (0o600, 0o700));
+        assert!(std::fs::symlink_metadata(at("2026/link")).is_err());
+        assert!(
+            !at("2026/12/talk.jsonl").exists(),
+            "another name for a file elsewhere"
+        );
+        assert!(at("index").exists());
+    }
+
     fn kept() -> (tempfile::TempDir, KeptConversation) {
         let place = tempfile::tempdir().unwrap();
         let kept = KeptConversation::at(place.path().join("task")).unwrap();
@@ -279,7 +378,7 @@ mod tests {
         std::fs::write(place.path().join("theirs"), "a secret").unwrap();
         symlink(place.path().join("theirs"), at("aaaa.db")).unwrap();
         std::fs::hard_link(place.path().join("theirs"), at("bbbb.db")).unwrap();
-        kept.ready(&ANTIGRAVITY, ID).unwrap();
+        kept.ready(&antigravity(), ID).unwrap();
         let mut left: Vec<String> = std::fs::read_dir(place.path().join("task"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -303,15 +402,15 @@ mod tests {
     #[test]
     fn a_conversation_not_there_is_gone_and_no_other_is_taken_for_it() {
         let (place, kept) = kept();
-        assert!(matches!(kept.ready(&ANTIGRAVITY, ID), Err(NotKept::Gone)));
+        assert!(matches!(kept.ready(&antigravity(), ID), Err(NotKept::Gone)));
         std::fs::write(place.path().join("task/410fa593.db"), "another").unwrap();
-        assert!(matches!(kept.ready(&ANTIGRAVITY, ID), Err(NotKept::Gone)));
+        assert!(matches!(kept.ready(&antigravity(), ID), Err(NotKept::Gone)));
         assert!(matches!(
-            kept.ready(&ANTIGRAVITY, "../410fa593"),
+            kept.ready(&antigravity(), "../410fa593"),
             Err(NotKept::Gone)
         ));
         kept.clone().remove().unwrap();
-        assert!(matches!(kept.ready(&ANTIGRAVITY, ID), Err(NotKept::Gone)));
+        assert!(matches!(kept.ready(&antigravity(), ID), Err(NotKept::Gone)));
         kept.remove().unwrap();
     }
 

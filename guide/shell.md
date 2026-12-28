@@ -292,6 +292,8 @@ few it can as its `/` commands.
 | `:redo` | both shells, the editor | show the plan of redoing the latest undo |
 | `:restore` | both shells | make the plan the shell printed last |
 | `:publish <change set>` | both shells | publish one of the session's change sets |
+| `:programs` | both shells | list the tasks the session gave agent programs, and what each is at |
+| `:tell [<program's task>] <words>` | both shells, the editor | tell an agent program at work something, or answer what it asked; the only one at work, where none is named |
 | `:prompts` | both shells | list the prompts the MCP integrations offer |
 | `/mcp.<integration>.<prompt> [name=value ...] [-- words]` | both shells, the editor | invoke an MCP prompt, with your words after -- |
 | `:edit` | the full-screen client | compose a prompt in your editor, as Ctrl-X Ctrl-E does |

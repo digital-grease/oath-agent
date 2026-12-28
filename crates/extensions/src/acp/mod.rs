@@ -10,8 +10,9 @@
 //! standard streams, a line of JSON a message. It may ask as well as answer.
 //! What it asks is put to [`Worker`], the host's side of the task: a question
 //! for whoever delegated it, and a permission, which grants nothing its sandbox
-//! does not already hold. The host offers it no terminal and no file access of
-//! its own, so a request for either is refused as a method it does not have.
+//! does not already hold. The host offers one that can use them its terminals,
+//! whose commands it runs apart from the program, and never its files: the
+//! program's own file tools act on the very files those commands do.
 //!
 //! What a program can do beyond a prompt and an answer differs, and the
 //! protocol leaves most of it optional, so [`Abilities`] is read from its own
@@ -20,12 +21,14 @@
 //! Written from the protocol's published pages only.
 
 pub mod client;
+pub mod introduction;
 pub mod question;
 mod wire;
 
 pub use client::{
-    Abilities, AcpClient, AcpError, Block, Opened, PermissionAsked, Setting, Stopped, ToolServer,
-    Worker,
+    Abilities, AcpClient, AcpError, Block, ClientOffers, Exited, Opened, PermissionAsked, Setting,
+    SignInMethod, Stopped, TerminalAnswer, TerminalAsked, TerminalCommand, ToolServer, Worker,
 };
+pub use introduction::Introduction;
 pub use question::{Choice, Field, FieldKind, Question};
 pub use wire::{Step, StepUpdate, TurnUsage, Update};

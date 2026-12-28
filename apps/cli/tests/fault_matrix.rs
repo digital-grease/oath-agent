@@ -1912,10 +1912,249 @@ fn killed_admitting_a_child_admits_nothing_and_cancels_the_delegation() {
     );
     lab.start_a_host();
     assert!(children(&lab, session).is_empty());
+    assert_eq!(program_folders(&lab).0, 0, "no copy of the project is left");
     assert_eq!(
         lab.operation("agents.delegate").status,
         OperationStatus::Cancelled
     );
+}
+
+/// The stand-in for an agent program its person gives the command of.
+const OWN: &str = include_str!("../../../crates/runtime/tests/fixtures/stand_in_own.py");
+
+/// `lab` with that stand-in configured as `own`, signed in to and enabled.
+fn with_a_program(lab: &Lab) {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let at = |path: &str| lab.dir.path().join(path);
+    for folder in ["bin", "config/oath/integrations"] {
+        std::fs::create_dir_all(at(folder)).unwrap();
+    }
+    std::fs::write(at("bin/own"), OWN).unwrap();
+    std::fs::set_permissions(at("bin/own"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        at("config/oath/integrations/own.toml"),
+        format!(
+            "schema_version = 1\nprotocol = \"program\"\nprogram = \"acp\"\ncommands = true\n\
+             command = [\"{}\", \"acp\"]\ndirectory = \"{}\"\n\
+             conversations = \".own/sessions\"\n[sign_in]\n",
+            at("bin/own").display(),
+            at("bin").display(),
+        ),
+    )
+    .unwrap();
+    let mut signing_in = lab
+        .command(&["agents", "sign-in", "own", "--store", "file"], None)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    signing_in
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"open\n")
+        .unwrap();
+    assert!(signing_in.wait().unwrap().success());
+    let listed = lab.succeed(&["extension", "list"]);
+    let id = listed
+        .lines()
+        .find_map(|line| line.strip_prefix("extension "))
+        .unwrap()
+        .trim()
+        .to_owned();
+    lab.succeed(&["extension", "enable", &id]);
+}
+
+/// Have the session's agent give the stand-in a task, its person asked and
+/// letting it, and go on through `turns` until `failpoint`, if it is reached.
+fn given_a_task(
+    lab: &Lab,
+    session: SessionId,
+    objective: &str,
+    turns: &[Value],
+    failpoint: &str,
+) -> Output {
+    lab.prompt(session, &[give_it(objective)], None);
+    let pending =
+        oath_store::repository::approval::list_pending(&lab.db().reader().unwrap()).unwrap();
+    lab.succeed(&["approval", "resolve", &pending[0].id.to_string(), "session"]);
+    let arguments = lab.turn_arguments("resume", session, turns);
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    lab.oath(&arguments, Some(failpoint))
+}
+
+fn give_it(objective: &str) -> Value {
+    call(
+        "agents.delegate_program",
+        json!({"program": "own", "role": "implementer", "objective": objective}),
+    )
+}
+
+fn program_tasks(lab: &Lab, session: SessionId) -> Vec<oath_core::program_agent::ProgramTask> {
+    oath_store::repository::program_task::for_session(&lab.db().reader().unwrap(), session).unwrap()
+}
+
+/// The folders of views and conversations left in `lab`'s data directory.
+fn program_folders(lab: &Lab) -> (usize, usize) {
+    let in_it = |path: &str| {
+        std::fs::read_dir(lab.data().join(path))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.path().is_dir() && entry.file_name() != ".staging")
+            .count()
+    };
+    (in_it("workspaces"), in_it("program-tasks"))
+}
+
+#[test]
+fn killed_admitting_a_programs_task_admits_nothing_and_leaves_no_copy_of_the_project() {
+    let lab = Lab::new();
+    with_a_program(&lab);
+    let session = lab.session();
+    given_a_task(
+        &lab,
+        session,
+        "DO write a.txt one",
+        &[answer("done")],
+        "programs.admitting",
+    );
+    lab.start_a_host();
+    assert!(program_tasks(&lab, session).is_empty());
+    assert_eq!(program_folders(&lab), (0, 0));
+    let given = lab.operation("agents.delegate_program");
+    assert_eq!(given.status, OperationStatus::Cancelled);
+    continues(&lab, session, first_turn(&lab, session).id);
+}
+
+// Killed once a program's task was admitted and before anything of it began,
+// it waits with the turn that gave it, and that turn, gone on with, has it
+// done.
+#[test]
+fn a_programs_task_killed_before_it_began_is_begun_with_its_turn() {
+    let lab = Lab::new();
+    with_a_program(&lab);
+    let session = lab.session();
+    given_a_task(
+        &lab,
+        session,
+        "DO write a.txt one\nDO report One.",
+        &[answer("done")],
+        "programs.admitted",
+    );
+    lab.start_a_host();
+    let [task] = &program_tasks(&lab, session)[..] else {
+        panic!("one task");
+    };
+    assert!(
+        task.started_at.is_none() && task.ended_at.is_none(),
+        "{task:?}"
+    );
+    let resumed = lab.resume(session, &[join(), answer("it is written")]);
+    assert!(resumed.contains("it is written"), "{resumed}");
+    let task = &program_tasks(&lab, session)[0];
+    assert_eq!(
+        (task.ending, task.runs),
+        (
+            Some(oath_core::program_agent::ProgramTaskEnding::Finished),
+            1
+        )
+    );
+}
+
+// Killed as a program's end was about to be recorded, its report given: the
+// next start ends it finished, with what it changed, and it is not begun again.
+#[test]
+fn a_program_killed_as_its_end_was_recorded_is_finished_at_the_next_start() {
+    let lab = Lab::new();
+    with_a_program(&lab);
+    let session = lab.session();
+    given_a_task(
+        &lab,
+        session,
+        "DO write a.txt one\nDO report One.",
+        &[join(), answer("done")],
+        "programs.ending",
+    );
+    assert!(program_tasks(&lab, session)[0].ended_at.is_none());
+    lab.start_a_host();
+    let task = &program_tasks(&lab, session)[0];
+    assert_eq!(
+        (task.ending, task.runs),
+        (
+            Some(oath_core::program_agent::ProgramTaskEnding::Finished),
+            1
+        )
+    );
+    let made = oath_store::repository::changeset::list_for_source(
+        &lab.db().reader().unwrap(),
+        task.workspace_id.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].file_changes[0].path, "a.txt");
+    let resumed = lab.resume(session, &[join(), answer("it is written")]);
+    assert!(resumed.contains("it is written"), "{resumed}");
+}
+
+// Killed between recording what a program is told and telling it, the words are
+// given to it when it next listens, once.
+#[test]
+fn words_recorded_for_a_program_and_not_told_reach_it_after() {
+    let script = |names: &Names| {
+        let task = names
+            .get("task")
+            .cloned()
+            .unwrap_or_else(|| placeholder("program_task", 1));
+        [
+            call(
+                "agents.message",
+                json!({"to_program_task": task, "type": "COORDINATION",
+                       "body": "DO heard\nDO report Told."}),
+            ),
+            answer("done"),
+        ]
+    };
+    let (lab, _) = settle(
+        Names::new(),
+        |lab, names| {
+            with_a_program(lab);
+            let session = lab.session();
+            // Until its identity is known nobody can tell it anything, so it is
+            // given nothing to wait for.
+            let (objective, turns) = if names.is_empty() {
+                ("DO report Nothing.", vec![answer("done")])
+            } else {
+                ("Look around.", script(names).to_vec())
+            };
+            given_a_task(lab, session, objective, &turns, "programs.told");
+        },
+        |lab, _| {
+            let session = the_session(lab);
+            let mut names = Names::new();
+            names.insert("task", program_tasks(lab, session)[0].id.to_string());
+            names
+        },
+    );
+    let session = the_session(&lab);
+    lab.start_a_host();
+    // Paused where it was, or, stopped sooner, not yet begun.
+    let told = program_tasks(&lab, session)[0].clone();
+    assert!(told.ended_at.is_none() && !told.is_running(), "{told:?}");
+    let resumed = lab.resume(session, &[join(), answer("it was told")]);
+    assert!(resumed.contains("it was told"), "{resumed}");
+    let task = &program_tasks(&lab, session)[0];
+    assert_eq!(
+        task.ending,
+        Some(oath_core::program_agent::ProgramTaskEnding::Finished)
+    );
+    let read = lab
+        .events()
+        .iter()
+        .filter(|event| matches!(event.payload, DomainEvent::AgentMessageRead(_)))
+        .count();
+    assert_eq!(read, 1, "given to it once");
 }
 
 // Killed during a child's turn, the child is `LOST` and its

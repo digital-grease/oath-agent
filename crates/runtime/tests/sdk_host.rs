@@ -1612,6 +1612,10 @@ parity! {
         "agents"."delegate_remote" is "agents.delegate_remote",
         |_| json!({"agent": "nobody", "objective": "look around"}),
         Expect::Fails("unsupported"), Shown::Same;
+    agents_delegate_program_without_programs_is_refused_as_its_tool_is:
+        "agents"."delegate_program" is "agents.delegate_program",
+        |_| json!({"program": "nobody", "role": "explorer", "objective": "look around"}),
+        Expect::Fails("unsupported"), Shown::Same;
     integrations_search_tools_without_extensions_is_refused_as_its_tool_is:
         "integrations"."search_tools" is "integrations.search_tools",
         |_| json!({"query": "issue"}), Expect::Fails("unsupported"), Shown::Same;
@@ -1668,10 +1672,14 @@ fn every_method_the_host_maps_has_a_parity_check() {
     // Every method a plain host refuses for want of children, a remote agent or
     // an extension has its other path checked on a host that has them.
     let paths: std::collections::BTreeSet<(&str, &str)> = PATH_CASES.iter().copied().collect();
+    // One that gives an agent program a task is checked on a host that runs one,
+    // `program_delegation::code_gives_a_program_a_task_and_joins_it`.
+    let elsewhere = [("agents", "delegate_program")];
     let wanting: std::collections::BTreeSet<(&str, &str)> = mapped
         .iter()
         .copied()
         .filter(|(service, _)| ["agents", "integrations", "workspace"].contains(service))
+        .filter(|method| !elsewhere.contains(method))
         .collect();
     assert_eq!(
         wanting.difference(&paths).collect::<Vec<_>>(),

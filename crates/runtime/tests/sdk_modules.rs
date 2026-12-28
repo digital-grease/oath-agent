@@ -320,7 +320,7 @@ print("a=" + json.dumps({{"kind": type(result).__name__, "same": result.agent ==
     assert_eq!(a["authority"], "SUBAGENT_INFERENCE");
     assert_eq!(
         a["running"],
-        json!({"agent_ids": [], "remote_task_ids": []})
+        json!({"agent_ids": [], "remote_task_ids": [], "program_task_ids": []})
     );
     assert_eq!(a["cancelled"], json!(["Cancelled", child]));
     assert_eq!(a["sent"], "Sent");

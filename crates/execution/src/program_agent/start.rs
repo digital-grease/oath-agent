@@ -14,6 +14,8 @@
 //! services/           keyring of its own, which the bus starts when it is asked for
 //! task                the task's words, for a program told them at its start
 //! keep                the files of its home a sign-in keeps
+//! terminal            what is run at a terminal of its own, for a sign-in that
+//!                     wants one
 //! users               the sandbox's user table, shown at `/etc/passwd`
 //! shown/, nothing     bound over what a project says to the program: what of it
 //!                     may be read, and nothing
@@ -47,6 +49,7 @@
 use std::path::{Path, PathBuf};
 
 use oath_core::process::CommandLine;
+use oath_core::program_agent::below_home;
 
 use crate::sandbox::ExtensionMount;
 
@@ -131,6 +134,10 @@ case $how in
     status=0
     "$@" || status=$?
     [ "$status" -eq 0 ] || exit "$status"
+    if [ ! -s "$from/keep" ]; then
+      cp -RP "$HOME/." . || refuse "what it kept could not be read"
+      exit 0
+    fi
     at=0
     while IFS= read -r file; do
       if [ -f "$HOME/$file" ]; then cat "$HOME/$file" >"./$at"; fi
@@ -188,7 +195,8 @@ pub enum How {
     /// No task: a question about itself, or a sign-out.
     Plain,
     /// No task, and once it ends well the files its sign-in is are copied to
-    /// the folder it runs in, each named by its place in the list.
+    /// the folder it runs in, each named by its place in the list; or, with no
+    /// list, all it left in its home, as it left it.
     Keep,
 }
 
@@ -223,7 +231,40 @@ pub struct Contents<'a> {
     /// The task's words.
     pub task: Option<&'a str>,
     /// The files a sign-in keeps, below its home.
-    pub keep: &'a [&'a str],
+    pub keep: &'a [String],
+    /// What is run at a terminal of its own, with how many rows and columns:
+    /// for a program that signs a person in as it would at theirs.
+    pub terminal: Option<AtTerminal<'a>>,
+}
+
+/// A command run at a terminal of its own inside the sandbox, which passes on
+/// what is typed and drawn there.
+#[derive(Debug, Clone, Copy)]
+pub struct AtTerminal<'a> {
+    /// The command: its program, and what it is given.
+    pub command: &'a [String],
+    /// How many rows and columns the terminal has.
+    pub size: (u16, u16),
+}
+
+/// The program that gives a command a terminal of its own, which every
+/// distribution has: util-linux's.
+pub const TERMINAL_PROGRAM: &str = "script";
+
+/// What a run at a terminal of its own is started as, in place of the command
+/// itself, which is in a file of the start folder.
+pub fn at_terminal() -> Vec<String> {
+    [
+        "/usr/bin/script",
+        "--quiet",
+        "--return",
+        "--flush",
+        "--command",
+        "exec sh /run/oath/program/terminal",
+        "/dev/null",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 /// The folder one run is started from, removed when this is dropped: held
@@ -254,14 +295,6 @@ fn lay(root: &Path, files: &[(String, Vec<u8>)]) -> std::io::Result<()> {
         private_file(&place, content)?;
     }
     Ok(())
-}
-
-/// A path below a home that names one file there: relative, every component a
-/// plain name.
-fn below_home(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains(['\0', '\n'])
-        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 impl StartFolder {
@@ -325,9 +358,25 @@ impl StartFolder {
         let keep: String = contents
             .keep
             .iter()
-            .flat_map(|file| [*file, "\n"])
+            .flat_map(|file| [file.as_str(), "\n"])
             .collect();
         private_file(&root.join("keep"), keep.as_bytes())?;
+        if let Some(at) = contents.terminal {
+            let words: Vec<String> = at
+                .command
+                .iter()
+                .map(|word| oath_core::text::shell_word(word))
+                .collect();
+            let (rows, columns) = at.size;
+            private_file(
+                &root.join("terminal"),
+                format!(
+                    "stty rows {rows} cols {columns} 2>/dev/null\nexec {}\n",
+                    words.join(" ")
+                )
+                .as_bytes(),
+            )?;
+        }
         Ok(Self { dir, fixed })
     }
 
@@ -421,6 +470,12 @@ pub fn missing_keyring_programs() -> Vec<&'static str> {
         .collect()
 }
 
+/// Whether this host has [`TERMINAL_PROGRAM`] where a sandbox looks for it.
+#[must_use]
+pub fn has_terminal_program() -> bool {
+    Path::new("/usr/bin").join(TERMINAL_PROGRAM).is_file()
+}
+
 fn private_directory(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
@@ -490,7 +545,8 @@ mod tests {
                 shown: vec![("rules/a.md".into(), b"a".to_vec())],
                 keyring: true,
                 task: Some("fix it"),
-                keep: &["a/b/c.json"],
+                keep: &["a/b/c.json".to_owned()],
+                terminal: None,
             },
         )
         .unwrap();
@@ -549,7 +605,7 @@ mod tests {
                 ..Contents::default()
             };
             assert!(StartFolder::write(None, &contents).is_err(), "{path:?}");
-            let kept = [path];
+            let kept = [path.to_owned()];
             let contents = Contents {
                 keep: &kept,
                 ..Contents::default()

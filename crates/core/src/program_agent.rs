@@ -130,6 +130,26 @@ pub struct ProgramAgentConfig {
     /// on from. What it changed is recorded apart from both, and stays.
     #[serde(default = "ProgramAgentConfig::default_keep_days")]
     pub keep_days: u32,
+    /// How a program given by its command signs its person in, where it signs
+    /// in by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<ProgramSignInWay>,
+    /// Its environment variables that hold a credential, each naming the
+    /// binding for processes put in it: a stand-in, which the host changes for
+    /// the credential on its way to the hosts the binding names. For a program
+    /// given by its command that takes a key rather than a sign-in.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// The folder of its home that a program given by its command keeps its
+    /// conversations in, below it: kept for each task, so that a task can be
+    /// taken up again after a stop or gone on with after its end. It cannot be
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversations: Option<String>,
+    /// Files of its person's home shown to a program given by its command, each
+    /// at its place in its own: its settings, or its person's words to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_files: Vec<String>,
     /// What its person says it is good for, shown to the delegating agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -139,7 +159,65 @@ pub struct ProgramAgentConfig {
     pub data: Option<DataClass>,
 }
 
+/// How a program given by its command signs its person in. Everything here but
+/// that it does is what the host cannot find out by itself, so an empty one is a
+/// whole answer for a program that says, by its protocol, how it is signed in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ProgramSignInWay {
+    /// What the program is given in place of its own arguments to sign a person
+    /// in at a terminal. When empty it is asked, by its protocol.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// The way it signs in, by its own name for it, where it says it has several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// What it is given to say whether it is signed in, by its exit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check: Vec<String>,
+    /// What it is given to end its sign-in with its vendor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_out: Vec<String>,
+    /// The files of its home its sign-in is kept in. When empty, every file it
+    /// left there as it signed in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Whether it keeps it in the desktop's keyring, and so needs one of its
+    /// own.
+    #[serde(default)]
+    pub keyring: bool,
+    /// The hosts only signing in needs, each `host:port`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<String>,
+}
+
+/// A path that names one file or folder below a home: relative, every part a
+/// plain name, on one line.
+#[must_use]
+pub fn below_home(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\0', '\n'])
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Whether one of two paths below a home is the other or holds it.
+fn overlap(one: &str, other: &str) -> bool {
+    let holds = |folder: &str, path: &str| {
+        path.strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    holds(one, other) || holds(other, one)
+}
+
 impl ProgramAgentConfig {
+    /// The most files of its person's a program given by its command may be
+    /// shown. **Provisional**: its settings and a few of words.
+    pub const MAX_OWN_FILES: usize = 32;
+
+    /// The most variables of one may hold a credential, as a process's.
+    pub const MAX_CREDENTIALS: usize = 8;
+
     /// The most of its tasks one program may be configured to run at once.
     /// **Provisional**: each is a sandbox with memory and tasks of its own.
     pub const MAX_RUNNING: u32 = 8;
@@ -253,6 +331,18 @@ impl ProgramAgentConfig {
                 "a plan's limits and a person's own rules are of a program this host knows",
             );
         }
+        if known
+            && (self.sign_in.is_some()
+                || !self.env.is_empty()
+                || self.conversations.is_some()
+                || !self.own_files.is_empty())
+        {
+            return malformed(
+                "program_agent",
+                "how a program this host knows signs in, and what it keeps, is the host's to know",
+            );
+        }
+        self.validate_own_ways()?;
         if known && !self.network.is_empty() {
             return malformed(
                 "program_agent.network",
@@ -272,6 +362,68 @@ impl ProgramAgentConfig {
             .is_some_and(|share| !(1..=100).contains(&share))
         {
             return malformed("program_agent.plan_share", "1 to 100 percent of a window");
+        }
+        Ok(())
+    }
+
+    /// The same, of what a program given by its command says of itself.
+    fn validate_own_ways(&self) -> Result<(), DomainError> {
+        let malformed = |field, reason| Err(DomainError::Malformed { field, reason });
+        let way = self.sign_in.as_ref();
+        if way.is_some_and(|way| {
+            [&way.command, &way.check, &way.sign_out]
+                .iter()
+                .any(|words| words.iter().any(|word| word.contains('\0')))
+        }) {
+            return malformed("program_agent.sign_in", "an argument holds no NUL");
+        }
+        if self.program == ProgramKind::Command && self.conversations.is_some() {
+            return malformed(
+                "program_agent.conversations",
+                "a program started for one answer holds no conversation",
+            );
+        }
+        if self.program == ProgramKind::Command && way.is_some_and(|way| way.command.is_empty()) {
+            return malformed(
+                "program_agent.sign_in",
+                "a program with no protocol cannot say how it is signed in: name its `command`",
+            );
+        }
+        let kept: &[String] = way.map_or(&[], |way| &way.files);
+        let below = |path: &String| below_home(path);
+        if !(kept.iter().all(below)
+            && self.own_files.iter().all(below)
+            && self.conversations.iter().all(below))
+        {
+            return malformed(
+                "program_agent",
+                "a file or folder of a program's home is named by its path below it, with no \
+                 `..` in it",
+            );
+        }
+        if self.own_files.len() > Self::MAX_OWN_FILES || self.env.len() > Self::MAX_CREDENTIALS {
+            return malformed(
+                "program_agent",
+                "at most 32 files of its person's and 8 credentials",
+            );
+        }
+        // What holds the sign-in is copied for each run and never written back,
+        // and what holds a conversation is: neither may be in the other, or a
+        // person's own file laid over either.
+        if self.conversations.iter().any(|talk| {
+            kept.iter()
+                .chain(&self.own_files)
+                .any(|file| overlap(talk, file))
+        }) || self
+            .own_files
+            .iter()
+            .any(|own| kept.iter().any(|file| overlap(own, file)))
+        {
+            return malformed(
+                "program_agent",
+                "its sign-in's files, its conversations and its person's own files are apart from \
+                 one another",
+            );
         }
         Ok(())
     }
@@ -867,6 +1019,10 @@ mod tests {
             credits: None,
             plan_share: None,
             own_rules: false,
+            sign_in: None,
+            env: std::collections::BTreeMap::new(),
+            conversations: None,
+            own_files: Vec::new(),
             description: None,
             data: None,
         }

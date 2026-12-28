@@ -4,6 +4,7 @@
 
 mod acp;
 mod agent_commands;
+mod agent_programs;
 mod approval_commands;
 mod authority_commands;
 mod backup_commands;

@@ -27,9 +27,11 @@ use oath_execution::egress::seam::{MappedConnector, ScriptedResolver};
 use oath_execution::egress::{EgressHost, LIMITS};
 use oath_execution::program_agent::answer;
 use oath_execution::program_agent::kept::KeptConversation;
-use oath_execution::program_agent::known::{ANTIGRAVITY, KnownProgram};
+use oath_execution::program_agent::known::{
+    ANTIGRAVITY, Conversations, KnownProgram, Program, Way,
+};
 use oath_execution::program_agent::sign_in::{
-    Answer, Installed, Outside, Person, ProgramError, ProgramSignIn,
+    Answer, InLines, Outside, Person, ProgramError, ProgramSignIn,
 };
 use oath_execution::program_agent::task::{NotStarted, PreparedRun, ProgramRun};
 use oath_execution::program_agent::tools_link::{self, ToolsBinding, ToolsLink};
@@ -139,12 +141,8 @@ impl Lab {
         }
     }
 
-    fn installed(&self) -> Installed<'_> {
-        Installed {
-            known: &PROGRAM,
-            file: &self.program,
-            destinations: &self.destinations,
-        }
+    fn installed(&self) -> Program {
+        Program::known(&PROGRAM, &self.program, self.destinations.clone())
     }
 
     async fn sign_in(&self, typed: &[&str]) -> (Result<ProgramSignIn, ProgramError>, String) {
@@ -152,15 +150,24 @@ impl Lab {
             lines: typed.iter().rev().map(|l| (*l).to_owned()).collect(),
             shown: String::new(),
         };
-        let signed_in = self.outside().sign_in(self.installed(), &mut person).await;
-        (signed_in, person.shown)
+        let signed_in = self
+            .outside()
+            .sign_in(
+                &self.installed(),
+                &Way::known(&PROGRAM),
+                &[],
+                &Vec::new(),
+                &mut InLines::of(&mut person),
+            )
+            .await;
+        (signed_in.map(|(kept, _)| kept), person.shown)
     }
 
     /// Run `words` in the program's sandbox, as a command it ran would be.
     async fn command(&self, words: &str, sign_in: Option<&ProgramSignIn>) -> Answer {
         self.outside()
             .ask(
-                self.installed(),
+                &self.installed(),
                 &["sh", &format!("echo MARK; {words}")],
                 sign_in,
             )
@@ -261,7 +268,7 @@ async fn a_person_signs_in_through_the_program_and_what_is_kept_signs_it_in_agai
     for (sign_in, code) in [(Some(&read), Some(0)), (None, Some(1))] {
         let answer = lab
             .outside()
-            .ask(lab.installed(), PROGRAM.signed_in, sign_in)
+            .ask(&lab.installed(), PROGRAM.signed_in, sign_in)
             .await
             .unwrap();
         assert_eq!(answer.code, code, "{answer:?}");
@@ -288,7 +295,7 @@ async fn a_sign_in_the_program_refused_keeps_nothing_and_says_why() {
         (&[][..], "no code was entered"),
     ] {
         let (signed_in, _) = lab.sign_in(typed).await;
-        let Err(ProgramError::NotSignedIn(said)) = signed_in else {
+        let Err(ProgramError::NotSignedIn { why: said, .. }) = signed_in else {
             panic!("{typed:?}: {signed_in:?}");
         };
         assert!(said.contains(why), "{said}");
@@ -560,12 +567,17 @@ impl TaskLab {
             lines: vec!["right".into()],
             shown: String::new(),
         };
-        let installed = Installed {
-            known: &ANTIGRAVITY,
-            file: &lab.program,
-            destinations: &[],
-        };
-        let sign_in = lab.outside().sign_in(installed, &mut person).await.unwrap();
+        let (sign_in, _) = lab
+            .outside()
+            .sign_in(
+                &Program::known(&ANTIGRAVITY, &lab.program, Vec::new()),
+                &Way::known(&ANTIGRAVITY),
+                &[],
+                &Vec::new(),
+                &mut InLines::of(&mut person),
+            )
+            .await
+            .unwrap();
         let world = crate::common::World::new();
         let artifacts = oath_store::artifact::LocalCasArtifactStore::open(
             world.dir.path().join("artifacts"),
@@ -615,6 +627,10 @@ impl TaskLab {
                 credits: None,
                 plan_share: None,
                 own_rules: true,
+                sign_in: None,
+                env: std::collections::BTreeMap::new(),
+                conversations: None,
+                own_files: Vec::new(),
                 description: None,
                 data: None,
             },
@@ -892,7 +908,10 @@ async fn a_conversation_is_taken_up_in_a_new_sandbox_and_brings_nothing_else() {
     talk.control.stop();
     talk.control.ended().await;
 
-    tasks.kept.ready(&ANTIGRAVITY, &conversation).unwrap();
+    tasks
+        .kept
+        .ready(&Conversations::of(&tasks.config).unwrap(), &conversation)
+        .unwrap();
     let mut again = tasks.talk(EpistemicRole::Implementer, false).await;
     let (taken, _) = again
         .ask(
@@ -1093,6 +1112,10 @@ async fn a_program_that_speaks_nothing_runs_by_its_command_with_its_task_on_its_
         directory: Some(folder.to_str().unwrap().into()),
         executable: None,
         own_rules: false,
+        sign_in: None,
+        env: std::collections::BTreeMap::new(),
+        conversations: None,
+        own_files: Vec::new(),
         ..tasks.config
     };
     tasks.config.validate().unwrap();
@@ -1148,11 +1171,7 @@ async fn the_program_itself_starts_in_its_sandbox_and_says_it_is_not_signed_in()
     let lab = Lab::new();
     let home = PathBuf::from(std::env::var("HOME").unwrap());
     let file = std::fs::canonicalize(home.join(ANTIGRAVITY.installed)).unwrap();
-    let program = Installed {
-        known: &ANTIGRAVITY,
-        file: &file,
-        destinations: &[],
-    };
+    let program = &Program::known(&ANTIGRAVITY, &file, Vec::new());
     let version = lab
         .outside()
         .ask(program, ANTIGRAVITY.version, None)

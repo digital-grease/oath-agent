@@ -130,17 +130,22 @@ fn show(url: &Secret, open: bool) {
     println!("{}", url.expose_to_send());
     let _ = std::io::stdout().flush();
     if open {
-        let opened = std::process::Command::new("xdg-open")
-            .arg(url.expose_to_send())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if opened.is_err() {
-            println!("(no browser could be opened here)");
-        }
+        open_in_browser(url.expose_to_send());
     }
     let _ = std::io::stdout().flush();
+}
+
+/// Open `url` in the person's browser, or say none could be.
+pub(crate) fn open_in_browser(url: &str) {
+    let opened = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if opened.is_err() {
+        println!("(no browser could be opened here)");
+    }
 }
 
 /// `oath extension login`.

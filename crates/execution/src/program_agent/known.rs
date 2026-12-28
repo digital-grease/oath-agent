@@ -11,6 +11,7 @@ use oath_core::egress::{HostName, NetworkDestination, Port};
 use oath_core::program_agent::{ProgramAgentConfig, ProgramKind};
 
 use super::worker;
+use crate::sandbox::ExtensionMount;
 
 /// Where a known program's own file is shown inside its sandbox, read-only.
 pub const PROGRAM_DIRECTORY: &str = "/opt/oath/program";
@@ -57,6 +58,9 @@ pub struct KnownProgram {
     /// Its arguments to sign a person in where there is no browser: it prints
     /// a link, and reads the code the person is given there.
     pub sign_in: &'static [&'static str],
+    /// What the link it prints for that begins with: opened for the person, who
+    /// is shown it as well, and nothing else it prints is.
+    pub sign_in_link: &'static str,
     /// Its arguments to say whether it is signed in, by its exit.
     pub signed_in: &'static [&'static str],
     /// Its arguments to end its sign-in.
@@ -108,6 +112,7 @@ pub const ANTIGRAVITY: KnownProgram = KnownProgram {
     project_files: &["AGENTS.md", "GEMINI.md"],
     settings_file: ".gemini/antigravity-cli/settings.json",
     sign_in: &["login", "--no-browser"],
+    sign_in_link: "https://accounts.google.com/",
     signed_in: &["login", "--status"],
     sign_out: &["logout"],
     version: &["--version"],
@@ -124,6 +129,31 @@ pub const fn known(kind: ProgramKind) -> Option<&'static KnownProgram> {
         ProgramKind::Antigravity => Some(&ANTIGRAVITY),
         ProgramKind::Acp | ProgramKind::Command => None,
     }
+}
+
+/// The models a known program lists to its person, each by the name it is asked
+/// for by and the one a person reads, as its own command prints them: one a
+/// line, a tab between the two.
+#[must_use]
+pub fn models(printed: &str) -> Vec<(String, String)> {
+    let named = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    };
+    printed
+        .lines()
+        .filter_map(|line| line.trim().split_once('\t'))
+        .filter(|(name, _)| named(name))
+        .take(64)
+        .map(|(name, title)| {
+            (
+                name.to_owned(),
+                oath_core::text::reveal(title.trim()).into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// Why a program cannot be run as it is configured. Its text is for the
@@ -295,7 +325,12 @@ pub fn destinations(
             out.push(host_at(host, 443)?);
         }
     }
-    for named in &config.network {
+    let own = config
+        .sign_in
+        .iter()
+        .filter(|_| signing_in)
+        .flat_map(|way| &way.network);
+    for named in config.network.iter().chain(own) {
         let wrong = || NotRunnable::NotAHost(named.clone());
         let (host, port) = named.rsplit_once(':').ok_or_else(wrong)?;
         let destination = host_at(host, port.parse().map_err(|_| wrong())?).map_err(|_| wrong())?;
@@ -304,6 +339,175 @@ pub fn destinations(
         }
     }
     Ok(out)
+}
+
+/// A program as this host starts it, one it knows or one its person gave the
+/// command of.
+#[derive(Debug, Clone, Default)]
+pub struct Program {
+    /// Where its file is in its sandbox.
+    pub place: String,
+    /// What it is given before anything else it is asked, as its person's
+    /// command has it; nothing for one the host knows.
+    pub arguments: Vec<String>,
+    /// What shows it there.
+    pub mounts: Vec<ExtensionMount>,
+    /// What it is started with, each a constant.
+    pub environment: &'static [(&'static str, &'static str)],
+    /// Where it may connect.
+    pub destinations: Vec<NetworkDestination>,
+}
+
+impl Program {
+    /// The program `config` names, on this host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRunnable`] saying what stops it being run.
+    pub fn find(config: &ProgramAgentConfig, home: Option<&Path>) -> Result<Self, NotRunnable> {
+        let destinations = destinations(config, false)?;
+        if let Some(known) = known(config.program) {
+            return Ok(Self::known(known, &known.find(config, home)?, destinations));
+        }
+        let (program, arguments) = config
+            .command
+            .split_first()
+            .ok_or_else(|| NotRunnable::NotAProgram(PathBuf::new()))?;
+        let file = std::fs::canonicalize(program)
+            .map_err(|_| NotRunnable::NotAProgram(PathBuf::from(program)))?;
+        let mut mounts = Vec::new();
+        let shown = match &config.directory {
+            Some(directory) => {
+                let directory = std::fs::canonicalize(directory)
+                    .map_err(|_| NotRunnable::NotAProgram(PathBuf::from(directory)))?;
+                let within = file.starts_with(&directory);
+                mounts.push(ExtensionMount::package(
+                    directory.to_string_lossy().into_owned(),
+                    directory,
+                ));
+                within
+            }
+            None => false,
+        };
+        if !(shown || file.starts_with("/usr")) || !runnable(&file) {
+            return Err(NotRunnable::NotShown(file));
+        }
+        Ok(Self {
+            place: file.to_string_lossy().into_owned(),
+            arguments: arguments.to_vec(),
+            mounts,
+            environment: &[],
+            destinations,
+        })
+    }
+
+    /// `known`, its file `file`, reaching `destinations`.
+    #[must_use]
+    pub fn known(
+        known: &'static KnownProgram,
+        file: &Path,
+        destinations: Vec<NetworkDestination>,
+    ) -> Self {
+        Self {
+            place: known.place(),
+            arguments: Vec::new(),
+            mounts: vec![ExtensionMount::package(known.place(), file)],
+            environment: known.environment,
+            destinations,
+        }
+    }
+
+    /// The same, reaching what `config` needs to sign its person in as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRunnable::NotAHost`] for one that is not a host and a port.
+    pub fn signing_in(mut self, config: &ProgramAgentConfig) -> Result<Self, NotRunnable> {
+        self.destinations = destinations(config, true)?;
+        Ok(self)
+    }
+}
+
+/// How a program's person is signed in to it, and what is kept of that.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Way {
+    /// What it is given to sign them in; empty for one that is asked by its
+    /// protocol how it does.
+    pub sign_in: Vec<String>,
+    /// What it is given to say whether it is signed in, by its exit.
+    pub check: Vec<String>,
+    /// What it is given to end its sign-in with its vendor.
+    pub sign_out: Vec<String>,
+    /// The files its sign-in is, below its home; every one it left there where
+    /// none is named.
+    pub files: Vec<String>,
+    /// Whether it needs a keyring of its own.
+    pub keyring: bool,
+    /// Whether it signs them in at a terminal, as a program they would run
+    /// themselves does. One known to need none is shown in plain words.
+    pub terminal: bool,
+}
+
+impl Way {
+    /// How `known` is.
+    #[must_use]
+    pub fn known(known: &KnownProgram) -> Self {
+        let words = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect();
+        Self {
+            sign_in: words(known.sign_in),
+            check: words(known.signed_in),
+            sign_out: words(known.sign_out),
+            files: words(known.sign_in_files),
+            keyring: true,
+            terminal: false,
+        }
+    }
+
+    /// How the program `config` names is signed in; `None` for one that is not.
+    #[must_use]
+    pub fn of(config: &ProgramAgentConfig) -> Option<Self> {
+        if let Some(known) = known(config.program) {
+            return Some(Self::known(known));
+        }
+        let way = config.sign_in.clone()?;
+        Some(Self {
+            sign_in: way.command,
+            check: way.check,
+            sign_out: way.sign_out,
+            files: way.files,
+            keyring: way.keyring,
+            terminal: true,
+        })
+    }
+}
+
+/// Where a program keeps its conversations, below its home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversations {
+    /// The folder.
+    pub folder: String,
+    /// What the name of each one's file ends with, after its identity, for a
+    /// program known to keep each in one. Another keeps them in files of its
+    /// own naming, in folders of its own.
+    pub ending: Option<&'static str>,
+}
+
+impl Conversations {
+    /// Where the program `config` names keeps them; `None` where nobody says,
+    /// and none can then be taken up again.
+    #[must_use]
+    pub fn of(config: &ProgramAgentConfig) -> Option<Self> {
+        match known(config.program) {
+            Some(known) => Some(Self {
+                folder: known.conversations.0.to_owned(),
+                ending: Some(known.conversations.1),
+            }),
+            None => config.conversations.clone().map(|folder| Self {
+                folder,
+                ending: None,
+            }),
+        }
+    }
 }
 
 fn host_at(host: &str, port: u16) -> Result<NetworkDestination, NotRunnable> {
@@ -336,6 +540,10 @@ mod tests {
             credits: None,
             plan_share: None,
             own_rules: false,
+            sign_in: None,
+            env: std::collections::BTreeMap::new(),
+            conversations: None,
+            own_files: Vec::new(),
             description: None,
             data: None,
         }

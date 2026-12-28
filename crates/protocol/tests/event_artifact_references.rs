@@ -33,6 +33,10 @@ const REFERENCING: &[&str] = &[
     "memory.recalled",
     "operation.completed",
     "process.ended",
+    // What an agent program said, reported or was told, past what an event holds.
+    "program_task.person_message.sent",
+    "program_task.reported",
+    "program_task.said",
     "remote_task.ended",
     "runtime.checkpoint.created",
     "session.assistant_message.completed",

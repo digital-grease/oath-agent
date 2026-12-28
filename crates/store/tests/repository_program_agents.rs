@@ -75,6 +75,10 @@ fn config() -> ProgramAgentConfig {
         credits: None,
         plan_share: None,
         own_rules: true,
+        sign_in: None,
+        env: std::collections::BTreeMap::new(),
+        conversations: None,
+        own_files: Vec::new(),
         description: None,
         data: None,
     }

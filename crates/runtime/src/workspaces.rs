@@ -86,6 +86,24 @@ pub fn recover_workspaces(
         &db, &writer, &artifacts, &clock, state_dir, required,
     )
     .map_err(oath_execution::isolation::WorkspaceError::from)?;
+    // A view made for a child's or an agent program's task whose admission its
+    // host did not live to commit: a copy of the project nobody was given.
+    for view in oath_store::repository::workspace::list_unadmitted_views(&db.reader()?)? {
+        let by = oath_execution::isolation::Attribution {
+            principal_id: oath_core::principal::LOCAL_USER,
+            session_id: None,
+            task_id: None,
+            agent_id: None,
+        };
+        if let Err(error) = service.discard_caused(
+            view.id,
+            "its host stopped before the task it was made for was admitted",
+            &by,
+            cause.id()?,
+        ) {
+            tracing::warn!(%error, view = %view.id, "a view nobody was given could not be removed");
+        }
+    }
     let report = service.recover(cause)?;
     if report != RecoveryReport::default() {
         tracing::info!(

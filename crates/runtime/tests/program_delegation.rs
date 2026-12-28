@@ -19,23 +19,22 @@ use oath_core::capability::{ApprovalRequest, ApprovalResolution};
 use oath_core::event::{ContentRef, DomainEvent, EventEnvelope};
 use oath_core::ids::SessionId;
 use oath_core::principal::LOCAL_USER;
-use oath_core::program_agent::{ProgramKind, ProgramPauseReason, ProgramTask, ProgramTaskEnding};
+use oath_core::program_agent::{
+    ProgramAgentConfig, ProgramPauseReason, ProgramTask, ProgramTaskEnding,
+};
 use oath_core::session::LoopOutcome;
 use oath_core::time::{Clock, FixedClock, Timestamp};
 use oath_core::workspace::{ChangeSetStatus, WorkspaceChangeSet};
-use oath_execution::account::{SignInStore, SignInTokens as _, StateDirectory, TokenPlace};
+use oath_execution::account::{SignInStore, StateDirectory, TokenPlace};
 use oath_execution::credential::Secret;
 use oath_execution::egress::EgressHost;
-use oath_execution::program_agent::known::ANTIGRAVITY;
-use oath_execution::program_agent::sign_in::{
-    Installed, Outside, PROGRAM_SIGN_INS, Person, ProgramSignInRecord,
-};
+use oath_execution::program_agent::sign_in::{InLines, PROGRAM_SIGN_INS, Person};
 use oath_execution::program_agent::tools_link::ToolsLink;
-use oath_execution::sandbox::SandboxBackend;
 use oath_execution::sandbox::landlock::{Landlock, probe};
 use oath_execution::{ApprovalDesk, BubblewrapBackend};
 use oath_extensions::ExtensionDirectories;
 use oath_runtime::config::ProgramAgentsConfig;
+use oath_runtime::program_access::ProgramAccess;
 use oath_runtime::program_worker::ProgramTiming;
 use oath_runtime::session::GoingOn;
 use oath_runtime::{
@@ -84,7 +83,7 @@ fn window(models: &str, left: f64, until: Option<&str>) -> Value {
                         "remaining_fraction": left, "reset_time": until}]})
 }
 
-struct Lab {
+pub(crate) struct Lab {
     dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
@@ -92,6 +91,8 @@ struct Lab {
     clock: Arc<FixedClock>,
     keyring: Arc<MemoryKeyring>,
     timing: ProgramTiming,
+    /// Whether its hosts run Python.
+    python: bool,
 }
 
 /// A person who types the one code asked for.
@@ -108,11 +109,12 @@ impl Person for Typing {
 impl Lab {
     /// A host's folders, with the stand-in configured and its person signed in
     /// to it.
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         Self::configured(CONFIGURED).await
     }
 
-    async fn configured(configuration: &str) -> Self {
+    /// A host's folders, and no program configured.
+    pub(crate) fn with_nothing() -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         let at = |path: &str| dir.path().join(path);
         for folder in [
@@ -125,14 +127,6 @@ impl Lab {
             std::fs::create_dir_all(at(folder)).unwrap();
         }
         std::fs::write(at("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();
-        std::fs::write(
-            at("config/integrations/antigravity.toml"),
-            format!(
-                "{configuration}executable = \"{}\"\n",
-                at("bin/agy").display()
-            ),
-        )
-        .unwrap();
         let db = Arc::new(Database::open(DatabaseConfig::new(at("state.db"))).unwrap());
         let clock = Arc::new(FixedClock::new(Timestamp::UNIX_EPOCH, 1_000_000));
         let writer = Arc::new(EventWriter::new(Arc::clone(&db), clock.clone(), 1024));
@@ -145,6 +139,7 @@ impl Lab {
             artifacts,
             clock,
             keyring: Arc::default(),
+            python: false,
             timing: ProgramTiming {
                 wrap_up: Duration::from_secs(3),
                 grace: Duration::from_secs(3),
@@ -155,16 +150,29 @@ impl Lab {
             dir,
         };
         lab.executable("bin/oath-tools", LINK);
+        lab
+    }
+
+    pub(crate) async fn configured(configuration: &str) -> Self {
+        let lab = Self::with_nothing();
+        std::fs::write(
+            lab.at("config/integrations/antigravity.toml"),
+            format!(
+                "{configuration}executable = \"{}\"\n",
+                lab.at("bin/agy").display()
+            ),
+        )
+        .unwrap();
         lab.plan(&[window("Gemini Neon", 0.9, None)]);
         lab.sign_in().await;
         lab
     }
 
-    fn at(&self, path: &str) -> PathBuf {
+    pub(crate) fn at(&self, path: &str) -> PathBuf {
         self.dir.path().join(path)
     }
 
-    fn executable(&self, path: &str, content: &str) {
+    pub(crate) fn executable(&self, path: &str, content: &str) {
         use std::os::unix::fs::PermissionsExt as _;
         let new = self.at(&format!("{path}.new"));
         std::fs::write(&new, content).unwrap();
@@ -173,14 +181,14 @@ impl Lab {
     }
 
     /// Have the stand-in say its plan is `groups` from its next start on.
-    fn plan(&self, groups: &[Value]) {
+    pub(crate) fn plan(&self, groups: &[Value]) {
         self.executable(
             "bin/agy",
             &AGENT.replace("@@PLAN@@", &json!(groups).to_string()),
         );
     }
 
-    fn sign_ins(&self) -> SignInStore {
+    pub(crate) fn sign_ins(&self) -> SignInStore {
         SignInStore::new(
             StateDirectory::at(self.at("state")),
             self.keyring.clone(),
@@ -188,47 +196,65 @@ impl Lab {
         )
     }
 
+    /// What a host here runs programs with.
+    pub(crate) fn programs(&self) -> ProgramAgentsConfig {
+        ProgramAgentsConfig {
+            sign_ins: self.sign_ins(),
+            tools: ToolsLink::new(self.at("bin/oath-tools"), Vec::new()),
+            home: Some(self.at("person")),
+            runtime: self.at("run"),
+            timing: self.timing,
+        }
+    }
+
+    /// The person's own dealings with the programs here.
+    pub(crate) fn access(&self) -> ProgramAccess {
+        ProgramAccess::over(
+            self.programs(),
+            Arc::new(BubblewrapBackend::locate()),
+            Landlock::new(probe(), None),
+            EgressHost::new(self.at("egress-of-sign-in"), test_forwarder()),
+            Arc::new(oath_core::time::SystemClock),
+        )
+    }
+
+    /// The one program configured, by its name.
+    pub(crate) fn configuration(&self) -> (String, ProgramAgentConfig) {
+        let file = std::fs::read_dir(self.at("config/integrations"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .next()
+            .unwrap();
+        let read = oath_extensions::integration::read(&std::fs::read_to_string(&file).unwrap());
+        let oath_extensions::integration::Configured::Program(config) = read.unwrap().config else {
+            panic!("no program's");
+        };
+        (
+            file.file_stem().unwrap().to_str().unwrap().to_owned(),
+            config,
+        )
+    }
+
     /// Sign the person in through the program itself, as `oath agents sign-in`
     /// does.
-    async fn sign_in(&self) {
-        let backend: Arc<dyn SandboxBackend> = Arc::new(BubblewrapBackend::locate());
-        let egress = EgressHost::new(self.at("egress-of-sign-in"), test_forwarder());
-        let clock: Arc<dyn Clock> = Arc::new(oath_core::time::SystemClock);
-        let run = self.at("run");
-        let signed_in = Outside {
-            backend: &backend,
-            landlock: &Landlock::new(probe(), None),
-            egress: &egress,
-            clock: &clock,
-            runtime: Some(&run),
-        }
-        .sign_in(
-            Installed {
-                known: &ANTIGRAVITY,
-                file: &self.at("bin/agy"),
-                destinations: &[],
-            },
-            &mut Typing,
-        )
-        .await
-        .unwrap();
-        self.sign_ins()
-            .save(
-                &ProgramSignInRecord {
-                    schema_version: 1,
-                    name: "antigravity".into(),
-                    program: ProgramKind::Antigravity,
-                    program_version: Some("9.9.9".into()),
-                    signed_in_at: "2026-12-28T00:00:00Z".into(),
-                    tokens: Some(TokenPlace::File),
-                },
-                &signed_in.to_secret(),
+    pub(crate) async fn sign_in(&self) {
+        let (name, config) = self.configuration();
+        let mut typing = Typing;
+        let signed_in = self
+            .access()
+            .sign_in(
+                &name,
+                &config,
+                TokenPlace::File,
+                &mut InLines::of(&mut typing),
             )
+            .await
             .unwrap();
+        assert_eq!(signed_in.record.tokens, Some(TokenPlace::File));
     }
 
     /// A host whose agent's model is `model`, with the program enabled.
-    fn host(&self, model: &Server) -> InProcessSessionRuntime {
+    pub(crate) fn host(&self, model: &Server) -> InProcessSessionRuntime {
         std::fs::write(
             self.at("config/models.toml"),
             format!(
@@ -253,19 +279,20 @@ impl Lab {
             })
             .with_egress_forwarder(test_forwarder())
             .with_egress_root(self.at("egress"))
-            .with_program_agents(ProgramAgentsConfig {
-                sign_ins: self.sign_ins(),
-                tools: ToolsLink::new(self.at("bin/oath-tools"), Vec::new()),
-                home: Some(self.at("person")),
-                runtime: self.at("run"),
-                timing: self.timing,
-            });
-        let host = InProcessSessionRuntime::new(
+            .with_egress_authority(self.at("state"))
+            .with_program_agents(self.programs());
+        let config = if self.python {
+            config.with_python(crate::sdk_host::python_data())
+        } else {
+            config
+        };
+        let host = InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
             Arc::clone(&self.artifacts),
             self.clock.clone(),
             config,
+            Arc::new(crate::extension_network::Fixed),
         )
         .unwrap();
         assert!(
@@ -283,32 +310,32 @@ impl Lab {
         host
     }
 
-    fn events(&self, session: SessionId) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self, session: SessionId) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::for_session(session))
             .unwrap()
     }
 
-    fn tasks(&self, session: SessionId) -> Vec<ProgramTask> {
+    pub(crate) fn tasks(&self, session: SessionId) -> Vec<ProgramTask> {
         program_task::for_session(&self.db.reader().unwrap(), session).unwrap()
     }
 
-    fn result(&self, task: &ProgramTask) -> AgentResult {
+    pub(crate) fn result(&self, task: &ProgramTask) -> AgentResult {
         agent::result_for_program_task(&self.db.reader().unwrap(), task.id)
             .unwrap()
             .expect("its result")
     }
 
-    fn thread(&self, task: &ProgramTask) -> Vec<AgentMessage> {
+    pub(crate) fn thread(&self, task: &ProgramTask) -> Vec<AgentMessage> {
         agent_message::with_program_task(&self.db.reader().unwrap(), task.id).unwrap()
     }
 
-    fn changes(&self, task: &ProgramTask) -> Vec<WorkspaceChangeSet> {
+    pub(crate) fn changes(&self, task: &ProgramTask) -> Vec<WorkspaceChangeSet> {
         changeset::list_for_source(&self.db.reader().unwrap(), task.workspace_id.unwrap()).unwrap()
     }
 
     /// What every call of `tool` returned, or why it failed, in order.
-    fn observed(&self, session: SessionId, tool: &str) -> Vec<(bool, String)> {
+    pub(crate) fn observed(&self, session: SessionId, tool: &str) -> Vec<(bool, String)> {
         let events = self.events(session);
         events
             .iter()
@@ -330,7 +357,7 @@ impl Lab {
             .collect()
     }
 
-    fn words(&self, content: &ContentRef) -> String {
+    pub(crate) fn words(&self, content: &ContentRef) -> String {
         match content {
             ContentRef::Inline { text, .. } => text.clone(),
             ContentRef::Artifact { artifact_id, .. } => {
@@ -340,7 +367,7 @@ impl Lab {
     }
 
     /// Everything the program said as it worked.
-    fn said(&self, session: SessionId) -> Vec<String> {
+    pub(crate) fn said(&self, session: SessionId) -> Vec<String> {
         self.events(session)
             .iter()
             .filter_map(|e| match &e.payload {
@@ -350,17 +377,17 @@ impl Lab {
             .collect()
     }
 
-    fn has(&self, session: SessionId, found: impl Fn(&DomainEvent) -> bool) -> bool {
+    pub(crate) fn has(&self, session: SessionId, found: impl Fn(&DomainEvent) -> bool) -> bool {
         self.events(session).iter().any(|e| found(&e.payload))
     }
 
     /// Wait, on a thread that may, until any session's ledger has what `found`
     /// finds.
-    fn wait_for(&self, what: &str, found: impl Fn(&DomainEvent) -> bool) {
+    pub(crate) fn wait_for(&self, what: &str, found: impl Fn(&DomainEvent) -> bool) {
         tokio::task::block_in_place(|| self.blocked_for(what, found));
     }
 
-    fn blocked_for(&self, what: &str, found: impl Fn(&DomainEvent) -> bool) {
+    pub(crate) fn blocked_for(&self, what: &str, found: impl Fn(&DomainEvent) -> bool) {
         let began = std::time::Instant::now();
         let events = oath_store::SqliteEventStore::from_writer(&self.writer);
         while !events
@@ -383,11 +410,11 @@ impl Lab {
         }
     }
 
-    fn pending(&self) -> Vec<ApprovalRequest> {
+    pub(crate) fn pending(&self) -> Vec<ApprovalRequest> {
         approval::list_pending(&self.db.reader().unwrap()).unwrap()
     }
 
-    fn answer(&self, request: &ApprovalRequest, resolution: ApprovalResolution) {
+    pub(crate) fn answer(&self, request: &ApprovalRequest, resolution: ApprovalResolution) {
         ApprovalDesk::new(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -399,7 +426,7 @@ impl Lab {
 
     /// Say `words` to the session, its person letting the program be given
     /// tasks, until its turn ends.
-    async fn say(
+    pub(crate) async fn say(
         &self,
         host: &InProcessSessionRuntime,
         session: SessionId,
@@ -426,9 +453,26 @@ impl Lab {
         outcome
     }
 
+    /// Everything in the files below the folder `path`.
+    pub(crate) fn left(&self, path: &str) -> String {
+        let mut left = vec![self.at(path)];
+        let mut out = String::new();
+        while let Some(at) = left.pop() {
+            for entry in std::fs::read_dir(at).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    left.push(path);
+                } else {
+                    out.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+                }
+            }
+        }
+        out
+    }
+
     /// What the conversation of the task `first` holds, as the stand-in keeps
     /// it.
-    fn conversation(&self, first: &ProgramTask) -> Value {
+    pub(crate) fn conversation(&self, first: &ProgramTask) -> Value {
         let folder = self.at(&format!("state/program-tasks/{}/talk", first.id));
         let mut left = vec![folder];
         while let Some(at) = left.pop() {
@@ -449,7 +493,7 @@ impl Lab {
 const PATIENCE: Duration = Duration::from_secs(120);
 
 /// A model's answer that calls `tool`.
-fn call(tool: &str, arguments: Value) -> Value {
+pub(crate) fn call(tool: &str, arguments: Value) -> Value {
     whole(
         json!({"role": "assistant", "content": null, "tool_calls": [
             {"id": "c1", "type": "function",
@@ -467,7 +511,7 @@ fn delegate(role: &str, objective: &[&str]) -> Value {
 }
 
 /// The last identity of a program's task a request shows the model.
-fn task_in(body: &Value) -> String {
+pub(crate) fn task_in(body: &Value) -> String {
     const PREFIX: &str = "program_task_";
     let said = body["messages"].to_string();
     said.rmatch_indices(PREFIX)
@@ -478,9 +522,9 @@ fn task_in(body: &Value) -> String {
 }
 
 /// A model that answers its calls in turn by what each is shown.
-type Script = Vec<Box<dyn Fn(&Value) -> Value + Send + Sync>>;
+pub(crate) type Script = Vec<Box<dyn Fn(&Value) -> Value + Send + Sync>>;
 
-async fn model(script: Script) -> Server {
+pub(crate) async fn model(script: Script) -> Server {
     let missing = Arc::new(Mutex::new(0));
     serve(move |n, body| {
         Reply::Whole(script.get(n).map_or_else(
@@ -494,7 +538,7 @@ async fn model(script: Script) -> Server {
     .await
 }
 
-fn fixed(answer: Value) -> Box<dyn Fn(&Value) -> Value + Send + Sync> {
+pub(crate) fn fixed(answer: Value) -> Box<dyn Fn(&Value) -> Value + Send + Sync> {
     Box::new(move |_| answer.clone())
 }
 
@@ -1557,4 +1601,192 @@ async fn an_archived_session_keeps_its_programs_changes_and_not_their_conversati
     .unwrap();
     assert!(view.status.is_terminal(), "{view:?}");
     host.shutdown().await;
+}
+
+// One that ended by itself part way is taken up again once, and what it said
+// before is not taken for its result where it says nothing after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_fell_and_said_no_more_gave_no_result() {
+    let lab = Lab::new().await;
+    let model = model(vec![
+        fixed(delegate(
+            "implementer",
+            &["DO write src/a.rs a", "DO say all but done", "DO die"],
+        )),
+        fixed(call("agents.join", json!({}))),
+        fixed(said("it gave nothing")),
+    ])
+    .await;
+    let host = lab.host(&model);
+    let session = host.create_session("a").await.unwrap();
+    lab.say(&host, session, "write it").await;
+    let task = &lab.tasks(session)[0];
+    assert_eq!(
+        (task.ending, task.runs),
+        (Some(ProgramTaskEnding::Failed), 2)
+    );
+    let result = lab.result(task);
+    assert!(result.summary.contains("gave no result"), "{result:?}");
+    assert_eq!(lab.changes(task).len(), 1, "what it changed is kept");
+    host.shutdown().await;
+}
+
+// Code gives a program a task by the tool's own path, and reads its result as
+// that tool's caller does.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_gives_a_program_a_task_and_joins_it() {
+    let mut lab = Lab::new().await;
+    lab.python = true;
+    let code = "from oath import agents\n\
+                task = await agents.delegate_program(\
+                'DO read src/lib.rs\\nDO report It adds.', 'antigravity', 'explorer')\n\
+                print('r=' + (await task.join()).summary)";
+    let model = model(vec![
+        fixed(call("python.execute", json!({ "code": code }))),
+        fixed(said("done")),
+    ])
+    .await;
+    let host = lab.host(&model);
+    let session = host.create_session("a").await.unwrap();
+    let outcome = lab.say(&host, session, "ask it").await;
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    let ran = lab.observed(session, "python.execute");
+    assert!(
+        ran.iter().any(|(_, said)| said.contains("r=It adds.")),
+        "{ran:?}"
+    );
+    assert_eq!(
+        lab.tasks(session)[0].ending,
+        Some(ProgramTaskEnding::Finished)
+    );
+    host.shutdown().await;
+}
+
+// A paused task whose files here are gone, as after a restore onto another
+// machine, is ended where it is taken up, saying so, and never begun afresh in
+// an empty folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_whose_files_are_gone_ends_saying_so() {
+    let lab = Arc::new(Lab::new().await);
+    let (host, session) = begun(&lab, &["DO write src/a.rs one", "DO step one", "DO wait"]).await;
+    let (stop, turn) = going(&host, session);
+    until("one", || {
+        lab.has(session, |e| matches!(e, DomainEvent::ProgramStepEnded(_)))
+    })
+    .await;
+    stop.interrupt();
+    let _ = tokio::time::timeout(PATIENCE, turn).await.unwrap();
+    host.shutdown().await;
+    drop(host);
+    std::fs::remove_dir_all(lab.at("state/program-tasks")).unwrap();
+    std::fs::remove_dir_all(lab.at("state/workspaces")).unwrap();
+
+    let next = lab.host(&model(vec![fixed(said("it is gone"))]).await);
+    let outcome = tokio::time::timeout(PATIENCE, next.resume(session, Cancellation::new()))
+        .await
+        .expect("it ends")
+        .unwrap();
+    assert_eq!(outcome.assistant_message.as_deref(), Some("it is gone"));
+    let task = &lab.tasks(session)[0];
+    assert!(
+        task.ended_at.is_some() && task.ending != Some(ProgramTaskEnding::Finished),
+        "{task:?}"
+    );
+    assert!(
+        lab.result(task).summary.contains("no longer"),
+        "{:?}",
+        lab.result(task)
+    );
+    next.shutdown().await;
+}
+
+// Deleting a session ends the program its person had set to work again in it,
+// and leaves nothing of its conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_session_ends_its_program_first() {
+    let mut lab = Lab::new().await;
+    lab.timing.counted = 60;
+    let model = model(vec![
+        fixed(call(
+            "agents.delegate_program",
+            json!({"program": "antigravity", "role": "implementer", "objective": "DO sleep 600",
+                   "budget": {"max_wall_time_ms": 60_000}}),
+        )),
+        fixed(call("agents.join", json!({}))),
+        fixed(said("it ran out of time")),
+    ])
+    .await;
+    let host = lab.host(&model);
+    let session = host.create_session("a").await.unwrap();
+    lab.say(&host, session, "ask it").await;
+    let task = lab.tasks(session)[0].clone();
+    assert_eq!(
+        task.pause.map(|p| p.reason),
+        Some(ProgramPauseReason::OutOfTime)
+    );
+    host.go_on_with_program_as(
+        LOCAL_USER,
+        task.id,
+        &GoingOn {
+            more_time_ms: Some(1_200_000),
+            say: Some("DO run sleep 600".into()),
+            ..GoingOn::default()
+        },
+    )
+    .await
+    .unwrap();
+    until("its command runs", || {
+        lab.has(session, |e| {
+            matches!(e, DomainEvent::ProcessStarted(p) if p.command.args.contains(&"600".into()))
+        })
+    })
+    .await;
+    let kept = lab.at(&format!("state/program-tasks/{}", task.id));
+    assert!(kept.exists());
+    host.delete_session(LOCAL_USER, session, true, &Cancellation::new())
+        .await
+        .unwrap();
+    assert!(!kept.exists());
+    assert!(lab.tasks(session).is_empty());
+    host.shutdown().await;
+}
+
+// An ended task is gone on with only for as long as its program's file says:
+// its conversation and its files go then, and what it changed does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_task_is_kept_for_as_long_as_its_programs_file_says() {
+    let lab = Lab::configured(&format!("{CONFIGURED}keep_days = 2\n")).await;
+    let model = model(vec![
+        fixed(delegate(
+            "implementer",
+            &["DO write src/a.rs a", "DO report A."],
+        )),
+        fixed(call("agents.join", json!({}))),
+        fixed(said("done")),
+    ])
+    .await;
+    let host = lab.host(&model);
+    let session = host.create_session("a").await.unwrap();
+    lab.say(&host, session, "write it").await;
+    host.shutdown().await;
+    drop(host);
+    let task = lab.tasks(session)[0].clone();
+    let kept = lab.at(&format!("state/program-tasks/{}", task.id));
+    for (days, still) in [(1, true), (1, false)] {
+        lab.clock.advance(Duration::from_secs(days * 24 * 60 * 60));
+        let next = lab.host(&crate::program_delegation::model(Vec::new()).await);
+        oath_runtime::recovery::HostRecovery::begin(
+            oath_runtime::recovery::HostKind::Daemon,
+            Arc::clone(&lab.db),
+            Arc::clone(&lab.writer),
+            Arc::clone(&lab.artifacts),
+            lab.clock.clone(),
+        )
+        .unwrap()
+        .finish(&next)
+        .unwrap();
+        assert_eq!(kept.exists(), still);
+        next.shutdown().await;
+    }
+    assert_eq!(lab.changes(&task).len(), 1);
 }

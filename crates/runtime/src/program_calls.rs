@@ -258,7 +258,7 @@ const START: &str = "start";
 const READ_OUTPUT: &str = "read_output";
 const WRITE_INPUT: &str = "write_input";
 const SIGNAL: &str = "signal";
-const STOP: &str = "stop";
+pub(crate) const STOP: &str = "stop";
 const REPORT: &str = "report";
 const ASK_TO_SEARCH: &str = "ask_to_search";
 const TELL: &str = "tell";
@@ -913,6 +913,71 @@ enum Asked {
 }
 
 impl ProgramCalls {
+    /// Whether it may have commands run.
+    pub(crate) fn runs(&self) -> bool {
+        self.0.parts.runs()
+    }
+
+    /// Make the call `name` for the program, with nobody waiting to give it up,
+    /// and return its result as a value.
+    pub(crate) async fn made(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        let Asked::Tool(call) = self.called(name, arguments)? else {
+            return Err(format!("`{name}` is no command's"));
+        };
+        let (_going, stop) = watch::channel(false);
+        let outcome = self.0.carry_out(&call, stop, None).await.map_err(|error| {
+            tracing::warn!(%error, tool = name, "a program's call could not be carried out");
+            "this host could not carry it out: its record could not be kept".to_owned()
+        })?;
+        if outcome.status == OperationStatus::Completed {
+            Ok(outcome.value.unwrap_or_default())
+        } else {
+            Err(outcome.error.unwrap_or(outcome.observation))
+        }
+    }
+
+    /// Start `command`, asked for as a terminal's, and return its process: one
+    /// of the program's commands as `start` starts one.
+    pub(crate) async fn starts(
+        &self,
+        command: oath_extensions::acp::TerminalCommand,
+    ) -> Result<oath_core::ids::ProcessId, String> {
+        let mut arguments = if command.args.is_empty() && command.env.is_empty() {
+            // One that gives its command whole may mean a shell's line.
+            json!({ "command": command.program })
+        } else {
+            let mut argv = Vec::new();
+            if !command.env.is_empty() {
+                argv.push("/usr/bin/env".to_owned());
+                argv.extend(
+                    command
+                        .env
+                        .iter()
+                        .map(|(name, value)| format!("{name}={value}")),
+                );
+            }
+            if command.args.is_empty() {
+                argv.extend(
+                    plain_words(&command.program)
+                        .unwrap_or_else(|| vec!["/bin/bash".into(), "-c".into(), command.program]),
+                );
+            } else {
+                argv.push(command.program);
+                argv.extend(command.args);
+            }
+            json!({ "argv": argv })
+        };
+        if let Some(folder) = command.folder {
+            arguments["folder"] = folder.into();
+        }
+        self.made(START, arguments)
+            .await?
+            .get("process_id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(|| "this host did not say what it started".to_owned())
+    }
+
     /// The call of this host's own that the program's call `name` is.
     fn called(&self, name: &str, arguments: Value) -> Result<Asked, String> {
         fn parsed<T: serde::de::DeserializeOwned>(arguments: Value) -> Result<T, String> {

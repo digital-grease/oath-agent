@@ -45,7 +45,7 @@ use oath_execution::background::ChannelControl;
 use oath_execution::program_agent::kept::{KeptConversation, MadeFolder, NotKept};
 use oath_execution::program_agent::known::{self, KnownProgram};
 use oath_execution::program_agent::plan::{Plan, Used};
-use oath_execution::program_agent::sign_in::{Installed, ProgramSignIn, ProgramSignInRecord};
+use oath_execution::program_agent::sign_in::{ProgramSignIn, ProgramSignInRecord};
 use oath_execution::program_agent::task::{PreparedRun, ProgramRun};
 use oath_execution::program_agent::tools_link::{SocketFolder, ToolsBinding};
 use oath_execution::program_agent::{answer, worker as agent_file};
@@ -54,15 +54,15 @@ use oath_execution::secret_paths::SecretRules;
 use oath_execution::supervisor::{Elevated, Launch};
 use oath_execution::{CapabilityContext, CapabilityError, ProcessSupervisor, WorkspaceAccess};
 use oath_extensions::acp::{
-    AcpClient, AcpError, Block, Opened, PermissionAsked, Question, Setting, Step, Stopped,
-    ToolServer, TurnUsage, Update, Worker as AcpWorker,
+    AcpClient, AcpError, Block, ClientOffers, Opened, PermissionAsked, Question, Setting, Step,
+    Stopped, TerminalAnswer, TerminalAsked, ToolServer, TurnUsage, Update, Worker as AcpWorker,
 };
 use oath_extensions::mcp::server::serve;
 
 use crate::config::ProgramAgentsConfig;
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::program_calls::{AWait, Heard, ProgramCalls, Reported, Telling};
-use crate::program_tasks::{Ending, Programs, Unsaid, cut_bytes, screened};
+use crate::program_tasks::{Credentials, Ending, Programs, Unsaid, cut_bytes, screened};
 
 /// How long things are waited for as a program works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,15 +381,50 @@ impl Heard for Ear {
 /// What the worker answers the program's protocol with.
 struct Side {
     to: mpsc::UnboundedSender<FromProgram>,
+    may: May,
+    /// The terminals it was offered, where it was.
+    terminals: Option<crate::program_terminal::Terminals>,
+}
+
+/// What a program's steps are judged by.
+#[derive(Debug, Clone, Default)]
+struct May {
     /// Whether its task changes files.
     writes: bool,
+    /// For a program its person gives the command of, whether it may run
+    /// commands. One this host knows runs none itself.
+    own: Option<bool>,
+    /// Where its sign-in is in its sandbox, which no step of its touches.
+    sign_in: Vec<String>,
+}
+
+impl May {
+    fn of(config: &ProgramAgentConfig, writes: bool) -> Self {
+        let home = oath_execution::sandbox::HOME_TARGET;
+        let files = known::Way::of(config).map_or_else(Vec::new, |way| way.files);
+        Self {
+            writes,
+            own: known::known(config.program)
+                .is_none()
+                .then_some(config.commands),
+            sign_in: std::iter::once(oath_execution::program_agent::start::TARGET.to_owned())
+                .chain(files.into_iter().map(|file| format!("{home}/{file}")))
+                .collect(),
+        }
+    }
 }
 
 /// Whether a program may take a step it asks permission for: reading its view,
 /// and changing it where its task does. What its sandbox shows is what bounds
-/// either; everything else it could ask for is this host's to do for it, and
-/// is refused.
-fn may(asked: &PermissionAsked, writes: bool) -> bool {
+/// either; everything else a program this host knows could ask for is the
+/// host's to do for it, and is refused.
+///
+/// One its person gives the command of has tools this host knows nothing of,
+/// this host's own among those it asks about, which are authorized as they are
+/// called: so it may take any step but one that runs a command where its person
+/// lets it run none, changes a file where its task changes none or outside its
+/// view, or touches its sign-in.
+fn may(asked: &PermissionAsked, may: &May) -> bool {
     let in_view = |path: &String| {
         let below = path
             .strip_prefix(oath_execution::sandbox::WORKSPACE_TARGET)
@@ -411,6 +446,23 @@ fn may(asked: &PermissionAsked, writes: bool) -> bool {
         .map(str::to_owned)
         .collect();
     let paths: Vec<&String> = asked.paths.iter().chain(&named).collect();
+    let writes = may.writes;
+    if let Some(commands) = may.own {
+        let of_the_sign_in = |path: &&String| {
+            may.sign_in.iter().any(|kept| {
+                path.strip_prefix(kept.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
+        return !paths.iter().any(of_the_sign_in)
+            && match asked.step.kind {
+                Some(ProgramStepKind::Execute) => commands,
+                Some(ProgramStepKind::Edit | ProgramStepKind::Delete | ProgramStepKind::Move) => {
+                    writes && paths.iter().all(|path| in_view(path))
+                }
+                _ => true,
+            };
+    }
     let allowed = match asked.step.kind {
         Some(ProgramStepKind::Read | ProgramStepKind::Search) => true,
         Some(ProgramStepKind::Edit | ProgramStepKind::Delete | ProgramStepKind::Move) => writes,
@@ -432,11 +484,22 @@ impl AcpWorker for Side {
     }
 
     async fn permits(&self, asked: PermissionAsked) -> bool {
-        let permitted = may(&asked, self.writes);
+        let permitted = may(&asked, &self.may);
         if !permitted {
             let _ = self.to.send(FromProgram::Refused);
         }
         permitted
+    }
+
+    fn has_terminals(&self) -> bool {
+        self.terminals.is_some()
+    }
+
+    async fn terminal(&self, asked: TerminalAsked) -> Result<TerminalAnswer, String> {
+        match &self.terminals {
+            Some(terminals) => terminals.answer(asked).await,
+            None => Err("this client offers no terminal".to_owned()),
+        }
     }
 }
 
@@ -466,6 +529,8 @@ pub(crate) struct Worker {
     pub(crate) supervisor: Arc<ProcessSupervisor>,
     pub(crate) host: ProgramAgentsConfig,
     pub(crate) config: ProgramAgentConfig,
+    /// Where the credentials its configuration names are read.
+    pub(crate) process_secrets: Arc<dyn oath_execution::process_secrets::ProcessSecrets>,
     /// Its configured name.
     pub(crate) name: String,
     pub(crate) calls: ProgramCalls,
@@ -509,6 +574,9 @@ struct SoFar {
     made: Vec<(String, oath_core::ids::ArtifactId)>,
     /// Whether it was taken up again after ending by itself.
     fell: bool,
+    /// Whether it has said nothing since, so that what it said before is not
+    /// taken for its result.
+    silent_since: bool,
 }
 
 /// What is to become of a task once a run is over.
@@ -653,7 +721,9 @@ impl Worker {
                 let current = self.programs.task(self.given.id)?;
                 // One with no conversation to take up is over: its work is
                 // kept as a change set, and nothing goes on from it.
-                if current.conversation_id.is_none() {
+                if current.conversation_id.is_none()
+                    || known::Conversations::of(&self.config).is_none()
+                {
                     return self
                         .programs
                         .end(
@@ -802,7 +872,7 @@ impl Worker {
 
     /// The person's sign-in to the program, where it has one of its own.
     fn sign_in(&self) -> Result<Option<ProgramSignIn>, String> {
-        if known::known(self.config.program).is_none() {
+        if known::Way::of(&self.config).is_none() {
             return Ok(None);
         }
         let signed_out = || {
@@ -825,6 +895,19 @@ impl Worker {
                 oath_execution::account::StoreError::SignedOut(_) => signed_out(),
                 other => format!("{}'s sign-in could not be read: {other}", self.name),
             })
+    }
+
+    /// The credentials its configuration names for it, each a stand-in made for
+    /// the process `process_id` alone, which holds the use of them from here to
+    /// its end.
+    fn credentials(&self, process_id: ProcessId) -> Result<Credentials, String> {
+        self.programs.credentials(
+            &self.given,
+            &self.name,
+            process_id,
+            &self.config.env,
+            self.process_secrets.as_ref(),
+        )
     }
 
     /// What its sandbox is started with, and the server of its tools.
@@ -876,8 +959,15 @@ impl Worker {
         process_id: ProcessId,
         timeout: Duration,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        credentials: Credentials,
         mark: &'a mut StartMark,
     ) -> Launch<'a> {
+        let mut destinations = prepared.destinations.clone();
+        for destination in credentials.destinations {
+            if !destinations.contains(&destination) {
+                destinations.push(destination);
+            }
+        }
         Launch {
             context: &self.context,
             access: if self.given.writes() {
@@ -896,7 +986,9 @@ impl Worker {
             protection: self.protection.clone(),
             elevated: Elevated {
                 process_id: Some(process_id),
-                destinations: prepared.destinations.clone(),
+                destinations,
+                secrets: credentials.secrets,
+                stand_ins: credentials.stand_ins,
                 tools: prepared.tools.clone(),
                 ..Elevated::none()
             },
@@ -932,11 +1024,7 @@ impl Worker {
             let answered = supervisor
                 .outside(Some(&runtime))?
                 .ask(
-                    Installed {
-                        known,
-                        file: &file,
-                        destinations: &destinations,
-                    },
+                    &known::Program::known(known, &file, destinations),
                     known.usage,
                     Some(&sign_in),
                 )
@@ -1053,7 +1141,11 @@ impl Worker {
                 .join("\n\n"),
             First::GoOn(words) => words.clone(),
         };
-        let (prepared, folder, server) = match self.prepare(None, None, None, &task).await {
+        let prepared = match self.sign_in() {
+            Ok(sign_in) => self.prepare(sign_in.as_ref(), None, None, &task).await,
+            Err(why) => Err(why),
+        };
+        let (prepared, folder, server) = match prepared {
             Ok(prepared) => prepared,
             Err(why) => {
                 return Outcome::Ended(Ending::plain(ProgramTaskEnding::NotStarted, why));
@@ -1072,11 +1164,19 @@ impl Worker {
             failure: None,
         };
         let began = Instant::now();
+        let credentials = match self.credentials(process_id) {
+            Ok(credentials) => credentials,
+            Err(why) => {
+                server.finish().await;
+                return Outcome::Ended(Ending::plain(ProgramTaskEnding::NotStarted, why));
+            }
+        };
         let running = self.supervisor.run(self.launch(
             &prepared,
             process_id,
             wall.saturating_sub(so_far.worked),
             Some(stopped),
+            credentials,
             &mut mark,
         ));
         let mut running = Box::pin(running);
@@ -1161,7 +1261,7 @@ impl Worker {
                 return Next::Done(self.plan_spent(until));
             }
         }
-        let kept = match self.kept(known) {
+        let kept = match self.kept() {
             Ok(kept) => kept,
             Err(why) => return Next::Done(self.not_begun(why)),
         };
@@ -1240,15 +1340,19 @@ impl Worker {
 
     /// Where its conversation is kept, held to what it should be where it is
     /// taken up.
-    fn kept(&self, known: Option<&KnownProgram>) -> Result<Option<KeptConversation>, String> {
-        let Some(known) = known else {
-            return Ok(None);
+    fn kept(&self) -> Result<Option<KeptConversation>, String> {
+        let Some(how) = known::Conversations::of(&self.config) else {
+            return if self.conversation.is_some() {
+                Err(NOT_KEPT.to_owned())
+            } else {
+                Ok(None)
+            };
         };
         let kept = KeptConversation::at(&self.places.conversation)
             .map_err(|error| format!("its conversation cannot be kept: {error}"))?;
         match self.conversation.as_deref() {
             None => Ok(Some(kept)),
-            Some(conversation) => match kept.ready(known, conversation) {
+            Some(conversation) => match kept.ready(&how, conversation) {
                 Ok(()) => Ok(Some(kept)),
                 Err(NotKept::Gone) => Err(
                     "its conversation is no longer kept, so it cannot be gone on in; give the \
@@ -1280,9 +1384,19 @@ impl Worker {
             started: None,
             failure: None,
         };
+        let credentials = self
+            .credentials(process_id)
+            .map_err(|why| self.not_begun(why))?;
         let channel = self
             .supervisor
-            .start_extension(self.launch(&prepared, process_id, Duration::MAX, None, &mut mark))
+            .start_extension(self.launch(
+                &prepared,
+                process_id,
+                Duration::MAX,
+                None,
+                credentials,
+                &mut mark,
+            ))
             .await;
         if let Some(error) = mark.failure {
             return Err(Outcome::failed(format!("its host failed: {error}")));
@@ -1312,7 +1426,13 @@ impl Worker {
             channel.stdin,
             Arc::new(Side {
                 to: self.hearing.ear.to.clone(),
-                writes: self.given.writes(),
+                may: May::of(&self.config, self.given.writes()),
+                terminals: self.offers_terminals().then(|| {
+                    crate::program_terminal::Terminals::of(
+                        self.calls.clone(),
+                        Arc::clone(&self.supervisor),
+                    )
+                }),
             }),
         ));
         let held = HeldForRun {
@@ -1358,6 +1478,49 @@ impl Worker {
         }
     }
 
+    /// Whether it is offered terminals of this host's: a program its person gives
+    /// the command of, which then runs its commands apart from its sign-in. One
+    /// this host knows is given a tool for them.
+    fn offers_terminals(&self) -> bool {
+        known::known(self.config.program).is_none() && self.calls.runs()
+    }
+
+    /// Open a conversation, asking the program first to take the key it was
+    /// started with as its sign-in, where it says it wants to be asked.
+    async fn open_new(
+        &self,
+        client: &AcpClient,
+        abilities: &oath_extensions::acp::Abilities,
+        folder: &str,
+        servers: &[ToolServer],
+    ) -> Result<Opened, AcpError> {
+        let opened = client.open(folder, servers).await;
+        let named = self
+            .config
+            .sign_in
+            .as_ref()
+            .and_then(|way| way.method.as_deref());
+        if !matches!(opened, Err(AcpError::NotSignedIn))
+            || (named.is_none() && self.config.env.is_empty())
+        {
+            return opened;
+        }
+        let mut own = abilities
+            .sign_ins
+            .iter()
+            .filter(|method| method.terminal.is_none());
+        let method = match named {
+            Some(named) => own.find(|method| method.id == named),
+            // Which of several takes a key is its person's to say.
+            None => own.next().filter(|_| own.next().is_none()),
+        };
+        let Some(method) = method else {
+            return opened;
+        };
+        client.authenticate(&method.id).await?;
+        client.open(folder, servers).await
+    }
+
     /// Agree the protocol, open or take up the conversation, and set the model
     /// and the effort asked for.
     async fn open(
@@ -1365,7 +1528,10 @@ impl Worker {
         client: &AcpClient,
         started: EventId,
     ) -> Result<(oath_extensions::acp::Abilities, Opened, Option<String>), Opening> {
-        let abilities = client.initialize(env!("CARGO_PKG_VERSION")).await?;
+        let offers = ClientOffers {
+            terminal: self.offers_terminals(),
+        };
+        let abilities = client.initialize(env!("CARGO_PKG_VERSION"), offers).await?;
         // A known program finds its tools' server in its configuration, where
         // its limit on how long one may take is turned off; any other is told
         // of it here.
@@ -1379,7 +1545,7 @@ impl Worker {
         };
         let folder = oath_execution::sandbox::WORKSPACE_TARGET;
         let mut opened = match &self.conversation {
-            None => client.open(folder, &servers).await?,
+            None => self.open_new(client, &abilities, folder, &servers).await?,
             Some(conversation) => {
                 client
                     .take_up(&abilities, conversation, folder, &servers)
@@ -1591,12 +1757,14 @@ impl Going {
     fn say(&mut self, blocks: Vec<Block>) {
         self.last += 1;
         let number = self.last;
-        let client = Arc::clone(&self.talking.client);
-        let conversation = self.talking.conversation.clone();
         self.moved = false;
-        self.prompts.push(Box::pin(async move {
-            (number, client.prompt(&conversation, &blocks).await)
-        }));
+        // Said now, so that nothing said after it overtakes it.
+        let turn = self
+            .talking
+            .client
+            .prompt(&self.talking.conversation, &blocks);
+        self.prompts
+            .push(Box::pin(async move { (number, turn.await) }));
     }
 
     fn tell(&mut self, words: &str) {
@@ -1673,11 +1841,7 @@ impl Worker {
         }
         lock(&self.asking).clear();
         if !going.prompts.is_empty() {
-            let _ = going
-                .talking
-                .client
-                .cancel(&going.talking.conversation)
-                .await;
+            let _ = going.talking.client.cancel(&going.talking.conversation);
             let _ = tokio::time::timeout(LETTING_GO, async {
                 while let Some((_, ended)) = going.prompts.next().await {
                     if let Ok(Stopped {
@@ -1785,7 +1949,7 @@ impl Worker {
                         going.searching = true;
                         // Its call has been answered; what it does next is done
                         // with its search there.
-                        let _ = going.talking.client.cancel(&going.talking.conversation).await;
+                        let _ = going.talking.client.cancel(&going.talking.conversation);
                     }
                     FromProgram::MaySearch => {}
                     FromProgram::Plan(plan) => if let Some(plan) = plan {
@@ -1882,11 +2046,7 @@ impl Worker {
             going.tell(&words);
         } else {
             going.queued.push(words);
-            let _ = going
-                .talking
-                .client
-                .cancel(&going.talking.conversation)
-                .await;
+            let _ = going.talking.client.cancel(&going.talking.conversation);
         }
     }
 
@@ -1903,6 +2063,7 @@ impl Worker {
             tracing::warn!(%error, "what a program said could not be recorded");
         }
         so_far.said = words;
+        so_far.silent_since = false;
     }
 
     /// Take in one thing it said of its work.
@@ -2046,11 +2207,7 @@ impl Worker {
             given.append(&mut rest);
         } else if !rest.is_empty() && !going.interrupted {
             going.interrupted = true;
-            let _ = going
-                .talking
-                .client
-                .cancel(&going.talking.conversation)
-                .await;
+            let _ = going.talking.client.cancel(&going.talking.conversation);
         }
         self.given_to_it(going, &given);
         now
@@ -2122,6 +2279,7 @@ impl Worker {
         }
         if !so_far.fell {
             so_far.fell = true;
+            so_far.silent_since = true;
             tracing::warn!(
                 task = %self.given.id,
                 complained = screened(going.talking.control.stderr_tail(400).trim(), 400),
@@ -2231,6 +2389,11 @@ impl Worker {
             ));
             return None;
         }
+        if so_far.report.is_none() && so_far.silent_since {
+            return Some(Next::Done(Outcome::failed(
+                "it ended by itself part way, and once taken up again gave no result",
+            )));
+        }
         Some(Next::Done(Outcome::Ended(Ending {
             note: None,
             ..Ending::plain(ProgramTaskEnding::Finished, "")
@@ -2253,6 +2416,11 @@ impl Worker {
         })
     }
 }
+
+/// Why nothing goes on in a conversation nobody keeps.
+pub(crate) const NOT_KEPT: &str = "nothing it said is kept once it stops: its configuration names \
+     no folder of its `conversations`, so it cannot be gone on with; give the task again as a new \
+     one";
 
 /// Whether a paused task goes on by itself later, and not now.
 pub(crate) fn goes_on_later(pause: ProgramPause) -> bool {

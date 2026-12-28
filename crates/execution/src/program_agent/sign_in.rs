@@ -29,20 +29,18 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use oath_core::egress::NetworkDestination;
 use oath_core::program_agent::ProgramKind;
 use oath_core::time::Clock;
 
-use super::known::KnownProgram;
+use super::known::{Program, Way};
 use super::start::{self, Contents, Files, How, StartFolder};
 use crate::account::{SignInKind, SignInRecord, SignInTokens, TokenPlace};
 use crate::credential::Secret;
 use crate::egress::{EgressHost, EgressRefusal, EgressSink, EgressSummary};
 use crate::sandbox::landlock::Landlock;
 use crate::sandbox::{
-    ExtensionMount, HostBindings, SandboxBackend, SandboxRefusal, SandboxedChild, SystemLayout,
-    WORKSPACE_TARGET, WorkspaceAccess, derive_spec, extension_bindings, with_extensions,
-    with_gateway, with_landlock,
+    HostBindings, SandboxBackend, SandboxRefusal, SandboxedChild, SystemLayout, WORKSPACE_TARGET,
+    WorkspaceAccess, derive_spec, extension_bindings, with_extensions, with_gateway, with_landlock,
 };
 
 /// The schema version of a record this build writes and reads.
@@ -123,9 +121,10 @@ impl SignInRecord for ProgramSignInRecord {
 }
 
 /// A sign-in as it is kept: the program's own files, as it wrote them, and what
-/// its keyring opens with.
+/// its keyring opens with, where it needs one.
 pub struct ProgramSignIn {
     password: Secret,
+    keyring: bool,
     files: Files,
 }
 
@@ -134,6 +133,7 @@ pub struct ProgramSignIn {
 #[serde(deny_unknown_fields)]
 struct Kept {
     password: String,
+    keyring: bool,
     files: std::collections::BTreeMap<String, String>,
 }
 
@@ -154,16 +154,16 @@ impl ProgramSignIn {
         home.extend(beside);
         Contents {
             home,
-            keyring: true,
+            keyring: self.keyring,
             ..Contents::default()
         }
     }
 
-    /// The first line of a signed-in run's standard input: what opens its
-    /// keyring, and the end of the line.
+    /// The first line of a signed-in run's standard input, for a program with a
+    /// keyring: what opens it, and the end of the line.
     #[must_use]
-    pub fn first_line(&self) -> zeroize::Zeroizing<Vec<u8>> {
-        first_line(&self.password)
+    pub fn first_line(&self) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.keyring.then(|| first_line(&self.password))
     }
 }
 
@@ -172,6 +172,7 @@ impl SignInTokens for ProgramSignIn {
         let encoding = base64::engine::general_purpose::STANDARD;
         let kept = Kept {
             password: self.password.expose_to_send().to_owned(),
+            keyring: self.keyring,
             files: self
                 .files
                 .iter()
@@ -191,6 +192,7 @@ impl SignInTokens for ProgramSignIn {
         }
         Ok(Self {
             password: Secret::new(kept.password),
+            keyring: kept.keyring,
             files: kept
                 .files
                 .into_iter()
@@ -205,8 +207,30 @@ impl SignInTokens for ProgramSignIn {
     }
 }
 
-/// The person signing in: what the program says is shown to them, and the
-/// lines they type are given to it.
+/// Whoever is at the other end of a run's standard streams.
+#[async_trait]
+pub trait Talks: Send {
+    /// What the program printed, as it printed it.
+    async fn hears(&mut self, printed: &[u8]);
+
+    /// What it is told next; `None` once it is told no more. Dropped unfinished
+    /// whenever the program prints, and asked for again, so an implementation
+    /// loses nothing to that.
+    async fn says(&mut self) -> Option<zeroize::Zeroizing<Vec<u8>>>;
+
+    /// Whether all that was wanted of it has been heard, so that it is ended.
+    fn done(&self) -> bool {
+        false
+    }
+
+    /// How many rows and columns the terminal it is drawn on has.
+    fn size(&self) -> (u16, u16) {
+        (24, 80)
+    }
+}
+
+/// The person signing in to a program that prints lines and reads them: what it
+/// says is shown to them, and the lines they type are given to it.
 #[async_trait]
 pub trait Person: Send {
     /// Show them what the program printed, with nothing in it that would move
@@ -219,10 +243,65 @@ pub trait Person: Send {
     async fn line(&mut self) -> Option<Secret>;
 }
 
+/// [`Person`] at the other end of a run.
+pub struct InLines<'a> {
+    person: &'a mut dyn Person,
+    /// Bytes that end part way through a character, shown with the next.
+    unshown: Vec<u8>,
+}
+
+impl std::fmt::Debug for InLines<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InLines").finish_non_exhaustive()
+    }
+}
+
+impl<'a> InLines<'a> {
+    /// `person`, spoken to in lines.
+    pub fn of(person: &'a mut dyn Person) -> Self {
+        Self {
+            person,
+            unshown: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Talks for InLines<'_> {
+    async fn hears(&mut self, printed: &[u8]) {
+        self.unshown.extend_from_slice(printed);
+        let whole = whole_characters(&self.unshown);
+        let said = String::from_utf8_lossy(&self.unshown[..whole]).into_owned();
+        self.unshown.drain(..whole);
+        self.person
+            .show(&oath_core::text::reveal_keeping_lines(&said))
+            .await;
+    }
+
+    async fn says(&mut self) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.person.line().await.map(|line| first_line(&line))
+    }
+}
+
 /// Why a program could not be asked, or a sign-in was not kept. Its text is for
 /// the person, and carries nothing of the sign-in's.
 #[derive(Debug, thiserror::Error)]
 pub enum ProgramError {
+    /// The system lacks what gives a run a terminal of its own.
+    #[error(
+        "its sign-in needs a terminal of its own, which `{}` gives, and this system does not have it",
+        start::TERMINAL_PROGRAM
+    )]
+    NoTerminal,
+    /// It says no way to sign in.
+    #[error(
+        "it does not say how it signs a person in: name what it is given to, as `command` below `[sign_in]`"
+    )]
+    NoWay,
+    /// It left more than a sign-in is, and which of it is one is its person's
+    /// to say.
+    #[error("it left more than a sign-in: name the files that hold it, as `files` below `[sign_in]`, among: {}", .0.join(", "))]
+    LeftTooMuch(Vec<String>),
     /// The system lacks what a separate keyring needs.
     #[error("a program's own keyring needs {}, which this system does not have", .0.join(" and "))]
     NoKeyring(Vec<&'static str>),
@@ -236,8 +315,13 @@ pub enum ProgramError {
     #[error("it did not finish in time")]
     OutOfTime,
     /// It ended saying it had not signed in.
-    #[error("it did not sign in{}", said(.0))]
-    NotSignedIn(String),
+    #[error("it did not sign in{}{}", said(.why), turned_away(.refused))]
+    NotSignedIn {
+        /// Why, in its own words, where it said.
+        why: String,
+        /// The hosts it asked for and was refused.
+        refused: Vec<String>,
+    },
     /// It said it had signed in and left no sign-in to keep, or one a new
     /// sandbox was not signed in by.
     #[error("it said it signed in, and what it kept does not sign it in again")]
@@ -256,6 +340,18 @@ fn said(why: &str) -> String {
         String::new()
     } else {
         format!(": {}", oath_core::text::reveal(why))
+    }
+}
+
+/// The hosts a program was refused, as whoever configures it is told them.
+fn turned_away(refused: &[String]) -> String {
+    if refused.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; it asked for {}, which its configuration does not name",
+            refused.join(", ")
+        )
     }
 }
 
@@ -283,17 +379,6 @@ impl std::fmt::Debug for Outside<'_> {
     }
 }
 
-/// A known program and where it is on this host.
-#[derive(Debug, Clone, Copy)]
-pub struct Installed<'a> {
-    /// The program.
-    pub known: &'static KnownProgram,
-    /// Its file.
-    pub file: &'a Path,
-    /// Where it may connect.
-    pub destinations: &'a [NetworkDestination],
-}
-
 /// What a program answered to a question about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
@@ -303,6 +388,9 @@ pub struct Answer {
     pub stdout: String,
     /// What it complained of.
     pub stderr: String,
+    /// Each host and port it asked for and was refused, once, in the order
+    /// first asked for.
+    pub refused: Vec<String>,
 }
 
 impl Outside<'_> {
@@ -314,27 +402,52 @@ impl Outside<'_> {
     /// Returns [`ProgramError`] when it could not be run, or not in time.
     pub async fn ask(
         &self,
-        program: Installed<'_>,
-        arguments: &[&str],
+        program: &Program,
+        arguments: &[impl AsRef<str> + Sync],
         sign_in: Option<&ProgramSignIn>,
     ) -> Result<Answer, ProgramError> {
-        let contents = sign_in.map_or_else(Contents::default, |s| s.contents(Vec::new()));
+        self.once(program, arguments, sign_in, &Vec::new(), None)
+            .await
+    }
+
+    /// The same, with `own`, its person's files, laid in its home, and `talks` at
+    /// the other end of it, until that has heard what it wants.
+    ///
+    /// # Errors
+    ///
+    /// As [`Outside::ask`].
+    pub async fn once(
+        &self,
+        program: &Program,
+        arguments: &[impl AsRef<str> + Sync],
+        sign_in: Option<&ProgramSignIn>,
+        own: &Files,
+        talks: Option<&mut dyn Talks>,
+    ) -> Result<Answer, ProgramError> {
+        let contents = match sign_in {
+            Some(sign_in) => sign_in.contents(own.clone()),
+            None => Contents {
+                home: own.clone(),
+                ..Contents::default()
+            },
+        };
         let folder = self.empty_folder()?;
         self.run(
             program,
             How::Plain,
-            arguments,
+            &command_of(program, arguments),
             &contents,
-            sign_in.map(|s| &s.password),
+            sign_in.filter(|s| s.keyring).map(|s| &s.password),
             folder.path(),
-            None,
+            talks,
             ASK_WAIT,
         )
         .await
     }
 
-    /// Sign the person in through the program, and return what to keep: a
-    /// new sandbox has been signed in by it before this returns.
+    /// Sign the person in through the program, in the way `way` says, and
+    /// return what to keep. `signed_in` is asked of a new sandbox started from
+    /// that alone, as every run is, before this returns.
     ///
     /// # Errors
     ///
@@ -342,54 +455,105 @@ impl Outside<'_> {
     /// kept.
     pub async fn sign_in(
         &self,
-        program: Installed<'_>,
-        person: &mut dyn Person,
-    ) -> Result<ProgramSignIn, ProgramError> {
-        let missing = start::missing_keyring_programs();
-        if !missing.is_empty() {
-            return Err(ProgramError::NoKeyring(missing));
+        program: &Program,
+        way: &Way,
+        environment: &[(String, String)],
+        own: &Files,
+        talks: &mut dyn Talks,
+    ) -> Result<(ProgramSignIn, Vec<String>), ProgramError> {
+        if way.keyring {
+            let missing = start::missing_keyring_programs();
+            if !missing.is_empty() {
+                return Err(ProgramError::NoKeyring(missing));
+            }
+        }
+        if way.terminal && !start::has_terminal_program() {
+            return Err(ProgramError::NoTerminal);
         }
         let password = new_password()?;
+        let mut files = way.files.clone();
+        if way.keyring && !files.is_empty() {
+            files.extend(
+                KEYRING_FILES
+                    .iter()
+                    .filter(|file| !way.files.iter().any(|named| named == *file))
+                    .map(|file| (*file).to_owned()),
+            );
+        }
+        let mut command: Vec<String> = Vec::new();
+        if !environment.is_empty() {
+            command.push("/usr/bin/env".to_owned());
+            command.extend(
+                environment
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}")),
+            );
+        }
+        command.extend(command_of(program, &way.sign_in));
         let contents = Contents {
-            keyring: true,
-            keep: program.known.sign_in_files,
+            home: own.clone(),
+            keyring: way.keyring,
+            keep: &files,
+            terminal: way.terminal.then_some(start::AtTerminal {
+                command: &command,
+                size: talks.size(),
+            }),
             ..Contents::default()
         };
         let folder = self.empty_folder()?;
+        let at_terminal = start::at_terminal();
         let answer = self
             .run(
                 program,
                 How::Keep,
-                program.known.sign_in,
+                if way.terminal { &at_terminal } else { &command },
                 &contents,
-                Some(&password),
+                way.keyring.then_some(&password),
                 folder.path(),
-                Some(person),
+                Some(talks),
                 SIGN_IN_WAIT,
             )
             .await?;
         if answer.code != Some(0) {
-            return Err(ProgramError::NotSignedIn(answer.stderr));
+            return Err(ProgramError::NotSignedIn {
+                // At a terminal of its own it has said why there.
+                why: if way.terminal {
+                    String::new()
+                } else {
+                    answer.stderr
+                },
+                refused: answer.refused,
+            });
         }
-        let mut files = Vec::new();
-        for (at, name) in program.known.sign_in_files.iter().enumerate() {
-            if let Some(content) = read_left(&folder.path().join(at.to_string()))? {
-                files.push(((*name).to_owned(), content));
+        let mut kept = Vec::new();
+        if files.is_empty() {
+            kept = all_left(folder.path(), own)?;
+        } else {
+            for (at, name) in files.iter().enumerate() {
+                if let Some(content) = read_left(&folder.path().join(at.to_string()))? {
+                    kept.push((name.clone(), content));
+                }
             }
         }
-        if files.is_empty() {
+        if kept.is_empty() {
             return Err(ProgramError::NotKept);
         }
-        let kept = ProgramSignIn { password, files };
+        let kept = ProgramSignIn {
+            password,
+            keyring: way.keyring,
+            files: kept,
+        };
         // Asked in a new sandbox, from what is kept and nothing else, as
         // every run is started.
-        let again = self
-            .ask(program, program.known.signed_in, Some(&kept))
-            .await?;
-        if again.code != Some(0) {
-            return Err(ProgramError::NotKept);
+        if !way.check.is_empty() {
+            let again = self
+                .once(program, &way.check, Some(&kept), own, None)
+                .await?;
+            if again.code != Some(0) {
+                return Err(ProgramError::NotKept);
+            }
         }
-        Ok(kept)
+        Ok((kept, answer.refused))
     }
 
     fn empty_folder(&self) -> Result<tempfile::TempDir, ProgramError> {
@@ -409,23 +573,24 @@ impl Outside<'_> {
     #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
-        program: Installed<'_>,
+        program: &Program,
         how: How,
-        arguments: &[&str],
+        command: &[String],
         contents: &Contents<'_>,
         opens: Option<&Secret>,
         folder: &Path,
-        person: Option<&mut dyn Person>,
+        talks: Option<&mut dyn Talks>,
         wait: Duration,
     ) -> Result<Answer, ProgramError> {
         let host = |e: std::io::Error| ProgramError::Host(e.to_string());
         let start = StartFolder::write(self.runtime, contents).map_err(host)?;
         let mut mounts = start.mounts();
-        mounts.push(ExtensionMount::package(program.known.place(), program.file));
+        mounts.extend(program.mounts.iter().cloned());
         let layout = SystemLayout::discover();
         let spec = derive_spec(WorkspaceAccess::ReadWrite, false, &layout);
-        let spec = with_gateway(spec, program.destinations, &layout);
+        let spec = with_gateway(spec, &program.destinations, &layout);
         let spec = with_landlock(with_extensions(spec, &mounts), self.landlock);
+        let refused = Arc::new(Refused::default());
         let gateway = if program.destinations.is_empty() {
             None
         } else {
@@ -433,9 +598,9 @@ impl Outside<'_> {
                 self.egress
                     .open(
                         oath_core::ids::ProcessId::generate(),
-                        program.destinations.to_vec(),
+                        program.destinations.clone(),
                         Arc::clone(self.clock),
-                        Arc::new(NotRecorded),
+                        Arc::clone(&refused) as Arc<dyn EgressSink>,
                     )
                     .map_err(host)?,
             )
@@ -458,15 +623,10 @@ impl Outside<'_> {
             .prepare(&spec, &bindings)
             .await
             .map_err(ProgramError::Refused)?;
-        let command = start::command(
-            how,
-            program.known.environment,
-            &program.known.place(),
-            &arguments
-                .iter()
-                .map(|a| (*a).to_owned())
-                .collect::<Vec<_>>(),
-        );
+        let Some((first, arguments)) = command.split_first() else {
+            return Err(ProgramError::NoWay);
+        };
+        let command = start::command(how, program.environment, first, arguments);
         let spawned = self
             .backend
             .spawn(
@@ -474,7 +634,7 @@ impl Outside<'_> {
                 oath_core::ids::SandboxId::generate(),
                 WORKSPACE_TARGET,
                 &command,
-                person.is_some() || opens.is_some(),
+                talks.is_some() || opens.is_some(),
             )
             .map_err(host)?;
         let mut child = SandboxedChild::new(spawned, Arc::clone(self.backend));
@@ -484,10 +644,10 @@ impl Outside<'_> {
                 let _ = pipe.write_all(&first_line(opens)).await;
                 let _ = pipe.flush().await;
             }
-            if person.is_none() {
+            if talks.is_none() {
                 child.stdin = None;
             }
-            converse(&mut child, person).await
+            converse(&mut child, talks).await
         };
         let ended = tokio::time::timeout(wait, talked).await;
         // Ended whole before anything it left is read, so nothing in it can
@@ -497,36 +657,72 @@ impl Outside<'_> {
             gateway.finish().await;
         }
         drop(start);
-        ended.map_err(|_| ProgramError::OutOfTime)?.map_err(host)
+        let mut answer = ended.map_err(|_| ProgramError::OutOfTime)?.map_err(host)?;
+        answer.refused = refused.named();
+        Ok(answer)
     }
 }
 
-/// What a gateway outside a session records: nothing but a line for the host's
-/// own log.
-#[derive(Debug)]
-struct NotRecorded;
+/// What a gateway outside a session records: the hosts it refused, for whoever
+/// asked, and a line for the host's own log.
+#[derive(Debug, Default)]
+struct Refused(std::sync::Mutex<Vec<String>>);
 
-impl EgressSink for NotRecorded {
+/// The most refused hosts named. **Provisional**: a program asks for a few.
+const MAX_REFUSED: usize = 16;
+
+impl Refused {
+    fn named(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl EgressSink for Refused {
     fn denied(&self, refusal: &EgressRefusal) {
         tracing::debug!(?refusal, "an agent program was refused a connection");
+        if refusal.host.is_empty() {
+            return;
+        }
+        let named = format!("{}:{}", refusal.host, refusal.port);
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.len() < MAX_REFUSED && !held.contains(&named) {
+            held.push(named);
+        }
     }
 
     fn finished(&self, _summary: &EgressSummary) {}
 }
 
-/// Pass on what `child` prints to `person`, and what they type to it, until it
-/// ends; or, with nobody there, read what it prints.
+/// `program` given `arguments`, as one command.
+fn command_of(program: &Program, arguments: &[impl AsRef<str>]) -> Vec<String> {
+    std::iter::once(program.place.clone())
+        .chain(arguments.iter().map(|word| word.as_ref().to_owned()))
+        .collect()
+}
+
+/// The files a keyring of a program's own is kept in, below its home.
+const KEYRING_FILES: &[&str] = &[
+    ".local/share/keyrings/login.keyring",
+    ".local/share/keyrings/user.keystore",
+];
+
+/// Pass on what `child` prints to `talks`, and what they say to it, until it
+/// ends or they have heard enough; or, with nobody there, read what it prints.
 async fn converse(
     child: &mut SandboxedChild,
-    mut person: Option<&mut dyn Person>,
+    mut talks: Option<&mut dyn Talks>,
 ) -> std::io::Result<Answer> {
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let (mut from_out, mut from_err) = (vec![0u8; 4096], vec![0u8; 4096]);
-    // Bytes that end part way through a character, shown with the next.
-    let mut unshown: Vec<u8> = Vec::new();
     while stdout.is_some() || stderr.is_some() {
         tokio::select! {
             read = read_some(&mut stdout, &mut from_out), if stdout.is_some() => {
@@ -534,12 +730,16 @@ async fn converse(
                     0 => stdout = None,
                     n => {
                         keep(&mut out, &from_out[..n]);
-                        if let Some(person) = person.as_deref_mut() {
-                            unshown.extend_from_slice(&from_out[..n]);
-                            let whole = whole_characters(&unshown);
-                            let said = String::from_utf8_lossy(&unshown[..whole]).into_owned();
-                            unshown.drain(..whole);
-                            person.show(&oath_core::text::reveal_keeping_lines(&said)).await;
+                        if let Some(talks) = talks.as_deref_mut() {
+                            talks.hears(&from_out[..n]).await;
+                            if talks.done() {
+                                return Ok(Answer {
+                                    code: Some(0),
+                                    stdout: String::from_utf8_lossy(&out).into_owned(),
+                                    stderr: String::from_utf8_lossy(&err).into_owned(),
+                                    refused: Vec::new(),
+                                });
+                            }
                         }
                     }
                 }
@@ -550,18 +750,16 @@ async fn converse(
                     n => keep(&mut err, &from_err[..n]),
                 }
             }
-            line = next_line(&mut person), if stdin.is_some() => {
-                let Some(line) = line else {
+            said = next_said(&mut talks), if stdin.is_some() => {
+                let Some(said) = said else {
                     stdin = None;
                     continue;
                 };
-                if let Some(pipe) = stdin.as_mut() {
-                    let mut typed = zeroize::Zeroizing::new(line.expose_to_send().as_bytes().to_vec());
-                    typed.push(b'\n');
-                    if pipe.write_all(&typed).await.is_err() || pipe.flush().await.is_err() {
-                        // It reads no more, and says why as it ends.
-                        stdin = None;
-                    }
+                if let Some(pipe) = stdin.as_mut()
+                    && (pipe.write_all(&said).await.is_err() || pipe.flush().await.is_err())
+                {
+                    // It reads no more, and says why as it ends.
+                    stdin = None;
                 }
             }
         }
@@ -571,6 +769,7 @@ async fn converse(
         code: ended.code(),
         stdout: String::from_utf8_lossy(&out).into_owned(),
         stderr: String::from_utf8_lossy(&err).into_owned(),
+        refused: Vec::new(),
     })
 }
 
@@ -584,9 +783,9 @@ async fn read_some(
     }
 }
 
-async fn next_line(person: &mut Option<&mut dyn Person>) -> Option<Secret> {
-    match person {
-        Some(person) => person.line().await,
+async fn next_said(talks: &mut Option<&mut dyn Talks>) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    match talks {
+        Some(talks) => talks.says().await,
         None => None,
     }
 }
@@ -621,6 +820,63 @@ fn new_password() -> Result<Secret, ProgramError> {
     }
     Ok(Secret::new(text))
 }
+
+/// The most of what a program left kept as its sign-in where nobody names which
+/// files that is. **Provisional**: the store reads at most 64 KiB of a secret,
+/// and this is written in base 64.
+const MAX_LEFT_BYTES: usize = 40 * 1024;
+
+/// Every file a program left in its home, copied to `folder` as it was there,
+/// but for its person's `own`, which were laid there for it. More than a
+/// sign-in could be is refused with what it is named, for its person to say
+/// which holds it.
+fn all_left(folder: &Path, own: &Files) -> Result<Files, ProgramError> {
+    let refused =
+        |e: std::io::Error| ProgramError::Host(format!("what it left cannot be read: {e}"));
+    let (mut names, mut files, mut bytes, mut fits) = (Vec::new(), Files::new(), 0usize, true);
+    let mut open = vec![(folder.to_path_buf(), String::new())];
+    while let Some((at, below)) = open.pop() {
+        for entry in std::fs::read_dir(&at).map_err(refused)? {
+            let entry = entry.map_err(refused)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let shown = if below.is_empty() {
+                name
+            } else {
+                format!("{below}/{name}")
+            };
+            let meta = std::fs::symlink_metadata(entry.path()).map_err(refused)?;
+            if meta.is_dir() {
+                open.push((entry.path(), shown));
+                continue;
+            }
+            if !meta.is_file()
+                || !oath_core::program_agent::below_home(&shown)
+                || own.iter().any(|(own, _)| *own == shown)
+            {
+                continue;
+            }
+            fits = fits && meta.len() <= MAX_FILE_BYTES && names.len() < MAX_LEFT_FILES;
+            if names.len() < MAX_LEFT_FILES {
+                names.push(shown.clone());
+            }
+            if fits && let Some(content) = read_left(&entry.path())? {
+                bytes += content.len();
+                fits = bytes <= MAX_LEFT_BYTES;
+                files.push((shown, content));
+            }
+        }
+    }
+    if !fits {
+        names.sort_unstable();
+        return Err(ProgramError::LeftTooMuch(names));
+    }
+    Ok(files)
+}
+
+/// The most files of it. **Provisional**: a sign-in is one or a few.
+const MAX_LEFT_FILES: usize = 32;
 
 /// A file a sandbox left at `path`, if it left one: a file itself and never a
 /// link to one, and within [`MAX_FILE_BYTES`].
@@ -660,6 +916,7 @@ mod tests {
     fn kept() -> ProgramSignIn {
         ProgramSignIn {
             password: Secret::new("opens it".to_owned()),
+            keyring: true,
             files: vec![("a/login.keyring".into(), vec![0, 159, 146, 150])],
         }
     }
@@ -674,9 +931,9 @@ mod tests {
         for wrong in [
             "",
             "{}",
-            r#"{"password":"","files":{"a":""}}"#,
-            r#"{"password":"p","files":{}}"#,
-            r#"{"password":"p","files":{"a":"not base64!"}}"#,
+            r#"{"password":"","keyring":true,"files":{"a":""}}"#,
+            r#"{"password":"p","keyring":true,"files":{}}"#,
+            r#"{"password":"p","keyring":true,"files":{"a":"not base64!"}}"#,
         ] {
             assert!(
                 ProgramSignIn::from_secret(&Secret::new(wrong.to_owned())).is_err(),
@@ -700,7 +957,10 @@ mod tests {
             .collect();
         assert_eq!(settings, [b"ours"]);
         assert!(contents.keyring);
-        assert!(sign_in.first_line().ends_with(b"\n"));
+        assert!(sign_in.first_line().unwrap().ends_with(b"\n"));
+        sign_in.keyring = false;
+        assert!(sign_in.first_line().is_none(), "nothing reads one");
+        assert!(!sign_in.contents(Vec::new()).keyring);
     }
 
     #[test]

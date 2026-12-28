@@ -89,6 +89,31 @@ pub(crate) enum AgentCommand {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Sign in to an agent program that signs you in itself.
+    ///
+    /// The program runs in a sandbox and signs you in as it does when you run
+    /// it: you sign in to its vendor and never to oath. What it keeps of that
+    /// is kept for its runs alone, where no command an agent runs can reach it.
+    /// Signing in again replaces it.
+    #[command(visible_alias = "login")]
+    SignIn {
+        /// The agent program, by its configured name.
+        program: String,
+        /// Print the address to open rather than opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Where the sign-in is kept: your keyring, or a protected file in the
+        /// host's state directory.
+        #[arg(long, value_enum, default_value = "keyring")]
+        store: crate::accounts::Store,
+    },
+    /// Sign out of an agent program: ended with its vendor where the program
+    /// can, and forgotten here either way.
+    #[command(visible_alias = "logout")]
+    SignOut {
+        /// The agent program, by its configured name.
+        program: String,
+    },
 }
 
 /// What a program's task goes on with.
@@ -167,7 +192,10 @@ impl AgentCommand {
             Self::Show { of, agent } | Self::Cancel { of, agent, .. } => {
                 agent.as_ref().and(of.session.as_ref().ok())
             }
-            Self::Tell { .. } | Self::Resume { .. } => None,
+            Self::Tell { .. }
+            | Self::Resume { .. }
+            | Self::SignIn { .. }
+            | Self::SignOut { .. } => None,
         }
     }
 
@@ -189,13 +217,21 @@ impl AgentCommand {
             Self::Tell { run, .. } | Self::Resume { run, .. } | Self::Cancel { run, .. } => {
                 Some(run)
             }
-            Self::List { .. } | Self::Show { .. } => None,
+            Self::List { .. } | Self::Show { .. } | Self::SignIn { .. } | Self::SignOut { .. } => {
+                None
+            }
         }
     }
 
     /// Whether it only reads.
     pub(crate) const fn reads(&self) -> bool {
         matches!(self, Self::List { .. } | Self::Show { .. })
+    }
+
+    /// Whether it is about a program itself and no session's work, so is done at
+    /// the person's own terminal, whatever serves.
+    pub(crate) const fn is_of_a_program(&self) -> bool {
+        matches!(self, Self::SignIn { .. } | Self::SignOut { .. })
     }
 }
 
@@ -257,6 +293,12 @@ pub(crate) fn run(
             Some(agent) => cancel_agent(cli, remote, in_session(of)?.id(), *agent, run),
             None => cancel_task(cli, remote, a_task(of)?.id(), run),
         },
+        AgentCommand::SignIn {
+            program,
+            no_browser,
+            store,
+        } => crate::program_sign_in::sign_in(cli, program, *no_browser, *store),
+        AgentCommand::SignOut { program } => crate::program_sign_in::sign_out(cli, program),
     }
 }
 

@@ -181,6 +181,29 @@ pub fn list_live_views(connection: &Connection) -> StoreResult<Vec<Workspace>> {
     Ok(out)
 }
 
+/// Every view not yet ended that no agent works in and no agent program's task
+/// was given, oldest first: one its host made for a task whose admission it did
+/// not live to commit.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptRow`] if a stored value cannot be decoded.
+pub fn list_unadmitted_views(connection: &Connection) -> StoreResult<Vec<Workspace>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {COLUMNS} FROM workspaces
+         WHERE parent_workspace_id IS NOT NULL AND ended_at IS NULL
+           AND id NOT IN (SELECT workspace_id FROM agents WHERE workspace_id IS NOT NULL)
+           AND id NOT IN (SELECT workspace_id FROM program_tasks WHERE workspace_id IS NOT NULL)
+         ORDER BY created_at, id"
+    ))?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(from_row(row)?);
+    }
+    Ok(out)
+}
+
 /// Every view ended with `status`, oldest first.
 ///
 /// Recovery reads the `CORRUPT` ones: their directories are kept for a person

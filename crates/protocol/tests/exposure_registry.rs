@@ -61,7 +61,8 @@ fn extension_identity() -> oath_core::extension::ExtensionIdentity {
 }
 
 fn samples() -> Vec<DomainEvent> {
-    vec![
+    let mut all = program_samples();
+    all.extend([
         DomainEvent::SessionCreated(SessionCreated {
             session_id: SessionId::generate(),
             principal_id: PrincipalId::generate(),
@@ -334,7 +335,8 @@ fn samples() -> Vec<DomainEvent> {
             PrincipalId::generate(),
         )),
         DomainEvent::TaskContinuationHeld(held()),
-    ]
+    ]);
+    all
 }
 
 /// A task its daemon held, its host down three hours.
@@ -435,6 +437,125 @@ fn sign_in_requested() -> oath_core::event::IntegrationSignInRequested {
         tool: "mcp.github.create_issue".into(),
         from_code: true,
     }
+}
+
+/// One of each of an agent program's task's.
+fn program_samples() -> Vec<DomainEvent> {
+    use oath_core::event as e;
+    use oath_core::program_agent as p;
+    let id = oath_core::ids::ProgramTaskId::generate();
+    let task_id = TaskId::generate();
+    let agent = oath_core::ids::AgentId::generate();
+    let report = p::ProgramReport::default();
+    vec![
+        DomainEvent::ProgramTaskCreated(e::ProgramTaskCreated {
+            program_task: p::ProgramTask {
+                id,
+                integration_id: oath_core::ids::ExtensionId::generate(),
+                task_id,
+                operation_id: OperationId::generate(),
+                requested_by_agent_id: agent,
+                session_id: SessionId::generate(),
+                role: oath_core::agent::EpistemicRole::Implementer,
+                continues: None,
+                model: Some("neon".into()),
+                effort: None,
+                workspace_id: None,
+                process_id: None,
+                runs: 0,
+                worked_ms: 0,
+                limits: p::ProgramLimits::default(),
+                program_version: None,
+                conversation_id: None,
+                pause: None,
+                report: None,
+                ending: None,
+                created_at: oath_core::Timestamp::UNIX_EPOCH,
+                started_at: None,
+                ended_at: None,
+            },
+        }),
+        DomainEvent::ProgramTaskStarted(e::ProgramTaskStarted {
+            program_task_id: id,
+            workspace_id: oath_core::ids::WorkspaceId::generate(),
+            process_id: oath_core::ids::ProcessId::generate(),
+            run: 1,
+        }),
+        DomainEvent::ProgramConversationOpened(e::ProgramConversationOpened {
+            program_task_id: id,
+            conversation_id: "c1".into(),
+            model: Some("neon".into()),
+            effort: Some("high".into()),
+            program_version: Some("1.6.4".into()),
+        }),
+        DomainEvent::ProgramTaskPaused(e::ProgramTaskPaused {
+            program_task_id: id,
+            pause: p::ProgramPause {
+                reason: p::ProgramPauseReason::PlanSpent,
+                at: oath_core::Timestamp::UNIX_EPOCH,
+                until: Some(oath_core::Timestamp::UNIX_EPOCH),
+                goes_on: None,
+            },
+            worked_ms: 5,
+            report: Some(report.clone()),
+        }),
+        DomainEvent::ProgramTaskExtended(e::ProgramTaskExtended {
+            program_task_id: id,
+            limits: p::ProgramLimits::default(),
+            model: None,
+            effort: None,
+            goes_on: Some(p::ProgramGoesOn::Now),
+        }),
+        DomainEvent::ProgramMessageReceived(e::ProgramMessageReceived {
+            message_id: oath_core::ids::AgentMessageId::generate(),
+            program_task_id: id,
+            to_agent_id: agent,
+            task_id,
+            r#type: oath_core::agent::MessageType::Question,
+            body: "which one?".into(),
+            in_reply_to: None,
+            from_host: false,
+        }),
+        DomainEvent::ProgramMessageSent(e::ProgramMessageSent {
+            message_id: oath_core::ids::AgentMessageId::generate(),
+            from_agent_id: agent,
+            program_task_id: id,
+            task_id,
+            r#type: oath_core::agent::MessageType::Answer,
+            body: "the first".into(),
+            in_reply_to: None,
+        }),
+        DomainEvent::ProgramPersonMessageSent(e::ProgramPersonMessageSent {
+            program_task_id: id,
+            principal_id: PrincipalId::generate(),
+            content: ContentRef::inline("leave the tests").unwrap(),
+        }),
+        DomainEvent::ProgramSaid(e::ProgramSaid {
+            program_task_id: id,
+            content: ContentRef::inline("looking").unwrap(),
+        }),
+        DomainEvent::ProgramStepEnded(e::ProgramStepEnded {
+            program_task_id: id,
+            step: p::ProgramStep {
+                kind: p::ProgramStepKind::Edit,
+                title: "src/lib.rs".into(),
+                failed: false,
+            },
+        }),
+        DomainEvent::ProgramPlanned(e::ProgramPlanned {
+            program_task_id: id,
+            entries: vec![e::ProgramPlanEntry {
+                title: "look".into(),
+                status: e::ProgramPlanStatus::Completed,
+            }],
+        }),
+        DomainEvent::ProgramTaskEnded(e::ProgramTaskEnded {
+            program_task_id: id,
+            ending: p::ProgramTaskEnding::Finished,
+            worked_ms: 9,
+            report: Some(report),
+        }),
+    ]
 }
 
 /// A person's decline, ending two held calls.

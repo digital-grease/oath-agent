@@ -209,6 +209,12 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("credits", true),
             ("plan_share", true),
             ("own_rules", true),
+            // Shows it no file, keeps no conversation and gives it no way to
+            // sign in where it is left out.
+            ("own_files", true),
+            ("conversations", false),
+            ("sign_in", true),
+            ("keep_days", false),
             ("task_input", false),
         ],
     ),

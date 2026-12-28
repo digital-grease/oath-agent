@@ -242,17 +242,21 @@ impl InProcessSessionRuntime {
         };
         let (first, conversation) = chain(&self.db, earlier).map_err(as_capability_error)?;
         let conversation = conversation.ok_or_else(gone)?;
+        let Some(how) = known::Conversations::of(&target.agent.config) else {
+            return Err(cannot(format!(
+                "nothing goes on from task {}: {}",
+                earlier.id,
+                crate::program_worker::NOT_KEPT
+            )));
+        };
         let place = self
             .program_folder()
             .ok_or_else(gone)?
             .join(first.to_string())
             .join(CONVERSATION);
-        let Some(known) = known::known(target.agent.config.program) else {
-            return Ok(());
-        };
         oath_execution::program_agent::kept::KeptConversation::at(&place)
             .ok()
-            .and_then(|kept| kept.ready(known, &conversation).ok())
+            .and_then(|kept| kept.ready(&how, &conversation).ok())
             .ok_or_else(gone)
     }
 
@@ -273,14 +277,13 @@ impl InProcessSessionRuntime {
             .as_ref()
             .filter(|_| self.runs_programs())
             .ok_or_else(|| cannot("this host gives no task to agent programs".to_owned()))?;
-        let Some(known) = known::known(config.program) else {
+        known::Program::find(config, programs.home.as_deref())
+            .map_err(|error| cannot(error.to_string()))?;
+        let Some(way) = known::Way::of(config) else {
             return Ok(());
         };
-        known
-            .find(config, programs.home.as_deref())
-            .map_err(|error| cannot(error.to_string()))?;
         let missing = oath_execution::program_agent::start::missing_keyring_programs();
-        if !missing.is_empty() {
+        if way.keyring && !missing.is_empty() {
             return Err(cannot(format!(
                 "{name} needs {}, which this system does not have",
                 missing.join(" and ")
@@ -468,6 +471,14 @@ impl InProcessSessionRuntime {
             .ok_or_else(|| missing("view"))?;
         let folder = records.workspaces.directory(&view);
         drop(reader);
+        // Never begun afresh in an empty one: what it had done was there.
+        if !folder.is_dir() {
+            return Err(RuntimeError::Refused(
+                "the files it worked in are no longer here, so it cannot be gone on with; give \
+                 the task again as a new one"
+                    .to_owned(),
+            ));
+        }
         let (first, conversation) = chain(&self.db, given)?;
 
         let own = self
@@ -554,6 +565,7 @@ impl InProcessSessionRuntime {
                 offers: offers_file(&own, &agent.name),
             },
             context,
+            process_secrets: self.process_secrets(),
             name: agent.name,
             config: agent.config,
             search,
@@ -1622,7 +1634,7 @@ impl InProcessSessionRuntime {
                     },
                     caused_by,
                 )?;
-            } else if task.conversation_id.is_some() {
+            } else if task.conversation_id.is_some() && self.keeps_conversations(&task)? {
                 let pause = ProgramPause {
                     reason: ProgramPauseReason::HostStopped,
                     at: alive.unwrap_or_else(|| self.clock.now()),
@@ -1757,6 +1769,14 @@ impl InProcessSessionRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Whether the conversation of `task`'s program is kept, to be taken up again.
+    fn keeps_conversations(&self, task: &ProgramTask) -> RuntimeResult<bool> {
+        Ok(
+            extension_repo::get_program_agent(&self.db.reader()?, task.integration_id)?
+                .is_some_and(|agent| known::Conversations::of(&agent.config).is_some()),
+        )
     }
 
     /// Whether the session has ended, so that nothing works for it any more.
@@ -2097,7 +2117,7 @@ fn of_the_host(error: std::io::Error) -> RuntimeError {
 }
 
 /// A folder of this host's own, made private where it is not there.
-fn private_folder(path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn private_folder(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
         .recursive(true)

@@ -191,7 +191,7 @@ for line in sys.stdin:
 /// The material the resolver hands out, from the test's own source and
 /// never the keyring.
 #[derive(Debug)]
-struct Fixed;
+pub(crate) struct Fixed;
 
 impl CredentialResolver for Fixed {
     fn resolve(&self, name: &str, _: &[CredentialSource]) -> Result<Secret, CredentialError> {

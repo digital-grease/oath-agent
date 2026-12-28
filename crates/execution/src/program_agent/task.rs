@@ -6,7 +6,7 @@
 //! connect. What confines it, how long it may run and what became of it are the
 //! supervisor's and the caller's.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use oath_core::agent::EpistemicRole;
 use oath_core::egress::NetworkDestination;
@@ -14,7 +14,7 @@ use oath_core::process::CommandLine;
 use oath_core::program_agent::{ProgramAgentConfig, TaskInput};
 
 use super::kept::KeptConversation;
-use super::known::{self, KnownProgram, NotRunnable};
+use super::known::{self, Conversations, KnownProgram, NotRunnable, Program, Way};
 use super::sign_in::ProgramSignIn;
 use super::start::{self, Contents, Files, How, StartFolder};
 use super::tools_link::ToolsBinding;
@@ -140,11 +140,10 @@ impl ProgramRun<'_> {
     ///
     /// Returns [`NotStarted`] when it cannot be: nothing has run.
     pub fn prepare(&self) -> Result<PreparedRun, NotStarted> {
-        let destinations = known::destinations(self.config, false)?;
+        let program = Program::find(self.config, self.home)?;
         let Some(known) = known::known(self.config.program) else {
-            return self.prepare_command(destinations);
+            return self.prepare_command(program);
         };
-        let file = known.find(self.config, self.home)?;
         let sign_in = self
             .sign_in
             .ok_or_else(|| NotStarted::NotSignedIn(known.label.to_owned()))?;
@@ -157,8 +156,8 @@ impl ProgramRun<'_> {
         contents.shown = shown;
         let start = StartFolder::write(self.runtime, &contents)?;
         let mut mounts = start.mounts();
-        mounts.push(ExtensionMount::package(known.place(), file));
-        mounts.extend(self.kept.map(|kept| kept.mount(known)));
+        mounts.extend(program.mounts);
+        mounts.extend(self.conversations());
         mounts.extend(self.made.map(|made| made.mount(known)));
         let hidden: &[&str] = if self.trusted {
             &[]
@@ -185,8 +184,8 @@ impl ProgramRun<'_> {
                 &known.place(),
                 &known.arguments(),
             ),
-            destinations,
-            first_line: Some(sign_in.first_line()),
+            destinations: program.destinations,
+            first_line: sign_in.first_line(),
             tools: self.tools.cloned(),
             words_left_out,
             _start: start,
@@ -251,49 +250,41 @@ impl ProgramRun<'_> {
         (configuration, shown, left_out)
     }
 
+    /// What shows its conversations to it, for a program whose are kept.
+    fn conversations(&self) -> Option<ExtensionMount> {
+        Some(self.kept?.mount(&Conversations::of(self.config)?))
+    }
+
     /// The same, for a program its person gives the command of: run at its own
-    /// path, its folder shown there where it is not the system's.
-    fn prepare_command(
-        &self,
-        destinations: Vec<NetworkDestination>,
-    ) -> Result<PreparedRun, NotStarted> {
-        let (program, arguments) = self
-            .config
-            .command
-            .split_first()
-            .ok_or_else(|| NotRunnable::NotAProgram(PathBuf::new()))?;
-        let file = std::fs::canonicalize(program)
-            .map_err(|_| NotRunnable::NotAProgram(PathBuf::from(program)))?;
+    /// path, its folder shown there where it is not the system's, in a home that
+    /// holds its sign-in and those of its person's own files they name.
+    fn prepare_command(&self, program: Program) -> Result<PreparedRun, NotStarted> {
+        if Way::of(self.config).is_some() && self.sign_in.is_none() {
+            return Err(NotStarted::NotSignedIn(self.config.command.join(" ")));
+        }
         let converses = self.config.program.converses();
         let words = words(
             self.task,
             self.role == EpistemicRole::Implementer,
             self.config.commands,
         );
+        let (own, words_left_out) = own_files(self.config, self.home, self.secrets);
         let start = StartFolder::write(
             self.runtime,
             &Contents {
                 task: (!converses).then_some(words.as_str()),
-                ..Contents::default()
+                ..match self.sign_in {
+                    Some(sign_in) => sign_in.contents(own),
+                    None => Contents {
+                        home: own,
+                        ..Contents::default()
+                    },
+                }
             },
         )?;
         let mut mounts = start.mounts();
-        let shown = match &self.config.directory {
-            Some(directory) => {
-                let directory = std::fs::canonicalize(directory)
-                    .map_err(|_| NotRunnable::NotAProgram(PathBuf::from(directory)))?;
-                let within = file.starts_with(&directory);
-                mounts.push(ExtensionMount::package(
-                    directory.to_string_lossy().into_owned(),
-                    directory,
-                ));
-                within
-            }
-            None => false,
-        };
-        if !(shown || file.starts_with("/usr")) || !known::runnable(&file) {
-            return Err(NotRunnable::NotShown(file).into());
-        }
+        mounts.extend(program.mounts);
+        mounts.extend(self.conversations());
         Ok(PreparedRun {
             mounts,
             command: start::command(
@@ -302,17 +293,34 @@ impl ProgramRun<'_> {
                     TaskInput::Argument => How::Argument,
                     TaskInput::Stdin => How::Stdin,
                 },
-                &[],
-                &file.to_string_lossy(),
-                arguments,
+                program.environment,
+                &program.place,
+                &program.arguments,
             ),
-            destinations,
-            first_line: None,
+            destinations: program.destinations,
+            first_line: self.sign_in.and_then(ProgramSignIn::first_line),
             tools: self.tools.filter(|_| converses).cloned(),
-            words_left_out: 0,
+            words_left_out,
             _start: start,
         })
     }
+}
+
+/// Its person's own files that `config` names for a program given by its
+/// command, each at its place below their `home` and so in its own, read as a
+/// known program's words are: never one a system would run, nor one that holds
+/// a secret by its name; and how many were left out.
+#[must_use]
+pub fn own_files(
+    config: &ProgramAgentConfig,
+    home: Option<&Path>,
+    secrets: &SecretRules,
+) -> (Files, usize) {
+    let Some(home) = home.filter(|_| !config.own_files.is_empty()) else {
+        return (Files::new(), 0);
+    };
+    let names: Vec<&str> = config.own_files.iter().map(String::as_str).collect();
+    worker::words_below(home, &names, home, secrets)
 }
 
 #[cfg(test)]
