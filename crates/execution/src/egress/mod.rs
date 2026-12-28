@@ -118,6 +118,17 @@ pub const PROXY_ENVIRONMENT: &[(&str, &str)] = &[
     ("NO_PROXY", ""),
 ];
 
+/// The proxy of a command whose loopback is shared with its worker's others:
+/// at an address of its own there.
+#[must_use]
+pub fn proxy_url_at(address: std::net::Ipv4Addr) -> String {
+    format!("http://{address}:{PROXY_PORT}")
+}
+
+/// Such a command's `NO_PROXY`: what another command serves on their loopback
+/// is reached there and not through the gateway, which reaches nothing of it.
+pub const SHARED_NO_PROXY: &str = "localhost,127.0.0.1";
+
 /// Where a sandbox with network shows its gateway's socket, read-only.
 pub const SOCKET_TARGET: &str = "/run/oath/egress.sock";
 

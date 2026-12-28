@@ -75,13 +75,15 @@ pub const EXPLORER_CEILING: &[&str] = &[
 
 /// The built-in implementer's name.
 pub const IMPLEMENTER: &str = "implementer";
-/// Its version: 2, whose `implementer@2` may be handed write tools and
-/// executable exports.
-pub const IMPLEMENTER_VERSION: u32 = 2;
+/// Its version: 3, whose `implementer@3` may ask its person for a site a
+/// command of its needs, or for a credential through a stand-in, as
+/// `implementer@2` could not.
+pub const IMPLEMENTER_VERSION: u32 = 3;
 
-/// The capabilities `implementer@2` may hold: the explorer's, and every
+/// The capabilities `implementer@3` may hold: the explorer's, and every
 /// filesystem mutation and `exec`, each delegated only over its own
-/// `OVERLAY_RW` view. No background process and no signal; Python is refused to
+/// `OVERLAY_RW` view. A site and a stand-in are asked about for each process,
+/// and a credential's value and a secret path are never among them. No background process and no signal; Python is refused to
 /// every delegated agent, whatever it holds. Every item a delegation may hand:
 /// skills, MCP tools read or write, and executable skills' exports, each over
 /// that item alone.
@@ -97,6 +99,8 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
     "filesystem.delete",
     "filesystem.rename",
     "process.exec",
+    "network.connect",
+    "secrets.use",
     "agents.message",
     "integration.skill.read",
     "integration.mcp.read",
@@ -106,15 +110,17 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
 
 /// The built-in verifier's name.
 pub const VERIFIER: &str = "verifier";
-/// Its version: 3, whose `verifier@3` prefers a model family other than its
-/// implementer's, as `verifier@2` did, and may be handed read items. A version
-/// is never changed once recorded, so each is a new one.
-pub const VERIFIER_VERSION: u32 = 3;
+/// Its version: 4, whose `verifier@4` prefers a model family other than its
+/// implementer's and may be handed read items, as `verifier@3` did, and may ask
+/// its person for a site or a stand-in a check needs. A version is never
+/// changed once recorded, so each is a new one.
+pub const VERIFIER_VERSION: u32 = 4;
 
-/// The capabilities `verifier@3` may hold: the explorer's, and `exec` over its
+/// The capabilities `verifier@4` may hold: the explorer's, and `exec` over its
 /// own `EPHEMERAL` view, which is mounted read-write so it can build and test
-/// what it judges without being able to change it with its tools; and, as the
-/// explorer, the read items a delegation hands it.
+/// what it judges without being able to change it with its tools, with what the
+/// implementer's processes may ask for; and, as the explorer, the read items a
+/// delegation hands it.
 pub const VERIFIER_CEILING: &[&str] = &[
     "filesystem.read",
     "artifact.read",
@@ -123,6 +129,8 @@ pub const VERIFIER_CEILING: &[&str] = &[
     "memory.propose",
     "memory.note",
     "process.exec",
+    "network.connect",
+    "secrets.use",
     "agents.message",
     "integration.skill.read",
     "integration.mcp.read",
@@ -3703,7 +3711,7 @@ mod tests {
         }
         assert_eq!(
             (EXPLORER_VERSION, IMPLEMENTER_VERSION, VERIFIER_VERSION),
-            (2, 2, 3)
+            (2, 3, 4)
         );
     }
 

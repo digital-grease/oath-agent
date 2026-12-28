@@ -1243,9 +1243,9 @@ fn a_processs_limits_hold_through_its_sandbox() {
     assert_eq!(lab.used()[0].connections, 3);
 }
 
-// The sandbox resolves nothing itself: no resolver configuration and no hosts
-// file are in it, and a lookup of the very name its gateway resolves fails
-// inside, asking the gateway's resolver nothing.
+// The sandbox resolves nothing but itself: no resolver configuration is in it,
+// and a lookup of the very name its gateway resolves fails inside, asking the
+// gateway's resolver nothing. `localhost` is its own loopback.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_resolves_nothing_itself() {
@@ -1254,12 +1254,13 @@ fn the_sandbox_resolves_nothing_itself() {
         {"op": "resolve", "name": "service.example.com"},
         {"op": "resolve", "name": "example.com"},
         {"op": "exists", "path": "/etc/resolv.conf"},
-        {"op": "exists", "path": "/etc/hosts"},
         {"op": "exists", "path": "/etc/nsswitch.conf"},
+        {"op": "resolve", "name": "localhost"},
     ]));
     assert_eq!(found[0]["status"], "error", "{found:?}");
     assert_eq!(found[1]["status"], "error", "{found:?}");
-    assert_eq!(&statuses(&found)[2..], ["False", "False", "False"]);
+    assert_eq!(&statuses(&found)[2..4], ["False", "False"]);
+    assert_ne!(found[4]["status"], "error", "{found:?}");
     assert!(lab.resolver.asked().is_empty());
 }
 
@@ -2560,4 +2561,190 @@ fn an_extensions_launch_reaches_only_its_declared_destinations_and_no_refused_ad
         "{own:?}"
     );
     assert!(lab.sockets().is_empty(), "its gateway's socket removed");
+}
+
+// ── A worker's shared loopback ─────────────────────────────────────────────
+
+/// Run each script at once, each a command of its own through the process
+/// capability beside it, and return what each printed.
+async fn at_once(lab: &Lab, commands: Vec<(LocalProcess, String, Vec<String>)>) -> Vec<String> {
+    let mut running = Vec::new();
+    for (process, script, destinations) in commands {
+        let context = lab.context(lab.operation("exec"));
+        running.push(async move {
+            let request = ExecRequest {
+                argv: vec!["/usr/bin/python3".into(), "-c".into(), script],
+                cwd: None,
+                timeout_ms: Some(60_000),
+                elevation: network(&destinations),
+            };
+            let authorization = process
+                .authorize_exec(&context, &request.elevation)
+                .unwrap();
+            let outcome = process
+                .exec_authorized(authorization, &request, None, &mut Unjournaled)
+                .await
+                .unwrap();
+            let out = text(&outcome.stdout);
+            assert!(outcome.succeeded(), "{out}\n{}", text(&outcome.stderr));
+            // Past what this test binary prints as the sandbox's steps.
+            out.rsplit_once("said=")
+                .unwrap_or_else(|| panic!("{out}"))
+                .1
+                .trim()
+                .to_owned()
+        });
+    }
+    futures_util::future::join_all(running).await
+}
+
+/// Words every script here starts with.
+const SHARED: &str = r#"
+import http.server, os, socket, threading, time, urllib.request
+def serve(port, seconds):
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers(); self.wfile.write(b"a page")
+        def log_message(self, *a): pass
+    s = http.server.HTTPServer(("127.0.0.1", port), Page)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    time.sleep(seconds)
+def reach(url, tries=40):
+    for _ in range(tries):
+        try: return urllib.request.urlopen(url, timeout=5).read().decode()
+        except OSError as e: why = type(e).__name__; time.sleep(0.1)
+    return "no: " + why
+def raw(address, port, said):
+    try:
+        s = socket.create_connection((address, port), 3); s.settimeout(3)
+        s.sendall(said.encode()); return s.recv(200).decode() or "closed"
+    except OSError as e: return "no: " + type(e).__name__
+"#;
+
+fn shared(
+    rt: &tokio::runtime::Runtime,
+) -> oath_execution::sandbox::shared_loopback::SharedLoopback {
+    rt.block_on(
+        oath_execution::sandbox::shared_loopback::SharedLoopback::make(Path::new("/usr/bin/bwrap")),
+    )
+    .unwrap()
+}
+
+// A delegated worker's commands reach what one another serve on localhost, each
+// in a sandbox of its own. Nobody else's do: not another worker's, not a command
+// with a loopback of its own, not the host; and they reach nothing of the
+// host's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workers_commands_reach_one_anothers_servers_and_nobody_elses_do() {
+    let lab = Lab::new();
+    bubblewrap();
+    let rt = runtime();
+    let (own, other) = (shared(&rt), shared(&rt));
+    let hosts = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hosts_port = hosts.local_addr().unwrap().port();
+    let script = |body: &str| format!("{SHARED}\n{body}");
+    let page = "print('said=' + reach('http://localhost:8123/', 15))";
+    let said = rt.block_on(at_once(
+        &lab,
+        vec![
+            (
+                lab.process(false).sharing(own.clone()),
+                script("serve(8123, 6); print('said=served')"),
+                Vec::new(),
+            ),
+            (
+                lab.process(false).sharing(own.clone()),
+                script(&format!(
+                    "print('said=' + reach('http://localhost:8123/') + ', the host ' + \
+                     raw('127.0.0.1', {hosts_port}, 'x') + ', processes ' + \
+                     str(len([p for p in os.listdir('/proc') if p.isdigit()]) < 6))"
+                )),
+                Vec::new(),
+            ),
+            (lab.process(false).sharing(other), script(page), Vec::new()),
+            (lab.process(false), script(page), Vec::new()),
+        ],
+    ));
+    assert_eq!(said[0], "served");
+    assert_eq!(
+        said[1], "a page, the host no: ConnectionRefusedError, processes True",
+        "it reaches the other's server, and sees none of its processes"
+    );
+    assert_eq!(said[2], "no: URLError", "another worker's");
+    assert_eq!(said[3], "no: URLError", "a command with its own loopback");
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", 8123)).is_err(),
+        "nor the host"
+    );
+    // The record says which shared one.
+    let reader = lab.world.db.reader().unwrap();
+    let sharing: i64 = reader
+        .query_row(
+            "SELECT count(*) FROM sandboxes WHERE json_extract(spec, '$.shared_loopback')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sharing, 3);
+}
+
+// A site granted to one of a worker's commands is that one's: another of its
+// commands, on the same loopback, can find the first's proxy and is served
+// nothing through it. The one it was granted to reaches both the site and what
+// the others serve.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_site_granted_to_one_of_a_workers_commands_serves_no_other_of_them() {
+    let lab = Lab::new();
+    bubblewrap();
+    let p = lab.port();
+    let site = format!("service.example.com:{p}");
+    lab.allow_network(std::slice::from_ref(&site));
+    let rt = runtime();
+    let own = shared(&rt);
+    let script = |body: String| format!("{SHARED}\n{body}");
+    let connect = format!("CONNECT {site} HTTP/1.1\\r\\nHost: {site}\\r\\n\\r\\n");
+    let said = rt.block_on(at_once(
+        &lab,
+        vec![
+            (
+                lab.process(true).sharing(own.clone()),
+                script(format!(
+                    "proxy = os.environ['HTTP_PROXY']\n\
+                     got = reach('http://{site}/')\n\
+                     beside = reach('http://localhost:8124/')\n\
+                     time.sleep(3)\n\
+                     print('said=' + str(got == {SERVED:?}) + ' ' + beside + ' ' + \
+                     os.environ['NO_PROXY'] + ' ' + str(proxy != 'http://127.0.0.1:3128'))"
+                )),
+                vec![site.clone()],
+            ),
+            (
+                lab.process(false).sharing(own.clone()),
+                // Every listener on the loopback is there for it to see.
+                script(format!(
+                    "threading.Thread(target=serve, args=(8124, 60), daemon=True).start()\n\
+                     found = None\n\
+                     while not found:\n\
+                     \x20   for line in open('/proc/net/tcp').read().splitlines()[1:]:\n\
+                     \x20       address, port = line.split()[1].split(':')\n\
+                     \x20       if port == '0C38' and line.split()[3] == '0A':\n\
+                     \x20           found = '.'.join(str(b) for b in bytes.fromhex(address)[::-1])\n\
+                     \x20   time.sleep(0.05)\n\
+                     found = raw(found, 3128, '{connect}')\n\
+                     time.sleep(3)\n\
+                     print('said=' + found)"
+                )),
+                Vec::new(),
+            ),
+        ],
+    ));
+    assert_eq!(said[0], "True a page localhost,127.0.0.1 True");
+    assert!(
+        said[1] == "closed" || said[1] == "no: ConnectionResetError",
+        "its proxy says nothing to another sandbox: {}",
+        said[1]
+    );
+    assert_eq!(lab.used().iter().map(|u| u.connections).sum::<u32>(), 1);
 }

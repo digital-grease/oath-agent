@@ -104,6 +104,13 @@ of yours). An answer covers the resource it was asked for and no other.
 - `oath approval show <approval>` prints everything a waiting call would
   send.
 
+A child agent asks as the main agent does. A command of its own that
+needs a site asks you for it, the question naming the child, the command
+and the site; so does one that needs a credential, which it uses without
+ever holding it. A child is never given a credential's value, nor shown a
+file that looks like it holds a secret: the main agent does what needs
+one.
+
 A child agent's changes reach your folder only once a verifier child
 has passed them and they are published, by you or by the agent with your
 answer. That question names the verifier, the revision of your folder it

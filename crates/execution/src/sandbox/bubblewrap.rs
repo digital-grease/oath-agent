@@ -145,7 +145,7 @@ pub(crate) const PRLIMIT: &str = "/usr/bin/prlimit";
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The sandbox's host name, so a process cannot learn the host's.
-const HOSTNAME: &str = "oath-sandbox";
+pub(super) const HOSTNAME: &str = "oath-sandbox";
 
 /// The shell the trampoline runs in. A system path, never looked up.
 pub const TRAMPOLINE_SHELL: &str = "/bin/sh";
@@ -354,6 +354,10 @@ fn host_binary_descriptors(
     out
 }
 
+/// The descriptor the host maps a sandbox's own names onto
+/// ([`super::names::DESCRIPTOR`]).
+const NAMES_FD: &str = "9";
+
 /// [`STEP_FD`] as a number, for the mapping.
 const STEP_DESCRIPTOR: std::os::fd::RawFd = 5;
 
@@ -408,6 +412,12 @@ impl BubblewrapBackend {
         bindings: &HostBindings,
     ) -> Result<Vec<OsString>, SandboxRefusal> {
         refuse_unenforced(spec)?;
+        if spec.shared_loopback != bindings.shared_loopback.is_some() {
+            return Err(SandboxRefusal::new(
+                SandboxDenialReason::BackendFailed,
+                "whether a sandbox shares its loopback is not what this host bound for it",
+            ));
+        }
         // Before the gateway's check, whose environment holds the cache's
         // variables.
         check_toolchain(spec, bindings)?;
@@ -447,7 +457,6 @@ impl BubblewrapBackend {
             "--unshare-user",
             "--unshare-ipc",
             "--unshare-pid",
-            "--unshare-net",
             "--unshare-uts",
             "--unshare-cgroup",
             "--disable-userns",
@@ -473,9 +482,24 @@ impl BubblewrapBackend {
             };
             push(&["--setenv".as_ref(), name.as_ref(), value]);
         }
-        // The proxy, for a sandbox with network: constants too.
+        // A namespace of its own with loopback alone, unless its launch
+        // joined one its worker's commands share, which has no more in it.
+        if bindings.shared_loopback.is_none() {
+            push(&["--unshare-net".as_ref()]);
+        }
+        // The proxy, for a sandbox with network: constants too, but for where
+        // it listens in a shared network and what is reached beside it there.
         if spec.network != oath_core::sandbox::NetworkPolicy::Off {
+            let shared = bindings
+                .shared_loopback
+                .as_ref()
+                .map(|shared| crate::egress::proxy_url_at(shared.proxy()));
             for (name, value) in crate::egress::PROXY_ENVIRONMENT {
+                let value = match &shared {
+                    Some(_) if *name == "NO_PROXY" => crate::egress::SHARED_NO_PROXY,
+                    Some(proxy) => proxy,
+                    None => value,
+                };
                 push(&["--setenv".as_ref(), name.as_ref(), value.as_ref()]);
             }
         }
@@ -657,6 +681,13 @@ impl BubblewrapBackend {
                 MountSource::PrivateTmpfs => push(&["--tmpfs".as_ref(), target]),
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
                 MountSource::Dev => push(&["--dev".as_ref(), target]),
+                // Copied from the descriptor each launch maps, so it is no
+                // file of the host's that could be another.
+                MountSource::LocalNames => push(&[
+                    "--ro-bind-data".as_ref(),
+                    NAMES_FD.as_ref(),
+                    super::names::TARGET.as_ref(),
+                ]),
                 // The bundle of the system's roots and the host's authority
                 // a stand-in's process trusts, from its gateway, read-only;
                 // checked above.
@@ -1424,7 +1455,9 @@ impl BubblewrapBackend {
         let Some(egress) = &bindings.egress else {
             return out;
         };
-        let start = egress.forwarder.start_command();
+        let start = egress
+            .forwarder
+            .start_command(bindings.shared_loopback.as_ref().map(|s| s.proxy()));
         out.extend([
             TRAMPOLINE_SHELL.into(),
             "-c".into(),
@@ -1462,8 +1495,13 @@ impl BubblewrapBackend {
             } else {
                 OsString::new()
             },
-            prepared.launcher.clone().into(),
         ];
+        // Joined before bubblewrap builds anything, so everything it builds
+        // is in it.
+        if prepared.shared_loopback.is_some() {
+            out.extend(super::shared_loopback::SharedLoopback::joining());
+        }
+        out.push(prepared.launcher.clone().into());
         out.extend(prepared.options.iter().cloned());
         // After the environment's constants, so the values join them; never
         // a value itself.
@@ -1510,10 +1548,16 @@ impl BubblewrapBackend {
             .env_clear()
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        let mut mappings = vec![FdMapping {
-            parent_fd: prepared.sealed_filter.reopen()?,
-            child_fd: FILTER_DESCRIPTOR,
-        }];
+        let mut mappings = vec![
+            FdMapping {
+                parent_fd: prepared.sealed_filter.reopen()?,
+                child_fd: FILTER_DESCRIPTOR,
+            },
+            FdMapping {
+                parent_fd: super::names::descriptor()?,
+                child_fd: super::names::DESCRIPTOR,
+            },
+        ];
         if let Some(secrets) = secrets {
             mappings.push(FdMapping {
                 parent_fd: secrets.reopen()?,
@@ -1527,6 +1571,14 @@ impl BubblewrapBackend {
                 mappings.push(FdMapping {
                     parent_fd,
                     child_fd: *child_fd,
+                });
+            }
+        }
+        if let Some(shared) = &prepared.shared_loopback {
+            for (child_fd, parent_fd) in shared.descriptors()? {
+                mappings.push(FdMapping {
+                    parent_fd,
+                    child_fd,
                 });
             }
         }
@@ -1636,6 +1688,7 @@ impl BubblewrapBackend {
             wrapper: Self::wrapper_with(spec, bindings),
             masks: bindings.masks.clone(),
             executables: host_binary_descriptors(spec, bindings),
+            shared_loopback: bindings.shared_loopback.clone(),
             syscall_filter,
             sealed_filter,
         })
@@ -1864,6 +1917,7 @@ impl SandboxBackend for BubblewrapBackend {
         let layout = super::SystemLayout::discover();
         let spec = super::derive_spec(super::WorkspaceAccess::Hidden, false, &layout);
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
@@ -2202,6 +2256,7 @@ mod tests {
         let layout = SystemLayout::discover();
         let spec = derive_spec(WorkspaceAccess::Hidden, false, &layout);
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
@@ -2264,6 +2319,7 @@ mod tests {
 
     fn bindings() -> HostBindings {
         HostBindings {
+            shared_loopback: None,
             workspace_root: PathBuf::from("/host/projects/secret-name"),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2324,6 +2380,7 @@ mod tests {
         std::fs::write(folder.join("bin/ant"), "").unwrap();
         let bound = |reserved: crate::reserved::ReservedDirectories| {
             let bindings = HostBindings {
+                shared_loopback: None,
                 reserved,
                 toolchain: Some(super::super::toolchain::ToolchainBinding {
                     folders: [(TARGET.to_owned(), folder.clone())].into(),
@@ -2416,6 +2473,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join(".git")).unwrap();
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2445,6 +2503,7 @@ mod tests {
     /// The options for a writable workspace at `root`.
     fn writable_options(root: &Path) -> Result<Vec<String>, SandboxRefusal> {
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2529,6 +2588,7 @@ mod tests {
         reserved: crate::reserved::ReservedDirectories,
     ) -> Result<Vec<String>, SandboxRefusal> {
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2609,6 +2669,7 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2701,6 +2762,7 @@ mod tests {
     fn a_spec_binding_more_than_a_thousand_protected_paths_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2808,6 +2870,7 @@ mod tests {
             &launch,
         );
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             ..bindings()
@@ -2856,6 +2919,7 @@ mod tests {
             );
         }
         let without = HostBindings {
+            shared_loopback: None,
             masks: None,
             ..bindings.clone()
         };
@@ -2932,6 +2996,7 @@ mod tests {
             (MountSource::HostBinary, MountAccess::ReadOnly, None)
         );
         let bound = HostBindings {
+            shared_loopback: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..bindings()
@@ -2955,6 +3020,7 @@ mod tests {
         // the forwarder's script.
         let gateway = crate::sandbox::with_landlock(gateway_spec(), &applied);
         let bound = HostBindings {
+            shared_loopback: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..gateway_bindings(true)
@@ -3051,6 +3117,7 @@ mod tests {
             &Landlock::new(Probe::Offered, Some(step.clone())),
         );
         let bound = HostBindings {
+            shared_loopback: None,
             landlock: Some(step),
             toolchain: None,
             ..bindings()
@@ -3085,6 +3152,7 @@ mod tests {
             &Landlock::new(Probe::Offered, Some(landlock_step())),
         );
         let bound = HostBindings {
+            shared_loopback: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..bindings()
@@ -3176,6 +3244,7 @@ mod tests {
             &launch,
         );
         let bindings = HostBindings {
+            shared_loopback: None,
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             landlock: None,
@@ -3294,6 +3363,7 @@ mod tests {
         // was not judged.
         let (root, spec, bindings) = masked_launch();
         let without = HostBindings {
+            shared_loopback: None,
             masks: None,
             landlock: None,
             toolchain: None,
@@ -3490,6 +3560,7 @@ mod tests {
 
     fn gateway_bindings(egress: bool) -> HostBindings {
         HostBindings {
+            shared_loopback: None,
             layout: gateway_layout(),
             egress: egress.then(|| crate::sandbox::EgressBinding {
                 socket: PathBuf::from("/run/user/1000/oath/egress/1-2/p.sock"),
@@ -4166,6 +4237,7 @@ mod tests {
         // holding references reads them from descriptor 4.
         let spec = derive_spec(WorkspaceAccess::Hidden, false, &bindings().layout);
         let prepared = PreparedSandbox {
+            shared_loopback: None,
             spec: spec.clone(),
             launcher: PathBuf::from("/usr/bin/bwrap"),
             options: BubblewrapBackend::options(&spec, &bindings()).unwrap(),

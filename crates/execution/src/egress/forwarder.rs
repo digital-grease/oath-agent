@@ -24,7 +24,8 @@
 //!    child, never the command's, which can wait for its own children
 //!    without meeting it.
 //! 2. **`serve`** takes the socket from its standard input and relays each
-//!    connection to [`super::SOCKET_TARGET`], until the sandbox ends: when
+//!    connection to [`super::SOCKET_TARGET`], in a loopback its sandbox shares
+//!    only those of its own sandbox's processes, until the sandbox ends: when
 //!    the command exits, bubblewrap's init exits and the kernel ends every
 //!    other process of the PID namespace.
 //!
@@ -40,7 +41,7 @@
 
 use std::ffi::OsString;
 use std::io::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
@@ -49,6 +50,10 @@ pub const START: &str = "start";
 
 /// The last argument of its second.
 pub const SERVE: &str = "serve";
+
+/// The word before the address a forwarder listens at in a loopback its
+/// sandbox shares.
+pub const AT: &str = "at";
 
 /// What the first step prints once its socket is listening.
 pub const READY: &str = "oath-egress-forwarder: listening";
@@ -105,11 +110,15 @@ impl Forwarder {
     }
 
     /// Its argument vector inside the sandbox, its first step's: the bound
-    /// executable, its arguments, and [`START`].
+    /// executable, its arguments, where it listens when its sandbox shares its
+    /// loopback, after [`AT`], and [`START`].
     #[must_use]
-    pub fn start_command(&self) -> Vec<OsString> {
+    pub fn start_command(&self, shared: Option<Ipv4Addr>) -> Vec<OsString> {
         let mut out = vec![OsString::from(super::FORWARDER_TARGET)];
         out.extend(self.arguments.iter().cloned());
+        if let Some(address) = shared {
+            out.extend([AT.into(), address.to_string().into()]);
+        }
         out.push(START.into());
         out
     }
@@ -144,7 +153,7 @@ struct Linger {
 pub fn run(arguments: &[OsString]) -> i32 {
     match arguments.last().and_then(|a| a.to_str()) {
         Some(START) if arguments.len() >= 2 => start(arguments),
-        Some(SERVE) => serve(),
+        Some(SERVE) => serve(shared_at(arguments)),
         _ => {
             let _ = writeln!(
                 std::io::stderr(),
@@ -155,13 +164,77 @@ pub fn run(arguments: &[OsString]) -> i32 {
     }
 }
 
+/// Where a forwarder whose sandbox shares its loopback listens, as its
+/// arguments say; `None` for one whose loopback is its sandbox's own.
+fn shared_at(arguments: &[OsString]) -> Option<Ipv4Addr> {
+    let [.., word, address, _] = arguments else {
+        return None;
+    };
+    (word == AT)
+        .then(|| address.to_str()?.parse().ok())
+        .flatten()
+}
+
+/// Whether the socket at the other end of a connection from `client` to
+/// `server`, both on loopback, is one a process of this sandbox holds open.
+///
+/// A shared loopback has other sandboxes' processes on it, which a site granted
+/// to this one's is not for. The kernel's table of connections, which is the
+/// network's, names the other end's socket, and only a process of this
+/// sandbox's own is to be seen in its `/proc`: so a socket no process there
+/// holds is somebody else's. Anything that cannot be read is no.
+fn from_this_sandbox(client: SocketAddr, server: SocketAddr) -> bool {
+    let (SocketAddr::V4(client), SocketAddr::V4(server)) = (client, server) else {
+        return false;
+    };
+    // The kernel writes an address as its bytes read as one number.
+    let written = |at: std::net::SocketAddrV4| {
+        format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(at.ip().octets()),
+            at.port()
+        )
+    };
+    let (theirs, ours) = (written(client), written(server));
+    let Ok(table) = std::fs::read_to_string("/proc/self/net/tcp") else {
+        return false;
+    };
+    let Some(inode) = table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        (fields.get(1) == Some(&theirs.as_str()) && fields.get(2) == Some(&ours.as_str()))
+            .then(|| fields.get(9).map(|inode| (*inode).to_owned()))
+            .flatten()
+    }) else {
+        return false;
+    };
+    let wanted = format!("socket:[{inode}]");
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    processes
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|process| std::fs::read_dir(process.path().join("fd")).ok())
+        .flat_map(|descriptors| descriptors.flatten())
+        .any(|descriptor| {
+            std::fs::read_link(descriptor.path())
+                .is_ok_and(|open| open.as_os_str() == wanted.as_str())
+        })
+}
+
 fn start(arguments: &[OsString]) -> i32 {
-    let listener = match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, super::PROXY_PORT)) {
+    let address = shared_at(arguments).unwrap_or(Ipv4Addr::LOCALHOST);
+    let listener = match std::net::TcpListener::bind((address, super::PROXY_PORT)) {
         Ok(listener) => listener,
         Err(error) => {
             let _ = writeln!(
                 std::io::stderr(),
-                "oath egress forwarder: 127.0.0.1:{} could not be bound: {error}",
+                "oath egress forwarder: {address}:{} could not be bound: {error}",
                 super::PROXY_PORT
             );
             return 1;
@@ -193,7 +266,7 @@ fn start(arguments: &[OsString]) -> i32 {
     }
 }
 
-fn serve() -> i32 {
+fn serve(shared: Option<Ipv4Addr>) -> i32 {
     let socket = match std::io::stdin().as_fd().try_clone_to_owned() {
         Ok(socket) => socket,
         Err(_) => return 1,
@@ -215,7 +288,7 @@ fn serve() -> i32 {
         };
         let relays = Arc::new(tokio::sync::Semaphore::new(MAX_RELAYS));
         loop {
-            let Ok((mut tcp, _)) = listener.accept().await else {
+            let Ok((mut tcp, client)) = listener.accept().await else {
                 // Out of descriptors, or a connection gone before it was
                 // taken: the next may be taken.
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -224,6 +297,14 @@ fn serve() -> i32 {
             let Ok(permit) = Arc::clone(&relays).try_acquire_owned() else {
                 continue;
             };
+            let ours = shared.is_none()
+                || tcp
+                    .local_addr()
+                    .is_ok_and(|server| from_this_sandbox(client, server));
+            if !ours {
+                // Another sandbox's: closed, and nothing said to it.
+                continue;
+            }
             tokio::spawn(async move {
                 let _permit = permit;
                 if let Ok(unix) = tokio::net::UnixStream::connect(super::SOCKET_TARGET).await {

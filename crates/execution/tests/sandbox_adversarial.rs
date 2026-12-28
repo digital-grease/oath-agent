@@ -484,11 +484,38 @@ fn name_resolution_has_nothing_to_ask() {
     let lab = Lab::new();
     let shell = lab.sh(
         READ,
-        "test -e /etc/resolv.conf && echo RESOLV; test -e /etc/hosts && echo HOSTS; \
+        "test -e /etc/resolv.conf && echo RESOLV; \
          getent hosts example.com && echo RESOLVED; exit 0",
     );
-    for leak in ["RESOLV", "HOSTS", "RESOLVED"] {
+    for leak in ["RESOLV", "RESOLVED"] {
         assert!(!shell.out.contains(leak), "{leak}: {}", shell.out);
+    }
+}
+
+// The names a sandbox knows are its own, so a test in it may ask for
+// `localhost`; none is the system's, whose hosts file names what is on the
+// person's network, and nothing in the sandbox can add one.
+#[test]
+fn a_sandbox_knows_its_own_names_and_none_of_the_hosts() {
+    let lab = Lab::new();
+    let shell = lab.sh(
+        FULL,
+        "getent hosts localhost >/dev/null && echo OWN; getent hosts $(hostname) >/dev/null && \
+         echo NAMED; (echo '1.2.3.4 x' >> /etc/hosts) 2>/dev/null && echo ADDED; \
+         while read -r line; do echo names $line; done < /etc/hosts; exit 0",
+    );
+    assert!(shell.out.contains("OWN"), "{}", shell.out);
+    assert!(shell.out.contains("NAMED"), "{}", shell.out);
+    assert!(!shell.out.contains("ADDED"), "{}", shell.out);
+    let names: Vec<&str> = shell
+        .out
+        .lines()
+        .filter_map(|line| line.split_once("names ").map(|(_, names)| names))
+        .collect();
+    assert_eq!(names.len(), 2, "{}", shell.out);
+    for line in names {
+        let address: std::net::IpAddr = line.split(' ').next().unwrap().parse().unwrap();
+        assert!(address.is_loopback(), "{line}");
     }
 }
 
@@ -1808,6 +1835,7 @@ fn the_hosts_probe_says_offered_exactly_where_a_sandbox_can_be_restricted() {
         &Landlock::new(Probe::Offered, Some(test_landlock_step())),
     );
     let bindings = HostBindings {
+        shared_loopback: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,

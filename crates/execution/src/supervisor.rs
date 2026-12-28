@@ -141,6 +141,10 @@ pub struct Elevated {
     /// The secret paths it was granted the read of, which its sandbox
     /// leaves unmasked.
     pub secret_paths: Vec<String>,
+    /// The loopback it shares with the other commands of its delegated
+    /// worker; `None` for a process whose loopback is its own. Not a grant:
+    /// nothing is on it but what that worker's commands serve.
+    pub shared_loopback: Option<crate::sandbox::shared_loopback::SharedLoopback>,
 }
 
 impl Elevated {
@@ -888,6 +892,7 @@ impl ProcessSupervisor {
         spec = self.restricted(spec);
         let spec_digest = oath_store::artifact::content_digest(&spec.canonical_bytes());
         let bindings = HostBindings {
+            shared_loopback: None,
             // Hidden: the sandbox mounts no workspace, so none is bound.
             workspace_root: PathBuf::new(),
             layout: self.layout.clone(),
@@ -1237,6 +1242,7 @@ impl ProcessSupervisor {
             .map(|(reference, _)| reference.clone())
             .collect();
         spec = crate::sandbox::with_gateway(spec, &elevated.destinations, &self.layout);
+        spec.shared_loopback = elevated.shared_loopback.is_some();
         // The person's toolchain, for a command's or a kernel's sandbox:
         // each folder judged again and walked for its secrets, and the
         // build cache.
@@ -1369,6 +1375,11 @@ impl ProcessSupervisor {
                 .as_ref()
                 .filter(|placed| !placed.is_empty())
                 .map(crate::sandbox::toolchain::Placed::binding),
+            // Its proxy, where it has one, at an address of the process's
+            // own.
+            shared_loopback: elevated.shared_loopback.as_ref().map(|shared| {
+                gateway_process.map_or_else(|| shared.clone(), |id| shared.for_process(id))
+            }),
         };
 
         let prepared = match self.backend.prepare(&spec, &bindings).await {

@@ -236,9 +236,20 @@ pub struct ProcessAuthority {
     pub(crate) extension_id: Option<ExtensionId>,
 }
 
-/// The refusal a child agent's call naming `grants` or `env_refs` meets: its
-/// elevation waits for the maintainer to place it.
-pub const CHILD_ELEVATION_REFUSED: &str = "a child agent's process may name no grants and no env_refs: a process's own network and secrets are a root agent's to ask for";
+/// The refusal a delegated worker's call naming a secret path meets. A worker's
+/// process may ask its person for a site, or for a credential through a
+/// stand-in, which it never holds; what a secret file says it could only be
+/// given to keep.
+pub const WORKER_SECRET_PATH_REFUSED: &str = "a delegated worker's process is never shown a secret path: ask the agent that delegated the task to do what needs it";
+
+/// Why a worker's process is not given the value of the credential `name`.
+fn worker_value_refused(name: &str) -> String {
+    format!(
+        "credential binding {name} gives its value, which a delegated worker's process is never \
+         given; a person may declare its destinations and how it is sent in credentials.toml, \
+         and it is then used without the worker holding it"
+    )
+}
 
 /// A process's elevation, checked: the destinations its grants name, each
 /// once, and its references as (variable, binding name).
@@ -822,9 +833,12 @@ pub struct LocalProcess {
     /// read-only over a writable workspace unless its agent holds standing
     /// authority to write them.
     classified: crate::protected::ClassifiedPaths,
-    /// Where its processes' secret references are resolved, for a root
-    /// agent's; `None` refuses every reference.
+    /// Where its processes' secret references are resolved, for a delegated
+    /// worker's through stand-ins alone; `None` refuses every reference.
     secrets: Option<Arc<dyn crate::process_secrets::ProcessSecrets>>,
+    /// The loopback its processes share with one another, for a delegated
+    /// worker's; `None` gives each its own.
+    shared_loopback: Option<crate::sandbox::shared_loopback::SharedLoopback>,
 }
 
 impl LocalProcess {
@@ -844,11 +858,12 @@ impl LocalProcess {
             mounts: None,
             classified: crate::protected::ClassifiedPaths::none(),
             secrets: None,
+            shared_loopback: None,
         }
     }
 
     /// The same capability, its processes' secret references resolved by
-    /// `secrets`: a root agent's alone.
+    /// `secrets`: for a delegated worker's, those used through a stand-in.
     #[must_use]
     pub fn with_secrets(
         mut self,
@@ -862,7 +877,8 @@ impl LocalProcess {
     /// the process asks for itself.
     ///
     /// Asking for nothing, this is `base` alone, as before. Otherwise: a
-    /// child's call is refused; the elevation is checked; each reference's
+    /// delegated worker's call naming a secret path, or a credential that
+    /// gives its value, is refused; the elevation is checked; each reference's
     /// binding is found and a revoked one refused, and a stand-in's
     /// destinations join those the process asks `network.connect` over,
     /// within the same bound; the process's identity is minted, for the
@@ -881,13 +897,26 @@ impl LocalProcess {
         if elevation.is_empty() {
             return scoped.authorize_all(self.broker.as_ref(), &[base]);
         }
-        if self.view.is_some() {
-            return Err(CapabilityError::InvalidArguments {
-                detail: CHILD_ELEVATION_REFUSED.to_owned(),
-            });
-        }
         let (destinations, references) = check_elevation(elevation)?;
         let secret_paths = check_secret_paths(elevation, &self.classified.secrets().rules())?;
+        if self.view.is_some() {
+            if !secret_paths.is_empty() {
+                return Err(CapabilityError::InvalidArguments {
+                    detail: WORKER_SECRET_PATH_REFUSED.to_owned(),
+                });
+            }
+            for (_, name) in &references {
+                let gives_its_value = match &self.secrets {
+                    Some(source) => source.binding(name)?.is_some_and(|b| b.reveal),
+                    None => false,
+                };
+                if gives_its_value {
+                    return Err(CapabilityError::InvalidArguments {
+                        detail: worker_value_refused(name),
+                    });
+                }
+            }
+        }
         authorize_elevated(
             &scoped,
             self.broker.as_ref(),
@@ -908,7 +937,21 @@ impl LocalProcess {
         &self,
         authorization: &Authorization,
     ) -> CapabilityResult<crate::supervisor::Elevated> {
-        elevate(authorization, self.secrets.as_deref())
+        elevate(authorization, self.secrets.as_deref()).map(|elevated| {
+            crate::supervisor::Elevated {
+                shared_loopback: self.shared_loopback.clone(),
+                ..elevated
+            }
+        })
+    }
+
+    /// The same capability, its processes sharing `loopback` with one another:
+    /// one delegated worker's, so that a test reaches the server started
+    /// before it.
+    #[must_use]
+    pub fn sharing(mut self, loopback: crate::sandbox::shared_loopback::SharedLoopback) -> Self {
+        self.shared_loopback = Some(loopback);
+        self
     }
 
     /// The same capability, its processes' writable workspaces protecting
@@ -1622,6 +1665,7 @@ pub fn elevate(
         }
     }
     Ok(crate::supervisor::Elevated {
+        shared_loopback: None,
         process_id: Some(process.process_id),
         destinations: process.destinations.clone(),
         secrets: values,

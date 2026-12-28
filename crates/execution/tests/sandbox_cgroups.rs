@@ -302,6 +302,7 @@ fn launched(
     let layout = SystemLayout::discover();
     let spec = derive_spec(WorkspaceAccess::Hidden, false, &layout);
     let bindings = HostBindings {
+        shared_loopback: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,
@@ -1334,6 +1335,7 @@ fn spawned_by(
     let layout = SystemLayout::discover();
     let spec = derive_spec(WorkspaceAccess::Hidden, false, &layout);
     let bindings = HostBindings {
+        shared_loopback: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,

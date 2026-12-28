@@ -79,6 +79,7 @@ landlock = { workspace = true }
 zbus = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 # This crate's own tests, with the egress gateway's test seam.
 oath-execution = { path = ".", features = ["egress-test-seam"] }
 tempfile = { workspace = true }

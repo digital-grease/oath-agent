@@ -715,6 +715,7 @@ fn record_a_kernel_save(lab: &Lab, session_id: SessionId) -> oath_core::ids::Art
         task_id: Some(task_id),
         spec_digest: ContentDigest::new(DigestAlgorithm::Blake3, vec![3; 32]).unwrap(),
         spec: SandboxSpec {
+            shared_loopback: false,
             landlock: None,
             path: Vec::new(),
             secrets: Vec::new(),

@@ -36,9 +36,11 @@ pub mod landlock;
 #[doc(hidden)]
 pub mod filter_probe;
 #[cfg(target_os = "linux")]
+pub mod names;
 pub mod orphans;
 #[cfg(target_os = "linux")]
 pub mod secret_environment;
+pub mod shared_loopback;
 #[cfg(target_os = "linux")]
 pub mod syscall_filter;
 // The person's toolchain folders and build cache.
@@ -944,6 +946,12 @@ pub fn derive_spec(
     };
     mounts.push(private("/proc", MountSource::Proc));
     mounts.push(private("/dev", MountSource::Dev));
+    mounts.push(SandboxMount {
+        target: names::TARGET.to_owned(),
+        source: MountSource::LocalNames,
+        host_path: None,
+        access: MountAccess::ReadOnly,
+    });
     mounts.push(private("/tmp", MountSource::PrivateTmpfs));
     mounts.push(private(HOME_TARGET, MountSource::PrivateTmpfs));
     let workspace = match access {
@@ -985,6 +993,7 @@ pub fn derive_spec(
         }
     }
     SandboxSpec {
+        shared_loopback: false,
         secrets: Vec::new(),
         mounts,
         network: NetworkPolicy::Off,
@@ -1043,6 +1052,10 @@ pub struct HostBindings {
     /// cache's variables: `None` for a process that binds none, whose spec
     /// naming either is then refused.
     pub toolchain: Option<toolchain::ToolchainBinding>,
+    /// The network the process shares with the other commands of its worker,
+    /// and where its proxy listens there: `None` for a process whose loopback
+    /// is its own, whose spec naming it shared is then refused.
+    pub shared_loopback: Option<shared_loopback::SharedLoopback>,
 }
 
 /// Where a process's gateway and the forwarder it starts are on the host.
@@ -1105,6 +1118,8 @@ pub struct PreparedSandbox {
     /// The host's own executable, for each mount its options bind from a
     /// descriptor, with the descriptor number each launch maps it onto.
     executables: Vec<(std::os::fd::RawFd, executable::HostExecutable)>,
+    /// The network each launch joins, where its loopback is shared.
+    shared_loopback: Option<shared_loopback::SharedLoopback>,
     #[cfg(target_os = "linux")]
     syscall_filter: syscall_filter::SyscallFilterProgram,
     /// The program, sealed, for the trampoline to open.

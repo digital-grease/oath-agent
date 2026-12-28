@@ -1,7 +1,7 @@
 //! Agent profiles a host loads from configuration.
 //!
 //! ```text
-//! compiled in                          BUILTIN    root@1, explorer@2, implementer@2, verifier@3
+//! compiled in                          BUILTIN    root@1, explorer@2, implementer@3, verifier@4
 //! /etc/oath/profiles/<name>.toml       SYSTEM
 //! $XDG_CONFIG_HOME/oath/profiles/      USER       where `oath profile adopt` writes
 //! <root>/.oath/profiles/               PROJECT    only for a trusted root, only a variant
@@ -1002,7 +1002,7 @@ mod tests {
             file(
                 "implementer",
                 crate::agents::IMPLEMENTER_VERSION + 1,
-                "capability_ceiling = [\"filesystem.read\", \"network.connect\"]\n",
+                "capability_ceiling = [\"filesystem.read\", \"secrets.reveal\"]\n",
             )
             .replace("REVIEWER", "IMPLEMENTER"),
         );
@@ -1044,7 +1044,7 @@ mod tests {
         assert_eq!(
             implementer.definition.capability_ceiling,
             ["filesystem.read".parse::<Capability>().unwrap()],
-            "the built-in's ceiling bounds it: no network"
+            "the built-in's ceiling bounds it: no secret's value"
         );
         // A built-in name at its own version is refused, the built-in stays.
         assert_eq!(

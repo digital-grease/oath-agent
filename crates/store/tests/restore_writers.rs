@@ -82,6 +82,7 @@ fn wrote(path: &str, byte: u8) -> DispatchedFile {
 
 fn spec(writable: bool) -> SandboxSpec {
     SandboxSpec {
+        shared_loopback: false,
         landlock: None,
         secrets: Vec::new(),
         mounts: vec![SandboxMount {

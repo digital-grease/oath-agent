@@ -285,6 +285,7 @@ pub async fn version_under(
         }
     }
     let bindings = HostBindings {
+        shared_loopback: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,

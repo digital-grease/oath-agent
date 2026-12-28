@@ -518,14 +518,11 @@ pub struct SealedFilter {
 }
 
 impl SealedFilter {
-    fn seal(bytes: &[u8]) -> std::io::Result<Self> {
+    pub(super) fn seal(name: &str, bytes: &[u8]) -> std::io::Result<Self> {
         use rustix::fs::{MemfdFlags, SealFlags};
         use std::io::Write as _;
         use std::os::fd::AsRawFd as _;
-        let fd = rustix::fs::memfd_create(
-            "oath-syscall-filter",
-            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-        )?;
+        let fd = rustix::fs::memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
         let mut file = std::fs::File::from(fd);
         file.write_all(bytes)?;
         rustix::fs::fcntl_add_seals(
@@ -594,7 +591,7 @@ pub fn sealed(program: &SyscallFilterProgram) -> std::io::Result<std::sync::Arc<
     if let Some((_, filter)) = sealed.iter().find(|(held, _)| *held == bytes) {
         return Ok(std::sync::Arc::clone(filter));
     }
-    let filter = std::sync::Arc::new(SealedFilter::seal(&bytes)?);
+    let filter = std::sync::Arc::new(SealedFilter::seal("oath-syscall-filter", &bytes)?);
     sealed.push((bytes, std::sync::Arc::clone(&filter)));
     Ok(filter)
 }

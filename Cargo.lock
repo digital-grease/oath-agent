@@ -2392,6 +2392,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "command-fds",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",

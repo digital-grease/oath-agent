@@ -281,6 +281,7 @@ fn start(
         task_id: Some(given.task_id),
         spec_digest: digest(3),
         spec: SandboxSpec {
+            shared_loopback: false,
             landlock: None,
             secrets: Vec::new(),
             mounts: Vec::new(),

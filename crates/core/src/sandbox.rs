@@ -139,6 +139,10 @@ pub enum MountSource {
     Proc,
     /// Minimal pseudo-devices.
     Dev,
+    /// The names a sandbox resolves by itself, always read-only at
+    /// `/etc/hosts`: `localhost` and its own, a constant of the host's and
+    /// never the system's file, which names what is on the person's network.
+    LocalNames,
 }
 
 /// Whether a mount may be written. Closed.
@@ -371,6 +375,15 @@ pub struct SandboxSpec {
     /// back with its own digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
+    /// Whether its loopback is one shared with the other commands of the same
+    /// delegated worker, so that one reaches a server another started, and
+    /// with nothing else. Otherwise it is the sandbox's own.
+    ///
+    /// False for every spec recorded before one could be shared, and left out
+    /// of the serialization when false, so such a spec reads back with its own
+    /// digest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_loopback: bool,
 }
 
 impl SandboxSpec {
@@ -532,6 +545,7 @@ mod tests {
 
     fn spec() -> SandboxSpec {
         SandboxSpec {
+            shared_loopback: false,
             mounts: vec![SandboxMount {
                 target: "/workspace".into(),
                 source: MountSource::Workspace,

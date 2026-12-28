@@ -1922,8 +1922,20 @@ impl InProcessSessionRuntime {
         let mut filesystem =
             LocalFilesystem::new(root.clone(), broker.clone(), Arc::clone(&self.artifacts))
                 .with_classified(classified.clone());
+        // An agent's processes name secret references, resolved from the
+        // bindings a person declared for processes through the resolver every
+        // live deployment uses: a root's, and a child's through stand-ins
+        // alone, each asked about.
         let mut process = LocalProcess::new(root, broker.clone(), Arc::clone(&self.supervisor))
-            .with_classified(classified);
+            .with_classified(classified)
+            .with_secrets(Arc::new(
+                oath_execution::process_secrets::StoredProcessSecrets::new(
+                    Arc::clone(&self.db),
+                    Arc::clone(&self.writer),
+                    Arc::clone(&self.clock),
+                    Arc::clone(&self.resolver),
+                ),
+            ));
         if let Some(view) = view {
             filesystem = filesystem.in_view(view.id);
             process = process.in_view(view.id, ephemeral);
@@ -1933,18 +1945,6 @@ impl InProcessSessionRuntime {
                 process = process.with_mounts(Arc::new(extensions.clone()));
             }
         } else {
-            // A root's processes alone name secret references, resolved from
-            // the bindings a person declared for processes through the
-            // resolver every live deployment uses; a child's call naming one is
-            // refused.
-            process = process.with_secrets(Arc::new(
-                oath_execution::process_secrets::StoredProcessSecrets::new(
-                    Arc::clone(&self.db),
-                    Arc::clone(&self.writer),
-                    Arc::clone(&self.clock),
-                    Arc::clone(&self.resolver),
-                ),
-            ));
             if let Some(extensions) = extensions {
                 // The root alone activates skills, and its processes see the
                 // ones it activated.

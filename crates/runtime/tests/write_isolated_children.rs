@@ -315,6 +315,73 @@ async fn an_implementer_writes_and_runs_only_in_its_own_overlay() {
     );
 }
 
+// A child's command may ask for a site, as its parent's may: its person is
+// asked, by a question that names the child, the command and the site, and
+// their no is told to the child, whose command never ran.
+#[tokio::test]
+async fn a_childs_command_that_needs_a_site_asks_its_person() {
+    let lab = Lab::new();
+    let host = lab.host(&[
+        delegate("implementer"),
+        join(),
+        call(
+            "exec",
+            serde_json::json!({
+                "argv": ["/bin/sh", "-c", "touch fetched"],
+                "grants": [{ "capability": "network.connect",
+                             "destinations": ["registry.example.com:443"] }]
+            }),
+        ),
+        answer("I could not fetch it"),
+        answer("the child was refused the site"),
+    ]);
+    let session_id = host.create_session("write notes").await.unwrap();
+    let outcome = host
+        .prompt(session_id, "add notes", Cancellation::new())
+        .await
+        .unwrap();
+    let child = lab.only_child(session_id);
+    assert_eq!(
+        outcome.outcome,
+        oath_core::session::LoopOutcome::Waiting,
+        "{:?}",
+        lab.outcome(session_id, child.id, "exec")
+    );
+    let pending =
+        oath_store::repository::approval::list_pending(&lab.db.reader().unwrap()).unwrap();
+    let [question] = pending.as_slice() else {
+        panic!("one question: {pending:?}");
+    };
+    assert_eq!(question.requesting_agent_id, child.id);
+    assert_eq!(question.capability.to_string(), "network.connect");
+    assert!(
+        question.reason.contains("registry.example.com:443"),
+        "{}",
+        question.reason
+    );
+
+    oath_execution::ApprovalDesk::new(
+        Arc::clone(&lab.db),
+        Arc::clone(&lab.writer),
+        lab.clock.clone(),
+    )
+    .resolve(
+        question.id,
+        oath_core::capability::ApprovalResolution::Denied,
+        oath_core::principal::LOCAL_USER,
+    )
+    .unwrap();
+    host.resume(session_id, Cancellation::new()).await.unwrap();
+    let refused = lab.outcome(session_id, child.id, "exec").unwrap_err();
+    assert!(refused.contains("denied"), "{refused}");
+    assert!(
+        !lab.events(session_id)
+            .iter()
+            .any(|e| matches!(&e.payload, DomainEvent::ProcessStarted(_))),
+        "nothing ran"
+    );
+}
+
 // An implementer is admitted from `implementer@1` into an `OVERLAY_RW` view it
 // owns; what acts on files or runs is granted over that view, and the rest
 // keeps the session workspace's scope.
@@ -336,7 +403,7 @@ async fn an_implementer_holds_its_write_authority_over_its_own_view_only() {
     let profile = agent::get_profile(&reader, child.profile_id)
         .unwrap()
         .unwrap();
-    assert_eq!(profile.qualified_name(), "implementer@2");
+    assert_eq!(profile.qualified_name(), "implementer@3");
     let contract = task::get(&reader, child.task_id).unwrap().unwrap();
     assert_eq!(contract.workspace_spec.mode, WorkspaceMode::OverlayRw);
     let view = workspace::get(&reader, child.workspace_id.unwrap())
@@ -2653,7 +2720,7 @@ async fn an_implementer_asked_before_writing_runs_in_a_read_only_view() {
 }
 
 // Sweep: a verifier's turn is routed as the `VERIFICATION` workload, by
-// `verifier@3`, which prefers a model family other than its implementer's. With
+// `verifier@4`, which prefers a model family other than its implementer's. With
 // one deployment, of the implementer's family, the verifier is still routed to
 // it: the preference is scored and never excludes, and its decision records the
 // score it kept.
@@ -2666,7 +2733,7 @@ async fn a_verifier_routes_as_verification_preferring_another_family() {
     let profile = agent::get_profile(&reader, verifier.profile_id)
         .unwrap()
         .unwrap();
-    assert_eq!(profile.version, 3);
+    assert_eq!(profile.version, oath_runtime::agents::VERIFIER_VERSION);
     assert!(profile.inference_requirements.prefer_different_model_family);
 
     let leases =

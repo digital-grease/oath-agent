@@ -179,6 +179,7 @@ pub async fn run(
         }
     }
     let bindings = HostBindings {
+        shared_loopback: None,
         workspace_root: request.folder.to_path_buf(),
         layout,
         python_runtime: None,

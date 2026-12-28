@@ -30,8 +30,8 @@ use oath_core::ids::{CredentialBindingId, OperationId, ProcessId};
 use oath_core::inference::{CredentialBinding, CredentialSource, CredentialStatus, CredentialType};
 use oath_core::sandbox::{NetworkPolicy, SandboxDenialReason, SecretForm};
 use oath_execution::capability::process::{
-    CHILD_ELEVATION_REFUSED, ExecRequest, LocalProcess, ProcessCapability, ProcessControl,
-    ProcessElevation, ProcessGrantRequest, StartRequest,
+    ExecRequest, LocalProcess, ProcessCapability, ProcessControl, ProcessElevation,
+    ProcessGrantRequest, StartRequest,
 };
 use oath_execution::credential::{CredentialError, CredentialResolver, Secret};
 use oath_execution::process_secrets::{ProcessSecrets, StoredProcessSecrets};
@@ -1109,33 +1109,64 @@ fn a_process_granted_network_on_a_host_with_no_gateway_gets_none() {
     assert!(ran.succeeded());
 }
 
-// Children's elevation waits for the maintainer; a child's call naming grants
-// or env_refs is refused with an observation, before anything is asked or
-// recorded.
+// A delegated worker's process asks its person for a site, or for a credential
+// through a stand-in, as a root agent's does. What it could only be given to
+// keep, a credential's value or a secret file's words, it is refused before
+// anything is asked or recorded, and told what to do instead.
 #[test]
-fn a_childs_grants_and_env_refs_are_refused() {
+fn a_worker_may_ask_for_a_site_or_a_stand_in_and_never_for_a_secret_itself() {
     let lab = Lab::new();
-    let child = lab
+    lab.record_binding(
+        "stand-in-token",
+        false,
+        vec!["api.example.com:443".parse().unwrap()],
+    );
+    let worker = lab
         .process(with_network())
+        .with_secrets(lab.secrets())
         .in_view(lab.world.workspace_id, false);
-    for elevation in [network(&["crates.io:443"]), reference(VARIABLE, BINDING)] {
-        let refused = child
+    for elevation in [
+        network(&["crates.io:443"]),
+        reference(VARIABLE, "stand-in-token"),
+    ] {
+        for refused in [
+            worker.authorize_exec(&lab.context(lab.operation("exec")), &elevation),
+            worker.authorize_start(&lab.context(lab.operation("process.start")), &elevation),
+        ] {
+            assert!(
+                matches!(&refused, Err(CapabilityError::ApprovalRequired { .. })),
+                "its person is asked: {refused:?}"
+            );
+        }
+    }
+    let secret_file = ProcessElevation {
+        grants: vec![oath_execution::capability::process::ProcessGrantRequest {
+            capability: "workspace.secret_path_read".into(),
+            destinations: Vec::new(),
+            paths: vec![".env".into()],
+        }],
+        env_refs: std::collections::BTreeMap::new(),
+    };
+    for (elevation, instead) in [
+        (reference(VARIABLE, BINDING), "through"),
+        (secret_file, "ask the agent that delegated"),
+    ] {
+        let refused = worker
             .authorize_exec(&lab.context(lab.operation("exec")), &elevation)
             .unwrap_err();
+        let CapabilityError::InvalidArguments { detail } = &refused else {
+            panic!("{refused:?}");
+        };
         assert!(
-            matches!(&refused, CapabilityError::InvalidArguments { detail }
-                if detail == CHILD_ELEVATION_REFUSED),
-            "{refused:?}"
+            detail.contains(instead) || detail.contains("declare its destinations"),
+            "{detail}"
         );
-        assert!(matches!(
-            child.authorize_start(&lab.context(lab.operation("process.start")), &elevation),
-            Err(CapabilityError::InvalidArguments { .. })
-        ));
     }
     assert!(
         !lab.events()
             .iter()
-            .any(|e| matches!(e.payload, DomainEvent::SecretRevealRequested(_)))
+            .any(|e| matches!(e.payload, DomainEvent::SecretRevealRequested(_))),
+        "no value was ever asked for"
     );
     assert!(lab.process_grants().is_empty());
 }
@@ -1778,6 +1809,7 @@ fn a_process_not_granted_a_reference_never_sees_it() {
                 dispatch: None,
                 protection: oath_execution::protected::Protection::fixed(),
                 elevated: oath_execution::supervisor::Elevated {
+                    shared_loopback: None,
                     process_id: None,
                     destinations: Vec::new(),
                     secrets: vec![(
@@ -1807,6 +1839,7 @@ fn a_launch_delivers_only_the_values_its_spec_names() {
     let backend = bubblewrap();
     let layout = SystemLayout::discover();
     let bindings = HostBindings {
+        shared_loopback: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout: layout.clone(),
         python_runtime: None,
