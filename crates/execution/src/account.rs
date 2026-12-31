@@ -51,6 +51,11 @@ pub const RECORD_VERSION: u32 = 1;
 /// few hundred bytes, and three tokens a few kilobytes.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
 
+/// The largest sealed file read and written. **Provisional**: what a site's
+/// pages store of whoever is signed in is a few kilobytes, and some megabytes
+/// where a site keeps more there.
+pub const MAX_SEALED_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How long [`SignInStore::lock`] waits for another process's renewal.
 /// **Provisional**: a renewal is one call to the issuer, bounded by its own
 /// thirty seconds. A cloud identity's may run a person's program first, for as
@@ -79,6 +84,11 @@ pub struct SignInKind {
     /// Whether a name is one of its sign-ins' names, safe as a file name
     /// and holding no `.`, so no record's name is another's tokens' file.
     pub valid_name: fn(&str) -> bool,
+    /// Whether what it keeps may be larger than a keyring's entry should be.
+    /// It is then in a file beside the record, `<state>/d/n.sealed`, sealed
+    /// with a key of its own, and that key is what the keyring, or the
+    /// protected file where there is none, has.
+    pub sealed: bool,
 }
 
 impl SignInKind {
@@ -96,6 +106,7 @@ pub const CHATGPT_ACCOUNTS: SignInKind = SignInKind {
     directory: "accounts",
     keyring_prefix: "chatgpt",
     valid_name: valid_account_name,
+    sealed: false,
 };
 
 /// Why a sign-in could not be kept or read. Never carries material.
@@ -370,6 +381,42 @@ impl SignInStore {
         self.directory().join(format!("{name}.tokens.json"))
     }
 
+    /// Where what a sign-in named `name` keeps is sealed, for a kind that is.
+    fn sealed_path(&self, name: &str) -> PathBuf {
+        self.directory().join(format!("{name}.sealed"))
+    }
+
+    /// What a sealed sign-in's file is sealed for: this one and no other.
+    fn sealed_for(&self, name: &str) -> String {
+        format!("oath sign-in {}", self.kind.keyring_account(name))
+    }
+
+    /// Seal `material` in `name`'s file, with the key it was sealed with before
+    /// where that is still had, and give the key.
+    fn seal(
+        &self,
+        name: &str,
+        before: Option<Secret>,
+        material: &Secret,
+    ) -> Result<Secret, StoreError> {
+        let path = self.sealed_path(name);
+        let malformed = |why: &str| StoreError::Malformed(path.clone(), why.to_owned());
+        let plain = material.expose_to_send().as_bytes();
+        if plain.len() as u64 > MAX_SEALED_BYTES / 2 {
+            return Err(malformed("what is to be kept is too large"));
+        }
+        let key = match before.filter(|key| sealing::key_of(key).is_some()) {
+            Some(key) => key,
+            None => {
+                sealing::new_key().ok_or_else(|| malformed("this machine gives no random key"))?
+            }
+        };
+        let sealed = sealing::seal(&key, &self.sealed_for(name), plain)
+            .ok_or_else(|| malformed("it could not be sealed"))?;
+        write_private(&path, &sealed)?;
+        Ok(key)
+    }
+
     /// Every sign-in kept, by name.
     ///
     /// # Errors
@@ -428,6 +475,21 @@ impl SignInStore {
     /// Returns [`StoreError::SignedOut`] for a sign-in with none, and
     /// [`StoreError`] when they cannot be read.
     pub fn tokens<R: SignInRecord>(&self, record: &R) -> Result<Secret, StoreError> {
+        let kept = self.kept(record)?;
+        if !self.kind.sealed {
+            return Ok(kept);
+        }
+        let name = record.name();
+        let path = self.sealed_path(name);
+        let sealed = read_private_bytes(&path, MAX_SEALED_BYTES)?
+            .ok_or_else(|| StoreError::SignedOut(name.to_owned()))?;
+        sealing::open(&kept, &self.sealed_for(name), sealed)
+            .ok_or_else(|| StoreError::Malformed(path, "its key does not open it".to_owned()))
+    }
+
+    /// What the keyring or the protected file has of `record`: its tokens, or
+    /// the key that opens them.
+    fn kept<R: SignInRecord>(&self, record: &R) -> Result<Secret, StoreError> {
         let name = record.name();
         let signed_out = || StoreError::SignedOut(name.to_owned());
         match record.tokens().ok_or_else(signed_out)? {
@@ -469,7 +531,16 @@ impl SignInStore {
         let path = self.record_path(name)?;
         private_dir(&self.state.root)?;
         sign_ins_dir(&self.directory())?;
-        let before = self.read::<R>(name).ok().flatten().and_then(|r| r.tokens());
+        let known = self.read::<R>(name).ok().flatten();
+        let before = known.as_ref().and_then(SignInRecord::tokens);
+        let key;
+        let material = if self.kind.sealed {
+            let had = known.as_ref().and_then(|known| self.kept(known).ok());
+            key = self.seal(name, had, material)?;
+            &key
+        } else {
+            material
+        };
         match record.tokens() {
             Some(TokenPlace::Keyring) => {
                 self.keyring
@@ -563,6 +634,9 @@ impl SignInStore {
                 .map_err(StoreError::Keyring)?;
         }
         remove_if_present(&self.tokens_path(name))?;
+        if self.kind.sealed {
+            remove_if_present(&self.sealed_path(name))?;
+        }
         record.sign_out();
         let path = self.record_path(name)?;
         let text = serde_json::to_string_pretty(&record)
@@ -619,6 +693,57 @@ impl SignInStore {
                 Err(std::fs::TryLockError::Error(e)) => return Err(StoreError::Io(path, e)),
             }
         }
+    }
+}
+
+/// Sealing what a keyring is too small for: `ChaCha20-Poly1305` with a key of 256
+/// random bits, a nonce of 96 for each time it is written, and what it is for
+/// bound in.
+mod sealing {
+    use base64::Engine as _;
+    use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+    use ring::rand::{SecureRandom as _, SystemRandom};
+
+    use super::Secret;
+
+    const LETTERS: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+    pub(super) fn new_key() -> Option<Secret> {
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        SystemRandom::new().fill(key.as_mut()).ok()?;
+        Some(Secret::new(LETTERS.encode(key.as_ref())))
+    }
+
+    pub(super) fn key_of(key: &Secret) -> Option<LessSafeKey> {
+        let key = zeroize::Zeroizing::new(LETTERS.decode(key.expose_to_send()).ok()?);
+        UnboundKey::new(&CHACHA20_POLY1305, &key)
+            .ok()
+            .map(LessSafeKey::new)
+    }
+
+    pub(super) fn seal(key: &Secret, what_for: &str, plain: &[u8]) -> Option<Vec<u8>> {
+        let mut nonce = [0u8; NONCE_LEN];
+        SystemRandom::new().fill(&mut nonce).ok()?;
+        let mut sealed = plain.to_vec();
+        key_of(key)?
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(what_for),
+                &mut sealed,
+            )
+            .ok()?;
+        Some([nonce.as_slice(), &sealed].concat())
+    }
+
+    pub(super) fn open(key: &Secret, what_for: &str, mut sealed: Vec<u8>) -> Option<Secret> {
+        let (nonce, rest) = sealed.split_at_mut_checked(NONCE_LEN)?;
+        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+        let plain = key_of(key)?
+            .open_in_place(nonce, Aad::from(what_for), rest)
+            .ok()?;
+        std::str::from_utf8(plain)
+            .ok()
+            .map(|plain| Secret::new(plain.to_owned()))
     }
 }
 
@@ -1008,8 +1133,16 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// The file at `path`, `None` when absent, refused when it is a link,
-/// another user's, readable by anyone else, or too large.
+/// another user's, readable by anyone else, no text, or too large.
 pub(crate) fn read_private(path: &Path) -> Result<Option<String>, StoreError> {
+    read_private_bytes(path, MAX_FILE_BYTES)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| StoreError::Malformed(path.to_owned(), "it is no text".to_owned()))
+}
+
+/// The same, whatever it holds, at most `most` bytes of it.
+fn read_private_bytes(path: &Path, most: u64) -> Result<Option<Vec<u8>>, StoreError> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = match std::fs::OpenOptions::new()
@@ -1036,17 +1169,17 @@ pub(crate) fn read_private(path: &Path) -> Result<Option<String>, StoreError> {
     if meta.mode() & 0o077 != 0 {
         return Err(StoreError::Unsafe(path.to_owned(), "others may read it"));
     }
-    let mut text = String::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_string(&mut text)
+    let mut bytes = Vec::new();
+    file.take(most + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| StoreError::Io(path.to_owned(), e))?;
-    if text.len() as u64 > MAX_FILE_BYTES {
+    if bytes.len() as u64 > most {
         return Err(StoreError::Malformed(
             path.to_owned(),
             "too large".to_owned(),
         ));
     }
-    Ok(Some(text))
+    Ok(Some(bytes))
 }
 
 pub(crate) fn open_private(path: &Path, truncate: bool) -> Result<std::fs::File, StoreError> {
@@ -1607,7 +1740,85 @@ mod tests {
         directory: "oauth",
         keyring_prefix: "mcp",
         valid_name: |name| name.starts_with("extension-") && valid_account_name(name),
+        sealed: false,
     };
+
+    // What is too large for a keyring is in a file no one reads without the
+    // key the keyring has: not whoever has the file, nor with another's key or
+    // under another's name; and it goes with the sign-in.
+    #[test]
+    fn what_is_too_large_for_a_keyring_is_sealed_with_a_key_it_has() {
+        const SEALED: SignInKind = SignInKind {
+            directory: "sites",
+            keyring_prefix: "site",
+            sealed: true,
+            ..OTHER
+        };
+        for unreachable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let keyring = Arc::new(MemoryKeyring {
+                unreachable,
+                ..MemoryKeyring::default()
+            });
+            let state = StateDirectory::at(dir.path().join("oath"));
+            let store = SignInStore::new(state, keyring.clone(), SEALED);
+            let mut signed = OtherRecord {
+                name: "extension-a".to_owned(),
+                url: "https://a.example".to_owned(),
+                expires_at: None,
+                tokens: None,
+            };
+            let large = "a secret word ".repeat(100_000);
+            let place = store
+                .save_anywhere(
+                    &mut signed,
+                    &Secret::new(large.clone()),
+                    TokenPlace::Keyring,
+                )
+                .unwrap();
+            assert_eq!(place == TokenPlace::File, unreachable);
+            let path = dir.path().join("oath/sites/extension-a.sealed");
+            let sealed = std::fs::read(&path).unwrap();
+            assert_eq!(mode(&path), 0o600);
+            assert!(!sealed.windows(6).any(|part| part == b"secret"));
+            assert_eq!(store.tokens(&signed).unwrap().expose_to_send(), large);
+            assert_eq!(store.list::<OtherRecord>().unwrap(), [signed.clone()]);
+
+            // Kept again it is sealed anew, with the same key.
+            let key = store.kept(&signed).unwrap();
+            store.save(&signed, &Secret::new(large.clone())).unwrap();
+            assert_eq!(
+                store.kept(&signed).unwrap().expose_to_send(),
+                key.expose_to_send()
+            );
+            assert_ne!(std::fs::read(&path).unwrap(), sealed);
+
+            // Another's file under this name is not opened, nor one changed.
+            let mut other = OtherRecord {
+                name: "extension-b".to_owned(),
+                ..signed.clone()
+            };
+            store
+                .save_anywhere(&mut other, &Secret::new("b".into()), place)
+                .unwrap();
+            std::fs::copy(dir.path().join("oath/sites/extension-b.sealed"), &path).unwrap();
+            assert!(matches!(
+                store.tokens(&signed),
+                Err(StoreError::Malformed(..))
+            ));
+            let mut changed = sealed;
+            changed[40] ^= 1;
+            std::fs::write(&path, changed).unwrap();
+            assert!(store.tokens(&signed).is_err());
+
+            store.sign_out::<OtherRecord>("extension-a").unwrap();
+            assert!(!path.exists());
+            assert_eq!(
+                keyring.entries.lock().unwrap().len(),
+                usize::from(!unreachable)
+            );
+        }
+    }
 
     // The store is shared by kind. Another kind's sign-in of the same name is
     // kept apart from a ChatGPT account, in its own directory under the same

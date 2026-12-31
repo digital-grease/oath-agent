@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 oath-core = { workspace = true }
 oath-protocol = { workspace = true }
+oath-watching = { workspace = true }
 
 async-trait = { workspace = true }
 # A displayed image's bytes, base64 both from the host and to the editor.

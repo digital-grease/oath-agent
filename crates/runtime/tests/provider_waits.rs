@@ -400,7 +400,8 @@ fn leaving(limit: u64, left: u64, whole: &str) -> Reply {
 async fn a_call_waits_its_turn_for_a_limit_its_provider_said_is_spent() {
     // A limit that every prompt takes the whole of, so its reset is the wait.
     let (url, seen) = stub(vec![
-        leaving(100, 0, "4s"),
+        // Long enough that much of it is left on a machine that is busy with other things.
+        leaving(100, 0, "9s"),
         leaving(100, 0, "1s"),
         leaving(100, 100, "0s"),
     ])
@@ -413,7 +414,7 @@ async fn a_call_waits_its_turn_for_a_limit_its_provider_said_is_spent() {
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 3, "none was refused");
     let (first, second) = (seen[1] - seen[0], seen[2] - seen[1]);
-    assert!(first >= Duration::from_millis(3_500), "{first:?}");
+    assert!(first >= Duration::from_millis(8_500), "{first:?}");
     assert!(second >= Duration::from_millis(500), "{second:?}");
     let waits = lab.waits();
     assert_eq!(waits.len(), 1, "a wait of a second is not told: {waits:?}");

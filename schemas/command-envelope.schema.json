@@ -183,6 +183,36 @@
           "const": "program_task.cancel"
         },
         {
+          "description": "List the browsers agents have at work, for a person who would watch one.",
+          "type": "string",
+          "const": "browser.list"
+        },
+        {
+          "description": "See a browser as it is, waiting a while for a new picture of it.",
+          "type": "string",
+          "const": "browser.look"
+        },
+        {
+          "description": "Take a browser over by hand, its agent waiting: the person's act.",
+          "type": "string",
+          "const": "browser.take_over"
+        },
+        {
+          "description": "Give it back to its agent: the person's act.",
+          "type": "string",
+          "const": "browser.give_back"
+        },
+        {
+          "description": "Do something by hand in a browser taken over: the person's act.",
+          "type": "string",
+          "const": "browser.input"
+        },
+        {
+          "description": "End a browser, its pages with it: the person's act.",
+          "type": "string",
+          "const": "browser.end"
+        },
+        {
           "description": "Read a change set, its files and its verdicts.",
           "type": "string",
           "const": "changeset.inspect"

@@ -69,6 +69,7 @@
 
 pub mod address;
 pub mod authority;
+pub mod certificate;
 pub mod forwarder;
 pub mod own_network;
 pub mod relay;
@@ -677,6 +678,8 @@ impl EgressHost {
         let shared = Arc::new(Shared {
             termination,
             reach: Mutex::new(reach),
+            pins: Mutex::default(),
+            told: tokio::sync::watch::Sender::new(()),
             resolver: Arc::clone(&self.resolver),
             connector: Arc::clone(&self.connector),
             limits,
@@ -705,6 +708,14 @@ impl EgressHost {
 #[must_use]
 pub fn host_directory_name(pid: u32, start: u64) -> String {
     format!("{pid}-{start}")
+}
+
+/// Remove this host's own directory under `root`, where nothing is in it any more: a process that
+/// ran a gateway and is about to end leaves no directory for the next host to remove.
+pub fn remove_own_directory(root: &Path) {
+    if let Some(start) = own_start_time() {
+        let _ = std::fs::remove_dir(root.join(host_directory_name(std::process::id(), start)));
+    }
 }
 
 /// The pid and start time a host's directory's name gives, when the name is
@@ -889,15 +900,32 @@ impl Told {
     }
 
     /// Let its browser reach these and nothing else it was told of before, but what its pages
-    /// may load.
+    /// may load. What is open to any other is ended.
     pub fn reach(
         &self,
         destinations: Vec<NetworkDestination>,
         local_network: Vec<NetworkDestination>,
     ) {
-        let mut reach = self.0.reach();
-        reach.destinations = destinations;
-        reach.local_network = local_network;
+        {
+            let mut reach = self.0.reach();
+            reach.destinations = destinations;
+            reach.local_network = local_network;
+        }
+        self.0.told.send_replace(());
+    }
+
+    /// Know the machine at `host` and `port` by the certificate whose digest is `only` from here on:
+    /// its browser reaches it while it shows that one, and not at all where it shows another. What was
+    /// open to it before that is ended.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be.
+    pub fn pin(&self, host: &str, port: u16, only: &str) -> Result<(), String> {
+        let pin = certificate::Pin::of(host, only)?;
+        self.0.pins().insert((host.to_ascii_lowercase(), port), pin);
+        self.0.told.send_replace(());
+        Ok(())
     }
 
     /// Say what its pages may load from here on. What is open stays open.
@@ -977,6 +1005,10 @@ struct Shared {
     termination: Option<terminate::Termination>,
     /// Told more as it runs, for a browser; fixed for every other process.
     reach: Mutex<Reach>,
+    /// The machines known by their own certificate, by name and port, likewise.
+    pins: Mutex<std::collections::HashMap<(String, u16), certificate::Pin>>,
+    /// Marked as either is changed, by which what is open and no longer let is ended.
+    told: tokio::sync::watch::Sender<()>,
     resolver: Arc<dyn Resolver>,
     connector: Arc<dyn Connector>,
     limits: EgressLimits,
@@ -1469,6 +1501,14 @@ impl Shared {
             self.closed(&host, port);
             return;
         }
+        let pin = matches!(request, Request::Connect { .. })
+            .then(|| (self.pins().get(&(host.to_ascii_lowercase(), port))).cloned())
+            .flatten();
+        if let Some(pin) = pin {
+            self.relay_pinned(&pin, stream, server, &host, port).await;
+            self.closed(&host, port);
+            return;
+        }
         // A plain HTTP request's every byte after its head, those read with
         // it included, is searched for a stand-in, which ends the
         // connection before the bytes holding it are sent.
@@ -1546,6 +1586,54 @@ impl Shared {
         self.closed(&host, port);
     }
 
+    /// Relay a browser's connection to a machine that is known by its certificate: TLS ended with it
+    /// here, refused where it shows another, and the browser spoken to in its place.
+    async fn relay_pinned(
+        &self,
+        pin: &certificate::Pin,
+        mut browser: UnixStream,
+        server: tokio::net::TcpStream,
+        host: &str,
+        port: u16,
+    ) {
+        let within = self.limits.connect_timeout;
+        let machine = match tokio::time::timeout(within, pin.reach(server, host)).await {
+            Ok(Ok(machine)) => machine,
+            Ok(Err(error)) => {
+                tracing::debug!(%host, port, %error, "a machine is not the one its person compared");
+                self.refuse(host, port, Reason::ServerNotVerified, None);
+                let what = format!("{host}:{port}");
+                self.answer(&mut browser, Reason::ServerNotVerified, &what)
+                    .await;
+                return;
+            }
+            Err(_) => {
+                let why = "the server could not be reached over TLS";
+                self.close_answered(&mut browser, &response(502, "Bad Gateway", why))
+                    .await;
+                return;
+            }
+        };
+        if browser
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let stood_in = tokio::time::timeout(self.limits.head_deadline, pin.stand_in(browser));
+        let Ok(Ok(browser)) = stood_in.await else {
+            return;
+        };
+        let counted = |direction: Direction, n: u64| self.counted(host, port, direction, n);
+        let idle = self.limits.idle;
+        let relayed = relay::relay(browser, machine, &self.budget, idle, &counted);
+        let ended = self.while_let(relayed, self.lets_go_on(host, port)).await;
+        if matches!(ended, Ended::Exhausted(_)) {
+            self.refuse(host, port, Reason::LimitReached, None);
+        }
+    }
+
     /// Relay a connection the gateway has opened, untouched: a tunnel, or a
     /// plain HTTP request after its head.
     async fn tunnel<C>(
@@ -1559,7 +1647,60 @@ impl Shared {
         C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let counted = |direction: Direction, n: u64| self.counted(host, port, direction, n);
-        relay::relay(client, server, &self.budget, self.limits.idle, &counted).await
+        let relayed = relay::relay(client, server, &self.budget, self.limits.idle, &counted);
+        // One that began before its machine was known by its certificate is held to none.
+        let goes_on = self.lets_go_on(host, port);
+        let is_let =
+            || goes_on() && !(self.pins()).contains_key(&(host.to_ascii_lowercase(), port));
+        self.while_let(relayed, is_let).await
+    }
+
+    fn pins(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<(String, u16), certificate::Pin>> {
+        (self.pins.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether what is open to `host` and `port` may stay so, asked as often as what this was told
+    /// changes: to a machine of a person's own network, for as long as it is let as one, whatever
+    /// pages may load of the web.
+    fn lets_go_on(&self, host: &str, port: u16) -> impl Fn() -> bool {
+        let target = host
+            .parse()
+            .map_or_else(|_| Target::Name(host.to_owned()), Target::Address);
+        let to = requested(&target, port);
+        let is_near =
+            |reach: &Reach| (to.as_ref()).is_some_and(|to| covered(&reach.local_network, to));
+        let was_near = is_near(&self.reach());
+        move || {
+            let reach = self.reach();
+            to.as_ref().is_some_and(|to| {
+                if was_near {
+                    covered(&reach.local_network, to)
+                } else {
+                    reach.covers(to, true)
+                }
+            })
+        }
+    }
+
+    /// What `relayed` comes to, ended as soon as what this was told no longer has it be let.
+    async fn while_let(
+        &self,
+        relayed: impl Future<Output = Ended>,
+        is_let: impl Fn() -> bool,
+    ) -> Ended {
+        let mut told = self.told.subscribe();
+        tokio::pin!(relayed);
+        while is_let() {
+            tokio::select! {
+                ended = &mut relayed => return ended,
+                changed = told.changed() => if changed.is_err() {
+                    return relayed.await;
+                },
+            }
+        }
+        Ended::Closed
     }
 }
 

@@ -641,7 +641,7 @@ fn tainted() -> oath_core::event::TaskTainted {
     oath_core::event::TaskTainted {
         task_id: TaskId::generate(),
         kind: oath_core::task::TaintKind::PrivateData,
-        integration_id: oath_core::ids::ExtensionId::generate(),
+        source: oath_core::task::TaintSource::Integration(oath_core::ids::ExtensionId::generate()),
         operation_id: Some(OperationId::generate()),
         from_task_id: Some(TaskId::generate()),
     }
@@ -1032,7 +1032,7 @@ fn a_taints_frame_names_its_source_and_never_what_was_read() {
         serde_json::json!({
             "task_id": tainted.task_id,
             "kind": "PRIVATE_DATA",
-            "integration_id": tainted.integration_id,
+            "integration_id": tainted.source.integration(),
             "operation_id": tainted.operation_id,
             "from_task_id": tainted.from_task_id,
         })

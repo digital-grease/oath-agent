@@ -69,9 +69,9 @@ use std::sync::Arc;
 use oath_core::authority::EvidenceAuthority;
 use oath_core::capability::{
     ApprovalResolution, ApprovalStatus, BUILT_IN_EVIDENCE_RULE, BUILT_IN_REVEAL_RULE,
-    BUILT_IN_TAINT_RULE, Capability, CapabilityGrant, DelegationPolicy, GrantConstraints,
-    GrantIssuer, GrantLifetime, GrantStatus, GrantSubject, PolicySubject, PolicyTarget,
-    authority_chain_is_live, is_process_only, is_reveal,
+    BUILT_IN_SEND_SECRET_RULE, BUILT_IN_TAINT_RULE, Capability, CapabilityGrant, DelegationPolicy,
+    GrantConstraints, GrantIssuer, GrantLifetime, GrantStatus, GrantSubject, PolicySubject,
+    PolicyTarget, authority_chain_is_live, is_answered_each_time, is_process_only,
 };
 use oath_core::event::{
     CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantHeld,
@@ -163,6 +163,16 @@ impl SupportedCapabilities {
             // them; a site of the web is the browser's `network.connect`.
             "browser.read",
             "browser.act",
+            // A browser of its signed in as its person at a site they signed in
+            // to for it, and each change its pages would send there: held by
+            // the browser's process, asked about first, and one with a
+            // password filled in each time.
+            "browser.signed_in",
+            "browser.send",
+            "browser.send_secret",
+            // That a machine of its person's network is trusted by the
+            // certificate it made itself.
+            "browser.trust",
             // A process's own `secrets.reveal`, the value of a binding declared
             // for revealing put in its environment, asked of the person for
             // each process.
@@ -369,15 +379,16 @@ impl PolicyBroker {
             });
         }
 
-        // `secrets.reveal` is asked of the person for each process and never
-        // waived by a standing rule: whatever the rules say, it is a question,
-        // and only an answer given once answers it. A tainted task's open-world
+        // `secrets.reveal` is asked of the person for each process, and a change
+        // sent with a password filled in each time, and neither is waived by a
+        // standing rule: whatever the rules say, it is a question, and only an
+        // answer given once answers it. A tainted task's open-world
         // send is asked likewise: only an answer to the taint's own question,
         // once or for the task, answers it.
         let constraint = crate::taint::constraining(&self.db, &self.events, request)?;
         let tainted = constraint.is_some();
-        let mut verdict = if is_reveal(&request.capability) {
-            reveal_verdict(evaluation.verdict)
+        let mut verdict = if is_answered_each_time(&request.capability) {
+            each_time_verdict(&request.capability, evaluation.verdict)
         } else if tainted {
             taint_verdict(evaluation.verdict)
         } else {
@@ -411,7 +422,7 @@ impl PolicyBroker {
             }))
             .filter(|c| {
                 (eligible(c.grant, &evaluation.verdict) || self.answered_above(c.grant, request))
-                    && answers_reveal(c, request)
+                    && answers_each_time(c, request)
                     && answers_a_search(c, request)
                     && self.answers_constraint(c, request, constraint.as_ref())
                     // The rule's question is open only while nobody answered
@@ -880,16 +891,23 @@ fn unjudged(request: &CapabilityRequest) -> bool {
     request.resource_scope.public_suffix_wildcard().is_some()
 }
 
-/// `verdict` for a `secrets.reveal`: a question where an `ALLOW` would
-/// have minted, unless a rule denies it. The compiled-safety rule already asks
-/// every time and no approved `ALLOW` answers it; this keeps that true should one
-/// ever be written at that layer.
-fn reveal_verdict(verdict: PolicyVerdict) -> PolicyVerdict {
+/// `verdict` for a `secrets.reveal` or a `browser.send_secret`: a question where
+/// an `ALLOW` would have minted, unless a rule denies it. The compiled-safety
+/// rule already asks every time and no approved `ALLOW` answers it; this keeps
+/// that true should one ever be written at that layer.
+fn each_time_verdict(
+    capability: &oath_core::capability::Capability,
+    verdict: PolicyVerdict,
+) -> PolicyVerdict {
     match verdict {
         PolicyVerdict::Deny { rule_id } => PolicyVerdict::Deny { rule_id },
         PolicyVerdict::RequireApproval { rule_id } => PolicyVerdict::RequireApproval { rule_id },
         PolicyVerdict::Allow { .. } => PolicyVerdict::RequireApproval {
-            rule_id: BUILT_IN_REVEAL_RULE,
+            rule_id: if capability.to_string() == "browser.send_secret" {
+                BUILT_IN_SEND_SECRET_RULE
+            } else {
+                BUILT_IN_REVEAL_RULE
+            },
         },
         // Nothing applies only to a request over nothing, which nothing
         // covers either.
@@ -1007,17 +1025,18 @@ fn answers_a_search(candidate: &Candidate<'_>, request: &CapabilityRequest) -> b
                 == request.operation.map(|binding| binding.operation_id))
 }
 
-/// Whether `candidate` may answer `request` as far as `secrets.reveal` goes:
-/// for a reveal, only a stored answer a person gave once, held for this
+/// Whether `candidate` may answer `request` as far as what is asked each time
+/// goes ([`is_answered_each_time`]): for a reveal, only a stored answer a person gave once, held for this
 /// request's own operation, the call it was asked for, so the value is asked
 /// for each process and no task's, session's or host's grant waives the
 /// question. An answer held for no operation answers no reveal: recovery
 /// releases a one-use answer whose call was never sent for the continuing
 /// turn's equivalent call, and a reveal's scope names only its binding, not the
 /// command, so a released answer would hand the value to whichever process next
-/// names the binding. Any grant for any other capability.
-fn answers_reveal(candidate: &Candidate<'_>, request: &CapabilityRequest) -> bool {
-    !is_reveal(&request.capability)
+/// names the binding. A change sent with a password filled in is alike: its
+/// scope names only where it goes. Any grant for any other capability.
+fn answers_each_time(candidate: &Candidate<'_>, request: &CapabilityRequest) -> bool {
+    !is_answered_each_time(&request.capability)
         || (candidate.stored
             && candidate.grant.lifetime == GrantLifetime::OneUse
             && matches!(candidate.grant.issued_by, GrantIssuer::Approval { .. })
@@ -1325,8 +1344,8 @@ impl PolicyBroker {
         }
         let mut evaluation = self.policy_for(request)?;
         let constraint = crate::taint::constraining(&self.db, &self.events, request)?;
-        if is_reveal(&request.capability) {
-            evaluation.verdict = reveal_verdict(evaluation.verdict);
+        if is_answered_each_time(&request.capability) {
+            evaluation.verdict = each_time_verdict(&request.capability, evaluation.verdict);
         } else if constraint.is_some() {
             evaluation.verdict = taint_verdict(evaluation.verdict);
         }
@@ -1348,7 +1367,7 @@ impl PolicyBroker {
                 stored: is_stored,
             };
             if !(eligible(grant, &evaluation.verdict) || self.answered_above(grant, request))
-                || !answers_reveal(&candidate, request)
+                || !answers_each_time(&candidate, request)
                 || !answers_a_search(&candidate, request)
                 || !self.answers_constraint(&candidate, request, constraint.as_ref())
                 || unevidenced
@@ -1475,20 +1494,36 @@ mod tests {
     fn a_reveal_that_would_be_allowed_is_asked_and_a_denial_stands() {
         let rule_id = PolicyRuleId::generate();
         assert_eq!(
-            reveal_verdict(PolicyVerdict::Allow {
-                rule_id,
-                constraints: GrantConstraints::default(),
-            }),
+            each_time_verdict(
+                &"secrets.reveal".parse().unwrap(),
+                PolicyVerdict::Allow {
+                    rule_id,
+                    constraints: GrantConstraints::default(),
+                }
+            ),
             PolicyVerdict::RequireApproval {
                 rule_id: BUILT_IN_REVEAL_RULE
             }
         );
+        let send = "browser.send_secret".parse().unwrap();
         assert_eq!(
-            reveal_verdict(PolicyVerdict::Deny { rule_id }),
+            each_time_verdict(
+                &send,
+                PolicyVerdict::Allow {
+                    rule_id,
+                    constraints: GrantConstraints::default(),
+                }
+            ),
+            PolicyVerdict::RequireApproval {
+                rule_id: BUILT_IN_SEND_SECRET_RULE
+            }
+        );
+        assert_eq!(
+            each_time_verdict(&send, PolicyVerdict::Deny { rule_id }),
             PolicyVerdict::Deny { rule_id }
         );
         assert_eq!(
-            reveal_verdict(PolicyVerdict::RequireApproval { rule_id }),
+            each_time_verdict(&send, PolicyVerdict::RequireApproval { rule_id }),
             PolicyVerdict::RequireApproval { rule_id }
         );
     }

@@ -280,6 +280,8 @@ pub struct RuntimeConfig {
     pub search: crate::settings::SearchSettings,
     /// The browsers this host's agents have.
     pub browser: crate::browsers::BrowserSettings,
+    /// The sites its person signed in to for their agents. `None` for a runtime given none.
+    pub sites: Option<crate::browsers::Sites>,
     /// The checks a pass must have run, by folder, before a person's
     /// standing answer publishes it, `[verify]`'s: given to every broker,
     /// workspace service and publish question the runtime builds, and named in
@@ -486,6 +488,7 @@ impl RuntimeConfig {
             notify: crate::settings::NotifySettings::default(),
             search: crate::settings::SearchSettings::default(),
             browser: crate::browsers::BrowserSettings::default(),
+            sites: None,
             required_checks: crate::required_checks::VerifySettings::none(),
             state_dir: None,
             reserved_paths: Vec::new(),
@@ -866,6 +869,13 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_notify(mut self, notify: crate::settings::NotifySettings) -> Self {
         self.notify = notify;
+        self
+    }
+
+    /// Let agents' browsers be signed in as their person at `sites`, each at their word.
+    #[must_use]
+    pub fn with_sites(mut self, sites: crate::browsers::Sites) -> Self {
+        self.sites = Some(sites);
         self
     }
 

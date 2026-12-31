@@ -18,6 +18,7 @@ members = [
     "crates/protocol",
     "crates/telemetry",
     "crates/look",
+    "crates/watching",
     "crates/browser",
     "apps/daemon",
     "apps/cli",
@@ -47,6 +48,7 @@ oath-runtime = { path = "crates/runtime" }
 oath-protocol = { path = "crates/protocol" }
 oath-telemetry = { path = "crates/telemetry" }
 oath-look = { path = "crates/look" }
+oath-watching = { path = "crates/watching" }
 oath-browser = { path = "crates/browser" }
 oath-daemon = { path = "apps/daemon" }
 oath-tui = { path = "apps/tui" }

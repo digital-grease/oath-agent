@@ -7,9 +7,9 @@
 //!
 //! What it says is never trusted. A page shapes much of it, its titles, its logs and
 //! its addresses, and a page that got the better of its browser could shape all of it.
-//! So a message past [`MOST_BYTES`] ends the conversation, one that is no message is
-//! dropped, and what listens is called where the reading is done and must neither
-//! wait nor keep without bound.
+//! So a message past [`MOST_BYTES`] is passed over, whoever waits for it told so, one
+//! that is no message is dropped, and what listens is called where the reading is done
+//! and must neither wait nor keep without bound.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -243,6 +243,8 @@ async fn say(mut to: impl AsyncWrite + Unpin, mut said: mpsc::UnboundedReceiver<
 
 async fn listen(mut from: impl AsyncRead + Unpin, to: &Listening, heard: impl Fn(&Wire, Event)) {
     let mut held: Vec<u8> = Vec::new();
+    // Whether what comes now is the rest of something too large to be read, which is passed over.
+    let mut passing = false;
     let mut chunk = vec![0u8; 64 << 10];
     loop {
         let read = match from.read(&mut chunk).await {
@@ -251,17 +253,45 @@ async fn listen(mut from: impl AsyncRead + Unpin, to: &Listening, heard: impl Fn
         };
         let mut new = &chunk[..read];
         while let Some(end) = new.iter().position(|byte| *byte == 0) {
-            held.extend_from_slice(&new[..end]);
+            let rest = &new[..end];
             new = &new[end + 1..];
+            if std::mem::take(&mut passing) {
+                continue;
+            }
+            held.extend_from_slice(rest);
             let message = std::mem::take(&mut held);
             let Some(wire) = to.wire() else { return };
             take(&message, &wire, &heard);
         }
+        if passing {
+            continue;
+        }
         if held.len() + new.len() > MOST_BYTES {
-            tracing::warn!("a browser said more at once than is read, and is let go of");
-            return;
+            passing = true;
+            let Some(wire) = to.wire() else { return };
+            too_much(&std::mem::take(&mut held), &wire);
+            continue;
         }
         held.extend_from_slice(new);
+    }
+}
+
+/// Tell whoever waits for the answer that `began` so that it is too large to be read, the
+/// conversation going on without it.
+fn too_much(began: &[u8], wire: &Wire) {
+    let digits: String = (began.strip_prefix(b"{\"id\":").unwrap_or_default().iter())
+        .map_while(|byte| byte.is_ascii_digit().then(|| char::from(*byte)))
+        .collect();
+    tracing::warn!("a browser said more at once than is read");
+    let waits = digits.parse::<u64>().ok().and_then(|id| {
+        let mut waiting = lock(&wire.waiting);
+        waiting.calls.as_mut().and_then(|calls| calls.remove(&id))
+    });
+    if let Some(answer) = waits {
+        let _ = answer.send(Err((
+            0,
+            "the page holds more than can be read at once".to_owned(),
+        )));
     }
 }
 
@@ -362,6 +392,39 @@ mod tests {
                 said: "no".into()
             }
         );
+    }
+
+    // An answer larger than is read is said to be so to whoever waits for it, and what comes after
+    // is heard: a page of a great many rows is not the end of its browser.
+    #[tokio::test]
+    async fn an_answer_too_large_to_be_read_ends_nothing() {
+        let (wire, mut browser) = browser(|_, _| {});
+        let asks = async {
+            let large = wire.call(None, "Accessibility.getFullAXTree", json!({}));
+            let large = large.await.unwrap_err();
+            let next = wire.call(None, "Browser.getVersion", json!({})).await;
+            (large, next)
+        };
+        let answers = async {
+            let id = browser.told().await["id"].clone();
+            let began = format!("{{\"id\":{id},\"result\":{{\"nodes\":\"");
+            browser.says.write_all(began.as_bytes()).await.unwrap();
+            let part = vec![b'x'; 1 << 20];
+            for _ in 0..=MOST_BYTES >> 20 {
+                browser.says.write_all(&part).await.unwrap();
+            }
+            browser.say("\"}}").await;
+            let id = browser.told().await["id"].clone();
+            browser
+                .say(&json!({ "id": id, "result": { "product": "a" } }).to_string())
+                .await;
+        };
+        let ((large, next), ()) = tokio::join!(asks, answers);
+        assert!(
+            matches!(&large, Fault::Refused { said, .. } if said.contains("more than can be read")),
+            "{large:?}"
+        );
+        assert_eq!(next.unwrap()["product"], "a");
     }
 
     // What happens is heard in its order, and can be answered where it is heard.

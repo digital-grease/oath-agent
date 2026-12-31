@@ -399,6 +399,8 @@ impl Shell {
         let (wanted_tx, mut wanted_rx) =
             tokio::sync::mpsc::channel::<Result<Vec<crate::giving::Wanted>, String>>(8);
         let (said_tx, mut said_rx) = tokio::sync::mpsc::channel::<Vec<String>>(8);
+        // Each page its agents' browser is watched on, served for as long as this shell is open.
+        let (watched, _) = tokio::sync::watch::channel(false);
         // The model the session's route holds and the level its turns
         // prefer, read again quietly where they may have changed, for the
         // full-screen client's header; and whether this turn's were read yet.
@@ -922,6 +924,16 @@ impl Shell {
                                         });
                                     }
                                 }
+                                continue;
+                            }
+                            Some(":browser") => {
+                                let client = Arc::clone(&self.client);
+                                let said = said_tx.clone();
+                                let until = watched.subscribe();
+                                tokio::spawn(async move {
+                                    let lines = browser(&client, session_id, until).await;
+                                    let _ = said.send(lines).await;
+                                });
                                 continue;
                             }
                             Some(name @ (":status" | ":usage")) => {
@@ -2139,6 +2151,30 @@ async fn tell(
         }
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("(not told: {})", said_by_host(&error))],
+    }
+}
+
+/// `:browser`: the page the session's agents' browser is watched on, opened in its person's own.
+async fn browser(
+    client: &Arc<Client>,
+    session_id: SessionId,
+    over: tokio::sync::watch::Receiver<bool>,
+) -> Vec<String> {
+    let hosts = oath_watching::Hosts::new(Arc::clone(client), Some(session_id));
+    match oath_watching::show(Arc::new(hosts), true, over).await {
+        Ok(shown) if shown.opened => vec![
+            "(your agent's browser is shown in yours, for as long as this shell is open; if it \
+             did not open, open this address, once:)"
+                .to_owned(),
+            format!("  {}", shown.address),
+        ],
+        Ok(shown) => vec![
+            "(open this address, once, to see your agent's browser; it is shown for as long as \
+             this shell is open:)"
+                .to_owned(),
+            format!("  {}", shown.address),
+        ],
+        Err(error) => vec![format!("(it could not be shown: {error})")],
     }
 }
 

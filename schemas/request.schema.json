@@ -412,6 +412,108 @@
       ]
     },
     {
+      "description": "See [`crate::watching::BrowserListParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.list"
+        },
+        "params": {
+          "$ref": "#/$defs/BrowserListParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserLookParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.look"
+        },
+        "params": {
+          "$ref": "#/$defs/BrowserLookParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserNamedParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.take_over"
+        },
+        "params": {
+          "$ref": "#/$defs/BrowserNamedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserNamedParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.give_back"
+        },
+        "params": {
+          "$ref": "#/$defs/BrowserGiveBackParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserInputParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.input"
+        },
+        "params": {
+          "$ref": "#/$defs/BrowserInputParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserNamedParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.end"
+        },
+        "params": {
+          "$ref": "#/$defs/BrowserNamedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`ChangesetInspectParams`].",
       "type": "object",
       "properties": {
@@ -2011,6 +2113,503 @@
       "required": [
         "program_task_id"
       ]
+    },
+    "BrowserListParams": {
+      "description": "Parameters for `browser.list`.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Those of this session alone.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "BrowserLookParams": {
+      "description": "Parameters for `browser.look`.",
+      "type": "object",
+      "properties": {
+        "browser_id": {
+          "description": "The browser.",
+          "$ref": "#/$defs/BrowserId"
+        },
+        "after": {
+          "description": "The number of the picture that was had last, 0 for none.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "wait_ms": {
+          "description": "How long a later one is waited for, in milliseconds, at most\n[`MAX_LOOK_WAIT_MS`].",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "browser_id"
+      ]
+    },
+    "BrowserId": {
+      "description": "Opaque durable identifier of the form `browser_<uuid>`.",
+      "type": "string",
+      "pattern": "^browser_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "BrowserNamedParams": {
+      "description": "Parameters for `browser.take_over` and `browser.end`.",
+      "type": "object",
+      "properties": {
+        "browser_id": {
+          "description": "The browser.",
+          "$ref": "#/$defs/BrowserId"
+        }
+      },
+      "required": [
+        "browser_id"
+      ]
+    },
+    "BrowserGiveBackParams": {
+      "description": "Parameters for `browser.give_back`.",
+      "type": "object",
+      "properties": {
+        "browser_id": {
+          "description": "The browser.",
+          "$ref": "#/$defs/BrowserId"
+        },
+        "of_mine": {
+          "description": "Whether the asker signed in there, or gave it anything of theirs, without\ntyping: absent where they have not said.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "browser_id"
+      ]
+    },
+    "BrowserInputParams": {
+      "description": "Parameters for `browser.input`.",
+      "type": "object",
+      "properties": {
+        "browser_id": {
+          "description": "The browser.",
+          "$ref": "#/$defs/BrowserId"
+        },
+        "inputs": {
+          "description": "What was done, in order, at most [`MAX_INPUTS`].",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrowserInput"
+          }
+        }
+      },
+      "required": [
+        "browser_id",
+        "inputs"
+      ]
+    },
+    "BrowserInput": {
+      "description": "One thing a person does by hand.",
+      "oneOf": [
+        {
+          "description": "The pointer moves, or a button of it goes down or up.",
+          "type": "object",
+          "properties": {
+            "does": {
+              "description": "Which.",
+              "$ref": "#/$defs/PointerDoes"
+            },
+            "x": {
+              "description": "Across, from the left of the view.",
+              "type": "integer",
+              "format": "int32"
+            },
+            "y": {
+              "description": "Down, from its top.",
+              "type": "integer",
+              "format": "int32"
+            },
+            "button": {
+              "description": "The button.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PointerButton"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "presses": {
+              "description": "How many presses in a row this is.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "default": 0
+            },
+            "held": {
+              "description": "The keys held.",
+              "$ref": "#/$defs/HeldKeys",
+              "default": {}
+            },
+            "kind": {
+              "type": "string",
+              "const": "POINTER"
+            }
+          },
+          "required": [
+            "kind",
+            "does",
+            "x",
+            "y"
+          ]
+        },
+        {
+          "description": "The wheel turns.",
+          "type": "object",
+          "properties": {
+            "x": {
+              "description": "Across, from the left of the view.",
+              "type": "integer",
+              "format": "int32"
+            },
+            "y": {
+              "description": "Down, from its top.",
+              "type": "integer",
+              "format": "int32"
+            },
+            "across": {
+              "description": "How far across.",
+              "type": "integer",
+              "format": "int32"
+            },
+            "down": {
+              "description": "How far down.",
+              "type": "integer",
+              "format": "int32"
+            },
+            "held": {
+              "description": "The keys held.",
+              "$ref": "#/$defs/HeldKeys",
+              "default": {}
+            },
+            "kind": {
+              "type": "string",
+              "const": "WHEEL"
+            }
+          },
+          "required": [
+            "kind",
+            "x",
+            "y",
+            "across",
+            "down"
+          ]
+        },
+        {
+          "description": "A key goes down or up.",
+          "type": "object",
+          "properties": {
+            "down": {
+              "description": "Whether it goes down.",
+              "type": "boolean"
+            },
+            "key": {
+              "description": "What it is, or types: `Enter`, `a`.",
+              "type": "string"
+            },
+            "code": {
+              "description": "Where it is on the keyboard: `KeyA`.",
+              "type": "string"
+            },
+            "number": {
+              "description": "Its old number.",
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535,
+              "default": 0
+            },
+            "held": {
+              "description": "The keys held.",
+              "$ref": "#/$defs/HeldKeys",
+              "default": {}
+            },
+            "kind": {
+              "type": "string",
+              "const": "KEY"
+            }
+          },
+          "required": [
+            "kind",
+            "down",
+            "key",
+            "code"
+          ]
+        },
+        {
+          "description": "Words put in at once: pasted, or written by what writes for them.",
+          "type": "object",
+          "properties": {
+            "words": {
+              "description": "They.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "WORDS"
+            }
+          },
+          "required": [
+            "kind",
+            "words"
+          ]
+        },
+        {
+          "description": "One of the choices of the list that came down.",
+          "type": "object",
+          "properties": {
+            "index": {
+              "description": "Which, from 0.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "CHOOSE"
+            }
+          },
+          "required": [
+            "kind",
+            "index"
+          ]
+        },
+        {
+          "description": "The page's box is answered.",
+          "type": "object",
+          "properties": {
+            "accept": {
+              "description": "Yes, or no.",
+              "type": "boolean"
+            },
+            "words": {
+              "description": "What was written in it: for one that asks for a name and a password, the\nname.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "password": {
+              "description": "The password, for that one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "ANSWER"
+            }
+          },
+          "required": [
+            "kind",
+            "accept"
+          ]
+        },
+        {
+          "description": "The next part of the file the page asked for, at most [`MAX_FILE_PART`] bytes of it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "What it is called.",
+              "type": "string"
+            },
+            "part": {
+              "description": "The part, in base64.",
+              "type": "string"
+            },
+            "last": {
+              "description": "Whether it is the last.",
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "FILE"
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "part",
+            "last"
+          ]
+        },
+        {
+          "description": "To an address.",
+          "type": "object",
+          "properties": {
+            "address": {
+              "description": "It.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "GO"
+            }
+          },
+          "required": [
+            "kind",
+            "address"
+          ]
+        },
+        {
+          "description": "Back.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "BACK"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Forward.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "FORWARD"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The page again.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "RELOAD"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Another tab.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "What it is called.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "TAB"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ]
+        },
+        {
+          "description": "A tab closed.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "What it is called.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "CLOSE_TAB"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ]
+        }
+      ]
+    },
+    "PointerDoes": {
+      "description": "What a pointer does.",
+      "oneOf": [
+        {
+          "description": "It moves, with the button named down, if one is.",
+          "type": "string",
+          "const": "MOVES"
+        },
+        {
+          "description": "The button goes down.",
+          "type": "string",
+          "const": "DOWN"
+        },
+        {
+          "description": "It comes up.",
+          "type": "string",
+          "const": "UP"
+        }
+      ]
+    },
+    "PointerButton": {
+      "description": "A pointer's button.",
+      "oneOf": [
+        {
+          "description": "The first.",
+          "type": "string",
+          "const": "LEFT"
+        },
+        {
+          "description": "The one that opens what more there is.",
+          "type": "string",
+          "const": "RIGHT"
+        },
+        {
+          "description": "The wheel's.",
+          "type": "string",
+          "const": "MIDDLE"
+        }
+      ]
+    },
+    "HeldKeys": {
+      "description": "The keys held as something is done.",
+      "type": "object",
+      "properties": {
+        "alt": {
+          "description": "Alt, or Option.",
+          "type": "boolean"
+        },
+        "ctrl": {
+          "description": "Ctrl.",
+          "type": "boolean"
+        },
+        "meta": {
+          "description": "The one with the system's sign.",
+          "type": "boolean"
+        },
+        "shift": {
+          "description": "Shift.",
+          "type": "boolean"
+        }
+      }
     },
     "ChangesetInspectParams": {
       "description": "Parameters for [`Method::ChangesetInspect`].",

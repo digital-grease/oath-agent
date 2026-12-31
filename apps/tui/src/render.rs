@@ -1264,16 +1264,12 @@ impl<W: std::io::Write + Send> Renderer for LineRenderer<W> {
 /// A task's taint in one line, as the shell shows it: the private integration
 /// it read from, by name where known, and how it reached the task.
 fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
-    let integration = taint
-        .integration
-        .clone()
-        .unwrap_or_else(|| taint.integration_id.to_string());
     let how = match (taint.from_task_id, taint.operation_id) {
         (Some(from), _) => format!("passed from task {from}"),
         (None, Some(operation)) => format!("read by operation {operation}"),
         (None, None) => "in a prompt you invoked".to_owned(),
     };
-    format!("private data from integration {integration} ({how})")
+    format!("private data from {} ({how})", taint.whose())
 }
 
 /// How many characters of a session's objective a listing shows.
@@ -1856,7 +1852,8 @@ mod tests {
         let operation = oath_core::ids::OperationId::generate();
         let taint = oath_protocol::dto::TaskTaintSummary {
             kind: oath_protocol::dto::TaintKind::PrivateData,
-            integration_id: notes,
+            integration_id: Some(notes),
+            site: None,
             integration: Some("notes".to_owned()),
             operation_id: Some(operation),
             from_task_id: None,

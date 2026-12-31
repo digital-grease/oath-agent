@@ -227,6 +227,9 @@ pub enum BrowserPages {
     Own,
     /// The web's, at the sites its person said yes to.
     Web,
+    /// Those of the machines of its person's own network they said yes to, apart from the web's,
+    /// so that no page of the web reaches one.
+    Near,
     /// Those of one site its person signed in to for it.
     SignedIn,
 }

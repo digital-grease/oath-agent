@@ -37,6 +37,7 @@ oath-acp = { workspace = true }
 oath-core = { workspace = true }
 oath-daemon = { workspace = true }
 oath-protocol = { workspace = true }
+oath-watching = { workspace = true }
 oath-look = { workspace = true }
 oath-runtime = { workspace = true }
 oath-store = { workspace = true }
@@ -74,6 +75,8 @@ tempfile = { workspace = true }
 # run in process unless a test names a daemon.
 # The sandbox a file from outside is read in, run here with the installed binary.
 oath-execution = { workspace = true }
+# Works the page a person watches a browser on, as they would.
+oath-browser = { workspace = true }
 oath-runtime = { workspace = true, features = ["test-issuer", "test-disk-floor", "test-in-process", "test-unconfigured"] }
 
 # The fault injection matrix: the real binary, killed at named failpoints,

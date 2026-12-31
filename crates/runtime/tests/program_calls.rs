@@ -990,7 +990,7 @@ async fn private_data_the_session_came_to_hold_is_read_to_a_program_only_if_allo
     let read = TaskTaint {
         task_id: delegator.task_id,
         kind: TaintKind::PrivateData,
-        integration_id: at_work.task.integration_id,
+        source: oath_core::task::TaintSource::Integration(at_work.task.integration_id),
         operation_id: None,
         from_task_id: None,
         tainted_at: lab.clock.now(),
@@ -1108,7 +1108,7 @@ async fn private_data_another_worker_read_is_asked_about_as_the_delegators_is() 
     let read = TaskTaint {
         task_id: another.task.task_id,
         kind: TaintKind::PrivateData,
-        integration_id: another.task.integration_id,
+        source: oath_core::task::TaintSource::Integration(another.task.integration_id),
         operation_id: None,
         from_task_id: None,
         tainted_at: lab.clock.now(),

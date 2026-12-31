@@ -67,6 +67,7 @@ use oath_runtime::options::grouped;
 use crate::CliError;
 
 mod access;
+mod browsing;
 mod clouds;
 mod options;
 pub(crate) mod programs;
@@ -812,6 +813,7 @@ pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> 
         offer_transcriber(&plan, &asker)?;
         searching::offer_after_setup(cli, &plan, &asker)?;
         programs::offer_after_setup(cli, &asker)?;
+        browsing::offer_after_setup(&asker)?;
     }
     verified
 }

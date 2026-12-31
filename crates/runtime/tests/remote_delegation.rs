@@ -1648,7 +1648,7 @@ async fn a_private_remote_agents_immediate_reply_taints_the_delegating_task() {
     assert_eq!(root.len(), 1, "the delegating task is tainted: {root:?}");
     assert_eq!(
         (
-            root[0].integration_id,
+            root[0].source.integration().unwrap(),
             root[0].operation_id,
             root[0].from_task_id
         ),
@@ -1733,7 +1733,7 @@ async fn a_private_remote_agents_result_taints_the_task_that_joins_it() {
     let first = taints_of(remote[0].task_id);
     assert_eq!(
         (
-            first[0].integration_id,
+            first[0].source.integration().unwrap(),
             first[0].operation_id,
             first[0].from_task_id
         ),
@@ -1744,7 +1744,7 @@ async fn a_private_remote_agents_result_taints_the_task_that_joins_it() {
     assert_eq!(root.len(), 1, "once");
     assert_eq!(
         (
-            root[0].integration_id,
+            root[0].source.integration().unwrap(),
             root[0].operation_id,
             root[0].from_task_id
         ),

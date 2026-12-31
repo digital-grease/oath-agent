@@ -144,7 +144,8 @@ pub struct Message {
     /// How much of it a call that was cut off had written, where another goes
     /// on with it: what stays where that one fails.
     pub(super) held: Option<usize>,
-    /// Whether it is to go: what a call that failed had written.
+    /// Whether it is to go: what a call that failed had written at once, and an
+    /// answer's as it streamed when the next thing is shown.
     pub(super) settled: bool,
     /// How a model's reasoning is folded; `None` for any other message.
     pub(super) thought: Option<super::thinking::Thought>,
@@ -1606,6 +1607,7 @@ impl ClientState {
     /// Add a message at the end: the view follows it when it stands at the
     /// end, and otherwise stays where it is, counting it.
     pub(super) fn push(&mut self, mut message: Message) {
+        self.remove_arriving(|message| message.settled);
         self.decorate(&mut message);
         let before = self.total_rows();
         self.messages.push(message);

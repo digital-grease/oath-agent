@@ -719,7 +719,7 @@ impl ExtensionHost {
             .map(|tainting| oath_core::task::TaskTaint {
                 task_id,
                 kind: tainting.kind,
-                integration_id: tainting.integration_id,
+                source: tainting.source,
                 operation_id: tainting.operation_id,
                 from_task_id: None,
                 tainted_at: now,
@@ -2153,7 +2153,8 @@ fn returned_class(
     marked: Option<oath_core::extension::DataClass>,
 ) -> oath_core::sensitivity::Sensitivity {
     let delegated_private = taints.iter().any(|taint| {
-        taint.kind == oath_core::task::TaintKind::PrivateData && taint.integration_id == integration
+        taint.kind == oath_core::task::TaintKind::PrivateData
+            && taint.source.integration() == Some(integration)
     });
     let marked_now = oath_core::extension::stored_sensitivity(marked);
     if delegated_private {
@@ -2233,7 +2234,7 @@ mod tests {
         let taint = |integration_id| oath_core::task::TaskTaint {
             task_id: oath_core::ids::TaskId::generate(),
             kind: oath_core::task::TaintKind::PrivateData,
-            integration_id,
+            source: oath_core::task::TaintSource::Integration(integration_id),
             operation_id: None,
             from_task_id: None,
             tainted_at: oath_core::time::Timestamp::UNIX_EPOCH,

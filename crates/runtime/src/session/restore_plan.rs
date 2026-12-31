@@ -73,6 +73,10 @@ pub(crate) const OUTWARD_CAPABILITIES: &[&str] = &[
     "integration.program.delegate",
     "network.connect",
     "network.lan",
+    "browser.signed_in",
+    "browser.send",
+    "browser.send_secret",
+    "browser.trust",
 ];
 
 /// The prefix of an executable skill's tools (`oath_core::extension`'s

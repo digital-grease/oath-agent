@@ -199,7 +199,8 @@ impl ClientState {
                         message.redraw_arriving();
                     }
                     (Ended::Lost | Ended::Answered, _) => {
-                        message.settled = ended == Ended::Lost;
+                        // An answer's text stays until its message takes its place.
+                        message.settled = ended == Ended::Lost || message.kind == Kind::Streaming;
                         if let Some(thought) = &mut message.thought {
                             thought.done = true;
                             message.arriving = false;
@@ -209,11 +210,10 @@ impl ClientState {
                 }
             }
         });
-        // An answer's text gives way to its message, and what no answer holds
-        // goes.
-        self.remove_arriving(|message| {
-            message.invocation == invocation && (message.kind == Kind::Streaming || message.settled)
-        });
+        // What no answer holds goes.
+        if ended == Ended::Lost {
+            self.remove_arriving(|message| message.invocation == invocation && message.settled);
+        }
     }
 
     /// What a model wrote for its person in the call `frame` names is recorded:

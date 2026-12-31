@@ -129,6 +129,9 @@ pub(crate) struct Adapter {
     state: std::sync::Mutex<State>,
     /// The connection to the daemon, while there is one.
     host: tokio::sync::Mutex<Option<Arc<Client>>>,
+    /// The page an agent's browser is watched on, served for as long as this is
+    /// held.
+    watched: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 #[derive(Debug, Default)]
@@ -151,6 +154,7 @@ impl Adapter {
             connector,
             state: std::sync::Mutex::default(),
             host: tokio::sync::Mutex::new(None),
+            watched: std::sync::Mutex::default(),
         })
     }
 
@@ -818,6 +822,12 @@ impl Adapter {
             if let Some(rest) = crate::undo::after(&text, name) {
                 return self.ask_of_programs(session_id, name, rest).await;
             }
+        }
+        if let Some(rest) = crate::undo::after(&text, "/browser") {
+            if !rest.trim().is_empty() {
+                return Err(RpcError::invalid_params("/browser takes nothing after it"));
+            }
+            return self.show_browser(session_id).await;
         }
         let (text, saying) = saying(&text)?;
         // One of the commands offered, an MCP prompt the person invokes
@@ -1953,6 +1963,42 @@ impl Adapter {
             // Where the conversation continues now: the tool call said so.
             self.continuation(&client, session_id).await?;
         }
+        Ok(PromptResponse {
+            stop_reason: StopReason::EndTurn,
+        })
+    }
+
+    /// The page the session's agents' browser is watched on, opened in the
+    /// person's own browser, and served until another is asked for or the editor
+    /// is gone.
+    async fn show_browser(
+        self: &Arc<Self>,
+        session_id: SessionId,
+    ) -> Result<PromptResponse, RpcError> {
+        self.held(session_id)?;
+        let client = self.host(None).await?;
+        let (over, until) = tokio::sync::watch::channel(false);
+        let hosts = oath_watching::Hosts::new(client, Some(session_id));
+        let shown = oath_watching::show(Arc::new(hosts), true, until)
+            .await
+            .map_err(|error| RpcError::internal(format!("it could not be shown: {error}")))?;
+        *self
+            .watched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(over);
+        let says = if shown.opened {
+            "Your agent's browser is shown in yours. If it did not open, open this address, once"
+        } else {
+            "Open this address, once, to see your agent's browser"
+        };
+        self.update(
+            session_id,
+            SessionUpdate::AgentMessageChunk {
+                content: ContentBlock::text(format!("{says}: {}", shown.address)),
+                message_id: None,
+            },
+        )
+        .await;
         Ok(PromptResponse {
             stop_reason: StopReason::EndTurn,
         })

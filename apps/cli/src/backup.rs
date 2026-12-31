@@ -103,7 +103,7 @@ pub(crate) const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_
 const SETTLE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The state directory's parts a backup with credentials takes: a plan's
-/// accounts, a remote server's sign-ins, agent programs' and the protected key
+/// accounts, a remote server's sign-ins, agent programs', sites' and the protected key
 /// files, each a record and its tokens or a key. Never `host-id` or `egress-authority/`,
 /// the machine's own, nor `workload/`, the access cloud identities were given,
 /// which runs out within a day and is given again.
@@ -111,6 +111,7 @@ const CREDENTIAL_DIRS: &[&str] = &[
     "accounts",
     "oauth",
     oath_runtime::program_agents::SIGN_INS_DIRECTORY,
+    oath_runtime::browsers::SITE_SIGN_INS.directory,
     oath_runtime::first_run::KEYS_DIRECTORY,
 ];
 

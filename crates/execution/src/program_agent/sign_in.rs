@@ -55,6 +55,7 @@ pub const PROGRAM_SIGN_INS: SignInKind = SignInKind {
     directory: "programs",
     keyring_prefix: "program",
     valid_name: oath_core::extension::valid_skill_name,
+    sealed: false,
 };
 
 /// The largest file of a sign-in kept. **Provisional**: a keyring holding one

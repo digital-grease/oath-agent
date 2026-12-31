@@ -48,6 +48,7 @@
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use oath_execution::sandbox::environment as sandbox;
@@ -422,14 +423,33 @@ pub fn undeclared(directories: &oath_extensions::ExtensionDirectories) -> Vec<En
     found
 }
 
-/// Why the person's agents have no browser by `settings`, `[browser]`'s, `browser_unready`,
-/// information: nothing where one is there, or where the person has none run.
+/// Why the person's agents have no browser by `settings`, `[browser]`'s, or have one that gives them
+/// no files, `browser_unready`, information: nothing where one is there and whole, or where the
+/// person has none run.
 #[must_use]
 pub fn browser(settings: &crate::browsers::BrowserSettings) -> Option<EnvironmentFinding> {
     if settings.max == 0 {
         return None;
     }
-    let why = oath_execution::browser::Browser::find(settings.executable.as_deref()).err()?;
+    let why = match oath_execution::browser::Browser::find(settings.executable.as_deref()) {
+        Ok(browser) if browser.gives_files() => return None,
+        Ok(browser) => {
+            return Some(EnvironmentFinding::new(
+                FindingKind::BrowserUnready,
+                "browser",
+                format!(
+                    "your agents have {}, which gives them none of the files a page offers for \
+                     download; everything else of a page works",
+                    browser.label
+                ),
+                Some(
+                    "install Chromium with your system's packages, which is then the one they have"
+                        .to_owned(),
+                ),
+            ));
+        }
+        Err(why) => why,
+    };
     Some(EnvironmentFinding::new(
         FindingKind::BrowserUnready,
         "browser",
@@ -443,6 +463,96 @@ pub fn browser(settings: &crate::browsers::BrowserSettings) -> Option<Environmen
                 .to_owned(),
         }),
     ))
+}
+
+/// Why a browser by `config` would not start as an agent's does, `browser_unready`: one is started
+/// for real, by a host of its own whose every record is in a folder that goes with it. Nothing
+/// where it starts and keeps its own sandbox, and nothing said twice where there is none.
+pub async fn browser_starts(config: crate::RuntimeConfig) -> Option<EnvironmentFinding> {
+    if config.browser.max == 0
+        || oath_execution::browser::Browser::find(config.browser.executable.as_deref()).is_err()
+    {
+        return None;
+    }
+    let why = tried(config).await.err()?;
+    Some(EnvironmentFinding::new(
+        FindingKind::BrowserUnready,
+        "browser",
+        format!("one is there and does not start for your agents: {why}"),
+        Some(
+            "update it, or name another as `[browser] executable`: one made for a newer system \
+             than this, as a snap or a Flatpak may be, does not start with this one's libraries"
+                .to_owned(),
+        ),
+    ))
+}
+
+/// The sign-ins of `sites` that cannot be read, `browser_unready`: how many, and never which, since
+/// what doctor says is made to be shown to others.
+#[must_use]
+pub fn site_sign_ins(sites: &crate::browsers::Sites) -> Option<EnvironmentFinding> {
+    let all = sites.list().ok()?;
+    let unread = all.iter().filter(|one| sites.unread(one).is_some()).count();
+    (unread > 0).then(|| {
+        EnvironmentFinding::new(
+            FindingKind::BrowserUnready,
+            "browser",
+            format!(
+                "{unread} of the {} sites you signed in to for your agents cannot be read, so no \
+                 agent is let in there as you",
+                all.len()
+            ),
+            Some(
+                "`oath browser sites` says which and why, and `oath browser sign-in` signs in again"
+                    .to_owned(),
+            ),
+        )
+    })
+}
+
+async fn tried(of: crate::RuntimeConfig) -> Result<(), String> {
+    use crate::SessionRuntime as _;
+    use oath_store::artifact::LocalCasArtifactStore;
+    let said = |error: oath_store::StoreError| error.to_string();
+    let folder = std::env::temp_dir().join(format!("oath-doctor-{}", std::process::id()));
+    let held = oath_execution::sandbox::shared::Folder::at(folder)
+        .map_err(|error| format!("no folder could be made to try it in: {error}"))?;
+    let folder = held.path();
+    let workspace = folder.join("workspace");
+    std::fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+    // What starts a browser and nothing else of the person's: no cache of theirs is made, and
+    // nothing of theirs is read.
+    let mut config = crate::RuntimeConfig::new(&workspace, of.model);
+    config.browser = of.browser;
+    config.egress_forwarder = of.egress_forwarder;
+    config.landlock_step = of.landlock_step;
+    config.landlock_probe = of.landlock_probe;
+    let clock = crate::host_clock();
+    let store = oath_store::DatabaseConfig::new(folder.join("state.db"));
+    let db = Arc::new(oath_store::Database::open(store).map_err(said)?);
+    let writer = Arc::new(oath_store::EventWriter::new(
+        Arc::clone(&db),
+        Arc::clone(&clock),
+        64,
+    ));
+    let kept = LocalCasArtifactStore::open(
+        folder.join("artifacts"),
+        Arc::clone(&db),
+        Arc::clone(&clock),
+    )
+    .map_err(said)?;
+    let state = folder.join("state");
+    let config = config
+        .with_egress_authority(state.clone())
+        .with_state_dir(state);
+    let host = crate::InProcessSessionRuntime::new(db, writer, Arc::new(kept), clock, config)
+        .map_err(|error| error.to_string())?;
+    let tried = host.try_browser().await;
+    host.shutdown().await;
+    if let Some(root) = oath_execution::egress::default_root() {
+        oath_execution::egress::remove_own_directory(&root);
+    }
+    tried
 }
 
 /// Why nobody would answer a search of the web by `settings`, `[search]`'s, and what

@@ -55,15 +55,6 @@ pub fn page_of(address: &str) -> String {
 #[must_use]
 pub fn in_words(step: &serde_json::Value) -> String {
     use serde_json::Value;
-    /// How much of any one thing it holds is said.
-    const MOST: usize = 200;
-    let shown = |words: &str| {
-        let words = crate::text::reveal(words);
-        match words.char_indices().nth(MOST) {
-            Some((end, _)) => format!("{}...", &words[..end]),
-            None => words.into_owned(),
-        }
-    };
     let Some(step) = step.as_object() else {
         return "?".to_owned();
     };
@@ -72,7 +63,10 @@ pub fn in_words(step: &serde_json::Value) -> String {
     held.sort_by_key(|(key, _)| *key);
     for (key, value) in held {
         // What names a thing is said as it is, and words a page would hold as words.
-        let names = matches!(key.as_str(), "ref" | "url" | "keys" | "tab");
+        let names = matches!(
+            key.as_str(),
+            "ref" | "url" | "keys" | "tab" | "element" | "to_element"
+        );
         if !names && !matches!(key.as_str(), "text" | "value" | "query") {
             words.push(' ');
             words.push_str(&shown(key));
@@ -85,6 +79,49 @@ pub fn in_words(step: &serde_json::Value) -> String {
         });
     }
     words
+}
+
+/// `words` with whatever they hold revealed, as much of them as is said of any one thing.
+fn shown(words: &str) -> String {
+    const MOST: usize = 200;
+    let words = crate::text::reveal(words);
+    match words.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}...", &words[..end]),
+        None => words.into_owned(),
+    }
+}
+
+/// A change a page would send, as the host asks itself to send it, in a few words: `POST
+/// https://example.com/posts (title "A day", token [not shown]; 312 bytes)`. For a person who is
+/// asked about it, and for one who watches.
+#[must_use]
+pub fn sent_in_words(sent: &serde_json::Value) -> String {
+    let to = shown(sent["to"].as_str().unwrap_or("?"));
+    let Some(method) = sent["method"].as_str() else {
+        return format!(
+            "keep a line open to {to}, and could send anything through it with nobody seeing what"
+        );
+    };
+    let fields: Vec<String> = (sent["fields"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|field| {
+            let name = shown(field["name"].as_str()?);
+            Some(match field["says"].as_str() {
+                Some(says) => format!("{name} \"{}\"", shown(says)),
+                None => format!("{name} [not shown]"),
+            })
+        })
+        .collect();
+    let mut holds = Vec::new();
+    if !fields.is_empty() {
+        holds.push(fields.join(", "));
+    }
+    holds.push(match sent["bytes"].as_u64() {
+        Some(bytes) => format!("{bytes} bytes"),
+        None => "too large to be told".to_owned(),
+    });
+    format!("{} {to} ({})", shown(method), holds.join("; "))
 }
 
 /// Why one ended. Closed.
@@ -205,6 +242,10 @@ mod tests {
                 "left_click ref_3",
             ),
             (
+                json!({ "do": "left_click", "element": "button \"Delete account\"" }),
+                "left_click button \"Delete account\"",
+            ),
+            (
                 json!({ "do": "scroll", "way": "down", "amount": 5 }),
                 "scroll amount 5 way \"down\"",
             ),
@@ -214,5 +255,19 @@ mod tests {
         }
         let long = in_words(&json!({ "do": "type", "text": "x".repeat(500) }));
         assert_eq!(long.len(), "type \"\"".len() + 203);
+    }
+
+    // Whoever is asked about what a page would send reads what it says, and that something is kept
+    // from them where it is.
+    #[test]
+    fn what_would_be_sent_is_said_with_what_it_holds() {
+        let sent = json!({ "to": "https://a.example/posts", "method": "POST", "bytes": 40,
+                           "fields": [{ "name": "title", "says": "A day" }, { "name": "token" }] });
+        assert_eq!(
+            sent_in_words(&sent),
+            "POST https://a.example/posts (title \"A day\", token [not shown]; 40 bytes)"
+        );
+        let line = json!({ "to": "wss://a.example/chat" });
+        assert!(sent_in_words(&line).starts_with("keep a line open to wss://a.example/chat"));
     }
 }

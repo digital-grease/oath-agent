@@ -48,6 +48,9 @@ ALLOWED: dict[str, set[str]] = {
     "oath-execution": {"oath-core", "oath-store", "oath-telemetry"},
     "oath-extensions": {"oath-core", "oath-store", "oath-execution", "oath-telemetry"},
     "oath-protocol": {"oath-core"},
+    # The page a person watches an agent's browser on: a client of the client protocol, which
+    # each of the clients serves.
+    "oath-watching": {"oath-core", "oath-protocol"},
     "oath-runtime": {
         "oath-core",
         "oath-browser",
@@ -60,6 +63,8 @@ ALLOWED: dict[str, set[str]] = {
     },
     "oath-daemon": {
         "oath-core",
+        # What a person does by hand in an agent's browser, as it is done.
+        "oath-browser",
         "oath-store",
         "oath-cognition",
         "oath-inference",
@@ -79,11 +84,12 @@ ALLOWED: dict[str, set[str]] = {
         "oath-tui",
         "oath-acp",
         "oath-look",
+        "oath-watching",
     },
-    "oath-tui": {"oath-core", "oath-protocol", "oath-telemetry"},
+    "oath-tui": {"oath-core", "oath-protocol", "oath-telemetry", "oath-watching"},
     # The editor adapter: a client of the client protocol, held to what the
     # shell is held to, and no further.
-    "oath-acp": {"oath-core", "oath-protocol"},
+    "oath-acp": {"oath-core", "oath-protocol", "oath-watching"},
     # The provider contract suite: the adapters and the domain they speak, and
     # nothing of the host's.
     "oath-contracts": {"oath-core", "oath-inference"},
@@ -105,8 +111,9 @@ ALLOWED: dict[str, set[str]] = {
 # Edges a crate's own tests alone may have, among its dev-dependencies and nowhere
 # else: never part of what is built to be run.
 TESTS_ONLY: dict[str, set[str]] = {
-    # The sandbox a stranger's file is read in, driven with the installed binary.
-    "oath-cli": {"oath-execution"},
+    # The sandbox a stranger's file is read in, driven with the installed binary; and
+    # what speaks to a browser, working the page a person watches one on as they would.
+    "oath-cli": {"oath-execution", "oath-browser"},
     # What speaks to a browser, driving one in the sandbox it is started in.
     "oath-execution": {"oath-browser"},
     # What reads such a file, called as it is where a library's test has no binary.

@@ -41,7 +41,7 @@ CREATE TABLE browser_runs (
     session_id  TEXT NOT NULL REFERENCES sessions(id),
     agent_id    TEXT NOT NULL,
     task_id     TEXT NOT NULL REFERENCES tasks(id),
-    pages       TEXT NOT NULL CHECK (pages IN ('OWN', 'WEB', 'SIGNED_IN')),
+    pages       TEXT NOT NULL CHECK (pages IN ('OWN', 'WEB', 'NEAR', 'SIGNED_IN')),
     -- The site its person signed in to for it, of those pages alone.
     site        TEXT CHECK ((site IS NOT NULL) = (pages = 'SIGNED_IN') AND site <> ''),
     process_id  TEXT NOT NULL REFERENCES processes(id),

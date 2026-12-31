@@ -2836,6 +2836,7 @@ dependencies = [
  "base64 0.22.1",
  "oath-core",
  "oath-protocol",
+ "oath-watching",
  "serde",
  "serde_json",
  "tempfile",
@@ -2887,6 +2888,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "oath-acp",
+ "oath-browser",
  "oath-core",
  "oath-daemon",
  "oath-execution",
@@ -2896,6 +2898,7 @@ dependencies = [
  "oath-store",
  "oath-telemetry",
  "oath-tui",
+ "oath-watching",
  "rusqlite",
  "rustix",
  "serde",
@@ -2952,6 +2955,7 @@ name = "oath-daemon"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "oath-browser",
  "oath-core",
  "oath-execution",
  "oath-extensions",
@@ -3180,6 +3184,7 @@ dependencies = [
  "futures-util",
  "oath-core",
  "oath-protocol",
+ "oath-watching",
  "ratatui",
  "rustix",
  "serde",
@@ -3189,6 +3194,21 @@ dependencies = [
  "tokio",
  "toml",
  "unicode-width",
+]
+
+[[package]]
+name = "oath-watching"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "oath-core",
+ "oath-protocol",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

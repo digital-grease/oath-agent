@@ -250,6 +250,12 @@ pub(crate) fn describe(tool: &str, arguments: Option<&Value>, cwd: &Path) -> Des
                 .collect();
             let title = if steps.is_empty() {
                 "Work the browser".to_owned()
+            } else if let Some(site) = text("signed_in") {
+                format!(
+                    "In the browser, as you at {}: {}",
+                    quote(&site),
+                    quote(&steps.join(", "))
+                )
             } else {
                 format!("In the browser: {}", quote(&steps.join(", ")))
             };
@@ -275,6 +281,46 @@ pub(crate) fn describe(tool: &str, arguments: Option<&Value>, cwd: &Path) -> Des
                 Vec::new(),
             )
         }
+        "browser.send" => {
+            let sends: Vec<String> = arguments
+                .and_then(|a| a.get("sends"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(oath_core::browser::sent_in_words)
+                .collect();
+            let whose = match text("signed_in") {
+                Some(site) => format!("As you at {}", quote(&site)),
+                None => format!("From {}", quote(&text("at").unwrap_or_default())),
+            };
+            (
+                format!("{whose}: {}", quote(&sends.join(", "))),
+                ToolKind::Execute,
+                Vec::new(),
+            )
+        }
+        "browser.reach" => {
+            let hosts: Vec<&str> = arguments
+                .and_then(|a| a.get("hosts"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            (
+                format!("Its own page asks {}", quote(&hosts.join(", "))),
+                ToolKind::Fetch,
+                Vec::new(),
+            )
+        }
+        "browser.trust" => (
+            format!(
+                "Trust the certificate {} made itself",
+                quote(&text("host").unwrap_or_default())
+            ),
+            ToolKind::Other,
+            Vec::new(),
+        ),
         "artifact.search" | "history.search" | "memory.search" | "integrations.search_tools" => {
             match text("query") {
                 Some(query) => (
@@ -831,6 +877,20 @@ mod tests {
             "In the browser: navigate localhost:3000, type \"hi\""
         );
         assert_eq!(browsed.kind, ToolKind::Fetch);
+        let arguments = serde_json::json!({ "signed_in": "club.example", "sends": [
+            { "to": "https://club.example/posts", "method": "POST", "bytes": 8, "guarded": false }
+        ] });
+        let sent = describe("browser.send", Some(&arguments), Path::new("/p"));
+        assert_eq!(
+            sent.title,
+            "As you at club.example: POST https://club.example/posts (8 bytes)"
+        );
+        let arguments =
+            serde_json::json!({ "at": "http://localhost:3000/", "hosts": ["a.example"] });
+        assert_eq!(
+            describe("browser.reach", Some(&arguments), Path::new("/p")).title,
+            "Its own page asks a.example"
+        );
         assert_eq!(
             describe("mcp.issues.create", None, Path::new("/p")).kind,
             ToolKind::Other

@@ -545,8 +545,13 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 "kind": match tainted.kind {
                     oath_core::task::TaintKind::PrivateData => "PRIVATE_DATA",
                 },
-                "integration_id": tainted.integration_id,
             });
+            match &tainted.source {
+                oath_core::task::TaintSource::Integration(id) => {
+                    body["integration_id"] = json!(id);
+                }
+                oath_core::task::TaintSource::Site(site) => body["site"] = json!(site),
+            }
             if let Some(operation) = tainted.operation_id {
                 body["operation_id"] = json!(operation);
             }

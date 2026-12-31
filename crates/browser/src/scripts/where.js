@@ -1,7 +1,6 @@
-function () {
-  const box = [...this.getClientRects()].find((r) => r.width >= 1 && r.height >= 1)
-    ?? this.getBoundingClientRect();
-  const x = box.left + box.width / 2, y = box.top + box.height / 2;
+function (which, across, down) {
+  const box = this.getClientRects()[which] ?? this.getBoundingClientRect();
+  const x = box.left + box.width * across, y = box.top + box.height * down;
   const root = this.getRootNode();
   const hit = (root.elementFromPoint ? root : document).elementFromPoint(x, y);
   if (!hit || hit === this || this.contains(hit) || hit.contains(this)) return {};

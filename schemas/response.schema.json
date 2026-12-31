@@ -400,6 +400,108 @@
       ]
     },
     {
+      "description": "See [`crate::watching::BrowserListResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.list"
+        },
+        "result": {
+          "$ref": "#/$defs/BrowserListResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserLookResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.look"
+        },
+        "result": {
+          "$ref": "#/$defs/BrowserLookResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserTakeOverResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.take_over"
+        },
+        "result": {
+          "$ref": "#/$defs/BrowserTakeOverResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserGiveBackResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.give_back"
+        },
+        "result": {
+          "$ref": "#/$defs/BrowserGiveBackResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserInputResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.input"
+        },
+        "result": {
+          "$ref": "#/$defs/BrowserInputResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
+      "description": "See [`crate::watching::BrowserEndResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "browser.end"
+        },
+        "result": {
+          "$ref": "#/$defs/BrowserEndResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`ChangesetInspectResult`].",
       "type": "object",
       "properties": {
@@ -1524,11 +1626,25 @@
           "$ref": "#/$defs/TaintKind"
         },
         "integration_id": {
-          "description": "The private integration whose data the task read.",
-          "$ref": "#/$defs/ExtensionId"
+          "description": "The private integration whose data the task read, where it was one's.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExtensionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "integration": {
           "description": "That integration's configured name, when its record is still known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site": {
+          "description": "The site of the web whose data it read, where it was one's: its person is\nsigned in there for their agents.",
           "type": [
             "string",
             "null"
@@ -1563,7 +1679,6 @@
       },
       "required": [
         "kind",
-        "integration_id",
         "tainted_at"
       ]
     },
@@ -5767,6 +5882,379 @@
       "required": [
         "status"
       ]
+    },
+    "BrowserListResult": {
+      "description": "Result of `browser.list`.",
+      "type": "object",
+      "properties": {
+        "browsers": {
+          "description": "Each, the earliest started first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrowserSummary"
+          }
+        }
+      },
+      "required": [
+        "browsers"
+      ]
+    },
+    "BrowserSummary": {
+      "description": "A browser at work.",
+      "type": "object",
+      "properties": {
+        "browser_id": {
+          "description": "It.",
+          "$ref": "#/$defs/BrowserId"
+        },
+        "session_id": {
+          "description": "The session it is of.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "agent_id": {
+          "description": "The agent whose it is.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "program_task": {
+          "description": "The task of an agent program, where it is that one's.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pages": {
+          "description": "What its pages are.",
+          "$ref": "#/$defs/BrowserPages"
+        },
+        "signed_in_to": {
+          "description": "The site its person is signed in to with it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tabs": {
+          "description": "Its tabs.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrowserTab"
+          }
+        },
+        "doing": {
+          "description": "The step its agent is at, in words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hands": {
+          "description": "Whose hands it is in.",
+          "$ref": "#/$defs/BrowserHands"
+        }
+      },
+      "required": [
+        "browser_id",
+        "session_id",
+        "agent_id",
+        "pages",
+        "tabs",
+        "hands"
+      ]
+    },
+    "BrowserId": {
+      "description": "Opaque durable identifier of the form `browser_<uuid>`.",
+      "type": "string",
+      "pattern": "^browser_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "BrowserPages": {
+      "description": "What a browser's pages are.",
+      "oneOf": [
+        {
+          "description": "What its agent serves itself.",
+          "type": "string",
+          "const": "OWN"
+        },
+        {
+          "description": "Sites of the web.",
+          "type": "string",
+          "const": "WEB"
+        },
+        {
+          "description": "Machines of its person's own network.",
+          "type": "string",
+          "const": "NEAR"
+        },
+        {
+          "description": "One site, where its person is signed in with it.",
+          "type": "string",
+          "const": "SIGNED_IN"
+        }
+      ]
+    },
+    "BrowserTab": {
+      "description": "One tab.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "What its agent calls it: `web-1`.",
+          "type": "string"
+        },
+        "address": {
+          "description": "Where it is.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Its title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "address",
+        "title"
+      ]
+    },
+    "BrowserHands": {
+      "description": "Whose hands a browser is in.",
+      "oneOf": [
+        {
+          "description": "Its agent's.",
+          "type": "string",
+          "const": "AGENTS"
+        },
+        {
+          "description": "The asker's.",
+          "type": "string",
+          "const": "YOURS"
+        },
+        {
+          "description": "Somebody else's.",
+          "type": "string",
+          "const": "ANOTHERS"
+        }
+      ]
+    },
+    "BrowserLookResult": {
+      "description": "Result of `browser.look`.",
+      "type": "object",
+      "properties": {
+        "browser": {
+          "description": "The browser as it is now.",
+          "$ref": "#/$defs/BrowserSummary"
+        },
+        "number": {
+          "description": "The number of its last picture.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "picture": {
+          "description": "It, a JPEG in base64, where it is later than the one that was had.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "width": {
+          "description": "How wide the page's view is, by its own measure, which an input's place is told in.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "height": {
+          "description": "How high.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tab": {
+          "description": "The tab shown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "loading": {
+          "description": "Whether its page is on its way somewhere.",
+          "type": "boolean"
+        },
+        "dialog": {
+          "description": "The box its page waits on.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserDialog"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "typed_at": {
+          "description": "The hosts the asker typed at since they took it over: given back, it is worked there as\nthem.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "asks_for_file": {
+          "description": "Which time its page asks for a file, where it waits for one: the same number is\nthe same asking.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "browser",
+        "number",
+        "width",
+        "height",
+        "loading"
+      ]
+    },
+    "BrowserDialog": {
+      "description": "A box a page has put up, which it waits on.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "`alert`, `confirm`, `prompt`, `beforeunload`, or `password` where the server\nasks for a name and a password.",
+          "type": "string"
+        },
+        "message": {
+          "description": "What it says.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ]
+    },
+    "BrowserTakeOverResult": {
+      "description": "Result of `browser.take_over`: it is in the asker's hands, and its agent waits.",
+      "type": "object"
+    },
+    "BrowserGiveBackResult": {
+      "description": "Result of `browser.give_back`.",
+      "type": "object",
+      "properties": {
+        "as_you_at": {
+          "description": "The site its agent goes on at as the person, where they typed there.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "asks_about": {
+          "description": "The site that keeps something new of whoever is there: it is not given back\nuntil the asker says, by `of_mine`, whether that is a sign-in of theirs.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "BrowserInputResult": {
+      "description": "Result of `browser.input`.",
+      "type": "object",
+      "properties": {
+        "pointer": {
+          "description": "What the pointer looks like where it is, as a page names it: `text`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "choices": {
+          "description": "The list of choices that came down.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserChoices"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "copied": {
+          "description": "What was copied of the page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "BrowserChoices": {
+      "description": "A list of choices that came down on a page, which no picture shows.",
+      "type": "object",
+      "properties": {
+        "left": {
+          "description": "Where it is, from the left of the view.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "top": {
+          "description": "Its field's top.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "bottom": {
+          "description": "Its field's end, under which it comes down.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "width": {
+          "description": "How wide its field is.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "options": {
+          "description": "They.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrowserChoice"
+          }
+        }
+      },
+      "required": [
+        "left",
+        "top",
+        "bottom",
+        "width",
+        "options"
+      ]
+    },
+    "BrowserChoice": {
+      "description": "One of a list's choices.",
+      "type": "object",
+      "properties": {
+        "words": {
+          "description": "What it says.",
+          "type": "string"
+        },
+        "disabled": {
+          "description": "Whether it cannot be taken.",
+          "type": "boolean"
+        },
+        "chosen": {
+          "description": "Whether it is taken now.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "words"
+      ]
+    },
+    "BrowserEndResult": {
+      "description": "Result of `browser.end`.",
+      "type": "object"
     },
     "ChangesetInspectResult": {
       "description": "Result of [`Method::ChangesetInspect`]: a change set, what it does to\neach file, what Git left out of it, every verdict a verifier gave it and\nthe revision its last pass pinned.",

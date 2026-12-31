@@ -101,6 +101,15 @@ pub fn reveal(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `text` between quotes as [`reveal`] shows it, in the letters it is written
+/// in, a quote within it as `\"`. Rust's own `{:?}` is for code: it writes the
+/// vowel signs of Hindi, Thai and other scripts as numbers, which neither a
+/// person nor a model reads as words.
+#[must_use]
+pub fn quoted(text: &str) -> String {
+    format!("\"{}\"", reveal(text).replace('"', "\\\""))
+}
+
 /// `word` as a shell reads it, for a command printed for a person to run:
 /// as it is when it holds only what no shell treats specially and does not
 /// begin with `=`, which `zsh` expands to a command's path; otherwise
@@ -418,6 +427,15 @@ pub fn quotable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A name is read in the letters it is written in, and a quote in it does
+    // not end it.
+    #[test]
+    fn what_is_quoted_keeps_its_letters() {
+        assert_eq!(quoted("खोजें ที่"), "\"खोजें ที่\"");
+        assert_eq!(quoted("say \"no\""), "\"say \\\"no\\\"\"");
+        assert_eq!(quoted("a\u{202E}b"), "\"a\\u{202E}b\"");
+    }
 
     /// Words a shell could read as other than they are: quotes, a
     /// backslash before a quote, which `fish` reads as an escape inside

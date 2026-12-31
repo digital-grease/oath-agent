@@ -2828,7 +2828,7 @@ fn taint(lab: &Lab, task: oath_core::ids::TaskId) {
     let taint = oath_core::task::TaskTaint {
         task_id: task,
         kind: oath_core::task::TaintKind::PrivateData,
-        integration_id: extension.id,
+        source: oath_core::task::TaintSource::Integration(extension.id),
         operation_id: None,
         from_task_id: None,
         tainted_at: now,

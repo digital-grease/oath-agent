@@ -33,6 +33,7 @@ pub const MCP_SESSIONS: SignInKind = SignInKind {
     directory: "oauth",
     keyring_prefix: "mcp",
     valid_name: valid_session_name,
+    sealed: false,
 };
 
 /// Whether `name` is a session's name: an extension's identity, which

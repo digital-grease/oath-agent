@@ -74,6 +74,22 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
         let settings = &crate::config_in_effect().settings;
         found.extend(environment::searching(&directories, &settings.search));
         found.extend(environment::browser(&settings.browser));
+        if !args.quick
+            && let Ok(config) = crate::runtime_config(
+                std::path::Path::new("/"),
+                oath_runtime::ModelSource::Scripted {
+                    script: "{\"turns\":[]}".to_owned(),
+                },
+                &[],
+            )
+        {
+            found.extend(environment::browser_starts(config).await);
+        }
+        if !args.quick
+            && let Some(sites) = oath_runtime::browsers::Sites::installed()
+        {
+            found.extend(environment::site_sign_ins(&sites));
+        }
         let programs = oath_runtime::HostExecutable::own()
             .ok()
             .and_then(oath_runtime::ProgramAgentsConfig::installed);

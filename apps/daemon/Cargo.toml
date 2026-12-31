@@ -19,6 +19,8 @@ workspace = true
 fault-injection = ["oath-runtime/fault-injection"]
 
 [dependencies]
+# What a person does by hand in an agent's browser, as it is done.
+oath-browser = { workspace = true }
 oath-core = { workspace = true }
 oath-execution = { workspace = true }
 # The credential bindings whose variables a daemon's fixed environment

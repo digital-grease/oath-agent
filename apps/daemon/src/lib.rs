@@ -134,6 +134,7 @@ pub mod service;
 pub mod snapshot;
 pub mod standing;
 pub mod undo;
+pub mod watching;
 
 pub use config::{
     DEFAULT_GRANT_SWEEP, DEFAULT_IDLE_CONSOLIDATION, DEFAULT_MINING_CHECK, DaemonConfig,

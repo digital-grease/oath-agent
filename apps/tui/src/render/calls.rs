@@ -154,13 +154,14 @@ fn summary(tool: &str, arguments: Option<&Value>, changed: Option<(String, u32)>
                 .flatten()
                 .map(oath_core::browser::in_words)
                 .collect();
+            let whose = text("signed_in").map_or_else(
+                || "in its browser".to_owned(),
+                |site| format!("in its browser, as you at {site}"),
+            );
             if steps.is_empty() {
                 "worked its browser".to_owned()
             } else {
-                format!(
-                    "in its browser: {}",
-                    cut(&steps.join(", "), SUMMARY_VALUE * 2)
-                )
+                format!("{whose}: {}", cut(&steps.join(", "), SUMMARY_VALUE * 2))
             }
         }
         "browser.go" => or(
@@ -177,6 +178,40 @@ fn summary(tool: &str, arguments: Option<&Value>, changed: Option<(String, u32)>
                 _ => "worked its browser".to_owned(),
             }
         }
+        "browser.send" => {
+            let sends: Vec<String> = field("sends")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(oath_core::browser::sent_in_words)
+                .collect();
+            let as_whom = match (text("signed_in"), text("at")) {
+                (Some(site), _) => format!("as you at {site}"),
+                (None, Some(at)) => format!("from {at}"),
+                (None, None) => "from its browser".to_owned(),
+            };
+            if sends.is_empty() {
+                format!("sent something {as_whom}")
+            } else {
+                format!("{as_whom}: {}", cut(&sends.join(", "), SUMMARY_VALUE * 2))
+            }
+        }
+        "browser.reach" => {
+            let hosts: Vec<&str> = field("hosts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            format!(
+                "its own page asks {}",
+                cut(&hosts.join(", "), SUMMARY_VALUE)
+            )
+        }
+        "browser.trust" => or(
+            text("host").map(|host| format!("trusted the certificate {host} made itself")),
+            "trusted a machine of yours by its own certificate",
+        ),
         "python.execute" => {
             let code = field("code").and_then(Value::as_str).unwrap_or("");
             let mut lines = code.lines().map(str::trim).filter(|line| !line.is_empty());
@@ -635,6 +670,38 @@ mod tests {
                 serde_json::json!({ "step": { "do": "key", "keys": "Enter" }, "at": "https://shop.example/" })
             ),
             "in its browser: key Enter at https://shop.example/"
+        );
+        assert_eq!(
+            said(
+                "browser",
+                serde_json::json!({ "steps": [{ "do": "read_page" }], "signed_in": "club.example" })
+            ),
+            "in its browser, as you at club.example: read_page"
+        );
+        assert_eq!(
+            said(
+                "browser.send",
+                serde_json::json!({ "at": "https://club.example/", "after": {}, "sends": [
+                    { "to": "https://club.example/posts", "method": "POST",
+                      "fields": [{ "name": "words", "says": "hi" }], "bytes": 8, "guarded": false }
+                ], "signed_in": "club.example" })
+            ),
+            "as you at club.example: POST https://club.example/posts (words \"hi\"; 8 bytes)"
+        );
+        assert_eq!(
+            said(
+                "browser.reach",
+                serde_json::json!({ "at": "http://localhost:3000/", "after": {},
+                                    "hosts": ["cdn.example", "api.example"] })
+            ),
+            "its own page asks cdn.example, api.example"
+        );
+        assert_eq!(
+            said(
+                "browser.trust",
+                serde_json::json!({ "host": "nas.local", "why": "x", "certificate": "AB" })
+            ),
+            "trusted the certificate nas.local made itself"
         );
         assert_eq!(
             said(

@@ -3753,8 +3753,9 @@ pub struct TaskTainted {
     pub task_id: crate::ids::TaskId,
     /// What it says.
     pub kind: crate::task::TaintKind,
-    /// The private integration whose data it read.
-    pub integration_id: crate::ids::ExtensionId,
+    /// Whose data it read.
+    #[serde(flatten)]
+    pub source: crate::task::TaintSource,
     /// The read it descends from; absent for a prompt its person invoked,
     /// which no operation stands for, this event then caused by their
     /// message.
@@ -3803,7 +3804,7 @@ impl From<&crate::task::TaskTaint> for TaskTainted {
         Self {
             task_id: taint.task_id,
             kind: taint.kind,
-            integration_id: taint.integration_id,
+            source: taint.source.clone(),
             operation_id: taint.operation_id,
             from_task_id: taint.from_task_id,
         }
@@ -6546,7 +6547,7 @@ mod tests {
             DomainEvent::TaskTainted(TaskTainted {
                 task_id: crate::ids::TaskId::generate(),
                 kind: crate::task::TaintKind::PrivateData,
-                integration_id: crate::ids::ExtensionId::generate(),
+                source: crate::task::TaintSource::Integration(crate::ids::ExtensionId::generate()),
                 operation_id: Some(OperationId::generate()),
                 from_task_id: Some(crate::ids::TaskId::generate()),
             }),
@@ -8127,7 +8128,7 @@ mod tests {
         let taint = crate::task::TaskTaint {
             task_id: crate::ids::TaskId::generate(),
             kind: crate::task::TaintKind::PrivateData,
-            integration_id: extension,
+            source: crate::task::TaintSource::Integration(extension),
             operation_id: Some(OperationId::generate()),
             from_task_id: None,
             tainted_at: Timestamp::UNIX_EPOCH,
@@ -8136,10 +8137,10 @@ mod tests {
         assert_eq!(
             (
                 tainted.task_id,
-                tainted.integration_id,
+                tainted.source.clone(),
                 tainted.operation_id
             ),
-            (taint.task_id, taint.integration_id, taint.operation_id)
+            (taint.task_id, taint.source, taint.operation_id)
         );
         let wire = serde_json::to_value(&tainted).unwrap();
         assert_eq!(wire["kind"], "PRIVATE_DATA");

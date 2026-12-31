@@ -891,8 +891,8 @@ pub enum TaintKind {
 /// A task's taint: the host's record that a task read from a private source.
 ///
 /// The host's record beside the task, never a field of [`TaskState`], which
-/// the agent updates, so no `task.update` can clear it. One per task and
-/// kind, recorded by `task.tainted` in the commit of the result that caused
+/// the agent updates, so no `task.update` can clear it. One per task, kind and
+/// source, recorded by `task.tainted` in the commit of the result that caused
 /// it, and never cleared within its task: a new task begins clean. It
 /// constrains what the task may send outward; it grants nothing and refuses
 /// nothing by itself, the profile layer's built-in rule asking the person in
@@ -904,10 +904,10 @@ pub struct TaskTaint {
     pub task_id: TaskId,
     /// What it says.
     pub kind: TaintKind,
-    /// The private integration, MCP server or remote agent, whose data it
-    /// read: the source, carried unchanged as the taint passes between
+    /// Whose data it read, carried unchanged as the taint passes between
     /// parent and child or to a fork.
-    pub integration_id: crate::ids::ExtensionId,
+    #[serde(flatten)]
+    pub source: TaintSource,
     /// The operation whose result first carried the data out of the source:
     /// the call, the resource's read, or the delegation a private remote
     /// agent's task answers. Absent for a prompt its person invoked, which
@@ -923,6 +923,39 @@ pub struct TaskTaint {
     pub from_task_id: Option<TaskId>,
     /// When it was recorded.
     pub tainted_at: Timestamp,
+}
+
+/// Whose private data a task read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum TaintSource {
+    /// A private integration's: an MCP server's or a remote agent's.
+    #[serde(rename = "integration_id")]
+    Integration(crate::ids::ExtensionId),
+    /// A site's of the web, where the task's person is signed in for their
+    /// agents: `example.com`.
+    #[serde(rename = "site")]
+    Site(String),
+}
+
+impl TaintSource {
+    /// The integration it is, where it is one.
+    #[must_use]
+    pub const fn integration(&self) -> Option<crate::ids::ExtensionId> {
+        match self {
+            Self::Integration(id) => Some(*id),
+            Self::Site(_) => None,
+        }
+    }
+
+    /// The site it is, where it is one.
+    #[must_use]
+    pub fn site(&self) -> Option<&str> {
+        match self {
+            Self::Integration(_) => None,
+            Self::Site(site) => Some(site),
+        }
+    }
 }
 
 impl TaskTaint {
@@ -1018,7 +1051,7 @@ mod tests {
         let mut taint = TaskTaint {
             task_id: task,
             kind: TaintKind::PrivateData,
-            integration_id: crate::ids::ExtensionId::generate(),
+            source: TaintSource::Integration(crate::ids::ExtensionId::generate()),
             operation_id: Some(crate::ids::OperationId::generate()),
             from_task_id: None,
             tainted_at: Timestamp::UNIX_EPOCH,
@@ -1032,6 +1065,21 @@ mod tests {
         assert!(taint.validate().is_ok());
         taint.from_task_id = Some(task);
         assert!(taint.validate().is_err());
+
+        // A source is told by the name of what it is, as an integration's was
+        // before there was another kind.
+        for (source, name) in [
+            (taint.source.clone(), "integration_id"),
+            (TaintSource::Site("example.com".into()), "site"),
+        ] {
+            taint.source = source.clone();
+            let wire = serde_json::to_value(&taint).unwrap();
+            assert!(wire[name].is_string(), "{wire}");
+            assert_eq!(
+                serde_json::from_value::<TaskTaint>(wire).unwrap().source,
+                source
+            );
+        }
     }
 
     #[test]

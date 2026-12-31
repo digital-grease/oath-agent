@@ -20,6 +20,20 @@ pub struct Address {
     pub port: u16,
     /// Where it leads.
     pub leads: Leads,
+    /// The name and the password it is opened with, at the agent's own servers alone.
+    pub sign_in: Option<(String, String)>,
+}
+
+impl Address {
+    /// What a page there shares what it keeps with: its scheme, host and port.
+    #[must_use]
+    pub fn origin(&self) -> String {
+        let after = self.text.find("://").map_or(0, |at| at + 3);
+        let end = self.text[after..]
+            .find('/')
+            .map_or(self.text.len(), |at| after + at);
+        self.text[..end].to_owned()
+    }
 }
 
 /// Read `written`: whole, or without its scheme, which is then `http` for this computer and an
@@ -67,6 +81,7 @@ pub fn read(written: &str) -> Result<Address, String> {
             host: host.to_owned(),
             port: 0,
             leads: Leads::Own,
+            sign_in: None,
         });
     }
     if let Some(scheme) = scheme.as_deref()
@@ -79,9 +94,10 @@ pub fn read(written: &str) -> Result<Address, String> {
     }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
-    if authority.contains('@') {
-        return Err("an address that names who asks is not opened: give it without".to_owned());
-    }
+    let (who, authority) = match authority.rsplit_once('@') {
+        Some((who, authority)) => (Some(who), authority),
+        None => (None, authority),
+    };
     // A browser takes a backslash for a slash, so that what is read here and what it goes to
     // would not be one host.
     if authority.contains('\\') {
@@ -118,6 +134,17 @@ pub fn read(written: &str) -> Result<Address, String> {
     } else {
         Leads::Web
     };
+    let sign_in = match who {
+        None => None,
+        // Anybody reads an address, and a page is told whom it was opened by.
+        Some(_) if leads == Leads::Web => {
+            return Err("an address that names who asks is not opened: give it without".to_owned());
+        }
+        Some(who) => {
+            let (name, password) = who.split_once(':').unwrap_or((who, ""));
+            Some((name.to_owned(), password.to_owned()))
+        }
+    };
     let by_numbers = host.parse::<std::net::IpAddr>().is_ok();
     let scheme = scheme.unwrap_or_else(|| {
         if leads == Leads::Own || by_numbers || !host.contains('.') {
@@ -143,6 +170,7 @@ pub fn read(written: &str) -> Result<Address, String> {
         host,
         port: said.unwrap_or(usual),
         leads,
+        sign_in,
     })
 }
 
@@ -178,6 +206,7 @@ pub fn of_a_file(path: &str) -> Result<Address, String> {
         host: PROJECT.to_owned(),
         port: 80,
         leads: Leads::Own,
+        sign_in: None,
     })
 }
 
@@ -210,7 +239,10 @@ pub fn is_this_computer(host: &str) -> bool {
     host == "localhost"
         || host.ends_with(".localhost")
         || match host.parse::<std::net::IpAddr>() {
-            Ok(address) => address.is_loopback() || address.is_unspecified(),
+            Ok(address) => {
+                let address = oath_core::address::canonical(address);
+                address.is_loopback() || address.is_unspecified()
+            }
             Err(_) => false,
         }
 }
@@ -268,6 +300,16 @@ mod tests {
                 "{written}"
             );
         }
+    }
+
+    // The agent's own server may be opened with a name and a password, which are no part of the
+    // address that is gone to.
+    #[test]
+    fn its_own_server_is_opened_by_a_name_and_a_password() {
+        let read = read("https://ada:pa:ss@localhost:8443/x").unwrap();
+        assert_eq!(read.text, "https://localhost:8443/x");
+        assert_eq!(read.origin(), "https://localhost:8443");
+        assert_eq!(read.sign_in, Some(("ada".to_owned(), "pa:ss".to_owned())));
     }
 
     // What is no page on a server is never opened, however it is written, nor one whose host

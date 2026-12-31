@@ -1566,6 +1566,9 @@ fn a_running_processs_value_is_on_no_command_line_and_in_no_other_processs_envir
         })
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let cgroup_of =
+        |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+    let own = format!("/oath-host-{}-", std::process::id());
     let holders = loop {
         let mut on_command_line = Vec::new();
         let mut in_environment = Vec::new();
@@ -1573,6 +1576,11 @@ fn a_running_processs_value_is_on_no_command_line_and_in_no_other_processs_envir
             let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
             };
+            // What another test's host runs beside this one holds the same value of its own.
+            let cgroup = cgroup_of(pid);
+            if cgroup.contains("/oath-host-") && !cgroup.contains(&own) {
+                continue;
+            }
             if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline"))
                 && cmdline.windows(VALUE.len()).any(|w| w == VALUE.as_bytes())
             {
@@ -1591,8 +1599,6 @@ fn a_running_processs_value_is_on_no_command_line_and_in_no_other_processs_envir
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     assert!(!holders.is_empty(), "the granted command holds it");
-    let cgroup_of =
-        |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
     let granted = cgroup_of(holders[0]);
     for pid in &holders {
         let cgroup = cgroup_of(*pid);

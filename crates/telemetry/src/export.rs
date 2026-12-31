@@ -986,7 +986,7 @@ mod tests {
             DomainEvent::TaskTainted(oath_core::event::TaskTainted {
                 task_id: oath_core::ids::TaskId::generate(),
                 kind: oath_core::task::TaintKind::PrivateData,
-                integration_id: integration,
+                source: oath_core::task::TaintSource::Integration(integration),
                 operation_id: Some(OperationId::generate()),
                 from_task_id: None,
             }),

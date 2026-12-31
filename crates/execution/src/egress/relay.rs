@@ -107,7 +107,8 @@ where
         if !budget.take(direction, read as u64) {
             return Pumped::Exhausted(direction);
         }
-        if to.write_all(&buffer[..read]).await.is_err() {
+        // What speaks TLS keeps some of it until it is told that there is no more for now.
+        if to.write_all(&buffer[..read]).await.is_err() || to.flush().await.is_err() {
             return Pumped::Failed;
         }
         counted(direction, read as u64);

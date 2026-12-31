@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use oath_core::text::quoted;
+
 use crate::seen::{Thing, cut};
 use crate::step::Filter;
 
@@ -30,6 +32,26 @@ pub struct Referred {
     pub was: String,
 }
 
+/// The most things told of at once that are named to code too, beside the words. **Provisional**.
+const MOST_NAMED: usize = 1_000;
+
+/// One thing a reading told of, as code has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// What it is acted on by.
+    pub reference: String,
+    /// What it is.
+    pub role: String,
+    /// What it is called.
+    pub name: String,
+    /// What it holds.
+    pub value: Option<String>,
+    /// How it stands.
+    pub states: Vec<String>,
+    /// Where it leads, whole.
+    pub address: Option<String>,
+}
+
 /// The references given out for one tab. One thing keeps its own for as long as its page is
 /// there, and none is ever given to another.
 #[derive(Debug, Default)]
@@ -37,6 +59,8 @@ pub struct References {
     last: u32,
     given: HashMap<(String, i64), u32>,
     referred: HashMap<u32, Referred>,
+    /// Those told of since this was last asked, in the order they were.
+    named: Vec<Named>,
 }
 
 impl References {
@@ -61,6 +85,11 @@ impl References {
             },
         );
         Some(format!("ref_{number}"))
+    }
+
+    /// What was told of since this was last asked.
+    pub fn named(&mut self) -> Vec<Named> {
+        std::mem::take(&mut self.named)
     }
 
     /// What `reference` is of, if it was given and its page is there.
@@ -89,6 +118,9 @@ impl References {
         let keeps = |of: &str| session.is_some_and(|session| session != of);
         self.given.retain(|(of, _), _| keeps(of));
         self.referred.retain(|_, referred| keeps(&referred.session));
+        if session.is_none() {
+            self.named.clear();
+        }
     }
 }
 
@@ -97,7 +129,7 @@ fn called(thing: &Thing) -> String {
     if thing.name.is_empty() {
         thing.role.clone()
     } else {
-        format!("{} {:?}", thing.role, cut(&thing.name, 60))
+        format!("{} {}", thing.role, quoted(&cut(&thing.name, 60)))
     }
 }
 
@@ -110,6 +142,238 @@ pub struct Asked<'a> {
     pub depth: u32,
     /// The address of the page, which one of its own is told without.
     pub address: &'a str,
+    /// Whether an address is told to its last letter, however long.
+    pub whole: bool,
+    /// Whether its person is signed in there, and nothing of that is told.
+    pub signed_in: bool,
+}
+
+/// Whether `which` is a reference, as `ref_12`, and not what a thing is called.
+#[must_use]
+pub fn is_a_reference(which: &str) -> bool {
+    let which = which.trim_start_matches('[').trim_end_matches(']');
+    which
+        .strip_prefix("ref_")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The things of a page that say something and are in view, each with a mark of what it is and
+/// says, by which it is known again.
+#[must_use]
+pub fn in_view(things: &[Thing]) -> Vec<(u64, &Thing)> {
+    use std::hash::{Hash as _, Hasher as _};
+    fn each<'a>(thing: &'a Thing, into: &mut Vec<(u64, &'a Thing)>) {
+        let says = thing.role == "text" || thing.acts || thing.role == "heading";
+        let seen = thing.drawn.is_some_and(|drawn| drawn.in_view);
+        if says && seen && !(thing.name.is_empty() && thing.value.is_none()) {
+            let mut mark = std::collections::hash_map::DefaultHasher::new();
+            (&thing.role, &thing.name).hash(&mut mark);
+            // What an element is called may be another's too; which it is tells them apart, and a
+            // text is the same wherever it is drawn anew.
+            if thing.acts {
+                thing.element.hash(&mut mark);
+            }
+            into.push((mark.finish(), thing));
+        }
+        for one in &thing.inside {
+            each(one, into);
+        }
+    }
+    let mut all = Vec::new();
+    for thing in things {
+        each(thing, &mut all);
+    }
+    all
+}
+
+/// How a thing stands, as a reading tells of one.
+const STANDS: [&str; 19] = [
+    "disabled",
+    "required",
+    "readonly",
+    "focused",
+    "modal",
+    "checked",
+    "not checked",
+    "partly checked",
+    "pressed",
+    "not pressed",
+    "partly pressed",
+    "selected",
+    "expanded",
+    "collapsed",
+    "invalid",
+    "level 1",
+    "level 2",
+    "level 3",
+    "level 4",
+];
+
+/// A thing as somebody describes it, `checkbox "Agree", not checked` or `field "Name" holds "Ada"`:
+/// as a line of a reading does, or in words of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Described {
+    /// By its role and what it is called.
+    Named {
+        /// Its role; any where it is empty.
+        role: String,
+        /// What it is called.
+        name: String,
+        /// How it stands.
+        stands: Vec<String>,
+        /// What it holds.
+        holds: Option<String>,
+    },
+    /// In words that are like it.
+    Like(String),
+}
+
+impl Described {
+    /// Read `written`.
+    ///
+    /// # Errors
+    ///
+    /// What of it says nothing that can be told of a thing.
+    pub fn read(written: &str) -> Result<Self, String> {
+        let Some((role, rest)) = written.split_once('"') else {
+            return Ok(Self::Like(written.to_owned()));
+        };
+        let quoted = |text: &str| -> Option<(String, String)> {
+            let mut name = String::new();
+            let mut letters = text.char_indices();
+            while let Some((at, letter)) = letters.next() {
+                match letter {
+                    '\\' if text[at + 1..].starts_with('"') => {
+                        name.push('"');
+                        letters.next();
+                    }
+                    '"' => return Some((name, text[at + 1..].to_owned())),
+                    other => name.push(other),
+                }
+            }
+            None
+        };
+        let unread = |what: &str| {
+            format!(
+                "{what:?} in {written:?} is nothing a thing is known by: after its name comes how \
+                 it stands, as read_page tells them, `checkbox \"Agree\", not checked`, or \
+                 `holds \"words\"`"
+            )
+        };
+        let (name, mut rest) = quoted(rest).ok_or_else(|| unread(rest))?;
+        let mut stands = Vec::new();
+        let mut holds = None;
+        // Its reference, and where a link leads, are said there too and are looked for by nobody.
+        rest = rest.trim().to_owned();
+        if let Some(after) = rest.strip_prefix("[ref_") {
+            rest = after
+                .split_once(']')
+                .map_or_else(String::new, |(_, after)| after.trim().to_owned());
+        }
+        if let Some((before, held)) = rest.split_once("holds \"") {
+            let (held, after) = quoted(held).ok_or_else(|| unread(held))?;
+            holds = Some(held);
+            rest = format!("{before} {after}");
+        }
+        if let Some((before, _)) = rest.split_once(" to ") {
+            rest = before.to_owned();
+        }
+        for word in rest
+            .split(',')
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+        {
+            let word = word.to_lowercase();
+            let word = match word.as_str() {
+                "unchecked" => "not checked",
+                "enabled" => "not disabled",
+                other => other,
+            };
+            if !(STANDS.contains(&word) || word == "not disabled") {
+                return Err(unread(word));
+            }
+            stands.push(word.to_owned());
+        }
+        Ok(Self::Named {
+            role: role.trim().to_lowercase(),
+            name,
+            stands,
+            holds,
+        })
+    }
+}
+
+/// The things of a page that are called `which`: by its role and its words between quotes where
+/// it is written so, `button "Save"`, and by a good likeness where it is not. One that is called
+/// just that is meant before one whose name only holds it, and what can be worked before what only
+/// has it inside.
+#[must_use]
+pub fn called_so<'a>(things: &'a [Thing], which: &str) -> Vec<&'a Thing> {
+    fn every<'a>(things: &'a [Thing], into: &mut Vec<&'a Thing>) {
+        for thing in things {
+            if thing.role != "text" && thing.element.is_some() {
+                into.push(thing);
+            }
+            every(&thing.inside, into);
+        }
+    }
+    let plain = |text: &str| crate::seen::squeezed(&crate::seen::tidy(text));
+    let mut found: Vec<&Thing> = match Described::read(which) {
+        Err(_) => return Vec::new(),
+        Ok(Described::Named {
+            role,
+            name,
+            stands,
+            holds,
+        }) => {
+            let name = plain(&name);
+            let roles = CALLED
+                .iter()
+                .find(|(called, _)| *called == role)
+                .map_or(&[][..], |(_, roles)| *roles);
+            let mut all = Vec::new();
+            every(things, &mut all);
+            all.retain(|thing| {
+                (role.is_empty() || thing.role == role || roles.contains(&thing.role.as_str()))
+                    && plain(&thing.name).contains(&name)
+                    && stands.iter().all(|stands| {
+                        let is = |stands: &str| thing.states.iter().any(|state| state == stands);
+                        match stands.as_str() {
+                            "not disabled" => !is("disabled"),
+                            stands => is(stands),
+                        }
+                    })
+                    && (holds.as_deref()).is_none_or(|holds| {
+                        (thing.value.as_deref()).map(plain) == Some(plain(holds))
+                    })
+            });
+            if all.iter().any(|thing| plain(&thing.name) == name) {
+                all.retain(|thing| plain(&thing.name) == name);
+            }
+            all
+        }
+        Ok(Described::Like(words)) => {
+            let like = like(things, &words, 20);
+            let best = like.first().map_or(0.0, |(how_well, _)| *how_well);
+            like.into_iter()
+                .take_while(|(how_well, _)| best >= 0.8 && *how_well > best - 0.02)
+                .map(|(_, thing)| thing)
+                .collect()
+        }
+    };
+    if found.iter().any(|thing| thing.acts) {
+        found.retain(|thing| thing.acts);
+    }
+    // Of two of one name, one in the other, the inner is what is pressed.
+    (found.iter().copied())
+        .filter(|thing| {
+            let mut within = Vec::new();
+            every(&thing.inside, &mut within);
+            !found
+                .iter()
+                .any(|other| within.iter().any(|inner| std::ptr::eq(*inner, *other)))
+        })
+        .collect()
 }
 
 /// `things` told as `asked`, each on a line of its own, a thing in another set in from it.
@@ -158,7 +422,7 @@ impl Telling<'_> {
             self.too_deep = true;
             return;
         }
-        let line = line(thing, self.asked.address, self.references);
+        let line = line(thing, self.asked, self.references);
         for _ in 0..deep {
             self.out.push_str("  ");
         }
@@ -171,7 +435,7 @@ impl Telling<'_> {
 }
 
 /// One thing on one line.
-fn line(thing: &Thing, page: &str, references: &mut References) -> String {
+fn line(thing: &Thing, asked: Asked<'_>, references: &mut References) -> String {
     let faint = thing.drawn.is_some_and(|drawn| drawn.same_colour);
     if thing.role == "text" {
         let faint = if faint {
@@ -179,37 +443,56 @@ fn line(thing: &Thing, page: &str, references: &mut References) -> String {
         } else {
             ""
         };
-        return format!("text {:?}{faint}", thing.name);
+        return format!("text {}{faint}", quoted(&thing.name));
     }
     let mut line = thing.role.clone();
     if !thing.name.is_empty() {
-        let _ = write!(line, " {:?}", cut(&thing.name, LONGEST_NAME));
+        let _ = write!(line, " {}", quoted(&cut(&thing.name, LONGEST_NAME)));
         if thing.label {
             line.push_str(" (a name not shown)");
         }
     }
     if let Some(reference) = references.of(thing) {
         let _ = write!(line, " [{reference}]");
+        if references.named.len() < MOST_NAMED {
+            references.named.push(Named {
+                reference,
+                role: thing.role.clone(),
+                name: cut(&thing.name, LONGEST_NAME),
+                value: (thing.value.as_ref()).map(|value| cut(value, LONGEST_NAME)),
+                states: thing.states.clone(),
+                address: (thing.address.as_ref()).map(|address| {
+                    crate::state::told_as(&crate::seen::tidy(address), asked.signed_in)
+                }),
+            });
+        }
     }
     if let Some(value) = &thing.value {
-        let _ = write!(line, " holds {:?}", cut(value, LONGEST_NAME));
+        let _ = write!(line, " holds {}", quoted(&cut(value, LONGEST_NAME)));
     }
     for state in &thing.states {
         let _ = write!(line, ", {state}");
     }
     if let Some(address) = &thing.address {
-        let _ = write!(line, " to {}", cut(&within(address, page), LONGEST_ADDRESS));
+        let address = within(address, asked);
+        let most = if asked.whole {
+            usize::MAX
+        } else {
+            LONGEST_ADDRESS
+        };
+        let _ = write!(line, " to {}", cut(&address, most));
     }
     line
 }
 
 /// `address` as `page` would write it: without the site where that is its own.
-fn within(address: &str, page: &str) -> String {
+fn within(address: &str, asked: Asked<'_>) -> String {
+    let page = asked.address;
     let site = |address: &str| -> Option<usize> {
         let after = address.find("://")? + 3;
         Some(after + address[after..].find('/').unwrap_or(address.len() - after))
     };
-    let address = crate::seen::tidy(address);
+    let address = crate::state::told_as(&crate::seen::tidy(address), asked.signed_in);
     match (site(&address), site(page)) {
         (Some(end), Some(own)) if address[..end] == page[..own] && end < address.len() => {
             address[end..].to_owned()
@@ -464,8 +747,8 @@ fn lines(thing: &Thing, out: &mut String) {
     if !in_line && !(out.is_empty() || out.ends_with('\n')) {
         out.push('\n');
     }
-    if thing.role == "text" || thing.is_said() {
-        words(out, &thing.name);
+    if let Some(says) = thing.says_itself() {
+        words(out, says);
     }
     for inner in &thing.inside {
         lines(inner, out);

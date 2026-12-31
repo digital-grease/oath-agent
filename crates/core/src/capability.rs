@@ -733,6 +733,26 @@ pub const BUILT_IN_REVEAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uui
     0x6f61_7468_0000_4000_8000_7265_7600_0001,
 ));
 
+/// The host's built-in rule that a browser signed in as its person at a site
+/// is asked about, and each change its pages would send there, and that a
+/// machine's own certificate, which nobody else vouches for, is trusted:
+/// `REQUIRE_APPROVAL` for `browser.signed_in`, `browser.send` and `browser.trust` at the profile
+/// layer, as [`BUILT_IN_PUBLISH_RULE`] is for publishing, so a policy file's
+/// `DENY` still denies. Answered once, for the task or for the session, and
+/// never from now on ([`answer_offered_for`]): what is read there goes to the
+/// agent's model, and what is sent is sent as them.
+pub const BUILT_IN_SIGNED_IN_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_7369_6700_0001,
+));
+
+/// The host's built-in rule that a change a page would send while a password or
+/// a payment card's number is filled in on it is asked about each time:
+/// `REQUIRE_APPROVAL` for `browser.send_secret` at the compiled-safety layer, as
+/// [`BUILT_IN_REVEAL_RULE`] is for a secret's value, and answered as that is.
+pub const BUILT_IN_SEND_SECRET_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_7369_6700_0002,
+));
+
 /// The host's built-in rule that a task tainted by private data asks its
 /// person before every open-world send: an `integration.mcp.write` to an
 /// integration its system's or person's configuration does not mark private, an
@@ -741,7 +761,8 @@ pub const BUILT_IN_REVEAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uui
 /// `integration.program.delegate` to an agent program not marked private,
 /// which sends what it reads to its vendor, an `integration.program.search` by
 /// one, whose words go further still, a `web.search`, whose words go to whoever
-/// answers it, and a process's own `network.connect` and `network.lan`.
+/// answers it, a process's own `network.connect` and `network.lan`, and a
+/// browser signed in at any site but the one the data is of.
 ///
 /// Held at the profile layer, as [`BUILT_IN_INTEGRATION_RULE`] is, and not
 /// a stored rule: the broker evaluates it where the request's task is
@@ -774,13 +795,18 @@ pub const BUILT_IN_EVIDENCE_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::U
 ));
 
 /// The capabilities a process holds of its own and no agent does: what an
-/// `exec`'s or a `process.start`'s `grants` and `env_refs` ask for, held by
-/// the [`GrantSubject::Process`] subject for one operation.
+/// `exec`'s or a `process.start`'s `grants` and `env_refs` ask for, and what a
+/// browser signed in as its person does there, held by the
+/// [`GrantSubject::Process`] subject for one operation.
 pub const PROCESS_ONLY_CAPABILITIES: &[&str] = &[
     "network.connect",
     "network.lan",
     "secrets.use",
     "secrets.reveal",
+    "browser.signed_in",
+    "browser.send",
+    "browser.send_secret",
+    "browser.trust",
 ];
 
 /// Whether `capability` is one only a process holds
@@ -790,17 +816,33 @@ pub fn is_process_only(capability: &Capability) -> bool {
     PROCESS_ONLY_CAPABILITIES.contains(&capability.to_string().as_str())
 }
 
-/// Whether `capability` is `secrets.reveal`, which only an answer given once
-/// for the operation that asks answers.
+/// Whether only an answer given once, for the operation that asks, answers
+/// `capability`: `secrets.reveal`, and `browser.send_secret`, a change sent while
+/// a password or a payment card's number is filled in.
 #[must_use]
-pub fn is_reveal(capability: &Capability) -> bool {
-    capability.to_string() == "secrets.reveal"
+pub fn is_answered_each_time(capability: &Capability) -> bool {
+    matches!(
+        capability.to_string().as_str(),
+        "secrets.reveal" | "browser.send_secret"
+    )
+}
+
+/// Whether an answer to `capability` stands for a session at most: what a
+/// browser signed in as its person does there, what one that is not sends once
+/// something was done on its page, and whose certificate it trusts.
+fn stands_for_a_session_at_most(capability: &Capability) -> bool {
+    matches!(
+        capability.to_string().as_str(),
+        "browser.signed_in" | "browser.send" | "browser.trust"
+    )
 }
 
 /// Whether a question asking for `capability` may be answered
-/// `resolution`: every answer, but for `secrets.reveal`, which is answered
-/// once, for the process that asked, or denied, and never for a task, a
-/// session or from now on. The one rule the approval desk refuses an answer by
+/// `resolution`: every answer, but for `secrets.reveal` and
+/// `browser.send_secret`, which are answered once, for the process that asked,
+/// or denied, and never for a task, a session or from now on
+/// ([`is_answered_each_time`]); and for a browser signed in as its person and
+/// what it sends there, never from now on. The one rule the approval desk refuses an answer by
 /// and a client offers its person answers by, so no client offers an answer the
 /// host would refuse.
 #[must_use]
@@ -820,11 +862,13 @@ pub fn answer_offered_for(
     taint: Option<crate::task::TaintKind>,
     resolution: ApprovalResolution,
 ) -> bool {
-    let reveal = !is_reveal(capability)
+    let each_time = !is_answered_each_time(capability)
         || matches!(
             resolution,
             ApprovalResolution::AllowedOnce | ApprovalResolution::Denied
         );
+    let lasts = !stands_for_a_session_at_most(capability)
+        || resolution != ApprovalResolution::AllowedPolicy;
     let tainted = taint.is_none()
         || matches!(
             resolution,
@@ -832,7 +876,7 @@ pub fn answer_offered_for(
                 | ApprovalResolution::AllowedTask
                 | ApprovalResolution::Denied
         );
-    reveal && tainted
+    each_time && lasts && tainted
 }
 
 /// The rules the host evaluates for `capability` without storing them:
@@ -845,8 +889,10 @@ pub fn answer_offered_for(
 /// [`BUILT_IN_PROTECTED_PATH_RULE`] for `workspace.protected_path_write`,
 /// [`BUILT_IN_SECRET_PATH_RULE`] for `workspace.secret_path_read`,
 /// [`BUILT_IN_PROCESS_ELEVATION_RULE`] for `network.connect`, `network.lan`
-/// and `secrets.use`, [`BUILT_IN_REVEAL_RULE`] for `secrets.reveal`, and nothing
-/// else.
+/// and `secrets.use`, [`BUILT_IN_REVEAL_RULE`] for `secrets.reveal`,
+/// [`BUILT_IN_SIGNED_IN_RULE`] for `browser.signed_in`, `browser.send` and
+/// `browser.trust`,
+/// [`BUILT_IN_SEND_SECRET_RULE`] for `browser.send_secret`, and nothing else.
 #[must_use]
 pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
     let (id, source) = match capability.to_string().as_str() {
@@ -864,6 +910,10 @@ pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
             (BUILT_IN_PROCESS_ELEVATION_RULE, PolicyLayer::Profile)
         }
         "secrets.reveal" => (BUILT_IN_REVEAL_RULE, PolicyLayer::CompiledSafety),
+        "browser.signed_in" | "browser.send" | "browser.trust" => {
+            (BUILT_IN_SIGNED_IN_RULE, PolicyLayer::Profile)
+        }
+        "browser.send_secret" => (BUILT_IN_SEND_SECRET_RULE, PolicyLayer::CompiledSafety),
         _ => return Vec::new(),
     };
     vec![PolicyRule {

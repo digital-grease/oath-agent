@@ -180,7 +180,7 @@ async fn a_taint_is_shown_on_its_task_its_agent_and_its_question() {
     let taint = TaskTaint {
         task_id,
         kind: TaintKind::PrivateData,
-        integration_id: notes,
+        source: oath_core::task::TaintSource::Integration(notes),
         operation_id: None,
         from_task_id: None,
         tainted_at: SystemClock.now(),
@@ -229,7 +229,7 @@ async fn a_taint_is_shown_on_its_task_its_agent_and_its_question() {
     let taints = &shown.root_task.as_ref().unwrap().taints;
     assert_eq!(taints.len(), 1);
     assert_eq!(taints[0].integration.as_deref(), Some("notes"));
-    assert_eq!(taints[0].integration_id, notes);
+    assert_eq!(taints[0].integration_id, Some(notes));
     let pending = shown
         .pending_approvals
         .iter()

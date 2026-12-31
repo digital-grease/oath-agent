@@ -1,0 +1,26 @@
+[package]
+name = "oath-watching"
+description = "The page a person watches an agent's browser on."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oath-core = { workspace = true }
+oath-protocol = { workspace = true }
+async-trait = { workspace = true }
+# Its address's key and its page's secret, from the operating system.
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -8,10 +8,14 @@
 #![forbid(unsafe_code)]
 
 pub mod address;
+pub mod keeps;
 pub mod keys;
 pub mod reading;
 pub mod seen;
+pub mod sent;
 pub mod state;
 pub mod step;
+pub mod told;
+pub mod window;
 pub mod wire;
 pub mod work;

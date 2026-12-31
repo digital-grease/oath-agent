@@ -6,8 +6,10 @@
 //!
 //! Each is written flat, one object with `do` and what that takes, so that one short
 //! schema says them all; a word given to a step that has no use for it is refused rather
-//! than passed over, since whoever wrote it expected something of it.
+//! than passed over, since whoever wrote it expected something of it. Where a tool a model is
+//! trained on has another word for the same thing, that word is taken too.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -26,13 +28,13 @@ pub const MOST_FILES: usize = 20;
 /// uploaded as a file.
 pub const MOST_TEXT: usize = 100_000;
 
-/// Where a step acts: an element, by the reference a reading gave it, or a place in the
-/// view.
+/// Where a step acts: an element, by the reference a reading gave it or by what it is called,
+/// or a place in the view.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
-    /// An element, as `ref_12`.
+    /// An element.
     Element {
-        /// Its reference.
+        /// Its reference, as `ref_12`, or what it is called, as `button "Save"`.
         reference: String,
     },
     /// A place, in the pixels of a screenshot from its top left.
@@ -140,6 +142,12 @@ pub struct Device {
     /// Whether they prefer that little moves.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reduced_motion: bool,
+    /// Whether they prefer more contrast, or less.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<Contrast>,
+    /// Whether their system puts its own few colours in place of the page's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forced_colors: bool,
     /// Whether it is laid out as for paper.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub print: bool,
@@ -173,6 +181,67 @@ pub struct Device {
     /// What its microphone hears, one that is `.wav`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub microphone: Option<String>,
+}
+
+/// How much what is drawn stands out from what is behind it, as a person has set their system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Contrast {
+    /// More.
+    More,
+    /// Less.
+    Less,
+}
+
+/// What the agent's own pages are opened with from here on. What is not said is nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Prepared {
+    /// A script run in each page before its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// Headers sent with all it asks its servers for.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// What is answered in a server's place, the first that fits.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Answer>,
+}
+
+/// An answer given in a server's place.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Answer {
+    /// Part of the address of what it is given for, `*` standing for anything.
+    pub address: String,
+    /// The method asked by, any where none is said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Its status; 200 where none is said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// What it holds: words, or JSON as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+    /// Its headers.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// How long it takes to come, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_ms: Option<u32>,
+    /// Whether nothing answers, as where a connection is lost.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fails: bool,
+}
+
+/// How grave a line of a page's log is, at the least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gravity {
+    /// Errors alone.
+    Error,
+    /// Warnings too.
+    Warning,
 }
 
 /// What is recorded until it is saved.
@@ -233,6 +302,20 @@ impl std::str::FromStr for Kept {
 /// One step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
+    /// Go where a link leads.
+    Follow {
+        /// The link, by its reference or what it is called.
+        reference: String,
+    },
+    /// Have the agent's own pages opened with something of its own.
+    Prepare {
+        /// What.
+        with: Prepared,
+    },
+    /// Forget what sites keep in the tab: their cookies and all else they stored.
+    Clear {},
+    /// Look the page over for what keeps people from using it.
+    Audit {},
     /// Open a file of the agent's project.
     OpenFile {
         /// Where in the project.
@@ -281,6 +364,9 @@ pub enum Step {
     NewTab {
         /// Where it goes, if anywhere yet.
         url: Option<String>,
+        /// Whose, where it is another person's than the first tab's: who share nothing sites
+        /// keep.
+        person: Option<String>,
     },
     /// Go on in another tab.
     SwitchTab {
@@ -314,6 +400,8 @@ pub enum Step {
     Screenshot {
         /// Of the whole page, however long.
         whole: bool,
+        /// Of this element alone.
+        reference: Option<String>,
     },
     /// A picture of part of it, made larger.
     Zoom {
@@ -321,11 +409,21 @@ pub enum Step {
         region: [f64; 4],
     },
     /// What the page logged since it was last read.
-    ReadConsole {},
+    ReadConsole {
+        /// From this line on, whether it was read or not; from the first unread where none is
+        /// said.
+        after: Option<u64>,
+        /// Only what is as grave.
+        level: Option<Gravity>,
+    },
     /// What it asked for since that was last read, and what became of each.
     ReadNetwork {
-        /// Also what this one was answered with, by its number.
+        /// All of this one, by its number: what was sent and what it was answered with.
         body: Option<u64>,
+        /// From the one after this on, whether it was read or not.
+        after: Option<u64>,
+        /// Only those whose address holds this.
+        address: Option<String>,
     },
     /// Press the left button.
     LeftClick {
@@ -399,6 +497,10 @@ pub enum Step {
     Type {
         /// The words.
         text: String,
+        /// Where, pressed first; where the cursor is, where nothing is said.
+        at: Option<Target>,
+        /// Whether Enter is pressed after.
+        enter: bool,
     },
     /// Press a key, a chord as `ctrl+a`, or several with a space between.
     Key {
@@ -446,7 +548,16 @@ struct Written {
     #[serde(rename = "do")]
     step: Option<String>,
     url: Option<String>,
+    #[serde(alias = "tab_id")]
     tab: Option<String>,
+    target: Option<Pointed>,
+    from: Option<Pointed>,
+    to_element: Option<String>,
+    person: Option<String>,
+    after: Option<u64>,
+    level: Option<Gravity>,
+    enter: Option<bool>,
+    with: Option<Prepared>,
     filter: Option<Filter>,
     #[serde(rename = "ref")]
     reference: Option<String>,
@@ -461,11 +572,14 @@ struct Written {
     region: Option<[f64; 4]>,
     body: Option<u64>,
     modifiers: Option<String>,
+    #[serde(alias = "scroll_direction")]
     way: Option<Way>,
+    #[serde(alias = "scroll_amount")]
     amount: Option<u32>,
     text: Option<String>,
     keys: Option<String>,
     repeat: Option<u32>,
+    #[serde(alias = "duration")]
     seconds: Option<f64>,
     value: Option<Given>,
     until: Option<Expected>,
@@ -485,6 +599,21 @@ struct Written {
     name: Option<String>,
 }
 
+/// Where a step acts, as other tools have it written.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Pointed {
+    /// `ref` or `coordinate`, which what is beside it says already.
+    #[serde(rename = "type")]
+    #[allow(dead_code)]
+    kind: Option<String>,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    element: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+}
+
 fn needed<T>(given: Option<T>, name: &str) -> Result<T, String> {
     given.ok_or_else(|| format!("it needs `{name}`"))
 }
@@ -498,18 +627,75 @@ fn target(
         (Some(reference), None, None) => Ok(Some(Target::Element { reference })),
         (None, Some(x), Some(y)) => Ok(Some(Target::Place { x, y })),
         (None, None, None) => Ok(None),
-        _ => Err("where it acts is a `ref`, or an `x` and a `y`".to_owned()),
+        _ => Err("where it acts is a `ref`, an `element` or an `x` and a `y`".to_owned()),
+    }
+}
+
+/// The one of an element's `reference` and what it is called, `element`, that was given.
+fn which(reference: Option<String>, element: Option<String>) -> Result<Option<String>, String> {
+    match (reference, element) {
+        (Some(_), Some(_)) => Err("a `ref` or an `element` says which, not both".to_owned()),
+        (one, other) => Ok(one.or(other)),
     }
 }
 
 impl Written {
+    /// The element it names, by its reference or what it is called.
+    fn element(&mut self) -> Result<Option<String>, String> {
+        let pointed = self.target.take().unwrap_or_default();
+        if pointed.x.is_some() || pointed.y.is_some() {
+            return Err("it is done to an element, by its `ref` or `element`".to_owned());
+        }
+        which(
+            self.reference.take().or(pointed.reference),
+            self.element.take().or(pointed.element),
+        )
+    }
+
+    fn an_element(&mut self) -> Result<String, String> {
+        self.element()?
+            .ok_or_else(|| "it needs a `ref` or an `element`".to_owned())
+    }
+
     fn at(&mut self) -> Result<Option<Target>, String> {
-        target(self.reference.take(), self.x.take(), self.y.take())
+        let pointed = self.target.take().unwrap_or_default();
+        target(
+            which(
+                self.reference.take().or(pointed.reference),
+                self.element.take().or(pointed.element),
+            )?,
+            self.x.take().or(pointed.x),
+            self.y.take().or(pointed.y),
+        )
     }
 
     fn at_one(&mut self) -> Result<Target, String> {
         self.at()?
-            .ok_or_else(|| "it needs a `ref`, or an `x` and a `y`".to_owned())
+            .ok_or_else(|| "it needs a `ref`, an `element`, or an `x` and a `y`".to_owned())
+    }
+
+    /// From where and to where something is dragged: other tools say `from` and `target`.
+    fn dragged(&mut self) -> Result<(Target, Target), String> {
+        let to_one = "it needs a `to_ref`, a `to_element`, or a `to_x` and a `to_y`";
+        let point = |pointed: Pointed| {
+            target(
+                which(pointed.reference, pointed.element)?,
+                pointed.x,
+                pointed.y,
+            )
+        };
+        if let Some(from) = self.from.take() {
+            let from = point(from)?.ok_or("`from` says where it is taken")?;
+            let to = self.target.take().map(point).transpose()?.flatten();
+            return Ok((from, to.ok_or("`target` says where it is let go")?));
+        }
+        let from = self.at_one()?;
+        let to = target(
+            which(self.to_ref.take(), self.to_element.take())?,
+            self.to_x.take(),
+            self.to_y.take(),
+        )?;
+        Ok((from, to.ok_or(to_one)?))
     }
 
     fn expected(&mut self) -> Expected {
@@ -533,10 +719,15 @@ impl Written {
                 path: needed(self.path.take(), "path")?,
             },
             "javascript_exec" => Step::JavascriptExec {
-                code: needed(self.code.take(), "code")?,
+                code: needed(self.code.take().or_else(|| self.text.take()), "code")?,
             },
+            "prepare" => Step::Prepare {
+                with: needed(self.with.take(), "with")?,
+            },
+            "clear" => Step::Clear {},
+            "audit" => Step::Audit {},
             "file_upload" => Step::FileUpload {
-                reference: self.reference.take(),
+                reference: self.element()?,
                 paths: needed(self.paths.take(), "paths")?,
             },
             "emulate" => Step::Emulate {
@@ -556,11 +747,15 @@ impl Written {
                 what: needed(self.what.take(), "what")?.parse()?,
                 name: self.name.take(),
             },
-            "navigate" => Step::Navigate {
-                url: needed(self.url.take(), "url")?,
+            "navigate" => match self.element()? {
+                Some(reference) => Step::Follow { reference },
+                None => Step::Navigate {
+                    url: needed(self.url.take(), "url")?,
+                },
             },
             "new_tab" => Step::NewTab {
                 url: self.url.take(),
+                person: self.person.take(),
             },
             "switch_tab" => Step::SwitchTab {
                 tab: needed(self.tab.take(), "tab")?,
@@ -571,7 +766,7 @@ impl Written {
             "list_tabs" => Step::ListTabs {},
             "read_page" => Step::ReadPage {
                 filter: self.filter.take().unwrap_or_default(),
-                reference: self.reference.take(),
+                reference: self.element()?,
                 depth: self.depth.take(),
             },
             "find" => Step::Find {
@@ -580,13 +775,19 @@ impl Written {
             "get_page_text" => Step::GetPageText {},
             "screenshot" => Step::Screenshot {
                 whole: self.whole.take().unwrap_or(false),
+                reference: self.element()?,
             },
             "zoom" => Step::Zoom {
                 region: needed(self.region.take(), "region")?,
             },
-            "read_console" => Step::ReadConsole {},
+            "read_console" => Step::ReadConsole {
+                after: self.after.take(),
+                level: self.level.take(),
+            },
             "read_network" => Step::ReadNetwork {
                 body: self.body.take(),
+                after: self.after.take(),
+                address: self.address.take(),
             },
             "left_click" => Step::LeftClick {
                 at: self.at_one()?,
@@ -597,11 +798,10 @@ impl Written {
             "double_click" => Step::DoubleClick { at: self.at_one()? },
             "triple_click" => Step::TripleClick { at: self.at_one()? },
             "hover" => Step::Hover { at: self.at_one()? },
-            "left_click_drag" => Step::LeftClickDrag {
-                from: self.at_one()?,
-                to: target(self.to_ref.take(), self.to_x.take(), self.to_y.take())?
-                    .ok_or("it needs a `to_ref`, or a `to_x` and a `to_y`")?,
-            },
+            "left_click_drag" => {
+                let (from, to) = self.dragged()?;
+                Step::LeftClickDrag { from, to }
+            }
             "left_mouse_down" => Step::LeftMouseDown { at: self.at_one()? },
             "left_mouse_up" => Step::LeftMouseUp { at: self.at_one()? },
             "mouse_move" => Step::MouseMove { at: self.at_one()? },
@@ -611,21 +811,23 @@ impl Written {
                 at: self.at()?,
             },
             "scroll_to" => Step::ScrollTo {
-                reference: needed(self.reference.take(), "ref")?,
+                reference: self.an_element()?,
             },
             "type" => Step::Type {
                 text: needed(self.text.take(), "text")?,
+                at: self.at()?,
+                enter: self.enter.take().unwrap_or(false),
             },
             "key" => Step::Key {
-                keys: needed(self.keys.take(), "keys")?,
+                keys: needed(self.keys.take().or_else(|| self.text.take()), "keys")?,
                 repeat: self.repeat.take(),
             },
             "hold_key" => Step::HoldKey {
-                keys: needed(self.keys.take(), "keys")?,
+                keys: needed(self.keys.take().or_else(|| self.text.take()), "keys")?,
                 seconds: needed(self.seconds.take(), "seconds")?,
             },
             "form_input" => Step::FormInput {
-                reference: needed(self.reference.take(), "ref")?,
+                reference: self.an_element()?,
                 value: needed(self.value.take(), "value")?,
             },
             "wait" => Step::Wait {
@@ -645,6 +847,9 @@ impl Written {
             }
         };
         match self.left() {
+            Some("tab") => Err(format!(
+                "`{named}` takes no `tab`: switch_tab goes to one, and what follows is done there"
+            )),
             Some(word) => Err(format!("`{named}` takes no `{word}`")),
             None => Ok(step),
         }
@@ -690,6 +895,14 @@ impl Written {
             (self.device.is_some(), "device"),
             (self.what.is_some(), "what"),
             (self.name.is_some(), "name"),
+            (self.target.is_some(), "target"),
+            (self.from.is_some(), "from"),
+            (self.to_element.is_some(), "to_element"),
+            (self.person.is_some(), "person"),
+            (self.after.is_some(), "after"),
+            (self.level.is_some(), "level"),
+            (self.enter.is_some(), "enter"),
+            (self.with.is_some(), "with"),
         ]
         .into_iter()
         .find_map(|(left, name)| left.then_some(name))
@@ -697,7 +910,7 @@ impl Written {
 }
 
 /// Every step's name.
-pub const NAMES: [&str; 38] = [
+pub const NAMES: [&str; 41] = [
     "navigate",
     "open_file",
     "new_tab",
@@ -736,6 +949,9 @@ pub const NAMES: [&str; 38] = [
     "record",
     "emulate",
     "load_extension",
+    "prepare",
+    "clear",
+    "audit",
 ];
 
 /// Whether the step called `name` acts on a page ([`Step::acts`]).
@@ -759,6 +975,8 @@ pub fn acts(name: &str) -> bool {
             | "javascript_exec"
             | "file_upload"
             | "load_extension"
+            | "prepare"
+            | "clear"
     )
 }
 
@@ -777,7 +995,10 @@ impl Step {
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
-            Self::Navigate { .. } => "navigate",
+            Self::Navigate { .. } | Self::Follow { .. } => "navigate",
+            Self::Prepare { .. } => "prepare",
+            Self::Clear {} => "clear",
+            Self::Audit {} => "audit",
             Self::OpenFile { .. } => "open_file",
             Self::JavascriptExec { .. } => "javascript_exec",
             Self::FileUpload { .. } => "file_upload",
@@ -794,7 +1015,7 @@ impl Step {
             Self::GetPageText {} => "get_page_text",
             Self::Screenshot { .. } => "screenshot",
             Self::Zoom { .. } => "zoom",
-            Self::ReadConsole {} => "read_console",
+            Self::ReadConsole { .. } => "read_console",
             Self::ReadNetwork { .. } => "read_network",
             Self::LeftClick { .. } => "left_click",
             Self::RightClick { .. } => "right_click",
@@ -825,6 +1046,21 @@ impl Step {
         acts(self.name())
     }
 
+    /// Whether it tells a page anything, by which something could be told to whoever made it: what
+    /// acts on it, and where the pointer is, how far it is scrolled and what it is shown on.
+    #[must_use]
+    pub fn tells(&self) -> bool {
+        self.acts()
+            || matches!(
+                self,
+                Self::Hover { .. }
+                    | Self::MouseMove { .. }
+                    | Self::Scroll { .. }
+                    | Self::ScrollTo { .. }
+                    | Self::Emulate { .. }
+            )
+    }
+
     fn check(&self) -> Result<(), String> {
         let seconds = |seconds: f64| {
             if (0.0..=MOST_SECONDS).contains(&seconds) {
@@ -842,6 +1078,12 @@ impl Step {
             {
                 return Err("name what is to hold: text, element, no_errors or another".into());
             }
+            for element in [&expected.element, &expected.no_element]
+                .into_iter()
+                .flatten()
+            {
+                crate::reading::Described::read(element)?;
+            }
             expected.within.map_or(Ok(()), seconds)
         };
         let times = |times: Option<u32>| match times {
@@ -856,6 +1098,17 @@ impl Step {
                 Err(format!("1 to {MOST_FILES} files are given at once"))
             }
             Self::Emulate { device } => device.check(),
+            Self::Prepare { with } => with.check(),
+            Self::Screenshot {
+                whole: true,
+                reference: Some(_),
+            } => Err("a picture is of the whole page or of one element".to_owned()),
+            Self::NewTab {
+                person: Some(person),
+                ..
+            } if person.is_empty() || person.len() > 40 || person.chars().any(char::is_control) => {
+                Err("`person` is a short name for who the tab is another's".to_owned())
+            }
             Self::Save {
                 name: Some(name), ..
             } if name.is_empty()
@@ -866,7 +1119,7 @@ impl Step {
             {
                 Err("a file's name is one name, and no path".to_owned())
             }
-            Self::Type { text } if text.len() > MOST_TEXT => {
+            Self::Type { text, .. } if text.len() > MOST_TEXT => {
                 Err(format!("at most {MOST_TEXT} bytes are typed at once"))
             }
             Self::Key { keys, repeat } => {
@@ -931,6 +1184,13 @@ impl Device {
             within("position", Some(north), -90.0, 90.0)?;
             within("position", Some(east), -180.0, 180.0)?;
         }
+        if self
+            .locale
+            .as_deref()
+            .is_some_and(|locale| !is_a_language_and_place(locale))
+        {
+            return Err("`locale` is a language and its place, as de-DE".to_owned());
+        }
         for (name, file, ending) in [
             ("camera", &self.camera, ".y4m"),
             ("microphone", &self.microphone, ".wav"),
@@ -943,6 +1203,94 @@ impl Device {
         }
         Ok(())
     }
+}
+
+/// The most answers given in servers' places at once. **Provisional**.
+pub const MOST_ANSWERS: usize = 50;
+
+impl Prepared {
+    fn check(&self) -> Result<(), String> {
+        let is_a_header = |(name, value): (&String, &String)| {
+            !name.is_empty()
+                && (name.bytes()).all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && !value.chars().any(char::is_control)
+        };
+        if self
+            .script
+            .as_ref()
+            .is_some_and(|script| script.len() > MOST_TEXT)
+        {
+            return Err(format!("a script is 1 to {MOST_TEXT} bytes"));
+        }
+        if self.answers.len() > MOST_ANSWERS {
+            return Err(format!("at most {MOST_ANSWERS} answers"));
+        }
+        let headers = self.headers.iter();
+        if !(headers.chain(self.answers.iter().flat_map(|answer| &answer.headers))).all(is_a_header)
+        {
+            return Err("a header is a name and words on one line".to_owned());
+        }
+        for answer in &self.answers {
+            if answer.address.trim().is_empty() {
+                return Err("an answer needs the `address` it is given for".to_owned());
+            }
+            if answer
+                .status
+                .is_some_and(|status| !(200..=599).contains(&status))
+            {
+                return Err("a `status` is from 200 to 599".to_owned());
+            }
+            if answer.after_ms.is_some_and(|after| after > 60_000) {
+                return Err("`after_ms` is at most 60000".to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Answer {
+    /// Whether it is given for what is asked at `address` by `method`.
+    #[must_use]
+    pub fn is_for(&self, method: &str, address: &str) -> bool {
+        (self.method.as_deref()).is_none_or(|by| by.eq_ignore_ascii_case(method))
+            && holds(address, &self.address)
+    }
+}
+
+/// Whether `address` holds `part`, a `*` in it standing for anything.
+#[must_use]
+pub fn holds(address: &str, part: &str) -> bool {
+    let mut rest = address;
+    for piece in part.split('*') {
+        match rest.find(piece) {
+            Some(at) => rest = &rest[at + piece.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether `locale` is a language, how it is written and where, and nothing more, which would tell
+/// whoever is asked of anything at all.
+fn is_a_language_and_place(locale: &str) -> bool {
+    let mut parts = locale.split('-');
+    let letters = |part: &str, long: std::ops::RangeInclusive<usize>| {
+        long.contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphabetic())
+    };
+    let language = parts.next().is_some_and(|part| letters(part, 2..=3));
+    let mut rest: Vec<&str> = parts.collect();
+    if rest.first().is_some_and(|part| letters(part, 4..=4)) {
+        rest.remove(0);
+    }
+    language
+        && match rest.as_slice() {
+            [] => true,
+            [place] => {
+                letters(place, 2..=2)
+                    || place.len() == 3 && place.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        }
 }
 
 impl Expected {
@@ -1006,10 +1354,30 @@ mod tests {
             (json!({ "do": "fly" }), "is no step; the steps are navigate"),
             (json!({ "url": "localhost" }), "needs `do`"),
             (json!({ "do": "navigate" }), "needs `url`"),
-            (json!({ "do": "left_click" }), "needs a `ref`, or"),
+            (json!({ "do": "left_click" }), "needs a `ref`, an `element`"),
+            (
+                json!({ "do": "left_click", "ref": "ref_1", "element": "Save" }),
+                "not both",
+            ),
+            (
+                json!({ "do": "left_click", "ref": "ref_1", "tab_id": "tab-2" }),
+                "switch_tab goes to one",
+            ),
+            (
+                json!({ "do": "prepare", "with": { "answers": [{ "status": 500 }] } }),
+                "needs the `address`",
+            ),
+            (
+                json!({ "do": "prepare", "with": { "headers": { "a b": "c" } } }),
+                "a header is",
+            ),
+            (
+                json!({ "do": "screenshot", "whole": true, "ref": "ref_1" }),
+                "of one element",
+            ),
             (
                 json!({ "do": "left_click", "ref": "ref_1", "x": 3 }),
-                "a `ref`, or an",
+                "a `ref`, an `element`",
             ),
             (
                 json!({ "do": "left_click", "ref": "ref_1", "text": "a" }),
@@ -1042,6 +1410,14 @@ mod tests {
                 "from 100",
             ),
             (json!({ "do": "file_upload", "paths": [] }), "1 to 20 files"),
+            (
+                json!({ "do": "emulate", "device": { "locale": "en-x-secretab" } }),
+                "a language and its place",
+            ),
+            (
+                json!({ "do": "expect", "element": "checkbox \"Agree\", ticked" }),
+                "as read_page tells them",
+            ),
         ] {
             let refused = read(&[good[0].clone(), wrong.clone()]).unwrap_err();
             assert_eq!(refused.at, 2, "{wrong}");
@@ -1061,7 +1437,8 @@ mod tests {
                     // Given what it says it needs, one word at a time.
                     Err(refused) => {
                         let (word, value) = [
-                            ("a `ref`, or", ("ref", json!("ref_1"))),
+                            ("needs a `ref`", ("ref", json!("ref_1"))),
+                            ("`with`", ("with", json!({}))),
                             ("`url`", ("url", json!("a.example"))),
                             ("`tab`", ("tab", json!("tab-1"))),
                             ("`query`", ("query", json!("a"))),
@@ -1092,6 +1469,66 @@ mod tests {
             };
             assert_eq!(step.name(), name);
         }
+    }
+
+    // The words other tools have for the same step are taken for ours.
+    #[test]
+    fn a_step_is_read_in_the_words_of_the_tools_models_know() {
+        for (theirs, ours) in [
+            (
+                json!({ "do": "left_click", "target": { "type": "ref", "ref": "ref_2" } }),
+                json!({ "do": "left_click", "ref": "ref_2" }),
+            ),
+            (
+                json!({ "do": "scroll", "target": { "type": "coordinate", "x": 3, "y": 4 },
+                        "scroll_direction": "down", "scroll_amount": 5 }),
+                json!({ "do": "scroll", "x": 3, "y": 4, "way": "down", "amount": 5 }),
+            ),
+            (
+                json!({ "do": "left_click_drag", "from": { "x": 1, "y": 2 },
+                        "target": { "x": 3, "y": 4 } }),
+                json!({ "do": "left_click_drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4 }),
+            ),
+            (
+                json!({ "do": "key", "text": "ctrl+a" }),
+                json!({ "do": "key", "keys": "ctrl+a" }),
+            ),
+            (
+                json!({ "do": "hold_key", "text": "a", "duration": 2 }),
+                json!({ "do": "hold_key", "keys": "a", "seconds": 2 }),
+            ),
+            (
+                json!({ "do": "javascript_exec", "text": "1" }),
+                json!({ "do": "javascript_exec", "code": "1" }),
+            ),
+            (
+                json!({ "do": "switch_tab", "tab_id": "tab-2" }),
+                json!({ "do": "switch_tab", "tab": "tab-2" }),
+            ),
+        ] {
+            assert_eq!(read(&[theirs]).unwrap(), read(&[ours]).unwrap());
+        }
+        let typed =
+            json!({ "do": "type", "element": "field \"Name\"", "text": "Ada", "enter": true });
+        let Step::Type { at, enter, .. } = &read(&[typed]).unwrap()[0] else {
+            panic!("it types")
+        };
+        assert!(at.is_some() && *enter);
+    }
+
+    // An answer in a server's place is for the addresses that hold what it names, in its order.
+    #[test]
+    fn an_answer_is_for_the_addresses_it_names() {
+        let answer = |address: &str, method: Option<&str>| Answer {
+            address: address.to_owned(),
+            method: method.map(str::to_owned),
+            ..Answer::default()
+        };
+        let asked = "http://localhost:3000/api/users/12?full=1";
+        assert!(answer("/api/users", None).is_for("GET", asked));
+        assert!(answer("/api/*/12", Some("get")).is_for("GET", asked));
+        assert!(!answer("/12*/api", None).is_for("GET", asked));
+        assert!(!answer("/api", Some("POST")).is_for("GET", asked));
     }
 
     // What a site may do something of is told from what only looks.

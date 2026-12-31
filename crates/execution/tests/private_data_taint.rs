@@ -183,7 +183,7 @@ pub(crate) fn taint(w: &World, task: TaskId, source: ExtensionId) {
     let taint = TaskTaint {
         task_id: task,
         kind: TaintKind::PrivateData,
-        integration_id: source,
+        source: oath_core::task::TaintSource::Integration(source),
         operation_id: None,
         from_task_id: None,
         tainted_at: w.now(),

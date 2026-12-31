@@ -1643,6 +1643,7 @@ mod tests {
     fn route() -> ViewRoute {
         ViewRoute {
             takes_images: true,
+            image_side: None,
             files: FilesTaken {
                 pdf: Some(taking(oath_inference::files::PDF)),
                 office: Some(taking(&[WORD])),

@@ -287,7 +287,8 @@ pub fn pending_approval(
         .flatten();
     let source = taint
         .as_ref()
-        .map(|taint| oath_store::repository::extension::get(&reader, taint.integration_id))
+        .and_then(|taint| taint.source.integration())
+        .map(|id| oath_store::repository::extension::get(&reader, id))
         .transpose()?
         .flatten();
     drop(reader);
@@ -657,7 +658,10 @@ pub fn task_summary(
     let reader = db.reader()?;
     let mut taints = Vec::new();
     for taint in oath_store::repository::taint::for_task(&reader, task.id)? {
-        let source = oath_store::repository::extension::get(&reader, taint.integration_id)?;
+        let source = (taint.source.integration())
+            .map(|id| oath_store::repository::extension::get(&reader, id))
+            .transpose()?
+            .flatten();
         taints.push(oath_protocol::dto::TaskTaintSummary::from_domain(
             &taint,
             source.as_ref(),

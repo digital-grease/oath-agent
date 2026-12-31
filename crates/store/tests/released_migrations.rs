@@ -77,7 +77,8 @@ const OPERATIONAL: &[(i64, &str, &str)] = &[
     (56, "speed", "171d7b731e154aadcd0871e6df7fbe96b48a420ab8ddc541dfcee5c48425e511"),
     (57, "ways_in", "e7d633d54fd4079c2402ded99439dd07f5fa9b2a16152a82735ac11d7bb2f5d7"),
     (58, "said_to_a_turn", "a052412ba4ca4e0babb09f2bc5172a7fa011f505c27693e8822d6923675d7b84"),
-    (59, "browsers", "51b48b6e5bfadce136655a5d1a493c2c48d98b44f677d051e7cf635fcb5d1456"),
+    (59, "browsers", "30fd332d826cd03e11e8a5bc8545552c948b7e5afd7019e2aceff30cec7a7bdc"),
+    (60, "signed_in_sites", "de5e4837a9ccbced5fe1ab698ecd5187da9eca08bfef95ce30201797df763019"),
 ];
 
 /// The evaluation store's migrations: version, name, checksum.

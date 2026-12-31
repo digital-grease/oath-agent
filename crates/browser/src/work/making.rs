@@ -7,14 +7,15 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::{Browser, Done, FileMade, LOADING, LONGEST_READING, Stopped, said};
+use super::{Browser, Done, FileMade, LOADING, LONGEST_READING, Stopped, beside, said, shortened};
 use crate::seen;
-use crate::state::VIEW;
-use crate::step::{Device, Kept, Recorded, Target};
+use crate::state::{Hidden, VIEW, Whose};
+use crate::step::{Contrast, Device, Kept, Prepared, Recorded, Target};
 use crate::wire::Fault;
 
 const RECORDER: &str = include_str!("../scripts/recorder.js");
 const TAKES_FILES: &str = include_str!("../scripts/takes_files.js");
+const AUDIT: &str = include_str!("../scripts/audit.js");
 
 /// How long a script may run. **Provisional**.
 const SCRIPT: Duration = Duration::from_secs(30);
@@ -59,7 +60,7 @@ impl Browser {
             Some(&session),
             "Runtime.evaluate",
             json!({ "expression": code, "replMode": true, "awaitPromise": true,
-                    "userGesture": true, "returnByValue": true,
+                    "userGesture": true, "returnByValue": false,
                     "timeout": SCRIPT.as_millis() as u64 }),
             SCRIPT + Duration::from_secs(5),
         );
@@ -77,6 +78,46 @@ impl Browser {
                     }
                 }
             }
+        };
+        // What it comes to may be still to come, or an object told by what is in it.
+        let ran = match ran {
+            Ok(ran) if ran.get("exceptionDetails").is_none() => {
+                let object = ran["result"]["objectId"].clone();
+                if ran["result"]["subtype"] == "promise" {
+                    self.wire
+                        .call_within(
+                            Some(&session),
+                            "Runtime.awaitPromise",
+                            json!({ "promiseObjectId": object, "returnByValue": true }),
+                            SCRIPT,
+                        )
+                        .await
+                } else if object.is_string() {
+                    let told = self
+                        .wire
+                        .call(
+                            Some(&session),
+                            "Runtime.callFunctionOn",
+                            json!({ "functionDeclaration": "function () { return this }",
+                                    "objectId": object, "returnByValue": true }),
+                        )
+                        .await;
+                    // One that cannot be told so, an element, is said to be what it is.
+                    match told {
+                        Ok(told)
+                            if told["result"]["value"].is_object()
+                                || told["result"]["value"].is_array() =>
+                        {
+                            Ok(told)
+                        }
+                        Err(Fault::Ended) => Err(Fault::Ended),
+                        _ => Ok(ran),
+                    }
+                } else {
+                    Ok(ran)
+                }
+            }
+            ran => ran,
         };
         let ran = match ran {
             Ok(ran) => ran,
@@ -131,18 +172,20 @@ impl Browser {
     ///
     /// # Errors
     ///
-    /// Why it could not be.
+    /// Why it could not be, or that somebody is to say first of what its page would send
+    /// ([`Self::send_on`]): it is to be done again then.
     pub async fn leave_the_script(&self) -> Result<(), Stopped> {
-        let session = {
+        let scripted = {
             let known = self.state.known();
             known
                 .here()
                 .filter(|tab| known.scripted.contains(&tab.name))
-                .map(|tab| tab.session.clone())
+                .map(|tab| (tab.name.clone(), tab.session.clone()))
         };
-        let Some(session) = session else {
+        let Some((tab, session)) = scripted else {
             return Ok(());
         };
+        self.said_of_first(&tab).await?;
         self.act(&session, "Page.navigate", json!({ "url": "about:blank" }))
             .await?;
         self.until(LOADING, |browser| {
@@ -186,7 +229,7 @@ impl Browser {
                 "gave the page the {count} it asked for"
             )));
         };
-        let referred = self.referred(reference)?;
+        let referred = self.referred(reference).await?;
         self.bring_into_view(&referred).await?;
         let takes = self.object_of(&referred, TAKES_FILES).await?;
         if let Some(takes) = takes {
@@ -276,7 +319,7 @@ impl Browser {
         self.call(
             &session,
             "Emulation.setUserAgentOverride",
-            json!({ "userAgent": version["userAgent"], "acceptLanguage": locale.unwrap_or("en-US") }),
+            who_asks(&version, device.mobile, locale.unwrap_or("en-US")),
         )
         .await?;
         self.call(
@@ -286,6 +329,9 @@ impl Browser {
                     "deviceScaleFactor": device.scale.unwrap_or(1.0), "mobile": device.mobile }),
         )
         .await?;
+        if let Some(tab) = self.state.known().here_mut() {
+            tab.pictured_at = Some(1.0);
+        }
         self.call(
             &session,
             "Emulation.setTouchEmulationEnabled",
@@ -299,12 +345,31 @@ impl Browser {
                     "configuration": if device.mobile { "mobile" } else { "desktop" } }),
         )
         .await?;
+        // What is permitted is so for whoever's tab it is.
+        let context = {
+            let known = self.state.known();
+            known.here().and_then(|tab| tab.context.clone())
+        };
+        let permitted = |what: Value| match &context {
+            Some((context, _)) => json!({ "permissions": what, "browserContextId": context }),
+            None => json!({ "permissions": what }),
+        };
         let mut prefers = Vec::new();
         if device.dark {
             prefers.push(json!({ "name": "prefers-color-scheme", "value": "dark" }));
         }
         if device.reduced_motion {
             prefers.push(json!({ "name": "prefers-reduced-motion", "value": "reduce" }));
+        }
+        if let Some(contrast) = device.contrast {
+            let contrast = match contrast {
+                Contrast::More => "more",
+                Contrast::Less => "less",
+            };
+            prefers.push(json!({ "name": "prefers-contrast", "value": contrast }));
+        }
+        if device.forced_colors {
+            prefers.push(json!({ "name": "forced-colors", "value": "active" }));
         }
         self.call(
             &session,
@@ -318,7 +383,7 @@ impl Browser {
                     .call(
                         None,
                         "Browser.grantPermissions",
-                        json!({ "permissions": ["geolocation"] }),
+                        permitted(json!(["geolocation"])),
                     )
                     .await?;
                 self.call(
@@ -338,11 +403,7 @@ impl Browser {
         captured.extend(device.microphone.is_some().then_some("audioCapture"));
         if !captured.is_empty() {
             self.wire
-                .call(
-                    None,
-                    "Browser.grantPermissions",
-                    json!({ "permissions": captured }),
-                )
+                .call(None, "Browser.grantPermissions", permitted(json!(captured)))
                 .await?;
         }
         // Its frames of other sites are other processes', and as slow and as far away.
@@ -352,6 +413,7 @@ impl Browser {
                 return said("no tab is open");
             };
             tab.view = (width, height);
+            tab.scale = device.scale.unwrap_or(1.0);
             let name = tab.name.clone();
             known
                 .sessions
@@ -386,6 +448,164 @@ impl Browser {
         } else {
             format!("the tab is {width} by {height}, and as you say besides; read it again")
         }))
+    }
+
+    /// Have the tab's pages, which are the agent's own, be opened `with` that from here on, in place
+    /// of what they were before.
+    pub(super) async fn prepare(&self, with: &Prepared) -> Result<Done, Stopped> {
+        let (_, _) = self.here()?;
+        let (scripts, sessions) = {
+            let mut known = self.state.known();
+            if known.whose != Some(Whose::Own) {
+                return said("only your own pages, on this computer, are prepared");
+            }
+            let Some(tab) = known.here_mut() else {
+                return said("no tab is open");
+            };
+            tab.prepared = with.clone();
+            let (scripts, name) = (std::mem::take(&mut tab.scripts), tab.name.clone());
+            let of_it = known
+                .sessions
+                .iter()
+                .filter(|(_, of)| of.tab == name && !of.works);
+            (
+                scripts,
+                of_it
+                    .map(|(session, _)| session.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (session, script) in scripts {
+            // One of a frame that is gone went with it.
+            let _ = self
+                .call(
+                    &session,
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({ "identifier": script }),
+                )
+                .await;
+        }
+        if let Some(source) = &with.script {
+            for session in sessions {
+                let put = self
+                    .call(
+                        &session,
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": source }),
+                    )
+                    .await?;
+                let put = put["identifier"].as_str().unwrap_or_default().to_owned();
+                if let Some(tab) = self.state.known().here_mut() {
+                    tab.scripts.push((session, put));
+                }
+            }
+        }
+        Ok(Done::told(if *with == Prepared::default() {
+            "the tab's pages are opened as they are from here on"
+        } else {
+            "the tab's pages are opened with that from here on; navigate, or `reload` this one"
+        }))
+    }
+
+    /// Look the page over, and every frame in it, for what keeps people from using it.
+    pub(super) async fn audit(&self) -> Result<Done, Stopped> {
+        let sessions: Vec<String> = {
+            let known = self.state.known();
+            let Some(tab) = known.here() else {
+                return said("no tab is open");
+            };
+            let mut all = vec![tab.session.clone()];
+            all.extend(
+                (known.sessions.iter())
+                    .filter(|(session, of)| {
+                        of.tab == tab.name && !of.works && **session != tab.session
+                    })
+                    .map(|(session, _)| session.clone()),
+            );
+            all
+        };
+        let mut found: Vec<(u64, String, String, String)> = Vec::new();
+        for (at, session) in sessions.iter().enumerate() {
+            match self.audited(session).await {
+                Ok(more) => found.extend(more),
+                Err(Stopped::Gone) => return Err(Stopped::Gone),
+                Err(why) if at == 0 => return Err(why),
+                // A frame that went as it was looked over.
+                Err(_) => {}
+            }
+        }
+        if found.is_empty() {
+            return Ok(Done::told(
+                "nothing was found that keeps people from using it, of what a program can tell: \
+                 whether its words make sense read aloud, and its order by the keyboard, are for \
+                 you to look at",
+            ));
+        }
+        found.sort_by(|a, b| (b.0, &a.1).cmp(&(a.0, &b.1)));
+        let mut told = String::new();
+        let mut last = String::new();
+        for (grave, rule, what, at) in &found {
+            if *rule != last {
+                let times = found.iter().filter(|(_, of, ..)| of == rule).count();
+                let grave = match grave {
+                    3.. => "grave",
+                    2 => "serious",
+                    _ => "lesser",
+                };
+                told.push_str(&format!("{rule} ({grave}, {times}):\n"));
+                last.clone_from(rule);
+            }
+            let at = if at.is_empty() {
+                String::new()
+            } else {
+                format!(" [{at}]")
+            };
+            told.push_str(&format!("  {what}{at}\n"));
+        }
+        Ok(Done::read(shortened(told)))
+    }
+
+    /// The same of `session`'s own frames.
+    async fn audited(&self, session: &str) -> Result<Vec<(u64, String, String, String)>, Stopped> {
+        let frames = self.call(session, "Page.getFrameTree", json!({})).await?;
+        let mut left = vec![&frames["frameTree"]];
+        let mut found = Vec::new();
+        while let Some(tree) = left.pop() {
+            left.extend(tree["childFrames"].as_array().into_iter().flatten());
+            let world = self
+                .call(
+                    session,
+                    "Page.createIsolatedWorld",
+                    json!({ "frameId": tree["frame"]["id"], "worldName": "oath" }),
+                )
+                .await?;
+            let came = self
+                .call(
+                    session,
+                    "Runtime.callFunctionOn",
+                    json!({ "functionDeclaration": AUDIT, "returnByValue": true,
+                            "executionContextId": world["executionContextId"] }),
+                )
+                .await?;
+            if let Some(details) = came.get("exceptionDetails") {
+                tracing::debug!(%details, "a page was not looked over");
+                return said("the page could not be looked over");
+            }
+            let word = |of: &Value, name: &str| {
+                seen::cut(&seen::tidy(of[name].as_str().unwrap_or_default()), 300)
+            };
+            found.extend(
+                (came["result"]["value"].as_array().into_iter().flatten()).map(|one| {
+                    (
+                        one["grave"].as_u64().unwrap_or(1),
+                        word(one, "rule"),
+                        word(one, "what"),
+                        word(one, "at"),
+                    )
+                }),
+            );
+        }
+        Ok(found)
     }
 
     /// Load the extension whose folder is at `path`.
@@ -438,10 +658,10 @@ impl Browser {
     async fn film(&self, session: &str) -> Result<(), Stopped> {
         let (width, height) = {
             let mut known = self.state.known();
-            if known.filmed.is_some() || known.hiding {
+            if known.filmed.is_some() || known.hiding.is_some() {
                 return said("a film is being made already; save it first");
             }
-            known.hiding = true;
+            known.hiding = Some(Hidden::Film);
             known.here().map_or(VIEW, |tab| tab.view)
         };
         self.wire
@@ -455,7 +675,7 @@ impl Browser {
             .await;
         let into = {
             let mut known = self.state.known();
-            known.hiding = false;
+            known.hiding = None;
             match &mut known.filmed {
                 Some(film) => {
                     session.clone_into(&mut film.of);
@@ -468,13 +688,32 @@ impl Browser {
             .replace("WIDTH", &width.to_string())
             .replace("HEIGHT", &height.to_string());
         self.in_the_film(&into, &script).await?;
-        self.call(
-            session,
-            "Page.startScreencast",
-            json!({ "format": "jpeg", "quality": 80, "maxWidth": width, "maxHeight": height,
-                    "everyNthFrame": 1 }),
-        )
-        .await?;
+        // One that somebody looks at is pictured already.
+        let pictured = {
+            let mut known = self.state.known();
+            let cast = known.cast.as_mut().filter(|cast| cast.session == session);
+            cast.map(|cast| cast.ack.take())
+        };
+        match pictured {
+            Some(ack) => {
+                if let Some(ack) = ack {
+                    self.wire.tell(
+                        Some(session),
+                        "Page.screencastFrameAck",
+                        json!({ "sessionId": ack }),
+                    );
+                }
+            }
+            None => {
+                self.call(
+                    session,
+                    "Page.startScreencast",
+                    json!({ "format": "jpeg", "quality": 80, "maxWidth": width,
+                            "maxHeight": height, "everyNthFrame": 1 }),
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -499,7 +738,13 @@ impl Browser {
         let Some(film) = film else {
             return said("nothing is being filmed; record says to");
         };
-        let _ = self.call(&film.of, "Page.stopScreencast", json!({})).await;
+        let looked_at = {
+            let known = self.state.known();
+            (known.cast.as_ref()).is_some_and(|cast| cast.session == film.of)
+        };
+        if !looked_at {
+            let _ = self.call(&film.of, "Page.stopScreencast", json!({})).await;
+        }
         let made = async {
             let size = self.in_the_film(&film.into, "stop()").await?;
             let size = usize::try_from(size.as_u64().unwrap_or_default()).unwrap_or(usize::MAX);
@@ -601,7 +846,16 @@ impl Browser {
                 made(called("webm"), "video/webm", self.filmed().await?)
             }
             Kept::Recorded(Recorded::Trace) => {
-                made(called("json"), "application/json", self.traced().await?)
+                let bytes = self.traced().await?;
+                let (bytes, about) = beside(move || {
+                    let about = crate::told::of_a_trace(&bytes);
+                    (bytes, about)
+                })
+                .await?;
+                Done {
+                    about,
+                    ..made(called("json"), "application/json", bytes)
+                }
             }
             Kept::Pdf => {
                 let printed = self
@@ -632,7 +886,7 @@ impl Browser {
                 made(called("mhtml"), "multipart/related", bytes)
             }
             Kept::Picture => {
-                let taken = self.screenshot(true).await?;
+                let taken = self.screenshot(true, None).await?;
                 let Some(picture) = taken.picture else {
                     return said("the browser gave no picture");
                 };
@@ -654,11 +908,16 @@ impl Browser {
                 if heap.is_empty() {
                     return said("it is too large to keep");
                 }
-                made(
-                    called("heapsnapshot"),
-                    "application/json",
-                    heap.into_bytes(),
-                )
+                let (bytes, about) = beside(move || {
+                    let bytes = heap.into_bytes();
+                    let about = crate::told::of_a_heap(&bytes);
+                    (bytes, about)
+                })
+                .await?;
+                Done {
+                    about,
+                    ..made(called("heapsnapshot"), "application/json", bytes)
+                }
             }
             Kept::Download(number) => return self.downloaded(*number, name).await,
             Kept::Response(number) => {
@@ -720,6 +979,41 @@ impl Browser {
     }
 }
 
+/// Who the browser says it is, as `version` tells of it: a telephone's where it is shown as on one,
+/// since a server may choose what it sends by that, and always a program's.
+fn who_asks(version: &Value, mobile: bool, locale: &str) -> Value {
+    let agent = version["userAgent"].as_str().unwrap_or_default();
+    let mut asks = json!({ "userAgent": agent, "acceptLanguage": locale });
+    let whole = agent
+        .split("Chrome/")
+        .nth(1)
+        .and_then(|rest| rest.split([' ', '/']).next())
+        .unwrap_or_default();
+    let major = whole.split('.').next().unwrap_or_default();
+    if !mobile || major.is_empty() {
+        return asks;
+    }
+    asks["userAgent"] = format!(
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) \
+         HeadlessChrome/{major}.0.0.0 Mobile Safari/537.36"
+    )
+    .into();
+    asks["platform"] = "Linux armv81".into();
+    asks["userAgentMetadata"] = json!({
+        "brands": [
+            { "brand": "HeadlessChrome", "version": major },
+            { "brand": "Chromium", "version": major },
+        ],
+        "fullVersion": whole,
+        "platform": "Android",
+        "platformVersion": "10.0.0",
+        "architecture": "",
+        "model": "K",
+        "mobile": true,
+    });
+    asks
+}
+
 /// A file's name made of the last part of an address or a path, one no folder is in.
 fn last_of(address: &str) -> String {
     let path = address.split(['?', '#']).next().unwrap_or_default();
@@ -756,6 +1050,26 @@ fn named_after(address: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A server that chooses by who asks sends a telephone's page to what is shown as one, and is
+    // told all the same that a program asks.
+    #[test]
+    fn a_telephone_says_that_it_is_one_and_that_a_program_works_it() {
+        let version = json!({ "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
+                                            (KHTML, like Gecko) HeadlessChrome/159.0.8154.112 \
+                                            Safari/537.36" });
+        let desk = who_asks(&version, false, "de-DE");
+        assert_eq!(desk["userAgent"], version["userAgent"]);
+        assert!(desk.get("userAgentMetadata").is_none());
+        let phone = who_asks(&version, true, "de-DE");
+        let says = phone["userAgent"].as_str().unwrap();
+        assert!(
+            says.contains("Android") && says.contains("HeadlessChrome/159.0.0.0 Mobile"),
+            "{says}"
+        );
+        assert_eq!(phone["userAgentMetadata"]["mobile"], true);
+        assert_eq!(phone["acceptLanguage"], "de-DE");
+    }
 
     #[test]
     fn a_file_is_named_after_what_it_is_of_and_is_in_no_folder() {

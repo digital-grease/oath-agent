@@ -473,6 +473,17 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":programs",
     },
     ClientCommand {
+        name: ":browser",
+        aliases: &[],
+        arguments: "",
+        help: "watch the browser your agent has, in your own; take it over by hand, for a \
+               captcha or a sign-in, and give it back; or stop it",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":browser",
+    },
+    ClientCommand {
         name: ":tell",
         aliases: &[],
         arguments: "[<program's task>] <words>",

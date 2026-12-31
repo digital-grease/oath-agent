@@ -6753,6 +6753,7 @@ impl<'a> TurnRunner<'a> {
                 .constraints()
                 .supported_modalities
                 .contains(&oath_core::inference::Modality::Image),
+            image_side: adapter.constraints().image_long_edge,
             on_host,
             files: adapter.files_taken(),
             room: None,
@@ -7751,6 +7752,14 @@ impl oath_execution::DispatchMark for Marker<'_, '_> {
 
 #[async_trait::async_trait]
 impl HostCallHandler for SdkCalls<'_, '_> {
+    fn waits_for_its_person(&mut self, begins: bool) {
+        match (&self.inside, begins) {
+            (Some(inside), true) => inside.person.begin(),
+            (Some(inside), false) => inside.person.end(),
+            (None, _) => {}
+        }
+    }
+
     async fn call(
         &mut self,
         service: &str,

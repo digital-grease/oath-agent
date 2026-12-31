@@ -132,6 +132,30 @@ pub fn on_own_network(address: IpAddr) -> bool {
             .any(|(network, prefix)| in_v6(Ipv6Addr::from(bits), *network, *prefix))
 }
 
+/// Whether `host` is one a person's own network has: by a private address, by a name of one word, or
+/// below one of the names kept for such networks. Told by the name alone, since looking one up would
+/// say it to whoever answers for names before its person was asked.
+#[must_use]
+pub fn is_named_on_own_network(host: &str) -> bool {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return on_own_network(address);
+    }
+    let host = host.trim_end_matches('.');
+    !host.contains('.')
+        || [
+            ".local",
+            ".lan",
+            ".home",
+            ".internal",
+            ".intranet",
+            ".private",
+            ".corp",
+            ".home.arpa",
+        ]
+        .iter()
+        .any(|kept| host.ends_with(kept))
+}
+
 /// Of the refused classes, those a fetch may still reach because the
 /// integration a person configured is itself in them: loopback, link-local
 /// and private alone, never a metadata endpoint's own class, multicast or

@@ -1,7 +1,7 @@
 //! Private-data taint's spread: which results taint a task, recorded with
 //! the result that carried the data.
 //!
-//! A task is tainted, once per task and kind, by `task.tainted` and its
+//! A task is tainted, once per task, kind and source, by `task.tainted` and its
 //! `TaskTaint` committed in the same transaction as the result that caused
 //! it, so a host that stops after the result is recorded finds the taint at its
 //! next start, and one that stops before has recorded neither:
@@ -10,7 +10,8 @@
 //!   prompt its person invoked, of an integration whose configuration says
 //!   `data = "private"`; and a remote agent's task, whose local task is
 //!   tainted when it is delegated to a private remote agent, since all it
-//!   will ever return is that agent's;
+//!   will ever return is that agent's; and a list of steps at a site its person
+//!   is signed in to for their agents;
 //! - **a tainted task's result, message or change set**, when another task
 //!   receives it: a parent joining a child's or a remote task's result, any
 //!   recipient reading a message its sender's task was tainted when sent
@@ -31,7 +32,7 @@
 use oath_core::event::{DomainEvent, NewEvent, NewEventBuilder, StreamRef, TaskTainted};
 use oath_core::extension::DataClass;
 use oath_core::ids::{ExtensionId, OperationId, TaskId};
-use oath_core::task::{TaintKind, TaskTaint};
+use oath_core::task::{TaintKind, TaintSource, TaskTaint};
 use oath_core::time::Timestamp;
 use oath_store::repository::taint as taint_repo;
 use oath_store::{Database, StateMutation};
@@ -39,12 +40,12 @@ use oath_store::{Database, StateMutation};
 use crate::error::RuntimeResult;
 
 /// A taint a result carries into a task, before it is recorded there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tainting {
     /// What it says.
     pub kind: TaintKind,
-    /// The private integration the data came from.
-    pub integration_id: ExtensionId,
+    /// Whose the data is.
+    pub source: TaintSource,
     /// The read it descends from; absent for a prompt a person invoked.
     pub operation_id: Option<OperationId>,
     /// The task it passes from, absent for the task's own read.
@@ -63,19 +64,31 @@ impl Tainting {
     ) -> Option<Self> {
         oath_core::extension::taints_on_read(data).then_some(Self {
             kind: TaintKind::PrivateData,
-            integration_id,
+            source: TaintSource::Integration(integration_id),
             operation_id,
             from_task_id: None,
         })
     }
 
+    /// The taint a read of a page at `site` carries, where its person is signed
+    /// in there for their agents, by `operation_id`.
+    #[must_use]
+    pub fn on_site(site: &str, operation_id: OperationId) -> Self {
+        Self {
+            kind: TaintKind::PrivateData,
+            source: TaintSource::Site(site.to_owned()),
+            operation_id: Some(operation_id),
+            from_task_id: None,
+        }
+    }
+
     /// `taint`, passed on from its task: its source and its read carried
     /// unchanged, naming the task it passes from.
     #[must_use]
-    pub const fn passed(taint: &TaskTaint) -> Self {
+    pub fn passed(taint: &TaskTaint) -> Self {
         Self {
             kind: taint.kind,
-            integration_id: taint.integration_id,
+            source: taint.source.clone(),
             operation_id: taint.operation_id,
             from_task_id: Some(taint.task_id),
         }
@@ -96,8 +109,8 @@ pub fn passed_from(db: &Database, from: TaskId) -> RuntimeResult<Vec<Tainting>> 
 }
 
 /// The taints `candidates` would newly record on `task_id` at `now`: the
-/// first of each kind the task does not already hold, once per task and
-/// kind, and never one passing from the task itself.
+/// first of each kind and source the task does not already hold, once per task,
+/// kind and source, and never one passing from the task itself.
 ///
 /// Read before the commit it joins: a task's results are committed one at
 /// a time, by its own turn or at its own creation, so nothing records a
@@ -116,15 +129,17 @@ pub fn new_taints(
     let mut out: Vec<TaskTaint> = Vec::new();
     for candidate in candidates {
         if candidate.from_task_id == Some(task_id)
-            || held.iter().any(|taint| taint.kind == candidate.kind)
-            || out.iter().any(|taint| taint.kind == candidate.kind)
+            || held
+                .iter()
+                .chain(&out)
+                .any(|taint| taint.kind == candidate.kind && taint.source == candidate.source)
         {
             continue;
         }
         out.push(TaskTaint {
             task_id,
             kind: candidate.kind,
-            integration_id: candidate.integration_id,
+            source: candidate.source.clone(),
             operation_id: candidate.operation_id,
             from_task_id: candidate.from_task_id,
             tainted_at: now,

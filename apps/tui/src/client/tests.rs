@@ -756,10 +756,26 @@ fn a_streamed_answer_is_one_block_until_its_message_arrives() {
     assert_eq!(streaming.len(), 1);
     assert_eq!(streaming[0].text, "the build is fixed");
     assert!(screen(&state).contains(&" the build is fixed".to_owned()));
+    // Its call completes before its message is recorded: it is neither off the
+    // screen nor out of what is printed on leaving in between.
+    said(
+        &mut state,
+        PublicEvent::InferenceInvocationCompleted,
+        serde_json::json!({ "invocation_id": "invocation_1", "finish_reason": "STOP" }),
+    );
+    assert!(screen(&state).contains(&" the build is fixed".to_owned()));
+    assert!(super::exit_lines(&state, 80, true).contains(&"the build is fixed".to_owned()));
     said(
         &mut state,
         PublicEvent::AssistantMessageCompleted,
         serde_json::json!({ "content": { "text": "the build is fixed" } }),
+    );
+    assert_eq!(
+        super::exit_lines(&state, 80, true)
+            .join("\n")
+            .matches("the build is fixed")
+            .count(),
+        1
     );
     assert!(state.messages.iter().all(|m| m.kind != Kind::Streaming));
     assert!(screen(&state).contains(&" the build is fixed".to_owned()));
@@ -793,7 +809,8 @@ fn a_streamed_answer_is_one_block_until_its_message_arrives() {
     );
     assert_eq!(screen(&state)[..18], shown[..18]);
     assert_eq!(state.messages[state.selected.unwrap()].text, selected);
-    // A call that ends with no message takes its stream with it.
+    // A call that ends with no message leaves its stream until the next thing
+    // is shown.
     said(
         &mut state,
         PublicEvent::AgentOutputDelta,
@@ -804,7 +821,13 @@ fn a_streamed_answer_is_one_block_until_its_message_arrives() {
         PublicEvent::InferenceInvocationCompleted,
         serde_json::json!({ "invocation_id": "invocation_2" }),
     );
-    assert!(state.messages.iter().all(|m| m.kind != Kind::Streaming));
+    let streaming = |state: &super::state::ClientState| {
+        let of = |m: &&super::state::Message| m.kind == Kind::Streaming;
+        state.messages.iter().filter(of).count()
+    };
+    assert_eq!(streaming(&state), 1, "the one before it gone");
+    note(&mut state, "what came next");
+    assert_eq!(streaming(&state), 0);
 }
 
 /// What `state` shows, each message as its kind and its text as drawn.
@@ -866,6 +889,12 @@ fn an_answer_gone_on_with_streams_on_in_the_same_block() {
     ended(
         &mut state,
         serde_json::json!({ "invocation_id": "c", "finish_reason": "STOP" }),
+    );
+    assert_eq!(streaming(&state), ["one two"], "until its message is there");
+    said(
+        &mut state,
+        PublicEvent::AssistantMessageCompleted,
+        serde_json::json!({ "content": { "text": "one two" } }),
     );
     assert!(streaming(&state).is_empty());
 }

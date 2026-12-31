@@ -70,7 +70,7 @@ impl Rect {
         })
     }
 
-    fn and(self, other: Self) -> Self {
+    pub(crate) fn and(self, other: Self) -> Self {
         Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -116,7 +116,7 @@ pub struct Drawn {
 }
 
 /// Where everything of one session's documents is drawn, by the browser's number for it.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Layout {
     drawn: HashMap<i64, Drawn>,
     clickable: HashSet<i64>,
@@ -248,6 +248,9 @@ impl Layout {
             .collect();
         let count = nodes["nodeName"].as_array().map_or(0, Vec::len);
         let mut within: Vec<Within> = Vec::with_capacity(count);
+        // What a page's own element, or its body where that says nothing, does with what is too
+        // much for it is the window's to do, and cuts nothing by where they are.
+        let mut the_windows = true;
         let mut inner = Vec::new();
         for node in 0..count {
             // A parent comes before those in it.
@@ -333,7 +336,16 @@ impl Layout {
                     _ => None,
                 };
                 let mut flow = cut;
-                if !is_text {
+                let named = string(number(&nodes["nodeName"], node));
+                let is_the_windows = match named {
+                    "HTML" => true,
+                    "BODY" => the_windows,
+                    _ => false,
+                };
+                if named == "HTML" {
+                    the_windows = style(2) == "visible" && style(3) == "visible";
+                }
+                if !(is_text || is_the_windows) {
                     // Each way is cut by itself.
                     for (overflow, rect) in [
                         (
@@ -430,6 +442,49 @@ impl Layout {
     }
 }
 
+/// Whether a password, or a payment card's number, is filled in anywhere in `snapshot`, as
+/// `DOMSnapshot.captureSnapshot` answers.
+#[must_use]
+pub fn is_guarded(snapshot: &Value) -> bool {
+    let strings = &snapshot["strings"];
+    let word = |at: &Value| {
+        at.as_u64()
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| strings.get(at))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let documents = snapshot["documents"].as_array();
+    documents.into_iter().flatten().any(|document| {
+        let nodes = &document["nodes"];
+        let filled = &nodes["inputValue"];
+        let filled = (filled["index"].as_array().into_iter().flatten())
+            .zip(filled["value"].as_array().into_iter().flatten());
+        filled
+            .filter(|(_, says)| !word(says).is_empty())
+            .any(|(node, _)| {
+                let node = node.as_u64().and_then(|node| usize::try_from(node).ok());
+                let attributes = node.and_then(|node| nodes["attributes"][node].as_array());
+                attributes
+                    .into_iter()
+                    .flat_map(|all| all.chunks(2))
+                    .any(|pair| {
+                        let says = pair
+                            .get(1)
+                            .map_or("", |says| word(says))
+                            .to_ascii_lowercase();
+                        match word(&pair[0]) {
+                            "type" => says == "password",
+                            "autocomplete" => ["cc-number", "cc-csc", "cc-exp", "password"]
+                                .iter()
+                                .any(|kind| says.contains(kind)),
+                            _ => false,
+                        }
+                    })
+            })
+    })
+}
+
 fn scrolled(document: &Value) -> (f64, f64) {
     let by = |name: &str| document[name].as_f64().unwrap_or(0.0);
     (by("scrollOffsetX"), by("scrollOffsetY"))
@@ -518,6 +573,8 @@ pub struct Thing {
     pub(crate) said: bool,
     /// The texts its name is said in place of, by their numbers.
     pub(crate) says: Vec<i64>,
+    /// Whether what it is in is called by its words, and so has said them.
+    pub(crate) repeated: bool,
     /// What it holds, for a field.
     pub value: Option<String>,
     /// How it stands: `disabled`, `checked`, `level 2`.
@@ -533,10 +590,15 @@ pub struct Thing {
 }
 
 impl Thing {
-    /// Whether its name is said in place of the words in it.
+    /// What it says itself, that nothing it is in has said.
     #[must_use]
-    pub const fn is_said(&self) -> bool {
-        self.said
+    pub fn says_itself(&self) -> Option<&str> {
+        ((self.role == "text" || self.said) && !self.repeated).then_some(self.name.as_str())
+    }
+
+    fn was_said_above(&mut self) {
+        self.repeated = true;
+        self.inside.iter_mut().for_each(Self::was_said_above);
     }
 
     /// Whether anything of it is in view.
@@ -557,9 +619,7 @@ impl Thing {
 
     /// The words a person reads in it, in their order.
     pub fn words(&self, into: &mut Vec<String>) {
-        if self.role == "text" || self.said {
-            into.push(self.name.clone());
-        }
+        into.extend(self.says_itself().map(str::to_owned));
         for thing in &self.inside {
             thing.words(into);
         }
@@ -639,6 +699,8 @@ pub fn put_in_the_untold(things: &mut Vec<Thing>, session: &str, frame: &str, la
     for thing in &*things {
         numbers(thing, &mut told, &mut elements);
     }
+    // By the nearest thing each is in that is told of.
+    let mut untold: HashMap<Option<i64>, Vec<Thing>> = HashMap::new();
     for (element, says) in &layout.texts {
         if told.contains(element) {
             continue;
@@ -646,7 +708,13 @@ pub fn put_in_the_untold(things: &mut Vec<Thing>, session: &str, frame: &str, la
         let Some(drawn) = layout.of(*element) else {
             continue;
         };
-        let text = Thing {
+        let mut within = layout.within(*element);
+        while let Some(parent) = within
+            && !elements.contains(&parent)
+        {
+            within = layout.within(parent);
+        }
+        untold.entry(within).or_default().push(Thing {
             session: session.to_owned(),
             frame: frame.to_owned(),
             element: Some(*element),
@@ -655,45 +723,67 @@ pub fn put_in_the_untold(things: &mut Vec<Thing>, session: &str, frame: &str, la
             label: false,
             said: false,
             says: Vec::new(),
+            repeated: false,
             value: None,
             states: Vec::new(),
             address: None,
             drawn: Some(drawn),
             acts: false,
             inside: Vec::new(),
-        };
-        // In the nearest thing it is in that is told of.
-        let mut within = layout.within(*element);
-        while let Some(parent) = within
-            && !elements.contains(&parent)
-        {
-            within = layout.within(parent);
-        }
-        // A thing called by it already says it.
-        let comes = layout.comes(*element);
-        let among = match within {
-            Some(parent) => match inside_of(things, parent) {
-                Some(thing)
-                    if squeezed(&thing.name) == squeezed(says) && !thing.name.is_empty() =>
-                {
-                    thing.said = true;
-                    continue;
-                }
-                Some(thing) => &mut thing.inside,
-                None => continue,
-            },
-            None => &mut *things,
-        };
-        let at = among
-            .iter()
-            .position(|thing| {
-                thing
-                    .element
-                    .is_some_and(|element| layout.comes(element) > comes)
-            })
-            .unwrap_or(among.len());
-        among.insert(at, text);
+        });
     }
+    let of_none = untold.remove(&None);
+    if !untold.is_empty() {
+        for thing in &mut *things {
+            put_in_each(thing, &mut untold, layout);
+        }
+    }
+    if let Some(of_none) = of_none {
+        in_their_places(things, of_none, layout);
+    }
+}
+
+fn put_in_each(thing: &mut Thing, untold: &mut HashMap<Option<i64>, Vec<Thing>>, layout: &Layout) {
+    for inner in &mut thing.inside {
+        put_in_each(inner, untold, layout);
+    }
+    if thing.role == "text" || thing.element.is_none() {
+        return;
+    }
+    let Some(mut texts) = untold.remove(&thing.element) else {
+        return;
+    };
+    // A thing called by one already says it.
+    texts.retain(|text| {
+        let is_its_name = !thing.name.is_empty() && squeezed(&thing.name) == squeezed(&text.name);
+        thing.said |= is_its_name;
+        !is_its_name
+    });
+    in_their_places(&mut thing.inside, texts, layout);
+}
+
+/// Put `texts` among `things`, each where it comes on the page.
+fn in_their_places(things: &mut Vec<Thing>, texts: Vec<Thing>, layout: &Layout) {
+    if texts.is_empty() {
+        return;
+    }
+    let mut last = 0;
+    let mut keyed: Vec<(usize, Thing)> = std::mem::take(things)
+        .into_iter()
+        .map(|thing| {
+            // One whose place nobody knows stays after the one before it.
+            last = (thing.element.map(|element| layout.comes(element)))
+                .filter(|comes| *comes != usize::MAX)
+                .unwrap_or(last);
+            (last, thing)
+        })
+        .collect();
+    keyed.extend(texts.into_iter().map(|text| {
+        let comes = text.element.map_or(usize::MAX, |at| layout.comes(at));
+        (comes, text)
+    }));
+    keyed.sort_by_key(|(comes, _)| *comes);
+    things.extend(keyed.into_iter().map(|(_, thing)| thing));
 }
 
 fn numbers(thing: &Thing, texts: &mut HashSet<i64>, elements: &mut HashSet<i64>) {
@@ -708,18 +798,6 @@ fn numbers(thing: &Thing, texts: &mut HashSet<i64>, elements: &mut HashSet<i64>)
     for thing in &thing.inside {
         numbers(thing, texts, elements);
     }
-}
-
-fn inside_of(things: &mut [Thing], element: i64) -> Option<&mut Thing> {
-    for thing in things {
-        if thing.element == Some(element) && thing.role != "text" {
-            return Some(thing);
-        }
-        if let Some(found) = inside_of(&mut thing.inside, element) {
-            return Some(found);
-        }
-    }
-    None
 }
 
 /// Put `inside` in the thing among `things` whose element in `session` is the frame `owner`;
@@ -752,18 +830,31 @@ pub fn mark_labels(things: &mut [Thing], prompted: &impl Fn(&str, i64, &str) -> 
         thing.words(&mut words);
     }
     let words = squeezed(&words.join(" "));
-    mark(things, &words, prompted);
+    mark(things, &words, &mut HashMap::new(), prompted);
 }
 
-fn mark(things: &mut [Thing], words: &str, prompted: &impl Fn(&str, i64, &str) -> bool) {
+fn mark(
+    things: &mut [Thing],
+    words: &str,
+    known: &mut HashMap<String, bool>,
+    prompted: &impl Fn(&str, i64, &str) -> bool,
+) {
     for thing in things {
         if thing.role != "text" && !thing.name.is_empty() {
             let prompted = thing
                 .element
                 .is_some_and(|element| prompted(&thing.session, element, &thing.name));
-            thing.label = !prompted && !words.contains(&squeezed(&thing.name));
+            // One called by the first of its own words is called by what is seen.
+            let name = squeezed(thing.name.trim_end_matches('…'));
+            // One that is said in place of its own words is among them.
+            let is_there = thing.said
+                || thing.repeated
+                || *known
+                    .entry(name)
+                    .or_insert_with_key(|name| words.contains(name.as_str()));
+            thing.label = !prompted && !is_there;
         }
-        mark(&mut thing.inside, words, prompted);
+        mark(&mut thing.inside, words, known, prompted);
     }
 }
 
@@ -810,6 +901,7 @@ impl Reading<'_> {
                 label: false,
                 said: false,
                 says: Vec::new(),
+                repeated: false,
                 value: None,
                 states: Vec::new(),
                 address: None,
@@ -864,6 +956,7 @@ impl Reading<'_> {
                 says.extend(thing.element.filter(|_| is_text));
                 !is_text
             });
+            inside.iter_mut().for_each(Thing::was_said_above);
         }
         let states = states(&property);
         let value = word(&node["value"]).filter(|value| *value != name);
@@ -875,6 +968,7 @@ impl Reading<'_> {
             label: false,
             said,
             says,
+            repeated: false,
             name,
             value,
             states,
@@ -923,15 +1017,77 @@ fn states<'a>(property: &impl Fn(&str) -> Option<&'a Value>) -> Vec<String> {
     states
 }
 
+/// What a page is full of that nobody sees and that says nothing: where a line may break, which way
+/// it reads, whether a sign is drawn in colour, and the pictures of a font of icons.
+const fn says_nothing(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD | 0x180E | 0x200B | 0x200E | 0x200F | 0x2060 | 0xFEFF
+            | 0xFE00..=0xFE0F
+            | 0xE000..=0xF8FF
+            | 0xF_0000..=0x10_FFFF
+    )
+}
+
+/// `address` as a person's browser shows it: the letters of other scripts, and not the numbers
+/// they are sent as. What nobody would see is left a number, and so is what is no letter of any.
+#[must_use]
+pub fn readable(address: &str) -> String {
+    let sent_as = |at: usize| {
+        let digits = address.get(at..at + 3)?.strip_prefix('%')?;
+        u8::from_str_radix(digits, 16)
+            .ok()
+            .filter(|byte| !byte.is_ascii())
+    };
+    let shown = |c: char| {
+        !(oath_core::text::is_revealed(c)
+            || says_nothing(c)
+            || c.is_whitespace()
+            || matches!(c, '\u{200C}' | '\u{200D}'))
+    };
+    let mut out = String::with_capacity(address.len());
+    let mut at = 0;
+    while let Some(next) = address[at..].chars().next() {
+        let mut bytes = Vec::new();
+        while let Some(byte) = sent_as(at + bytes.len() * 3) {
+            bytes.push(byte);
+        }
+        if bytes.is_empty() {
+            out.push(next);
+            at += next.len_utf8();
+            continue;
+        }
+        let end = at + bytes.len() * 3;
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => {
+                for c in text.chars() {
+                    if shown(c) {
+                        out.push(c);
+                    } else {
+                        for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                            out.push_str(&format!("%{byte:02X}"));
+                        }
+                    }
+                }
+            }
+            Err(_) => out.push_str(&address[at..end]),
+        }
+        at = end;
+    }
+    out
+}
+
 /// `text` on one line, each run of spaces one, and nothing in it that a person could not see or
 /// that would reorder what they do.
 #[must_use]
 pub fn tidy(text: &str) -> String {
+    let text: String = text.chars().filter(|&c| !says_nothing(c)).collect();
     let words: Vec<&str> = text.split_whitespace().collect();
     oath_core::text::reveal(&words.join(" ")).to_string()
 }
 
-fn squeezed(text: &str) -> String {
+/// `text` with no white space and in small letters, for comparing.
+pub(crate) fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<String>().to_lowercase()
 }
 
@@ -941,5 +1097,44 @@ pub fn cut(text: &str, most: usize) -> String {
     match text.char_indices().nth(most) {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An address is read in its own letters, and what a person could not see or could take for
+    // something else in one stays the number it is sent as.
+    #[test]
+    fn an_address_reads_in_its_own_letters_and_hides_nothing() {
+        let sent = "https://hi.example/wiki/%E0%A4%96%E0%A5%8B%E0%A4%9C?q=a%20b%2Fc&n=1%";
+        assert_eq!(
+            readable(sent),
+            "https://hi.example/wiki/खोज?q=a%20b%2Fc&n=1%"
+        );
+        for kept in [
+            "https://a.example/%E2%80%AEgpj.exe",
+            "https://a.example/%E2%80%8B",
+            "https://a.example/%C2%A0x",
+            "https://a.example/%93%FA%96%7B",
+            "https://a.example/%C3",
+            "https://a.example/é%C",
+        ] {
+            assert_eq!(readable(kept), kept);
+        }
+        assert_eq!(readable("/%E0%A4%95%E2%80%AE%E0%A4%96"), "/क%E2%80%AEख");
+    }
+
+    // What nobody sees and says nothing goes; what would reorder or hide is shown for what it is.
+    #[test]
+    fn a_line_of_a_page_keeps_its_letters_and_shows_what_would_mislead() {
+        assert_eq!(
+            tidy(" Donau\u{AD}stadt \n ♥\u{FE0F} \u{F658} "),
+            "Donaustadt ♥"
+        );
+        assert_eq!(tidy("\u{F658}"), "");
+        assert_eq!(tidy("a\u{202E}b"), "a\\u{202E}b");
+        assert_eq!(tidy("می\u{200C}خواهم"), "می\u{200C}خواهم");
     }
 }

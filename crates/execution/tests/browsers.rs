@@ -7,10 +7,14 @@
 
 use std::time::Duration;
 
+use oath_browser::keeps::Keeps;
+use oath_browser::keys::Held;
 use oath_browser::reading::Meaning;
-use oath_browser::state::{NoFile, Project};
+use oath_browser::state::{NoFile, Project, Whose};
 use oath_browser::wire::{Event, Wire};
-use oath_browser::work::{Done, FileMade, Stopped};
+use oath_browser::work::{
+    Button, ByHand, Change, Done, Felt, FileMade, Kind, Pointer, Said, Seen, Stopped,
+};
 use oath_core::sandbox::BrowserPages;
 use oath_execution::browser::Browser;
 use oath_execution::browser::files::Files;
@@ -25,10 +29,18 @@ use serde_json::{Value, json};
 
 use crate::egress_gateway::{Lab, SERVED};
 
-/// The browser here, if there is one.
+mod apart;
+mod leaves;
+mod reviewed;
+
+/// The browser here, if there is one: the one `OATH_TEST_BROWSER` says where it is, or the first
+/// found.
 #[allow(clippy::print_stderr)]
 fn browser() -> Option<Browser> {
-    match Browser::find(None) {
+    let named = std::env::var_os("OATH_TEST_BROWSER")
+        .map(std::path::PathBuf::from)
+        .filter(|at| at.is_absolute());
+    match Browser::find(named.as_deref()) {
         Ok(browser) => Some(browser),
         Err(why) => {
             assert!(
@@ -107,6 +119,28 @@ impl Project for Pages {
     }
 }
 
+/// What a change holds, each field with what it says where that is told.
+fn held(change: &Change) -> Vec<String> {
+    let of = |field: &oath_browser::sent::Field| match &field.says {
+        Some(says) => format!("{}={says}", field.name),
+        None => field.name.clone(),
+    };
+    change.fields.iter().map(of).collect()
+}
+
+/// `bytes`, which are a `kind`, as a server reads one.
+fn pem(kind: &str, bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let lines: Vec<&str> = (bytes.as_bytes().chunks(64))
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN {kind}-----\n{}\n-----END {kind}-----\n",
+        lines.join("\n")
+    )
+}
+
 /// The pages the tests work, each at its name.
 const PAGES: &str = include_str!("fixtures/browser_pages.py");
 
@@ -125,9 +159,18 @@ impl Worked {
         for step in oath_browser::step::read(steps).unwrap() {
             let mut came = self.browser.step(&step).await;
             // Nobody is asked anything here: where a page may not go it does not.
-            while let Err(Stopped::Leads(to)) = &came {
-                let no = Err(format!("nobody said yes to {}", to.host));
-                came = self.browser.go_on(no).await;
+            loop {
+                came = match &came {
+                    Err(Stopped::Leads(to)) => {
+                        let no = Err(format!("nobody said yes to {}", to.host));
+                        self.browser.go_on(to, no).await
+                    }
+                    Err(Stopped::Reaches(hosts)) => {
+                        let no = Err(format!("nobody said yes to {}", hosts.join(", ")));
+                        self.browser.reach(no).await
+                    }
+                    _ => break,
+                };
             }
             told.push(came);
         }
@@ -163,6 +206,84 @@ impl Worked {
         }
     }
 
+    /// Do each until a page would send something by itself, and give that. How long a step takes is
+    /// the machine's, so it may come in any of them.
+    async fn sends_by_itself(&self, steps: &[Value]) -> Vec<Change> {
+        for step in steps {
+            match self.steps(std::slice::from_ref(step)).await.remove(0) {
+                Ok(_) => {}
+                Err(Stopped::Sends(changes)) => return changes,
+                other => panic!("{step}: {other:?}"),
+            }
+        }
+        panic!("it sends something");
+    }
+
+    /// Press what `name` finds, and give what its page would send of it.
+    async fn would_send(&self, name: &str) -> Vec<Change> {
+        let reference = self.found(name).await;
+        let step = json!({ "do": "left_click", "ref": reference });
+        match self.steps(std::slice::from_ref(&step)).await.remove(0) {
+            Err(Stopped::Sends(changes)) => changes,
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    /// Do one thing by a person's hand, and give what came of it.
+    async fn hand(&self, what: ByHand) -> Felt {
+        self.browser
+            .by_hand(&what)
+            .await
+            .unwrap_or_else(|why| panic!("{what:?}: {why:?}"))
+    }
+
+    /// Press what is at `at` by hand.
+    async fn pressed(&self, at: (f64, f64)) -> Felt {
+        let pointer = |does| ByHand::Pointer {
+            does,
+            at,
+            presses: 1,
+            held: Held::default(),
+        };
+        self.hand(pointer(Pointer::Down(Button::Left))).await;
+        self.hand(pointer(Pointer::Up(Button::Left))).await
+    }
+
+    /// Look until `shows` is so of what is seen.
+    async fn seen(&self, after: u64, shows: impl Fn(&Seen) -> bool) -> Seen {
+        let mut last = None;
+        for _ in 0..50 {
+            let seen = self
+                .browser
+                .look(after, Duration::from_millis(200))
+                .await
+                .unwrap();
+            if shows(&seen) {
+                return seen;
+            }
+            last = Some(Seen {
+                picture: seen.picture.map(|_| "one".to_owned()),
+                ..seen
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("it was not seen: {last:?}");
+    }
+
+    /// What was sent to the server its pages are at, that is no reading.
+    async fn sent(&self) -> String {
+        self.told(json!({ "do": "navigate", "url": "localhost:8130/seen" }))
+            .await;
+        let told = self.told(json!({ "do": "get_page_text" })).await;
+        let (_, sent) = told
+            .split_once("sent: ")
+            .unwrap_or_else(|| panic!("{told}"));
+        // What a page sends at one time comes in any order.
+        let mut sent: Vec<&str> = sent.split_whitespace().collect();
+        sent.sort_unstable();
+        sent.join(" ")
+    }
+
     /// The reference of what `find` finds first for `query`.
     async fn found(&self, query: &str) -> String {
         let told = self.told(json!({ "do": "find", "query": query })).await;
@@ -180,15 +301,44 @@ fn on_its_own_pages<F>(work: impl FnOnce(Worked) -> F)
 where
     F: std::future::Future<Output = ()>,
 {
+    on_pages_of(Whose::Own, work);
+}
+
+/// The same, the pages being taken for `whose` they are said to be.
+fn on_pages_of<F>(whose: Whose, work: impl FnOnce(Worked) -> F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    on_pages_in(&Lab::new(), whose, |page, _| work(page));
+}
+
+/// The same as its own, with `pages` on the web and on a machine of its person's, `work` being given
+/// the gateway that lets it reach them.
+fn on_its_own_and<F>(
+    pages: apart::Web,
+    work: impl FnOnce(Worked, oath_execution::egress::Told) -> F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let (at, _asked) = apart::serves(pages);
+    on_pages_in(&Lab::of_the_web(apart::NAMES, at), Whose::Own, work);
+}
+
+fn on_pages_in<F>(
+    lab: &Lab,
+    whose: Whose,
+    work: impl FnOnce(Worked, oath_execution::egress::Told) -> F,
+) where
+    F: std::future::Future<Output = ()>,
+{
     let Some(browser) = browser() else { return };
-    let lab = Lab::new();
     let supervisor = lab.supervisor(true);
     let process = lab.process(false);
     block_on(async {
-        let shared = shared_in(&lab).await;
-        let files = std::sync::Arc::new(folder(&lab));
+        let shared = shared_in(lab).await;
+        let files = std::sync::Arc::new(folder(lab));
         let running = start_channel(
-            &lab,
+            lab,
             &supervisor,
             &browser,
             BrowserPages::Own,
@@ -197,7 +347,15 @@ where
             &files,
         )
         .await;
-        let request = served(PAGES);
+        let its_own = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        let pem = pem("CERTIFICATE", its_own.cert.der())
+            + &pem("PRIVATE KEY", &its_own.signing_key.serialize_der());
+        let script = PAGES.replace("THE CERTIFICATE", &pem);
+        std::fs::write(lab.workspace().join("served.py"), script).unwrap();
+        let mut request = served("");
+        request.argv = ["/usr/bin/python3", "served.py"]
+            .map(str::to_owned)
+            .to_vec();
         let process = process.sharing(shared);
         let context = lab.context(lab.operation("exec"));
         let serving = async {
@@ -211,19 +369,19 @@ where
         };
         let working = async {
             let mut channel = running;
+            let gateway = channel.gateway.clone().unwrap();
             let (stdin, stdout) = pipes(&mut channel);
-            let sites = ["localhost", "127.0.0.1"].map(str::to_owned).to_vec();
             let browser = oath_browser::work::Browser::open(
                 stdout,
                 stdin,
-                "tab",
-                Some(sites),
+                Some(whose),
                 &oath_execution::browser::files::Files::downloads(),
                 Some(std::sync::Arc::new(Pages)),
             )
             .await
             .unwrap_or_else(|why| panic!("{why}\n{}", channel.control.stderr_tail(4_000)))
             .with_meaning(Some(std::sync::Arc::new(Throwing)));
+            browser.allow("localhost");
             // The server may still be starting.
             let open = json!({ "do": "navigate", "url": "localhost:8130/form" });
             let worked = Worked {
@@ -237,7 +395,7 @@ where
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            work(worked).await;
+            work(worked, gateway).await;
         };
         tokio::select! {
             ended = serving => panic!("{ended:?}"),
@@ -651,13 +809,61 @@ fn what_stands_in_the_way_of_a_step_is_said() {
         // By itself, with no step to lead there, it is stopped and told of.
         page.told(json!({ "do": "navigate", "url": "localhost:8130/leaves" }))
             .await;
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
         let news = page.browser.news();
         assert!(
             news.iter()
-                .any(|news| news.contains("wanted to go to https://away.example/")),
+                .any(|news| news
+                    .contains("wanted to go to https://away.example/, where it was not let")),
             "{news:?}"
         );
+    });
+}
+
+// A page is read in the letters it is written in, each of its words once, with neither the signs
+// nobody sees nor the pictures of a font of icons, and what it says or asks for again and again is
+// said once with how often.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_in_any_script_is_read_as_a_person_reads_it() {
+    on_its_own_pages(|page| async move {
+        let told = page
+            .told(json!({ "do": "navigate", "url": "localhost:8130/written" }))
+            .await;
+        assert!(told.contains("\"हिन्दी में खोजें\""), "{told}");
+        let told = page
+            .told(json!({ "do": "read_page", "filter": "all" }))
+            .await;
+        for there in [
+            "link \"ค้นหาที่นี่\" [ref_",
+            "button \"हिन्दी में खोजें\" [ref_",
+            "Made with ♥ in Donaustadt",
+            "\n  clickable \"This card is pressed",
+        ] {
+            assert!(told.contains(there), "{there}: {told}");
+        }
+        assert!(told.contains(" to /form?ที่\n"), "{told}");
+        assert!(told.contains("button [ref_"), "an icon is no name: {told}");
+        assert!(
+            !told.contains("a name not shown") && !told.contains("\\u{"),
+            "{told}"
+        );
+
+        let told = page.told(json!({ "do": "get_page_text" })).await;
+        for once in ["ค้นหาที่นี่", "WebKit", "W3C", "INRIA", "This card"] {
+            assert_eq!(told.matches(once).count(), 1, "{once}: {told}");
+        }
+        page.told(json!({ "do": "expect", "text": "Made with ♥\u{fe0f} in Donau\u{ad}stadt" }))
+            .await;
+        let found = page.told(json!({ "do": "find", "query": "ค้นหา" })).await;
+        assert!(found.contains("ค้นหาที่นี่"), "{found}");
+
+        let told = page.told(json!({ "do": "read_console" })).await;
+        assert_eq!(told.matches("log: again").count(), 1, "{told}");
+        assert!(told.contains(" (40 times, the last "), "{told}");
+        let told = page.told(json!({ "do": "read_network" })).await;
+        assert_eq!(told.matches("missing.json").count(), 1, "{told}");
+        assert!(told.contains(" (40 times, the last "), "{told}");
     });
 }
 
@@ -695,7 +901,14 @@ fn what_went_wrong_on_a_page_is_told_and_checked() {
         let body = page
             .told(json!({ "do": "read_network", "body": number }))
             .await;
-        assert_eq!(body.trim(), "{\"a\": 1}");
+        assert!(
+            body.starts_with("GET http://localhost:8130/data.json\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("\n\n200\n") && body.trim().ends_with("\n\n{\"a\": 1}"),
+            "{body}"
+        );
         let held = page
             .steps(&[
                 json!({ "do": "expect", "no_errors": true, "within": 0 }),
@@ -899,6 +1112,9 @@ fn files_go_to_a_page_and_come_from_one() {
             .await;
         worked.told(expect("dropped one.txt=1")).await;
 
+        if !browser().is_some_and(|browser| browser.gives_files()) {
+            return;
+        }
         let numbers = worked.found("Numbers").await;
         worked
             .told(json!({ "do": "left_click", "ref": numbers }))
@@ -1074,5 +1290,402 @@ fn an_extension_of_the_project_is_loaded_and_works() {
             .refused(json!({ "do": "load_extension", "path": "/run/oath/files/none" }))
             .await;
         assert!(broken.contains("does not load it"), "{broken}");
+    });
+}
+
+// Where its person is signed in nothing a page would send goes unasked: a form, several at one
+// time, one to another site, what it reports as it is left, and what it sends later by itself.
+#[test]
+fn where_its_person_is_signed_in_each_change_is_put_to_somebody_first() {
+    on_its_own_pages(|worked| async move {
+        let nothing = Keeps::default();
+        (worked.browser.sign_in("localhost", &[], &nothing).await).unwrap();
+        assert_eq!(worked.browser.signed_in().as_deref(), Some("localhost"));
+        let signed = json!({ "do": "navigate", "url": "localhost:8130/signed" });
+        worked.told(signed.clone()).await;
+
+        // A form is told by what it holds and never by what that is.
+        let form = worked.would_send("Publish").await;
+        assert_eq!(form.len(), 1, "{form:?}");
+        assert_eq!(form[0].kind, Kind::Request("POST".into()));
+        assert_eq!(form[0].address, "http://localhost:8130/post");
+        assert_eq!(held(&form[0]), ["title=", "token"]);
+        assert!(!form[0].guarded && form[0].bytes.is_some_and(|bytes| bytes > 0));
+        let no = worked.browser.send_on(Said::No("not now".into())).await;
+        assert!(
+            matches!(&no, Err(Stopped::Said(why)) if why.contains("not sent: not now")),
+            "{no:?}"
+        );
+        assert_eq!(worked.sent().await, "nothing");
+
+        // What one press sends is asked about together, and goes as one.
+        worked.told(signed.clone()).await;
+        let many = worked.would_send("Many").await;
+        let to: Vec<&str> = many.iter().map(|one| one.address.as_str()).collect();
+        assert_eq!(
+            to,
+            ["a", "b", "c"].map(|at| format!("http://localhost:8130/{at}"))
+        );
+        assert_eq!(held(&many[0]), ["words=hush", "id=1"]);
+        let went = worked.browser.send_on(Said::These).await.unwrap();
+        assert!(went.told.contains(": sent; "), "{}", went.told);
+        let shown = worked.told(json!({ "do": "get_page_text" })).await;
+        assert!(shown.contains("came to 200 200 200"), "{shown}");
+
+        // A site's own service may have another name, so one is asked about wherever it goes.
+        let other = worked.would_send("Elsewhere").await;
+        assert_eq!(other[0].address, "http://127.0.0.1:8130/other");
+        let _ = worked.browser.send_on(Said::No("no".into())).await;
+
+        // What is answered to nobody is not sent, and nobody is asked.
+        let report = worked.found("Report").await;
+        worked
+            .told(json!({ "do": "left_click", "ref": report }))
+            .await;
+        // What the page sends by itself later waits for the next step, and is asked about with it.
+        let later = worked.found("Later").await;
+        worked
+            .told(json!({ "do": "left_click", "ref": later }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        let news = worked.browser.news().join("; ");
+        assert!(
+            news.contains("POST http://localhost:8130/later by itself; it waits"),
+            "{news}"
+        );
+        let wait = json!({ "do": "wait", "seconds": 0 });
+        match worked.steps(std::slice::from_ref(&wait)).await.remove(0) {
+            Err(Stopped::Sends(changes)) => {
+                assert_eq!(changes[0].address, "http://localhost:8130/later");
+            }
+            other => panic!("{other:?}"),
+        }
+        worked.browser.send_on(Said::These).await.unwrap();
+
+        // A check that waits on what is held is made again once that is answered, and passes only
+        // where it holds then.
+        for (said, holds) in [(Said::No("no".into()), false), (Said::These, true)] {
+            worked.told(signed.clone()).await;
+            let soon = worked.found("Soon").await;
+            worked
+                .told(json!({ "do": "left_click", "ref": soon }))
+                .await;
+            let check = json!({ "do": "expect", "text": "saved", "within": 10 });
+            let cut = worked.steps(std::slice::from_ref(&check)).await.remove(0);
+            assert!(matches!(cut, Err(Stopped::Sends(_))), "{cut:?}");
+            let done = worked.browser.send_on(said).await.unwrap();
+            assert_eq!(done.held, Some(holds), "{done:?}");
+        }
+
+        // One the page gives up before anybody answered is not said to be sent.
+        let gives_up = worked.would_send("Gives up").await;
+        assert_eq!(gives_up[0].address, "http://localhost:8130/given-up");
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let late = worked.browser.send_on(Said::These).await;
+        assert!(
+            matches!(&late, Err(Stopped::Said(why)) if why.contains("the page gave up waiting")),
+            "{late:?}"
+        );
+        assert_eq!(worked.sent().await, "/a /b /c /later /soon");
+
+        // Once every change was let, what the page sends by itself goes too.
+        worked.told(signed).await;
+        worked.would_send("Many").await;
+        worked.browser.send_on(Said::Every).await.unwrap();
+        let later = worked.found("Later").await;
+        worked
+            .told(json!({ "do": "left_click", "ref": later }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        assert_eq!(worked.sent().await.matches("/later").count(), 2);
+    });
+}
+
+// A line a page keeps open could send with nobody seeing what, so none is opened unasked, by any
+// of the ways a page has round what tells of one; and no script of its own runs in the background.
+#[test]
+fn where_its_person_is_signed_in_no_line_is_opened_unasked() {
+    on_its_own_pages(|worked| async move {
+        let nothing = Keeps::default();
+        (worked.browser.sign_in("localhost", &[], &nothing).await).unwrap();
+        let signed = json!({ "do": "navigate", "url": "localhost:8130/signed" });
+        worked.told(signed.clone()).await;
+        for way in [
+            "Line",
+            "Line again",
+            "Line of an empty frame",
+            "Line of a worker",
+            "Nested",
+        ] {
+            let line = worked.would_send(way).await;
+            assert_eq!(line[0].kind, Kind::Line, "{way}: {line:?}");
+            assert!(
+                line[0].address.starts_with("ws://localhost:8130/"),
+                "{line:?}"
+            );
+            let _ = worked.browser.send_on(Said::No("no".into())).await;
+        }
+        let background = worked.found("Background").await;
+        worked
+            .told(json!({ "do": "left_click", "ref": background }))
+            .await;
+        let shown = worked.told(json!({ "do": "get_page_text" })).await;
+        assert!(shown.contains("NotAllowedError"), "{shown}");
+        // Nor does it call another browser, by whatever machine it names.
+        let call = json!({ "do": "left_click", "element": "button \"Call\"" });
+        worked.told(call).await;
+        let shown = worked.told(json!({ "do": "get_page_text" })).await;
+        assert!(shown.contains("call: NotAllowedError"), "{shown}");
+        assert_eq!(worked.sent().await, "nothing");
+
+        // Let, the page has one from its next coming up on.
+        worked.told(signed).await;
+        worked.would_send("Line").await;
+        let may = worked.browser.send_on(Said::These).await.unwrap();
+        assert!(may.told.contains("`reload`"), "{}", may.told);
+        worked
+            .told(json!({ "do": "navigate", "url": "reload" }))
+            .await;
+        for way in ["Line", "Line of a worker"] {
+            let line = worked.found(way).await;
+            worked
+                .told(json!({ "do": "left_click", "ref": line }))
+                .await;
+            let open = json!({ "do": "expect", "text": "open" });
+            worked.told(open).await;
+        }
+        // One yes is for one host.
+        let other = worked.would_send("Another host").await;
+        assert_eq!(other[0].address, "ws://127.0.0.1:8130/other-line");
+        let _ = worked.browser.send_on(Said::No("no".into())).await;
+        assert_eq!(worked.sent().await, "/line /worker-line");
+    });
+}
+
+// A payment card's number is seen wherever on the page it is filled in, in a frame of another
+// site and beneath a component, and what would show or take the sign-in is refused.
+#[test]
+fn where_its_person_is_signed_in_a_card_is_seen_and_the_sign_in_is_not_shown() {
+    on_its_own_pages(|worked| async move {
+        let with = ["127.0.0.1".to_owned()];
+        let nothing = Keeps::default();
+        (worked.browser.sign_in("localhost", &with, &nothing).await).unwrap();
+        worked
+            .told(json!({ "do": "navigate", "url": "localhost:8130/pays" }))
+            .await;
+        let pay = worked.would_send("Pay").await;
+        assert!(!pay[0].guarded, "{pay:?}");
+        let _ = worked.browser.send_on(Said::Every).await;
+        let card = worked.found("Card").await;
+        worked
+            .told(json!({ "do": "form_input", "ref": card, "value": "4111 1111 1111 1111" }))
+            .await;
+        let pay = worked.would_send("Pay").await;
+        assert!(pay[0].guarded, "{pay:?}");
+        let _ = worked.browser.send_on(Said::No("no".into())).await;
+
+        // One typed and sent by the same step is seen as its page is left.
+        worked
+            .told(json!({ "do": "navigate", "url": "localhost:8130/enters" }))
+            .await;
+        let password = worked.found("Password").await;
+        worked
+            .told(json!({ "do": "left_click", "ref": password }))
+            .await;
+        let entered = json!({ "do": "type", "text": "hunter2\n" });
+        match worked.steps(&[entered]).await.remove(0) {
+            Err(Stopped::Sends(changes)) => assert!(changes[0].guarded, "{changes:?}"),
+            other => panic!("{other:?}"),
+        }
+        let _ = worked.browser.send_on(Said::No("no".into())).await;
+
+        for step in [
+            json!({ "do": "javascript_exec", "code": "document.cookie" }),
+            json!({ "do": "read_network", "body": 1 }),
+            json!({ "do": "record", "what": "trace" }),
+            json!({ "do": "save", "what": "heap" }),
+            json!({ "do": "save", "what": "page" }),
+            json!({ "do": "open_file", "path": "docs/index.html" }),
+        ] {
+            let why = worked.refused(step.clone()).await;
+            assert!(
+                why.contains("where your person is signed in"),
+                "{step}: {why}"
+            );
+        }
+        // It goes to that site alone, whoever says yes.
+        let away = worked
+            .refused(json!({ "do": "navigate", "url": "https://away.example/" }))
+            .await;
+        assert!(away.contains("goes to localhost alone"), "{away}");
+    });
+}
+
+// What a site keeps of somebody signed in there is read from one browser and put in another as it
+// was: its cookies, each for the hosts it was for, and what its pages stored, its site asked for
+// nothing by it.
+#[test]
+fn what_a_site_keeps_of_its_person_is_put_in_another_browser_as_it_was() {
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Keeps::default()));
+    let first = std::sync::Arc::clone(&kept);
+    on_its_own_pages(|worked| async move {
+        let nothing = Keeps::default();
+        (worked.browser.sign_in("localhost", &[], &nothing).await).unwrap();
+        worked
+            .told(json!({ "do": "navigate", "url": "localhost:8130/enter" }))
+            .await;
+        let stored = json!({ "do": "expect", "text": "stored", "within": 10 });
+        worked.told(stored).await;
+        let keeps = worked.browser.keeps(&nothing).await.unwrap();
+        assert_eq!(keeps.hosts(), [("localhost".to_owned(), false)]);
+        // A key a page may use and not read is no words, and is said to be left.
+        assert_eq!(keeps.left(), 1);
+        assert_eq!(format!("{keeps:?}"), "Keeps(2 cookies, 1 addresses)");
+        assert_eq!(
+            worked
+                .told(json!({ "do": "list_tabs" }))
+                .await
+                .lines()
+                .count(),
+            1
+        );
+        *first.lock().unwrap() = keeps;
+    });
+    let kept = kept.lock().unwrap().clone();
+    if kept.is_empty() {
+        return;
+    }
+    let as_kept = serde_json::to_string(&kept).unwrap();
+    let kept: Keeps = serde_json::from_str(&as_kept).unwrap();
+    on_its_own_pages(|worked| async move {
+        (worked.browser.sign_in("localhost", &[], &kept).await).unwrap();
+        worked
+            .told(json!({ "do": "navigate", "url": "localhost:8130/entered" }))
+            .await;
+        let there = json!({ "do": "expect", "text": "all there", "within": 10 });
+        let came = worked.steps(&[there]).await.remove(0);
+        let shown = worked.told(json!({ "do": "get_page_text" })).await;
+        assert!(came.is_ok_and(|came| came.held == Some(true)), "{shown}");
+        assert!(shown.contains("cookies: for_now=a; lasting=b"), "{shown}");
+    });
+}
+
+// A person sees the page as it is and works it with their own hands: they type, choose, copy, send
+// and go elsewhere with nobody asked but whoever lets its browser go there; and what came of that
+// is not told to the agent they give it back to, which reads the page anew.
+#[test]
+fn a_person_takes_a_browser_over_and_gives_it_back_with_what_they_did_untold() {
+    on_its_own_pages(|worked| async move {
+        worked
+            .told(json!({ "do": "navigate", "url": "localhost:8130/hands" }))
+            .await;
+        let send = worked.found("Send").await;
+        let first = worked.seen(0, |seen| seen.picture.is_some()).await;
+        assert_eq!(first.view, (1280, 800));
+        assert_eq!(first.tabs.len(), 1);
+        assert!(first.tabs[0].1.ends_with("/hands") && first.tabs[0].2 == "Hands");
+        assert!(worked.browser.by_hand(&ByHand::Again).await.is_err());
+
+        worked.browser.take().await;
+        let over = worked
+            .hand(ByHand::Pointer {
+                does: Pointer::Moves(None),
+                at: (150.0, 120.0),
+                presses: 0,
+                held: Held::default(),
+            })
+            .await;
+        assert_eq!(over.pointer.as_deref(), Some("text"));
+        worked.pressed((150.0, 120.0)).await;
+        assert_eq!(
+            worked.seen(0, |_| true).await.typed_at,
+            Vec::<String>::new()
+        );
+        for sign in ['a', 'd'] {
+            let (key, _) = oath_browser::keys::typing(sign).unwrap();
+            let chord = oath_browser::keys::Chord {
+                held: Held::default(),
+                key,
+            };
+            for down in [true, false] {
+                let chord = chord.clone();
+                worked.hand(ByHand::Key { down, chord }).await;
+            }
+        }
+        worked.hand(ByHand::Words("a".into())).await;
+        let next = worked
+            .seen(first.number, |seen| seen.picture.is_some())
+            .await;
+        assert!(next.number > first.number);
+        assert_eq!(next.typed_at, ["localhost"]);
+
+        // What they choose of a list is shown to them, which no picture shows.
+        let down = worked.pressed((150.0, 220.0)).await;
+        let choices = down.choices.unwrap();
+        assert_eq!(choices["options"][1]["words"], "Two");
+        worked.hand(ByHand::Choose(1)).await;
+
+        // What they press sends, with nobody asked.
+        worked.pressed((150.0, 320.0)).await;
+
+        // Where it leads elsewhere its page is held until it is let go there.
+        worked.pressed((120.0, 410.0)).await;
+        for _ in 0..50 {
+            if worked.browser.leads().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Both names are this test's own pages, so it goes on by itself.
+        worked
+            .seen(0, |seen| seen.tabs[0].1.contains("127.0.0.1"))
+            .await;
+        worked.hand(ByHand::Along(false)).await;
+        worked
+            .seen(0, |seen| seen.tabs[0].1.ends_with("/hands"))
+            .await;
+
+        let handed = worked.browser.give_back();
+        assert_eq!(handed.typed_at, ["localhost"]);
+        assert!(handed.given.is_empty());
+        assert!(!worked.browser.in_hands());
+        assert!(worked.browser.news().is_empty());
+        let logged = worked.told(json!({ "do": "read_console" })).await;
+        assert!(!logged.contains("typed"), "{logged}");
+        let asked = worked.told(json!({ "do": "read_network" })).await;
+        assert!(!asked.contains("by-hand"), "{asked}");
+        let why = worked
+            .refused(json!({ "do": "left_click", "ref": send }))
+            .await;
+        assert!(why.contains("read"), "{why}");
+        assert_eq!(worked.sent().await, "/by-hand");
+
+        // A page that asks for a file is given one of theirs, and one it gives them is named to
+        // whoever has the browser next.
+        worked
+            .told(json!({ "do": "navigate", "url": "localhost:8130/made" }))
+            .await;
+        let choose = worked.found("Choose").await;
+        worked
+            .told(json!({ "do": "left_click", "ref": choose }))
+            .await;
+        worked.browser.take().await;
+        let asks = worked.seen(0, |seen| seen.asks_for_file.is_some()).await;
+        assert_eq!(asks.asks_for_file, Some(1));
+        let theirs = worked.files.give("mine.txt", b"of my own").unwrap();
+        worked.browser.hand_it_a_file(&theirs).await.unwrap();
+        assert!(worked.browser.hand_it_a_file(&theirs).await.is_err());
+        let gives = ByHand::Go("localhost:8130/given.bin".into());
+        worked.hand(gives).await;
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let handed = worked.browser.give_back();
+        if browser().is_some_and(|browser| browser.gives_files()) {
+            assert_eq!(
+                handed.given,
+                [("download-1".to_owned(), "given.bin".to_owned())]
+            );
+        }
+        let shown = worked.told(json!({ "do": "get_page_text" })).await;
+        assert!(shown.contains("chosen mine.txt=of my own"), "{shown}");
     });
 }

@@ -5,21 +5,27 @@
 //! and what follows is waited for as long as the page is still at it. A step that cannot be done
 //! says why in words its asker can act on, and what is not done is not said to be.
 
+mod hands;
 mod making;
+mod terms;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+pub use hands::{Button, ByHand, Felt, Handed, Pointer, Seen};
+pub use terms::{Change, Kind, Said};
+
 use base64::Engine as _;
+use oath_core::text::quoted;
 use serde_json::{Value, json};
 
 use crate::address::{Address, Leads};
 use crate::keys::{self, Chord, Held};
 use crate::reading::{self, Asked, Meaning, Referred};
 use crate::seen::{self, Layout, Rect, Thing};
-use crate::state::{Level, Outcome, Project, State, VIEW, stop};
-use crate::step::{Expected, Filter, Given, MOST_SECONDS, Step, Target, Way};
+use crate::state::{Level, Out, Outcome, Project, State, VIEW, Whose, host_of, stop, told_as};
+use crate::step::{Expected, Filter, Given, Gravity, MOST_SECONDS, Step, Target, Way};
 use crate::wire::{Fault, Wire};
 
 /// How long a page is waited for once a step has set it going. **Provisional**: what takes
@@ -30,8 +36,16 @@ const LOADING: Duration = Duration::from_secs(15);
 /// it goes on asking for. **Provisional**.
 const THE_REST: Duration = Duration::from_secs(4);
 
+/// How long a page is waited for to answer before it is taken for done. **Provisional**: one whose
+/// own script keeps it busy answers late, and is waited for by a step of its own.
+const IS_HEARD: Duration = Duration::from_secs(1);
+
 /// How long a page must have been still to be taken for done.
 const STILL: Duration = Duration::from_millis(150);
+
+/// The most pixels a side a picture is seen whole at by whoever says nothing of it.
+/// **Provisional**: every model that is told of here sees as many.
+const SEEN_WHOLE: u32 = 1_568;
 
 /// The longest reading given at once, in bytes. **Provisional**: past it a reading is narrowed.
 pub const LONGEST_READING: usize = 50_000;
@@ -47,6 +61,12 @@ const MOST_MEANT: usize = 8;
 
 /// The tallest picture of a whole page, in pixels.
 const TALLEST: f64 = 10_000.0;
+
+/// The most people but the first that tabs are opened for. **Provisional**.
+const MOST_PEOPLE: usize = 10;
+
+/// How long an element that is named is waited for. **Provisional**, as a check's.
+const TO_COME_UP: Duration = Duration::from_secs(5);
 
 /// A picture of what a page shows.
 #[derive(Clone, PartialEq, Eq)]
@@ -76,6 +96,8 @@ pub struct Done {
     pub held: Option<bool>,
     /// The file it made.
     pub file: Option<FileMade>,
+    /// What is in that, in words.
+    pub about: Option<String>,
 }
 
 /// A file a step made.
@@ -133,6 +155,20 @@ pub enum Stopped {
     /// It was, and leads here, where nobody was asked about: its page is held until whoever is
     /// to say has ([`Browser::go_on`]).
     Leads(Address),
+    /// It would have its page send these, and they are held until whoever is to say has
+    /// ([`Browser::send_on`]).
+    Sends(Vec<Change>),
+    /// It would have a page of the agent's own ask these hosts for something, and that is held
+    /// until whoever is to say has ([`Browser::reach`]).
+    Reaches(Vec<String>),
+    /// The page is not opened: the certificate of this host is nobody's that is trusted, for this.
+    /// It may be trusted ([`Browser::trust`]) and the step done again.
+    Untrusted {
+        /// The host, with its port where that is not the usual one.
+        host: String,
+        /// What is wrong with it.
+        why: String,
+    },
     /// The browser is gone, and its pages with it.
     Gone,
 }
@@ -159,7 +195,77 @@ pub struct Browser {
     /// it is, and the page sees nothing of them.
     worlds: Mutex<HashMap<(String, String), i64>>,
     pointer: Mutex<(f64, f64)>,
+    /// What was cut short for somebody to be asked about what its page would send, which is done
+    /// again once they have answered.
+    again: Mutex<Option<Again>>,
+    /// How far the step being done came.
+    so_far: Mutex<SoFar>,
     meaning: Option<Arc<dyn Meaning>>,
+    /// The folder what pages give is put in.
+    downloads: String,
+}
+
+impl Stopped {
+    /// Whether its step is under way and waits for somebody to say something.
+    const fn waits(&self) -> bool {
+        matches!(self, Self::Leads(_) | Self::Sends(_) | Self::Reaches(_))
+    }
+}
+
+/// What is to be done once somebody said of what a page would send: a check that was cut short, the
+/// closing of a tab, a step that was not begun, or what is left of one that was.
+#[derive(Debug)]
+struct Again {
+    /// None where how far it came is not known.
+    step: Option<Step>,
+    /// The page it is to be done on, where it is to be on that and no other.
+    on: Option<(String, u64)>,
+    /// Whether it is the rest of a step.
+    rest: bool,
+}
+
+/// How far a step came before what its page would send stopped it.
+#[derive(Debug, Default)]
+struct SoFar {
+    /// Whether anything was done to the page.
+    begun: bool,
+    /// Whether it was stopped with something of it still to do, not known what.
+    cut: bool,
+    /// What of it is still to do, where that is known.
+    rest: Option<Step>,
+}
+
+/// A step that whoever asked for it stopped waiting for.
+struct GivenUp<'a>(&'a Browser);
+
+impl Drop for GivenUp<'_> {
+    fn drop(&mut self) {
+        let leaving = {
+            let mut known = self.0.state.known();
+            known.working = false;
+            // What somebody was being asked about is asked about again.
+            for held in &mut known.changing {
+                held.asked = false;
+            }
+            known.sending = false;
+            known.closing = None;
+            known.departs = None;
+            known.gives_up_going(&self.0.wire, |_| true);
+            known.leaving.take()
+        };
+        if let Some(leaving) = leaving {
+            stop(&self.0.wire, &leaving.request);
+        }
+    }
+}
+
+impl GivenUp<'_> {
+    /// It was not, and came to `done`: what that waits for somebody to say is held until they do.
+    fn unless(self, done: &Result<Done, Stopped>) {
+        if done.as_ref().is_err_and(Stopped::waits) {
+            std::mem::forget(self);
+        }
+    }
 }
 
 /// Where in the view a step is done.
@@ -171,10 +277,45 @@ struct Spot {
 }
 
 impl Browser {
-    /// Work the browser at the other end of this pipe, whose tabs are called `tabs`-1 and on, and
-    /// whose pages go only to `sites` and those they are let go to, where it is held to any, and
-    /// which puts what pages give it in the folder `downloads`. Where the pages are the agent's
-    /// own, `project` gives them its files.
+    /// The step `written`, each reference in it said as what it is of, so that whoever is asked
+    /// about it reads what would be pressed and not what somebody calls it by.
+    #[must_use]
+    pub fn with_names(&self, written: &Value) -> Value {
+        let mut written = written.clone();
+        let known = self.state.known();
+        let was = |reference: &Value| {
+            let referred = known
+                .here()?
+                .references
+                .referred(reference.as_str().unwrap_or_default())?;
+            Some(referred.was.clone())
+        };
+        let Some(step) = written.as_object_mut() else {
+            return written;
+        };
+        for (reference, element) in [("ref", "element"), ("to_ref", "to_element")] {
+            if let Some(was) = step.get(reference).and_then(was) {
+                step.remove(reference);
+                step.insert(element.to_owned(), was.into());
+            }
+        }
+        for pointed in ["target", "from"] {
+            if let Some(was) = step.get(pointed).and_then(|at| was(&at["ref"])) {
+                step.insert(pointed.to_owned(), was.into());
+            }
+        }
+        written
+    }
+
+    /// Have whoever works it told `what` of it, with what comes of the next step.
+    pub fn remark(&self, what: String) {
+        self.state.known().news(what);
+    }
+
+    /// Work the browser at the other end of this pipe, whose pages are `whose`, by which it is held
+    /// to where they go and what they send, none for a window its person signs in in; and which
+    /// puts what pages give it in the folder `downloads`. Where the pages are the agent's own,
+    /// `project` gives them its files.
     ///
     /// # Errors
     ///
@@ -182,16 +323,12 @@ impl Browser {
     pub async fn open(
         from: impl tokio::io::AsyncRead + Send + Unpin + 'static,
         to: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
-        tabs: &'static str,
-        sites: Option<Vec<String>>,
+        whose: Option<Whose>,
         downloads: &str,
         project: Option<Arc<dyn Project>>,
     ) -> Result<Self, Fault> {
-        let state = Arc::new(State::new(tabs, sites.is_some()));
+        let state = Arc::new(State::new(whose));
         state.known().project = project;
-        if let Some(sites) = sites {
-            state.known().sites = Some(sites);
-        }
         let heard = Arc::clone(&state);
         let wire = Wire::open(from, to, move |wire, event| heard.hear(wire, &event));
         let browser = Self {
@@ -199,9 +336,19 @@ impl Browser {
             state,
             worlds: Mutex::default(),
             pointer: Mutex::new((0.0, 0.0)),
+            again: Mutex::default(),
+            so_far: Mutex::default(),
             meaning: None,
+            downloads: downloads.to_owned(),
         };
         let started = Duration::from_secs(60);
+        if whose.is_some() {
+            let (method, params) = crate::state::pause_all();
+            browser
+                .wire
+                .call_within(None, method, params, started)
+                .await?;
+        }
         for (method, params) in [
             (
                 "Browser.setDownloadBehavior",
@@ -251,10 +398,31 @@ impl Browser {
 
     /// End it. Its pipe closing ends it too.
     pub async fn close(&self) {
+        // What waits for somebody's word is not sent as its browser goes.
+        {
+            let mut known = self.state.known();
+            for held in std::mem::take(&mut known.changing) {
+                held.fail(&self.wire);
+            }
+            known.gives_up_going(&self.wire, |_| true);
+            for (_, asks) in std::mem::take(&mut known.by_which) {
+                if let Some(request) = asks["requestId"].as_str() {
+                    stop(&self.wire, request);
+                }
+            }
+            if let Some(leaving) = known.leaving.take() {
+                stop(&self.wire, &leaving.request);
+            }
+        }
         let _ = self
             .wire
             .call_within(None, "Browser.close", json!({}), Duration::from_secs(5))
             .await;
+    }
+
+    /// Whoever is shown its pictures from here on sees `most` pixels a side, where that is known.
+    pub fn pictures_within(&self, most: Option<u32>) {
+        self.state.known().pictures_within = most;
     }
 
     /// Let its pages go to `site` and to what is below its name from here on.
@@ -292,7 +460,35 @@ impl Browser {
             .collect()
     }
 
-    /// Where the page steps are done on is.
+    /// Each tab: what it is called, where it is and its title.
+    #[must_use]
+    pub fn shown(&self) -> Vec<(String, String, String)> {
+        let known = self.state.known();
+        known
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    tab.name.clone(),
+                    seen::cut(&seen::readable(&tab.address), 2_000),
+                    seen::cut(&tab.title, 200),
+                )
+            })
+            .collect()
+    }
+
+    /// Where the page steps are done on is, for telling somebody: with nothing of a sign-in in it
+    /// where its person is signed in.
+    #[must_use]
+    pub fn is_at(&self) -> String {
+        let known = self.state.known();
+        known
+            .here()
+            .map(|tab| seen::cut(&known.told_as(&tab.address), 500))
+            .unwrap_or_default()
+    }
+
+    /// Where the page steps are done on is, whole, for deciding by it.
     #[must_use]
     pub fn at(&self) -> String {
         self.state
@@ -316,9 +512,106 @@ impl Browser {
     ///
     /// Why it was not done, or that it was and leads somewhere nobody was asked about.
     pub async fn step(&self, step: &Step) -> Result<Done, Stopped> {
-        self.state.known().working = true;
-        let done = self.do_step(step).await;
+        {
+            let mut known = self.state.known();
+            known.working = true;
+            known.tried_again();
+            known.decides(&self.wire, true);
+            known.untrusted = None;
+            let here = known.here().map(|tab| (tab.name.clone(), tab.documents));
+            if step.acts() {
+                known.acted.extend(here);
+            }
+        }
+        if step.acts() {
+            self.look_at_what_is_filled_in().await;
+        }
+        // One that is given up part way leaves nothing held for it.
+        let given_up = GivenUp(self);
+        let done = match self.leaves_before(step).await {
+            Ok(()) => self.does(step, false).await,
+            Err(why) => Err(why),
+        };
+        if !done.as_ref().is_err_and(Stopped::waits) {
+            self.look_at_what_is_filled_in().await;
+        }
+        std::mem::forget(given_up);
         self.over(done)
+    }
+
+    /// Have what waits be said of before `step` where its page is about to be left by itself: what the
+    /// step is to be done on may be gone by then.
+    async fn leaves_before(&self, step: &Step) -> Result<(), Stopped> {
+        *self.again() = None;
+        let goes_itself = matches!(
+            step,
+            Step::Navigate { .. }
+                | Step::OpenFile { .. }
+                | Step::NewTab { .. }
+                | Step::SwitchTab { .. }
+                | Step::CloseTab { .. }
+                | Step::ListTabs {}
+                | Step::AnswerDialog { .. }
+        );
+        let on = {
+            let known = self.state.known();
+            (!goes_itself && known.is_being_left())
+                .then(|| known.page_here())
+                .flatten()
+        };
+        let Some(on) = on else { return Ok(()) };
+        let settled = self.settle().await;
+        if settled.as_ref().is_err_and(Stopped::waits) {
+            *self.again() = Some(Again {
+                step: Some(step.clone()),
+                on: Some(on),
+                rest: false,
+            });
+        }
+        settled
+    }
+
+    /// Do `step`, or where it is the `rest` of one that, and note what is to be done once somebody said
+    /// of what its page would send, where that stops it.
+    async fn does(&self, step: &Step, rest: bool) -> Result<Done, Stopped> {
+        *self.so_far() = SoFar::default();
+        let on = self.state.known().page_here();
+        let done = self.do_step_of(step, rest).await;
+        let so_far = std::mem::take(&mut *self.so_far());
+        let mut again = self.again();
+        *again = None;
+        if !matches!(done, Err(Stopped::Sends(_) | Stopped::Reaches(_))) {
+            return done;
+        }
+        let what = |step: Option<Step>, on, rest| Some(Again { step, on, rest });
+        *again = match step {
+            Step::Expect(_) | Step::Wait { until: Some(_), .. } | Step::CloseTab { .. } => {
+                what(Some(step.clone()), None, false)
+            }
+            // Each has gone where it goes, or has nothing left to do.
+            Step::Navigate { .. }
+            | Step::OpenFile { .. }
+            | Step::NewTab { .. }
+            | Step::SwitchTab { .. }
+            | Step::ListTabs {}
+            | Step::AnswerDialog { .. }
+            | Step::Wait { .. } => None,
+            _ if !so_far.begun => what(Some(step.clone()), on, rest),
+            _ if so_far.rest.is_some() => what(so_far.rest, on, true),
+            _ if so_far.cut => what(None, on, false),
+            _ => None,
+        };
+        drop(again);
+        done
+    }
+
+    fn so_far(&self) -> std::sync::MutexGuard<'_, SoFar> {
+        self.so_far.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The step that is to be done again once somebody said of what its page would send.
+    fn again(&self) -> std::sync::MutexGuard<'_, Option<Again>> {
+        self.again.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Go on with the step that leads elsewhere, now that it is known whether its page `may`: it
@@ -327,27 +620,53 @@ impl Browser {
     /// # Errors
     ///
     /// That it stayed, and why; or as [`Self::step`].
-    pub async fn go_on(&self, may: Result<(), String>) -> Result<Done, Stopped> {
+    pub async fn go_on(&self, to: &Address, may: Result<(), String>) -> Result<Done, Stopped> {
+        let given_up = GivenUp(self);
+        let done = self.gone_on(to, may).await;
+        given_up.unless(&done);
+        done
+    }
+
+    async fn gone_on(&self, to: &Address, may: Result<(), String>) -> Result<Done, Stopped> {
         let leaving = self.state.known().leaving.take();
         let Some(leaving) = leaving else {
-            return Ok(Done::read(self.arrived().await));
+            // It gave up going there, or its tab is gone.
+            let arrived = self.arrived().await;
+            return self.over(Ok(Done::read(arrived)));
+        };
+        let leads = {
+            let known = self.state.known();
+            seen::cut(&known.told_as(&seen::tidy(&leaving.address)), 300)
         };
         if let Err(why) = may {
-            stop(&self.wire, Some(&leaving.session), &leaving.request);
-            self.state.known().working = false;
-            return said(format!(
-                "it leads to {}, and stayed where it was: {why}",
-                seen::cut(&seen::tidy(&leaving.address), 300)
-            ));
+            stop(&self.wire, &leaving.request);
+            return self.over(said(format!(
+                "it leads to {leads}, and stayed where it was: {why}"
+            )));
+        }
+        // What was said yes to is one address, and a page can have turned to another meanwhile.
+        if !crate::address::read(&leaving.address).is_ok_and(|now| now == *to) {
+            stop(&self.wire, &leaving.request);
+            return self.over(said(format!(
+                "it leads to {leads} now, which nobody was asked about, and stayed where it was"
+            )));
         }
         if let Ok(address) = crate::address::read(&leaving.address) {
             self.allow(&address.host);
         }
         self.wire.tell(
-            Some(&leaving.session),
+            None,
             "Fetch.continueRequest",
             json!({ "requestId": leaving.request }),
         );
+        {
+            let mut known = self.state.known();
+            let of = (known.tabs.iter())
+                .find(|tab| tab.name == leaving.tab)
+                .map(|tab| tab.session.clone());
+            let way = Out::Asked(leaving.network.clone());
+            known.is_going(of.as_deref(), way);
+        }
         let settled = self.settle().await;
         let done = match settled {
             Ok(()) => Ok(Done::read(self.arrived().await)),
@@ -358,24 +677,65 @@ impl Browser {
 
     /// A step is over, but for one whose page is held until somebody says where it may go.
     fn over(&self, done: Result<Done, Stopped>) -> Result<Done, Stopped> {
-        let left = {
+        let leaving = {
             let mut known = self.state.known();
-            if matches!(done, Err(Stopped::Leads(_))) {
+            if done.as_ref().is_err_and(Stopped::waits) {
                 return done;
             }
             known.working = false;
+            // Nobody is being asked any more, and no page is left for what they say.
+            for held in &mut known.changing {
+                held.asked = false;
+            }
+            known.departs = None;
+            known.gives_up_waiting();
+            // A page that came of what was done is one nothing was done on.
+            known.forget_what_was_left();
+            // What a page would send that nobody was asked about waits for the next step.
+            let waits: Vec<String> = (known.changing.iter_mut())
+                .filter_map(|held| {
+                    let told = std::mem::replace(&mut held.told, true);
+                    (!told).then(|| format!("{} {}", held.method, held.place()))
+                })
+                .collect();
+            if !waits.is_empty() {
+                let would = if known.is_its_own() {
+                    "ask for"
+                } else {
+                    "send"
+                };
+                known.news(format!(
+                    "the page would {would} {}; it waits, and is asked about with the next step",
+                    waits.join(", ")
+                ));
+            }
             known.leaving.take()
         };
-        // What it set going that is still held was asked about by nobody.
-        if let Some(leaving) = left {
-            stop(&self.wire, Some(&leaving.session), &leaving.request);
+        // Where it leads that is still held was asked about by nobody.
+        if let Some(leaving) = leaving {
+            stop(&self.wire, &leaving.request);
         }
         done
     }
 
-    async fn do_step(&self, step: &Step) -> Result<Done, Stopped> {
+    async fn do_step_of(&self, step: &Step, rest: bool) -> Result<Done, Stopped> {
         self.stands_in_the_way(step)?;
+        self.holds_to_its_terms(step)?;
         self.come_to_the_front().await;
+        // What each of these does to a page is one thing with what it asks it.
+        self.so_far().begun = matches!(
+            step,
+            Step::JavascriptExec { .. }
+                | Step::Emulate { .. }
+                | Step::LoadExtension { .. }
+                | Step::Record { .. }
+                | Step::Prepare { .. }
+                | Step::Clear {}
+        );
+        if matches!(step, Step::Navigate { .. } | Step::OpenFile { .. }) {
+            let mut known = self.state.known();
+            known.departs = known.page_here();
+        }
         match step {
             Step::Navigate { url } => self.navigate(url).await,
             Step::OpenFile { path } => {
@@ -394,7 +754,14 @@ impl Browser {
             Step::LoadExtension { path } => self.load_extension(path).await,
             Step::Record { what } => self.record(*what).await,
             Step::Save { what, name } => self.save(what, name.as_deref()).await,
-            Step::NewTab { url } => self.new_tab(url.as_deref()).await,
+            Step::NewTab { url, person } => self.new_tab(url.as_deref(), person.as_deref()).await,
+            Step::Follow { reference } => {
+                let to = self.leads_to(reference).await?;
+                self.navigate(&to).await
+            }
+            Step::Prepare { with } => self.prepare(with).await,
+            Step::Clear {} => self.clear().await,
+            Step::Audit {} => self.audit().await,
             Step::SwitchTab { tab } => self.switch_tab(tab).await,
             Step::CloseTab { tab } => self.close_tab(tab.as_deref()).await,
             Step::ListTabs {} => Ok(Done::read(self.tabs())),
@@ -415,10 +782,19 @@ impl Browser {
                 let (things, _) = self.things().await?;
                 Ok(Done::read(shortened(reading::words(&things))))
             }
-            Step::Screenshot { whole } => self.screenshot(*whole).await,
+            Step::Screenshot { whole, reference } => {
+                self.screenshot(*whole, reference.as_deref()).await
+            }
             Step::Zoom { region } => self.zoom(*region).await,
-            Step::ReadConsole {} => Ok(Done::read(self.read_console()?)),
-            Step::ReadNetwork { body } => self.read_network(*body).await,
+            Step::ReadConsole { after, level } => {
+                Ok(Done::read(self.read_console(*after, *level)?))
+            }
+            Step::ReadNetwork {
+                body: Some(number), ..
+            } => self.one_request(*number).await,
+            Step::ReadNetwork { after, address, .. } => {
+                Ok(Done::read(self.read_network(*after, address.as_deref())?))
+            }
             Step::LeftClick { at, modifiers } => {
                 let held = modifiers
                     .as_deref()
@@ -465,12 +841,38 @@ impl Browser {
                 self.scroll(*way, amount.unwrap_or(3), at.as_ref()).await
             }
             Step::ScrollTo { reference } => {
-                let referred = self.referred(reference)?;
+                let referred = self.referred(reference).await?;
                 self.bring_into_view(&referred).await?;
                 self.settle().await?;
                 Ok(Done::told(format!("{} is in view", referred.was)))
             }
-            Step::Type { text } => self.type_text(text).await,
+            Step::Type { text, at, enter } => {
+                let into = match at {
+                    Some(at) => {
+                        self.so_far().rest = Some(Step::Type {
+                            text: text.clone(),
+                            at: None,
+                            enter: *enter,
+                        });
+                        Some(self.click(at, "left", 1, Held::default()).await?.told)
+                    }
+                    None => None,
+                };
+                let typed = self.type_text(text, *enter, rest).await?;
+                let mut told: Vec<String> = into.into_iter().chain([typed.told]).collect();
+                if *enter {
+                    self.so_far().rest = None;
+                    for chord in keys::read("Enter").map_err(Stopped::Said)? {
+                        self.press(&chord, Duration::ZERO).await?;
+                    }
+                    self.settle().await?;
+                    told.push("pressed Enter".to_owned());
+                }
+                Ok(Done {
+                    told: told.join("; "),
+                    ..typed
+                })
+            }
             Step::Key { keys, repeat } => {
                 let chords = keys::read(keys).map_err(Stopped::Said)?;
                 for _ in 0..repeat.unwrap_or(1) {
@@ -535,10 +937,22 @@ impl Browser {
         if elsewhere {
             return Ok(());
         }
-        if let (Some(dialog), false) = (&tab.dialog, matches!(step, Step::AnswerDialog { .. })) {
+        let answers = matches!(step, Step::AnswerDialog { .. });
+        if let (Some(dialog), false) = (&tab.dialog, answers)
+            && dialog.request.is_some()
+        {
             return said(format!(
-                "the page waits on a box of its own, {} {:?}; answer it with answer_dialog",
-                dialog.kind, dialog.message
+                "{}, which are your person's to give and never yours: ask them to take this \
+                 browser over and write them there, or go on without by answer_dialog with accept \
+                 false",
+                dialog.message
+            ));
+        }
+        if let (Some(dialog), false) = (&tab.dialog, answers) {
+            return said(format!(
+                "the page waits on a box of its own, {} {}; answer it with answer_dialog",
+                dialog.kind,
+                quoted(&dialog.message)
             ));
         }
         if let (Some(why), false) = (&tab.broke, matches!(step, Step::Navigate { .. })) {
@@ -593,12 +1007,29 @@ impl Browser {
     }
 
     async fn call(&self, session: &str, method: &str, params: Value) -> Result<Value, Stopped> {
-        Ok(self.wire.call(Some(session), method, params).await?)
+        let mut changes = self.state.changes();
+        let call = self.wire.call(Some(session), method, params);
+        tokio::pin!(call);
+        loop {
+            // A page about to be left answers nothing until it is known whether it may be.
+            if self.state.known().is_being_left() {
+                self.so_far().cut = true;
+                self.settle().await?;
+                return said("the page went elsewhere meanwhile; read it again");
+            }
+            tokio::select! {
+                biased;
+                answered = &mut call => return answered.map_err(Into::into),
+                _ = changes.changed() => {}
+            }
+        }
     }
 
     /// Call what a page may answer with a box of its own, which holds the call: that is then
     /// what came of it.
     async fn act(&self, session: &str, method: &str, params: Value) -> Result<(), Stopped> {
+        // That the pointer moves may be done again, and nothing is by it.
+        self.so_far().begun |= params["type"] != "mouseMoved";
         let mut changes = self.state.changes();
         let call = self.wire.call(Some(session), method, params);
         tokio::pin!(call);
@@ -611,7 +1042,7 @@ impl Browser {
                 _ = changes.changed() => {
                     let known = self.state.known();
                     // Held too where it leads somewhere that is to be asked about.
-                    if known.leaving.is_some()
+                    if known.is_held()
                         || known.here().is_some_and(|tab| tab.dialog.is_some())
                     {
                         return Ok(());
@@ -644,6 +1075,10 @@ impl Browser {
             if self.wire.ended() {
                 return Err(Stopped::Gone);
             }
+            let changes = self.held_changes().await;
+            if !changes.is_empty() {
+                return Err(self.held_for(changes));
+            }
             let leads = self
                 .state
                 .known()
@@ -651,6 +1086,7 @@ impl Browser {
                 .as_ref()
                 .map(|leaving| leaving.address.clone());
             if let Some(leads) = leads {
+                self.goes_nowhere_else(&leads)?;
                 return Err(match crate::address::read(&leads) {
                     Ok(address) => Stopped::Leads(address),
                     // No page is there to go to, whatever is said.
@@ -678,24 +1114,109 @@ impl Browser {
             let long = began.elapsed();
             if (loading && long > LOADING) || (!loading && long > THE_REST) {
                 self.agree().await;
-                return Ok(());
+                return self.is_no_page();
             }
             if loading || waiting {
                 still = None;
             } else if still.get_or_insert_with(Instant::now).elapsed() >= STILL {
+                self.is_heard().await;
                 self.agree().await;
-                return Ok(());
+                // On a busy machine what it set going may be heard of only as it is asked again.
+                if self.is_still() {
+                    let mut known = self.state.known();
+                    // With nothing on its way it goes nowhere.
+                    if let Some(page) = known.page_here() {
+                        known.going.retain(|(going, _)| *going != page);
+                    }
+                    drop(known);
+                    return self.is_no_page();
+                }
+                still = None;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
+    /// Have the page itself answer something: on a busy machine what a press set going there, as a
+    /// form it sends, has not begun by then, and begins before this is answered.
+    async fn is_heard(&self) {
+        let Ok((session, _)) = self.here() else {
+            return;
+        };
+        let nothing = json!({});
+        let answered =
+            (self.wire).call_within(Some(&session), "Page.getLayoutMetrics", nothing, IS_HEARD);
+        // One that is about to be left answers nothing, and is known for it.
+        tokio::select! {
+            _ = answered => {}
+            _ = self.until(IS_HEARD, |browser| !browser.is_still()) => {}
+        }
+    }
+
+    /// Whether nothing of the tab steps are done in is on its way or held.
+    fn is_still(&self) -> bool {
+        let known = self.state.known();
+        !known.is_held()
+            && known.by_which.is_empty()
+            && known
+                .here()
+                .is_none_or(|tab| tab.loading.is_empty() && tab.waiting() == 0 && !tab.coming)
+    }
+
     // ── Going ──────────────────────────────────────────────────────────────
+
+    /// What is held as `changes` is, by whose pages these are.
+    fn held_for(&self, changes: Vec<Change>) -> Stopped {
+        if !self.state.known().is_its_own() {
+            return Stopped::Sends(changes);
+        }
+        let mut hosts: Vec<String> = Vec::new();
+        for host in changes.iter().filter_map(|change| host_of(&change.address)) {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        Stopped::Reaches(hosts)
+    }
+
+    /// Tell of a page that was not opened for its certificate, whichever way it was gone to.
+    fn is_no_page(&self) -> Result<(), Stopped> {
+        let mut known = self.state.known();
+        let broken = (known.here()).is_some_and(|tab| tab.address.starts_with("chrome-error:"));
+        let here = known.here.clone();
+        // One that another tab met is not this step's.
+        let is_its_own = |one: &mut crate::state::Untrusted| {
+            broken || one.page_of.is_some() && one.page_of == here
+        };
+        match known.untrusted.take_if(is_its_own) {
+            Some(one) => Err(Stopped::Untrusted {
+                host: one.host,
+                why: one.why,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Where the link `which` leads.
+    ///
+    /// # Errors
+    ///
+    /// That it is none, or leads nowhere a page is.
+    pub async fn leads_to(&self, which: &str) -> Result<String, Stopped> {
+        let referred = self.referred(which).await?;
+        let to = self.on(&referred, LEADS, &[]).await?;
+        match to.as_str().filter(|to| !to.is_empty()) {
+            Some(to) => Ok(to.to_owned()),
+            None => said(format!("{} leads nowhere: it is no link", referred.was)),
+        }
+    }
 
     async fn navigate(&self, url: &str) -> Result<Done, Stopped> {
         let (session, _) = self.here()?;
         match url.trim() {
             "reload" => {
+                let at = self.state.known().here().map(|tab| tab.address.clone());
+                self.state.known().goes_to = at;
                 self.act(&session, "Page.reload", json!({})).await?;
             }
             back @ ("back" | "forward") => {
@@ -716,6 +1237,7 @@ impl Browser {
                 let Some(entry) = entry else {
                     return said(format!("there is no page to go {back} to"));
                 };
+                self.state.known().goes_to = entry["url"].as_str().map(str::to_owned);
                 self.act(
                     &session,
                     "Page.navigateToHistoryEntry",
@@ -733,6 +1255,14 @@ impl Browser {
     }
 
     async fn go(&self, session: &str, address: &Address) -> Result<(), Stopped> {
+        {
+            let mut known = self.state.known();
+            known.untrusted = None;
+            known.goes_to = Some(address.text.clone());
+            if let Some(sign_in) = &address.sign_in {
+                known.passwords.insert(address.origin(), sign_in.clone());
+            }
+        }
         let went = async {
             self.wire
                 .call_within(
@@ -753,7 +1283,7 @@ impl Browser {
                 _ = changes.changed() => {
                     let held = {
                         let known = self.state.known();
-                        known.leaving.is_some()
+                        known.is_held()
                             || known.here().is_some_and(|tab| tab.dialog.is_some())
                     };
                     if held {
@@ -766,6 +1296,10 @@ impl Browser {
             Ok(went) => match went["errorText"].as_str() {
                 // One that is a file to keep opens no page.
                 Some(_) if went["isDownload"].as_bool() == Some(true) => Ok(()),
+                Some(_) if let Some(one) = self.state.known().untrusted.take() => {
+                    let (host, why) = (one.host, one.why);
+                    Err(Stopped::Untrusted { host, why })
+                }
                 Some(why) => said(format!(
                     "{} could not be opened: {}",
                     address.text,
@@ -806,8 +1340,10 @@ impl Browser {
         if let Some(title) = info["title"].as_str() {
             tab.title = seen::tidy(title);
         }
+        // One that is still to come is named before it is there.
         if let Some(address) = info["url"].as_str()
             && !address.is_empty()
+            && !tab.coming
             && address != tab.address
         {
             // It may be the same page at another address: what ran in it still may.
@@ -822,16 +1358,16 @@ impl Browser {
         let Some(tab) = known.here() else {
             return "no tab is open".to_owned();
         };
-        let address = seen::cut(&tab.address, 500);
+        let address = seen::cut(&known.told_as(&tab.address), 500);
         // One with no title is called by its address.
         if tab.title.is_empty() || address.ends_with(tab.title.as_str()) {
             format!("at {address}")
         } else {
-            format!("at {address}, {:?}", seen::cut(&tab.title, 200))
+            format!("at {address}, {}", quoted(&seen::cut(&tab.title, 200)))
         }
     }
 
-    async fn new_tab(&self, url: Option<&str>) -> Result<Done, Stopped> {
+    async fn new_tab(&self, url: Option<&str>, person: Option<&str>) -> Result<Done, Stopped> {
         let address = url
             .map(crate::address::read)
             .transpose()
@@ -839,10 +1375,11 @@ impl Browser {
         if self.state.known().tabs.len() >= crate::state::MOST_TABS {
             return said("as many tabs are open as there may be; close one");
         }
-        let made = self
-            .wire
-            .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
-            .await?;
+        let mut wanted = json!({ "url": "about:blank" });
+        if let Some(person) = person {
+            wanted["browserContextId"] = self.context_of(person).await?.into();
+        }
+        let made = self.wire.call(None, "Target.createTarget", wanted).await?;
         let target = made["targetId"].as_str().unwrap_or_default().to_owned();
         let there = |browser: &Self| {
             browser
@@ -872,6 +1409,64 @@ impl Browser {
         Ok(Done::told(format!("{name} is open")))
     }
 
+    /// What the browser calls `person`, whose tabs share nothing sites keep with anybody else's.
+    async fn context_of(&self, person: &str) -> Result<String, Stopped> {
+        {
+            let known = self.state.known();
+            if let Some((context, _)) = known.contexts.iter().find(|(_, of)| of == person) {
+                return Ok(context.clone());
+            }
+            if known.contexts.len() >= MOST_PEOPLE {
+                return said(format!("tabs are opened for {MOST_PEOPLE} others at most"));
+            }
+        }
+        let made = self
+            .wire
+            .call(None, "Target.createBrowserContext", json!({}))
+            .await?;
+        let context = made["browserContextId"].as_str().unwrap_or_default();
+        self.wire
+            .call(
+                None,
+                "Browser.setDownloadBehavior",
+                json!({ "behavior": "allowAndName", "downloadPath": self.downloads,
+                        "eventsEnabled": true, "browserContextId": context }),
+            )
+            .await?;
+        (self.state.known().contexts).push((context.to_owned(), person.to_owned()));
+        Ok(context.to_owned())
+    }
+
+    /// Forget what sites keep in the tab, for whoever it is.
+    async fn clear(&self) -> Result<Done, Stopped> {
+        let (session, _) = self.here()?;
+        let (context, origins) = {
+            let known = self.state.known();
+            let context = known.here().and_then(|tab| tab.context.clone());
+            (context, known.origins.clone())
+        };
+        let of = match &context {
+            Some((context, _)) => json!({ "browserContextId": context }),
+            None => json!({}),
+        };
+        self.wire.call(None, "Storage.clearCookies", of).await?;
+        for origin in &origins {
+            self.act(
+                &session,
+                "Storage.clearDataForOrigin",
+                json!({ "origin": origin, "storageTypes": "all" }),
+            )
+            .await?;
+        }
+        self.act(&session, "Network.clearBrowserCache", json!({}))
+            .await?;
+        self.state.known().passwords.clear();
+        Ok(Done::told(
+            "forgotten: every cookie and all that sites stored here; a page that is open is as \
+             it was until it is loaded again",
+        ))
+    }
+
     async fn switch_tab(&self, tab: &str) -> Result<Done, Stopped> {
         {
             let mut known = self.state.known();
@@ -896,6 +1491,7 @@ impl Browser {
                 None => return said("no such tab is open"),
             }
         };
+        self.said_of_first(&name).await?;
         self.wire
             .call(None, "Target.closeTarget", json!({ "targetId": target }))
             .await?;
@@ -923,15 +1519,17 @@ impl Browser {
             .iter()
             .map(|tab| {
                 format!(
-                    "{}{} {} {:?}",
+                    "{}{}{} {} {}",
                     if known.here.as_deref() == Some(&tab.name) {
                         "* "
                     } else {
                         "  "
                     },
                     tab.name,
-                    seen::cut(&tab.address, 200),
-                    seen::cut(&tab.title, 100),
+                    (tab.context.as_ref())
+                        .map_or_else(String::new, |(_, person)| format!(" ({person}'s)")),
+                    seen::cut(&known.told_as(&tab.address), 200),
+                    quoted(&seen::cut(&tab.title, 100)),
                 )
             })
             .collect::<Vec<_>>()
@@ -953,7 +1551,7 @@ impl Browser {
             let of_it: Vec<_> = known
                 .sessions
                 .iter()
-                .filter(|(_, of)| of.tab == tab.name)
+                .filter(|(_, of)| of.tab == tab.name && !of.works)
                 .map(|(session, of)| (session.clone(), of.frame.clone(), of.parent.clone()))
                 .collect();
             in_order(&top, of_it)
@@ -1026,7 +1624,9 @@ impl Browser {
                         "includeBlendedBackgroundColors": true }),
             )
             .await?;
-        let layout = Layout::read(&snapshot, window);
+        // A page may hold a hundred thousand things: they are put together beside what else is done.
+        let layout = beside(move || Layout::read(&snapshot, window)).await?;
+        let mut layout = Arc::new(layout);
         let frames = self.call(session, "Page.getFrameTree", json!({})).await?;
         let mut things = Vec::new();
         let mut left = vec![&frames["frameTree"]];
@@ -1044,7 +1644,9 @@ impl Browser {
                 .await;
             match read {
                 Ok(read) => {
-                    let of_it = seen::things(session, id, &read, &layout);
+                    let (of, by) = (session.to_owned(), Arc::clone(&layout));
+                    let called = id.to_owned();
+                    let of_it = beside(move || seen::things(&of, &called, &read, &by)).await?;
                     if id == frame {
                         things = of_it;
                     } else if let Some(owner) = self.owner(session, id).await {
@@ -1055,7 +1657,13 @@ impl Browser {
                 Err(_) => {}
             }
         }
-        seen::put_in_the_untold(&mut things, session, frame, &layout);
+        let (of, called, by) = (session.to_owned(), frame.to_owned(), Arc::clone(&layout));
+        let things = beside(move || {
+            seen::put_in_the_untold(&mut things, &of, &called, &by);
+            things
+        })
+        .await?;
+        let layout = std::mem::take(Arc::make_mut(&mut layout));
         Ok((layout, things))
     }
 
@@ -1069,23 +1677,38 @@ impl Browser {
         let within = match reference {
             None => None,
             Some(reference) => {
-                let referred = self.referred(reference)?;
+                let referred = self.referred(reference).await?;
                 match find_thing(&things, &referred) {
                     Some(thing) => Some(vec![thing.clone()]),
                     None => return said(gone(reference, &referred)),
                 }
             }
         };
-        Ok(Done::read(self.tell(
+        self.was_shown(&things);
+        Ok(Done::read(self.tell_whole(
             within.as_deref().unwrap_or(&things),
             &address,
             filter,
             depth.max(1),
+            reference.is_some(),
         )))
     }
 
     fn tell(&self, things: &[Thing], address: &str, filter: Filter, depth: u32) -> String {
+        self.tell_whole(things, address, filter, depth, false)
+    }
+
+    /// `things` told, addresses to their last letter where they are told `whole`.
+    fn tell_whole(
+        &self,
+        things: &[Thing],
+        address: &str,
+        filter: Filter,
+        depth: u32,
+        whole: bool,
+    ) -> String {
         let mut known = self.state.known();
+        let signed_in = known.as_them().is_some();
         let Some(tab) = known.here_mut() else {
             return "no tab is open".to_owned();
         };
@@ -1093,6 +1716,8 @@ impl Browser {
             filter,
             depth,
             address,
+            whole,
+            signed_in,
         };
         let (mut told, out_of_view) = reading::told(things, asked, &mut tab.references);
         if told.is_empty() {
@@ -1111,6 +1736,14 @@ impl Browser {
         told
     }
 
+    /// The things of the page that is there which were told of since this was last asked, for code,
+    /// which would else look for them among the words.
+    #[must_use]
+    pub fn named(&self) -> Vec<reading::Named> {
+        let mut known = self.state.known();
+        (known.here_mut()).map_or_else(Vec::new, |tab| tab.references.named())
+    }
+
     /// What can be acted on in view, for whoever has not asked for it: a page that has just come
     /// up. At most `most` bytes of it.
     ///
@@ -1118,9 +1751,58 @@ impl Browser {
     ///
     /// Why it could not be read.
     pub async fn glance(&self, most: usize) -> Result<String, Stopped> {
-        let (things, address) = self.things().await?;
+        let (things, address) = self.looked(self.things().await)?;
+        self.was_shown(&things);
         let told = self.tell(&things, &address, Filter::Interactive, reading::DEPTH);
         Ok(shortened_to(told, most))
+    }
+
+    /// What looking between two steps came to: what the page would send meanwhile is nobody's to be
+    /// asked about then, and is with the next step.
+    fn looked<T>(&self, came: Result<T, Stopped>) -> Result<T, Stopped> {
+        if came.as_ref().is_err_and(Stopped::waits) {
+            for held in &mut self.state.known().changing {
+                held.asked = false;
+            }
+        }
+        came
+    }
+
+    /// Note what is in view, so that what comes to be there after is told from it.
+    fn was_shown(&self, things: &[Thing]) {
+        let now = reading::in_view(things);
+        if let Some(tab) = self.state.known().here_mut() {
+            tab.shown = now.into_iter().map(|(mark, _)| mark).collect();
+        }
+    }
+
+    /// What has come into view on the page since it was last told what is: a box that opened, a word
+    /// of what is wrong. At most `most` bytes of it; none where nothing has, or where nothing was
+    /// ever told.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be read.
+    pub async fn appeared(&self, most: usize) -> Result<Option<String>, Stopped> {
+        let before = match self.state.known().here() {
+            Some(tab) if !tab.shown.is_empty() => tab.shown.clone(),
+            _ => return Ok(None),
+        };
+        let (things, address) = self.looked(self.things().await)?;
+        let new: Vec<Thing> = reading::in_view(&things)
+            .into_iter()
+            .filter(|(mark, _)| !before.contains(mark))
+            .map(|(_, thing)| Thing {
+                inside: Vec::new(),
+                ..thing.clone()
+            })
+            .collect();
+        self.was_shown(&things);
+        if new.is_empty() {
+            return Ok(None);
+        }
+        let told = self.tell(&new, &address, Filter::All, 1);
+        Ok(Some(shortened_to(told, most)))
     }
 
     async fn find(&self, query: &str) -> Result<Done, Stopped> {
@@ -1156,7 +1838,8 @@ impl Browser {
         }
         if told.is_empty() {
             return Ok(Done::told(format!(
-                "nothing on the page is like {query:?}; read_page tells what there is"
+                "nothing on the page is like {}; read_page tells what there is",
+                quoted(query)
             )));
         }
         Ok(Done::read(told))
@@ -1188,32 +1871,98 @@ impl Browser {
             .collect()
     }
 
-    async fn screenshot(&self, whole: bool) -> Result<Done, Stopped> {
+    /// A picture of the view, of the whole page or of one element, each a pixel of the page's own to
+    /// one of the picture's, whatever screen it is on: so that a place in one is a place in the
+    /// other.
+    async fn screenshot(&self, whole: bool, element: Option<&str>) -> Result<Done, Stopped> {
         let (session, address) = self.here()?;
-        let mut params = json!({ "format": "png" });
-        if whole {
-            let metrics = self
-                .call(&session, "Page.getLayoutMetrics", json!({}))
-                .await?;
-            let size = |name: &str| {
-                metrics["cssContentSize"][name]
-                    .as_f64()
-                    .unwrap_or(f64::from(self.view().1))
+        let address = seen::cut(&self.state.known().told_as(&address), 300);
+        let element = match element {
+            None => None,
+            Some(element) => {
+                let referred = self.referred(element).await?;
+                self.bring_into_view(&referred).await?;
+                self.settle().await?;
+                Some((self.boxed(&referred).await?, referred))
+            }
+        };
+        let metrics = self
+            .call(&session, "Page.getLayoutMetrics", json!({}))
+            .await?;
+        let scale = self.scale();
+        let (view, page) = (&metrics["cssVisualViewport"], &metrics["cssContentSize"]);
+        let size = |of: &Value, name: &str, or: u32| of[name].as_f64().unwrap_or(f64::from(or));
+        let (wide, high) = self.view();
+        let (left, top) = (size(view, "pageX", 0), size(view, "pageY", 0));
+        // Whoever is shown it tells a place by what they saw, so they see it as it is drawn.
+        let of_the_view = element.is_none() && !whole;
+        let most = self.state.known().pictures_within.unwrap_or(SEEN_WHOLE);
+        let drawn_at = if of_the_view {
+            (f64::from(most) / f64::from(wide.max(high)).max(1.0)).min(1.0)
+        } else {
+            1.0
+        };
+        let (clip, of) = if let Some((at, referred)) = &element {
+            let across = (at.right - at.left).clamp(1.0, f64::from(wide).max(1.0));
+            let down = (at.bottom - at.top).clamp(1.0, TALLEST);
+            (
+                [at.left + left, at.top + top, across, down],
+                format!("{} at {address}", referred.was),
+            )
+        } else if whole {
+            let long = size(page, "height", high);
+            let of = if long > TALLEST {
+                format!("the first {TALLEST} of the {long} pixels down the page at {address}")
+            } else {
+                format!("the page at {address}")
             };
+            ([0.0, 0.0, size(page, "width", wide), long.min(TALLEST)], of)
+        } else {
+            (
+                [left, top, f64::from(wide), f64::from(high)],
+                if drawn_at < 1.0 {
+                    format!(
+                        "the view of {address}, {wide} by {high}, drawn smaller: a place is told as \
+                         it is in the picture"
+                    )
+                } else {
+                    format!("the view of {address}")
+                },
+            )
+        };
+        let mut params = json!({ "format": "png" });
+        #[allow(clippy::float_cmp)]
+        if !of_the_view || scale != 1.0 || drawn_at < 1.0 {
             params["captureBeyondViewport"] = true.into();
-            params["clip"] = json!({ "x": 0, "y": 0, "width": size("width"),
-                                     "height": size("height").min(TALLEST), "scale": 1 });
+            params["clip"] = json!({ "x": clip[0], "y": clip[1], "width": clip[2],
+                                     "height": clip[3], "scale": drawn_at / scale });
         }
-        self.picture(
-            &session,
-            params,
-            format!(
-                "{} {}",
-                if whole { "the page at" } else { "the view of" },
-                seen::cut(&address, 300)
-            ),
-        )
-        .await
+        let taken = self.picture(&session, params, of).await?;
+        if let Some(tab) = self.state.known().here_mut() {
+            tab.pictured_at = of_the_view.then_some(drawn_at);
+        }
+        Ok(taken)
+    }
+
+    /// Where in the view `referred` is, whole.
+    async fn boxed(&self, referred: &Referred) -> Result<Rect, Stopped> {
+        let boxes = self
+            .call(
+                &referred.session,
+                "DOM.getBoxModel",
+                json!({ "backendNodeId": referred.element }),
+            )
+            .await?;
+        let Some(corners) = corners(&boxes["model"]["border"]) else {
+            return said(format!("{} takes no room on the page", referred.was));
+        };
+        let way = self.up(&referred.session, corners.to_vec()).await?;
+        Ok(around(&way[way.len() - 1].2))
+    }
+
+    /// How many of a screen's pixels one of the page's is.
+    fn scale(&self) -> f64 {
+        self.state.known().here().map_or(1.0, |tab| tab.scale)
     }
 
     async fn zoom(&self, [left, top, right, bottom]: [f64; 4]) -> Result<Done, Stopped> {
@@ -1236,8 +1985,11 @@ impl Browser {
             &session,
             json!({ "format": "png", "captureBeyondViewport": true,
                     "clip": { "x": left + x, "y": top + y, "width": width, "height": height,
-                              "scale": scale } }),
-            format!("part of {}", seen::cut(&address, 300)),
+                              "scale": scale / self.scale() } }),
+            format!(
+                "{left}, {top} to {right}, {bottom} of the view of {}",
+                seen::cut(&self.state.known().told_as(&address), 300)
+            ),
         )
         .await
     }
@@ -1257,29 +2009,48 @@ impl Browser {
         }
     }
 
-    fn read_console(&self) -> Result<String, Stopped> {
+    fn read_console(&self, after: Option<u64>, level: Option<Gravity>) -> Result<String, Stopped> {
         let mut known = self.state.known();
         let Some(tab) = known.here_mut() else {
             return said("no tab is open");
         };
-        let mut told = String::new();
-        for line in tab.log.iter().skip(tab.log_read) {
-            told.push_str(match line.level {
-                Level::Error => "error: ",
-                Level::Warning => "warning: ",
-                Level::Note => "log: ",
-            });
-            told.push_str(&line.text);
-            if let Some(from) = &line.from {
-                told.push_str(&format!(" ({from})"));
+        let first = tab.logged - tab.log.len() as u64 + 1;
+        let from = match after {
+            Some(after) => usize::try_from((after + 1).saturating_sub(first)).unwrap_or(usize::MAX),
+            None => tab.log_read,
+        };
+        let mut lines = Vec::new();
+        for (at, line) in tab.log.iter().enumerate().skip(from) {
+            let is_as_grave = match level {
+                None => true,
+                Some(Gravity::Warning) => line.level != Level::Note,
+                Some(Gravity::Error) => line.level == Level::Error,
+            };
+            if !is_as_grave {
+                continue;
             }
-            told.push('\n');
+            let level = match line.level {
+                Level::Error => "error",
+                Level::Warning => "warning",
+                Level::Note => "log",
+            };
+            let from = line.from.as_ref().map(|from| format!(" ({from})"));
+            let line = format!("{level}: {}{}", line.text, from.unwrap_or_default());
+            lines.push((first + at as u64, line));
         }
-        tab.log_read = tab.log.len();
+        let (told, to) = numbered(&lines);
+        let read = match to {
+            // What did not fit is still unread.
+            Some(to) => usize::try_from(to + 1 - first).unwrap_or(usize::MAX),
+            None => tab.log.len(),
+        };
+        if after.is_none() {
+            tab.log_read = read.max(tab.log_read);
+        }
         Ok(if told.is_empty() {
-            "the page has logged nothing since this was last read".to_owned()
+            "the page has logged nothing of that since".to_owned()
         } else {
-            shortened(told)
+            told
         })
     }
 
@@ -1296,85 +2067,184 @@ impl Browser {
             .ok_or_else(|| Stopped::Said(format!("no request has the number {number}")))
     }
 
-    async fn read_network(&self, body: Option<u64>) -> Result<Done, Stopped> {
-        if let Some(number) = body {
-            let (id, session, address) = self.answered(number)?;
-            let answered = self
-                .call(
-                    &session,
-                    "Network.getResponseBody",
-                    json!({ "requestId": id }),
-                )
-                .await
-                .map_err(|_| {
-                    Stopped::Said(format!(
-                        "what {address} was answered with is not kept: it has not come, or its \
-                         page is gone"
-                    ))
-                })?;
-            let text = answered["body"].as_str().unwrap_or_default();
-            if answered["base64Encoded"].as_bool() == Some(true) {
-                return Ok(Done::told(format!(
-                    "{address} was answered with {} bytes that are no text; save keeps them, as \
-                     request-{number}",
-                    text.len() / 4 * 3
-                )));
+    /// All of the request `number`: what was sent, and what it was answered with.
+    async fn one_request(&self, number: u64) -> Result<Done, Stopped> {
+        let (id, session, address) = self.answered(number)?;
+        let mut told = String::new();
+        {
+            let known = self.state.known();
+            let request = (known.here())
+                .and_then(|tab| tab.asked.iter().find(|request| request.number == number));
+            if let Some(request) = request {
+                let headers = |of: &[(String, String)]| -> String {
+                    of.iter()
+                        .map(|(name, says)| format!("{name}: {says}\n"))
+                        .collect()
+                };
+                told.push_str(&format!(
+                    "{} {address}\n{}",
+                    request.method,
+                    headers(&request.headers)
+                ));
+                told.push_str(&match &request.outcome {
+                    Outcome::Waiting => "\nno answer yet\n".to_owned(),
+                    Outcome::Answered(status, _) => {
+                        format!("\n{status}\n{}", headers(&request.answered))
+                    }
+                    Outcome::Failed(why) => format!("\nfailed, {why}\n"),
+                });
             }
-            return Ok(Done::read(shortened(
-                oath_core::text::reveal_keeping_lines(text).into_owned(),
-            )));
         }
+        let shown = |text: &str| oath_core::text::reveal_keeping_lines(text).into_owned();
+        let id = json!({ "requestId": id });
+        if let Ok(sent) = self
+            .call(&session, "Network.getRequestPostData", id.clone())
+            .await
+            && let Some(sent) = sent["postData"].as_str().filter(|sent| !sent.is_empty())
+            && let Some((head, rest)) = told.split_once("\n\n")
+        {
+            told = format!(
+                "{head}\n\n{}\n\n{rest}",
+                seen::cut(&shown(sent), LONGEST_READING / 4)
+            );
+        }
+        match self.call(&session, "Network.getResponseBody", id).await {
+            Err(Stopped::Gone) => return Err(Stopped::Gone),
+            Err(_) => told.push_str(
+                "\n(what it was answered with is not kept: it has not come, or its page is gone)\n",
+            ),
+            Ok(answered) => {
+                let text = answered["body"].as_str().unwrap_or_default();
+                told.push('\n');
+                if answered["base64Encoded"].as_bool() == Some(true) {
+                    told.push_str(&format!(
+                        "({} bytes that are no text; save keeps them, as request-{number})\n",
+                        text.len() / 4 * 3
+                    ));
+                } else {
+                    told.push_str(&shown(text));
+                }
+            }
+        }
+        Ok(Done::read(shortened(told)))
+    }
+
+    fn read_network(&self, after: Option<u64>, holds: Option<&str>) -> Result<String, Stopped> {
         let mut known = self.state.known();
+        let signed_in = known.as_them().is_some();
         let Some(tab) = known.here_mut() else {
             return said("no tab is open");
         };
-        let mut told = String::new();
+        let mut lines = Vec::new();
         for request in &tab.asked {
-            // One still waited for was told of, and is again once something came of it.
-            if request.number <= tab.asked_read {
+            // One told of while it waited is told again once something came of it.
+            let is_new = match (after, request.told) {
+                (Some(after), _) => request.number > after,
+                (None, None) => true,
+                (None, Some(whole)) => !whole && request.outcome != Outcome::Waiting,
+            };
+            let is_asked_for = holds.is_none_or(|part| {
+                crate::step::holds(&request.address, part)
+                    || crate::step::holds(&seen::readable(&request.address), part)
+            });
+            if !is_new || !is_asked_for {
                 continue;
             }
-            told.push_str(&format!(
-                "{} {} {} {}: {}{}\n",
+            // How long each took is no part of what they are, by which those that are alike are
+            // told together.
+            lines.push((
                 request.number,
-                request.method,
-                seen::cut(&request.address, 300),
-                request.kind,
-                match &request.outcome {
-                    Outcome::Waiting => "no answer yet".to_owned(),
-                    Outcome::Answered(status, kind) => format!("{status} {kind}"),
-                    Outcome::Failed(why) => format!("failed, {why}"),
-                },
-                request
-                    .took
-                    .map(|took| format!(", {took} ms"))
-                    .unwrap_or_default(),
+                format!(
+                    "{} {} {}: {}{}",
+                    request.method,
+                    seen::cut(&told_as(&request.address, signed_in), 300),
+                    request.kind,
+                    match &request.outcome {
+                        Outcome::Waiting => "no answer yet".to_owned(),
+                        Outcome::Answered(status, kind) => format!("{status} {kind}"),
+                        Outcome::Failed(why) => format!("failed, {why}"),
+                    },
+                    request
+                        .took
+                        .map(|took| format!("\u{0}{took}"))
+                        .unwrap_or_default(),
+                ),
             ));
         }
-        tab.asked_read = tab
-            .asked
-            .back()
-            .map_or(tab.asked_read, |request| request.number);
-        Ok(Done::read(if told.is_empty() {
-            "the page has asked for nothing since this was last read".to_owned()
+        let (told, to) = numbered(&lines);
+        // Those that did not fit are still to be told of.
+        let told_of = |number: u64| {
+            to.is_none_or(|to| number <= to) && lines.iter().any(|(of, _)| *of == number)
+        };
+        for request in &mut tab.asked {
+            if after.is_none() && told_of(request.number) {
+                request.told = Some(request.outcome != Outcome::Waiting);
+            }
+        }
+        Ok(if told.is_empty() {
+            "the page has asked for nothing of that since".to_owned()
         } else {
-            shortened(told)
-        }))
+            told
+        })
     }
 
     // ── Acting ─────────────────────────────────────────────────────────────
 
-    fn referred(&self, reference: &str) -> Result<Referred, Stopped> {
-        let known = self.state.known();
-        let tab = known.here();
-        match tab.and_then(|tab| tab.references.referred(reference)) {
-            Some(referred) => Ok(referred.clone()),
-            None if tab.is_some_and(|tab| tab.references.was_given(reference)) => said(format!(
-                "{reference} is of a page that is gone; read the page again for what is there now"
-            )),
-            None => said(format!(
-                "{reference} is no reference of this tab's; read_page and find give them"
-            )),
+    /// The element `which` is, by the reference a reading gave it or by what it is called: one that
+    /// is about to come up is waited for, and one of several alike is nobody's to choose.
+    async fn referred(&self, which: &str) -> Result<Referred, Stopped> {
+        if reading::is_a_reference(which) {
+            let known = self.state.known();
+            let tab = known.here();
+            return match tab.and_then(|tab| tab.references.referred(which)) {
+                Some(referred) => Ok(referred.clone()),
+                None if tab.is_some_and(|tab| tab.references.was_given(which)) => said(format!(
+                    "{which} is of a page that is gone; read the page again for what is there now"
+                )),
+                None => said(format!(
+                    "{which} is no reference of this tab's; read_page and find give them"
+                )),
+            };
+        }
+        let began = Instant::now();
+        loop {
+            let (things, address) = self.things().await?;
+            let called: Vec<Thing> = reading::called_so(&things, which)
+                .into_iter()
+                .map(|thing| Thing {
+                    inside: Vec::new(),
+                    ..thing.clone()
+                })
+                .collect();
+            match called.as_slice() {
+                [one] => {
+                    let mut known = self.state.known();
+                    let referred = known.here_mut().and_then(|tab| {
+                        let reference = tab.references.of(one)?;
+                        tab.references.referred(&reference).cloned()
+                    });
+                    return match referred {
+                        Some(referred) => Ok(referred),
+                        None => said(format!("{} cannot be worked", quoted(which))),
+                    };
+                }
+                [] if began.elapsed() < TO_COME_UP && !self.interrupted() => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                [] => {
+                    return said(format!(
+                        "nothing on the page is {which}; read_page tells what there is"
+                    ));
+                }
+                several => {
+                    let told = self.tell(several, &address, Filter::All, 1);
+                    return said(format!(
+                        "{} are {which}; say which by its `ref`:\n{}",
+                        several.len(),
+                        shortened_to(told, 2_000)
+                    ));
+                }
+            }
         }
     }
 
@@ -1459,14 +2329,18 @@ impl Browser {
                 .map(|value| json!({ "value": value }))
                 .collect();
             let answered = self
-                .call(
+                .unless_a_box(self.call(
                     &at.0,
                     "Runtime.callFunctionOn",
                     json!({ "functionDeclaration": function, "objectId": object,
                             "arguments": arguments, "returnByValue": by_value,
                             "awaitPromise": true, "userGesture": true }),
-                )
+                ))
                 .await?;
+            // A box of the page's own came of it, which holds the rest.
+            let Some(answered) = answered else {
+                return Ok(json!({ "value": { "how": "box" } }));
+            };
             if let Some(details) = answered.get("exceptionDetails") {
                 tracing::debug!(%details, "a script of the host's own failed in a page");
                 return said(format!("{} could not be worked", referred.was));
@@ -1474,6 +2348,26 @@ impl Browser {
             return Ok(answered["result"].clone());
         }
         said(format!("{} could not be worked", referred.was))
+    }
+
+    /// What `call` comes to, or nothing where the page puts up a box that holds it.
+    async fn unless_a_box(
+        &self,
+        call: impl Future<Output = Result<Value, Stopped>>,
+    ) -> Result<Option<Value>, Stopped> {
+        let mut changes = self.state.changes();
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                biased;
+                answered = &mut call => return answered.map(Some),
+                _ = changes.changed() => {
+                    if self.state.known().here().is_some_and(|tab| tab.dialog.is_some()) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
     }
 
     async fn bring_into_view(&self, referred: &Referred) -> Result<(), Stopped> {
@@ -1498,20 +2392,26 @@ impl Browser {
         }
     }
 
-    /// Where in the view `session`'s page has its top left corner.
-    async fn corner(&self, session: &str) -> Result<(f64, f64), Stopped> {
-        let (mut x, mut y) = (0.0, 0.0);
-        let mut of = session.to_owned();
+    /// Where the points `at`, told as `session`'s page has them, are in the view, through each frame
+    /// that is another process's; and with that, for each page on the way up, where they are in it,
+    /// first in the page itself.
+    async fn up(
+        &self,
+        session: &str,
+        at: Vec<(f64, f64)>,
+    ) -> Result<Vec<(String, Option<i64>, Vec<(f64, f64)>)>, Stopped> {
+        let mut way = vec![(session.to_owned(), None, at)];
         loop {
+            let (of, _, at) = &way[way.len() - 1];
             let (frame, parent) = {
                 let known = self.state.known();
-                match known.sessions.get(&of) {
+                match known.sessions.get(of) {
                     Some(attached) => (attached.frame.clone(), attached.parent.clone()),
                     None => return said("what it is in is gone"),
                 }
             };
             let Some(parent) = parent else {
-                return Ok((x, y));
+                return Ok(way);
             };
             let Some(owner) = self.owner(&parent, &frame).await else {
                 return said("what it is in is gone");
@@ -1523,11 +2423,95 @@ impl Browser {
                     json!({ "backendNodeId": owner }),
                 )
                 .await?;
-            let at = |i: usize| boxes["model"]["content"][i].as_f64().unwrap_or(0.0);
-            x += at(0);
-            y += at(1);
-            of = parent;
+            let (wide, high) = self.view_of(of).await?;
+            let corner = |i: usize| {
+                let of = |i: usize| boxes["model"]["content"][i].as_f64().unwrap_or(0.0);
+                (of(i * 2), of(i * 2 + 1))
+            };
+            // Its frame may be drawn smaller, larger or turned.
+            let (first, across, down) = (corner(0), corner(1), corner(3));
+            let through = |(x, y): &(f64, f64)| {
+                let (x, y) = (x / wide.max(1.0), y / high.max(1.0));
+                (
+                    (down.0 - first.0).mul_add(y, (across.0 - first.0).mul_add(x, first.0)),
+                    (down.1 - first.1).mul_add(y, (across.1 - first.1).mul_add(x, first.1)),
+                )
+            };
+            let at = at.iter().map(through).collect();
+            way.push((parent, Some(owner), at));
         }
+    }
+
+    /// How large the view of `session`'s page is, by its own measure.
+    async fn view_of(&self, session: &str) -> Result<(f64, f64), Stopped> {
+        let metrics = self
+            .call(session, "Page.getLayoutMetrics", json!({}))
+            .await?;
+        let size = |name: &str| {
+            metrics["cssLayoutViewport"][name]
+                .as_f64()
+                .unwrap_or_default()
+        };
+        Ok((size("clientWidth"), size("clientHeight")))
+    }
+
+    /// What lies over the point `at` of `session`'s page, where it is not of the frame `frame` or in
+    /// one that is in it, nor the element `owner`.
+    async fn lies_over(
+        &self,
+        session: &str,
+        at: (f64, f64),
+        frame: Option<&str>,
+        owner: Option<i64>,
+    ) -> Result<Option<String>, Stopped> {
+        let metrics = self
+            .call(session, "Page.getLayoutMetrics", json!({}))
+            .await?;
+        let scrolled = |name: &str| {
+            metrics["cssLayoutViewport"][name]
+                .as_f64()
+                .unwrap_or_default()
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let point = json!({ "x": (at.0 + scrolled("pageX")).round() as i64,
+                            "y": (at.1 + scrolled("pageY")).round() as i64 });
+        let hit = match self.call(session, "DOM.getNodeForLocation", point).await {
+            Ok(hit) => hit,
+            Err(Stopped::Gone) => return Err(Stopped::Gone),
+            // Nothing is there but the page itself.
+            Err(_) => return Ok(None),
+        };
+        let element = hit["backendNodeId"].as_i64();
+        let of = hit["frameId"].as_str().unwrap_or_default();
+        let is_it = match (owner, frame) {
+            (Some(owner), _) => element == Some(owner),
+            (None, Some(frame)) => of == frame || self.is_in(session, of, frame).await?,
+            (None, None) => true,
+        };
+        let Some(element) = element.filter(|_| !is_it) else {
+            return Ok(None);
+        };
+        let what = Referred {
+            session: session.to_owned(),
+            frame: of.to_owned(),
+            element,
+            was: "it".to_owned(),
+        };
+        let named = self.on(&what, NAMED, &[]).await?;
+        Ok(Some(named.as_str().unwrap_or("something else").to_owned()))
+    }
+
+    /// Whether the frame `inner` is somewhere in the frame `outer`, both of `session`.
+    async fn is_in(&self, session: &str, inner: &str, outer: &str) -> Result<bool, Stopped> {
+        fn within(tree: &Value, inner: &str, outer: &str, inside: bool) -> bool {
+            let id = tree["frame"]["id"].as_str().unwrap_or_default();
+            let inside = inside || id == outer;
+            (inside && id == inner)
+                || (tree["childFrames"].as_array().into_iter().flatten())
+                    .any(|child| within(child, inner, outer, inside))
+        }
+        let frames = self.call(session, "Page.getFrameTree", json!({})).await?;
+        Ok(within(&frames["frameTree"], inner, outer, false))
     }
 
     /// Where `target` is in the view, brought into it, and nothing lying over it where it is to
@@ -1536,31 +2520,30 @@ impl Browser {
         let reference = match target {
             Target::Place { x, y } => {
                 let view = self.view();
-                if !(0.0..f64::from(view.0)).contains(x) || !(0.0..f64::from(view.1)).contains(y) {
+                let drawn_at = (self.state.known().here()).map_or(Some(1.0), |tab| tab.pictured_at);
+                let Some(drawn_at) = drawn_at else {
+                    return said(
+                        "a place is told in a picture of the view, and the last one was of more or \
+                         less than that: take one of the view, or name the element",
+                    );
+                };
+                let picture = (f64::from(view.0) * drawn_at, f64::from(view.1) * drawn_at);
+                if !(0.0..picture.0).contains(x) || !(0.0..picture.1).contains(y) {
                     return said(format!(
-                        "{x}, {y} is outside the view, which is {} by {}",
-                        view.0, view.1
+                        "{x}, {y} is outside the view, whose picture is {:.0} by {:.0}",
+                        picture.0, picture.1
                     ));
                 }
                 return Ok(Spot {
-                    x: *x,
-                    y: *y,
+                    x: x / drawn_at,
+                    y: y / drawn_at,
                     what: format!("{x}, {y}"),
                 });
             }
             Target::Element { reference } => reference,
         };
-        let referred = self.referred(reference)?;
+        let referred = self.referred(reference).await?;
         self.bring_into_view(&referred).await?;
-        // Where its page has it, and what lies over it there.
-        let found = self.on(&referred, WHERE, &[]).await?;
-        if let (true, Some(over)) = (pressed, found["over"].as_str()) {
-            return said(format!(
-                "{} is under {}, which would be pressed in its place; close or move that first",
-                referred.was,
-                seen::cut(&seen::tidy(over), 200)
-            ));
-        }
         let quads = self
             .call(
                 &referred.session,
@@ -1568,19 +2551,78 @@ impl Browser {
                 json!({ "backendNodeId": referred.element }),
             )
             .await?;
-        let (left, top) = self.corner(&referred.session).await?;
-        let middle = quads["quads"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(middle)
-            .next();
-        let Some((x, y)) = middle else {
+        let quads: Vec<[(f64, f64); 4]> = (quads["quads"].as_array().into_iter().flatten())
+            .filter_map(corners)
+            .collect();
+        if quads.is_empty() {
             return said(format!("{} takes no room on the page", referred.was));
+        }
+        // The middle of what is in view of the first part of it that is.
+        let (wide, high) = self.view_of(&referred.session).await?;
+        let seen = quads.iter().enumerate().find_map(|(which, quad)| {
+            let whole = around(quad);
+            let seen = whole.and(Rect {
+                left: 0.0,
+                top: 0.0,
+                right: wide,
+                bottom: high,
+            });
+            let at = |from: f64, to: f64| f64::midpoint(from, to);
+            seen.is_something().then(|| {
+                (
+                    which,
+                    whole,
+                    (at(seen.left, seen.right), at(seen.top, seen.bottom)),
+                )
+            })
+        });
+        let Some((which, whole, at)) = seen else {
+            return said(format!(
+                "{} is outside the view, and does not come into it",
+                referred.was
+            ));
         };
+        let part = |at: f64, from: f64, to: f64| ((at - from) / (to - from)).clamp(0.0, 1.0);
+        let way = self.up(&referred.session, vec![at]).await?;
+        if pressed {
+            // What lies over it in its own page, and over the frame it is in, in each page above.
+            let found = self
+                .on(
+                    &referred,
+                    WHERE,
+                    &[
+                        json!(which),
+                        json!(part(at.0, whole.left, whole.right)),
+                        json!(part(at.1, whole.top, whole.bottom)),
+                    ],
+                )
+                .await?;
+            let mut over = found["over"].as_str().map(str::to_owned);
+            for (of, owner, at) in &way {
+                if over.is_none() {
+                    let frame = owner.is_none().then_some(referred.frame.as_str());
+                    over = self.lies_over(of, at[0], frame, *owner).await?;
+                }
+            }
+            if let Some(over) = over {
+                return said(format!(
+                    "{} is under {}, which would be pressed in its place; close or move that first",
+                    referred.was,
+                    seen::cut(&seen::tidy(&over), 200)
+                ));
+            }
+        }
+        let (x, y) = way[way.len() - 1].2[0];
+        let view = self.view();
+        if !(0.0..f64::from(view.0)).contains(&x) || !(0.0..f64::from(view.1)).contains(&y) {
+            return said(format!(
+                "{} is outside the view, and does not come into it",
+                referred.was
+            ));
+        }
         Ok(Spot {
-            x: x + left,
-            y: y + top,
+            x,
+            y,
             what: referred.was,
         })
     }
@@ -1625,6 +2667,7 @@ impl Browser {
             self.mouse("mouseReleased", &spot, button, count, held)
                 .await?;
             if self.interrupted() {
+                self.so_far().cut = count < times;
                 break;
             }
         }
@@ -1642,7 +2685,7 @@ impl Browser {
     /// Whether something now holds the page.
     fn interrupted(&self) -> bool {
         let known = self.state.known();
-        known.leaving.is_some() || known.here().is_none_or(|tab| tab.dialog.is_some())
+        known.is_held() || known.here().is_none_or(|tab| tab.dialog.is_some())
     }
 
     async fn drag(&self, from: &Target, to: &Target) -> Result<Done, Stopped> {
@@ -1761,24 +2804,33 @@ impl Browser {
         Ok(())
     }
 
-    async fn type_text(&self, text: &str) -> Result<Done, Stopped> {
+    /// Type `text`, and what is left of it once its page would send something `at_once`; whether
+    /// Enter is pressed after is for that to be noted with it.
+    async fn type_text(&self, text: &str, enter: bool, at_once: bool) -> Result<Done, Stopped> {
         let (session, _) = self.here()?;
         // Key by key where a person would, so that a page that answers each does; what is long
         // goes in at once, as if it were pasted.
-        let by_keys = text.chars().count() <= 500;
+        let whole = text.chars().count();
+        let by_keys = whole <= 500 && !at_once;
         let mut written = String::new();
+        let mut typed = 0;
         if by_keys {
             for sign in text.chars() {
                 match keys::typing(sign) {
                     Some((key, shift)) if by_keys => {
                         if !written.is_empty() {
+                            typed += written.chars().count();
                             self.insert(&session, &std::mem::take(&mut written)).await?;
+                        }
+                        if self.interrupted() {
+                            break;
                         }
                         let held = Held {
                             shift,
                             ..Held::default()
                         };
                         let chord = Chord { held, key };
+                        typed += 1;
                         self.key("keyDown", &chord).await?;
                         if self.interrupted() {
                             break;
@@ -1792,13 +2844,30 @@ impl Browser {
             text.clone_into(&mut written);
         }
         if !written.is_empty() && !self.interrupted() {
+            typed += written.chars().count();
             self.insert(&session, &written).await?;
         }
+        self.so_far().rest = if typed < whole {
+            Some(Step::Type {
+                text: text.chars().skip(typed).collect(),
+                at: None,
+                enter,
+            })
+        } else {
+            enter.then(|| Step::Key {
+                keys: "Enter".to_owned(),
+                repeat: None,
+            })
+        };
         self.settle().await?;
-        Ok(Done::told(format!(
-            "typed {} characters",
-            text.chars().count()
-        )))
+        Ok(Done::told(if typed < whole {
+            format!(
+                "typed {typed} of {whole} characters, and then the page was held by what came \
+                 of them"
+            )
+        } else {
+            format!("typed {whole} characters")
+        }))
     }
 
     async fn insert(&self, session: &str, text: &str) -> Result<(), Stopped> {
@@ -1807,16 +2876,23 @@ impl Browser {
     }
 
     async fn form_input(&self, reference: &str, value: &Given) -> Result<Done, Stopped> {
-        let referred = self.referred(reference)?;
+        let referred = self.referred(reference).await?;
         self.bring_into_view(&referred).await?;
         let given = match value {
             Given::Ticked(ticked) => json!(ticked),
             Given::Number(number) => json!(number.to_string()),
             Given::Words(words) => json!(words),
         };
+        self.so_far().begun = true;
         let came = self.on(&referred, FILL, &[given]).await?;
         match came["how"].as_str() {
             Some("done") => {}
+            Some("box") => {
+                return Ok(Done::told(format!(
+                    "{} was given it, and the page put up a box of its own",
+                    referred.was
+                )));
+            }
             // One that is ticked by being pressed is.
             Some("press") => {
                 let at = Target::Element {
@@ -1849,9 +2925,16 @@ impl Browser {
             }
         }
         self.settle().await?;
+        if self.interrupted() {
+            return Ok(Done::told(format!("{} is filled in", referred.was)));
+        }
         let holds = self.on(&referred, HOLDS, &[]).await.ok();
         Ok(Done::read(match holds.as_ref().and_then(Value::as_str) {
-            Some(holds) => format!("{} now holds {:?}", referred.was, seen::cut(holds, 200)),
+            Some(holds) => format!(
+                "{} now holds {}",
+                referred.was,
+                quoted(&seen::cut(holds, 200))
+            ),
             None => format!("{} is filled in", referred.was),
         }))
     }
@@ -1864,12 +2947,23 @@ impl Browser {
         let Some(dialog) = dialog else {
             return said("the page has put up no box to answer");
         };
-        let mut params = json!({ "accept": accept });
-        if let Some(text) = text {
-            params["promptText"] = text.into();
+        if let Some(request) = &dialog.request {
+            if accept {
+                return said(format!(
+                    "{}, which are your person's to give: ask them to take this browser over",
+                    dialog.message
+                ));
+            }
+            self.name_and_password(request, None);
+        } else {
+            let mut params = json!({ "accept": accept });
+            if let Some(text) = text {
+                params["promptText"] = text.into();
+            }
+            self.wire
+                .call(Some(&dialog.session), "Page.handleJavaScriptDialog", params)
+                .await?;
         }
-        self.call(&dialog.session, "Page.handleJavaScriptDialog", params)
-            .await?;
         self.until(Duration::from_secs(5), |browser| {
             browser
                 .state
@@ -1885,12 +2979,36 @@ impl Browser {
         )))
     }
 
+    /// Answer the server that waits on `request` for a name and a password with `given`, or go on
+    /// without.
+    fn name_and_password(&self, request: &str, given: Option<(&str, &str)>) {
+        let answer = match given {
+            Some((name, password)) => json!({ "response": "ProvideCredentials",
+                                              "username": name, "password": password }),
+            None => json!({ "response": "CancelAuth" }),
+        };
+        self.wire.tell(
+            None,
+            "Fetch.continueWithAuth",
+            json!({ "requestId": request, "authChallengeResponse": answer }),
+        );
+        let mut known = self.state.known();
+        for tab in &mut known.tabs {
+            (tab.dialog).take_if(|dialog| dialog.request.as_deref() == Some(request));
+        }
+    }
+
     // ── Waiting and checking ───────────────────────────────────────────────
 
     async fn wait(&self, seconds: Option<f64>, until: Option<&Expected>) -> Result<Done, Stopped> {
         let long = seconds.map(|seconds| Duration::from_secs_f64(seconds.clamp(0.0, MOST_SECONDS)));
         let Some(expected) = until else {
-            tokio::time::sleep(long.unwrap_or_default()).await;
+            let (began, long) = (Instant::now(), long.unwrap_or_default());
+            // A page that waits for somebody's word does nothing more meanwhile.
+            while began.elapsed() < long && !self.state.known().is_held() {
+                let left = long.saturating_sub(began.elapsed());
+                tokio::time::sleep(left.min(Duration::from_millis(200))).await;
+            }
             self.settle().await?;
             return Ok(Done::told("waited"));
         };
@@ -1909,6 +3027,10 @@ impl Browser {
     async fn expect(&self, expected: &Expected, long: Duration) -> Result<Option<String>, Stopped> {
         let began = Instant::now();
         loop {
+            // What it waits for may wait for this.
+            if self.state.known().is_held() {
+                self.settle().await?;
+            }
             let why = self.holds(expected).await?;
             if why.is_none() || began.elapsed() >= long {
                 return Ok(why);
@@ -1935,15 +3057,21 @@ impl Browser {
                 tab.dialog.clone(),
             )
         };
+        // What is asked of a page is not asked of the one before it, nor of none.
+        if self.state.known().here().is_some_and(|tab| tab.coming) {
+            return Ok(Some("the page is still to come".to_owned()));
+        }
         if let Some(part) = &expected.address
             && !address.contains(part.as_str())
+            && !seen::readable(&address).contains(part.as_str())
         {
+            let address = self.state.known().told_as(&address);
             return Ok(Some(format!("the page is at {}", seen::cut(&address, 300))));
         }
         if expected.no_errors && errors > 0 {
             return Ok(Some(format!(
-                "the page has logged {errors} errors, the last {:?}",
-                last_error.unwrap_or_default()
+                "the page has logged {errors} errors, the last {}",
+                quoted(&last_error.unwrap_or_default())
             )));
         }
         if expected.no_failed_requests && failures > 0 {
@@ -1962,8 +3090,8 @@ impl Browser {
         }
         if let Some(dialog) = dialog {
             return Ok(Some(format!(
-                "the page waits on a box of its own, {:?}",
-                dialog.message
+                "the page waits on a box of its own, {}",
+                quoted(&dialog.message)
             )));
         }
         let (things, _) = self.things().await?;
@@ -1971,13 +3099,14 @@ impl Browser {
         for thing in &things {
             everything_said(thing, &mut words);
         }
-        let words = squeezed(&words.join(" "));
-        let there = |text: &str| words.contains(&squeezed(text));
+        // Words that stand together may be several texts of the page's, and one text several lines.
+        let words = seen::squeezed(&words.join(" "));
+        let there = |text: &str| words.contains(&seen::squeezed(&seen::tidy(text)));
         if let Some(text) = expected.text.as_deref().filter(|text| !there(text)) {
-            return Ok(Some(format!("the page does not say {text:?}")));
+            return Ok(Some(format!("the page does not say {}", quoted(text))));
         }
         if let Some(text) = expected.no_text.as_deref().filter(|text| there(text)) {
-            return Ok(Some(format!("the page says {text:?}")));
+            return Ok(Some(format!("the page says {}", quoted(text))));
         }
         if let Some(element) = &expected.element
             && !is_there(&things, element)
@@ -2007,14 +3136,16 @@ impl Browser {
     pub fn news(&self) -> Vec<String> {
         let mut known = self.state.known();
         let mut news = std::mem::take(&mut known.news);
+        let signed_in = known.as_them().is_some();
         if let Some(tab) = known.here_mut() {
             if let Some(why) = &tab.broke {
                 news.push(why.clone());
             }
             if let Some(dialog) = &tab.dialog {
                 news.push(format!(
-                    "the page waits on a box of its own, {} {:?}: answer it with answer_dialog",
-                    dialog.kind, dialog.message
+                    "the page waits on a box of its own, {} {}: answer it with answer_dialog",
+                    dialog.kind,
+                    quoted(&dialog.message)
                 ));
             }
             let errors: Vec<String> = tab
@@ -2035,28 +3166,21 @@ impl Browser {
                     )
                 });
             }
-            let failed: Vec<String> = tab
-                .asked
-                .iter()
-                .filter(|request| request.number > tab.failures_told)
-                .filter_map(|request| match &request.outcome {
-                    Outcome::Failed(why) if why != "given up by the page" => {
-                        Some(format!("{} ({why})", seen::cut(&request.address, 200)))
-                    }
-                    Outcome::Answered(status, _) if *status >= 400 => {
-                        Some(format!("{} ({status})", seen::cut(&request.address, 200)))
-                    }
-                    _ => None,
+            let failed: Vec<String> = (tab.asked.iter_mut())
+                .filter(|request| !(request.failing_told || request.apart))
+                .filter_map(|request| {
+                    let why = match &request.outcome {
+                        Outcome::Failed(why) if why != "given up by the page" => why.clone(),
+                        Outcome::Answered(status, _) if *status >= 400 => status.to_string(),
+                        _ => return None,
+                    };
+                    request.failing_told = true;
+                    Some(format!(
+                        "{} ({why})",
+                        seen::cut(&told_as(&request.address, signed_in), 200)
+                    ))
                 })
                 .collect();
-            tab.failures_told = tab
-                .asked
-                .iter()
-                .rev()
-                .find(|request| request.outcome != Outcome::Waiting)
-                .map_or(tab.failures_told, |request| {
-                    request.number.max(tab.failures_told)
-                });
             if !failed.is_empty() {
                 let more = failed.len().saturating_sub(3);
                 let mut told = format!(
@@ -2097,16 +3221,37 @@ fn in_order(
     ordered
 }
 
-/// The middle of one part of an element, where that has any room.
-fn middle(quad: &Value) -> Option<(f64, f64)> {
+/// The corners of one part of an element, where that has any room.
+fn corners(quad: &Value) -> Option<[(f64, f64); 4]> {
     let at = |i: usize| quad.get(i).and_then(Value::as_f64);
-    let xs = [at(0)?, at(2)?, at(4)?, at(6)?];
-    let ys = [at(1)?, at(3)?, at(5)?, at(7)?];
-    let span = |of: &[f64; 4]| {
-        of.iter().copied().fold(f64::MIN, f64::max) - of.iter().copied().fold(f64::MAX, f64::min)
-    };
-    (span(&xs) >= 1.0 && span(&ys) >= 1.0)
-        .then(|| (xs.iter().sum::<f64>() / 4.0, ys.iter().sum::<f64>() / 4.0))
+    let corners = [
+        (at(0)?, at(1)?),
+        (at(2)?, at(3)?),
+        (at(4)?, at(5)?),
+        (at(6)?, at(7)?),
+    ];
+    around(&corners).is_something().then_some(corners)
+}
+
+/// The rectangle around `points`.
+fn around(points: &[(f64, f64)]) -> Rect {
+    let least = |of: fn(&(f64, f64)) -> f64| points.iter().map(of).fold(f64::MAX, f64::min);
+    let most = |of: fn(&(f64, f64)) -> f64| points.iter().map(of).fold(f64::MIN, f64::max);
+    Rect {
+        left: least(|at| at.0),
+        top: least(|at| at.1),
+        right: most(|at| at.0),
+        bottom: most(|at| at.1),
+    }
+}
+
+/// Do `work`, which may take long, beside what else is done.
+async fn beside<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Stopped> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| Stopped::Said(format!("the page could not be read: {error}")))
 }
 
 fn find_thing<'a>(things: &'a [Thing], referred: &Referred) -> Option<&'a Thing> {
@@ -2138,38 +3283,81 @@ fn everything_said(thing: &Thing, into: &mut Vec<String>) {
     }
 }
 
-fn squeezed(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-/// Whether something of a page is `element`: by its role and its words between quotes where it
-/// is written so, and by a good likeness where it is not.
+/// Whether something of a page is `element`, by its role, its name or both.
 fn is_there(things: &[Thing], element: &str) -> bool {
-    let quoted = element
-        .split_once('"')
-        .and_then(|(role, rest)| Some((role.trim(), rest.rsplit_once('"')?.0)));
-    match quoted {
-        Some((role, name)) => {
-            let name = squeezed(name);
-            any(things, &|thing| {
-                (role.is_empty() || thing.role == role.to_lowercase())
-                    && thing.role != "text"
-                    && squeezed(&thing.name).contains(&name)
-            })
-        }
-        None => reading::like(things, element, 1)
-            .first()
-            .is_some_and(|(how_well, _)| *how_well >= 0.8),
-    }
+    !reading::called_so(things, element).is_empty()
 }
 
-fn any(things: &[Thing], is: &impl Fn(&Thing) -> bool) -> bool {
-    things
+/// `lines`, each with its number, as many as fit in a reading, those that are alike told once with
+/// how often: a page may ask for one thing, or say one, hundreds of times. How long one took, after
+/// a zero byte, is told of the first. Second, the last that is told of, where not all fit.
+fn numbered(lines: &[(u64, String)]) -> (String, Option<u64>) {
+    struct Alike<'a> {
+        first: u64,
+        last: u64,
+        times: usize,
+        line: &'a str,
+        took: Option<&'a str>,
+    }
+    let mut found: HashMap<&str, usize> = HashMap::new();
+    let mut each: Vec<Alike<'_>> = Vec::new();
+    let (mut long, mut to) = (0, None);
+    for (number, line) in lines {
+        let (line, took) = match line.split_once('\0') {
+            Some((line, took)) => (line, Some(took)),
+            None => (line.as_str(), None),
+        };
+        if let Some(at) = found.get(line) {
+            let alike = &mut each[*at];
+            alike.times += 1;
+            alike.last = *number;
+        } else {
+            long += line.len() + 60;
+            if long > LONGEST_READING && !each.is_empty() {
+                break;
+            }
+            found.insert(line, each.len());
+            each.push(Alike {
+                first: *number,
+                last: *number,
+                times: 1,
+                line,
+                took,
+            });
+        }
+        to = Some(*number);
+    }
+    let left = lines
         .iter()
-        .any(|thing| is(thing) || any(&thing.inside, is))
+        .filter(|(number, _)| to.is_none_or(|to| *number > to))
+        .count();
+    let mut told = String::new();
+    for Alike {
+        first,
+        last,
+        times,
+        line,
+        took,
+    } in each
+    {
+        told.push_str(&format!("{first} {line}"));
+        if let Some(took) = took {
+            told.push_str(&format!(", {took} ms"));
+        }
+        if times > 1 {
+            told.push_str(&format!(" ({times} times, the last {last})"));
+        }
+        told.push('\n');
+    }
+    match to.filter(|_| left > 0) {
+        Some(to) => {
+            told.push_str(&format!(
+                "({left} more: read again for them, or `after` {to})\n"
+            ));
+            (told, Some(to))
+        }
+        None => (told, None),
+    }
 }
 
 /// `text`, cut at a line where it is longer than a reading may be, saying so.
@@ -2192,7 +3380,7 @@ fn shortened_to(mut text: String, most: usize) -> String {
         text.push('\n');
     }
     text.push_str(&format!(
-        "({left} lines more: read part of it by a `ref`, or by a filter)\n"
+        "({left} lines more: read part of it with read_page and a `ref`)\n"
     ));
     text
 }
@@ -2250,3 +3438,9 @@ const FILL: &str = include_str!("scripts/fill.js");
 
 /// What a form's element holds.
 const HOLDS: &str = include_str!("scripts/holds.js");
+
+/// What an element is, for saying so.
+const NAMED: &str = include_str!("scripts/named.js");
+
+/// Where a link leads.
+const LEADS: &str = include_str!("scripts/leads.js");

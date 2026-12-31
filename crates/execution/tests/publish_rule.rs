@@ -165,6 +165,51 @@ fn a_processs_network_is_asked_at_the_profile_layer_and_a_value_at_the_compiled_
     assert!(reveal[0].trusted);
 }
 
+// A browser signed in as its person, and what it sends there, are asked about for a session at
+// most; and what is sent with a password filled in each time, as a secret's value is.
+#[test]
+fn a_signed_in_browser_is_asked_about_for_a_session_at_most_and_a_password_each_time() {
+    use oath_core::capability::{
+        ApprovalResolution as Said, BUILT_IN_SEND_SECRET_RULE, BUILT_IN_SIGNED_IN_RULE,
+        answer_offered, is_process_only,
+    };
+    for (name, rule, layer, offered) in [
+        (
+            "browser.signed_in",
+            BUILT_IN_SIGNED_IN_RULE,
+            PolicyLayer::Profile,
+            [true, true, true, false],
+        ),
+        (
+            "browser.send",
+            BUILT_IN_SIGNED_IN_RULE,
+            PolicyLayer::Profile,
+            [true, true, true, false],
+        ),
+        (
+            "browser.send_secret",
+            BUILT_IN_SEND_SECRET_RULE,
+            PolicyLayer::CompiledSafety,
+            [true, false, false, false],
+        ),
+    ] {
+        let capability = name.parse().unwrap();
+        let rules = built_in_rules(&capability);
+        assert_eq!((rules[0].id, rules[0].source), (rule, layer), "{name}");
+        assert_eq!(rules[0].effect, PolicyEffect::RequireApproval);
+        assert!(is_process_only(&capability), "{name}");
+        let answers = [
+            Said::AllowedOnce,
+            Said::AllowedTask,
+            Said::AllowedSession,
+            Said::AllowedPolicy,
+        ]
+        .map(|said| answer_offered(&capability, said));
+        assert_eq!(answers, offered, "{name}");
+        assert!(answer_offered(&capability, Said::Denied));
+    }
+}
+
 // The host's built-in rule for a secret path's read, `REQUIRE_APPROVAL` for
 // `workspace.secret_path_read` at the profile layer, as a classified path's
 // write's is: enforced, asked about with no rule stored, a policy file's

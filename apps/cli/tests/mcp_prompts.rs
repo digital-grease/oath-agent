@@ -319,7 +319,7 @@ async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person
         .collect();
     assert_eq!(
         names,
-        ["next", "now", "programs", "redo", "tell", "undo"],
+        ["browser", "next", "now", "programs", "redo", "tell", "undo"],
         "no server reached yet"
     );
 
@@ -344,9 +344,14 @@ async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person
         .cloned()
         .expect("the commands are offered again once the prompt ends");
     let commands = &offered["params"]["update"]["availableCommands"];
-    assert_eq!(commands[0]["name"], "mcp.tracker.triage", "{commands}");
+    let triage = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "mcp.tracker.triage")
+        .unwrap_or_else(|| panic!("{commands}"));
     assert!(
-        commands[0]["input"]["hint"]
+        triage["input"]["hint"]
             .as_str()
             .unwrap()
             .contains("issue=..."),

@@ -861,7 +861,8 @@ fn inside_tmux_and_over_ssh_the_client_takes_only_what_they_forward() {
     let (status, after) = terminal.wait();
     assert!(status.success(), "{}", terminal.text());
     terminal.given_back(&after, true);
-    assert!(terminal.printed_after().contains("\nthe build is fixed"));
+    let printed = terminal.printed_after();
+    assert!(printed.contains("\nthe build is fixed"), "{printed:?}");
 }
 
 // `just install` installs `oath` alone, with `cargo install` from the clone

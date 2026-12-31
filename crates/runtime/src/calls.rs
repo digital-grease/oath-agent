@@ -126,7 +126,9 @@ impl CallLedger<'_> {
                 || name == crate::resources::TOOL
                 || name == crate::searching::TOOL
                 // And what is typed at a page of the web, or the address it is sent to.
-                || matches!(name, crate::browsers::GO | crate::browsers::DO) =>
+                || crate::browsers::is_the_hosts_own(name)
+                || (name == crate::browsers::TOOL
+                    && crate::browsers::as_them_at(&call.arguments).is_some()) =>
             {
                 crate::extensions::screen_sent(&call.arguments).map(|reason| {
                     format!(
@@ -520,13 +522,15 @@ impl CallLedger<'_> {
             workspace_id,
             operation: None,
         };
-        let worded = self
-            .catalog
-            .search_question(&context, call)
-            .or_else(|| browsers_question(call, capability, resource_scope));
+        let worded = self.catalog.search_question(&context, call).or_else(|| {
+            let through = self.catalog.signed_in_through(&call.arguments);
+            browsers_question(call, capability, resource_scope, &through)
+        });
         let mut reason = match worded {
             Some(question) => match asker {
                 Asker::Model => question,
+                // The host asks itself as a list of steps is done, whoever asked for the list.
+                Asker::Code if crate::browsers::is_the_hosts_own(&call.name) => question,
                 Asker::Code => format!("from Python, {question}"),
                 Asker::Program(name) => format!(
                     "the agent program {} asks: {question}",
@@ -752,6 +756,7 @@ fn browsers_question(
     call: &ToolCall,
     capability: &oath_core::capability::Capability,
     scope: &oath_core::capability::ResourceScope,
+    through: &[String],
 ) -> Option<String> {
     use oath_core::capability::ResourceScope;
     use oath_core::egress::NetworkDestination::{Host, HostSuffix};
@@ -760,7 +765,7 @@ fn browsers_question(
         return None;
     };
     let capability = capability.to_string();
-    let to = if capability == "network.lan" {
+    let to = if capability == "network.lan" || capability == "browser.trust" {
         on_your_network(destinations)
     } else {
         let mut names: Vec<String> = Vec::new();
@@ -785,9 +790,28 @@ fn browsers_question(
             names
         }
     };
-    Some(format!(
-        "its browser would go to {to}, until it leaves there ({capability}); {steps}"
-    ))
+    Some(match capability.as_str() {
+        "browser.signed_in" => format!(
+            "its browser would open {to} signed in as you, and go nowhere else{} ({capability}): \
+             what it reads there goes to its model, and each change a page there would send is \
+             put to you first; {steps}",
+            if through.is_empty() {
+                String::new()
+            } else {
+                let names = oath_core::text::reveal(&through.join(", ")).into_owned();
+                format!(" but where that site sends you to sign in, {names}")
+            }
+        ),
+        "browser.send" | "browser.send_secret" => {
+            format!("{steps}: to {to} ({capability})")
+        }
+        "browser.trust" => format!("{steps}; it is {to} ({capability})"),
+        _ if call.name == crate::browsers::REACH => format!(
+            "{steps}, would ask {to} for what it is made of, and could send them anything it is \
+             given, for as long as that browser runs ({capability})"
+        ),
+        _ => format!("its browser would go to {to}, until it leaves there ({capability}); {steps}"),
+    })
 }
 
 /// Where on its person's own network `destinations` say, in the words of a

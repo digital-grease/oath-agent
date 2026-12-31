@@ -512,6 +512,9 @@ pub(crate) const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcS
 
 /// A loopback Messages API answering `replies` in order, and every request
 /// body it was sent.
+/// The file that a reply of [`messages_api`]'s waits for, where it does.
+const UNTIL: &str = "until_there_is";
+
 pub(crate) async fn messages_api(
     replies: Vec<Value>,
 ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
@@ -559,12 +562,19 @@ pub(crate) async fn messages_api(
                 }
                 let body: Value = serde_json::from_slice(&raw[head..]).unwrap_or(Value::Null);
                 log.lock().unwrap().push(body);
-                let reply = replies
+                let mut reply = replies
                     .lock()
                     .unwrap()
                     .pop_front()
-                    .unwrap_or_else(|| json!({ "type": "error" }))
-                    .to_string();
+                    .unwrap_or_else(|| json!({ "type": "error" }));
+                // One that waits for a file to be there is given once it is.
+                let until = reply.as_object_mut().and_then(|of| of.remove(UNTIL));
+                if let Some(there) = until.as_ref().and_then(Value::as_str) {
+                    while !std::path::Path::new(there).exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                }
+                let reply = reply.to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nrequest-id: req_view\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{reply}",
@@ -1106,6 +1116,10 @@ async fn a_file_is_looked_at_by_its_path_and_said_to_have_changed_since() {
             "tool_use",
         )
     };
+    // What is read next is read once the file is another.
+    let changed = lab.dir.path().join("it-changed");
+    let mut picture = read("picture", "page.png");
+    picture[UNTIL] = changed.display().to_string().into();
     let (url, seen) = messages_api(vec![
         message(
             json!([
@@ -1114,7 +1128,7 @@ async fn a_file_is_looked_at_by_its_path_and_said_to_have_changed_since() {
             ]),
             "tool_use",
         ),
-        read("picture", "page.png"),
+        picture,
         read("notes", "notes.txt"),
         message(json!([{ "type": "text", "text": "done" }]), "end_turn"),
     ])
@@ -1128,6 +1142,7 @@ async fn a_file_is_looked_at_by_its_path_and_said_to_have_changed_since() {
                 let other = file.with_extension("other");
                 std::fs::write(&other, PNG).unwrap();
                 std::fs::rename(&other, &file).unwrap();
+                std::fs::write(&changed, "").unwrap();
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;

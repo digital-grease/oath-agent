@@ -11,15 +11,16 @@ function (value) {
     if (typeof value === "boolean") return no("it takes one of its options");
     const options = [...this.options];
     const plain = (text) => text.trim().replace(/\s+/g, " ").toLowerCase();
-    const found = options.find((o) => o.value === value)
-      ?? options.find((o) => plain(o.label || o.text) === plain(value));
+    // By its words first, which are all that anybody reads there.
+    const found = options.find((o) => plain(o.label || o.text) === plain(value))
+      ?? options.find((o) => o.value === value);
     if (!found) {
       const there = options.slice(0, 40).map((o) => JSON.stringify((o.label || o.text).trim()));
       return no(`it has no option ${JSON.stringify(value)}; its options are ${there.join(", ")}`);
     }
     if (found.disabled) return no("that option is disabled");
     this.focus();
-    if (this.multiple) found.selected = true; else this.value = found.value;
+    found.selected = true;
     return told();
   }
   const role = this.getAttribute("role");

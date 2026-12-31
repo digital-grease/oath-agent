@@ -9173,9 +9173,10 @@ fn a_host_killed_while_its_gateway_serves_leaves_no_socket_and_no_planted_git_on
     assert!(lab.repo().join("sub/.git/config").exists(), "planted");
 
     lab.start_a_host();
+    let left = gateway_directories(&lab);
     assert!(
-        gateway_directories(&lab).is_empty(),
-        "the dead host's directory is removed, socket and bundle with it"
+        left.is_empty(),
+        "the dead host's directory is removed, socket and bundle with it: {left:?}"
     );
     assert!(
         within_twenty_seconds(|| !anything_carries(&mark)),

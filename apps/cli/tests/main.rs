@@ -69,3 +69,4 @@ mod undo_acceptance;
 mod undo_commands;
 mod usage_readiness_acceptance;
 mod vertical_slice;
+mod watching_page;

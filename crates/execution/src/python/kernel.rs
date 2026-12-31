@@ -380,6 +380,12 @@ pub trait HostCallHandler: Send {
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<serde_json::Value, HostCallError>;
 
+    /// What asks waits for its person, or does no longer: a handler whose caller's time is
+    /// counted counts none of it meanwhile.
+    fn waits_for_its_person(&mut self, begins: bool) {
+        let _ = begins;
+    }
+
     /// Keep a display the execution made, whole and within its bounds
     /// ([`super::display`]), as it arrives, and answer with where each
     /// representation is: its media type, size and artifact. A refusal says

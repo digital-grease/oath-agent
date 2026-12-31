@@ -36,9 +36,15 @@ pub struct Browser {
 struct Known {
     label: &'static str,
     programs: &'static [&'static str],
+    /// Where its program is below a folder of Flatpak's apps.
+    flatpak: &'static str,
+    /// Where it is as a snap, where there is one of its maker's.
+    snap: Option<&'static str>,
 }
 
-/// Those looked for, the first found taken.
+/// Those looked for: each at its place by the system's own packages first, then each as a Flatpak or
+/// a snap, whose program runs in this host's sandbox as any other does, with neither's own
+/// confinement around it.
 const KNOWN: [Known; 5] = [
     Known {
         label: "Chromium",
@@ -48,24 +54,55 @@ const KNOWN: [Known; 5] = [
             "/usr/lib64/chromium/chromium",
             "/usr/bin/chromium",
         ],
+        flatpak: "org.chromium.Chromium/current/active/files/chromium/chrome",
+        snap: Some("/snap/chromium/current/usr/lib/chromium-browser/chrome"),
     },
     Known {
         label: "Google Chrome",
         programs: &["/opt/google/chrome/chrome"],
+        flatpak: "com.google.Chrome/current/active/files/extra/chrome",
+        snap: None,
     },
     Known {
         label: "Brave",
         programs: &["/opt/brave.com/brave/brave", "/opt/brave-bin/brave"],
+        flatpak: "com.brave.Browser/current/active/files/brave/brave",
+        snap: Some("/snap/brave/current/opt/brave.com/brave/brave"),
     },
     Known {
         label: "Microsoft Edge",
         programs: &["/opt/microsoft/msedge/msedge"],
+        flatpak: "com.microsoft.Edge/current/active/files/extra/msedge",
+        snap: None,
     },
     Known {
         label: "Vivaldi",
-        programs: &["/opt/vivaldi/vivaldi-bin"],
+        // Its program was called the first until its eighth version.
+        programs: &["/opt/vivaldi/vivaldi-bin", "/opt/vivaldi/vivaldi"],
+        flatpak: "com.vivaldi.Vivaldi/current/active/files/vivaldi/vivaldi",
+        snap: Some("/snap/vivaldi/current/opt/vivaldi/vivaldi"),
     },
 ];
+
+/// Every place one is looked for, with what it is called, in the order they are looked at: `home`'s
+/// own Flatpaks after the system's.
+fn places(home: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
+    let mut flatpaks = vec![PathBuf::from("/var/lib/flatpak/app")];
+    flatpaks.extend(home.map(|home| home.join(".local/share/flatpak/app")));
+    let mut all: Vec<(&'static str, PathBuf)> = KNOWN
+        .iter()
+        .flat_map(|known| {
+            let programs = known.programs.iter();
+            programs.map(|at| (known.label, PathBuf::from(at)))
+        })
+        .collect();
+    for known in &KNOWN {
+        let flatpak = |app: &PathBuf| (known.label, app.join(known.flatpak));
+        all.extend(flatpaks.iter().map(flatpak));
+        all.extend(known.snap.map(|at| (known.label, PathBuf::from(at))));
+    }
+    all
+}
 
 /// Why no browser is run.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -73,7 +110,7 @@ pub enum NoBrowser {
     /// None of those this host knows is installed.
     #[error(
         "no browser this host can run is installed: Chromium, Google Chrome, Brave, Microsoft \
-         Edge or Vivaldi, by your system's packages"
+         Edge or Vivaldi, by your system's packages, as a Flatpak or as a snap"
     )]
     NotFound,
     /// The one its person named is no program.
@@ -93,15 +130,21 @@ impl Browser {
                 .ok()
                 .filter(|program| crate::program_agent::known::runnable(program))
                 .ok_or_else(|| NoBrowser::NotAProgram(named.to_owned()))?;
-            let label = KNOWN
-                .iter()
-                .find(|known| known.programs.iter().any(|at| Path::new(at) == program))
-                .map_or_else(|| program.display().to_string(), |known| known.label.into());
+            let label = places(home().as_deref())
+                .into_iter()
+                .find(|(_, at)| std::fs::canonicalize(at).is_ok_and(|at| at == program))
+                .map_or_else(
+                    || program.display().to_string(),
+                    |(label, _)| label.to_owned(),
+                );
             return Ok(Self::at(label, program));
         }
-        KNOWN
-            .iter()
-            .flat_map(|known| known.programs.iter().map(|at| (known.label, Path::new(at))))
+        Self::first_of(places(home().as_deref()))
+    }
+
+    fn first_of(places: Vec<(&'static str, PathBuf)>) -> Result<Self, NoBrowser> {
+        places
+            .into_iter()
             .find_map(|(label, at)| {
                 let program = std::fs::canonicalize(at).ok()?;
                 // A system's own name for one it keeps elsewhere, a script that asks
@@ -132,6 +175,18 @@ impl Browser {
             .collect()
     }
 
+    /// Whether an agent is given the files its pages offer. Vivaldi keeps them for a dialog of its
+    /// own: whatever it is told of downloads, no file is written and none is told of.
+    #[must_use]
+    pub fn gives_files(&self) -> bool {
+        !self.is_vivaldi()
+    }
+
+    fn is_vivaldi(&self) -> bool {
+        let name = self.program.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.starts_with("vivaldi"))
+    }
+
     /// What starts it for `pages`, its pipe its standard input and output.
     #[must_use]
     pub fn command(&self, pages: BrowserPages) -> CommandLine {
@@ -152,7 +207,7 @@ impl Browser {
             "--proxy-bypass-list={}",
             match pages {
                 BrowserPages::Own => "localhost;*.localhost;127.0.0.1;[::1]",
-                BrowserPages::Web | BrowserPages::SignedIn => "<-loopback>",
+                BrowserPages::Web | BrowserPages::Near | BrowserPages::SignedIn => "<-loopback>",
             }
         ));
         if pages != BrowserPages::SignedIn {
@@ -169,6 +224,11 @@ impl Browser {
                     "--use-file-for-fake-{flag}-capture={BROWSER_FILES_TARGET}/{file}"
                 ));
             }
+        }
+        if self.is_vivaldi() {
+            // Without the interface of its own that it draws around every page: a page in it is
+            // live only while it is shown, and what one gives is its own dialog's to ask about.
+            args.push("--disable-vivaldi".to_owned());
         }
         args.extend(ALWAYS.map(str::to_owned));
         CommandLine {
@@ -204,10 +264,19 @@ const ALWAYS: [&str; 17] = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     // It has no keyring to ask, and what it would keep is gone with it.
     "--password-store=basic",
-    // A page that is left is gone, and what runs in it with it.
-    "--disable-features=BackForwardCache",
+    // A page that is left is gone, and what runs in it with it. And a sandboxed frame made of its
+    // page's own words is of that page's process: in one of its own its scripts run before anybody
+    // hears that it is there.
+    "--disable-features=BackForwardCache,IsolateSandboxedIframes",
     "--hide-scrollbars",
 ];
+
+/// Its person's home, where their own Flatpaks are.
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
 
 fn is_a_binary(program: &Path) -> bool {
     use std::io::Read as _;
@@ -253,6 +322,44 @@ mod tests {
         );
     }
 
+    // One from the system's own packages is taken before a Flatpak or a snap of any, each found
+    // where it links to and a script in its place passed over.
+    #[test]
+    fn a_flatpak_or_a_snap_is_taken_after_every_one_of_the_systems_own() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let all = places(Some(Path::new("/home/ada")));
+        let apart = |(_, at): &(&str, PathBuf)| {
+            at.to_string_lossy().contains("flatpak") || at.starts_with("/snap")
+        };
+        let first = all.iter().position(apart).unwrap();
+        assert!(all[first..].iter().all(apart));
+        assert!(all.iter().any(|(label, at)| {
+            *label == "Brave"
+                && at.starts_with("/home/ada/.local/share/flatpak/app/com.brave.Browser")
+        }));
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let program = dir.join("deploy/files/chrome");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, b"\x7fELF and more").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(dir.join("deploy"), dir.join("active")).unwrap();
+        let script = dir.join("script");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let found = Browser::first_of(vec![
+            ("Script", script),
+            ("Google Chrome", dir.join("active/files/chrome")),
+        ])
+        .unwrap();
+        assert_eq!(
+            (found.label.as_str(), &found.program),
+            ("Google Chrome", &program)
+        );
+        assert_eq!(found.mounts().len(), 1);
+        assert_eq!(Browser::first_of(Vec::new()), Err(NoBrowser::NotFound));
+    }
+
     // No page of the web is let past the gateway to this computer, and its own agent's
     // servers are reached as they are by its own pages alone.
     #[test]
@@ -260,7 +367,11 @@ mod tests {
         let browser = Browser::at("Chromium".into(), "/usr/lib/chromium/chromium".into());
         let says = |pages| browser.command(pages).args.join(" ");
         assert!(says(BrowserPages::Own).contains("--proxy-bypass-list=localhost;"));
-        for pages in [BrowserPages::Web, BrowserPages::SignedIn] {
+        for pages in [
+            BrowserPages::Web,
+            BrowserPages::Near,
+            BrowserPages::SignedIn,
+        ] {
             assert!(says(pages).contains("--proxy-bypass-list=<-loopback>"));
         }
         assert!(!says(BrowserPages::Web).contains("--no-sandbox"));

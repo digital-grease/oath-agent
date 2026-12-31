@@ -642,20 +642,25 @@ impl InProcessSessionRuntime {
         task: TaskId,
         cut: LedgerCursor,
     ) -> RuntimeResult<Vec<crate::taint::Tainting>> {
-        let recorded: Vec<oath_core::task::TaintKind> = oath_store::EventStore::read(
-            &self.events,
-            &oath_store::EventQuery::for_stream(StreamRef::task(task)),
-        )?
-        .into_iter()
-        .filter(|event| event.global_seq <= cut.global_seq)
-        .filter_map(|event| match event.payload {
-            DomainEvent::TaskTainted(tainted) => Some(tainted.kind),
-            _ => None,
-        })
-        .collect();
+        let recorded: Vec<(oath_core::task::TaintKind, oath_core::task::TaintSource)> =
+            oath_store::EventStore::read(
+                &self.events,
+                &oath_store::EventQuery::for_stream(StreamRef::task(task)),
+            )?
+            .into_iter()
+            .filter(|event| event.global_seq <= cut.global_seq)
+            .filter_map(|event| match event.payload {
+                DomainEvent::TaskTainted(tainted) => Some((tainted.kind, tainted.source)),
+                _ => None,
+            })
+            .collect();
         Ok(crate::taint::passed_from(&self.db, task)?
             .into_iter()
-            .filter(|tainting| recorded.contains(&tainting.kind))
+            .filter(|tainting| {
+                recorded
+                    .iter()
+                    .any(|(kind, source)| *kind == tainting.kind && *source == tainting.source)
+            })
             .collect())
     }
 }

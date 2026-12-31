@@ -111,8 +111,11 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   name, showing what it says and does as it works. `/tell <words>` speaks to it,
   or answers what it asked. `/programs` says what each is at, `/programs resume`
   has a paused one go on and `/programs cancel` ends one.
+- **The browser your agent has.** `/browser` opens a page in your own that shows
+  it live, where you can [take it over](browser.md#watching-it-and-taking-it-over)
+  by hand and give it back.
 - **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`,
-  `/tell`, `/programs`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
+  `/tell`, `/programs`, `/browser`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
   the editor's commands.
 - **Files.** A picture, a recording or a file you put in a prompt is given to
   the agent, a file you link from outside the folder too

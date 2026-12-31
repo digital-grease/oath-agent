@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>oath: a browser at work</title>
+<link rel="stylesheet" href="/page.css">
+<header>
+  <select id="which" aria-label="Which browser" hidden></select>
+  <nav id="tabs" aria-label="Tabs"></nav>
+  <form id="bar">
+    <button type="button" id="back" aria-label="Back">←</button>
+    <button type="button" id="forward" aria-label="Forward">→</button>
+    <button type="button" id="reload" aria-label="Reload">↻</button>
+    <input id="address" aria-label="Address" spellcheck="false" autocomplete="off" readonly>
+  </form>
+  <p id="state" role="status">Opening…</p>
+  <button id="take" hidden>Take over</button>
+  <button id="end" hidden>Stop this browser</button>
+</header>
+<main id="view" tabindex="0" aria-label="The page, as a picture">
+  <img id="picture" alt="" draggable="false" hidden>
+  <ul id="choices" role="listbox" hidden></ul>
+  <textarea id="keys" aria-label="What you type goes to the page" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+</main>
+<dialog id="box">
+  <form method="dialog">
+    <p id="says"></p>
+    <input id="written" aria-label="Your answer" autocomplete="off" hidden>
+    <input id="secret" type="password" aria-label="The password" autocomplete="off" hidden>
+    <input id="file" type="file" aria-label="The file" hidden>
+    <menu><button value="no" id="no">Cancel</button><button value="yes" id="yes">OK</button></menu>
+  </form>
+</dialog>
+<script src="/page.js"></script>
+</html>

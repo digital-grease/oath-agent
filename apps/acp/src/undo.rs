@@ -436,7 +436,10 @@ mod tests {
         }
         let mut offered: Vec<String> = commands().into_iter().map(|c| c.name).collect();
         offered.sort();
-        assert_eq!(offered, ["next", "now", "programs", "redo", "tell", "undo"]);
+        assert_eq!(
+            offered,
+            ["browser", "next", "now", "programs", "redo", "tell", "undo"]
+        );
         assert!(makes("restore"));
         assert!(!makes("cancel") && !makes("allow-once") && !makes(""));
     }
@@ -474,6 +477,7 @@ mod tests {
             assert!(
                 matches!(command_of(&typed), Some(Ok(_)))
                     || of_programs(&typed)
+                    || after(&typed, "/browser").is_some()
                     || crate::adapter::saying(&typed).is_ok_and(|(words, _)| words != typed),
                 "{typed} is not read as a command"
             );

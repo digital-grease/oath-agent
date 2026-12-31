@@ -287,6 +287,27 @@ impl Lab {
         }
     }
 
+    /// The same, where each of `names` is at its address, and `at` serves them all on port 80.
+    pub(crate) fn of_the_web(names: &[(&str, &str)], at: SocketAddr) -> Self {
+        let mut lab = Self::with_limits(LIMITS);
+        let (mut resolver, mut connector) = (ScriptedResolver::new(), MappedConnector::new());
+        for (name, address) in names {
+            let address: IpAddr = address.parse().unwrap();
+            resolver = resolver.answering(name, vec![vec![address]]);
+            connector = connector.standing(SocketAddr::new(address, 80), at);
+        }
+        lab.resolver = Arc::new(resolver);
+        lab.connector = Arc::new(connector);
+        lab.host = Arc::new(EgressHost::with_seam(
+            &lab.egress_root,
+            test_forwarder(),
+            Arc::clone(&lab.resolver) as _,
+            Arc::clone(&lab.connector) as _,
+            LIMITS,
+        ));
+        lab
+    }
+
     pub(crate) fn port(&self) -> u16 {
         self.server.port
     }
@@ -1839,6 +1860,53 @@ fn read_line(stream: &mut std::os::unix::net::UnixStream) -> String {
         }
     }
     String::from_utf8_lossy(&line).into_owned()
+}
+
+// What is open goes on while it is let, and ends as it is not: where the host lets a browser reach
+// other places than these, and where a machine is known by its certificate from then on, which what
+// began before was held to by nobody.
+#[test]
+fn what_is_open_is_ended_as_it_is_let_no_more() {
+    let alone = Alone::new(LIMITS);
+    let told = alone.gateway.as_ref().unwrap().told();
+    let p = alone.lab.port();
+    let service = || vec![format!("service.example.com:{p}").parse().unwrap()];
+    let goes_on = |stream: &mut std::os::unix::net::UnixStream| {
+        stream.write_all(b"ECHO again\n").unwrap();
+        assert!(read_line(stream).contains("again"));
+    };
+    let (mut stream, status) = alone.tunnel("one");
+    assert_eq!(status, "200");
+    assert!(read_line(&mut stream).contains("one"));
+    told.reach(service(), Vec::new());
+    goes_on(&mut stream);
+    told.reach(Vec::new(), Vec::new());
+    assert_eq!(read_line(&mut stream), "", "it is let no more");
+    assert_eq!(alone.tunnel("").1, "403");
+
+    told.reach(service(), Vec::new());
+    let (mut stream, status) = alone.tunnel("two");
+    assert_eq!(status, "200");
+    assert!(read_line(&mut stream).contains("two"));
+    let digest = vec!["AB"; 32].join(":");
+    told.pin("elsewhere.example.com", p, &digest).unwrap();
+    goes_on(&mut stream);
+    told.pin("service.example.com", p, &digest).unwrap();
+    assert_eq!(read_line(&mut stream), "", "it was held to none");
+
+    // A machine of their own network is let as one and as nothing else, whatever pages may load.
+    told.loads(oath_execution::egress::Loads::Anything);
+    let machine = ["nas.local", NAS].map(|at| {
+        oath_core::egress::NetworkDestination::on_own_network(&format!("{at}:{p}")).unwrap()
+    });
+    told.reach(Vec::new(), machine.to_vec());
+    let mut stream = alone.connect();
+    let connect = format!("CONNECT nas.local:{p} HTTP/1.1\r\n\r\nECHO three\n");
+    stream.write_all(connect.as_bytes()).unwrap();
+    assert_eq!(status_line(&mut stream), "200");
+    assert!(read_line(&mut stream).contains("three"));
+    told.reach(Vec::new(), Vec::new());
+    assert_eq!(read_line(&mut stream), "", "nor by what may be loaded");
 }
 
 fn small(change: impl FnOnce(&mut EgressLimits)) -> EgressLimits {

@@ -136,6 +136,7 @@ mod acp;
 mod agents;
 mod attaching;
 mod backup;
+mod browser;
 mod closed_output;
 mod configuration;
 mod daemon;
@@ -419,6 +420,13 @@ enum Command {
     /// agent programs run for it.
     #[command(subcommand, visible_alias = "agents")]
     Agent(AgentCommand),
+
+    /// Watch the browser your agents have, in your own, and take it over by hand.
+    ///
+    /// A page opens that shows it live, whichever browser your agent is at.
+    /// Taken over, your agent waits while you use it with your own mouse and
+    /// keyboard, for a captcha or a sign-in, and goes on once you give it back.
+    Browser(browser::BrowserArgs),
 
     /// Inspect, publish or reject the change sets a session's children made.
     #[command(subcommand)]
@@ -3150,6 +3158,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
 
         Command::Agent(command) => agents::run(cli, &remote, command),
+        Command::Browser(args) => browser::run(remote.as_ref(), args),
 
         Command::Context(command) => {
             let (target, why) = match command {
@@ -4455,16 +4464,12 @@ fn print_approval_whole(inspected: &oath_protocol::command::ApprovalInspectResul
 /// A task's taint in one line, as the command line shows it: the private
 /// integration it read from, by name where known, and how it reached the task.
 fn describe_taint(taint: &oath_protocol::dto::TaskTaintSummary) -> String {
-    let integration = taint
-        .integration
-        .clone()
-        .unwrap_or_else(|| taint.integration_id.to_string());
     let how = match (taint.from_task_id, taint.operation_id) {
         (Some(from), _) => format!("passed from task {from}"),
         (None, Some(operation)) => format!("read by operation {operation}"),
         (None, None) => "in a prompt the person invoked".to_owned(),
     };
-    format!("private data from integration {integration} ({how})")
+    format!("private data from {} ({how})", taint.whose())
 }
 
 /// An instruction file an agent may have changed, as the CLI shows it: its
@@ -4797,6 +4802,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
         | Command::Grant(GrantCommand::List { session })
         | Command::Events(EventArgs { session, .. }) => session.as_ref(),
         Command::Agent(command) => command.session(),
+        Command::Browser(args) => args.session(),
         _ => None,
     };
     found.sessions.extend(session);
@@ -4988,6 +4994,10 @@ fn runtime_config(
         // is started from holds a copy of its person's sign-in.
         if let Some(programs) = oath_runtime::ProgramAgentsConfig::installed(executable) {
             config = config.with_program_agents(programs);
+        }
+        // And the sites its person signed in to for their agents.
+        if let Some(sites) = oath_runtime::browsers::Sites::installed() {
+            config = config.with_sites(sites);
         }
     }
     config.granting(allow).map_err(CliError::Runtime)
@@ -7729,8 +7739,11 @@ fn print_task(db: &Database, task_id: oath_core::ids::TaskId) -> Result<(), CliE
     for taint in
         oath_store::repository::taint::for_task(&reader, task_id).map_err(CliError::Store)?
     {
-        let source = oath_store::repository::extension::get(&reader, taint.integration_id)
-            .map_err(CliError::Store)?;
+        let source = (taint.source.integration())
+            .map(|id| oath_store::repository::extension::get(&reader, id))
+            .transpose()
+            .map_err(CliError::Store)?
+            .flatten();
         println!(
             "  tainted         {}",
             describe_taint(&oath_protocol::dto::TaskTaintSummary::from_domain(

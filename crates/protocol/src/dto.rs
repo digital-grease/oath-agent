@@ -1204,11 +1204,16 @@ impl From<oath_core::task::TaintKind> for TaintKind {
 pub struct TaskTaintSummary {
     /// What it says.
     pub kind: TaintKind,
-    /// The private integration whose data the task read.
-    pub integration_id: oath_core::ids::ExtensionId,
+    /// The private integration whose data the task read, where it was one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_id: Option<oath_core::ids::ExtensionId>,
     /// That integration's configured name, when its record is still known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration: Option<String>,
+    /// The site of the web whose data it read, where it was one's: its person is
+    /// signed in there for their agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
     /// The read it descends from; absent for a prompt its person invoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<oath_core::ids::OperationId>,
@@ -1220,6 +1225,17 @@ pub struct TaskTaintSummary {
 }
 
 impl TaskTaintSummary {
+    /// Whose data it is, in words: `integration notes`, or `example.com, where you are signed in`.
+    #[must_use]
+    pub fn whose(&self) -> String {
+        match (&self.site, &self.integration, self.integration_id) {
+            (Some(site), ..) => format!("{site}, where you are signed in"),
+            (None, Some(name), _) => format!("integration {name}"),
+            (None, None, Some(id)) => format!("integration {id}"),
+            (None, None, None) => "a source this host does not name".to_owned(),
+        }
+    }
+
     /// The client's view of `taint`, naming its integration by
     /// `integration`'s name when that is its record.
     #[must_use]
@@ -1229,10 +1245,11 @@ impl TaskTaintSummary {
     ) -> Self {
         Self {
             kind: taint.kind.into(),
-            integration_id: taint.integration_id,
+            integration_id: taint.source.integration(),
             integration: integration
-                .filter(|record| record.id == taint.integration_id)
+                .filter(|record| Some(record.id) == taint.source.integration())
                 .map(|record| record.identity.name.clone()),
+            site: taint.source.site().map(str::to_owned),
             operation_id: taint.operation_id,
             from_task_id: taint.from_task_id,
             tainted_at: taint.tainted_at,
@@ -4039,7 +4056,7 @@ mod tests {
         let taint = oath_core::task::TaskTaint {
             task_id: task.id,
             kind: oath_core::task::TaintKind::PrivateData,
-            integration_id: notes,
+            source: oath_core::task::TaintSource::Integration(notes),
             operation_id: None,
             from_task_id: None,
             tainted_at: Timestamp::UNIX_EPOCH,

@@ -59,8 +59,8 @@ pub const EXPLORER: &str = "explorer";
 pub const EXPLORER_VERSION: u32 = 4;
 
 /// The capabilities `explorer@4` may hold: the delegable read capabilities,
-/// searching the web, opening pages and reading them, each site and machine of theirs asked of
-/// its person, proposing memory and noting its own working memory, messaging its parent,
+/// searching the web, opening pages and reading them, each site and machine of theirs, and
+/// reading as its person where they are signed in, asked of them, proposing memory and noting its own working memory, messaging its parent,
 /// and the read items a delegation hands it: declarative skills and MCP tools
 /// classified read, each over that item alone.
 pub const EXPLORER_CEILING: &[&str] = &[
@@ -70,6 +70,7 @@ pub const EXPLORER_CEILING: &[&str] = &[
     "history.read",
     "web.search",
     "browser.read",
+    "browser.signed_in",
     "network.connect",
     "network.lan",
     "memory.propose",
@@ -111,6 +112,10 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
     "network.connect",
     "network.lan",
     "browser.act",
+    "browser.signed_in",
+    "browser.send",
+    "browser.send_secret",
+    "browser.trust",
     "secrets.use",
     "agents.message",
     "integration.skill.read",
@@ -146,6 +151,10 @@ pub const VERIFIER_CEILING: &[&str] = &[
     "network.connect",
     "network.lan",
     "browser.act",
+    "browser.signed_in",
+    "browser.send",
+    "browser.send_secret",
+    "browser.trust",
     "secrets.use",
     "agents.message",
     "integration.skill.read",

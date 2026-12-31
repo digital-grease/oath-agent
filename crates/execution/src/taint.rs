@@ -19,7 +19,7 @@
 use oath_core::capability::{Capability, GrantIssuer, GrantSubject, PolicySetting, ResourceScope};
 use oath_core::event::{DomainEvent, EventType, GlobalSeq};
 use oath_core::ids::{ApprovalRequestId, ExtensionId, OperationId, ProcessId, TaskId};
-use oath_core::task::{TaintKind, TaskTaint};
+use oath_core::task::{TaintKind, TaintSource, TaskTaint};
 use oath_store::repository::{
     approval as approval_repo, extension as extension_repo, grant as grant_repo,
     taint as taint_repo, task as task_repo,
@@ -109,6 +109,10 @@ pub enum OpenWorldSend {
     /// A process's own `network.connect` or `network.lan`: a destination its
     /// egress gateway would let it reach.
     ProcessNetwork,
+    /// A browser signed in as its person at a site, or a change a page of its
+    /// would send: whatever it is given goes there as them. What that site
+    /// already knows, a task having read nothing else, is no send.
+    SignedInSite,
     /// The network a local MCP server's or an executable skill's
     /// runner's launch asks for from its declaration: the destinations its
     /// configuration or manifest names, and those of the stand-ins its `env`
@@ -144,6 +148,41 @@ fn is_network(capability: &Capability) -> bool {
     is(capability, "network.connect") || is(capability, "network.lan")
 }
 
+/// Whether `capability` is one by which a browser signed in as its person reaches
+/// what it is signed in to.
+fn is_signed_in(capability: &Capability) -> bool {
+    ["browser.signed_in", "browser.send", "browser.send_secret"]
+        .iter()
+        .any(|name| is(capability, name))
+}
+
+/// Whether `taint` is of the one site `scope` is over, which knows what was read there.
+fn is_of_where_it_goes(taint: &TaskTaint, scope: &ResourceScope) -> bool {
+    use oath_core::egress::NetworkDestination::{AddressRange, Host, HostSuffix};
+    let (Some(site), ResourceScope::Network { destinations }) = (taint.source.site(), scope) else {
+        return false;
+    };
+    let mut named = false;
+    let mut by_address = Vec::new();
+    for to in destinations {
+        let host = match to {
+            Host { host, .. } => host.as_str(),
+            HostSuffix { suffix, .. } => suffix.as_str(),
+            // Where a machine of theirs is, beside its name, or that alone.
+            AddressRange { range, .. } => {
+                by_address.push(range.address().to_string());
+                continue;
+            }
+        };
+        let below = host.strip_suffix(site);
+        if host != site && !below.is_some_and(|below| below.ends_with('.')) {
+            return false;
+        }
+        named = true;
+    }
+    named || (!by_address.is_empty() && by_address.iter().all(|address| address == site))
+}
+
 /// Whether `request` is an open-world send, and which.
 ///
 /// A write to an integration, or a task given to a remote agent or an agent
@@ -163,6 +202,9 @@ pub fn send_of(db: &Database, request: &CapabilityRequest) -> StoreResult<Option
     }
     if is(capability, "web.search") {
         return Ok(Some(OpenWorldSend::WebSearch));
+    }
+    if is_signed_in(capability) {
+        return Ok(Some(OpenWorldSend::SignedInSite));
     }
     let mcp = is(capability, "integration.mcp.write");
     let a2a = is(capability, "integration.a2a.delegate");
@@ -247,7 +289,13 @@ pub fn constraining_for(
     if let Some(held) = more_of_the_session(db, request, operation_id)? {
         return Ok(Some(Constraint::private(held)));
     }
-    let own = taint_repo::get(&db.reader()?, request.task_id, TaintKind::PrivateData)?;
+    let own = taint_repo::for_task(&db.reader()?, request.task_id)?
+        .into_iter()
+        .filter(|taint| taint.kind == TaintKind::PrivateData)
+        .find(|taint| {
+            send != OpenWorldSend::SignedInSite
+                || !is_of_where_it_goes(taint, &request.resource_scope)
+        });
     if send != OpenWorldSend::WebSearch {
         return Ok(own.map(Constraint::private));
     }
@@ -401,7 +449,7 @@ fn told_to_a_program(db: &Database, request: &CapabilityRequest) -> StoreResult<
     Ok((!keeps_private).then(|| TaskTaint {
         task_id: request.task_id,
         kind: TaintKind::PrivateData,
-        integration_id,
+        source: TaintSource::Integration(integration_id),
         operation_id: request.operation.map(|operation| operation.operation_id),
         from_task_id: None,
         tainted_at: task.created_at,
@@ -490,21 +538,29 @@ pub fn network_before_taint(
 ///
 /// Returns the store's error.
 pub fn describe(db: &Database, taint: &TaskTaint) -> StoreResult<String> {
-    let reader = db.reader()?;
-    let integration = extension_repo::get(&reader, taint.integration_id)?.map_or_else(
-        || taint.integration_id.to_string(),
-        |extension| extension.identity.name,
-    );
+    let whose = whose(db, taint)?;
     let how = match (taint.from_task_id, taint.operation_id) {
         (Some(from), _) => format!("passed from task {from}"),
         (None, Some(operation)) => format!("read by operation {operation}"),
         (None, None) => "in a prompt its person invoked".to_owned(),
     };
     Ok(format!(
-        "this task read private data from integration {integration} ({how}), so each send \
+        "this task read private data from {whose} ({how}), so each send \
          outward is asked about, whatever a standing answer or a policy file allows, and may be \
          allowed once or for this task alone"
     ))
+}
+
+/// Whose data `taint` is, in words.
+fn whose(db: &Database, taint: &TaskTaint) -> StoreResult<String> {
+    Ok(match &taint.source {
+        TaintSource::Site(site) => format!("{site}, where its person is signed in"),
+        TaintSource::Integration(id) => {
+            let name = extension_repo::get(&db.reader()?, *id)?
+                .map_or_else(|| id.to_string(), |extension| extension.identity.name);
+            format!("integration {name}")
+        }
+    })
 }
 
 /// As [`describe`], for the question `request` raises: where the taint is what
@@ -540,19 +596,16 @@ pub fn describe_for(
     if !told && taint.task_id == request.task_id {
         return describe(db, taint);
     }
-    let integration = extension_repo::get(&db.reader()?, taint.integration_id)?.map_or_else(
-        || taint.integration_id.to_string(),
-        |extension| extension.identity.name,
-    );
+    let whose = whose(db, taint)?;
     if !told {
         return Ok(format!(
-            "another task of this session read private data from integration {integration}, so \
+            "another task of this session read private data from {whose}, so \
              this is asked about whatever a standing answer or a policy file allows, and may be \
              allowed once or for this task alone"
         ));
     }
     Ok(format!(
-        "integration {integration} is marked private, and what it answers goes on to the \
+        "{whose} is marked private, and what it answers goes on to the \
          program's vendor, so this is asked about whatever a standing answer or a policy file \
          allows, and may be allowed once or for this task alone"
     ))

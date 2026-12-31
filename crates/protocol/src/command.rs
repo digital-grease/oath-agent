@@ -171,6 +171,25 @@ pub enum Method {
     #[serde(rename = "program_task.cancel")]
     ProgramTaskCancel,
 
+    /// List the browsers agents have at work, for a person who would watch one.
+    #[serde(rename = "browser.list")]
+    BrowserList,
+    /// See a browser as it is, waiting a while for a new picture of it.
+    #[serde(rename = "browser.look")]
+    BrowserLook,
+    /// Take a browser over by hand, its agent waiting: the person's act.
+    #[serde(rename = "browser.take_over")]
+    BrowserTakeOver,
+    /// Give it back to its agent: the person's act.
+    #[serde(rename = "browser.give_back")]
+    BrowserGiveBack,
+    /// Do something by hand in a browser taken over: the person's act.
+    #[serde(rename = "browser.input")]
+    BrowserInput,
+    /// End a browser, its pages with it: the person's act.
+    #[serde(rename = "browser.end")]
+    BrowserEnd,
+
     /// Read a change set, its files and its verdicts.
     #[serde(rename = "changeset.inspect")]
     ChangesetInspect,
@@ -369,6 +388,12 @@ impl Method {
             Self::ProgramTaskTell => "program_task.tell",
             Self::ProgramTaskResume => "program_task.resume",
             Self::ProgramTaskCancel => "program_task.cancel",
+            Self::BrowserList => "browser.list",
+            Self::BrowserLook => "browser.look",
+            Self::BrowserTakeOver => "browser.take_over",
+            Self::BrowserGiveBack => "browser.give_back",
+            Self::BrowserInput => "browser.input",
+            Self::BrowserEnd => "browser.end",
             Self::ChangesetInspect => "changeset.inspect",
             Self::ChangesetPublish => "changeset.publish",
             Self::ChangesetReject => "changeset.reject",
@@ -444,6 +469,12 @@ impl Method {
             Self::ProgramTaskTell,
             Self::ProgramTaskResume,
             Self::ProgramTaskCancel,
+            Self::BrowserList,
+            Self::BrowserLook,
+            Self::BrowserTakeOver,
+            Self::BrowserGiveBack,
+            Self::BrowserInput,
+            Self::BrowserEnd,
             Self::ChangesetInspect,
             Self::ChangesetPublish,
             Self::ChangesetReject,
@@ -517,6 +548,12 @@ impl Method {
                 | Self::ProgramTaskTell
                 | Self::ProgramTaskResume
                 | Self::ProgramTaskCancel
+                | Self::BrowserList
+                | Self::BrowserLook
+                | Self::BrowserTakeOver
+                | Self::BrowserGiveBack
+                | Self::BrowserInput
+                | Self::BrowserEnd
                 | Self::ChangesetInspect
                 | Self::ChangesetPublish
                 | Self::ChangesetReject
@@ -3151,6 +3188,24 @@ pub enum Request {
     /// See [`ProgramTaskCancelParams`].
     #[serde(rename = "program_task.cancel")]
     ProgramTaskCancel(ProgramTaskCancelParams),
+    /// See [`crate::watching::BrowserListParams`].
+    #[serde(rename = "browser.list")]
+    BrowserList(crate::watching::BrowserListParams),
+    /// See [`crate::watching::BrowserLookParams`].
+    #[serde(rename = "browser.look")]
+    BrowserLook(crate::watching::BrowserLookParams),
+    /// See [`crate::watching::BrowserNamedParams`].
+    #[serde(rename = "browser.take_over")]
+    BrowserTakeOver(crate::watching::BrowserNamedParams),
+    /// See [`crate::watching::BrowserNamedParams`].
+    #[serde(rename = "browser.give_back")]
+    BrowserGiveBack(crate::watching::BrowserGiveBackParams),
+    /// See [`crate::watching::BrowserInputParams`].
+    #[serde(rename = "browser.input")]
+    BrowserInput(crate::watching::BrowserInputParams),
+    /// See [`crate::watching::BrowserNamedParams`].
+    #[serde(rename = "browser.end")]
+    BrowserEnd(crate::watching::BrowserNamedParams),
     /// See [`ChangesetInspectParams`].
     #[serde(rename = "changeset.inspect")]
     ChangesetInspect(ChangesetInspectParams),
@@ -3308,6 +3363,12 @@ impl Request {
             Self::ProgramTaskTell(_) => Method::ProgramTaskTell,
             Self::ProgramTaskResume(_) => Method::ProgramTaskResume,
             Self::ProgramTaskCancel(_) => Method::ProgramTaskCancel,
+            Self::BrowserList(_) => Method::BrowserList,
+            Self::BrowserLook(_) => Method::BrowserLook,
+            Self::BrowserTakeOver(_) => Method::BrowserTakeOver,
+            Self::BrowserGiveBack(_) => Method::BrowserGiveBack,
+            Self::BrowserInput(_) => Method::BrowserInput,
+            Self::BrowserEnd(_) => Method::BrowserEnd,
             Self::ChangesetInspect(_) => Method::ChangesetInspect,
             Self::ChangesetPublish(_) => Method::ChangesetPublish,
             Self::ChangesetReject(_) => Method::ChangesetReject,
@@ -3415,6 +3476,14 @@ impl Request {
                 // Reading a remote agent's card again can undo a person's
                 // enable of the last.
                 | Self::ExtensionFetchCard(_)
+                // What an agent's browser shows is its person's to see, as it may be theirs, and
+                // their hands in one are.
+                | Self::BrowserList(_)
+                | Self::BrowserLook(_)
+                | Self::BrowserTakeOver(_)
+                | Self::BrowserGiveBack(_)
+                | Self::BrowserInput(_)
+                | Self::BrowserEnd(_)
                 // Restarting a kernel is the session's person's act, recorded
                 // with who asked.
                 | Self::KernelRestart(_)
@@ -3514,6 +3583,24 @@ pub enum Response {
     /// See [`ProgramTaskCancelResult`].
     #[serde(rename = "program_task.cancel")]
     ProgramTaskCancel(ProgramTaskCancelResult),
+    /// See [`crate::watching::BrowserListResult`].
+    #[serde(rename = "browser.list")]
+    BrowserList(crate::watching::BrowserListResult),
+    /// See [`crate::watching::BrowserLookResult`].
+    #[serde(rename = "browser.look")]
+    BrowserLook(crate::watching::BrowserLookResult),
+    /// See [`crate::watching::BrowserTakeOverResult`].
+    #[serde(rename = "browser.take_over")]
+    BrowserTakeOver(crate::watching::BrowserTakeOverResult),
+    /// See [`crate::watching::BrowserGiveBackResult`].
+    #[serde(rename = "browser.give_back")]
+    BrowserGiveBack(crate::watching::BrowserGiveBackResult),
+    /// See [`crate::watching::BrowserInputResult`].
+    #[serde(rename = "browser.input")]
+    BrowserInput(crate::watching::BrowserInputResult),
+    /// See [`crate::watching::BrowserEndResult`].
+    #[serde(rename = "browser.end")]
+    BrowserEnd(crate::watching::BrowserEndResult),
     /// See [`ChangesetInspectResult`].
     #[serde(rename = "changeset.inspect")]
     ChangesetInspect(Box<ChangesetInspectResult>),
@@ -3671,6 +3758,12 @@ impl Response {
             Self::ProgramTaskTell(_) => Method::ProgramTaskTell,
             Self::ProgramTaskResume(_) => Method::ProgramTaskResume,
             Self::ProgramTaskCancel(_) => Method::ProgramTaskCancel,
+            Self::BrowserList(_) => Method::BrowserList,
+            Self::BrowserLook(_) => Method::BrowserLook,
+            Self::BrowserTakeOver(_) => Method::BrowserTakeOver,
+            Self::BrowserGiveBack(_) => Method::BrowserGiveBack,
+            Self::BrowserInput(_) => Method::BrowserInput,
+            Self::BrowserEnd(_) => Method::BrowserEnd,
             Self::ChangesetInspect(_) => Method::ChangesetInspect,
             Self::ChangesetPublish(_) => Method::ChangesetPublish,
             Self::ChangesetReject => Method::ChangesetReject,
@@ -3899,6 +3992,16 @@ mod tests {
             }),
             Request::ProgramTaskCancel(ProgramTaskCancelParams {
                 program_task_id: oath_core::ids::ProgramTaskId::generate(),
+            }),
+            Request::BrowserList(crate::watching::BrowserListParams::default()),
+            Request::BrowserLook(crate::watching::BrowserLookParams {
+                browser_id: oath_core::ids::BrowserId::generate(),
+                after: 3,
+                wait_ms: 1_000,
+            }),
+            Request::BrowserInput(crate::watching::BrowserInputParams {
+                browser_id: oath_core::ids::BrowserId::generate(),
+                inputs: vec![crate::watching::BrowserInput::Back],
             }),
             Request::ArtifactGet(ArtifactGetParams {
                 artifact_id: ArtifactId::generate(),

@@ -429,10 +429,13 @@ one holding `search/`.
 `setting`, optionally a `priority` and `[rule.constraints]` (`max_bytes`,
 `max_operations`, `read_only`, `rate_limit_per_minute`). A file may also
 list `protected_paths`, globs an agent may never write, and
-`secret_paths`, globs it may never read, beside the built-in list. A
-project's file counts only once you trust the folder, but its protected
-and secret paths count at once, since they only restrict. A policy file
-that cannot be read stops the host rather than half-loading.
+`secret_paths`, globs it may never read, beside the built-in list. An `allow`
+in a file never answers a question oath asks by itself, such as a site or a
+publish: your own answer does, for as long as you say (`once`, `task`,
+`session` or `policy`). A project's file counts only once you trust the
+folder, but its protected and secret paths count at once, since they only
+restrict. A policy file that cannot be read stops the host rather than
+half-loading.
 
 The answers you give in the shell with `policy` are rules too, kept by the
 host: `oath policy rules` lists every rule with where it came from, `oath

@@ -99,6 +99,9 @@
 //!   ([`dto::ContinuationHeldReason`]). A hold for a store restored from a backup
 //!   gives the backup's time, `backup_taken_at?`; `store.restored` itself is
 //!   withheld from clients as `recovery.started` is.
+//! * **Browsers.** `browser.list`, `browser.look`, `browser.take_over`, `browser.give_back`,
+//!   `browser.input` and `browser.end` ([`watching`]): a person sees an agent's browser as it is,
+//!   takes it over, and gives it back.
 //! * **Undo.** `session.restore_points` and `session.undo`
 //!   ([`dto::RestorePointListing`], [`dto::RestorePlan`],
 //!   [`dto::RestoreOutcome`]), the listing bounded to one frame
@@ -127,6 +130,7 @@ pub mod program_words;
 pub mod prompt_command;
 pub mod schema;
 pub mod transport;
+pub mod watching;
 
 pub use client::{Client, ClientError, EventStream};
 pub use client_commands::{CLIENT_COMMANDS, ClientCommand, Offered};

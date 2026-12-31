@@ -1155,7 +1155,24 @@ impl ToolCatalog {
         self.browser
             .as_ref()
             .filter(|(_, browser)| browser.is_there())
-            .map(|_| crate::browsers::descriptor(acts))
+            .map(|(_, browser)| {
+                use crate::browsers::{Caller, Loopback};
+                let caller = match (&browser.loopback, &self.child) {
+                    (Loopback::Program(_), _) => Caller::Program,
+                    (_, Some(_)) => Caller::Child,
+                    (_, None) => Caller::Main,
+                };
+                crate::browsers::descriptor(acts, &browser.browsers.signed_in_to(), caller)
+            })
+    }
+
+    /// The other sites the browser `arguments` ask for may be sent on to, signed in as its person.
+    pub(crate) fn signed_in_through(&self, arguments: &str) -> Vec<String> {
+        let site = crate::browsers::as_them_at(arguments);
+        (site.as_deref())
+            .zip(self.browser.as_ref())
+            .map(|(site, (_, browser))| browser.browsers.signed_in_through(site))
+            .unwrap_or_default()
     }
 
     /// End this agent's browser, its work over.
@@ -1190,7 +1207,11 @@ impl ToolCatalog {
     /// `browser`, every step of it, as it is offered where there is one to run.
     #[must_use]
     pub fn whole_browser_descriptor() -> ToolDescriptor {
-        crate::browsers::descriptor(true)
+        crate::browsers::descriptor(
+            true,
+            &["example.com".to_owned()],
+            crate::browsers::Caller::Main,
+        )
     }
 
     /// `web.search` as a model is told of it, where anybody could answer one.
@@ -2072,9 +2093,19 @@ impl ToolCatalog {
             },
             crate::browsers::TOOL => crate::browsers::steps(&call.arguments).and_then(|steps| {
                 let (capability, browser) = self.browser()?;
-                let needs = browser.needs(context, &steps)?;
-                let authorization =
-                    capability.authorize(context, needs.process, &needs.sites, needs.acts)?;
+                let as_them_at = crate::browsers::as_them_at(&call.arguments);
+                let needs = browser.needs(context, &steps, as_them_at.as_deref())?;
+                let authorization = match &needs.as_them_at {
+                    // What its person gave over there by their own hand is asked about only where
+                    // what was read since is to go nowhere unasked.
+                    Some(site) if !needs.was_given => {
+                        capability.authorize_signed_in(context, needs.process, site, needs.acts)?
+                    }
+                    Some(site) => {
+                        capability.authorize_given(context, needs.process, site, needs.acts)?
+                    }
+                    _ => capability.authorize(context, &needs.sites, needs.acts)?,
+                };
                 // The files of the project it opens or gives a page, each read as any is: a
                 // worker's of its own view, which its browser is not asked over.
                 let mut files: Option<Authorization> = None;
@@ -2091,13 +2122,23 @@ impl ToolCatalog {
                         None => read,
                     });
                 }
+                // What the task has read since may not go where its own pages were let send.
+                let asks_again = match browser.reached(context) {
+                    Some((own, site)) if steps.iter().any(|(step, _)| step.tells()) => {
+                        capability.is_asked_again(context, own, &site)?
+                    }
+                    _ => false,
+                };
                 Ok((
                     authorization,
                     PreparedRequest::Browser(Box::new(crate::browsers::Ready {
                         steps,
-                        sites: needs.sites.into_iter().map(|(site, _)| site).collect(),
+                        sites: needs.sites.into_iter().map(|(site, ..)| site).collect(),
+                        as_them_at: needs.as_them_at,
                         files,
                         takes_images: false,
+                        image_side: None,
+                        asks_again,
                     })),
                 ))
             }),
@@ -2105,7 +2146,7 @@ impl ToolCatalog {
                 let (capability, browser) = self.browser()?;
                 let needs = browser.needs_to_go(context, &site);
                 Ok((
-                    capability.authorize(context, needs.process, &needs.sites, needs.acts)?,
+                    capability.authorize(context, &needs.sites, needs.acts)?,
                     PreparedRequest::BrowserGo(Box::new(site)),
                 ))
             }),
@@ -2113,10 +2154,42 @@ impl ToolCatalog {
                 let (capability, browser) = self.browser()?;
                 let needs = browser.needs_to_do(context)?;
                 Ok((
-                    capability.authorize(context, needs.process, &needs.sites, needs.acts)?,
+                    capability.authorize(context, &needs.sites, needs.acts)?,
                     PreparedRequest::BrowserDo(Box::new(step)),
                 ))
             }),
+            crate::browsers::SEND => {
+                crate::browsers::sending(&call.arguments).and_then(|(sites, guarded)| {
+                    let (capability, browser) = self.browser()?;
+                    let process = browser.sends(context)?;
+                    let (authorization, stands) =
+                        capability.authorize_send(context, process, &sites, guarded)?;
+                    Ok((authorization, PreparedRequest::BrowserSend { stands }))
+                })
+            }
+            crate::browsers::REACH => {
+                crate::browsers::reaching(&call.arguments).and_then(|sites| {
+                    let (capability, browser) = self.browser()?;
+                    let process = browser.reaches(context)?;
+                    let to: Vec<_> = (sites.iter())
+                        .map(|site| (site.clone(), false, process))
+                        .collect();
+                    Ok((
+                        capability.authorize(context, &to, false)?,
+                        PreparedRequest::BrowserReach(sites),
+                    ))
+                })
+            }
+            crate::browsers::TRUST => {
+                crate::browsers::trusting(&call.arguments).and_then(|(site, compared)| {
+                    let (capability, browser) = self.browser()?;
+                    let process = browser.sends(context)?;
+                    Ok((
+                        capability.authorize_trust(context, process, &site)?,
+                        PreparedRequest::BrowserTrust(compared),
+                    ))
+                })
+            }
             PROGRAM_SEARCH => match &self.program {
                 Some((capability, program)) => capability
                     .authorize_program_search(context, *program)
@@ -3248,6 +3321,27 @@ impl ToolCatalog {
                     .do_one(authorization.context(), &step, mark, cancel)
                     .await
             }
+            PreparedRequest::BrowserReach(sites) => {
+                oath_execution::capability::browser::require(&authorization, false)?;
+                self.browser()?
+                    .1
+                    .let_reach(authorization.context(), sites)
+                    .await
+            }
+            PreparedRequest::BrowserTrust(compared) => {
+                oath_execution::capability::browser::require_trust(&authorization)?;
+                self.browser()?
+                    .1
+                    .let_trust(authorization.context(), &compared)
+                    .await
+            }
+            PreparedRequest::BrowserSend { stands } => {
+                oath_execution::capability::browser::require_send(&authorization)?;
+                self.browser()?
+                    .1
+                    .send(authorization.context(), stands, mark, cancel)
+                    .await
+            }
             PreparedRequest::WebSearch(settled) => {
                 oath_execution::capability::web::require_search(&authorization)?;
                 let Some((_, searcher)) = &self.web else {
@@ -3340,6 +3434,8 @@ pub(crate) const HOSTS: &str = "host";
 pub struct ViewRoute {
     /// Whether its model takes an image.
     pub takes_images: bool,
+    /// The most pixels a side of one its model sees, where it says.
+    pub image_side: Option<u32>,
     /// Whether it reaches its model on this host's network, at a loopback
     /// or a private address, or is the scripted model in the host's own
     /// process: what an image classed `SENSITIVE` or `SECRET_ADJACENT` is
@@ -3632,7 +3728,10 @@ impl PreparedCall {
                 settled.may_spend_micros = view_route.may_spend_micros;
                 settled.may_write = view_route.may_write;
             }
-            PreparedRequest::Browser(steps) => steps.takes_images = view_route.takes_images,
+            PreparedRequest::Browser(steps) => {
+                steps.takes_images = view_route.takes_images;
+                steps.image_side = view_route.image_side;
+            }
             _ => {}
         }
     }
@@ -3853,6 +3952,14 @@ enum PreparedRequest {
     BrowserGo(Box<oath_execution::capability::browser::Site>),
     /// [`crate::browsers::DO`]: the step.
     BrowserDo(Box<oath_browser::step::Step>),
+    /// [`crate::browsers::REACH`]: whom the agent's own pages would ask.
+    BrowserReach(Vec<oath_execution::capability::browser::Site>),
+    /// [`crate::browsers::TRUST`]: the machine whose own certificate would be trusted.
+    BrowserTrust(crate::browsers::Compared),
+    /// [`crate::browsers::SEND`]: whether what was answered stands for more than this once.
+    BrowserSend {
+        stands: bool,
+    },
 }
 
 /// Whether a child working in a view of `mode` is offered the direct tool
@@ -4137,7 +4244,7 @@ impl Success {
         self
     }
 
-    fn tainted(mut self, taints: Vec<crate::taint::Tainting>) -> Self {
+    pub(crate) fn tainted(mut self, taints: Vec<crate::taint::Tainting>) -> Self {
         self.taints = taints;
         self
     }
@@ -4205,7 +4312,10 @@ pub(crate) fn recovery_for_call(tool: &str, arguments: &str) -> RecoveryStrategy
 pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
     match tool {
         // A search changes nothing: asked again, it is another, paid for again.
-        crate::searching::TOOL | crate::browsers::GO => RecoveryStrategy::Recompute,
+        crate::searching::TOOL
+        | crate::browsers::GO
+        | crate::browsers::REACH
+        | crate::browsers::TRUST => RecoveryStrategy::Recompute,
         // A read has no side effect at all.
         "inspect.file"
         | "inspect.search"

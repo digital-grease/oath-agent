@@ -119,6 +119,7 @@ const OTHER: SignInKind = SignInKind {
     directory: "oauth",
     keyring_prefix: "mcp",
     valid_name: oath_core::extension::valid_skill_name,
+    sealed: false,
 };
 
 const NOW: i64 = 1_800_000_000;

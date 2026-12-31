@@ -180,7 +180,7 @@ fn taint_of(
     TaskTaint {
         task_id,
         kind: TaintKind::PrivateData,
-        integration_id,
+        source: oath_core::task::TaintSource::Integration(integration_id),
         operation_id: Some(operation_id),
         from_task_id,
         tainted_at: h.now(),

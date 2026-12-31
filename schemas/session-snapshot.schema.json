@@ -568,11 +568,25 @@
           "$ref": "#/$defs/TaintKind"
         },
         "integration_id": {
-          "description": "The private integration whose data the task read.",
-          "$ref": "#/$defs/ExtensionId"
+          "description": "The private integration whose data the task read, where it was one's.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExtensionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "integration": {
           "description": "That integration's configured name, when its record is still known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site": {
+          "description": "The site of the web whose data it read, where it was one's: its person is\nsigned in there for their agents.",
           "type": [
             "string",
             "null"
@@ -607,7 +621,6 @@
       },
       "required": [
         "kind",
-        "integration_id",
         "tainted_at"
       ]
     },

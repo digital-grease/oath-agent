@@ -38,6 +38,7 @@ pub const CLOUD_ACCESS: SignInKind = SignInKind {
     directory: "workload",
     keyring_prefix: "workload",
     valid_name: is_name,
+    sealed: false,
 };
 
 /// How many characters a name is: 128 bits of a digest, in hexadecimal.

@@ -23,6 +23,7 @@ const READING: &[&str] = &[
     "history.read",
     "web.search",
     "browser.read",
+    "browser.signed_in",
     "network.connect",
     "network.lan",
     "integration.skill.read",
@@ -36,6 +37,9 @@ const RUNNING: &[&str] = &[
     "process.spawn_background",
     "process.signal",
     "browser.act",
+    "browser.send",
+    "browser.send_secret",
+    "browser.trust",
     "secrets.use",
 ];
 

@@ -1165,6 +1165,7 @@ impl Inner {
         let left = (parts.left)();
         prepared.on_route(ViewRoute {
             takes_images: true,
+            image_side: None,
             // Pictures and words are what such a program's protocol carries.
             files: oath_inference::files::FilesTaken::default(),
             // Its model is its vendor's.
@@ -1459,26 +1460,35 @@ impl Parts {
         // What passed to it from its delegator its person let it have: with its
         // task, or by an answer here since. What it read itself says nothing of
         // what the session holds from elsewhere.
-        let own = taint_repo::get(&reader, self.task.task_id, TaintKind::PrivateData)?;
-        if own.is_some_and(|taint| taint.from_task_id == Some(self.delegated_by)) {
-            return Ok(None);
-        }
+        let passed: Vec<_> = taint_repo::for_task(&reader, self.task.task_id)?
+            .into_iter()
+            .filter(|taint| taint.from_task_id == Some(self.delegated_by))
+            .map(|taint| taint.source)
+            .collect();
         let held = taint_repo::in_session(&reader, self.task.session_id)?;
         let private = |taint: &&oath_core::task::TaskTaint| {
             taint.kind == TaintKind::PrivateData
                 && taint.task_id != self.task.task_id
                 && taint.from_task_id != Some(self.task.task_id)
+                && !passed.contains(&taint.source)
         };
-        let Some(first) = held.iter().find(private) else {
-            return Ok(None);
-        };
-        let own = held
+        // Each source it is of, by the delegator's own reading of it where that is one.
+        let mut taints: Vec<crate::taint::Tainting> = Vec::new();
+        let (own, others): (Vec<_>, Vec<_>) = held
             .iter()
             .filter(private)
-            .find(|taint| taint.task_id == self.delegated_by);
+            .partition(|taint| taint.task_id == self.delegated_by);
+        for taint in own.into_iter().chain(others) {
+            if !taints.iter().any(|known| known.source == taint.source) {
+                taints.push(crate::taint::Tainting::passed(taint));
+            }
+        }
+        if taints.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(Private {
             of: self.delegated_by,
-            taints: vec![crate::taint::Tainting::passed(own.unwrap_or(first))],
+            taints,
         }))
     }
 

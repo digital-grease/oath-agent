@@ -204,7 +204,7 @@ impl Lab {
         let taint = TaskTaint {
             task_id: task,
             kind: TaintKind::PrivateData,
-            integration_id: source,
+            source: oath_core::task::TaintSource::Integration(source),
             operation_id: None,
             from_task_id: None,
             tainted_at: self.clock.now(),
@@ -337,7 +337,7 @@ async fn a_private_results_taint_is_recorded_with_it_and_each_write_after_is_ask
         vec![TaskTaint {
             task_id: task,
             kind: TaintKind::PrivateData,
-            integration_id: notes,
+            source: oath_core::task::TaintSource::Integration(notes),
             operation_id: Some(reads[0]),
             from_task_id: None,
             tainted_at: taints[0].tainted_at,
@@ -468,7 +468,10 @@ async fn a_private_integrations_error_answer_taints_its_task_as_its_result_would
         let taints = lab.taints(task);
         assert_eq!(taints.len(), 1, "{reply}");
         assert_eq!(
-            (taints[0].integration_id, taints[0].operation_id),
+            (
+                taints[0].source.integration().unwrap(),
+                taints[0].operation_id
+            ),
             (notes, Some(read))
         );
         let tainted = &lab.tainted_events(task)[0];
@@ -516,7 +519,10 @@ async fn a_private_resource_and_prompt_taint_with_what_carried_them_in() {
     let taints = lab.taints(lab.task_of(reading));
     assert_eq!(taints.len(), 1);
     assert_eq!(
-        (taints[0].integration_id, taints[0].operation_id),
+        (
+            taints[0].source.integration().unwrap(),
+            taints[0].operation_id
+        ),
         (notes, Some(read))
     );
     let tainted = &lab.tainted_events(lab.task_of(reading))[0];
@@ -544,7 +550,10 @@ async fn a_private_resource_and_prompt_taint_with_what_carried_them_in() {
     let taints = lab.taints(task);
     assert_eq!(taints.len(), 1);
     assert_eq!(
-        (taints[0].integration_id, taints[0].operation_id),
+        (
+            taints[0].source.integration().unwrap(),
+            taints[0].operation_id
+        ),
         (notes, None),
         "no operation stands for an invocation"
     );
@@ -687,7 +696,7 @@ async fn a_delegation_from_a_tainted_task_taints_the_child_at_its_admission() {
     assert_eq!(taints.len(), 1);
     assert_eq!(
         (
-            taints[0].integration_id,
+            taints[0].source.integration().unwrap(),
             taints[0].operation_id,
             taints[0].from_task_id
         ),
@@ -762,7 +771,10 @@ async fn a_tainted_childs_result_taints_the_parent_that_joins_it() {
     let taints = lab.taints(parent);
     assert_eq!(taints.len(), 1);
     assert_eq!(
-        (taints[0].integration_id, taints[0].from_task_id),
+        (
+            taints[0].source.integration().unwrap(),
+            taints[0].from_task_id
+        ),
         (notes, Some(child))
     );
     // The model's join, after the host's own at the first turn's end.
@@ -876,7 +888,7 @@ async fn a_fork_copies_its_parents_taint_at_the_cut_and_a_deletion_removes_it() 
     assert_eq!(taints.len(), 1);
     assert_eq!(
         (
-            taints[0].integration_id,
+            taints[0].source.integration().unwrap(),
             taints[0].operation_id,
             taints[0].from_task_id
         ),
@@ -1061,5 +1073,5 @@ print("said=" + json.dumps(said))
     );
     let taints = taint::for_task(&lab.db.reader().unwrap(), seeded.task_id).unwrap();
     assert_eq!(taints.len(), 1);
-    assert_eq!(taints[0].integration_id, id("notes"));
+    assert_eq!(taints[0].source.integration().unwrap(), id("notes"));
 }

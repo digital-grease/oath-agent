@@ -34,6 +34,11 @@
 //! reader, because the ledger is where they live; what a slow reader loses is the
 //! chance to see them promptly.
 
+use oath_protocol::watching::{
+    BrowserEndResult, BrowserGiveBackResult, BrowserListResult, BrowserTakeOverResult,
+};
+
+use crate::watching;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2398,6 +2403,74 @@ impl Daemon {
                     }),
                     None,
                 ))
+            }
+
+            Request::BrowserList(params) => {
+                let by = identified(connection.principal)?;
+                let browsers = watching::of(self.runtime.as_ref())?
+                    .at_work(params.session_id)
+                    .await
+                    .into_iter()
+                    .map(|one| watching::summary(one, by))
+                    .collect();
+                Ok((Response::BrowserList(BrowserListResult { browsers }), None))
+            }
+            Request::BrowserLook(params) => {
+                let by = identified(connection.principal)?;
+                let within = watching::waits(params.wait_ms);
+                let look = watching::of(self.runtime.as_ref())?
+                    .look(by, params.browser_id, params.after, within)
+                    .await
+                    .map_err(|why| watching::not_done(&why))?;
+                let browser = watching::summary(look.at_work, by);
+                Ok((
+                    Response::BrowserLook(watching::look(browser, look.seen)),
+                    None,
+                ))
+            }
+            Request::BrowserTakeOver(params) => {
+                let by = identified(connection.principal)?;
+                watching::of(self.runtime.as_ref())?
+                    .take_over(by, params.browser_id)
+                    .await
+                    .map_err(|why| watching::not_done(&why))?;
+                Ok((Response::BrowserTakeOver(BrowserTakeOverResult {}), None))
+            }
+            Request::BrowserGiveBack(params) => {
+                let by = identified(connection.principal)?;
+                let given = watching::of(self.runtime.as_ref())?
+                    .give_back(by, params.browser_id, params.of_mine)
+                    .await
+                    .map_err(|why| watching::not_done(&why))?;
+                Ok((
+                    Response::BrowserGiveBack(BrowserGiveBackResult {
+                        as_you_at: given.as_them_at,
+                        asks_about: given.asks_about,
+                    }),
+                    None,
+                ))
+            }
+            Request::BrowserInput(params) => {
+                let by = identified(connection.principal)?;
+                let what = watching::by_hand(params.inputs).map_err(|why| {
+                    DaemonError::Runtime(oath_runtime::RuntimeError::Refused(why))
+                })?;
+                let felt = watching::done(
+                    &watching::of(self.runtime.as_ref())?,
+                    by,
+                    params.browser_id,
+                    what,
+                )
+                .await?;
+                Ok((Response::BrowserInput(felt), None))
+            }
+            Request::BrowserEnd(params) => {
+                identified(connection.principal)?;
+                watching::of(self.runtime.as_ref())?
+                    .end_one(params.browser_id)
+                    .await
+                    .map_err(|why| watching::not_done(&why))?;
+                Ok((Response::BrowserEnd(BrowserEndResult {}), None))
             }
 
             Request::ChangesetPublish(params) => {

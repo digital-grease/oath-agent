@@ -1050,6 +1050,11 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         Err(RuntimeError::Refused(NO_PROGRAMS.to_owned()))
     }
 
+    /// Its agents' browsers, for a person who watches one or takes it over; none where it runs none.
+    fn browsers(&self) -> Option<crate::browsers::Browsers> {
+        None
+    }
+
     /// End an agent program's task as its session's person, what it changed so
     /// far kept as a change set.
     ///
@@ -4416,8 +4421,7 @@ impl InProcessSessionRuntime {
             Arc::clone(&writer),
             Arc::clone(&clock),
             Arc::clone(&artifacts) as Arc<dyn oath_store::artifact::ArtifactStore>,
-            config.browser.clone(),
-            config.state_dir.as_deref(),
+            &config,
             // A page's words go no further than this network for being looked through.
             embedder.clone().filter(|_| {
                 config
@@ -4924,6 +4928,37 @@ impl InProcessSessionRuntime {
     pub fn grants_for(&self, session_id: SessionId) -> RuntimeResult<Vec<CapabilityGrant>> {
         let identity = self.identity(session_id)?;
         self.root_grants(&identity)
+    }
+
+    /// Start a browser as an agent of this host's is given one, and end it: for a
+    /// person who asks whether one would work, in a host made for that.
+    ///
+    /// # Errors
+    ///
+    /// Why it would not, in their words.
+    pub async fn try_browser(&self) -> Result<(), String> {
+        let said = |error: RuntimeError| error.to_string();
+        let session_id = self
+            .create_session("whether a browser starts here")
+            .await
+            .map_err(said)?;
+        let identity = self.identity(session_id).map_err(said)?;
+        let task_id = self
+            .db
+            .reader()
+            .and_then(|reader| oath_store::repository::session::get(&reader, session_id))
+            .map_err(|error| error.to_string())?
+            .and_then(|session| session.current_task_id)
+            .ok_or_else(|| "its host made it no task".to_owned())?;
+        let context = oath_execution::CapabilityContext {
+            principal_id: identity.principal_id,
+            agent_id: identity.agent_id,
+            task_id,
+            session_id,
+            workspace_id: identity.workspace_id,
+            operation: None,
+        };
+        self.browsers.tried(&context).await
     }
 
     /// Get the MCP prompt `request` names for `identity`'s session, as its
@@ -6255,6 +6290,10 @@ impl SessionRuntime for InProcessSessionRuntime {
         with: &GoingOn,
     ) -> RuntimeResult<Reached> {
         self.go_on_with_program_as(by, task, with).await
+    }
+
+    fn browsers(&self) -> Option<crate::browsers::Browsers> {
+        Some(self.browsers.clone())
     }
 
     async fn person_ends_program(

@@ -1079,6 +1079,35 @@ fn doctor_records_each_folders_root_for_redaction() {
     assert_eq!(roots, [repo.display().to_string()]);
 }
 
+// The browser agents would have is started for real: one that ends as it starts is said, with why
+// and what to do, and `--quick` starts none.
+#[test]
+fn doctor_starts_the_browser_agents_would_have() {
+    let machine = Machine::new();
+    let browser = machine.path("home/chrome");
+    std::fs::copy("/usr/bin/true", &browser).unwrap();
+    std::fs::write(
+        machine.path("home/.config/oath/config.toml"),
+        format!(
+            "schema_version = 1\n[browser]\nexecutable = \"{}\"\n",
+            browser.display()
+        ),
+    )
+    .unwrap();
+    let said = |arguments: &[&str]| {
+        let output = machine.with_bus().args(arguments).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let told = said(&["doctor", "--environment"]);
+    assert!(
+        told.contains("browser_unready")
+            && told.contains("one is there and does not start for your agents: "),
+        "{told}"
+    );
+    let told = said(&["doctor", "--environment", "--quick"]);
+    assert!(!told.contains("browser_unready"), "{told}");
+}
+
 // `--run` runs a program with the person's toolchain laid over its sandbox, its
 // folders read-only and its `PATH` entries first, a secret path in a folder
 // masked; doctor makes no build cache, and reports one that exists as
