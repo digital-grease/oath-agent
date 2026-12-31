@@ -76,9 +76,9 @@ pub(super) struct CutAnswer<'c> {
 
 /// How going on with an answer ended.
 pub(super) enum WentOn {
-    /// The answer, whole or as far as it got, and the last call that wrote any
-    /// of it, ended and charged for.
-    Answered(InvocationId, Box<InferenceResult>),
+    /// The answer, whole or as far as it got, the last call that wrote any of it,
+    /// ended and charged for, and the limit of the turn's that a whole one crossed.
+    Answered(InvocationId, Box<InferenceResult>, Option<BudgetExhausted>),
     /// The turn was cancelled.
     Cancelled,
 }
@@ -196,13 +196,8 @@ impl TurnRunner<'_> {
             let Some((unfinished, admission)) = more else {
                 // One cut off is recorded before the limit it crossed stops
                 // the turn, at its next call.
-                if let Err(exhausted) = within
-                    && whole
-                    && !cut.last
-                {
-                    return Err(StopReason::Budget(exhausted));
-                }
-                return Ok(WentOn::Answered(invocation_id, Box::new(result)));
+                let crossed = within.err().filter(|_| whole && !cut.last);
+                return Ok(WentOn::Answered(invocation_id, Box::new(result), crossed));
             };
             let from = invocation_id;
             match self
@@ -226,7 +221,7 @@ impl TurnRunner<'_> {
                         .chain(arrived.calls.into_iter().map(InferenceOutputItem::ToolCall))
                         .collect();
                     }
-                    return Ok(WentOn::Answered(invocation_id, Box::new(result)));
+                    return Ok(WentOn::Answered(invocation_id, Box::new(result), None));
                 }
                 More::Cancelled => return Ok(WentOn::Cancelled),
             }

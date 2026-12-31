@@ -3287,7 +3287,7 @@ impl TurnRunner<'_> {
 
             // An answer its provider cut off and goes on with is gone on with,
             // and is then what it is as a whole.
-            let (invocation_id, result, settled) = if result.unfinished.is_some() {
+            let (invocation_id, result, settled, mut crossed) = if result.unfinished.is_some() {
                 let cut = going_on::CutAnswer {
                     route: &route,
                     context_manifest_id: compiled.manifest.id,
@@ -3298,11 +3298,11 @@ impl TurnRunner<'_> {
                     last: final_call.is_some(),
                 };
                 match self.go_on(handle, turn_id, progress, budget, cut).await? {
-                    going_on::WentOn::Answered(id, result) => (id, *result, true),
+                    going_on::WentOn::Answered(id, result, crossed) => (id, *result, true, crossed),
                     going_on::WentOn::Cancelled => return Ok(LoopOutcome::Cancelled),
                 }
             } else {
-                (invocation_id, result, false)
+                (invocation_id, result, false, None)
             };
 
             // Interpreted before the invocation is closed, because the
@@ -3372,11 +3372,10 @@ impl TurnRunner<'_> {
                 // The turn's last call past its tool-call limit ends it
                 // whatever it spent, so what its usage crosses does not lose its
                 // answer.
-                if let Err(exhausted) = budget.record_usage(&result.usage)
-                    && final_call.is_none()
-                {
-                    return Err(StopReason::Budget(exhausted));
-                }
+                crossed = budget
+                    .record_usage(&result.usage)
+                    .err()
+                    .filter(|_| final_call.is_none());
             }
 
             // A result that is not a shape permits ends the turn. Not a host
@@ -3411,6 +3410,30 @@ impl TurnRunner<'_> {
                 }
                 progress.assistant_message = Some(declined.message.clone());
                 return Ok(LoopOutcome::Refused);
+            }
+
+            // What crossed one of the turn's limits is paid for, so it is not lost:
+            // an answer that ends the turn is its answer, and of one that asks for
+            // more, which would spend more, its words are kept and nothing is run.
+            // One cut off is kept as one, and the limit stops the turn at its next
+            // call.
+            if let Some(exhausted) = crossed
+                && !cut_off
+                && !interpreted.actions.is_empty()
+            {
+                for text in &interpreted.progress {
+                    self.record_said_working(handle, turn_id, progress, invocation_id, text)?;
+                }
+                if interpreted.has_answer() {
+                    self.record_message(
+                        handle,
+                        turn_id,
+                        progress,
+                        &interpreted.assistant_text,
+                        None,
+                    )?;
+                }
+                return Err(StopReason::Budget(exhausted));
             }
 
             // An answer cut off is never acted on and never the turn's answer.

@@ -3132,6 +3132,50 @@ fn nine_hundred_output_tokens() -> TurnLimits {
     }
 }
 
+// What crosses a turn's limit was paid for, so it is not lost: an answer that ends
+// the turn is its answer, since nothing more is spent; and of one that asks for
+// more, its words are recorded, its call is not run, and the turn ends on the limit.
+#[test]
+fn an_answer_that_crosses_the_turns_limit_is_not_lost() {
+    let long = "It is the rounding in total(), ".repeat(20);
+    let limits = || TurnLimits {
+        resources: oath_core::budget::ResourceLimits {
+            max_output_tokens: Some(20),
+            ..oath_core::budget::ResourceLimits::default()
+        },
+        ..TurnLimits::default()
+    };
+    let harness = Harness::configured(&script(&[text(&long)]), tool_capabilities(), limits());
+    let session = open(&harness, "what is wrong");
+    let outcome = run(&harness, session, "what is wrong");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete, "{outcome:?}");
+    assert_eq!(outcome.assistant_message.as_deref(), Some(long.as_str()));
+
+    let mut asking = read_lib(0);
+    asking["items"].as_array_mut().unwrap().insert(
+        0,
+        serde_json::json!({ "kind": "ASSISTANT_TEXT", "text": long }),
+    );
+    let harness = Harness::configured(
+        &script(&[asking, text("unreached")]),
+        tool_capabilities(),
+        limits(),
+    );
+    let session = open(&harness, "what is wrong");
+    let outcome = run(&harness, session, "what is wrong");
+    assert_eq!(outcome.outcome, LoopOutcome::BudgetExhausted, "{outcome:?}");
+    assert_eq!(outcome.model_calls, 1);
+    let events = harness.all_events();
+    let named = |name: &str| {
+        events
+            .iter()
+            .filter(|e| e.payload.type_name() == name)
+            .count()
+    };
+    assert_eq!(named("session.assistant_message.completed"), 1);
+    assert_eq!(named("operation.started"), 0, "its call was not run");
+}
+
 // A call whose answer was lost may have been billed for all it was admitted,
 // and is charged that, so a turn's limit holds though the call reported
 // nothing: here the lost call was admitted every output token the turn had
