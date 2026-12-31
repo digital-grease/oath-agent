@@ -19,8 +19,8 @@ crossterm = { workspace = true }
 futures-util = { workspace = true }
 ratatui = { workspace = true }
 # The client's own process group stopped for Ctrl-Z, and the history file
-# opened never through a link and judged by its owner.
-rustix = { workspace = true }
+# opened never through a link and judged by its owner; a password typed unseen.
+rustix = { workspace = true, features = ["termios"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -1094,6 +1094,12 @@ impl Session {
                             message_id: message_id.clone(),
                         }));
                     }
+                    if let Some(given) = oath_protocol::inference_words::given(frame) {
+                        effects.push(Effect::Update(SessionUpdate::UserMessageChunk {
+                            content: ContentBlock::text(format!("\n\n({given})")),
+                            message_id,
+                        }));
+                    }
                 }
             }
             PublicEvent::TurnStarted => {
@@ -1259,6 +1265,7 @@ impl Session {
                         _ => cursor.to_string(),
                     };
                     if show {
+                        let cited_in = message_id.clone();
                         let cut_off = oath_protocol::inference_words::cut_off(frame)
                             .map(|said| (said, message_id.clone()));
                         match body.content {
@@ -1280,6 +1287,17 @@ impl Session {
                                     effects.push(Effect::Update(update));
                                 }
                             }
+                        }
+                        // What it took from files, and where, each opened at its page.
+                        if let Some(sources) =
+                            oath_protocol::inference_words::sources(frame, |cited| {
+                                address(&self.cwd, cited)
+                            })
+                        {
+                            effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
+                                content: ContentBlock::text(format!("\n\n{sources}")),
+                                message_id: Some(cited_in),
+                            }));
                         }
                         // An answer the provider cut off is marked after its
                         // text, in the same message.
@@ -1650,6 +1668,25 @@ fn remember<T>(recent: &mut VecDeque<T>, item: T) {
 
 fn body<T: for<'de> Deserialize<'de>>(frame: &EventFrame) -> Option<T> {
     serde_json::from_value(frame.data.clone()).ok()
+}
+
+/// Where an editor opens what `cited` was taken from: the file in `folder`, at its page.
+fn address(folder: &std::path::Path, cited: &oath_protocol::dto::CitedSource) -> Option<String> {
+    let path = folder.join(cited.path.as_ref()?);
+    let path: String = path
+        .to_str()?
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            byte => format!("%{byte:02X}"),
+        })
+        .collect();
+    let page = cited
+        .page
+        .map_or_else(String::new, |page| format!("#page={page}"));
+    Some(format!("file://{path}{page}"))
 }
 
 /// What the frames this adapter reads carry, as `oath_protocol::event_body`
@@ -2249,6 +2286,47 @@ mod tests {
         assert_eq!(
             rx.try_recv().expect("ended").unwrap_err().message,
             "the turn failed"
+        );
+    }
+
+    // What an answer took from files follows it in the same message, each place a link that
+    // opens the file at its page.
+    #[test]
+    fn what_an_answer_took_from_a_file_opens_at_its_page() {
+        let (mut session, root) = session();
+        let effects = session.observe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            Some(1),
+            Some(root),
+            json!({ "content": { "text": "They rose [a report.pdf p. 5]." }, "citations": [
+                { "name": "a report.pdf", "path": "docs/a report.pdf", "place": "p. 5",
+                  "page": 5, "words": "Costs rose", "found": true }] }),
+        ));
+        let said: Vec<(String, Option<String>)> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Update(SessionUpdate::AgentMessageChunk {
+                    content,
+                    message_id,
+                }) => Some((
+                    serde_json::to_value(content).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    message_id.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 2, "{effects:?}");
+        assert_eq!(said[0].1, said[1].1, "one message");
+        let folder = session.cwd.display();
+        assert_eq!(
+            said[1].0,
+            format!(
+                "\n\nTaken from:\n- [docs/a report.pdf p. 5](file://{folder}/docs/a%20report.pdf#page=5): \
+                 \"Costs rose\""
+            )
         );
     }
 

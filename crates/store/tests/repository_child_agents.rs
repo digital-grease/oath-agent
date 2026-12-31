@@ -485,6 +485,7 @@ fn below_full_a_child_is_offered_the_output_of_work_and_what_a_person_brought() 
     let said = put(ArtifactKind::Blob);
     let mut message = h.user_message(b.session_id, "check it against my spec");
     message.payload = DomainEvent::UserMessageReceived(UserMessageReceived {
+        files: Vec::new(),
         content: ContentRef::artifact(said, "a long instruction").unwrap(),
         attachments: vec![EditorAttachment {
             artifact_id: attached,

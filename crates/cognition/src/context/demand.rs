@@ -87,15 +87,16 @@ pub fn plan_demand(
         // one: "vision missing" is a hard filter, so the demand says so before
         // a route exists. An image the loop withheld for want of such a route
         // is carried by no fragment, and asks for nothing.
-        modality_requirements: if situation
-            .fragments
-            .iter()
-            .any(|fragment| fragment.attaches(Modality::Image))
-        {
-            vec![Modality::Text, Modality::Image]
-        } else {
-            vec![Modality::Text]
-        },
+        modality_requirements: Modality::ALL
+            .into_iter()
+            .filter(|modality| {
+                *modality == Modality::Text
+                    || situation
+                        .fragments
+                        .iter()
+                        .any(|fragment| fragment.attaches(*modality))
+            })
+            .collect(),
         tool_requirements: situation.tool_requirements.clone(),
         structured_output_required: situation.structured_output_required,
         // An image classed `SENSITIVE` or `SECRET_ADJACENT` a fragment
@@ -354,6 +355,8 @@ mod tests {
                             mime_type: "image/png".into(),
                             sensitivity,
                             pixels: None,
+                            closely: false,
+                            whole: None,
                         }),
                 ),
             }

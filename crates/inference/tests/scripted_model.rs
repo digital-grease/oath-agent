@@ -290,6 +290,8 @@ async fn an_unsupported_modality_is_refused() {
             mime_type: "audio/wav".into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
             pixels: None,
+            closely: false,
+            whole: None,
         });
     let err = model.invoke(req).await.unwrap_err();
     assert_eq!(err.class, ErrorClass::UnsupportedParameter);

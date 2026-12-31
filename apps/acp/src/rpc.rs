@@ -17,10 +17,12 @@ use tokio::sync::{mpsc, oneshot};
 /// The longest line read from the editor, in bytes.
 ///
 /// **Provisional.** ACP fixes no bound. A prompt carries the files the
-/// editor attaches, so a line can be large; the daemon refuses a frame over
-/// a mebibyte anyway, and a line many times that is an editor gone wrong,
-/// which must not be able to make the adapter hold whatever it sends.
-pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// editor attaches, in base64, so a line can be as large as the largest file
+/// a person may give and their words beside it; one past that is an editor
+/// gone wrong, which must not be able to make the adapter hold whatever it
+/// sends.
+pub(crate) const MAX_LINE_BYTES: usize =
+    (oath_core::look::MAX_FILE_BYTES as usize).div_ceil(3) * 4 + 8 * 1024 * 1024;
 
 /// How many lines may wait to be written before a writer waits.
 ///

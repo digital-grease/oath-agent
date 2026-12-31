@@ -1291,6 +1291,8 @@ fn with_images(sides: &[u32]) -> InferenceRequest {
                 mime_type: "image/png".into(),
                 sensitivity: oath_core::sensitivity::Sensitivity::Normal,
                 pixels: None,
+                closely: false,
+                whole: None,
             });
         contents.push(oath_inference::contract::AttachmentContent {
             artifact_id,

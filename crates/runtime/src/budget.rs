@@ -700,6 +700,20 @@ impl TurnBudget {
         half >= 1 && self.spend.no_progress_iterations == half
     }
 
+    /// What of the turn's cost ceiling is left, in micro-units, what its children hold of
+    /// it counted: `None` with no ceiling.
+    #[must_use]
+    pub fn cost_left_micros(&self) -> Option<u64> {
+        let spent = self
+            .spend
+            .cost_micros
+            .saturating_add(self.delegated.cost_micros);
+        self.limits
+            .resources
+            .max_cost_micros
+            .map(|limit| limit.saturating_sub(spent))
+    }
+
     /// How many more tool calls the turn's limit admits, what its children
     /// hold of it counted: `None` with no limit.
     #[must_use]
@@ -890,6 +904,7 @@ mod tests {
             cache_write_micros_per_mtok: None,
             lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            sound_minute_micros: None,
             long: None,
         }
     }

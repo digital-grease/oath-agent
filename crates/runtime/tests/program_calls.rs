@@ -125,7 +125,8 @@ impl Lab {
             clock.clone(),
             config,
         )
-        .unwrap();
+        .unwrap()
+        .with_files_read_by(Arc::new(crate::looking_at_files::Reader::default()));
         let session_id = host.create_session("the parser").await.unwrap();
         host.prompt(session_id, "say hello", Cancellation::new())
             .await
@@ -993,6 +994,43 @@ async fn private_data_the_session_came_to_hold_is_read_to_a_program_only_if_allo
     )
     .await;
     assert!(failed && told.contains("stay on this host"), "{told}");
+}
+
+// A document an agent program looks at reaches it as its protocol carries one: each page a
+// picture, and the words beside them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_shown_a_document_as_pictures_and_words() {
+    let lab = Lab::new().await;
+    std::fs::write(
+        lab.dir.path().join("workspace/report.pdf"),
+        crate::looking_at_files::pdf(&["Opening words", "Costs rose"]),
+    )
+    .unwrap();
+    let at_work = lab.given(EpistemicRole::Explorer, |_| {}).await;
+    let program = at_work.open().await;
+    let shown = program
+        .call_tool(
+            "artifact_view",
+            json!({"path": "report.pdf"}),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(!shown.is_error, "{shown:?}");
+    let pictures = shown
+        .content
+        .iter()
+        .filter(
+            |item| matches!(item, ContentItem::Image { mime_type, .. } if mime_type == "image/png"),
+        )
+        .count();
+    assert_eq!(pictures, 2);
+    assert!(
+        shown
+            .content
+            .iter()
+            .any(|item| matches!(item, ContentItem::Text(words) if words.contains("Costs rose")))
+    );
 }
 
 // Whichever of the session's tasks read what is private, its person is asked,

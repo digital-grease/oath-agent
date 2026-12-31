@@ -11,7 +11,9 @@
 //! scoring formula here would resolve an `OPEN` decision for convenience, which
 //! the non-negotiable list forbids outright. So selection is: priority class
 //! descending, then the order the loop gathered them in, with fidelity reduced
-//! before anything is dropped.
+//! before anything is dropped. Of a turn's own results the oldest are reduced
+//! first, several at a time: the model has read them, and what follows from the
+//! newest it has not.
 //!
 //! That is a real policy, not an absence of one. It is stable, explicable, and
 //! reproducible, and every exclusion it makes is recorded with its reason, so the
@@ -155,6 +157,7 @@ pub struct Compiler<'a> {
     ids: &'a dyn IdSource,
     baseline: bool,
     policy: ContextPolicy,
+    on_host: bool,
 }
 
 /// The fragment kinds the baseline compiler renders: policy, the person's
@@ -190,7 +193,17 @@ impl<'a> Compiler<'a> {
             ids: &SYSTEM_IDS,
             baseline: false,
             policy: oath_core::harness::HarnessPolicy::BUILTIN.context,
+            on_host: false,
         }
+    }
+
+    /// The same compiler, for a route that reaches its model at a loopback or a
+    /// private address where `on_host`: the only one given what is classed to stay
+    /// there.
+    #[must_use]
+    pub const fn reaching(mut self, on_host: bool) -> Self {
+        self.on_host = on_host;
+        self
     }
 
     /// The same compiler, its optional budget as `policy` says. The baseline
@@ -230,6 +243,138 @@ impl<'a> Compiler<'a> {
         self.estimator
             .estimate_rendering(rendering)
             .saturating_add(call)
+    }
+
+    /// What of [`Self::priced`] is for what goes with the text and is not text,
+    /// which the cap on optional content does not count: the runtime holds a turn's
+    /// images to a share of the input of their own.
+    fn attached(&self, rendering: &Rendering) -> u64 {
+        rendering
+            .attachments
+            .iter()
+            .map(|attachment| self.estimator.estimate_attachment(attachment))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Whether the route accepts everything `rendering` carries: an image only
+    /// where it takes `IMAGE`, and one classed to stay on this host only where the
+    /// route does.
+    fn accepts(&self, constraints: &ModelConstraints, rendering: &Rendering) -> bool {
+        rendering.attachments.iter().all(|attachment| {
+            constraints
+                .supported_modalities
+                .contains(&attachment.modality)
+                && (self.on_host || !attachment.stays_on_host())
+        })
+    }
+
+    /// What a selection's reason says of the first thing a rendering of `fragment`
+    /// carries that the route is not given, the fragment then rendered without it.
+    fn left_out(
+        &self,
+        fragment: &FragmentSource,
+        constraints: &ModelConstraints,
+    ) -> Option<String> {
+        fragment
+            .renderings
+            .iter()
+            .find(|rendering| !self.accepts(constraints, rendering))
+            .and_then(|rendering| rendering.attachments.first())
+            .map(|attachment| {
+                let word = modality_name(attachment.modality);
+                if constraints
+                    .supported_modalities
+                    .contains(&attachment.modality)
+                {
+                    format!("; its {word} left out: classed to stay on this host")
+                } else {
+                    format!("; its {word} left out: the route does not accept {word}")
+                }
+            })
+    }
+
+    /// Which of `fragments` are a turn's own results to be reduced so that its newer
+    /// ones are whole, by their place there.
+    ///
+    /// The oldest go first, and by a quarter of the room at a time, so that what a
+    /// provider keeps of the prompt changes seldom; and never those of the turn's
+    /// last answer, which the model has not read.
+    fn older_results(
+        &self,
+        fragments: &[FragmentSource],
+        constraints: &ModelConstraints,
+        budget: &TokenBudget,
+    ) -> std::collections::HashSet<usize> {
+        let fullest = |fragment: &FragmentSource| {
+            fragment
+                .by_descending_fidelity()
+                .find(|rendering| self.accepts(constraints, rendering))
+                .map(|rendering| (self.priced(fragment, rendering), self.attached(rendering)))
+        };
+        let (mut optional, mut whole) = (budget.optional_budget, budget.input_budget);
+        let mut results = Vec::new();
+        for (at, fragment) in fragments.iter().enumerate() {
+            let Some((cost, attached)) = fullest(fragment) else {
+                continue;
+            };
+            if fragment.priority.is_mandatory() {
+                whole = whole.saturating_sub(cost);
+            } else if fragment.priority == ContextPriority::WorkingSet {
+                match &fragment.call {
+                    Some(call) => {
+                        whole = whole.saturating_sub(attached);
+                        results.push((at, call.response, cost - attached));
+                    }
+                    None => {
+                        whole = whole.saturating_sub(cost);
+                        optional = optional.saturating_sub(cost - attached);
+                    }
+                }
+            }
+        }
+        let room = optional.min(whole);
+        let all = results
+            .iter()
+            .fold(0_u64, |all, (_, _, cost)| all.saturating_add(*cost));
+        let past = all.saturating_sub(room);
+        if past == 0 {
+            return std::collections::HashSet::new();
+        }
+        let past = past.next_multiple_of((room / 4).max(1));
+        let last = results.iter().map(|(_, response, _)| *response).max();
+        let mut saved = 0_u64;
+        results
+            .into_iter()
+            .filter(|(_, response, _)| Some(*response) != last)
+            .take_while(|&(at, _, cost)| {
+                let more = saved < past;
+                let reduced = self
+                    .reduced(&fragments[at], constraints)
+                    .map_or(cost, |(_, cost)| cost);
+                saved = saved.saturating_add(cost.saturating_sub(reduced));
+                more
+            })
+            .map(|(at, _, _)| at)
+            .collect()
+    }
+
+    /// What a result is reduced to for newer ones: what it was, in a line or two and
+    /// where the whole of it is, or its cheapest rendering where it has none such;
+    /// and what that costs.
+    fn reduced<'f>(
+        &self,
+        fragment: &'f FragmentSource,
+        constraints: &ModelConstraints,
+    ) -> Option<(&'f Rendering, u64)> {
+        let accepted = || {
+            fragment
+                .by_descending_fidelity()
+                .filter(|rendering| self.accepts(constraints, rendering))
+        };
+        accepted()
+            .find(|rendering| rendering.fidelity <= Fidelity::Gist)
+            .or_else(|| accepted().last())
+            .map(|rendering| (rendering, self.priced(fragment, rendering)))
     }
 
     /// Compile the final context for one invocation.
@@ -298,6 +443,7 @@ impl<'a> Compiler<'a> {
             );
         }
 
+        let older = self.older_results(&situation.fragments, constraints, &budget);
         let mut spent = 0u64;
         let mut optional_spent = 0u64;
         let mut selected: Vec<SelectedFragment> = Vec::new();
@@ -305,8 +451,9 @@ impl<'a> Compiler<'a> {
         let mut messages: Vec<SemanticMessage> = Vec::new();
         let mut unmet: Vec<String> = Vec::new();
 
-        for (position, (_, fragment)) in ordered.iter().enumerate() {
+        for (position, (index, fragment)) in ordered.iter().enumerate() {
             let id: ContextFragmentId = self.ids.next();
+            let older = older.contains(index);
             let mandatory = fragment.priority.is_mandatory();
             let place = Place {
                 priority: fragment.priority,
@@ -314,12 +461,13 @@ impl<'a> Compiler<'a> {
                 of: class_size(fragment.priority),
             };
 
-            // Which limit a rendering of `cost` would break, if any: the input
-            // budget for everything, and the optional cap for P3 to P6.
-            let limit = |cost: u64| {
+            // Which limit a rendering would break, if any: the input budget for
+            // everything, and the optional cap for the text of P3 to P6.
+            let limit = |rendering: &Rendering, cost: u64| {
+                let text = cost - self.attached(rendering);
                 if spent + cost > budget.input_budget {
                     Some(Limit::Budget)
-                } else if !mandatory && optional_spent + cost > budget.optional_budget {
+                } else if !mandatory && optional_spent + text > budget.optional_budget {
                     Some(Limit::OptionalCap)
                 } else {
                     None
@@ -331,17 +479,29 @@ impl<'a> Compiler<'a> {
             // carrying what the route does not accept, an image to a route
             // without `IMAGE`, is never one of them: the fragment falls to a
             // rendering without it.
-            let refused = refused_modality(fragment, constraints);
+            let refused = self.left_out(fragment, constraints);
             let fullest = fragment
                 .by_descending_fidelity()
-                .find(|rendering| accepts(constraints, rendering));
-            let first_limit = fullest.and_then(|rendering| limit(self.priced(fragment, rendering)));
-            let chosen = fragment
-                .by_descending_fidelity()
-                .filter(|rendering| accepts(constraints, rendering))
-                .find_map(|rendering| {
-                    let cost = self.priced(fragment, rendering);
-                    limit(cost).is_none().then_some((rendering, cost))
+                .find(|rendering| self.accepts(constraints, rendering));
+            let first_limit = if older {
+                Some(Limit::Newer)
+            } else {
+                fullest.and_then(|rendering| limit(rendering, self.priced(fragment, rendering)))
+            };
+            let chosen = older
+                .then(|| self.reduced(fragment, constraints))
+                .flatten()
+                .filter(|(rendering, cost)| limit(rendering, *cost).is_none())
+                .or_else(|| {
+                    fragment
+                        .by_descending_fidelity()
+                        .filter(|rendering| self.accepts(constraints, rendering))
+                        .find_map(|rendering| {
+                            let cost = self.priced(fragment, rendering);
+                            limit(rendering, cost)
+                                .is_none()
+                                .then_some((rendering, cost))
+                        })
                 });
 
             let Some((rendering, cost)) = chosen else {
@@ -359,9 +519,9 @@ impl<'a> Compiler<'a> {
                 // different one.
                 let cheapest_limit = fragment
                     .by_descending_fidelity()
-                    .filter(|rendering| accepts(constraints, rendering))
+                    .filter(|rendering| self.accepts(constraints, rendering))
                     .last()
-                    .and_then(|rendering| limit(self.priced(fragment, rendering)));
+                    .and_then(|rendering| limit(rendering, self.priced(fragment, rendering)));
                 excluded.push(ExcludedCandidate {
                     fragment_id: id,
                     source_ref: Some(fragment.source_ref.clone()),
@@ -378,7 +538,7 @@ impl<'a> Compiler<'a> {
 
             spent += cost;
             if !mandatory {
-                optional_spent += cost;
+                optional_spent += cost - self.attached(rendering);
             }
             let reduced_by = fullest
                 .is_some_and(|fullest| fullest.fidelity != rendering.fidelity)
@@ -386,8 +546,8 @@ impl<'a> Compiler<'a> {
                 .flatten();
             let mut reason =
                 selection_reason(&place, rendering.fidelity, reduced_by, fragment.note());
-            if let Some(modality) = refused {
-                reason.push_str(&left_out(modality));
+            if let Some(left_out) = refused {
+                reason.push_str(&left_out);
             }
             reason.push_str(&carried(rendering));
             selected.push(SelectedFragment {
@@ -470,7 +630,7 @@ impl<'a> Compiler<'a> {
             // Its fullest rendering the route accepts.
             let Some(rendering) = fragment
                 .by_descending_fidelity()
-                .find(|rendering| accepts(constraints, rendering))
+                .find(|rendering| self.accepts(constraints, rendering))
             else {
                 continue;
             };
@@ -506,8 +666,8 @@ impl<'a> Compiler<'a> {
                 reason.push_str("; ");
                 reason.push_str(note);
             }
-            if let Some(modality) = refused_modality(fragment, constraints) {
-                reason.push_str(&left_out(modality));
+            if let Some(left_out) = self.left_out(fragment, constraints) {
+                reason.push_str(&left_out);
             }
             reason.push_str(&carried(rendering));
             out.selected.push(SelectedFragment {
@@ -633,36 +793,6 @@ fn finish(
     })
 }
 
-/// Whether `constraints`' route accepts everything `rendering` carries: an
-/// image only where the route takes `IMAGE`.
-fn accepts(constraints: &ModelConstraints, rendering: &Rendering) -> bool {
-    rendering.attachments.iter().all(|attachment| {
-        constraints
-            .supported_modalities
-            .contains(&attachment.modality)
-    })
-}
-
-/// The first modality a rendering of `fragment` carries that the route does
-/// not accept, which the fragment is then rendered without.
-fn refused_modality(
-    fragment: &FragmentSource,
-    constraints: &ModelConstraints,
-) -> Option<oath_core::inference::Modality> {
-    fragment
-        .renderings
-        .iter()
-        .flat_map(|rendering| &rendering.attachments)
-        .map(|attachment| attachment.modality)
-        .find(|modality| !constraints.supported_modalities.contains(modality))
-}
-
-/// What a selection's reason says of something left out for its route.
-fn left_out(modality: oath_core::inference::Modality) -> String {
-    let word = modality_name(modality);
-    format!("; its {word} left out: the route does not accept {word}")
-}
-
 /// What a selection's reason says of what its rendering carries beside its
 /// text, so a manifest records that an image was sent, and its cost
 /// includes it: nothing for text alone.
@@ -722,6 +852,8 @@ enum Limit {
     Budget,
     /// The cap on optional fragments.
     OptionalCap,
+    /// The room its turn's newer results take of either.
+    Newer,
 }
 
 /// Why the compiler kept a fragment.
@@ -745,6 +877,9 @@ fn selection_reason(
     match reduced_by {
         Some(Limit::Budget) => reason.push_str(", reduced to fit the input budget"),
         Some(Limit::OptionalCap) => reason.push_str(", reduced to fit the optional cap"),
+        Some(Limit::Newer) => {
+            reason.push_str(", reduced to make room for the turn's newer results")
+        }
         None => {}
     }
     if let Some(note) = note {
@@ -767,7 +902,7 @@ fn exclusion_reason(
             "excluded: {place}; no rendering fits the {} tokens left of the input budget",
             budget.input_budget.saturating_sub(spent)
         ),
-        Limit::OptionalCap => format!(
+        Limit::OptionalCap | Limit::Newer => format!(
             "excluded: {place}; no rendering fits the {} tokens left of the optional cap of {}",
             budget.optional_budget.saturating_sub(optional_spent),
             budget.optional_budget
@@ -1003,6 +1138,8 @@ mod tests {
                     mime_type: "image/png".into(),
                     sensitivity: oath_core::sensitivity::Sensitivity::Normal,
                     pixels: None,
+                    closely: false,
+                    whole: None,
                 },
             ),
         )
@@ -1102,6 +1239,117 @@ mod tests {
                 kept.reason
             );
         }
+    }
+
+    // An image of an earlier turn's is shown to a route that takes it and asks for
+    // none, so a person who goes on to a model that sees nothing is not sent to
+    // another; and one classed to stay on this host goes to no route that leaves it.
+    #[test]
+    fn an_earlier_image_chooses_no_route_and_a_kept_one_leaves_by_none() {
+        let bench = Bench::new();
+        let earlier = viewed("artifact a1: image/png").asking_nothing();
+        let compiled = |modalities: &[Modality], fragment: FragmentSource| {
+            bench
+                .compile_on(
+                    vec![policy("be careful"), intent("now fix it"), fragment],
+                    128_000,
+                    false,
+                    modalities,
+                )
+                .unwrap()
+        };
+        let shown = |compiled: &CompiledContext| {
+            compiled
+                .context
+                .messages
+                .iter()
+                .any(|m| !m.attachments.is_empty())
+        };
+        let (blind, demand) = compiled(&[Modality::Text], earlier.clone());
+        assert_eq!(demand.modality_requirements, vec![Modality::Text]);
+        assert!(!shown(&blind));
+        let (seeing, _) = compiled(&[Modality::Text, Modality::Image], earlier.clone());
+        assert!(shown(&seeing));
+
+        let mut kept = earlier;
+        for attachment in kept
+            .renderings
+            .iter_mut()
+            .flat_map(|rendering| &mut rendering.attachments)
+        {
+            attachment.sensitivity = oath_core::sensitivity::Sensitivity::Sensitive;
+        }
+        let (elsewhere, demand) = compiled(&[Modality::Text, Modality::Image], kept);
+        assert!(!demand.local_deployment_required);
+        assert!(!shown(&elsewhere), "it left this host");
+        assert!(
+            elsewhere
+                .manifest
+                .selected_fragments
+                .iter()
+                .any(|f| f.reason.contains("classed to stay on this host"))
+        );
+    }
+
+    // A turn that has read more than its results may take keeps the newest whole and
+    // reduces the oldest, several at a time, so what the prompt begins with changes
+    // seldom; and what the model has not read yet is never what gives way.
+    #[test]
+    fn the_oldest_results_of_a_long_turn_give_way_to_the_newest() {
+        let bench = Bench::new();
+        let result = |response: u32| {
+            FragmentSource::full(
+                FragmentKind::ToolObservation,
+                SemanticRole::ToolObservation,
+                ContextAuthority::ExternalEvidence,
+                ContextPriority::WorkingSet,
+                format!("operation:{response}"),
+                format!("result {response}: {}", "word ".repeat(1_600)),
+            )
+            .with_rendering(Fidelity::Gist, format!("result {response}, shortened"))
+            .with_rendering(Fidelity::Pointer, "where it is")
+            .answering(oath_core::context::AnsweredCall {
+                call_id: format!("call_{response}"),
+                tool: "inspect.file".into(),
+                arguments: "{}".into(),
+                response,
+                failed: false,
+            })
+        };
+        let mut whole_before: Vec<bool> = Vec::new();
+        let mut changes = 0;
+        for calls in 1..=40_u32 {
+            let mut fragments = vec![policy("be careful"), intent("read them all")];
+            fragments.extend((0..calls).map(result));
+            let compiled = bench.compile(fragments, 200_000).unwrap();
+            let whole: Vec<bool> = compiled
+                .manifest
+                .selected_fragments
+                .iter()
+                .filter(|f| f.source_ref.starts_with("operation:"))
+                .map(|f| f.fidelity == Fidelity::Full)
+                .collect();
+            assert_eq!(whole.len(), calls as usize, "none is dropped");
+            assert!(
+                whole.is_sorted(),
+                "an older one is whole where a newer is not"
+            );
+            assert!(
+                whole[calls as usize - 1],
+                "the newest is cut at call {calls}"
+            );
+            if calls > 12 {
+                assert!(whole.iter().filter(|whole| **whole).count() >= 8);
+            }
+            if whole_before.iter().zip(&whole).any(|(was, is)| was != is) {
+                changes += 1;
+            }
+            whole_before = whole;
+        }
+        assert!(
+            (1..=10).contains(&changes),
+            "changed at {changes} of 40 calls"
+        );
     }
 
     // An image is optional content, reduced before anything is dropped: under

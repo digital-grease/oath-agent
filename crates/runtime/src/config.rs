@@ -314,6 +314,10 @@ pub struct RuntimeConfig {
     /// tests, which have no installed binary: the host then runs no gateway,
     /// and such a process is refused its sandbox.
     pub egress_forwarder: Option<oath_execution::egress::forwarder::Forwarder>,
+    /// What reads a file from outside, the installed binary, and the folder each is
+    /// copied below to be read. `None`, as in a library's tests, which have no
+    /// installed binary: the host then looks at pictures alone.
+    pub file_reader: Option<(oath_execution::sandbox::executable::HostExecutable, PathBuf)>,
     /// The host's state directory, where the egress gateway's certificate
     /// authority is kept, for a process holding a stand-in. `None`, as in a
     /// library's tests: the host then keeps no authority, and a process holding
@@ -461,6 +465,7 @@ impl RuntimeConfig {
             cloud_identities: None,
             plan_issuer: PlanIssuer::default(),
             egress_forwarder: None,
+            file_reader: None,
             egress_authority: None,
             egress_root: None,
             program_agents: None,
@@ -656,6 +661,18 @@ impl RuntimeConfig {
     #[must_use]
     pub fn reserving(mut self, path: impl Into<PathBuf>, what: impl Into<String>) -> Self {
         self.reserved_paths.push((path.into(), what.into()));
+        self
+    }
+
+    /// Read files from outside with `executable`, the installed binary, each in a
+    /// sandbox of its own and copied into a folder below `room` first.
+    #[must_use]
+    pub fn with_file_reader(
+        mut self,
+        executable: impl Into<oath_execution::sandbox::executable::HostExecutable>,
+        room: impl Into<PathBuf>,
+    ) -> Self {
+        self.file_reader = Some((executable.into(), room.into()));
         self
     }
 

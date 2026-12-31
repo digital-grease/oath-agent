@@ -71,6 +71,7 @@ fn samples() -> Vec<DomainEvent> {
             fork_cursor: None,
         }),
         DomainEvent::UserMessageReceived(UserMessageReceived {
+            files: Vec::new(),
             integration_prompt: None,
             integration_prompt_answer: None,
             content: ContentRef::inline("a question").expect("short enough to inline"),
@@ -79,6 +80,7 @@ fn samples() -> Vec<DomainEvent> {
         DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
             cut_off: false,
             cut_by: None,
+            citations: Vec::new(),
             content: ContentRef::inline("an answer").expect("short enough to inline"),
         }),
         DomainEvent::TurnStarted(TurnStarted {
@@ -266,6 +268,7 @@ fn samples() -> Vec<DomainEvent> {
                 cached_input_tokens: None,
                 cache_write_tokens: None,
                 lasting_cache_write_tokens: None,
+                sound_millis: None,
                 price_percent: None,
                 cost_micros: None,
                 provider_reported: true,
@@ -346,6 +349,7 @@ fn samples() -> Vec<DomainEvent> {
             question_id: oath_core::ids::PersonQuestionId::generate(),
             answer: "main".into(),
             answered_by: PrincipalId::generate(),
+            files: Vec::new(),
         }),
         DomainEvent::PersonQuestionWithdrawn(oath_core::event::PersonQuestionWithdrawn {
             question_id: oath_core::ids::PersonQuestionId::generate(),
@@ -1074,6 +1078,7 @@ fn an_answer_cut_off_says_so_on_its_frame_and_one_that_was_not_is_as_before() {
     let mut completed = AssistantMessageCompleted {
         cut_off: false,
         cut_by: None,
+        citations: Vec::new(),
         content: ContentRef::inline("an answer").expect("short enough to inline"),
     };
     let event = DomainEvent::AssistantMessageCompleted(completed.clone());
@@ -1095,6 +1100,39 @@ fn an_answer_cut_off_says_so_on_its_frame_and_one_that_was_not_is_as_before() {
             "content": { "text": "an answer" }, "cut_off": true, "cut_by": "CALL_FAILED"
         })
     );
+}
+
+#[test]
+fn what_an_answer_took_from_files_crosses_with_its_places() {
+    use oath_core::citation::{Citation, CitationStanding, Place};
+    let cited = |place, standing| Citation {
+        name: "a [b].pdf".into(),
+        path: Some("docs/a [b].pdf".into()),
+        place,
+        words: Some(format!("the {} lamp", "very ".repeat(60))),
+        standing,
+    };
+    let event = DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
+        cut_off: false,
+        cut_by: None,
+        citations: vec![
+            cited(Some(Place::Page { number: 5 }), CitationStanding::Found),
+            cited(Some(Place::Page { number: 5 }), CitationStanding::Found),
+            cited(
+                Some(Place::Time { millis: 61_000 }),
+                CitationStanding::NotFound,
+            ),
+            cited(None, CitationStanding::Unchecked),
+        ],
+        content: ContentRef::inline("an answer").expect("short enough to inline"),
+    });
+    let body = oath_protocol::event_body(&event).expect("exposed");
+    assert_eq!(body["citations"][0]["page"], 5);
+    assert_eq!(body["citations"][0]["place"], "p. 5");
+    assert_eq!(body["citations"][0]["found"], true);
+    assert_eq!(body["citations"][2]["place"], "1:01");
+    assert_eq!(body["citations"][2]["found"], false);
+    assert!(body["citations"][3].get("found").is_none());
 }
 
 #[test]

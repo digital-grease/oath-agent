@@ -14,7 +14,7 @@ use super::editor;
 use super::history;
 use super::input::InputBox;
 use super::keys::{self, Action, Chord, Dispatched, KEY_BINDINGS, Place};
-use super::state::{AGAIN_TICKS, Change, ClientState, Effect, Focus, Input, Look, Shown};
+use super::state::{AGAIN_TICKS, Change, ClientState, Effect, Focus, Input, Look, Offer, Shown};
 
 const SESSION: &str = "session_018f2c1e-0000-7000-8000-00004f2a1c9b";
 
@@ -1208,4 +1208,89 @@ fn reasoning_alone_offers_each_level_to_pick_and_sends_the_one_picked() {
         },
     )));
     assert_eq!(clicked, vec![Effect::Send(":reasoning max".to_owned())]);
+}
+
+// A pasted path is an offer: it stays in the message as pasted, Tab takes it out and attaches
+// the file, and anything else pasted, or a file that is not there, offers nothing.
+#[test]
+fn a_pasted_path_is_attached_only_by_tab() {
+    let mut state = client((80, 24), 5);
+    typed(&mut state, "what is in ");
+    let pasted = "/home/pat/customers.xlsx";
+    let asked = state.update(Input::Terminal(Event::Paste(pasted.to_owned())));
+    assert_eq!(asked, [Effect::Offer(pasted.to_owned())]);
+    let offer = Offer {
+        written: pasted.to_owned(),
+        what: "customers.xlsx, 2.0 MB".to_owned(),
+    };
+    state.update(Input::Offered(offer.clone()));
+    assert!(
+        screen(&state)
+            .iter()
+            .any(|line| line.contains("prompt: Tab attaches customers.xlsx, 2.0 MB")),
+        "{:?}",
+        screen(&state)
+    );
+    assert_eq!(
+        sends(&key(&mut state, KeyCode::Tab)),
+        [format!(":attach {pasted}")]
+    );
+    assert_eq!(state.input.text(), "what is in ");
+    assert_eq!(state.focus, Focus::Input);
+    // Sent as it is, the offer is gone, and Tab moves the focus as ever.
+    state.update(Input::Shown(Shown::WithNext(vec!["customers.xlsx".into()])));
+    assert!(
+        screen(&state)
+            .iter()
+            .any(|line| line.contains("prompt, with customers.xlsx"))
+    );
+    state.update(Input::Terminal(Event::Paste(pasted.to_owned())));
+    state.update(Input::Offered(offer.clone()));
+    assert_eq!(
+        sends(&key(&mut state, KeyCode::Enter)),
+        [format!("what is in {pasted}")]
+    );
+    assert!(state.offer.is_none());
+    key(&mut state, KeyCode::Tab);
+    assert_eq!(state.focus, Focus::Transcript);
+    key(&mut state, KeyCode::Esc);
+    // What was pasted is gone by the time the answer comes: nothing is offered.
+    state.update(Input::Offered(offer));
+    assert!(state.offer.is_none());
+    // The clipboard's picture, by its key.
+    assert_eq!(sends(&ctrl(&mut state, 'v')), [":attach"]);
+    state.update(Input::Terminal(Event::Paste(String::new())));
+    assert_eq!(sends(&key(&mut state, KeyCode::Tab)), [":attach"]);
+}
+
+// A file's password is typed where a message is, unseen and in no history, and the message
+// being typed comes back after it.
+#[test]
+fn a_password_is_typed_unseen_and_kept_in_no_history() {
+    let mut state = client((80, 24), 5);
+    typed(&mut state, "half a message");
+    let asks = |state: &mut ClientState, hidden| {
+        state.update(Input::Shown(Shown::Asks { hidden }));
+    };
+    asks(&mut state, true);
+    typed(&mut state, "hunter2 ");
+    let shown = screen(&state).join("\n");
+    assert!(shown.contains("its password, not shown"), "{shown}");
+    assert!(shown.contains("•••••••") && !shown.contains("hunter"));
+    key(&mut state, KeyCode::Up);
+    assert_eq!(
+        key(&mut state, KeyCode::Enter),
+        [Effect::Send("hunter2 ".into())]
+    );
+    assert_eq!(state.input.text(), "half a message");
+    assert!(state.history.is_empty());
+    // Esc leaves the file out.
+    asks(&mut state, false);
+    typed(&mut state, "y");
+    assert_eq!(key(&mut state, KeyCode::Esc), [Effect::Send(String::new())]);
+    assert_eq!(state.input.text(), "half a message");
+    // A message not sent since its file was not attached is in the box again.
+    key(&mut state, KeyCode::Enter);
+    state.update(Input::Shown(Shown::Unsent("half a message".into())));
+    assert_eq!(state.input.text(), "half a message");
 }

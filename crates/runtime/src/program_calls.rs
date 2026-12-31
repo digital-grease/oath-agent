@@ -560,7 +560,7 @@ impl Parts {
     fn passed_on(&self) -> Vec<ToolDescriptor> {
         let mut out: Vec<ToolDescriptor> = ToolCatalog::descriptors()
             .into_iter()
-            .chain([ToolCatalog::view_descriptor()])
+            .chain([ToolCatalog::view_descriptor(self.catalog.files().is_some())])
             .chain(
                 self.catalog
                     .offers_history()
@@ -892,14 +892,9 @@ fn answered(outcome: ToolOutcome) -> Answered {
         text: outcome.observation,
         images: outcome
             .viewed
-            .filter(|_| !failed)
-            .map(|viewed| {
-                (
-                    viewed.facts.media_type.to_owned(),
-                    Arc::clone(&viewed.bytes),
-                )
-            })
             .into_iter()
+            .filter(|_| !failed)
+            .map(|viewed| (viewed.essence().to_owned(), Arc::clone(&viewed.bytes)))
             .collect(),
         failed,
     }
@@ -1115,8 +1110,13 @@ impl Inner {
         };
         prepared.on_route(ViewRoute {
             takes_images: true,
+            // Pictures and words are what such a program's protocol carries.
+            files: oath_inference::files::FilesTaken::default(),
             // Its model is its vendor's.
             on_host: false,
+            room: None,
+            page_tokens: (0, 0),
+            may_spend_micros: None,
         });
         // As a turn does: no process of a tainted task goes on with network
         // its taint did not answer while a call runs.

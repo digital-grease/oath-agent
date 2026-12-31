@@ -264,6 +264,8 @@ struct Takes {
     titles: bool,
     /// Summaries of its reasoning asked for by name.
     summaries: bool,
+    /// Where in a document what the model says stands: `citations`.
+    cites: bool,
 }
 
 impl Takes {
@@ -278,6 +280,7 @@ impl Takes {
         updates: true,
         titles: true,
         summaries: true,
+        cites: true,
     };
 
     /// All of it but `display`.
@@ -350,6 +353,13 @@ fn without(takes: Takes, used: Used, said: &str, own: bool, guess: bool) -> Opti
         };
         return Some((less, Holds::ForLife));
     }
+    if takes.cites && said.contains("citation") {
+        let less = Takes {
+            cites: false,
+            ..takes
+        };
+        return Some((less, Holds::ForLife));
+    }
     if takes.examples && said.contains("input_examples") {
         let less = Takes {
             examples: false,
@@ -401,6 +411,66 @@ fn without(takes: Takes, used: Used, said: &str, own: bool, guess: bool) -> Opti
         return Some((less, learned));
     }
     None
+}
+
+/// The most a picture of a document's page costs, on every model.
+const DOCUMENT_PAGE_TOKENS: u64 = 1_568;
+
+/// The most bytes of a document a call carries to Anthropic's own API, which takes 128 MB a
+/// request, and to a cloud that serves its models, which takes as little as 20.
+///
+/// **Provisional**: the one is the most this host reads of a file, twice of which fits a
+/// request once written as text; the other fits the smaller request.
+const OWN_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
+const DOCUMENT_BYTES: u64 = 14 * 1024 * 1024;
+
+/// What a message shows, as the API takes it: an image, or a document with its name, and
+/// where in it what the model says stands asked for where it `cites`.
+fn shown(part: &Part, cites: bool) -> Value {
+    match part {
+        Part::Text(text) => json!({ "type": "text", "text": text }),
+        Part::Image {
+            media_type, data, ..
+        } => json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": media_type, "data": data },
+        }),
+        Part::File { whole, data, .. } => {
+            let mut document = json!({
+                "type": "document",
+                "source": { "type": "base64", "media_type": whole.essence, "data": data },
+                "title": whole.title(),
+            });
+            if cites {
+                document["citations"] = json!({ "enabled": true });
+            }
+            document
+        }
+    }
+}
+
+/// Where what a text block says stands in the documents it was given, by `citations`, the
+/// block's: written after it as every provider's model is asked to write it, by its page
+/// in the file.
+fn cited(citations: &Value) -> String {
+    citations
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|one| {
+            let (name, first) = oath_core::look::Whole::titled(one["document_title"].as_str()?);
+            let words = one["cited_text"].as_str()?;
+            // Quotation marks within it would end it early.
+            let words = words.replace(['"', '“', '”'], "'");
+            let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+            let page = one["start_page_number"]
+                .as_u64()
+                .map_or_else(String::new, |page| {
+                    format!(" p. {}", page.saturating_sub(1) + u64::from(first))
+                });
+            Some(format!("[[{name}{page}: \"{words}\"]]"))
+        })
+        .collect()
 }
 
 /// A call's body, rendered, and what it says of thinking carried.
@@ -758,6 +828,8 @@ pub struct AnthropicAdapter {
     counts: AtomicBool,
     /// The schemas its server refused.
     refused: fitting::Refused,
+    /// What its server was found to take of files.
+    files: crate::files::Refusals,
 }
 
 impl std::fmt::Debug for AnthropicAdapter {
@@ -807,6 +879,7 @@ impl AnthropicAdapter {
             takes: Mutex::new(Takes::ALL),
             counts: AtomicBool::new(true),
             refused: fitting::Refused::default(),
+            files: crate::files::Refusals::default(),
             off_between_tools: AtomicBool::new(false),
         }
     }
@@ -977,6 +1050,8 @@ impl AnthropicAdapter {
         // [`MANY_IMAGES`] images each was scaled to [`MANY_IMAGES_SIDE`] where
         // it was past it, or withheld where it could not be.
         let lasting = self.cache.lasts(request.watched, true);
+        // Never with an answer held to a schema, which the API refuses.
+        let cites = takes.cites && request.output_schema.is_none();
         let mut content: Vec<Value> = Vec::new();
         for (index, part) in user.into_iter().enumerate() {
             let at = stable_end
@@ -994,11 +1069,8 @@ impl AnthropicAdapter {
                     }
                     None => content.push(json!({ "type": "text", "text": text })),
                 },
-                Part::Image { media_type, data } => {
-                    let block = json!({
-                        "type": "image",
-                        "source": { "type": "base64", "media_type": media_type, "data": data },
-                    });
+                Part::Image { .. } | Part::File { .. } => {
+                    let block = shown(&part, cites);
                     content.push(if at.is_some() {
                         cached(block, lasting)
                     } else {
@@ -1059,13 +1131,7 @@ impl AnthropicAdapter {
                 .map(|&at| &answer[at])
                 .map(|pair| {
                     let mut content = vec![json!({ "type": "text", "text": pair.output })];
-                    content.extend(pair.images.iter().filter_map(|image| match image {
-                        Part::Image { media_type, data } => Some(json!({
-                            "type": "image",
-                            "source": { "type": "base64", "media_type": media_type, "data": data },
-                        })),
-                        Part::Text(_) => None,
-                    }));
+                    content.extend(pair.images.iter().map(|part| shown(part, cites)));
                     let mut result = json!({
                         "type": "tool_result",
                         "tool_use_id": pair.call_id,
@@ -1335,10 +1401,27 @@ impl AnthropicAdapter {
         Ok(headers)
     }
 
+    /// What `request` came to, its files left out where the server takes none, or not one
+    /// of these.
+    async fn answered(
+        &self,
+        request: &InferenceRequest,
+        streamed: bool,
+    ) -> Result<Answered, ProviderError> {
+        let carried = self.files.carried(request);
+        match self.answered_with_files(&carried, streamed).await {
+            Err(error) => match self.files.less(&carried, &error) {
+                Some(less) => self.answered_with_files(&less, streamed).await,
+                None => Err(error),
+            },
+            answered => answered,
+        }
+    }
+
     /// `request` answered, whole or `streamed`, sent again without each thing
     /// its server refuses it for that it may be sent without. Each time it is
     /// sent with less, so it ends.
-    async fn answered(
+    async fn answered_with_files(
         &self,
         request: &InferenceRequest,
         streamed: bool,
@@ -1399,6 +1482,9 @@ impl AnthropicAdapter {
             }
             if let Some(sent) = before.take() {
                 (takes, learned) = sent;
+            }
+            if crate::files::refuses_one(request, &error).is_some() {
+                return Err(error);
             }
             let less = refused_as_asked(&error)
                 .then(|| without(takes, used, &error.message, self.own(), !guessed))
@@ -1726,6 +1812,7 @@ fn usage_of(usage: &Value) -> Usage {
         cached_input_tokens: usage["cache_read_input_tokens"].as_u64(),
         cache_write_tokens: usage["cache_creation_input_tokens"].as_u64(),
         lasting_cache_write_tokens: usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64(),
+        sound_millis: None,
         price_percent: (percent != 100).then_some(percent),
         cost_micros: None,
         provider_reported: true,
@@ -1785,7 +1872,8 @@ fn normalize_body(
 
 /// A content block as its stream builds it.
 enum Block {
-    Text(String),
+    /// What it says, and where in the documents it was given that stands.
+    Text(String, Vec<Value>),
     Tool {
         id: String,
         name: String,
@@ -1797,12 +1885,21 @@ enum Block {
     Thinking(Value),
 }
 
+/// A text block, as the API gives one and takes it back.
+fn said(text: &str, citations: &[Value]) -> Value {
+    let mut block = json!({ "type": "text", "text": text });
+    if !citations.is_empty() {
+        block["citations"] = json!(citations);
+    }
+    block
+}
+
 /// Written by hand: a thinking block says how much, never what, so a log
 /// line about a stream is no copy of a model's reasoning.
 impl std::fmt::Debug for Block {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
+            Self::Text(text, _) => f.debug_tuple("Text").field(text).finish(),
             Self::Tool { id, name, input } => f
                 .debug_struct("Tool")
                 .field("id", id)
@@ -1875,7 +1972,7 @@ impl MessagesStream {
                 continue;
             }
             blocks.push(match block {
-                Block::Text(text) => json!({ "type": "text", "text": text }),
+                Block::Text(text, citations) => said(text, citations),
                 Block::Tool { id, name, input } => json!({
                     "type": "tool_use",
                     "id": id,
@@ -1894,7 +1991,7 @@ impl MessagesStream {
             .iter()
             .cloned()
             .chain(self.blocks.iter().map(|block| match block {
-                Block::Text(text) => json!({ "type": "text", "text": text }),
+                Block::Text(text, citations) => said(text, citations),
                 // The input as streamed, read by the code that reads a
                 // whole answer's: never guessed at here, so input cut off
                 // or never sent stays as it came.
@@ -1954,9 +2051,10 @@ impl crate::sse::Assembler for MessagesStream {
                 let block = &data["content_block"];
                 self.blocks
                     .push(match block["type"].as_str().unwrap_or_default() {
-                        "text" => {
-                            Block::Text(block["text"].as_str().unwrap_or_default().to_owned())
-                        }
+                        "text" => Block::Text(
+                            block["text"].as_str().unwrap_or_default().to_owned(),
+                            Vec::new(),
+                        ),
                         "tool_use" => Block::Tool {
                             id: block["id"].as_str().unwrap_or_default().to_owned(),
                             name: block["name"].as_str().unwrap_or_default().to_owned(),
@@ -1982,7 +2080,10 @@ impl crate::sse::Assembler for MessagesStream {
                     .filter(|i| *i < self.blocks.len())
                     .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
                 match (self.blocks.get_mut(index), delta["type"].as_str()) {
-                    (Some(Block::Text(text)), Some("text_delta")) => {
+                    (Some(Block::Text(_, citations)), Some("citations_delta")) => {
+                        citations.push(delta["citation"].clone());
+                    }
+                    (Some(Block::Text(text, _)), Some("text_delta")) => {
                         let piece = delta["text"].as_str().unwrap_or_default();
                         text.push_str(piece);
                         if !again {
@@ -2033,6 +2134,15 @@ impl crate::sse::Assembler for MessagesStream {
                 let index = data["index"].as_u64().and_then(|i| usize::try_from(i).ok());
                 if data["incomplete"] == true {
                     self.unfinished.extend(index);
+                } else if let Some(Block::Text(_, citations)) =
+                    index.and_then(|i| self.blocks.get(i))
+                {
+                    // After all the block says, as the whole answer has them.
+                    if !citations.is_empty() && data["replayed"] != true {
+                        out.events.push(StreamEvent::TextDelta {
+                            text: cited(&json!(citations)),
+                        });
+                    }
                 } else if let Some(Block::Tool { id, name, input }) =
                     index.and_then(|i| self.blocks.get(i))
                     && let Some(catalogued) = self.sending.names.get(name)
@@ -2221,10 +2331,12 @@ fn normalize_answer(
                 let text = block["text"].as_str().unwrap_or_default();
                 // In its place among the thinking of the calls it stands before:
                 // a block after it is signed over it.
+                let citations = &block["citations"];
                 if kept.keep && !text.is_empty() {
-                    pending.push(json!({ "type": "text", "text": text }));
+                    let citations = citations.as_array().map(Vec::as_slice);
+                    pending.push(said(text, citations.unwrap_or_default()));
                 }
-                texts.push(text.to_owned());
+                texts.push(format!("{text}{}", cited(citations)));
             }
             "tool_use" => {
                 let rendered = block["name"].as_str().unwrap_or_default();
@@ -2595,6 +2707,39 @@ impl ProviderAdapter for AnthropicAdapter {
         oath_core::inference::ProviderKind::Anthropic
     }
 
+    fn attached_bytes(&self) -> u64 {
+        if self.own() {
+            2 * OWN_DOCUMENT_BYTES
+        } else {
+            oath_core::image::MAX_CALL_IMAGE_BYTES
+        }
+    }
+
+    fn files_taken(&self) -> crate::files::FilesTaken {
+        let constraints = &self.deployment.constraints;
+        let taken = crate::files::FilesTaken {
+            pdf: Some(crate::files::Most {
+                kinds: crate::files::PDF,
+                bytes: if self.own() {
+                    OWN_DOCUMENT_BYTES
+                } else {
+                    DOCUMENT_BYTES
+                },
+                pages: if constraints.context_limit < 1_000_000 {
+                    100
+                } else {
+                    600
+                },
+                millis: 0,
+                tokens: DOCUMENT_PAGE_TOKENS,
+            }),
+            cites: self.takes().cites,
+            ..crate::files::FilesTaken::default()
+        };
+        self.files
+            .within(taken.of(&constraints.supported_modalities))
+    }
+
     fn constraints(&self) -> ModelConstraints {
         self.deployment.constraints.clone()
     }
@@ -2625,6 +2770,7 @@ impl ProviderAdapter for AnthropicAdapter {
         if !self.counts.load(Ordering::Relaxed) {
             return None;
         }
+        let request = &*self.files.carried(request);
         let target = self.image_target(request);
         let prepared = crate::scale::prepare_off_executor(request, target)
             .await
@@ -2660,6 +2806,10 @@ impl ProviderAdapter for AnthropicAdapter {
     /// covers once it is scaled to what its model reads, and no more than that
     /// model charges for one. One whose size is not known costs the most.
     fn estimate_attachment_tokens(&self, attachment: &oath_core::context::Attachment) -> u64 {
+        // Each page of a document is its words and a picture of it.
+        if let Some(whole) = &attachment.whole {
+            return crate::files::estimated(whole, DOCUMENT_PAGE_TOKENS, 0);
+        }
         // The two resolutions its models read at, by the longer side declared.
         let (side, most) = match self.deployment.constraints.image_long_edge {
             Some(edge) if edge <= 1_568 => (1_568, 1_568),

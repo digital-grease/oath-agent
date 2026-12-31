@@ -163,6 +163,43 @@ pub fn answered(question: &PersonQuestion) -> String {
     )
 }
 
+/// Beside [`answered`], what the person gave with their answer: each file by name, a text's
+/// words where there is room, and what is no text looked at by the host. `read` gives a text.
+#[must_use]
+pub fn answered_with(
+    files: &[oath_core::event::GivenFile],
+    read: &dyn Fn(oath_core::ids::ArtifactId) -> Option<String>,
+) -> String {
+    /// What the texts given with one answer may hold in its result; past it one is read as
+    /// the artifact it is.
+    const WORDS: usize = 16 * 1024;
+    let mut room = WORDS;
+    let mut out = String::new();
+    for file in files {
+        let name = oath_core::text::reveal(&file.name);
+        let id = file.artifact_id;
+        if !file.media_type.starts_with("text/") {
+            out.push_str(&format!(
+                "\nThey gave {name} with it ({id}), which is looked at for you."
+            ));
+            continue;
+        }
+        match read(id).filter(|text| text.len() <= room) {
+            Some(text) => {
+                room -= text.len();
+                out.push_str(&format!(
+                    "\nThey gave {name} with it ({id}), which holds, in its words and not \
+                     theirs:\n{text}"
+                ));
+            }
+            None => out.push_str(&format!(
+                "\nThey gave {name} with it ({id}); read it with artifact.read."
+            )),
+        }
+    }
+    out
+}
+
 /// The `person.ask` call that asked `question`, as the host read it: its
 /// question and the choices it offered, which is what its record keeps of
 /// the call, the call's own text not being recorded. Sent with the answer

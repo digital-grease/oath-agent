@@ -249,6 +249,10 @@ pub struct DelegateRequest {
     /// Artifacts to offer the child.
     #[serde(default)]
     pub artifacts: Vec<ArtifactId>,
+    /// Whether to hand the child a picture or a recording no model it could run on sees or
+    /// hears: its work on the file needs neither.
+    #[serde(default)]
+    pub unseen: bool,
     /// The capabilities asked for; the profile's ceiling when none.
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -597,6 +601,9 @@ pub struct AgentHost {
     /// The session's extensions, which a delegation hands a child items; none
     /// hands nothing.
     extensions: Option<crate::extensions::ExtensionHost>,
+    /// What routes a child's calls, and whether what is said in a recording is written down
+    /// for a model that hears none; none checks nothing of what a child is handed.
+    routing: Option<(Arc<oath_inference::Router>, bool)>,
 }
 
 /// The profiles in effect for the root a workspace identity names.
@@ -641,7 +648,67 @@ impl AgentHost {
             root_limits,
             profiles: None,
             extensions: None,
+            routing: None,
         }
+    }
+
+    /// The same host, its children routed by `router`, what is said in a recording
+    /// `written_down` for a model that hears none.
+    #[must_use]
+    pub(crate) fn routing(
+        mut self,
+        router: Arc<oath_inference::Router>,
+        written_down: bool,
+    ) -> Self {
+        self.routing = Some((router, written_down));
+        self
+    }
+
+    /// Refuse to hand a child of `session` a file that no model it could run on can make
+    /// anything of.
+    fn can_be_seen(
+        &self,
+        session: oath_core::ids::SessionId,
+        handed: &ContextSpec,
+    ) -> Result<(), CapabilityError> {
+        use oath_core::inference::{Modality, WorkloadClass};
+        use oath_core::session::RoutePinKind;
+        let Some((router, written_down)) = &self.routing else {
+            return Ok(());
+        };
+        let pin = oath_store::repository::session::get(&self.db.reader()?, session)?
+            .and_then(|session| session.route_pin);
+        for file in crate::given::handed(&self.db, session, handed) {
+            let Some(needed) = crate::given::needs(&file.media_type, *written_down) else {
+                continue;
+            };
+            let taken = router.registry().deployments().iter().any(|entry| {
+                entry.deployment.serves(WorkloadClass::AgentSubtask)
+                    && pin.as_ref().is_none_or(|pin| match pin.kind {
+                        RoutePinKind::Model => pin.target == entry.model.name,
+                        RoutePinKind::Provider => {
+                            pin.target == entry.deployment.provider.config_name()
+                        }
+                    })
+                    && router
+                        .constraints_of(entry)
+                        .supported_modalities
+                        .contains(&needed)
+            });
+            if !taken {
+                return Err(refused(format!(
+                    "no model a child could run on {} {}: tell it in words what is in it, or \
+                     delegate with `unseen` where its work on the file needs no look at it",
+                    if needed == Modality::Audio {
+                        "hears"
+                    } else {
+                        "sees"
+                    },
+                    oath_core::text::reveal(&file.name)
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The limits `agent` delegates within, and its children start within:
@@ -862,6 +929,7 @@ impl AgentHost {
             constraints: Vec::new(),
             files: lost_task.context_spec.files.clone(),
             artifacts: lost_task.context_spec.artifacts.clone(),
+            unseen: true,
             capabilities,
             budget: BudgetRequest::default(),
             result_schema: None,
@@ -976,6 +1044,18 @@ impl AgentHost {
             &mut received_from,
         )?;
         offered_artifacts(&self.db, &request.artifacts, sibling_reasoning)?;
+        // A child told of a picture it cannot see works from nothing: said before it is made,
+        // and not of one made again, which was decided when it first was.
+        if !request.unseen && restart.is_none() {
+            self.can_be_seen(
+                context.session_id,
+                &ContextSpec {
+                    files: request.files.clone(),
+                    artifacts: request.artifacts.clone(),
+                    ..ContextSpec::default()
+                },
+            )?;
+        }
 
         // A verifier verifies exactly one change set still waiting to be
         // published, and may be handed results besides.
@@ -2341,8 +2421,7 @@ impl AgentHost {
                     .filter(|task| task.ended_at.is_none())
                     .map(|task| task.id)
                     .collect(),
-                // One paused for a decision is waited for by nobody: naming it
-                // is what asks where it stands. One that ended as its delegator
+                // One paused for a decision is waited for by nobody. One that ended as its delegator
                 // worked on is read here, or it might never be.
                 // Nor is one its host's stop left before this turn began and
                 // nobody has taken up since: it waits for a word about it, and
@@ -2393,6 +2472,30 @@ impl AgentHost {
             agents: named.to_vec(),
             remote: named_remote.to_vec(),
             programs: named_programs.to_vec(),
+        })
+    }
+
+    /// The tasks `caller` gave agent programs that are paused for something to be decided:
+    /// what a join of its own that names none, with nothing to wait for, is answered with.
+    /// One may have paused just before, and nothing else says so in time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn paused_programs(&self, caller: AgentId) -> Result<JoinTargets, CapabilityError> {
+        let session = self.session_of(caller)?;
+        let given = oath_store::repository::program_task::for_session(&self.db.reader()?, session)?;
+        Ok(JoinTargets {
+            programs: given
+                .iter()
+                .filter(|task| {
+                    task.requested_by_agent_id == caller
+                        && task.ended_at.is_none()
+                        && task.pause.is_some()
+                })
+                .map(|task| task.id)
+                .collect(),
+            ..JoinTargets::default()
         })
     }
 
@@ -3702,7 +3805,7 @@ pub fn render_contract(task: &Task, required: &[String]) -> String {
     }
     if !task.context_spec.files.is_empty() {
         text.push_str(&format!(
-            "files offered: {}\n",
+            "files offered, a picture or a document among them looked at for you: {}\n",
             task.context_spec.files.join(", ")
         ));
     }
@@ -3713,7 +3816,10 @@ pub fn render_contract(task: &Task, required: &[String]) -> String {
             .iter()
             .map(ToString::to_string)
             .collect();
-        text.push_str(&format!("artifacts offered: {}\n", names.join(", ")));
+        text.push_str(&format!(
+            "artifacts offered, a picture or a document among them looked at for you: {}\n",
+            names.join(", ")
+        ));
     }
     let results: Vec<String> = task
         .context_spec

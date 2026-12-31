@@ -149,3 +149,51 @@ pub use server::{
     answer_authority_request, answer_extension_fetch, answer_extension_request,
     answer_memory_request, check_endpoint, restart_result,
 };
+
+/// What became of a file a person gave, as the protocol says it.
+#[must_use]
+pub fn given_file(
+    given: oath_runtime::given::Given,
+) -> oath_protocol::command::SessionGiveFileResult {
+    use oath_protocol::command::SessionGiveFileResult as Said;
+    use oath_runtime::given::{GIVEN, Given};
+    match given {
+        Given::Held {
+            file,
+            described,
+            bytes,
+            ..
+        } => Said::Held {
+            uri: format!("{GIVEN}{}", file.artifact_id),
+            name: file.name,
+            described,
+            bytes,
+        },
+        Given::Seen {
+            name,
+            described,
+            bytes,
+        } => Said::Seen {
+            name,
+            described,
+            bytes,
+        },
+        Given::Locked => Said::Locked,
+        Given::Secret(why) => Said::Secret { why },
+    }
+}
+
+/// What goes with a person's words, as the runtime takes it.
+#[must_use]
+pub fn given_attachments(
+    attachments: Vec<oath_protocol::command::PromptAttachment>,
+) -> Vec<oath_runtime::editor::Attachment> {
+    attachments
+        .into_iter()
+        .map(|attachment| oath_runtime::editor::Attachment {
+            uri: attachment.uri,
+            media_type: attachment.media_type,
+            text: attachment.text,
+        })
+        .collect()
+}

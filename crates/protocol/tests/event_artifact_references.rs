@@ -41,6 +41,7 @@ const REFERENCING: &[&str] = &[
     "runtime.checkpoint.created",
     "session.assistant_message.completed",
     "session.assistant_progress.recorded",
+    "session.question.answered",
     "session.user_message.received",
     "task.deliverable.produced",
     "tool.call.requested",

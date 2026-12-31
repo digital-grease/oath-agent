@@ -220,6 +220,8 @@ fn showing(images: &[(&str, Arc<[u8]>, ArtifactId)]) -> InferenceRequest {
             mime_type: (*media_type).into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
             pixels: None,
+            closely: false,
+            whole: None,
         });
         if !given.iter().any(|g| g.artifact_id == *artifact_id) {
             given.push(AttachmentContent {

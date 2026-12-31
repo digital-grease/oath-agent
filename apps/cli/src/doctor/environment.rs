@@ -68,9 +68,9 @@ pub(super) fn look(cli: &Cli, args: &super::DoctorArgs, serving: Option<&Endpoin
         )
         .await;
         let mut found = found;
-        found.extend(environment::credential_sources(
-            &oath_runtime::extensions::ExtensionDirectories::host(),
-        ));
+        let directories = oath_runtime::extensions::ExtensionDirectories::host();
+        found.extend(environment::credential_sources(&directories));
+        found.extend(environment::undeclared(&directories));
         let programs = oath_runtime::HostExecutable::own()
             .ok()
             .and_then(oath_runtime::ProgramAgentsConfig::installed);

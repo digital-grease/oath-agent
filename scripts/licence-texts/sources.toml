@@ -21,3 +21,10 @@ file = "MIT.txt"
 source = "https://spdx.org/licenses/MIT.html"
 taken = "2026-11-11, from this repository's LICENSE-MIT, its copyright line replaced by the SPDX template's placeholder, the terms unchanged"
 sha256 = "24f09d6d1dc1534b8efcaca939ddec1969cac255471aae25d299ab8e81ada29f"
+
+[[text]]
+licence = "BSD-3-Clause"
+file = "BSD-3-Clause.txt"
+source = "https://spdx.org/licenses/BSD-3-Clause.html"
+taken = "2026-12-28, offline, from the LICENSE that alloc-no-stdlib 2.0.4's crates.io package ships, its copyright line replaced by the SPDX template's placeholder, the terms unchanged"
+sha256 = "722ce9fb32dfa669bca5f87142702946d62953a90ce7c9d9306ada6e943bdf87"

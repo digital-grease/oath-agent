@@ -710,6 +710,7 @@ mod tests {
 
         let said = envelope(
             DomainEvent::UserMessageReceived(UserMessageReceived {
+                files: Vec::new(),
                 integration_prompt: None,
                 integration_prompt_answer: None,
                 content: ContentRef::inline("my bank password is hunter2").unwrap(),

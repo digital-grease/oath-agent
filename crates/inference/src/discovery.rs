@@ -560,6 +560,12 @@ pub fn draft(
 }
 
 impl Draft {
+    /// Whether it takes sound and nothing else: a model that writes down what is said.
+    #[must_use]
+    pub fn only_hears(&self) -> bool {
+        self.modalities.as_deref() == Some(&[Modality::Audio])
+    }
+
     /// Whether it holds both limits, without which the host refuses it.
     #[must_use]
     pub const fn complete(&self) -> bool {

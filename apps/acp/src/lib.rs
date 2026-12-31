@@ -84,6 +84,8 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 mod adapter;
+mod giving;
+mod page;
 mod rpc;
 mod session;
 mod translate;

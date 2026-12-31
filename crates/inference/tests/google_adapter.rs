@@ -396,6 +396,63 @@ async fn what_a_server_refuses_by_name_is_not_sent_again() {
     assert_eq!(sent[3].body["generation_config"]["thinking_level"], "high");
 }
 
+// A picture looked at closely is read at Google's finest resolution, and counted at
+// what that costs; a model that has none is sent it as any other from then on.
+#[tokio::test]
+async fn a_picture_looked_at_closely_is_read_at_the_finest_resolution() {
+    let shown = |closely: bool| {
+        let artifact_id = oath_core::ids::ArtifactId::generate();
+        let mut message = said(SemanticRole::ToolObservation, "a picture");
+        message.attachments.push(oath_core::context::Attachment {
+            artifact_id,
+            modality: Modality::Image,
+            mime_type: "image/png".to_owned(),
+            sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            pixels: None,
+            closely,
+            whole: None,
+        });
+        request_of(vec![message]).with_attachment(oath_inference::contract::AttachmentContent {
+            artifact_id,
+            media_type: "image/png".to_owned(),
+            bytes: oath_inference::probe::CHECK_IMAGE.into(),
+        })
+    };
+    let resolution = |body: &Value| {
+        body["input"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["type"] == "image")
+            .unwrap()
+            .get("resolution")
+            .cloned()
+    };
+    let server = Server::answering(
+        |body| {
+            if body.to_string().contains("ultra_high") {
+                refusing(400, "invalid_request", "Unknown value for 'resolution'")
+            } else {
+                Reply::events(&answering())
+            }
+        },
+        PATH,
+    )
+    .await;
+    let adapter = adapter(&server.url);
+    let estimate = |closely| adapter.estimate_input_tokens(&shown(closely)).unwrap();
+    assert!((1_120..1_200).contains(&(estimate(true) - estimate(false))));
+    for closely in [false, true, true] {
+        adapter.invoke(shown(closely)).await.unwrap();
+    }
+    let asked: Vec<_> = server
+        .requests()
+        .iter()
+        .map(|sent| resolution(&sent.body))
+        .collect();
+    assert_eq!(asked, [None, Some(json!("ultra_high")), None, None]);
+}
+
 /// What `parts` answers, each call the next, with what it was sent.
 async fn in_parts(parts: Vec<Reply>) -> (GoogleAdapter, Server) {
     let parts = Mutex::new(parts.into_iter());

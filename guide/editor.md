@@ -108,6 +108,11 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
 - **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`,
   `/tell` and `/programs`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
   the editor's commands.
+- **Files.** A picture, a recording or a file you put in a prompt is given to
+  the agent, a file you link from outside the folder too
+  ([Files](files.md#a-file-of-yours)). One that looks like it holds a secret is
+  asked about first, and one with a password has it asked for on a page of this
+  computer's, which your editor opens in your browser if it can.
 - **Usage.** ACP has no place for a turn's tokens and cost, so the editor
   does not show them: `oath session show <session>` and the shell's status
   bar do.
@@ -173,10 +178,11 @@ With Fresh's terminal focused these keys are Fresh's, not the client's
 | `Alt+O`, `Alt+Shift+N`, `Alt+Shift+P` | the dock and the sidebar |
 | `Ctrl+Shift+D` | detach, in Fresh's daemon mode |
 
-One of the client's keys is among them: **Alt-F**, a word forward in the
-input box, opens Fresh's File menu instead. Ctrl-Right does the same in the
-client, or turn on keyboard capture with `F9`. Every other key the client
-binds reaches it.
+Two of the client's keys are among them. **Alt-F**, a word forward in the
+input box, opens Fresh's File menu instead; Ctrl-Right does the same in the
+client. **Ctrl-V**, which attaches the picture on your clipboard, pastes its
+text; Ctrl-X Ctrl-V attaches it. Or turn on keyboard capture with `F9`. Every
+other key the client binds reaches it.
 
 ### Opening a changed file in Fresh
 

@@ -218,12 +218,18 @@ pub enum FindingKind {
     /// `uv` not found in the system directories: Python, kernels and
     /// executable skills do not run.
     UvMissing,
+    /// A program of the machine's that shows what only it can of a file looked at,
+    /// LibreOffice or FFmpeg for one, not found.
+    FileProgramMissing,
     /// The Secret Service cannot be reached, and why: keys are kept in
     /// protected files instead.
     KeyringUnreachable,
     /// The file or program a cloud identity's token or access comes from is
     /// not there: its deployment answers no call.
     CredentialSourceMissing,
+    /// A declared model that its provider says reads what its entry does not say it does:
+    /// what is not declared is not used.
+    ModelTakesMore,
     /// The client socket's path longer than a Unix socket's path holds: no
     /// daemon can bind it.
     SocketPathTooLong,
@@ -304,8 +310,10 @@ impl FindingKind {
             Self::CgroupUnavailable => "cgroup_unavailable",
             Self::PrlimitMissing => "prlimit_missing",
             Self::UvMissing => "uv_missing",
+            Self::FileProgramMissing => "file_program_missing",
             Self::KeyringUnreachable => "keyring_unreachable",
             Self::CredentialSourceMissing => "credential_source_missing",
+            Self::ModelTakesMore => "model_takes_more",
             Self::SocketPathTooLong => "socket_path_too_long",
             Self::DeploymentUnreachable => "deployment_unreachable",
             Self::ProgramAgentUnready => "program_agent_unready",
@@ -381,8 +389,10 @@ impl FindingKind {
             | Self::DeploymentServesLess
             | Self::RestorePointsHeld
             | Self::UvMissing
+            | Self::FileProgramMissing
             | Self::KeyringUnreachable
             | Self::CredentialSourceMissing
+            | Self::ModelTakesMore
             | Self::DeploymentUnreachable
             | Self::ProgramAgentUnready
             | Self::ExecutableReplaced

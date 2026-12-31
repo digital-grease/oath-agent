@@ -654,6 +654,7 @@ impl Lab {
                     oath_core::event::StreamRef::session(session_id),
                     self.clock.now(),
                     DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                        files: Vec::new(),
                         integration_prompt: None,
                         integration_prompt_answer: None,
                         content: ContentRef::inline("here is a plot").unwrap(),
@@ -772,7 +773,7 @@ async fn a_childs_view_is_decided_by_what_its_parent_delegated_it_never_by_its_p
         "refused for want of artifact.read: {refused}"
     );
     let shown = ending(children[1].id).expect("the child delegated it views");
-    assert!(shown.contains("image/png, 1x1 pixels, 70 bytes"), "{shown}");
+    assert!(shown.contains("image/png, 1x1 pixels, viewed"), "{shown}");
     let carried = |agent: AgentId| {
         lab.manifests_of(session_id, agent).iter().any(|m| {
             m.selected_fragments

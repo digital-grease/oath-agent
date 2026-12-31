@@ -1,0 +1,240 @@
+//! A page on this computer that takes one file's password, for an editor to open in its
+//! person's browser: ACP carries no secret, and its elicitation by address is how it has one
+//! asked for.
+//!
+//! It is served on the loopback alone, at an address nobody can guess, for as long as the
+//! password is waited for. What is typed there reaches this adapter and the host, and
+//! neither the editor nor a model.
+
+use std::io::Read as _;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+/// The most a request to it is read of: a browser's headers and a password.
+const MOST: usize = 32 * 1024;
+
+/// How long one request is waited for.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The page.
+#[derive(Debug)]
+pub(crate) struct Page {
+    listener: TcpListener,
+    path: String,
+    called: String,
+}
+
+/// A password typed there, its page waiting to say what came of it.
+#[derive(Debug)]
+pub(crate) struct Typed {
+    password: String,
+    stream: TcpStream,
+}
+
+impl Typed {
+    /// It.
+    pub(crate) fn password(&self) -> &str {
+        &self.password
+    }
+
+    /// Say that the file is open.
+    pub(crate) async fn right(self) {
+        let said = "<p>It is open. You may close this page and go back to your editor.</p>";
+        answer(self.stream, "200 OK", said).await;
+    }
+}
+
+impl Page {
+    /// A page asking for the password of the file `called` so.
+    pub(crate) async fn open(called: &str) -> std::io::Result<Self> {
+        let mut secret = [0u8; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
+        let path = secret.iter().fold(String::from("/"), |mut path, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(path, "{byte:02x}");
+            path
+        });
+        Ok(Self {
+            listener: TcpListener::bind(("127.0.0.1", 0)).await?,
+            path,
+            called: called.to_owned(),
+        })
+    }
+
+    /// Where it is.
+    pub(crate) fn address(&self) -> std::io::Result<String> {
+        Ok(format!(
+            "http://{}{}",
+            self.listener.local_addr()?,
+            self.path
+        ))
+    }
+
+    /// The next password typed there; `wrong`, the page of one that was not it, asks again.
+    pub(crate) async fn typed(&self, wrong: Option<Typed>) -> std::io::Result<Typed> {
+        if let Some(wrong) = wrong {
+            answer(wrong.stream, "200 OK", &self.form(true)).await;
+        }
+        loop {
+            let (mut stream, _) = self.listener.accept().await?;
+            // One that says nothing holds nobody else up for long.
+            let Ok(Some((head, body))) = tokio::time::timeout(PATIENCE, read(&mut stream)).await
+            else {
+                continue;
+            };
+            let mut line = head.lines().next().unwrap_or_default().split(' ');
+            match (line.next(), line.next()) {
+                (Some("GET"), Some(path)) if path == self.path => {
+                    answer(stream, "200 OK", &self.form(false)).await;
+                }
+                (Some("POST"), Some(path)) if path == self.path => match password(&body) {
+                    Some(password) => return Ok(Typed { password, stream }),
+                    None => answer(stream, "200 OK", &self.form(false)).await,
+                },
+                _ => answer(stream, "404 Not Found", "<p>There is nothing here.</p>").await,
+            }
+        }
+    }
+
+    fn form(&self, wrong: bool) -> String {
+        let called = escaped(&self.called);
+        let wrong = if wrong {
+            "<p>That is not its password.</p>"
+        } else {
+            ""
+        };
+        format!(
+            "{wrong}<form method=\"post\" action=\"{}\"><p><label for=\"password\">The password \
+             of {called}</label></p><p><input id=\"password\" name=\"password\" type=\"password\" \
+             autocomplete=\"off\" autofocus required> <button>Open it</button></p></form><p>It \
+             goes to oath on this computer, which opens the file with it and keeps it nowhere. \
+             Neither your editor nor a model is given it.</p>",
+            self.path
+        )
+    }
+}
+
+/// The head of a request and its body, within bounds.
+async fn read(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut all = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(ends) = all.windows(4).position(|four| four == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&all[..ends]).into_owned();
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map_or(Some(0), |(_, length)| length.trim().parse::<usize>().ok())?;
+            if ends + 4 + length > MOST {
+                return None;
+            }
+            if all.len() >= ends + 4 + length {
+                return Some((head, all[ends + 4..ends + 4 + length].to_vec()));
+            }
+        }
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 || all.len() + read > MOST {
+            return None;
+        }
+        all.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// The password a form's `body` holds, where it holds one.
+fn password(body: &[u8]) -> Option<String> {
+    let body = std::str::from_utf8(body).ok()?;
+    let value = body
+        .split('&')
+        .find_map(|field| field.strip_prefix("password="))?;
+    crate::giving::unescaped(&value.replace('+', " ")).filter(|typed| !typed.is_empty())
+}
+
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for letter in text.chars() {
+        match letter {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            letter => out.push(letter),
+        }
+    }
+    out
+}
+
+async fn answer(mut stream: TcpStream, status: &str, body: &str) {
+    let page = format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" \
+         content=\"width=device-width\"><title>oath</title><style>body{{font:1rem/1.5 \
+         system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;\
+         color-scheme:light dark}}input,button{{font:inherit;padding:.3rem .6rem}}</style>{body}"
+    );
+    // Kept by no cache, framed by nobody, and running nothing.
+    let said = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\n\
+         cache-control: no-store\r\nreferrer-policy: no-referrer\r\nx-content-type-options: \
+         nosniff\r\ncontent-security-policy: default-src 'none'; style-src 'unsafe-inline'; \
+         form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nconnection: close\r\n\r\n",
+        page.len()
+    );
+    let _ = tokio::time::timeout(PATIENCE, async {
+        stream.write_all(said.as_bytes()).await?;
+        stream.write_all(page.as_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await;
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// What a browser sent `request` is answered.
+    pub(crate) async fn asked(address: &str, method: &str, body: &str) -> String {
+        let rest = address.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_at(rest.find('/').unwrap());
+        let mut stream = TcpStream::connect(host).await.unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nhost: {host}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut said = String::new();
+        stream.read_to_string(&mut said).await.unwrap();
+        said
+    }
+
+    // The page asks for one file's password at an address of its own, says when one is not it
+    // and asks again, and answers nothing anywhere else.
+    #[tokio::test]
+    async fn a_page_takes_a_password_and_asks_again_for_one_that_is_not_it() {
+        let page = Page::open("a <b> & c.pdf").await.unwrap();
+        let address = page.address().unwrap();
+        assert!(address.starts_with("http://127.0.0.1:"));
+        let person = tokio::spawn(async move {
+            let form = asked(&address, "GET", "").await;
+            let elsewhere = asked(&format!("{address}0"), "POST", "password=x").await;
+            let empty = asked(&address, "POST", "password=").await;
+            let wrong = asked(&address, "POST", "password=guess").await;
+            let right = asked(&address, "POST", "password=open+sesame%21").await;
+            (form, elsewhere, empty, wrong, right)
+        });
+        let first = page.typed(None).await.unwrap();
+        assert_eq!(first.password(), "guess");
+        let second = page.typed(Some(first)).await.unwrap();
+        assert_eq!(second.password(), "open sesame!");
+        second.right().await;
+        let (form, elsewhere, empty, wrong, right) = person.await.unwrap();
+        assert!(form.contains("a &lt;b&gt; &amp; c.pdf"), "{form}");
+        assert!(form.contains("type=\"password\"") && form.contains("cache-control: no-store"));
+        assert!(elsewhere.starts_with("HTTP/1.1 404"), "{elsewhere}");
+        assert!(empty.contains("<form") && !empty.contains("not its password"));
+        assert!(wrong.contains("That is not its password."), "{wrong}");
+        assert!(right.contains("It is open."), "{right}");
+    }
+}

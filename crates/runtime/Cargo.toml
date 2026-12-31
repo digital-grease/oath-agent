@@ -58,6 +58,12 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Reads a document as the installed binary does in its sandbox, which a library's
+# test has not.
+oath-look = { workspace = true }
+# Pictures to look at: a test of what part of one a model is shown reads it back.
+image = { workspace = true }
+base64 = { workspace = true }
 # The header types a transport is given, for one that stands in for a token
 # endpoint.
 http = { workspace = true }

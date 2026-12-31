@@ -414,10 +414,13 @@ fn body(event: &EventEnvelope, tools: &HashMap<OperationId, String>, chars: usiz
                     operation_id: completed.operation_id,
                     text: observed,
                     artifacts: Vec::new(),
+                    shown: Vec::new(),
                     sources: Vec::new(),
                     failed: false,
                     evidence: None,
                     image: None,
+                    carried: false,
+                    notes: Vec::new(),
                     asked: None,
                 }
                 .by_identity()

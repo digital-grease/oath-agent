@@ -174,7 +174,15 @@ fn summary(tool: &str, arguments: Option<&Value>, changed: Option<(String, u32)>
             quoted("query").map(|q| format!("searched an artifact for {q}")),
             "searched an artifact",
         ),
-        "artifact.read" | "artifact.view" => "read an artifact".to_owned(),
+        "artifact.read" => "read an artifact".to_owned(),
+        "artifact.view" => {
+            let of = or(text("path"), "a picture");
+            if field("region").is_some() {
+                format!("looked at a part of {of}")
+            } else {
+                format!("looked at {of}")
+            }
+        }
         "task.update" => "updated its task".to_owned(),
         "person.ask" => "asked you a question".to_owned(),
         "integrations.read_resource" => "read an integration's resource".to_owned(),

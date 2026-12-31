@@ -134,6 +134,7 @@
 mod accounts;
 mod acp;
 mod agents;
+mod attaching;
 mod backup;
 mod closed_output;
 mod configuration;
@@ -541,6 +542,15 @@ enum Command {
         /// What a browser is given: a page's address, and any word beside it.
         #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
         given: Vec<std::ffi::OsString>,
+    },
+
+    /// What reads a document, a picture or a recording from outside, asked on its
+    /// standard input what of it. Run only in a sandbox that holds that file and
+    /// nothing else, so it is hidden.
+    #[command(name = "__look", hide = true)]
+    Look {
+        /// The file.
+        file: std::path::PathBuf,
     },
 
     /// The shell's opening, what `oath` with no command runs: never named
@@ -1521,6 +1531,9 @@ enum SessionCommand {
         args: Vec<String>,
 
         #[command(flatten)]
+        attached: attaching::Attached,
+
+        #[command(flatten)]
         output: headless::TurnOutput,
 
         /// Through a daemon, return once the prompt is recorded, leaving
@@ -1795,6 +1808,9 @@ enum SessionCommand {
         answer: String,
 
         #[command(flatten)]
+        attached: attaching::Attached,
+
+        #[command(flatten)]
         output: headless::TurnOutput,
 
         #[command(flatten)]
@@ -2064,6 +2080,16 @@ fn main() -> ExitCode {
     if let Command::ProgramBrowser { given } = &cli.command {
         let status = oath_runtime::run_program_browser(given);
         return ExitCode::from(u8::try_from(status).unwrap_or(FAILURE));
+    }
+    if let Command::Look { file } = &cli.command {
+        let (mut asked, mut answer) = (std::io::stdin().lock(), std::io::stdout().lock());
+        return match oath_look::run(&mut asked, || std::fs::read(file), &mut answer) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("oath: the file could not be read: {why}");
+                ExitCode::from(FAILURE)
+            }
+        };
     }
     // A command's log goes to standard error, never standard output, which
     // is its answer, or `oath acp`'s editor's protocol; a daemon's to its
@@ -2706,6 +2732,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             session,
             question,
             answer,
+            attached,
             output,
             ..
         }) if remote.is_some() => {
@@ -2713,19 +2740,25 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             // which resumes the turn that waits on it; the turn is followed to
             // its end, as a prompt's is.
             let endpoint = remote.clone().expect("guarded above");
-            block_on_multi(headless::answer(headless::Answering {
-                endpoint,
-                session: session.id(),
-                question: *question,
-                answer: answer.clone(),
-                output: *output,
-            }))
+            block_on_multi(async move {
+                let attachments = attached.through(&endpoint, session.id()).await?;
+                headless::answer(headless::Answering {
+                    endpoint,
+                    session: session.id(),
+                    question: *question,
+                    answer: answer.clone(),
+                    attachments,
+                    output: *output,
+                })
+                .await
+            })
         }
 
         Command::Session(SessionCommand::Answer {
             session,
             question,
             answer,
+            attached,
             output,
             run,
         }) => {
@@ -2747,8 +2780,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 entity: "question of this session",
                 id: question.to_string(),
             })?;
+            let attachments = block_on_multi(attached.here(&runtime, session.id()))?;
             runtime
-                .answer_question(oath_core::principal::LOCAL_USER, asked.id, answer)
+                .answer_question_giving(
+                    oath_core::principal::LOCAL_USER,
+                    asked.id,
+                    answer,
+                    attachments,
+                )
                 .map_err(CliError::Runtime)?;
             let paused = oath_store::repository::session::get(
                 &db.reader().map_err(CliError::Store)?,
@@ -3442,6 +3481,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             instruction,
             mcp_prompt,
             args,
+            attached,
             output,
             detach,
             run,
@@ -3455,22 +3495,25 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let text = headless::prompt_text(instruction.as_deref(), invoked.is_some())?;
             // It waits for the turn's end and exits by the table, or with
             // `--detach` returns once the prompt is recorded.
-            let watch = headless::Watch {
-                endpoint,
-                session: session.id(),
-                request: Request::SessionPrompt(SessionPromptParams {
-                    session_id: session.id(),
-                    text,
-                    attachments: Vec::new(),
-                    integration_prompt: invoked,
-                    // No person is known to watch a headless command's turn.
-                    intent: Some(oath_protocol::dto::TurnIntent::Unattended),
-                }),
-                output: *output,
-                detach: *detach,
-                continues: false,
-            };
-            block_on_multi(headless::watch(watch))
+            block_on_multi(async move {
+                let attachments = attached.through(&endpoint, session.id()).await?;
+                headless::watch(headless::Watch {
+                    endpoint,
+                    session: session.id(),
+                    request: Request::SessionPrompt(SessionPromptParams {
+                        session_id: session.id(),
+                        text,
+                        attachments,
+                        integration_prompt: invoked,
+                        // No person is known to watch a headless command's turn.
+                        intent: Some(oath_protocol::dto::TurnIntent::Unattended),
+                    }),
+                    output: *output,
+                    detach: *detach,
+                    continues: false,
+                })
+                .await
+            })
         }
 
         Command::Session(SessionCommand::New { objective, run }) => {
@@ -3512,6 +3555,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             instruction,
             mcp_prompt,
             args,
+            attached,
             output,
             detach,
             run,
@@ -3551,35 +3595,28 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 println!("{granted}");
             }
 
+            // The person at their terminal invokes an MCP prompt, and gives
+            // files, as the session's person.
+            let attachments = block_on_multi(attached.here(&runtime, session.id()))?;
+            let invoked = invoked.map(|invoked| oath_runtime::integration_prompts::PromptRequest {
+                integration: invoked.integration,
+                prompt: invoked.prompt,
+                arguments: invoked.arguments,
+            });
             // This host ends with the command: what it started ends with it.
             // A call from Python that asks its person, or needs their
             // sign-in, waits inside its execution, and so does this command,
             // saying so.
-            let outcome = run_turn_telling(cli, &runtime, |cancellation| async {
-                match invoked {
-                    // The person at their terminal invokes it, as the
-                    // session's person.
-                    Some(invoked) => {
-                        runtime
-                            .prompt_invoking(
-                                session.id(),
-                                &instruction,
-                                oath_runtime::integration_prompts::PromptRequest {
-                                    integration: invoked.integration,
-                                    prompt: invoked.prompt,
-                                    arguments: invoked.arguments,
-                                },
-                                cancellation,
-                                Some(oath_core::principal::LOCAL_USER),
-                            )
-                            .await
-                    }
-                    None => {
-                        runtime
-                            .prompt(session.id(), &instruction, cancellation)
-                            .await
-                    }
-                }
+            let outcome = run_turn_telling(cli, &runtime, |cancellation| {
+                runtime.prompt_declaring(
+                    session.id(),
+                    &instruction,
+                    attachments,
+                    invoked,
+                    Some(oath_core::session::TurnIntent::Unattended),
+                    cancellation,
+                    Some(oath_core::principal::LOCAL_USER),
+                )
             });
             report_turn(&outcome?, session.id(), cli, *output)
         }
@@ -4159,6 +4196,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         // Run by `main` before anything else.
         Command::EgressForwarder { .. }
         | Command::ProgramTools
+        | Command::Look { .. }
         | Command::ProgramBrowser { .. } => Ok(()),
 
         Command::Eval(command) => eval::run(cli, command),
@@ -4805,6 +4843,15 @@ fn runtime_config(
         config = config
             .with_landlock_step(oath_runtime::LandlockStep::installed(executable.clone()))
             .with_egress_forwarder(oath_runtime::EgressForwarder::installed(executable.clone()));
+        // And what reads a file from outside, in a sandbox that holds it alone: a copy of
+        // it is made in this host's own folder of the runtime directory, which goes with
+        // the host however it ends, and in the state directory where there is none.
+        let room = oath_runtime::host_run_folder()
+            .or_else(accounts::state_root)
+            .map(|folder| folder.join("looks"));
+        if let Some(room) = room {
+            config = config.with_file_reader(executable.clone(), room);
+        }
         // And what an agent program reaches this host's tools by. A platform
         // that names no runtime directory runs no such program, since what one
         // is started from holds a copy of its person's sign-in.

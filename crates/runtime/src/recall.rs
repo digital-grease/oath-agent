@@ -147,6 +147,7 @@ impl Recalled {
             stable: false,
             call: None,
             beside: None,
+            asks_nothing: false,
         }
     }
 }

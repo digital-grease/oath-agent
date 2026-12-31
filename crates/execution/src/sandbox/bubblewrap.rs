@@ -302,6 +302,11 @@ const FORWARDER_FD: &str = "6";
 /// can close.
 const TOOLS_FD: &str = "7";
 
+/// The descriptor the host maps its own executable onto for the process that reads a
+/// file from outside: the forwarder's, since that process has no network and never one
+/// ([`check_reader`]).
+const READER_FD: &str = FORWARDER_FD;
+
 /// [`TOOLS_FD`] as a number, for the mapping.
 const TOOLS_DESCRIPTOR: std::os::fd::RawFd = 7;
 
@@ -367,6 +372,12 @@ fn host_binary_descriptors(
     {
         out.push((TOOLS_DESCRIPTOR, tools.link.host_executable().clone()));
     }
+    if mounts(super::reader::TARGET)
+        && let Some(reader) = &bindings.reader
+        && reader.has_descriptor()
+    {
+        out.push((FORWARDER_DESCRIPTOR, reader.clone()));
+    }
     out
 }
 
@@ -430,6 +441,7 @@ impl BubblewrapBackend {
         refuse_unenforced(spec)?;
         check_shared(spec, bindings)?;
         check_tools(spec, bindings)?;
+        check_reader(spec, bindings)?;
         // Before the gateway's check, whose environment holds the cache's
         // variables.
         check_toolchain(spec, bindings)?;
@@ -738,6 +750,15 @@ impl BubblewrapBackend {
                         return Err(unenforced("the host's tools, which it does not serve"));
                     };
                     let bound = host_binary(tools.link.host_executable(), TOOLS_FD, target)?;
+                    push(&bound.iter().map(OsString::as_os_str).collect::<Vec<_>>());
+                }
+                // The host's executable as what reads a file from outside, checked
+                // above.
+                MountSource::HostBinary if mount.target == super::reader::TARGET => {
+                    let Some(reader) = &bindings.reader else {
+                        return Err(unenforced("the reading of a file, which it does not do"));
+                    };
+                    let bound = host_binary(reader, READER_FD, target)?;
                     push(&bound.iter().map(OsString::as_os_str).collect::<Vec<_>>());
                 }
                 MountSource::Proc => push(&["--proc".as_ref(), target]),
@@ -1251,15 +1272,17 @@ fn masked_host(spec: &SandboxSpec, bindings: &HostBindings, target: &str) -> Opt
 fn check_gateway(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
     use oath_core::sandbox::NetworkPolicy;
     let failed = |why: &str| SandboxRefusal::new(SandboxDenialReason::BackendFailed, why);
-    // The gateway's own mounts: the Landlock step's executable and the one an
-    // agent program reaches the host's tools by, each a `HOST_BINARY` at its
-    // own place, are checked apart ([`check_landlock`], [`check_tools`]).
+    // The gateway's own mounts: the Landlock step's executable, the one an
+    // agent program reaches the host's tools by and the one that reads a file from
+    // outside, each a `HOST_BINARY` at its own place, are checked apart
+    // ([`check_landlock`], [`check_tools`], [`check_reader`]).
     let gateways = || {
         spec.mounts.iter().filter(|m| {
             !(m.source == MountSource::HostBinary
                 && [
                     super::landlock::TARGET,
                     crate::program_agent::tools_link::TARGET,
+                    super::reader::TARGET,
                 ]
                 .contains(&m.target.as_str()))
         })
@@ -1447,6 +1470,44 @@ fn check_tools(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), Sandbo
     }
     if bindings.tools.is_none() {
         return Err(unenforced("the host's tools, which it does not serve"));
+    }
+    Ok(())
+}
+
+/// What reads a file from outside is the host's executable once, read-only, at its
+/// place, in a sandbox that shows nothing it may write but what is its own, reaches
+/// nothing and holds no secret; or it is refused.
+fn check_reader(spec: &SandboxSpec, bindings: &HostBindings) -> Result<(), SandboxRefusal> {
+    let named: Vec<&oath_core::sandbox::SandboxMount> = spec
+        .mounts
+        .iter()
+        .filter(|m| m.target == super::reader::TARGET)
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let alone = matches!(named.as_slice(), [one] if one.source == MountSource::HostBinary
+        && one.access == MountAccess::ReadOnly);
+    let writes = spec.mounts.iter().any(|m| {
+        m.access == MountAccess::ReadWrite
+            && !matches!(
+                m.source,
+                MountSource::PrivateTmpfs | MountSource::Proc | MountSource::Dev
+            )
+    });
+    let reaches = spec.network != oath_core::sandbox::NetworkPolicy::Off
+        || spec.shared_loopback
+        || !spec.secrets.is_empty()
+        || bindings.tools.is_some()
+        || bindings.egress.is_some();
+    if !alone || writes || reaches {
+        return Err(SandboxRefusal::new(
+            SandboxDenialReason::BackendFailed,
+            "what reads a file from outside is given more than the file",
+        ));
+    }
+    if bindings.reader.is_none() {
+        return Err(unenforced("the reading of a file, which it does not do"));
     }
     Ok(())
 }
@@ -2079,6 +2140,7 @@ impl SandboxBackend for BubblewrapBackend {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
@@ -2419,6 +2481,7 @@ mod tests {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: PathBuf::from("/nonexistent"),
             layout,
             python_runtime: None,
@@ -2483,6 +2546,7 @@ mod tests {
         HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: PathBuf::from("/host/projects/secret-name"),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2545,6 +2609,7 @@ mod tests {
             let bindings = HostBindings {
                 shared: None,
                 tools: None,
+                reader: None,
                 reserved,
                 toolchain: Some(super::super::toolchain::ToolchainBinding {
                     folders: [(TARGET.to_owned(), folder.clone())].into(),
@@ -2639,6 +2704,7 @@ mod tests {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2670,6 +2736,7 @@ mod tests {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2756,6 +2823,7 @@ mod tests {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: root.to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2838,6 +2906,7 @@ mod tests {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -2932,6 +3001,7 @@ mod tests {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: root.path().to_path_buf(),
             layout: SystemLayout::discover_under(Path::new("/nonexistent-root")),
             python_runtime: None,
@@ -3041,6 +3111,7 @@ mod tests {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             ..bindings()
@@ -3091,6 +3162,7 @@ mod tests {
         let without = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             masks: None,
             ..bindings.clone()
         };
@@ -3169,6 +3241,7 @@ mod tests {
         let bound = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..bindings()
@@ -3194,6 +3267,7 @@ mod tests {
         let bound = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..gateway_bindings(true)
@@ -3292,6 +3366,7 @@ mod tests {
         let bound = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             landlock: Some(step),
             toolchain: None,
             ..bindings()
@@ -3328,6 +3403,7 @@ mod tests {
         let bound = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             landlock: Some(landlock_step()),
             toolchain: None,
             ..bindings()
@@ -3421,6 +3497,7 @@ mod tests {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             workspace_root: root.path().to_path_buf(),
             masks: Some(crate::sandbox::MaskFiles::write(&launch, None).unwrap()),
             landlock: None,
@@ -3541,6 +3618,7 @@ mod tests {
         let without = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             masks: None,
             landlock: None,
             toolchain: None,
@@ -3739,6 +3817,7 @@ mod tests {
         HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             layout: gateway_layout(),
             egress: egress.then(|| crate::sandbox::EgressBinding {
                 socket: PathBuf::from("/run/user/1000/oath/egress/1-2/p.sock"),

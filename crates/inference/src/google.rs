@@ -87,6 +87,54 @@ const CACHED_FROM: u64 = 4_096;
 /// another counts by tiles, which comes to less for most.
 const IMAGE_TOKENS: u64 = 1_120;
 
+/// What of an office program's it reads as it is: a sheet is given as its cells instead.
+const OFFICE: &[&str] = &[
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/msword",
+    "application/vnd.ms-powerpoint",
+];
+
+/// The kinds of recording it hears, and of video it sees.
+const SOUNDS: &[&str] = &[
+    "audio/wav",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aiff",
+    "audio/aac",
+    "audio/ogg",
+    "audio/flac",
+    "audio/webm",
+];
+const VIDEOS: &[&str] = &[
+    "video/mp4",
+    "video/mpeg",
+    "video/quicktime",
+    "video/x-msvideo",
+    "video/x-flv",
+    "video/webm",
+    "video/3gpp",
+];
+
+/// What a page costs beside its words, and twice that looked at closely.
+const PAGE_TOKENS: u64 = 560;
+
+/// What a second of sound costs, and a frame of a video. **Provisional**: Google's pages
+/// give two figures for each, and these are the greater.
+const SOUND_TOKENS: u64 = 32;
+const FRAME_TOKENS: u64 = 258;
+
+/// The most bytes of files a call carries.
+///
+/// **Provisional**: 20 MB a request by three of Google's pages and 100 by a fourth; the
+/// smaller, once written as text, with room for the rest.
+const FILE_BYTES: u64 = 13 * 1024 * 1024;
+
+/// As [`IMAGE_TOKENS`], for one looked at closely.
+const CLOSELY_TOKENS: u64 = 2_240;
+
 /// What of a request its server takes: all of it, until it refuses a part by
 /// name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +147,8 @@ struct Takes {
     summaries: bool,
     /// Being told to write nothing to its cache.
     uncached: bool,
+    /// A picture read at a finer resolution than one is unasked.
+    closely: bool,
 }
 
 impl Takes {
@@ -107,6 +157,7 @@ impl Takes {
         pieces: true,
         summaries: true,
         uncached: true,
+        closely: true,
     };
 
     /// What to send instead of this to a server that refused a request saying
@@ -118,6 +169,7 @@ impl Takes {
             pieces: self.pieces && !names("stream_function_call_arguments"),
             summaries: self.summaries && !names("thinking_summaries"),
             uncached: self.uncached && !names("cache_control"),
+            closely: self.closely && !names("resolution") && !names("ultra_high"),
         };
         (less != self).then_some(less)
     }
@@ -191,6 +243,8 @@ pub struct GoogleAdapter {
     takes: Mutex<Takes>,
     /// The schemas its server refused.
     refused: fitting::Refused,
+    /// What its server was found to take of files.
+    files: crate::files::Refusals,
     /// Whether its server counts a prompt it is asked to.
     counts: AtomicBool,
 }
@@ -207,12 +261,63 @@ impl std::fmt::Debug for GoogleAdapter {
 fn content_part(part: &Part) -> Value {
     match part {
         Part::Text(text) => json!({ "type": "text", "text": text }),
-        Part::Image { media_type, data } => json!({
-            "type": "image",
-            "mime_type": media_type,
-            "data": data,
-        }),
+        Part::Image {
+            media_type,
+            data,
+            closely,
+        } => {
+            let mut image = json!({ "type": "image", "mime_type": media_type, "data": data });
+            if *closely {
+                image["resolution"] = json!("ultra_high");
+            }
+            image
+        }
+        Part::File {
+            whole,
+            data,
+            closely,
+        } => file_content(whole, data, *closely),
     }
+}
+
+/// A file as the API takes it, and what of it is meant.
+fn file_content(whole: &oath_core::look::Whole, data: &str, closely: bool) -> Value {
+    use oath_core::inference::Modality;
+    let kind = match oath_core::look::Whole::modality_of(&whole.essence) {
+        Some(Modality::Audio) => "audio",
+        Some(Modality::Video) => "video",
+        _ => "document",
+    };
+    // Its own names for some kinds.
+    let named = match whole.essence.as_str() {
+        "audio/mp4" => "audio/m4a",
+        "video/quicktime" => "video/mov",
+        "video/x-msvideo" => "video/avi",
+        essence => essence,
+    };
+    let mut file = json!({ "type": kind, "mime_type": named, "data": data });
+    if closely && kind != "audio" {
+        // The finest there is of a page: `ultra_high` is a picture's.
+        file["resolution"] = json!("high");
+    }
+    let mut processing = json!({ "type": "static" });
+    let seconds = |millis: u64| format!("{}.{:03}s", millis / 1_000, millis % 1_000);
+    if let Some((first, last)) = whole.part.pages {
+        processing["page_options"] = json!({ "start_page": first, "end_page": last });
+    }
+    if let Some(from) = whole.part.from {
+        processing["start_offset"] = json!(seconds(from));
+    }
+    if let Some(until) = whole.part.until {
+        processing["end_offset"] = json!(seconds(until));
+    }
+    if let Some(frames) = whole.part.frames {
+        processing["fps"] = json!(f64::from(frames.clamp(1, 24_000)) / 1_000.0);
+    }
+    if !whole.part.is_all() {
+        file["processing"] = processing;
+    }
+    file
 }
 
 /// The first of the turn's model calls from which every one's answer is held whole
@@ -302,6 +407,7 @@ impl GoogleAdapter {
             shown: ThinkingShown::default(),
             takes: Mutex::new(Takes::ALL),
             refused: fitting::Refused::default(),
+            files: crate::files::Refusals::default(),
             counts: AtomicBool::new(true),
         }
     }
@@ -385,12 +491,16 @@ impl GoogleAdapter {
     ) -> Result<Sending, ProviderError> {
         let constraints = &self.deployment.constraints;
         let from = if steps { held_from(request) } else { u32::MAX };
+        let mut rendered = split(request, constraints, images, Pairing::NativeFrom(from))?;
+        if !takes.closely {
+            rendered = rendered.seen_plainly();
+        }
         let Rendered {
             system,
             user,
             pairs,
             ..
-        } = split(request, constraints, images, Pairing::NativeFrom(from))?;
+        } = rendered;
         let (tools, names) = tool_names(request)?;
 
         let mut input = vec![json!({
@@ -562,10 +672,26 @@ impl GoogleAdapter {
         ])
     }
 
+    /// What `request` came to, its files left out where the server takes none, or not one
+    /// of these.
+    async fn answered(&self, request: &InferenceRequest) -> Result<InferenceStream, ProviderError> {
+        let carried = self.files.carried(request);
+        match self.answered_with_files(&carried).await {
+            Err(error) => match self.files.less(&carried, &error) {
+                Some(less) => self.answered_with_files(&less).await,
+                None => Err(error),
+            },
+            answered => answered,
+        }
+    }
+
     /// `request`'s answer, streamed, sent again without each thing its server
     /// refuses it for that it may be sent without. Each time it is sent with less,
     /// so it ends.
-    async fn answered(&self, request: &InferenceRequest) -> Result<InferenceStream, ProviderError> {
+    async fn answered_with_files(
+        &self,
+        request: &InferenceRequest,
+    ) -> Result<InferenceStream, ProviderError> {
         if let Some(unfinished) = &request.continuing {
             return self.go_on(request, unfinished).await;
         }
@@ -588,6 +714,9 @@ impl GoogleAdapter {
                 }
                 Err(error) => error,
             };
+            if crate::files::refuses_one(request, &error).is_some() {
+                return Err(error);
+            }
             if steps && !sending.responses.is_empty() && refuses_steps(&error) {
                 steps = false;
                 lost = Lost {
@@ -1002,7 +1131,7 @@ fn joined(earlier: &[Value], mut steps: Vec<Value>) -> Vec<Value> {
 /// Google does not say what it wrote to its cache, so what it did not read there is
 /// counted as written, unless it was told to write none (`uncached`) or the prompt
 /// is shorter than it keeps. The tier it says served the call prices it.
-fn usage_of(usage: &Value, tier: Option<&str>, uncached: bool) -> Usage {
+pub(crate) fn usage_of(usage: &Value, tier: Option<&str>, uncached: bool) -> Usage {
     let count = |field: &str| usage[field].as_u64();
     let input = count("total_input_tokens")
         .unwrap_or(0)
@@ -1021,6 +1150,7 @@ fn usage_of(usage: &Value, tier: Option<&str>, uncached: bool) -> Usage {
         cached_input_tokens: cached,
         cache_write_tokens: written.then_some(fresh),
         lasting_cache_write_tokens: None,
+        sound_millis: None,
         price_percent: match tier {
             Some("flex") => Some(50),
             Some("priority") => Some(180),
@@ -1421,7 +1551,7 @@ fn by_words(message: &str) -> Option<crate::codes::Coded> {
 
 /// A response that was no answer, normalized: an error status, which the provider
 /// does not bill.
-fn error_from(response: &HttpResponse) -> ProviderError {
+pub(crate) fn error_from(response: &HttpResponse) -> ProviderError {
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
     // An error raised before the API reads a request comes in a list.
     let error = body
@@ -1558,6 +1688,31 @@ impl ProviderAdapter for GoogleAdapter {
         oath_core::inference::ProviderKind::Google
     }
 
+    fn attached_bytes(&self) -> u64 {
+        FILE_BYTES
+    }
+
+    fn files_taken(&self) -> crate::files::FilesTaken {
+        let most = |kinds, tokens| crate::files::Most {
+            kinds,
+            tokens,
+            bytes: FILE_BYTES,
+            pages: 1_000,
+            // What it hears in a prompt is hours; what fits a request is less.
+            millis: 9 * 60 * 60 * 1_000,
+        };
+        let taken = crate::files::FilesTaken {
+            pdf: Some(most(crate::files::PDF, PAGE_TOKENS)),
+            office: Some(most(OFFICE, PAGE_TOKENS)),
+            sound: Some(most(SOUNDS, SOUND_TOKENS)),
+            video: Some(most(VIDEOS, FRAME_TOKENS + SOUND_TOKENS)),
+            parts: true,
+            cites: false,
+        };
+        self.files
+            .within(taken.of(&self.deployment.constraints.supported_modalities))
+    }
+
     fn constraints(&self) -> ModelConstraints {
         self.deployment.constraints.clone()
     }
@@ -1582,6 +1737,13 @@ impl ProviderAdapter for GoogleAdapter {
         // The count is asked beside the endpoint, of its model.
         let base = self.deployment.endpoint.strip_suffix("/interactions")?;
         let model = &self.deployment.model;
+        // A count is asked of the older API, which knows no part of a file: files are
+        // counted by what is in them, and the rest by Google.
+        let (request, files) = crate::files::apart(&self.files.carried(request));
+        let request = &request;
+        let files = files.iter().fold(0_u64, |all, file| {
+            all.saturating_add(self.estimate_attachment_tokens(file))
+        });
         let prepared = crate::scale::prepare_off_executor(request, self.image_target())
             .await
             .ok()?;
@@ -1600,10 +1762,31 @@ impl ProviderAdapter for GoogleAdapter {
             &self.counts,
         )
         .await
+        .map(|counted| counted.saturating_add(files))
     }
 
-    fn estimate_attachment_tokens(&self, _: &oath_core::context::Attachment) -> u64 {
-        IMAGE_TOKENS
+    fn estimate_attachment_tokens(&self, attachment: &oath_core::context::Attachment) -> u64 {
+        if let Some(whole) = &attachment.whole {
+            let page = if attachment.closely {
+                2 * PAGE_TOKENS
+            } else {
+                PAGE_TOKENS
+            };
+            let second = match attachment.modality {
+                oath_core::inference::Modality::Video => {
+                    // A frame a second unless it is asked for more, and its sound.
+                    let frames = u64::from(whole.part.frames.unwrap_or(1_000));
+                    (FRAME_TOKENS * frames).div_ceil(1_000) + SOUND_TOKENS
+                }
+                _ => SOUND_TOKENS,
+            };
+            return crate::files::estimated(whole, page, second);
+        }
+        if attachment.closely {
+            CLOSELY_TOKENS
+        } else {
+            IMAGE_TOKENS
+        }
     }
 
     /// **Provisional**, as the first adapter's.

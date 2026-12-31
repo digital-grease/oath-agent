@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::Connector;
+use crate::giving::Gift;
 use crate::rpc::{Peer, RpcError, code};
 use crate::session::{self, Effect, Prompt, Question, Replay, Session};
 use crate::translate;
@@ -43,10 +44,11 @@ use crate::wire::{
     AgentCapabilities, ConfigOption, ConfigOptionsResponse, ConfigValue, ContentBlock,
     Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
     ListSessionsResponse, Marker, McpCapabilities, NewSessionRequest, NewSessionResponse,
-    PROTOCOL_VERSION, PermissionResponse, PermissionToolCall, PromptCapabilities, PromptRequest,
-    PromptResponse, ReopenSessionRequest, RequestPermission, SessionCapabilities, SessionInfo,
-    SessionNotification, SessionRequest, SessionUpdate, SetConfigOptionRequest, StopReason,
-    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    PROTOCOL_VERSION, PermissionOption, PermissionOptionKind, PermissionResponse,
+    PermissionToolCall, PromptCapabilities, PromptRequest, PromptResponse, ReopenSessionRequest,
+    RequestPermission, SessionCapabilities, SessionInfo, SessionNotification, SessionRequest,
+    SessionUpdate, SetConfigOptionRequest, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolKind,
 };
 
 /// What this adapter calls itself to the host, before the editor says
@@ -135,6 +137,8 @@ struct State {
     client_name: Option<String>,
     /// Whether the editor shows a `notice`.
     notices: bool,
+    /// Whether it opens a page for its person where it is asked to.
+    opens_pages: bool,
     sessions: HashMap<SessionId, Session>,
 }
 
@@ -256,6 +260,10 @@ impl Adapter {
             let mut state = self.state();
             state.initialized = true;
             state.client_name = Some(client_name(request.client_info.as_ref()));
+            state.opens_pages = request
+                .client_capabilities
+                .elicitation
+                .is_some_and(|ways| ways.url.is_some_and(|url| !url.is_null()));
             state.notices = request
                 .client_capabilities
                 .session
@@ -270,8 +278,8 @@ impl Adapter {
             agent_capabilities: AgentCapabilities {
                 load_session: true,
                 prompt_capabilities: PromptCapabilities {
-                    image: false,
-                    audio: false,
+                    image: true,
+                    audio: true,
                     embedded_context: true,
                 },
                 mcp_capabilities: McpCapabilities {
@@ -785,8 +793,18 @@ impl Adapter {
     async fn prompt(self: &Arc<Self>, params: Value) -> Result<PromptResponse, RpcError> {
         let request: PromptRequest = parse(params)?;
         let session_id = session_id(&request.session_id)?;
-        let (text, attachments) = prompt_content(&request.prompt)?;
-        if text.trim().is_empty() && attachments.is_empty() {
+        let folder = self
+            .state()
+            .sessions
+            .get(&session_id)
+            .map(|session| session.cwd.clone())
+            .ok_or_else(|| not_open(session_id))?;
+        let Prompted {
+            text,
+            mut attachments,
+            gifts,
+        } = prompt_content(&request.prompt, &folder)?;
+        if text.trim().is_empty() && attachments.is_empty() && gifts.is_empty() {
             return Err(RpcError::invalid_params("a prompt says something"));
         }
         // A session whose folder is gone is read only: no prompt, and no
@@ -832,6 +850,24 @@ impl Adapter {
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            // What the person gave is the host's before the words that go
+            // with it; a cancel meanwhile ends the prompt with nothing sent.
+            let asks = Asking {
+                adapter: Arc::clone(&me),
+                session_id,
+                serial,
+            };
+            match crate::giving::give(&client, host, gifts, &asks).await {
+                Ok(given) => attachments.extend(given),
+                Err(error) => {
+                    me.finish(session_id, serial, Err(error));
+                    return;
+                }
+            }
+            if me.cancelled(session_id, serial) {
+                me.finish(session_id, serial, Ok(StopReason::Cancelled));
+                return;
+            }
             // Answered when the turn ends or stops to wait for a person; the
             // turn's ending, read from its frames, is what ends the prompt.
             let sent = client
@@ -867,6 +903,24 @@ impl Adapter {
             self.offer_commands(&client, session_id).await;
         }
         ending.map(|stop_reason| PromptResponse { stop_reason })
+    }
+
+    /// End `session_id`'s prompt `serial` with `ending`, while it is still its prompt.
+    fn finish(&self, session_id: SessionId, serial: u64, ending: Result<StopReason, RpcError>) {
+        if let Some(session) = self.state().sessions.get_mut(&session_id)
+            && session.prompt.as_ref().is_some_and(|p| p.serial == serial)
+        {
+            session.finish_prompt(ending);
+        }
+    }
+
+    /// Whether the editor cancelled `session_id`'s prompt `serial`, or it is over.
+    fn cancelled(&self, session_id: SessionId, serial: u64) -> bool {
+        self.state()
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.prompt.as_ref())
+            .is_none_or(|prompt| prompt.serial != serial || prompt.cancelled)
     }
 
     /// The editor cancelled a session's prompt.
@@ -2237,8 +2291,147 @@ fn commands(
     commands
 }
 
-/// What a prompt's blocks say: the person's words, and what they attached.
-fn prompt_content(blocks: &[Value]) -> Result<(String, Vec<PromptAttachment>), RpcError> {
+/// What the person is asked in their editor about the files of one prompt.
+struct Asking {
+    adapter: Arc<Adapter>,
+    session_id: SessionId,
+    serial: u64,
+}
+
+#[async_trait::async_trait]
+impl crate::giving::Asks for Asking {
+    /// Asked in the editor as a call that waits for them.
+    async fn anyway(&self, called: &str, why: &str) -> bool {
+        const GIVE: &str = "give";
+        let tool_call_id = format!("give_{}", oath_core::ids::ArtifactId::generate());
+        let title = format!("Give {called} to the model?");
+        let content = vec![ToolCallContent::text(format!(
+            "{called} may hold a secret: {}. What the model is given leaves this computer, \
+             unless the model runs on it.",
+            oath_core::text::reveal(why)
+        ))];
+        self.adapter
+            .update(
+                self.session_id,
+                SessionUpdate::ToolCall(ToolCall {
+                    tool_call_id: tool_call_id.clone(),
+                    title: title.clone(),
+                    kind: ToolKind::Read,
+                    status: ToolCallStatus::Pending,
+                    locations: Vec::new(),
+                    raw_input: None,
+                }),
+            )
+            .await;
+        let option = |id: &str, name: &str, kind| PermissionOption {
+            option_id: id.to_owned(),
+            name: name.to_owned(),
+            kind,
+        };
+        let (_, answer) = self
+            .adapter
+            .peer
+            .request(
+                "session/request_permission",
+                to_value(&RequestPermission {
+                    session_id: self.session_id.to_string(),
+                    tool_call: PermissionToolCall {
+                        tool_call_id: tool_call_id.clone(),
+                        title,
+                        status: ToolCallStatus::Pending,
+                        content,
+                    },
+                    options: vec![
+                        option(GIVE, "Give it", PermissionOptionKind::AllowOnce),
+                        option("leave", "Do not send it", PermissionOptionKind::RejectOnce),
+                    ],
+                }),
+            )
+            .await;
+        let gives = answer
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|value| serde_json::from_value::<PermissionResponse>(value).ok())
+            .is_some_and(|response| {
+                matches!(
+                    response.outcome,
+                    crate::wire::PermissionOutcome::Selected { option_id } if option_id == GIVE
+                )
+            });
+        self.adapter
+            .update(
+                self.session_id,
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                    tool_call_id,
+                    status: Some(if gives {
+                        ToolCallStatus::Completed
+                    } else {
+                        ToolCallStatus::Failed
+                    }),
+                    content: None,
+                }),
+            )
+            .await;
+        gives
+    }
+
+    fn opens_pages(&self) -> bool {
+        self.adapter.state().opens_pages
+    }
+
+    async fn declines_page(&self, id: &str, address: &str, message: &str) {
+        let (_, answer) = self
+            .adapter
+            .peer
+            .request(
+                "elicitation/create",
+                json!({
+                    "sessionId": self.session_id,
+                    "mode": "url",
+                    "elicitationId": id,
+                    "url": address,
+                    "message": message,
+                }),
+            )
+            .await;
+        let agreed = answer
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|said| said["action"] == "accept");
+        // Agreeing is to open the page, not to have typed there: from then on only the
+        // prompt's cancel ends the wait.
+        while agreed && !self.adapter.cancelled(self.session_id, self.serial) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn page_over(&self, id: &str) {
+        self.adapter
+            .peer
+            .notify("elicitation/complete", json!({ "elicitationId": id }))
+            .await;
+    }
+}
+
+/// What a prompt's blocks say.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Prompted {
+    /// The person's words.
+    text: String,
+    /// The text of the folder's files they attached, as their editor shows it.
+    attachments: Vec<PromptAttachment>,
+    /// The other files they gave.
+    gifts: Vec<Gift>,
+}
+
+/// The most of a file's text that goes with the words themselves: a frame to the host holds
+/// a mebibyte.
+const TEXT_BESIDE: usize = 256 * 1024;
+
+/// What a prompt's blocks say in a session of `folder`.
+fn prompt_content(blocks: &[Value], folder: &Path) -> Result<Prompted, RpcError> {
     #[derive(Deserialize)]
     struct Text {
         text: String,
@@ -2262,16 +2455,32 @@ fn prompt_content(blocks: &[Value]) -> Result<(String, Vec<PromptAttachment>), R
         #[serde(default)]
         text: Option<String>,
         #[serde(default)]
+        blob: Option<String>,
+        #[serde(default)]
         mime_type: Option<String>,
     }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Media {
+        data: String,
+        mime_type: String,
+        #[serde(default)]
+        uri: Option<String>,
+    }
     let mut words = Vec::new();
-    let mut attachments = Vec::new();
+    let mut said = Prompted::default();
+    let mut beside = 0;
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => words.push(parse::<Text>(block.clone())?.text),
-            // A pointer the agent may follow with its own tools.
+            // A pointer the agent may follow with its own tools, but for a file it could
+            // not reach, which the person gives by linking it.
             Some("resource_link") => {
                 let link = parse::<Link>(block.clone())?;
+                if let Some(path) = crate::giving::from_elsewhere(&link.uri, folder) {
+                    said.gifts.push(Gift::at(path));
+                    continue;
+                }
                 words.push(format!(
                     "(Linked: {} at {})",
                     link.title.unwrap_or(link.name),
@@ -2279,22 +2488,49 @@ fn prompt_content(blocks: &[Value]) -> Result<(String, Vec<PromptAttachment>), R
                 ));
             }
             Some("resource") => {
-                let embedded = parse::<Embedded>(block.clone())?;
-                let Some(text) = embedded.resource.text else {
-                    return Err(RpcError::invalid_params(
-                        "a binary resource is not taken; this agent takes a file's text",
-                    ));
-                };
-                attachments.push(PromptAttachment {
-                    uri: embedded.resource.uri,
-                    media_type: embedded.resource.mime_type,
+                let Resource {
+                    uri,
                     text,
-                });
+                    blob,
+                    mime_type,
+                } = parse::<Embedded>(block.clone())?.resource;
+                match (text, blob) {
+                    // The folder's own go with the words by where they are, which is what
+                    // the agent's tools call them.
+                    (Some(text), _)
+                        if beside + text.len() <= TEXT_BESIDE
+                            && crate::giving::of_folder(&uri, folder) =>
+                    {
+                        beside += text.len();
+                        said.attachments.push(PromptAttachment {
+                            uri,
+                            media_type: mime_type,
+                            text,
+                        });
+                    }
+                    (Some(text), _) => said.gifts.push(Gift::sent(
+                        Some(&uri),
+                        mime_type.as_deref().or(Some("text/plain")),
+                        text.into_bytes(),
+                    )),
+                    (None, Some(blob)) => {
+                        said.gifts
+                            .push(Gift::encoded(Some(&uri), mime_type.as_deref(), &blob)?)
+                    }
+                    (None, None) => {
+                        return Err(RpcError::invalid_params(
+                            "a resource holds its text or its bytes",
+                        ));
+                    }
+                }
             }
             Some("image" | "audio") => {
-                return Err(RpcError::invalid_params(
-                    "this agent takes no images or audio",
-                ));
+                let media = parse::<Media>(block.clone())?;
+                said.gifts.push(Gift::encoded(
+                    media.uri.as_deref(),
+                    Some(&media.mime_type),
+                    &media.data,
+                )?);
             }
             other => {
                 return Err(RpcError::invalid_params(format!(
@@ -2304,7 +2540,8 @@ fn prompt_content(blocks: &[Value]) -> Result<(String, Vec<PromptAttachment>), R
             }
         }
     }
-    Ok((words.join("\n\n"), attachments))
+    said.text = words.join("\n\n");
+    Ok(said)
 }
 
 /// The MCP servers an editor passes, as the host is offered them: stdio and
@@ -2614,13 +2851,13 @@ fn to_value<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-fn mismatched(method: &str) -> RpcError {
+pub(crate) fn mismatched(method: &str) -> RpcError {
     RpcError::internal(format!("the host answered {method} with something else"))
 }
 
 /// The host's refusal, as the editor is told it: what it names that does
 /// not exist, what it was asked that it would not take, or neither.
-fn host_error(error: ClientError) -> RpcError {
+pub(crate) fn host_error(error: ClientError) -> RpcError {
     match error {
         ClientError::Server(error) => RpcError::new(
             match error.code {
@@ -2715,16 +2952,40 @@ mod tests {
 
     #[test]
     fn a_prompt_is_the_persons_words_and_the_files_they_attached() {
-        let (text, attachments) = prompt_content(&[
-            json!({ "type": "text", "text": "Explain this" }),
-            json!({ "type": "resource", "resource": {
+        let folder = Path::new("/p");
+        let said = prompt_content(
+            &[
+                json!({ "type": "text", "text": "Explain this" }),
+                json!({ "type": "resource", "resource": {
                 "uri": "file:///p/src/a.rs", "mimeType": "text/x-rust", "text": "fn a() {}" } }),
-            json!({ "type": "resource_link", "uri": "file:///p/b.rs", "name": "b.rs" }),
-        ])
+                json!({ "type": "resource_link", "uri": "file:///p/b.rs", "name": "b.rs" }),
+                json!({ "type": "image", "mimeType": "image/png", "data": "iVBORw==" }),
+                json!({ "type": "resource", "resource": {
+                "uri": "file:///p/plan.pdf", "mimeType": "application/pdf", "blob": "JVBERg==" } }),
+                // Not the folder's, or too large to go beside the words: given as a file.
+                json!({ "type": "resource", "resource": {
+                "uri": "zed:///agent/rule/style.md", "text": "Be brief." } }),
+                json!({ "type": "resource", "resource": {
+                "uri": "file:///p/log.txt", "text": "x".repeat(TEXT_BESIDE) } }),
+            ],
+            folder,
+        )
         .unwrap();
-        assert_eq!(text, "Explain this\n\n(Linked: b.rs at file:///p/b.rs)");
         assert_eq!(
-            attachments,
+            said.text,
+            "Explain this\n\n(Linked: b.rs at file:///p/b.rs)"
+        );
+        assert_eq!(
+            said.gifts,
+            [
+                Gift::sent(None, Some("image/png"), b"\x89PNG".to_vec()),
+                Gift::sent(Some("plan.pdf"), None, b"%PDF".to_vec()),
+                Gift::sent(Some("style.md"), None, b"Be brief.".to_vec()),
+                Gift::sent(Some("log.txt"), None, vec![b'x'; TEXT_BESIDE]),
+            ]
+        );
+        assert_eq!(
+            said.attachments,
             [PromptAttachment {
                 uri: "file:///p/src/a.rs".into(),
                 media_type: Some("text/x-rust".into()),
@@ -2733,11 +2994,11 @@ mod tests {
         );
         for refused in [
             json!({ "type": "image", "mimeType": "image/png", "data": "" }),
-            json!({ "type": "resource", "resource": { "uri": "file:///p/x", "blob": "AA==" } }),
+            json!({ "type": "resource", "resource": { "uri": "file:///p/x" } }),
             json!({ "type": "video" }),
         ] {
             assert_eq!(
-                prompt_content(&[refused]).unwrap_err().code,
+                prompt_content(&[refused], folder).unwrap_err().code,
                 code::INVALID_PARAMS
             );
         }

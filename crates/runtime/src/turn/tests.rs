@@ -201,22 +201,26 @@ fn waiting(class: Option<oath_core::sensitivity::Sensitivity>) -> crate::observa
         operation_id: oath_core::ids::OperationId::generate(),
         text: "artifact a: image/png, 1x1 pixels, 70 bytes, viewed.".into(),
         artifacts: Vec::new(),
+        shown: Vec::new(),
         sources: Vec::new(),
         failed: false,
         evidence: None,
         image: Some(crate::observation::PendingImage {
-            viewed: Arc::new(oath_execution::capability::artifact::ViewedImage {
-                artifact_id: oath_core::ids::ArtifactId::generate(),
-                facts: oath_core::image::ImageFacts {
-                    media_type: "image/png",
-                    width: 1,
-                    height: 1,
-                },
-                bytes: Arc::from(&b"\x89PNG"[..]),
-            }),
             sensitivity: class,
-            withheld: None,
+            ..crate::observation::PendingImage::new(vec![Arc::new(
+                oath_execution::capability::artifact::Viewed::image(
+                    oath_core::ids::ArtifactId::generate(),
+                    oath_core::image::ImageFacts {
+                        media_type: "image/png",
+                        width: 1,
+                        height: 1,
+                    },
+                    &b"\x89PNG"[..],
+                ),
+            )])
         }),
+        carried: false,
+        notes: Vec::new(),
         asked: None,
     }
 }
@@ -248,26 +252,32 @@ fn a_sensitive_image_is_withheld_first_and_a_normal_one_waits_on() {
         waiting(Some(Sensitivity::Normal)),
     ];
     let local = no_route(oath_inference::routing::LOCAL_REQUIRED);
-    assert!(withhold_images(&mut results, &local));
+    assert!(crate::looks::withhold(&mut results, &local));
     let why = withheld(&results[0]).unwrap();
     assert!(
         why.starts_with("classed SECRET_ADJACENT; shown only"),
         "{why}"
     );
     assert!(withheld(&results[1]).is_none(), "the normal one waits on");
-    assert!(withhold_images(&mut results, &local));
+    assert!(crate::looks::withhold(&mut results, &local));
     assert!(
         withheld(&results[1])
             .unwrap()
             .starts_with("no route that accepts IMAGE")
     );
-    assert!(!withhold_images(&mut results, &local), "nothing left");
+    assert!(
+        !crate::looks::withhold(&mut results, &local),
+        "nothing left"
+    );
 
     let mut results = vec![
         waiting(Some(Sensitivity::Sensitive)),
         waiting(Some(Sensitivity::Normal)),
     ];
-    assert!(withhold_images(&mut results, &no_route("vision missing")));
+    assert!(crate::looks::withhold(
+        &mut results,
+        &no_route("vision missing")
+    ));
     for result in &results {
         assert!(
             withheld(result)
@@ -283,10 +293,10 @@ fn a_sensitive_image_is_withheld_first_and_a_normal_one_waits_on() {
 #[test]
 fn an_images_class_is_read_before_each_compilation_never_lowered_and_unread_withheld() {
     use oath_core::sensitivity::Sensitivity;
-    let mut results = vec![waiting(None), waiting(None), waiting(None)];
+    let mut results = [waiting(None), waiting(None), waiting(None)];
     let ids: Vec<_> = results
         .iter()
-        .map(|r| r.image.as_ref().unwrap().viewed.artifact_id)
+        .map(|r| r.image.as_ref().unwrap().viewed[0].artifact_id)
         .collect();
     let read = |id| {
         if id == ids[0] {
@@ -297,14 +307,14 @@ fn an_images_class_is_read_before_each_compilation_never_lowered_and_unread_with
             None
         }
     };
-    reclass(&mut results, read);
+    crate::looks::reclass(results.iter_mut(), read);
     let class = |r: &crate::observation::Observation| r.image.as_ref().unwrap().sensitivity;
     assert_eq!(class(&results[0]), Some(Sensitivity::Sensitive));
     assert_eq!(class(&results[1]), Some(Sensitivity::Normal));
     assert_eq!(class(&results[2]), None);
     assert!(withheld(&results[2]).unwrap().contains("could not be read"));
     // Read again lower, it is not lowered; read again higher, raised.
-    reclass(&mut results, |id| {
+    crate::looks::reclass(results.iter_mut(), |id| {
         Some(if id == ids[0] {
             Sensitivity::Normal
         } else {

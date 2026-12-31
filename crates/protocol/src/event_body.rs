@@ -197,6 +197,10 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                     })
                     .collect();
             }
+            // The files the person gave with it; absent when none was.
+            if !received.files.is_empty() {
+                body["files"] = given_files(&received.files);
+            }
             // The MCP prompt the person invoked, their words, and the
             // artifacts its server's answer is in, never the answer's text;
             // absent when none was.
@@ -392,6 +396,15 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                     body["cut_by"] = json!(crate::dto::CutBy::from(by));
                 }
             }
+            // What it took from the files it was shown, and where, so a person goes to
+            // the page; absent where it took nothing.
+            if !completed.citations.is_empty() {
+                body["citations"] = completed
+                    .citations
+                    .iter()
+                    .map(|cited| json!(crate::dto::CitedSource::from(cited)))
+                    .collect();
+            }
             Some(body)
         }
         DomainEvent::AssistantProgressRecorded(recorded) => Some(json!({
@@ -477,10 +490,16 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "question": asked.question,
             "choices": asked.choices,
         })),
-        DomainEvent::PersonQuestionAnswered(answered) => Some(json!({
-            "question_id": answered.question_id,
-            "answer": answered.answer,
-        })),
+        DomainEvent::PersonQuestionAnswered(answered) => {
+            let mut body = json!({
+                "question_id": answered.question_id,
+                "answer": answered.answer,
+            });
+            if !answered.files.is_empty() {
+                body["files"] = given_files(&answered.files);
+            }
+            Some(body)
+        }
         DomainEvent::PersonQuestionWithdrawn(withdrawn) => Some(json!({
             "question_id": withdrawn.question_id,
         })),
@@ -896,6 +915,20 @@ fn content(reference: &ContentRef) -> Value {
     }
 }
 
+/// The files a person gave, as the wire names them.
+fn given_files(files: &[oath_core::event::GivenFile]) -> Value {
+    files
+        .iter()
+        .map(|file| {
+            json!({
+                "artifact_id": file.artifact_id,
+                "name": file.name,
+                "media_type": file.media_type,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,6 +945,7 @@ mod tests {
         let image = oath_core::ids::ArtifactId::generate();
         let integration = oath_core::ids::ExtensionId::generate();
         let event = DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+            files: Vec::new(),
             content: oath_core::event::ContentRef::inline("").unwrap(),
             attachments: Vec::new(),
             integration_prompt: Some(oath_core::extension::IntegrationPromptInvocation {

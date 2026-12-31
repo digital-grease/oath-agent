@@ -567,7 +567,8 @@ async fn an_editor_prompts_and_sees_its_answer_stream() {
     let capabilities = &initialized["agentCapabilities"];
     assert_eq!(capabilities["loadSession"], true);
     assert_eq!(capabilities["promptCapabilities"]["embeddedContext"], true);
-    assert_eq!(capabilities["promptCapabilities"]["image"], false);
+    assert_eq!(capabilities["promptCapabilities"]["image"], true);
+    assert_eq!(capabilities["promptCapabilities"]["audio"], true);
     assert_eq!(capabilities["mcpCapabilities"]["sse"], false);
 
     let session = editor.open(&folder).await;
@@ -592,6 +593,88 @@ async fn an_editor_prompts_and_sees_its_answer_stream() {
         0,
         "the editor's own prompt is not echoed back to it"
     );
+    editor.close().await;
+    host.stop().await;
+}
+
+// A picture, a file embedded whole and one linked from elsewhere are given to the host as
+// the person's own, each by its name; one whose name says it keeps a secret is asked about in
+// the editor first, and with a no nothing is sent. What was written to be given is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_editors_files_are_given_and_a_secret_one_is_asked_about() {
+    let host = Host::start(&answers(&["seen", "seen again"])).await;
+    let folder = host.folder("project", false).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("read me.txt"), "from elsewhere\n").unwrap();
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let prompt = json!({ "sessionId": session, "prompt": [
+        { "type": "text", "text": "what is this?" },
+        { "type": "image", "mimeType": "image/png", "data": PNG },
+        { "type": "resource_link", "name": "read me",
+          "uri": format!("file://{}/read%20me.txt", elsewhere.path().display()) },
+        { "type": "resource", "resource": { "uri": "zed:///copied/.env", "text": "PORT=80" } },
+    ]});
+    let mut messages = Vec::new();
+    for (answer, sent) in [("leave", false), ("give", true)] {
+        let id = editor.ask("session/prompt", prompt.clone()).await;
+        let asked = editor
+            .until(|m| m["method"] == "session/request_permission")
+            .await;
+        assert_eq!(
+            asked["params"]["toolCall"]["title"],
+            "Give .env to the model?"
+        );
+        editor
+            .send(json!({ "jsonrpc": "2.0", "id": asked["id"],
+                          "result": { "outcome": { "outcome": "selected", "optionId": answer } } }))
+            .await;
+        let ended = editor.answer(id, &mut Vec::new()).await;
+        match ended {
+            Ok(ended) => assert!(sent && ended["stopReason"] == "end_turn", "{ended}"),
+            Err(error) => {
+                assert!(!sent, "{error}");
+                let why = error["message"].as_str().unwrap();
+                assert!(why.contains("nothing was sent"), "{why}");
+            }
+        }
+    }
+    let (person, mut events) = host.person().await;
+    person
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id: session.parse().unwrap(),
+            cursor: Some(EventCursor::BEGINNING),
+        }))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = events.next().await.unwrap();
+            match frame.event.as_str() {
+                "session.user_message.received" => messages.push(frame.data),
+                "session.caught_up" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let names: Vec<&str> = messages[0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["picture.png", "read me.txt", ".env"]);
+    let kept = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let left: Vec<_> = std::fs::read_dir(kept)
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("oath-editor-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
     editor.close().await;
     host.stop().await;
 }

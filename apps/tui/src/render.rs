@@ -95,6 +95,39 @@ pub trait Renderer: Send {
         }
     }
 
+    /// Ask the person for what the next line they type answers, `hidden` where what they
+    /// type is not to be seen: a file's password. The line shell prints it and hides what
+    /// the terminal shows; the full-screen client turns its input box to it.
+    fn asks(&mut self, label: &str, hidden: bool) {
+        let _ = hidden;
+        self.line(&format!("({label})"));
+    }
+
+    /// What was asked was answered.
+    fn asked_no_more(&mut self) {}
+
+    /// Whether a line that is a file's path and nothing else is asked about before it is sent:
+    /// only the line shell at a terminal does, the full-screen client having offered to attach
+    /// one as it was pasted.
+    fn asks_of_paths(&self) -> bool {
+        false
+    }
+
+    /// The files that go with the person's next message, by name, as they change: the
+    /// full-screen client's input box names them.
+    fn with_next(&mut self, files: &[String]) {
+        let _ = files;
+    }
+
+    /// Give back a message that was not sent because a file it was to go with was not
+    /// attached: the full-screen client puts it in its input box again.
+    fn unsent(&mut self, message: &str) {
+        self.line(&format!(
+            "(not sent, since a file was not attached; type it again to send it without: {})",
+            oath_core::text::reveal(message)
+        ));
+    }
+
     /// Offer `choices` to pick from: the full-screen client opens a picker,
     /// whose choice it handles as the choice's line typed; the line shell
     /// prints `lines`, which say the same.
@@ -451,7 +484,12 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                 .map(|said| format!("  {}", said.replace('\n', "\n  ")))
         }
         "session.user_message.received" => {
-            let said = text_of(frame, "content").map(|text| format!("> {text}"));
+            let said = text_of(frame, "content").map(|text| {
+                match oath_protocol::inference_words::given(frame) {
+                    Some(given) => format!("> {text}\n  ({given})"),
+                    None => format!("> {text}"),
+                }
+            });
             // The MCP prompt the person invoked with it: its name and where its
             // server's answer is kept, never the answer, which is the server's
             // words.
@@ -479,10 +517,15 @@ pub fn words(frame: &EventFrame) -> Option<String> {
         }
         // An answer cut off is marked, its text kept as said.
         "session.assistant_message.completed" => text_of(frame, "content").map(|text| {
-            match oath_protocol::inference_words::cut_off(frame) {
+            let mut said = match oath_protocol::inference_words::cut_off(frame) {
                 Some(cut) => format!("< {text}\n  ({cut})"),
                 None => format!("< {text}"),
+            };
+            // What it took from files, and where, under it.
+            if let Some(sources) = oath_protocol::inference_words::sources(frame, |_| None) {
+                said.push_str(&format!("\n\n{}", reveal_keeping_lines(&sources)));
             }
+            said
         }),
         // What the agent wrote for the person as it worked, marked as no answer.
         "session.assistant_progress.recorded" => {
@@ -627,7 +670,10 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                 }
             })
         }
-        "session.question.answered" => Some("  answered".to_owned()),
+        "session.question.answered" => Some(match oath_protocol::inference_words::given(frame) {
+            Some(given) => format!("  answered, {given}"),
+            None => "  answered".to_owned(),
+        }),
         "session.question.withdrawn" => Some("  the question was withdrawn".to_owned()),
         "approval.granted" => frame
             .data
@@ -1107,6 +1153,8 @@ pub struct LineRenderer<W> {
     /// as it arrives.
     thinking: bool,
     arriving: thinking::Arriving,
+    /// What is typed is not shown, while a password is asked for.
+    unseen: Option<crate::giving::Unseen>,
 }
 
 impl<W: std::io::Write + Send> LineRenderer<W> {
@@ -1117,6 +1165,7 @@ impl<W: std::io::Write + Send> LineRenderer<W> {
             bell: false,
             thinking: true,
             arriving: thinking::Arriving::new(),
+            unseen: None,
         }
     }
 
@@ -1139,6 +1188,24 @@ impl<W: std::io::Write + Send> LineRenderer<W> {
 }
 
 impl<W: std::io::Write + Send> Renderer for LineRenderer<W> {
+    fn asks(&mut self, label: &str, hidden: bool) {
+        self.line(&format!("({label})"));
+        if hidden {
+            self.unseen = Some(crate::giving::Unseen::begin());
+        }
+    }
+
+    fn asks_of_paths(&self) -> bool {
+        rustix::termios::isatty(std::io::stdin())
+    }
+
+    fn asked_no_more(&mut self) {
+        // The line break they typed was not shown either.
+        if self.unseen.take().is_some() {
+            self.line("");
+        }
+    }
+
     fn line(&mut self, text: &str) {
         // A frontend that cannot write to its own terminal has nothing useful to
         // do about it, and must not take the session down over it.
@@ -1443,6 +1510,34 @@ mod tests {
             serde_json::json!({ "content": {"text": "the whole"} }),
         ));
         assert_eq!(whole, "< the whole");
+    }
+
+    // What an answer took from files is under it, each place with the words there, and what
+    // was not found is said not to be; nothing in a file's words drives the terminal.
+    #[test]
+    fn what_an_answer_took_from_a_file_is_said_under_it() {
+        let said = describe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            serde_json::json!({ "content": {"text": "They rose [report.pdf p. 5]."},
+                "citations": [
+                    { "name": "report.pdf", "path": "docs/report.pdf", "place": "p. 5", "page": 5,
+                      "words": "Costs \u{1b}[31mrose", "found": true },
+                    { "name": "report.pdf", "path": "docs/report.pdf", "place": "p. 7", "page": 7,
+                      "words": "Costs fell", "found": false },
+                ] }),
+        ));
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines[0], "< They rose [report.pdf p. 5].");
+        assert_eq!(lines[2], "Taken from:");
+        assert!(
+            lines[3].starts_with("- docs/report.pdf p. 5: \"Costs "),
+            "{said}"
+        );
+        assert!(!said.contains('\u{1b}'), "{said}");
+        assert_eq!(
+            lines[4],
+            "- docs/report.pdf p. 7: \"Costs fell\" (not found there)"
+        );
     }
 
     // A display reads as a line naming each representation and its artifact,
@@ -1905,6 +2000,25 @@ mod tests {
             serde_json::json!({ "question_id": "question_1", "answer": "dev" }),
         ));
         assert_eq!(answered, "  answered");
+        let files = serde_json::json!([{ "name": "plan.pdf" }, { "name": "a.png" }]);
+        let given = |event, mut data: serde_json::Value| {
+            data["files"] = files.clone();
+            describe(&frame(event, data))
+        };
+        assert_eq!(
+            given(
+                PublicEvent::PersonQuestionAnswered,
+                serde_json::json!({ "question_id": "question_1", "answer": "dev" })
+            ),
+            "  answered, with plan.pdf, a.png"
+        );
+        assert_eq!(
+            given(
+                PublicEvent::UserMessageReceived,
+                serde_json::json!({ "content": { "text": "compare" } })
+            ),
+            "> compare\n  (with plan.pdf, a.png)"
+        );
     }
 
     #[test]

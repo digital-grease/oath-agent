@@ -644,6 +644,13 @@ pub struct Attachment {
     /// An image's size, where it is known: what its cost is counted by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<crate::image::Pixels>,
+    /// Whether it is to be seen at the finest detail its model's provider reads
+    /// at, where that is not what it does unasked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closely: bool,
+    /// What it is where it is a file for its model's provider to read, and no image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<crate::look::Whole>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference.
@@ -1082,6 +1089,8 @@ mod tests {
             mime_type: "image/png".into(),
             sensitivity,
             pixels: None,
+            closely: false,
+            whole: None,
         };
         assert!(!attachment(Sensitivity::PublicMetadata).stays_on_host());
         assert!(!attachment(Sensitivity::Normal).stays_on_host());

@@ -20,12 +20,12 @@ use crate::scratch::Started;
 
 /// A data directory, a project, and the person's own rule asking before
 /// any command runs.
-struct Lab {
+pub(crate) struct Lab {
     dir: crate::scratch::Scratch,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         for sub in ["data", "repo", "run", "state", "config/oath/policies"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
@@ -39,7 +39,7 @@ impl Lab {
         Self { dir }
     }
 
-    fn path(&self, sub: &str) -> PathBuf {
+    pub(crate) fn path(&self, sub: &str) -> PathBuf {
         self.dir.path().join(sub)
     }
 
@@ -63,7 +63,7 @@ impl Lab {
         command
     }
 
-    fn oath(&self, socket: Option<&Path>, arguments: &[&str]) -> Output {
+    pub(crate) fn oath(&self, socket: Option<&Path>, arguments: &[&str]) -> Output {
         self.command(socket, arguments).output().expect("run oath")
     }
 
@@ -74,7 +74,7 @@ impl Lab {
     }
 
     /// A session, made in process before any daemon serves.
-    fn session(&self) -> String {
+    pub(crate) fn session(&self) -> String {
         let output = self.oath(
             None,
             &[
@@ -118,7 +118,7 @@ impl Lab {
         (started, socket)
     }
 
-    fn events(&self) -> Vec<DomainEvent> {
+    pub(crate) fn events(&self) -> Vec<DomainEvent> {
         SqliteEventStore::new(
             Arc::new(Database::open(DatabaseConfig::new(self.path("data/state.db"))).unwrap()),
             Arc::new(oath_core::event::UpcasterRegistry::builtin()),
@@ -1134,4 +1134,79 @@ fn a_prompt_in_process_is_unattended_and_ends_with_nine() {
         said(&ran)
     );
     assert_eq!(model_calls(&lab), 16);
+}
+
+// `--attach` gives a file with a prompt, in process and through a daemon alike: read as the
+// person who runs it, named on standard error, recorded with their message. One that looks
+// like it holds a secret, with nobody at a terminal to ask, is refused saying what gives it,
+// and nothing is sent.
+#[test]
+fn a_file_is_given_with_a_prompt_from_the_command_line() {
+    let lab = Lab::new();
+    let script = lab.script("s.json", &[answer("one"), answer("two"), answer("three")]);
+    let notes = lab.path("notes.txt");
+    std::fs::write(&notes, "ask for less\n").unwrap();
+    let secret = lab.path("id_rsa");
+    std::fs::write(&secret, "a key\n").unwrap();
+    let session = lab.session();
+    let model = ["--model-script", script.as_str()];
+    let repo = lab.repo();
+    let here = ["--workspace", repo.as_str()];
+    let given = |path: &Path| path.display().to_string();
+    let prompt = |socket: Option<&Path>, more: &[&str]| {
+        let mut arguments = vec!["session", "prompt", &session, "read it"];
+        arguments.extend_from_slice(more);
+        if socket.is_none() {
+            arguments.extend_from_slice(&model);
+            arguments.extend_from_slice(&here);
+        }
+        let command = lab.command(socket, &arguments);
+        // A session of its own has no terminal to ask at.
+        let mut apart = Command::new("setsid");
+        apart
+            .arg("--wait")
+            .arg(command.get_program())
+            .args(command.get_args())
+            .stdin(Stdio::null());
+        for (name, value) in command.get_envs() {
+            match value {
+                Some(value) => apart.env(name, value),
+                None => apart.env_remove(name),
+            };
+        }
+        apart.output().expect("run oath")
+    };
+    let (named, held) = (given(&notes), given(&secret));
+    let output = prompt(None, &["--attach", &named]);
+    assert!(output.status.success(), "{}", said(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("attached notes.txt, text, 1 line, 13 bytes"),
+        "{}",
+        said(&output)
+    );
+    let (_daemon, socket) = lab.daemon(&script);
+    let refused = prompt(Some(&socket), &["--attach", &named, "--attach", &held]);
+    assert_eq!(refused.status.code(), Some(2), "{}", said(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--attach-anyway"),
+        "{}",
+        said(&refused)
+    );
+    let output = prompt(
+        Some(&socket),
+        &["--attach", &named, "--attach", &held, "--attach-anyway"],
+    );
+    assert!(output.status.success(), "{}", said(&output));
+    let messages: Vec<Vec<String>> = lab
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            DomainEvent::UserMessageReceived(message) => {
+                Some(message.files.into_iter().map(|file| file.name).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, [vec!["notes.txt"], vec!["notes.txt", "id_rsa"]]);
 }

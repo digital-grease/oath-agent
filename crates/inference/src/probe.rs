@@ -95,12 +95,54 @@ pub const CHECK_IMAGE: &[u8] = &[
 /// harness says it of an `artifact.view`.
 pub const CHECK_IMAGE_RESULT: &str = "operation contract (artifact.view) viewed an artifact:                                       image/png, 32x32 pixels, 96 bytes\nthe image of this                                       result follows it";
 
+/// The document the document check shows: one page that says one sentence, whose last
+/// word is what is asked.
+pub const CHECK_PDF: &[u8] = b"%PDF-1.4\n\
+1 0 obj\n\
+<< /Type /Catalog /Pages 2 0 R >>\n\
+endobj\n\
+2 0 obj\n\
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>\n\
+endobj\n\
+3 0 obj\n\
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\n\
+endobj\n\
+4 0 obj\n\
+<< /Length 51 >>\n\
+stream\n\
+BT /F1 24 Tf 40 90 Td (The word is marigold.) Tj ET\n\
+endstream\n\
+endobj\n\
+5 0 obj\n\
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\n\
+endobj\n\
+xref\n\
+0 6\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000115 00000 n \n\
+0000000241 00000 n \n\
+0000000342 00000 n \n\
+trailer\n\
+<< /Size 6 /Root 1 0 R >>\n\
+startxref\n\
+412\n\
+%%EOF\n";
+
+/// The word [`CHECK_PDF`] says, found nowhere else in what is asked.
+pub const CHECK_PDF_WORD: &str = "marigold";
+
+/// What the document check's result says before its document.
+pub const CHECK_PDF_RESULT: &str = "word.pdf: a PDF of 1 page.\nShown with this result: page 1, \
+                                    as a document.";
+
 /// The suite's version, which a verified claim names.
 ///
 /// **Provisional** in form: a name and a number, raised whenever a check is
 /// added, removed or made stricter, so that a verification can be told from
 /// one made by a weaker suite.
-pub const SUITE_VERSION: &str = "oath-contract-8";
+pub const SUITE_VERSION: &str = "oath-contract-9";
 
 /// How many identical structured-output requests must each meet the schema
 /// before it is verified (not one lucky sample). **Provisional**: three is the
@@ -614,6 +656,49 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// A second of sound with nothing said in it, for a deployment that only hears: that
+    /// it answers is what a probe can tell, no word being spoken.
+    async fn transcription(&mut self) -> Result<(), ProbeError> {
+        let artifact_id = oath_core::ids::ArtifactId::generate();
+        let mut heard = SemanticMessage::text(
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            "a second of nothing",
+        );
+        heard.attachments.push(oath_core::context::Attachment {
+            artifact_id,
+            modality: oath_core::inference::Modality::Audio,
+            mime_type: "audio/wav".to_owned(),
+            sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            pixels: None,
+            closely: false,
+            whole: Some(oath_core::look::Whole {
+                essence: "audio/wav".to_owned(),
+                name: "nothing.wav".to_owned(),
+                pages: None,
+                words: None,
+                millis: Some(1_000),
+                part: oath_core::look::Part::default(),
+                begins: None,
+            }),
+        });
+        let request = self
+            .request(vec![heard], ReasoningIntensity::Off)
+            .with_attachment(crate::contract::AttachmentContent {
+                artifact_id,
+                media_type: "audio/wav".to_owned(),
+                bytes: std::sync::Arc::from(crate::transcription::nothing()),
+            });
+        match self.call("basic", request).await? {
+            Called::Answered(result) => {
+                let text = result.text();
+                self.record("basic", None, true, format!("answered {}", excerpt(&text)));
+                Ok(())
+            }
+            Called::Refused(error) => Err(ProbeError::Basic(refused(&error))),
+        }
+    }
+
     async fn tools(&mut self) -> Result<Finding, ProbeError> {
         // One tool, called as asked.
         let request = self
@@ -706,6 +791,8 @@ impl Run<'_> {
                 // The probe's own image, stored nowhere: nothing classes it.
                 sensitivity: oath_core::sensitivity::Sensitivity::Normal,
                 pixels: None,
+                closely: false,
+                whole: None,
             });
         messages.insert(1, observation);
         let request = self
@@ -733,6 +820,73 @@ impl Run<'_> {
             capability: capability::IMAGE_TOOL_RESULTS,
             discovered: Value::Bool(seen),
             verified: seen.then_some(Value::Bool(true)),
+        })
+    }
+
+    /// A tool's result with a document beside it (`document_tool_results`): the pages
+    /// `artifact.view` gives go with its result, as an image does, and the model must say
+    /// what is written there.
+    async fn documents(&mut self) -> Result<Finding, ProbeError> {
+        let artifact_id = oath_core::ids::ArtifactId::generate();
+        let mut messages = instruction(
+            "Which word does the document shown with the tool's result say? Answer with that \
+             word alone and call no tool.",
+        );
+        let mut observation = SemanticMessage::text(
+            SemanticRole::ToolObservation,
+            ContextAuthority::ExternalEvidence,
+            CHECK_PDF_RESULT,
+        )
+        .answering(probe_call(
+            "contract_echo",
+            r#"{"text":"show the document"}"#,
+        ));
+        observation
+            .attachments
+            .push(oath_core::context::Attachment {
+                artifact_id,
+                modality: oath_core::inference::Modality::Document,
+                mime_type: crate::files::PDF[0].to_owned(),
+                // As the image check's: stored nowhere, and nothing classes it.
+                sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+                pixels: None,
+                closely: false,
+                whole: Some(oath_core::look::Whole {
+                    essence: crate::files::PDF[0].to_owned(),
+                    name: "word.pdf".to_owned(),
+                    pages: Some(1),
+                    words: Some(24),
+                    millis: None,
+                    part: oath_core::look::Part::default(),
+                    begins: None,
+                }),
+            });
+        messages.insert(1, observation);
+        let request = self
+            .request(messages, ReasoningIntensity::Off)
+            .with_tools(vec![echo_tool()])
+            .with_attachment(crate::contract::AttachmentContent {
+                artifact_id,
+                media_type: crate::files::PDF[0].to_owned(),
+                bytes: std::sync::Arc::from(CHECK_PDF),
+            });
+        let read = match self.call("documents.tool_result", request).await? {
+            Called::Answered(result) if result.text().to_lowercase().contains(CHECK_PDF_WORD) => {
+                (true, "read the word the document says".to_owned())
+            }
+            Called::Answered(result) => (false, described(&result)),
+            Called::Refused(error) => (false, refused(&error)),
+        };
+        let read = self.record(
+            "documents.tool_result",
+            Some(capability::DOCUMENT_TOOL_RESULTS),
+            read.0,
+            read.1,
+        );
+        Ok(Finding {
+            capability: capability::DOCUMENT_TOOL_RESULTS,
+            discovered: Value::Bool(read),
+            verified: read.then_some(Value::Bool(true)),
         })
     }
 
@@ -1005,6 +1159,14 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
         carried_output_tokens: CARRIED_OUTPUT_TOKENS.min(constraints.output_limit.max(1)),
         checks: Vec::new(),
     };
+    // One that takes sound alone is asked for nothing in words, and does nothing else.
+    if constraints.supported_modalities == [oath_core::inference::Modality::Audio] {
+        run.transcription().await?;
+        return Ok(ProbeReport {
+            checks: run.checks,
+            findings: Vec::new(),
+        });
+    }
     run.basic().await?;
     run.streaming().await?;
     let mut findings = vec![
@@ -1039,6 +1201,10 @@ pub async fn run(adapter: &dyn ProviderAdapter, confined: bool) -> Result<ProbeR
         .contains(&oath_core::inference::Modality::Image)
     {
         findings.push(run.images().await?);
+    }
+    // A PDF, where its adapter has a way to send one.
+    if adapter.files_taken().pdf.is_some() {
+        findings.push(run.documents().await?);
     }
     Ok(ProbeReport {
         checks: run.checks,

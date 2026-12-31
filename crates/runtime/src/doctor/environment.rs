@@ -15,10 +15,14 @@
 //!   naming each tried and what answered;
 //! - `prlimit_missing`, a defect;
 //! - `uv_missing`, information;
+//! - `file_program_missing`, information: which of the programs that show what only
+//!   they can of a file looked at are not there, and what each would;
 //! - `keyring_unreachable`, information, naming why;
 //! - `credential_source_missing`, information: the file or program a
 //!   deployment's cloud identity comes from is not there, nothing read of the
 //!   one and the other not run ([`credential_sources`]);
+//! - `model_takes_more`, information: a declared model whose provider says it reads
+//!   what its entry does not say it does ([`undeclared`]);
 //! - `socket_path_too_long`, a defect;
 //! - `deployment_unreachable`, information, with `--deployments`
 //!   ([`deployments`]): each declared deployment's provider asked for its
@@ -256,6 +260,30 @@ pub async fn check(machine: &dyn Machine, socket: Option<Socket<'_>>) -> Vec<Env
             ),
         ));
     }
+    let missing: Vec<&oath_core::look::Helper> = oath_core::look::HELPERS
+        .iter()
+        .filter(|helper| helper.below(root).is_none())
+        .collect();
+    if !missing.is_empty() {
+        let each: Vec<String> = missing
+            .iter()
+            .map(|helper| format!("`{}`: {}", helper.names[0], helper.does))
+            .collect();
+        let packages: Vec<&str> = missing.iter().map(|helper| helper.package).collect();
+        found.push(EnvironmentFinding::new(
+            FindingKind::FileProgramMissing,
+            "looking at files",
+            format!(
+                "an agent that looks at a file is not shown what only a program not in the \
+                 system directories could show it: {}; everything else of a file it is",
+                each.join("; ")
+            ),
+            Some(format!(
+                "install what you want of {} from the system's packages",
+                packages.join(", ")
+            )),
+        ));
+    }
     if let Err(why) = machine.keyring() {
         found.push(EnvironmentFinding::new(
             FindingKind::KeyringUnreachable,
@@ -329,6 +357,63 @@ pub fn credential_sources(
             ))
         })
         .collect()
+}
+
+/// Each model `directories`' `models.toml` declare that is known to read what its entry
+/// does not say it does, `model_takes_more`, information: a file written before oath
+/// could send such a thing says nothing of it, and what is not declared is not used.
+#[must_use]
+pub fn undeclared(directories: &oath_extensions::ExtensionDirectories) -> Vec<EnvironmentFinding> {
+    // One that cannot be read is another check's.
+    let Ok(declared) = crate::models::read_declarations(directories) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for model in &declared.models {
+        let known = declared
+            .deployments
+            .iter()
+            .filter(|deployment| deployment.model == model.name)
+            .find_map(|deployment| {
+                let known = crate::first_run::known_models::find(
+                    deployment.provider,
+                    &deployment.provider_model,
+                )?;
+                Some((deployment, known))
+            });
+        let Some((deployment, known)) = known else {
+            continue;
+        };
+        let more: Vec<String> = known
+            .modalities
+            .iter()
+            .filter(|modality| !model.modalities.contains(modality))
+            .filter_map(|modality| Some(serde_json::to_value(modality).ok()?.as_str()?.to_owned()))
+            .collect();
+        if more.is_empty() {
+            continue;
+        }
+        found.push(EnvironmentFinding::new(
+            FindingKind::ModelTakesMore,
+            format!("model {}", model.name),
+            format!(
+                "`{}` reads {} as its provider's pages say, and its entry in models.toml does \
+                 not, so it is given no such file as itself",
+                deployment.provider_model,
+                more.join(", ")
+            ),
+            Some(format!(
+                "add {} to `modalities` of [models.{}], then `oath model probe {}`",
+                more.iter()
+                    .map(|more| format!("\"{more}\""))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                model.name,
+                deployment.name
+            )),
+        ));
+    }
+    found
 }
 
 /// What the build cache at `dir` holds, `build_cache_size`, information,
@@ -691,6 +776,10 @@ mod tests {
                 "/bin/sh",
                 "/usr/bin/prlimit",
                 "/usr/bin/uv",
+                "/usr/bin/libreoffice",
+                "/usr/bin/ffmpeg",
+                "/usr/bin/tesseract",
+                "/usr/bin/heif-dec",
             ] {
                 laid.place(program, "");
             }
@@ -915,6 +1004,62 @@ mod tests {
         // `uv` in another system directory is found.
         laid.place("/usr/local/bin/uv", "");
         assert!(!kinds(&checked(&laid)).contains(&"uv_missing"));
+    }
+
+    // What only another program could show of a file is said, each with what it would, and
+    // nothing of one that is there.
+    #[test]
+    fn a_program_a_file_would_be_read_with_is_said_to_be_missing() {
+        let laid = Laid::whole();
+        assert!(!kinds(&checked(&laid)).contains(&"file_program_missing"));
+        laid.remove("/usr/bin/tesseract");
+        laid.remove("/usr/bin/libreoffice");
+        let found = checked(&laid);
+        assert_eq!(kinds(&found), ["file_program_missing"]);
+        assert_eq!(found[0].weight(), Weight::Information);
+        assert!(found[0].detail.contains("`soffice`: how the pages"));
+        assert!(found[0].detail.contains("`tesseract`: the words of a scan"));
+        assert!(!found[0].detail.contains("ffmpeg"));
+        assert_eq!(
+            found[0].fix.as_deref(),
+            Some("install what you want of libreoffice, tesseract from the system's packages")
+        );
+    }
+
+    // A model whose entry was written before oath could send it a document is said to read
+    // more than it says, with what to add; one that says all of it is not, nor one no page
+    // was read of.
+    #[test]
+    fn a_model_that_reads_more_than_its_entry_says_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |modalities: &str, model: &str| {
+            std::fs::write(
+                dir.path().join("models.toml"),
+                format!(
+                    "schema_version = 1\n[models.mine]\nfamily = \"claude\"\nversion = \"5\"\n\
+                     context_limit = 1000000\noutput_limit = 128000\n\
+                     modalities = [{modalities}]\n\
+                     [deployments.work]\nmodel = \"mine\"\nprovider = \"anthropic\"\n\
+                     provider_model = \"{model}\"\ncredential = \"key\"\n"
+                ),
+            )
+            .unwrap();
+            undeclared(&oath_extensions::ExtensionDirectories {
+                system: None,
+                user: Some(dir.path().to_owned()),
+                project: false,
+            })
+        };
+        let found = write("\"TEXT\", \"IMAGE\"", "claude-opus-5-5");
+        assert_eq!(kinds(&found), ["model_takes_more"]);
+        assert_eq!(found[0].weight(), Weight::Information);
+        assert_eq!(found[0].subject, "model mine");
+        assert_eq!(
+            found[0].fix.as_deref(),
+            Some("add \"DOCUMENT\" to `modalities` of [models.mine], then `oath model probe work`")
+        );
+        assert!(write("\"TEXT\", \"IMAGE\", \"DOCUMENT\"", "claude-opus-5-5").is_empty());
+        assert!(write("\"TEXT\"", "a-model-of-theirs").is_empty());
     }
 
     // A runtime directory whose socket path is past what a Unix socket's path

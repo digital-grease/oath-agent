@@ -84,6 +84,12 @@ pub struct KnownModel {
 }
 
 impl KnownModel {
+    /// Whether it takes sound and nothing else: a model that writes down what is said.
+    #[must_use]
+    pub fn only_hears(&self) -> bool {
+        self.modalities == [Modality::Audio]
+    }
+
     /// Whether it was checked more than [`STALE_AFTER_DAYS`] before `now`,
     /// or on a date that cannot be read, which is never taken as fresh.
     #[must_use]
@@ -163,11 +169,6 @@ pub fn parse(text: &str) -> Result<Vec<KnownModel>, CatalogError> {
             "google" => ProviderKind::Google,
             _ => return Err(at("`provider` is anthropic, openai or google")),
         };
-        let context_limit = limit("context_limit")?;
-        let output_limit = limit("output_limit")?;
-        if output_limit > context_limit {
-            return Err(at("`output_limit` is past `context_limit`"));
-        }
         let modalities = match entry.get("modalities") {
             None => vec![Modality::Text],
             Some(toml::Value::Array(items)) => items
@@ -185,6 +186,21 @@ pub fn parse(text: &str) -> Result<Vec<KnownModel>, CatalogError> {
                 .collect::<Result<Vec<_>, _>>()?,
             Some(_) => return Err(at("`modalities` is a list")),
         };
+        // One that takes sound alone is sent it a part at a time, and its provider may say
+        // neither.
+        let limit = |key: &str, otherwise: u64| {
+            if modalities == [Modality::Audio] && !entry.contains_key(key) {
+                Ok(otherwise)
+            } else {
+                limit(key)
+            }
+        };
+        let (context, output) = crate::configuration::HEARING_LIMITS;
+        let context_limit = limit("context_limit", context)?;
+        let output_limit = limit("output_limit", output)?;
+        if output_limit > context_limit {
+            return Err(at("`output_limit` is past `context_limit`"));
+        }
         let checked = match entry.get("checked") {
             Some(toml::Value::Datetime(when))
                 if when.date.is_some() && when.time.is_none() && when.offset.is_none() =>

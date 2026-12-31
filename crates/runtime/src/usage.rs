@@ -124,6 +124,7 @@ mod tests {
             cached_input_tokens: None,
             cache_write_tokens: None,
             lasting_cache_write_tokens: None,
+            sound_millis: None,
             price_percent: None,
             cost_micros: cost,
             cost_source: source,

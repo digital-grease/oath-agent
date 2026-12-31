@@ -428,6 +428,22 @@ struct TurnProgress {
     /// The results of the tools this turn ran, rendered fresh for each
     /// compilation so their fidelity and freshness are decided then.
     results: Vec<crate::observation::Observation>,
+    /// The last images the turns before this one looked at, still shown, with
+    /// their results: none read until the turn's first compilation.
+    earlier_looks: Option<Vec<crate::observation::Observation>>,
+    /// What the images of a call may take of its model's input, in tokens, by
+    /// the last one compiled: none known before the session's first.
+    looks_room: crate::looks::Room,
+    /// The files with words of their own the session's model was shown, the newest last:
+    /// what an answer may say it took something from.
+    looked: Vec<crate::citing::Looked>,
+    /// How many of its results are a worker's that says where in a file something stands.
+    said_on: usize,
+    /// The files the person gave with the message the turn answers, not looked at yet: read
+    /// from it at the turn's first iteration.
+    given: Option<Vec<crate::given::ToLook>>,
+    /// Whether a picture among them asks for a model that takes one: until none can be had.
+    given_seen: bool,
     /// Which of the turn's model calls asked for the calls now running,
     /// counted from 0: what each result's call says, so the calls one answer
     /// made are sent together. Set as an answer's actions are carried out; a
@@ -869,6 +885,12 @@ impl TurnRunner<'_> {
             state,
             observations: Vec::new(),
             results: Vec::new(),
+            earlier_looks: None,
+            looks_room: crate::looks::Room::default(),
+            looked: Vec::new(),
+            said_on: 0,
+            given: None,
+            given_seen: true,
             answering: 0,
             calling: 0,
             seen_observations: std::collections::BTreeSet::new(),
@@ -1292,6 +1314,10 @@ impl TurnRunner<'_> {
         };
         let mut fragments = Vec::new();
         for path in &task.context_spec.files {
+            // One that is no text is looked at instead, and its look says what it is.
+            if oath_core::look::by_ending(path).is_some() {
+                continue;
+            }
             let text = match self.catalog.read_offered(&context, path).await {
                 Ok(content) => {
                     let mut text = format!("offered file {path}:\n");
@@ -1851,11 +1877,18 @@ impl TurnRunner<'_> {
             true,
         );
 
+        let given = self.given_of(handle, &task, &history);
         let mut progress = TurnProgress {
             task,
             state,
             observations: Vec::new(),
             results: Vec::new(),
+            earlier_looks: None,
+            looks_room: crate::looks::Room::default(),
+            looked: Vec::new(),
+            said_on: 0,
+            given: Some(given),
+            given_seen: true,
             answering: u32::try_from(history.spend.model_calls.saturating_sub(1))
                 .unwrap_or(u32::MAX),
             calling: 0,
@@ -2043,7 +2076,8 @@ impl TurnRunner<'_> {
                     read_messages: Vec::new(),
                     state: Vec::new(),
                     evidence_authority: None,
-                    viewed: None,
+                    viewed: Vec::new(),
+                    spent: Vec::new(),
                     needs_sign_in: false,
                     taints: Vec::new(),
                 };
@@ -2351,12 +2385,9 @@ impl TurnRunner<'_> {
                 }
             }
             observations.extend(self.recall_for(handle, progress, instruction));
-            // No call carries more image bytes than a provider takes in one
-            // request: an image past the bound goes as its line, saying why.
-            withhold_past_the_call_bound(progress);
-            // Each image waiting to go is classed as its record says now,
-            // never lower than at its view.
-            self.reclass_images(progress);
+            // What was looked at, this turn and lately: held to its room, each
+            // classed as its record says now, and told of where its file changed.
+            self.settle_looks(handle, turn_id, progress);
             observations.extend(
                 self.result_fragments(&progress.results, crate::observation::Standing::CurrentTurn),
             );
@@ -2417,7 +2448,24 @@ impl TurnRunner<'_> {
             let situation =
                 self.build_situation(handle, turn_id, &task, &state, observations, instruction);
             let demand_id: ContextDemandId = self.writer.ids().next();
-            let demand = plan_demand(demand_id, &situation, self.estimator, self.clock.now());
+            let mut demand = plan_demand(demand_id, &situation, self.estimator, self.clock.now());
+            // What it was given or handed asks for a model that can make something of it, as a
+            // picture looked at does.
+            let written_down = self
+                .catalog
+                .files()
+                .is_some_and(crate::files::Files::writes_down);
+            let mut given_to_see = false;
+            if progress.given_seen {
+                for file in self.given(handle, progress) {
+                    if let Some(needed) = crate::given::needs(&file.media_type, written_down) {
+                        given_to_see = true;
+                        if !demand.modality_requirements.contains(&needed) {
+                            demand.modality_requirements.push(needed);
+                        }
+                    }
+                }
+            }
 
             progress.last_event = self
                 .commit(
@@ -2593,12 +2641,18 @@ impl TurnRunner<'_> {
                         }
                         continue 'attempt;
                     }
+                    // No model that sees or hears it can be had: it is looked at by the one
+                    // there is, which is told what it is.
+                    Err(_) if given_to_see => {
+                        progress.given_seen = false;
+                        continue 'attempt;
+                    }
                     // An image asks for a route that takes one, a hard filter
                     // never softened; when no such route can be had, the image
                     // is withheld, its result's line kept and saying why, and
                     // the call is planned and routed again without it, rather
                     // than the turn failing for content that was optional.
-                    Err(routing) if withhold_images(&mut progress.results, &routing) => {
+                    Err(routing) if crate::looks::withhold(&mut progress.results, &routing) => {
                         continue 'attempt;
                     }
                     // After a failure, a turn with nowhere left to go failed,
@@ -2725,9 +2779,25 @@ impl TurnRunner<'_> {
                 // Its window, narrowed to what it was seen to serve where a
                 // call showed it cut a prompt short.
                 let constraints = self.router.constraints_of(entry);
+                let view_route = self.view_route(route.selected_deployment_id);
+                // What the person gave with their message is looked at first, by the model
+                // that will answer, and what it saw compiled with all else.
+                if !self.given(handle, progress).is_empty() {
+                    let input = constraints
+                        .context_limit
+                        .saturating_sub(constraints.output_limit);
+                    progress.view_route = Some(crate::tools::ViewRoute {
+                        room: Some(input / crate::looks::SHARE),
+                        ..view_route
+                    });
+                    self.look_at_given(handle, turn_id, progress, budget)
+                        .await?;
+                    continue 'attempt;
+                }
                 let mut compiler = Compiler::new(&route_estimator)
                     .with_ids(self.writer.ids().as_ref())
-                    .with_policy(self.harness.context);
+                    .with_policy(self.harness.context)
+                    .reaching(view_route.on_host);
                 if self.baseline_compiler {
                     compiler = compiler.baseline();
                 }
@@ -2767,7 +2837,13 @@ impl TurnRunner<'_> {
 
             // What `artifact.view` is judged by, for the calls this answer
             // makes: its route as routing judged it, before the call.
-            progress.view_route = Some(self.view_route(route.selected_deployment_id));
+            let mut view_route = self.view_route(route.selected_deployment_id);
+            progress.looks_room = crate::looks::Room {
+                tokens: Some(compiled.manifest.input_budget / crate::looks::SHARE),
+                bytes: self.attached_bytes(route.selected_deployment_id),
+            };
+            view_route.room = progress.looks_room.tokens;
+            progress.view_route = Some(view_route);
             progress.last_event = self
                 .commit(
                     NewEvent::builder(
@@ -2845,7 +2921,9 @@ impl TurnRunner<'_> {
             // The bytes of each image the context carries, as read when it
             // was viewed: the adapter puts them beside the result that showed
             // them.
-            for content in image_contents(&compiled.context, &progress.results) {
+            let looks = progress.earlier_looks.iter().flatten();
+            for content in crate::looks::contents(&compiled.context, looks.chain(&progress.results))
+            {
                 request = request.with_attachment(content);
             }
             if let (Some(contract), Some(StructuredOutputMechanism::ProviderConstrained)) =
@@ -3108,13 +3186,7 @@ impl TurnRunner<'_> {
                     // call's prompt begins with.
                     progress.cached =
                         Some((route.selected_deployment_id, going_on::now_cached(&result)));
-                    // Once: the call an image went to is answered, so every
-                    // later one carries its result's line alone. One the call's
-                    // context left out, or withheld, is spent too: the model
-                    // views it again to see it.
-                    for result in &mut progress.results {
-                        result.image = None;
-                    }
+                    crate::looks::seen(&mut progress.results, view_route.takes_images);
                     attempting = None;
                     tried = Tried::default();
                     waited = waiting::Waited::default();
@@ -3461,8 +3533,14 @@ impl TurnRunner<'_> {
                 .await?;
 
             if interpreted.has_answer() {
-                progress.assistant_message = Some(interpreted.assistant_text.clone());
-                self.record_message(handle, turn_id, progress, &interpreted.assistant_text, None)?;
+                let said = self.record_message(
+                    handle,
+                    turn_id,
+                    progress,
+                    &interpreted.assistant_text,
+                    None,
+                )?;
+                progress.assistant_message = Some(said);
             }
 
             // The call that followed the tool-call limit was the turn's last:
@@ -3654,8 +3732,9 @@ impl TurnRunner<'_> {
         Ok(false)
     }
 
-    /// Record the model's `text` as its assistant message, and what cut it off
-    /// where anything did, so every client shows it so.
+    /// Record the model's `text` as its assistant message, what it says it took from a file
+    /// looked for there, and what cut it off where anything did, so every client shows it
+    /// so: the message as recorded.
     fn record_message(
         &self,
         handle: &SessionHandle,
@@ -3663,7 +3742,13 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         text: &str,
         cut_by: Option<CutBy>,
-    ) -> Result<(), StopReason> {
+    ) -> Result<String, StopReason> {
+        let read = |id| self.words_kept(id);
+        let (text, citations) = crate::citing::Cites {
+            looked: &progress.looked,
+            read: &read,
+        }
+        .settled(text);
         progress.last_event = self
             .commit(
                 NewEvent::builder(
@@ -3673,12 +3758,13 @@ impl TurnRunner<'_> {
                         oath_core::event::AssistantMessageCompleted {
                             content: externalize(
                                 self.artifacts,
-                                text,
+                                &text,
                                 oath_core::artifact::ArtifactKind::Report,
                             )
                             .map_err(StopReason::Host)?,
                             cut_off: cut_by.is_some(),
                             cut_by,
+                            citations,
                         },
                     ),
                 )
@@ -3691,7 +3777,21 @@ impl TurnRunner<'_> {
                 Vec::new(),
             )?
             .id;
-        Ok(())
+        Ok(text)
+    }
+
+    /// What `handle`'s session has recorded, all of its agents; nothing where it cannot be
+    /// read.
+    fn session_events(&self, handle: &SessionHandle) -> Vec<oath_core::event::EventEnvelope> {
+        self.events
+            .read_history(handle.session_id, None, None)
+            .unwrap_or_default()
+    }
+
+    /// The words of a file kept as the artifact `id`.
+    fn words_kept(&self, id: oath_core::ids::ArtifactId) -> Option<String> {
+        let bytes = self.artifacts.get(id).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// Record what the model wrote for its person as it worked, in the call
@@ -3966,7 +4066,7 @@ impl TurnRunner<'_> {
             at_turn_end: false,
         };
         let call = oath_inference::contract::ToolCall {
-            call_id: "host".to_owned(),
+            call_id: crate::tools::HOSTS.to_owned(),
             name: "agents.join".to_owned(),
             arguments: serde_json::to_string(&join)
                 .map_err(|e| StopReason::Failed(e.to_string()))?,
@@ -3988,6 +4088,91 @@ impl TurnRunner<'_> {
             CallOrigin::of_join(record.at_turn_end),
         )
         .await
+    }
+
+    /// The files this turn's agent was given, not looked at yet ([`Self::given_of`]).
+    fn given<'p>(
+        &self,
+        handle: &SessionHandle,
+        progress: &'p mut TurnProgress,
+    ) -> &'p [crate::given::ToLook] {
+        let task = &progress.task;
+        progress
+            .given
+            .get_or_insert_with(|| self.given_of(handle, task, &TurnHistory::default()))
+    }
+
+    /// The files the host looks at for this turn's agent, but for those it looked at in the
+    /// turn's `history`: for the root those its person gave with the message this turn
+    /// answers, and with the answers to what it asked; for a child those its `task` was
+    /// handed. Text is given with the words, or offered, itself.
+    fn given_of(
+        &self,
+        handle: &SessionHandle,
+        task: &Task,
+        history: &TurnHistory,
+    ) -> Vec<crate::given::ToLook> {
+        use crate::given::ToLook;
+        let mut files: Vec<ToLook> = if handle.agent_id == handle.root_agent_id {
+            let trigger = self.events.read_one(handle.trigger_event).ok().flatten();
+            let message = match trigger.map(|event| event.payload) {
+                Some(DomainEvent::UserMessageReceived(message)) => message.files,
+                _ => Vec::new(),
+            };
+            message
+                .into_iter()
+                .chain(history.answered_files.iter().cloned())
+                .map(ToLook::from)
+                .collect()
+        } else {
+            crate::given::handed(
+                self.writer.database(),
+                handle.session_id,
+                &task.context_spec,
+            )
+        };
+        files.retain(|file| {
+            !file.media_type.starts_with("text/") && !history.given_seen.contains(&file.at)
+        });
+        files
+    }
+
+    /// Look at each file this turn's agent was given, as it would look at one itself, and
+    /// record it as the host's own look.
+    async fn look_at_given(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
+    ) -> Result<(), StopReason> {
+        for file in progress.given.replace(Vec::new()).unwrap_or_default() {
+            let call = oath_inference::contract::ToolCall {
+                call_id: crate::tools::HOSTS.to_owned(),
+                name: "artifact.view".to_owned(),
+                arguments: file.arguments(),
+            };
+            let caused_by = progress.last_event;
+            let operation_id = self.request_recorded(
+                handle,
+                turn_id,
+                progress,
+                &call,
+                &call.arguments,
+                caused_by,
+            )?;
+            self.authorize_and_run(
+                handle,
+                turn_id,
+                progress,
+                budget,
+                operation_id,
+                &call,
+                &CallOrigin::HostLook,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// What records a call of this agent's, for its task, made in `turn_id`.
@@ -4318,7 +4503,10 @@ impl TurnRunner<'_> {
         // and refused where that route takes no image, or reaches its model off
         // this host's network for an image classed to stay on it.
         let mut prepared = prepared;
-        prepared.on_route(progress.view_route.unwrap_or_default());
+        prepared.on_route(crate::tools::ViewRoute {
+            may_spend_micros: budget.cost_left_micros(),
+            ..progress.view_route.unwrap_or_default()
+        });
         // A send to a remote agent counts against the turn's external-call
         // budget once it is authorized, before it starts; one past the limit is
         // refused, and the turn stops.
@@ -4399,6 +4587,11 @@ impl TurnRunner<'_> {
             }
             outcome
         };
+        // What the call paid other models is the turn's: a ceiling it passes is met before
+        // the turn's next model call, as one of its own is.
+        for usage in &outcome.spent {
+            let _ = budget.record_usage(usage);
+        }
         // A result that taints the task ends them too, before the agent or
         // its code reads it, and the agent is told which.
         if !outcome.taints.is_empty() {
@@ -4528,17 +4721,21 @@ impl TurnRunner<'_> {
         if self.catalog.offers_mining() {
             tools.push(crate::eval::mining::MiningSource::descriptor());
         }
-        // Offered where a deployment this host routes to takes an image, so
-        // a host with none never offers a tool that could only be refused;
-        // each call is judged by its own route.
-        if self.router.registry().deployments().iter().any(|entry| {
-            entry
-                .adapter
-                .constraints()
-                .supported_modalities
-                .contains(&oath_core::inference::Modality::Image)
-        }) {
-            tools.push(ToolCatalog::view_descriptor());
+        // Offered where a deployment this host routes to takes an image, or the host
+        // reads files of other kinds, whose words any model takes: so a host with
+        // neither never offers a tool that could only be refused; each call is judged by
+        // its own route.
+        let reads = self.catalog.files().is_some();
+        if reads
+            || self.router.registry().deployments().iter().any(|entry| {
+                entry
+                    .adapter
+                    .constraints()
+                    .supported_modalities
+                    .contains(&oath_core::inference::Modality::Image)
+            })
+        {
+            tools.push(ToolCatalog::view_descriptor(reads));
         }
         if self.catalog.offers_notes() {
             tools.push(ToolCatalog::note_descriptor());
@@ -5224,7 +5421,7 @@ impl TurnRunner<'_> {
     ) -> Result<Option<ToolOutcome>, StopReason> {
         let shown: Vec<oath_core::ids::AgentMessageId> = match origin {
             CallOrigin::Sdk { shown, .. } => shown.clone(),
-            CallOrigin::Model | CallOrigin::HostJoin => Vec::new(),
+            CallOrigin::Model | CallOrigin::HostJoin | CallOrigin::HostLook => Vec::new(),
         };
         let mut stop = origin.stop(self);
         let watching = stop.clone();
@@ -5574,6 +5771,11 @@ impl TurnRunner<'_> {
         by_the_model: bool,
     ) -> Result<(), StopReason> {
         self.journal_outcome(handle, turn_id, progress, outcome)?;
+        if call.name == "artifact.view" && outcome.status == OperationStatus::Completed {
+            progress
+                .looked
+                .extend(crate::files::looked_at(&outcome.observation));
+        }
         progress.results.push(crate::observation::Observation {
             tool: call.name.clone(),
             operation_id: outcome.operation_id,
@@ -5582,17 +5784,11 @@ impl TurnRunner<'_> {
             sources: outcome.sources.clone(),
             failed: outcome.status != OperationStatus::Completed,
             evidence: outcome.evidence_authority,
-            // An image an `artifact.view` read goes with its result into
-            // the next model call alone.
-            image: outcome
-                .viewed
-                .clone()
-                .filter(|_| outcome.status == OperationStatus::Completed)
-                .map(|viewed| crate::observation::PendingImage {
-                    viewed,
-                    sensitivity: None,
-                    withheld: None,
-                }),
+            shown: outcome.viewed.iter().map(|one| one.artifact_id).collect(),
+            image: (outcome.status == OperationStatus::Completed && !outcome.viewed.is_empty())
+                .then(|| crate::observation::PendingImage::new(outcome.viewed.clone())),
+            carried: false,
+            notes: Vec::new(),
             asked: by_the_model.then(|| crate::observation::Asked {
                 arguments: call.arguments.clone(),
                 response: progress.answering,
@@ -6014,23 +6210,63 @@ impl TurnRunner<'_> {
             })
     }
 
-    /// What routing could not find, naming each deployment by its configured
-    /// name and why it was excluded. Class each image waiting to go as its
-    /// artifact's record says now, never lower than a compilation before read
-    /// it: the view refused it by its record's class, and this reads it again
-    /// for each compilation. One whose record cannot be read stays unclassed,
-    /// which no compilation attaches, and is withheld, saying why.
-    fn reclass_images(&self, progress: &mut TurnProgress) {
+    /// Settle what the next compilation shows of the images looked at, this turn's
+    /// and the last of the turns before, those read once: held to the room they may
+    /// take; each classed as its artifact's record says now, never lower than a
+    /// compilation before read it; and each whose file has changed said to be, once.
+    fn settle_looks(&self, handle: &SessionHandle, turn_id: TurnId, progress: &mut TurnProgress) {
         use oath_store::artifact::ArtifactCatalog as _;
+        let cost = |attachment: &oath_core::context::Attachment| {
+            self.estimator.estimate_attachment(attachment)
+        };
+        let mut earlier = match progress.earlier_looks.take() {
+            Some(earlier) => earlier,
+            None => {
+                let (tokens, looked, earlier) =
+                    self.earlier_looks(handle, turn_id, progress.looks_room, &cost);
+                progress.looks_room.tokens = progress.looks_room.tokens.or(tokens);
+                // Before what this turn has looked at itself, where it waited since.
+                let since = progress
+                    .results
+                    .iter()
+                    .filter(|result| result.is_a_look())
+                    .filter_map(|result| crate::files::looked_at(&result.text));
+                progress.looked = looked.into_iter().chain(since).collect();
+                earlier
+            }
+        };
+        // A worker says where in what it looked at each thing stands, and an answer that
+        // says it on is checked against what the worker saw: before what this agent looked
+        // at itself, which a name both know means first.
+        let said_on = progress
+            .results
+            .iter()
+            .filter(|result| result.tool.starts_with("agents.") && result.text.contains("[["))
+            .count();
+        if said_on > progress.said_on {
+            progress.said_on = said_on;
+            let theirs = crate::citing::looked_at_by_any(&self.session_events(handle));
+            progress.looked.splice(0..0, theirs);
+        }
+        crate::looks::make_room(
+            &mut earlier,
+            &mut progress.results,
+            progress.looks_room,
+            cost,
+        );
+        crate::looks::tell_of_changes(&mut earlier, &mut progress.results, |path| {
+            self.catalog.current_hash(path)
+        });
         let catalog =
             oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(self.writer.database()));
-        reclass(&mut progress.results, |id| {
+        crate::looks::reclass(earlier.iter_mut().chain(&mut progress.results), |id| {
             catalog
                 .get(id)
                 .ok()
                 .flatten()
                 .map(|record| record.sensitivity)
         });
+        progress.earlier_looks = Some(earlier);
     }
 
     /// What the route of `turn_id`'s last model call is to an
@@ -6049,7 +6285,20 @@ impl TurnRunner<'_> {
         else {
             return Ok(crate::tools::ViewRoute::default());
         };
-        Ok(self.view_route(route.selected_deployment_id))
+        Ok(crate::tools::ViewRoute {
+            room: Some(manifest.input_budget / crate::looks::SHARE),
+            ..self.view_route(route.selected_deployment_id)
+        })
+    }
+
+    /// The most bytes a call to `deployment` may carry of what was looked at.
+    fn attached_bytes(&self, deployment: DeploymentId) -> u64 {
+        self.router
+            .registry()
+            .get(deployment)
+            .map_or(oath_core::image::MAX_CALL_IMAGE_BYTES, |entry| {
+                entry.adapter.attached_bytes()
+            })
     }
 
     /// What a route to `deployment` is to an `artifact.view`: whether its
@@ -6058,15 +6307,24 @@ impl TurnRunner<'_> {
     /// address, as routing judges it. Neither for a deployment the router does
     /// not hold.
     fn view_route(&self, deployment: DeploymentId) -> crate::tools::ViewRoute {
+        let on_host = self.router.keeps_on_host(deployment);
+        let Some(entry) = self.router.registry().get(deployment) else {
+            return crate::tools::ViewRoute {
+                on_host,
+                ..crate::tools::ViewRoute::default()
+            };
+        };
+        let adapter = &entry.adapter;
         crate::tools::ViewRoute {
-            takes_images: self.router.registry().get(deployment).is_some_and(|entry| {
-                entry
-                    .adapter
-                    .constraints()
-                    .supported_modalities
-                    .contains(&oath_core::inference::Modality::Image)
-            }),
-            on_host: self.router.keeps_on_host(deployment),
+            takes_images: adapter
+                .constraints()
+                .supported_modalities
+                .contains(&oath_core::inference::Modality::Image),
+            on_host,
+            files: adapter.files_taken(),
+            room: None,
+            page_tokens: crate::files::page_tokens(|page| adapter.estimate_attachment_tokens(page)),
+            may_spend_micros: None,
         }
     }
 
@@ -6619,149 +6877,6 @@ pub(crate) fn operation_ending(
 /// in the artifact.
 const MAX_REJECTION_DETAIL_BYTES: usize = 1024;
 
-/// Withhold the images waiting to go with their results, saying why, when
-/// a call that would carry one cannot be routed: true where one was
-/// waiting, so the call is planned again without it. Where one is classed to
-/// stay on the host and nothing local could be had, those alone go first, each
-/// saying so, so the call is planned again with any other image still in it;
-/// otherwise every one.
-fn withhold_images(
-    results: &mut [crate::observation::Observation],
-    routing: &oath_inference::RoutingError,
-) -> bool {
-    if not_local_excluded(routing) {
-        let mut withheld = false;
-        for result in results.iter_mut() {
-            if let Some(pending) = result.image.as_mut()
-                && pending.withheld.is_none()
-                && let Some(class) = pending
-                    .sensitivity
-                    .filter(|class| *class > oath_core::sensitivity::Sensitivity::Normal)
-            {
-                pending.withheld = Some(format!(
-                    "classed {}; shown only to a model this host reaches at a loopback or a \
-                     private address, and no route there that accepts IMAGE could be had for \
-                     the call ({routing})",
-                    class.name()
-                ));
-                withheld = true;
-            }
-        }
-        if withheld {
-            return true;
-        }
-    }
-    let mut withheld = false;
-    for result in results.iter_mut() {
-        if let Some(pending) = result.image.as_mut()
-            && pending.withheld.is_none()
-        {
-            pending.withheld = Some(format!(
-                "no route that accepts IMAGE could be had for the call ({routing})"
-            ));
-            withheld = true;
-        }
-    }
-    withheld
-}
-
-/// Class each image waiting to go in `results` as `class_of` reads its
-/// artifact's record now, never lower than an earlier read; one whose class
-/// cannot be read is withheld, saying why, and stays unclassed, which no
-/// compilation attaches.
-fn reclass(
-    results: &mut [crate::observation::Observation],
-    class_of: impl Fn(oath_core::ids::ArtifactId) -> Option<oath_core::sensitivity::Sensitivity>,
-) {
-    for result in results.iter_mut() {
-        let Some(pending) = result.image.as_mut() else {
-            continue;
-        };
-        if pending.withheld.is_some() {
-            continue;
-        }
-        match class_of(pending.viewed.artifact_id) {
-            Some(class) => {
-                pending.sensitivity =
-                    Some(pending.sensitivity.map_or(class, |was| was.inherit(class)));
-            }
-            None => {
-                pending.withheld = Some(
-                    "its artifact's record could not be read, so how it is classed is not known"
-                        .to_owned(),
-                );
-            }
-        }
-    }
-}
-
-/// Whether routing excluded a deployment for not keeping a sensitive
-/// image on this host's network.
-fn not_local_excluded(routing: &oath_inference::RoutingError) -> bool {
-    match routing {
-        oath_inference::RoutingError::NoCandidate { exclusions }
-        | oath_inference::RoutingError::PolicyBlocked { exclusions } => exclusions
-            .iter()
-            .any(|e| e.reason == oath_inference::routing::LOCAL_REQUIRED),
-        _ => false,
-    }
-}
-
-/// Withhold each image waiting to go with its result that would take the
-/// images of the next call past [`oath_core::image::MAX_CALL_IMAGE_BYTES`]
-/// together, saying why: the first viewed go, in the order they were, and the
-/// rest go as their lines, spent with the call as a withheld image is, so the
-/// model views one again to see it. Whether the compiler then selects an
-/// image's `FULL` rendering is its own judgment; one withheld here is never
-/// offered it.
-fn withhold_past_the_call_bound(progress: &mut TurnProgress) {
-    let bound = oath_core::image::MAX_CALL_IMAGE_BYTES;
-    let mut carried: u64 = 0;
-    for result in &mut progress.results {
-        let Some(pending) = result.image.as_mut() else {
-            continue;
-        };
-        if pending.withheld.is_some() {
-            continue;
-        }
-        let bytes = pending.viewed.bytes.len() as u64;
-        if carried.saturating_add(bytes) <= bound {
-            carried = carried.saturating_add(bytes);
-            continue;
-        }
-        pending.withheld = Some(format!(
-            "with it, the images of this call would hold more than {} MiB together, more than \
-             a provider takes in one request; view it again in a later answer to see it",
-            bound / (1024 * 1024)
-        ));
-    }
-}
-
-/// The bytes of each image `context` carries, from the results that viewed
-/// them. One with none is left for the adapter to refuse, never sent without
-/// its image.
-fn image_contents(
-    context: &oath_core::context::SemanticContext,
-    results: &[crate::observation::Observation],
-) -> Vec<oath_inference::contract::AttachmentContent> {
-    context
-        .messages
-        .iter()
-        .flat_map(|message| &message.attachments)
-        .filter_map(|attachment| {
-            results
-                .iter()
-                .filter_map(|result| result.image.as_ref())
-                .find(|pending| pending.viewed.artifact_id == attachment.artifact_id)
-                .map(|pending| oath_inference::contract::AttachmentContent {
-                    artifact_id: attachment.artifact_id,
-                    media_type: pending.viewed.facts.media_type.to_owned(),
-                    bytes: std::sync::Arc::clone(&pending.viewed.bytes),
-                })
-        })
-        .collect()
-}
-
 fn bounded(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
@@ -6822,6 +6937,8 @@ enum CallOrigin {
     /// which never returns early: its turn waits for it as for the model's
     /// join. The mark is the host's, on the call it makes.
     HostJoin,
+    /// The host's own look at a file the person gave with the message the turn answers.
+    HostLook,
     /// An execution's code, through an SDK method, or a skill's runner: its
     /// turn never waits for it, and `stop` ends what the call started, and
     /// withdraws a question it waits on, when the execution's time runs out,
@@ -6861,7 +6978,7 @@ impl CallOrigin {
 
     /// Whether the turn may hold the call for what it waits on.
     const fn can_wait(&self) -> bool {
-        matches!(self, Self::Model | Self::HostJoin)
+        matches!(self, Self::Model | Self::HostJoin | Self::HostLook)
     }
 
     /// How the call waits inside its execution, if it can.
@@ -6879,7 +6996,7 @@ impl CallOrigin {
     /// the execution's own for code's.
     fn stop(&self, runner: &TurnRunner<'_>) -> tokio::sync::watch::Receiver<bool> {
         match self {
-            Self::Model | Self::HostJoin => runner.cancellation.watch(),
+            Self::Model | Self::HostJoin | Self::HostLook => runner.cancellation.watch(),
             Self::Sdk { stop, .. } => stop.clone(),
         }
     }
@@ -7473,6 +7590,7 @@ impl InvocationCompletion {
                 cached_input_tokens: None,
                 cache_write_tokens: None,
                 lasting_cache_write_tokens: None,
+                sound_millis: None,
                 price_percent: None,
                 cost_micros: None,
                 provider_reported: false,
@@ -7528,6 +7646,7 @@ impl InvocationCompletion {
                 cached_input_tokens: None,
                 cache_write_tokens: None,
                 lasting_cache_write_tokens: None,
+                sound_millis: None,
                 price_percent: None,
                 cost_micros: None,
                 provider_reported: false,
@@ -7626,6 +7745,10 @@ pub(crate) struct AwaitedAnswer {
 /// What a turn did before it waited, rebuilt from its events.
 #[derive(Default)]
 pub(crate) struct TurnHistory {
+    /// The files its person gave with their answers to what it asked.
+    pub(crate) answered_files: Vec<oath_core::event::GivenFile>,
+    /// Those of what it was given that the host looked at for it.
+    pub(crate) given_seen: std::collections::BTreeSet<crate::given::At>,
     /// Each finished call's result, in order.
     pub(crate) observations: Vec<crate::observation::Observation>,
     /// What it had spent.
@@ -8000,7 +8123,8 @@ pub(crate) fn not_run(
         read_messages: Vec::new(),
         state: Vec::new(),
         evidence_authority: None,
-        viewed: None,
+        viewed: Vec::new(),
+        spent: Vec::new(),
         needs_sign_in: false,
         taints: Vec::new(),
     }

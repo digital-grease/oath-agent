@@ -702,6 +702,7 @@ impl Outside<'_> {
         let bindings = HostBindings {
             shared: None,
             tools,
+            reader: None,
             workspace_root: folder.to_path_buf(),
             layout,
             python_runtime: None,

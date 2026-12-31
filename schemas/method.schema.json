@@ -79,6 +79,11 @@
       "const": "session.undo"
     },
     {
+      "description": "Take a file the person gives with their next message: read as they read it, wherever\nit is, and told apart at once. Their act alone.",
+      "type": "string",
+      "const": "session.give_file"
+    },
+    {
       "description": "End a session `COMPLETED` and consolidate it.",
       "type": "string",
       "const": "session.close"

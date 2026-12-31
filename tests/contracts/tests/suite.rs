@@ -1649,6 +1649,7 @@ fn seeing(wire: Option<Wire>) -> oath_core::inference::ModelConstraints {
     declared.supported_modalities = vec![
         oath_core::inference::Modality::Text,
         oath_core::inference::Modality::Image,
+        oath_core::inference::Modality::Document,
     ];
     probe::probing_constraints(
         &declared,
@@ -1673,6 +1674,8 @@ fn with_image(media_type: &str, bytes: Option<&[u8]>) -> InferenceRequest {
             mime_type: media_type.to_owned(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
             pixels: None,
+            closely: false,
+            whole: None,
         });
     let mut request = request(vec![
         observation,
@@ -1700,6 +1703,7 @@ fn with_image(media_type: &str, bytes: Option<&[u8]>) -> InferenceRequest {
 async fn every_adapter_shows_a_tool_results_image_beside_it_and_is_verified_for_it() {
     let mut turns = capable_script_turns();
     turns.push(ScriptedResponse::text("red").into_turn());
+    turns.push(ScriptedResponse::text(probe::CHECK_PDF_WORD).into_turn());
     let scripted = ScriptedModel::new(turns).with_constraints(seeing(None));
     let report = probe::run(&scripted, false).await.unwrap();
     assert!(
@@ -1707,9 +1711,12 @@ async fn every_adapter_shows_a_tool_results_image_beside_it_and_is_verified_for_
         "{:?}",
         report.checks
     );
-    let shown = scripted.invocations().pop().unwrap();
-    assert_eq!(shown.attachments.len(), 1);
-    assert_eq!(&*shown.attachments[0].bytes, probe::CHECK_IMAGE);
+    let shown = scripted.invocations();
+    let [.., image, document] = shown.as_slice() else {
+        panic!("{shown:?}");
+    };
+    assert_eq!(&*image.attachments[0].bytes, probe::CHECK_IMAGE);
+    assert_eq!(&*document.attachments[0].bytes, probe::CHECK_PDF);
     let mut runs = vec![(None, report)];
     for wire in Wire::ALL {
         let server = Server::start(wire, Behaviour::Capable).await;
@@ -1727,22 +1734,38 @@ async fn every_adapter_shows_a_tool_results_image_beside_it_and_is_verified_for_
             "{wire:?}: {:#?}",
             report.checks
         );
-        let sent = server.requests().pop().unwrap().body;
+        // Each asked about in a call of its own, which alone carries it.
+        let sent = server.requests();
+        let [.., image, document] = sent.as_slice() else {
+            panic!("{wire:?}: {sent:?}");
+        };
         assert!(
-            oath_contracts::shown_beside_its_result(wire, &sent),
-            "{wire:?}: {sent}"
+            oath_contracts::shown_beside_its_result(wire, &image.body),
+            "{wire:?}: {}",
+            image.body
         );
-        // Only the call that asks about it carries an image.
+        assert!(
+            oath_contracts::shows_the_document(wire, &document.body),
+            "{wire:?}: {}",
+            document.body
+        );
         let carried = server
             .requests()
             .iter()
             .filter(|r| {
-                ["base64,", "\"base64\"", "\"mime_type\":\"image/png\""]
-                    .iter()
-                    .any(|mark| r.body.to_string().contains(mark))
+                [
+                    "base64,",
+                    "\"base64\"",
+                    "\"mime_type\":\"image/png\"",
+                    "\"mime_type\":\"application/pdf\"",
+                ]
+                .iter()
+                .any(|mark| r.body.to_string().contains(mark))
             })
             .count();
-        assert_eq!(carried, 1, "{wire:?}");
+        assert_eq!(carried, 2, "{wire:?}");
+        let found = finding(&report.findings, capability::DOCUMENT_TOOL_RESULTS);
+        assert_eq!(found.verified, Some(json!(true)), "{wire:?}");
         runs.push((Some(wire), report));
     }
     for (wire, report) in runs {
@@ -1914,9 +1937,14 @@ async fn a_server_that_answers_text_alone_is_found_without_image_tool_results() 
         let report = probe::run(adapted.as_ref(), false)
             .await
             .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
-        let found = finding(&report.findings, capability::IMAGE_TOOL_RESULTS);
-        assert_eq!(found.discovered, json!(false), "{wire:?}");
-        assert_eq!(found.verified, None, "{wire:?}");
+        for shown in [
+            capability::IMAGE_TOOL_RESULTS,
+            capability::DOCUMENT_TOOL_RESULTS,
+        ] {
+            let found = finding(&report.findings, shown);
+            assert_eq!(found.discovered, json!(false), "{wire:?}: {shown}");
+            assert_eq!(found.verified, None, "{wire:?}: {shown}");
+        }
     }
 }
 

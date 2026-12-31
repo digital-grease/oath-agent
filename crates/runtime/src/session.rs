@@ -276,6 +276,25 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         cancellation: Cancellation,
     ) -> RuntimeResult<TurnOutcome>;
 
+    /// Take a file `by` gives to the session, for their next message to name: only its
+    /// person gives one, since it is read as they read it. With no session yet it is looked
+    /// at, and held for nobody.
+    ///
+    /// # Errors
+    ///
+    /// Refused for anyone else, and for a file that cannot be read or shown, saying why.
+    async fn give_file(
+        &self,
+        by: PrincipalId,
+        session_id: Option<SessionId>,
+        giving: crate::given::Giving,
+    ) -> RuntimeResult<crate::given::Given> {
+        let _ = (by, session_id, giving);
+        Err(RuntimeError::Refused(
+            "this runtime takes no files".to_owned(),
+        ))
+    }
+
     /// As [`SessionRuntime::prompt`], sent by `sender`, the principal the
     /// host identified for the message, if it identified one, with what the
     /// person's editor attached to it. A message is read for "remember" only
@@ -686,6 +705,26 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         ))
     }
 
+    /// [`Self::answer_question`], with the files they gave with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::answer_question`], and for a file that may not be attached.
+    fn answer_question_giving(
+        &self,
+        by: PrincipalId,
+        question_id: oath_core::ids::PersonQuestionId,
+        answer: &str,
+        attachments: Vec<crate::editor::Attachment>,
+    ) -> RuntimeResult<AnsweredQuestion> {
+        if !attachments.is_empty() {
+            return Err(RuntimeError::Refused(
+                "this runtime takes no files".to_owned(),
+            ));
+        }
+        self.answer_question(by, question_id, answer)
+    }
+
     /// Hear of each background process's end, once it is recorded, if this
     /// runtime holds processes: a host resumes the session whose turn waits on
     /// one, as it does after an answered approval.
@@ -1075,6 +1114,13 @@ pub struct InProcessSessionRuntime {
     /// opened a session on.
     roots: Arc<crate::roots::WorkspaceRoots>,
     supervisor: Arc<ProcessSupervisor>,
+    /// What reads a file from outside, in a sandbox of its own, where the host names
+    /// the program that does.
+    files: Option<Arc<crate::files::Files>>,
+    /// What writes down what is said in a recording, where a deployment is named for it.
+    transcriber: Option<crate::hearing::Transcriber>,
+    /// The files given to each session, for its person's next message.
+    given: Arc<crate::given::Held>,
     /// Each session's Python kernel, when the host runs Python.
     python: Option<Arc<crate::kernels::PythonHost>>,
     /// Native memory's host side.
@@ -1190,15 +1236,19 @@ impl InProcessSessionRuntime {
                     question.id
                 )));
             }
-            if !attachments.is_empty() || invoked.is_some() {
+            if invoked.is_some() {
                 return Err(RuntimeError::Refused(format!(
-                    "the session's turn waits on its person to answer question {}, and an \
-                     answer is words alone; answer it, then attach what you want or invoke a \
-                     prompt in the next prompt",
+                    "the session's turn waits on its person to answer question {}, and an MCP \
+                     prompt is no answer; answer it, then invoke the prompt in the next one",
                     question.id
                 )));
             }
-            self.answer_question(identity.principal_id, question.id, instruction)?;
+            self.answer_question_giving(
+                identity.principal_id,
+                question.id,
+                instruction,
+                attachments,
+            )?;
             let task_status = || -> RuntimeResult<TaskStatus> {
                 Ok(task_repo::get_state(&self.db.reader()?, question.task_id)?
                     .map_or(TaskStatus::Running, |state| state.status))
@@ -1294,7 +1344,7 @@ impl InProcessSessionRuntime {
         let state = snapshot.state.ok_or(RuntimeError::TaskNotFound(task.id))?;
         // Checked and stored before the message is recorded, so a refused
         // one records nothing of it.
-        let attachments = self.attach(&identity, task.id, attachments)?;
+        let (attachments, files) = self.attach(&identity, task.id, attachments)?;
         // The MCP prompt the person invoked with it, got and its answer
         // stored before the message is recorded, so a refused one records
         // nothing of it.
@@ -1336,6 +1386,7 @@ impl InProcessSessionRuntime {
                 StreamRef::session(session_id),
                 self.clock.now(),
                 DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                    files: files.clone(),
                     // The person's invocation, their words, and the server's
                     // answer apart from them.
                     integration_prompt: invoked
@@ -1362,6 +1413,7 @@ impl InProcessSessionRuntime {
         )];
         message.extend(taints);
         let trigger = self.writer.commit_all(message)?.remove(0);
+        self.given.taken(session_id, &files);
         // The links its answer gave reach the task from its server, once the
         // message that brought them is recorded.
         if let Some((host, invoked)) = &invoked {
@@ -2042,6 +2094,7 @@ impl InProcessSessionRuntime {
             )),
         )
         .with_output_store(Arc::clone(&self.artifacts))
+        .with_files(self.files.clone())
         .with_history(
             Arc::new(oath_execution::capability::history::BrokeredHistory::new(
                 broker.clone(),
@@ -2191,7 +2244,8 @@ impl InProcessSessionRuntime {
             .with_profiles({
                 let roots = Arc::clone(&self.roots);
                 Arc::new(move |workspace_id| roots.profiles(workspace_id))
-            }),
+            })
+            .routing(Arc::clone(&self.router), self.transcriber.is_some()),
         )
     }
 
@@ -3834,6 +3888,27 @@ pub(crate) fn landlock_at_start(
     Landlock::new(probed, config.landlock_step.clone())
 }
 
+/// What reads a file from outside for a host, under the sandbox `supervisor` runs its
+/// commands in: nothing where the host names no program to read one with, or has no
+/// folder of its own to copy one into.
+fn reader_over(
+    supervisor: &ProcessSupervisor,
+    config: &RuntimeConfig,
+    transcriber: Option<crate::hearing::Transcriber>,
+) -> Option<Arc<crate::files::Files>> {
+    let (executable, room) = config.file_reader.clone()?;
+    let reader = oath_execution::sandbox::reader::FileReader::new(
+        Arc::clone(supervisor.backend()),
+        executable,
+        supervisor.landlock()?.clone(),
+        room,
+    );
+    Some(Arc::new(crate::files::Files::new(
+        Arc::new(reader),
+        transcriber,
+    )))
+}
+
 /// The host's process supervisor over `backend`: refusing a workspace
 /// binding that is or holds a reserved directory, quarantining the
 /// protected paths a process creates in the host's data directory, or, for
@@ -4079,13 +4154,29 @@ impl InProcessSessionRuntime {
                 ],
             );
             Arc::new(crate::curator::ModelCurator::new(
-                Arc::clone(&router),
-                Arc::new(estimator),
-                Arc::clone(&writer),
-                Arc::clone(&clock),
-                Arc::clone(&model_slots),
-                config.retry_timing,
+                crate::asking::HostModel {
+                    router: Arc::clone(&router),
+                    estimator: Arc::new(estimator),
+                    writer: Arc::clone(&writer),
+                    clock: Arc::clone(&clock),
+                    slots: Arc::clone(&model_slots),
+                    retry_timing: config.retry_timing,
+                },
+                Arc::new(SqliteEventStore::from_writer(&writer)),
             ))
+        });
+        let transcriber = loaded.transcribes.then(|| {
+            crate::hearing::Transcriber::new(crate::asking::HostModel {
+                router: Arc::clone(&router),
+                estimator: Arc::new(ConservativeEstimator::serving(
+                    &router,
+                    &[WorkloadClass::Transcription],
+                )),
+                writer: Arc::clone(&writer),
+                clock: Arc::clone(&clock),
+                slots: Arc::clone(&model_slots),
+                retry_timing: config.retry_timing,
+            })
         });
         let events = SqliteEventStore::from_writer(&writer);
         // Bubblewrap, found in a system directory. A host without it still
@@ -4171,6 +4262,9 @@ impl InProcessSessionRuntime {
             clock,
             router,
             roots,
+            files: reader_over(&supervisor, &config, transcriber.clone()),
+            transcriber,
+            given: Arc::default(),
             supervisor,
             python: None,
             memory,
@@ -4510,7 +4604,22 @@ impl InProcessSessionRuntime {
         // Built before any session ran, so no kernel or server is lost by
         // this.
         self.python = self.python_host().map(Arc::new);
+        self.files = reader_over(&self.supervisor, &self.config, self.transcriber.clone());
         self.launch_local_servers();
+        self
+    }
+
+    /// The same runtime, its files from outside read by `reader`: for a test that has no
+    /// installed binary to read them with.
+    #[must_use]
+    pub fn with_files_read_by(
+        mut self,
+        reader: Arc<dyn oath_execution::sandbox::reader::ReadsFiles>,
+    ) -> Self {
+        self.files = Some(Arc::new(crate::files::Files::new(
+            reader,
+            self.transcriber.clone(),
+        )));
         self
     }
 
@@ -4619,9 +4728,12 @@ impl InProcessSessionRuntime {
         identity: &SessionIdentity,
         task_id: TaskId,
         attachments: Vec<crate::editor::Attachment>,
-    ) -> RuntimeResult<Vec<oath_core::event::EditorAttachment>> {
+    ) -> RuntimeResult<(
+        Vec<oath_core::event::EditorAttachment>,
+        Vec<oath_core::event::GivenFile>,
+    )> {
         if attachments.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if attachments.len() > crate::editor::MAX_ATTACHMENTS {
             return Err(RuntimeError::Refused(format!(
@@ -4629,6 +4741,34 @@ impl InProcessSessionRuntime {
                 crate::editor::MAX_ATTACHMENTS,
                 attachments.len()
             )));
+        }
+        // What was given to the session before it, by its artifact.
+        let (given, attachments): (Vec<_>, Vec<_>) = attachments
+            .into_iter()
+            .partition(|attachment| attachment.uri.starts_with(crate::given::GIVEN));
+        let files = given
+            .iter()
+            .map(|given| {
+                given.uri[crate::given::GIVEN.len()..]
+                    .parse()
+                    .ok()
+                    .and_then(|artifact| self.given.of(identity.session_id, artifact))
+                    .ok_or_else(|| {
+                        RuntimeError::Refused(
+                            "a file given with this message is not held any more: give it again"
+                                .to_owned(),
+                        )
+                    })
+            })
+            .collect::<RuntimeResult<Vec<oath_core::event::GivenFile>>>()?;
+        // One named twice is given once.
+        let mut once = std::collections::BTreeSet::new();
+        let files: Vec<_> = files
+            .into_iter()
+            .filter(|file| once.insert(file.artifact_id))
+            .collect();
+        if attachments.is_empty() {
+            return Ok((Vec::new(), files));
         }
         let root = self.roots.get(identity.workspace_id)?;
         let refused =
@@ -4692,7 +4832,7 @@ impl InProcessSessionRuntime {
                 )));
             }
         }
-        attachments
+        let shown = attachments
             .into_iter()
             .map(|attachment| {
                 let media_type = attachment
@@ -4711,7 +4851,8 @@ impl InProcessSessionRuntime {
                     media_type,
                 })
             })
-            .collect()
+            .collect::<RuntimeResult<Vec<_>>>()?;
+        Ok((shown, files))
     }
 
     /// Store, revoke or keep the root's host grants so they match this host's
@@ -5236,6 +5377,46 @@ impl InProcessSessionRuntime {
 
 #[async_trait::async_trait]
 impl SessionRuntime for InProcessSessionRuntime {
+    async fn give_file(
+        &self,
+        by: PrincipalId,
+        session_id: Option<SessionId>,
+        giving: crate::given::Giving,
+    ) -> RuntimeResult<crate::given::Given> {
+        let Some(session_id) = session_id else {
+            return crate::given::look(self.files.as_deref(), None, giving)
+                .await
+                .map(|seen| match seen {
+                    Ok(seen) => seen.unheld(),
+                    Err(needs) => needs,
+                });
+        };
+        let identity = self.identity(session_id)?;
+        if identity.principal_id != by {
+            return Err(RuntimeError::Refused(
+                "a file is given by the session's person alone".to_owned(),
+            ));
+        }
+        let root = self.roots.get(identity.workspace_id)?;
+        let rules = self
+            .roots
+            .directories()
+            .classified(identity.workspace_id)
+            .secrets()
+            .rules();
+        let mut given = crate::given::take(
+            self.files.as_deref(),
+            self.artifacts.as_ref(),
+            Some((root.root.path(), &rules)),
+            giving,
+        )
+        .await?;
+        if let crate::given::Given::Held { file, digest, .. } = &mut given {
+            *file = self.given.hold(session_id, file.clone(), digest);
+        }
+        Ok(given)
+    }
+
     async fn create_session_in(
         &self,
         principal_id: Option<PrincipalId>,
@@ -5510,6 +5691,16 @@ impl SessionRuntime for InProcessSessionRuntime {
         answer: &str,
     ) -> RuntimeResult<AnsweredQuestion> {
         Self::answer_question(self, by, question_id, answer)
+    }
+
+    fn answer_question_giving(
+        &self,
+        by: PrincipalId,
+        question_id: oath_core::ids::PersonQuestionId,
+        answer: &str,
+        attachments: Vec<crate::editor::Attachment>,
+    ) -> RuntimeResult<AnsweredQuestion> {
+        Self::answer_question_giving(self, by, question_id, answer, attachments)
     }
 
     fn process_endings(
@@ -6466,6 +6657,8 @@ impl InProcessSessionRuntime {
         let mut running = std::collections::HashSet::new();
         // The artifact each `artifact.view` named.
         let mut viewing = std::collections::HashMap::new();
+        // The host's own looks at what the person gave: one its host died in is made again.
+        let mut given_looks = std::collections::HashMap::<_, crate::given::At>::new();
         let mut held = Vec::new();
         let mut held_joins = Vec::new();
         let mut held_waits = Vec::new();
@@ -6510,10 +6703,14 @@ impl InProcessSessionRuntime {
                 }
                 E::OperationCompleted(completed) => {
                     running.remove(&completed.operation_id);
+                    history
+                        .given_seen
+                        .extend(given_looks.remove(&completed.operation_id));
                 }
                 payload => {
                     if let Some((operation_id, _, _)) = payload.operation_ending() {
                         running.remove(&operation_id);
+                        history.given_seen.extend(given_looks.remove(&operation_id));
                     }
                 }
             }
@@ -6525,8 +6722,20 @@ impl InProcessSessionRuntime {
                     // ran is not.
                     let hosts_join = requested.tool_name == "agents.join"
                         && crate::messages::join_of(&requested.arguments).1;
+                    // Nor is its look at a file the agent was given, which alone says what
+                    // the file is called, and which its limit on calls does not count.
+                    let hosts_look = requested.tool_name == "artifact.view"
+                        && self
+                            .content_text(&requested.arguments)
+                            .ok()
+                            .and_then(|said| crate::given::ToLook::looked_at(&said))
+                            .inspect(|at| {
+                                given_looks.insert(requested.operation_id, at.clone());
+                            })
+                            .is_some();
                     if running.is_empty()
                         && !hosts_join
+                        && !hosts_look
                         && let Ok(arguments) = self.content_text(&requested.arguments)
                     {
                         asked_by.insert(
@@ -6540,15 +6749,13 @@ impl InProcessSessionRuntime {
                             },
                         );
                     }
-                    history.spend.tool_calls += 1;
+                    history.spend.tool_calls += u64::from(!hosts_look);
                     if requested.tool_name == "artifact.view"
-                        && let Some(artifact_id) = serde_json::from_str::<serde_json::Value>(
+                        && let Ok(asked) = serde_json::from_str::<crate::files::ViewRequest>(
                             &self.content_text(&requested.arguments)?,
                         )
-                        .ok()
-                        .and_then(|v| v["artifact_id"].as_str().and_then(|id| id.parse().ok()))
                     {
-                        viewing.insert(requested.operation_id, artifact_id);
+                        viewing.insert(requested.operation_id, asked);
                     }
                     let operation =
                         oath_store::repository::operation::get(&reader, requested.operation_id)?;
@@ -6701,26 +6908,18 @@ impl InProcessSessionRuntime {
                         .cloned()
                         .unwrap_or_default();
                     let text = self.content_text(&completed.observation)?;
-                    // An image viewed since the turn's last answered model
-                    // call goes with its result into the next, after the
-                    // wait as it would have before it.
-                    let image = viewing
-                        .get(&completed.operation_id)
-                        .and_then(|artifact_id| self.viewed_again(*artifact_id))
-                        .map(|viewed| crate::observation::PendingImage {
-                            viewed: Arc::new(viewed),
-                            sensitivity: None,
-                            withheld: None,
-                        });
                     history.observations.push(crate::observation::Observation {
                         tool: name,
                         operation_id: completed.operation_id,
                         text,
                         artifacts: event.artifact_refs.iter().map(|r| r.artifact_id).collect(),
+                        shown: shown_by(&event.artifact_refs),
                         sources: completed.sources.clone(),
                         failed: false,
                         evidence: completed.evidence_authority,
-                        image,
+                        image: None,
+                        carried: false,
+                        notes: Vec::new(),
                         asked: asked_by.get(&completed.operation_id).cloned(),
                     });
                 }
@@ -6735,10 +6934,13 @@ impl InProcessSessionRuntime {
                         operation_id,
                         text: error.to_owned(),
                         artifacts: event.artifact_refs.iter().map(|r| r.artifact_id).collect(),
+                        shown: Vec::new(),
                         sources: Vec::new(),
                         failed: true,
                         evidence: None,
                         image: None,
+                        carried: false,
+                        notes: Vec::new(),
                         asked: asked_by.get(&operation_id).cloned(),
                     });
                 }
@@ -6764,9 +6966,8 @@ impl InProcessSessionRuntime {
                     }
                 }
                 E::InferenceInvocationCompleted(completed) => {
-                    // Its images went with that call, and no later one.
                     for observation in &mut history.observations {
-                        observation.image = None;
+                        observation.carried = true;
                     }
                     // As the turn's budget charged it: the most it was
                     // admitted, where it may have been billed more than it
@@ -6785,6 +6986,23 @@ impl InProcessSessionRuntime {
                 _ => {}
             }
         }
+        // What other models its looks asked were paid is the turn's, as it was while it ran.
+        let looked: std::collections::HashSet<EventId> = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.payload, E::ToolCallRequested(requested)
+                    if requested.tool_name == "artifact.view")
+            })
+            .map(|event| event.id)
+            .collect();
+        for usage in crate::asking::charged_for(&all, &looked) {
+            history.spend.input_tokens += usage.sent_input_tokens();
+            history.spend.output_tokens += usage.output_tokens;
+            history.spend.cost_micros += usage.cost_micros.unwrap_or(0);
+        }
+        crate::looks::restore(&mut history.observations, &viewing, |id| {
+            crate::looks::again(&self.db, self.artifacts.as_ref(), id)
+        });
         // A child waiting for its parent's answer goes on once it is given,
         // or once its parent will not give it.
         let mut answer = None;
@@ -6867,8 +7085,24 @@ impl InProcessSessionRuntime {
                     oath_store::repository::person_question::get(&reader, question.question_id)?
                 && question.status == oath_core::session::PersonQuestionStatus::Answered
             {
+                let files = all
+                    .iter()
+                    .find_map(|event| match &event.payload {
+                        E::PersonQuestionAnswered(a) if a.question_id == question.id => {
+                            Some(a.files.as_slice())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                history.answered_files.extend_from_slice(files);
                 person_answers.push(crate::turn::PersonAnswer {
-                    text: crate::questions::answered(&question),
+                    text: format!(
+                        "{}{}",
+                        crate::questions::answered(&question),
+                        crate::questions::answered_with(files, &|artifact| {
+                            String::from_utf8(self.artifacts.get(artifact).ok()?).ok()
+                        })
+                    ),
                     call: question_asked_by.get(&question.id).map(|response| {
                         crate::observation::loop_call(
                             crate::observation::question_call_id(question.id),
@@ -7010,34 +7244,6 @@ impl InProcessSessionRuntime {
     }
 
     /// The text a content reference holds, inline or in the artifact store.
-    /// An image an `artifact.view` of a waiting turn read, read again for
-    /// the call it still goes to, and checked again as it was then: the
-    /// operation that viewed it was authorized and recorded, so this asks no
-    /// authority, and an image that can no longer be read is not sent, its
-    /// result's line kept.
-    fn viewed_again(
-        &self,
-        artifact_id: oath_core::ids::ArtifactId,
-    ) -> Option<oath_execution::capability::artifact::ViewedImage> {
-        use oath_store::artifact::ArtifactCatalog as _;
-        let record = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&self.db))
-            .get(artifact_id)
-            .ok()
-            .flatten()?;
-        let bytes = self.artifacts.get(artifact_id).ok()?;
-        match oath_core::image::inspect(&record.mime_type, &bytes) {
-            Ok(facts) => Some(oath_execution::capability::artifact::ViewedImage {
-                artifact_id,
-                facts,
-                bytes: Arc::from(bytes),
-            }),
-            Err(refusal) => {
-                tracing::warn!(%artifact_id, %refusal, "a viewed image is not sent after its wait");
-                None
-            }
-        }
-    }
-
     fn content_text(&self, content: &oath_core::event::ContentRef) -> RuntimeResult<String> {
         Ok(match content {
             oath_core::event::ContentRef::Inline { text, .. } => text.clone(),
@@ -7269,6 +7475,16 @@ impl InProcessSessionRuntime {
 
         Ok(session_id)
     }
+}
+
+/// Those of `refs`, a completed look's, it showed the model.
+pub(crate) fn shown_by(
+    refs: &[oath_core::artifact::ArtifactRef],
+) -> Vec<oath_core::ids::ArtifactId> {
+    refs.iter()
+        .filter(|one| one.role == oath_core::artifact::ArtifactRole::Output)
+        .map(|one| one.artifact_id)
+        .collect()
 }
 
 /// A session's durable identities, resolved from its records.

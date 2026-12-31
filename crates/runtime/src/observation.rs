@@ -15,10 +15,9 @@
 //! - **freshness**: a result sourced from files carries their hash, and one
 //!   whose file has changed since is kept at `POINTER` only, saying which file
 //!   changed, so the agent reads it again under its own authority;
-//! - **an image, once**: an `artifact.view`'s result carries its image into
-//!   the turn's next model call, its `FULL` rendering the result with the
-//!   image beside it and its `COMPACT` the result alone, which is what every
-//!   later call is given.
+//! - **an image**: an `artifact.view`'s result carries its image while there is
+//!   room for it (`crate::looks`), its `FULL` rendering the result with the
+//!   image beside it and its `COMPACT` the result alone.
 
 use oath_cognition::context::gist;
 use oath_cognition::context::{FragmentSource, Rendering};
@@ -39,6 +38,8 @@ pub struct Observation {
     pub text: String,
     /// The artifacts holding its full output.
     pub artifacts: Vec<ArtifactId>,
+    /// Those of them a look showed the model as images, in order.
+    pub shown: Vec<ArtifactId>,
     /// The files it was sourced from, with the hashes its read observed.
     pub sources: Vec<SourceFile>,
     /// Whether the operation failed.
@@ -47,9 +48,14 @@ pub struct Observation {
     /// tool's: a Python execution's whose calls returned a third party's
     /// words. A fragment carries the weaker of the two, never the stronger.
     pub evidence: Option<EvidenceAuthority>,
-    /// The image an `artifact.view` read, until the model call it goes to
-    /// has been answered: then it is dropped, and the result is its line alone.
+    /// The image an `artifact.view` showed, while there is room for it: after
+    /// that the result is its line alone.
     pub image: Option<PendingImage>,
+    /// Whether an answered model call has carried it: the provider may hold what
+    /// the prompt says up to it, and the model has read it.
+    pub carried: bool,
+    /// What the host says after it, learned since it was recorded.
+    pub notes: Vec<String>,
     /// The call that asked for it, in the turn that made it: what its
     /// fragment carries there, so the call and the result are sent as their
     /// provider's own pair. None for an earlier turn's, and for a call whose
@@ -231,12 +237,13 @@ fn cut_strings(value: &mut serde_json::Value) {
     }
 }
 
-/// An image waiting to go with its `artifact.view`'s result into the next
-/// model call.
+/// An image going with its `artifact.view`'s result into the turn's model
+/// calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingImage {
-    /// The image, read and checked.
-    pub viewed: std::sync::Arc<oath_execution::capability::artifact::ViewedImage>,
+    /// The images one look showed, read and checked: more than one where it was at
+    /// some of a document's pages, or a video's frames.
+    pub viewed: Vec<std::sync::Arc<oath_execution::capability::artifact::Viewed>>,
     /// How its artifact's record classes it, read before each compilation
     /// and never lowered: above `NORMAL`, it goes only to a model this host
     /// reaches at a loopback or a private address. None until read, and an
@@ -245,6 +252,57 @@ pub struct PendingImage {
     /// Why it is not sent after all, when it is not: no route that takes an
     /// image could be had for the call.
     pub withheld: Option<String>,
+    /// Whether it asks for a route that takes one, rather than going only where
+    /// the route does.
+    pub asks: bool,
+    /// Whether the file it was read from is known to have changed since, and the
+    /// model was told so.
+    pub outdated: bool,
+}
+
+impl PendingImage {
+    /// `viewed`, looked at just now: its class not read yet.
+    #[must_use]
+    pub const fn new(
+        viewed: Vec<std::sync::Arc<oath_execution::capability::artifact::Viewed>>,
+    ) -> Self {
+        Self {
+            viewed,
+            sensitivity: None,
+            withheld: None,
+            asks: true,
+            outdated: false,
+        }
+    }
+
+    /// Each as a message carries it, classed `sensitivity`.
+    pub fn attachments(
+        &self,
+        sensitivity: oath_core::sensitivity::Sensitivity,
+    ) -> impl Iterator<Item = oath_core::context::Attachment> {
+        self.viewed.iter().map(move |viewed| {
+            use oath_core::inference::Modality;
+            use oath_execution::capability::artifact::Sight;
+            let (modality, pixels, whole) = match &viewed.what {
+                Sight::Image(facts) => (Modality::Image, Some((*facts).into()), None),
+                Sight::File(whole) => (
+                    oath_core::look::Whole::modality_of(&whole.essence)
+                        .unwrap_or(Modality::Document),
+                    None,
+                    Some(whole.clone()),
+                ),
+            };
+            oath_core::context::Attachment {
+                artifact_id: viewed.artifact_id,
+                modality,
+                mime_type: viewed.essence().to_owned(),
+                sensitivity,
+                pixels,
+                closely: viewed.closely,
+                whole,
+            }
+        })
+    }
 }
 
 /// Where a result stands relative to the compilation it is shown in.
@@ -383,8 +441,19 @@ impl Observation {
     /// that call.
     #[must_use]
     pub fn fragment(&self, standing: Standing, stale: Option<&SourceFile>) -> FragmentSource {
-        let fragment = self.unanswered(standing, stale);
+        let mut fragment = self.unanswered(standing, stale);
+        for note in &self.notes {
+            for rendering in &mut fragment.renderings {
+                rendering.text = format!("{}\n{note}", rendering.text.trim_end());
+            }
+        }
         self.answered(standing, fragment)
+    }
+
+    /// Whether it is an `artifact.view`'s that showed an image.
+    #[must_use]
+    pub fn is_a_look(&self) -> bool {
+        self.tool == "artifact.view" && !self.failed
     }
 
     /// A result the same as the one `earlier` returned before it in the
@@ -439,16 +508,20 @@ impl Observation {
             Standing::CurrentTurn => ContextPriority::WorkingSet,
             Standing::EarlierTurn => ContextPriority::RecentTail,
         };
-        if let (Standing::CurrentTurn, Some(pending)) = (standing, &self.image) {
+        if let Some(pending) = &self.image {
             return self.with_image(priority, pending);
         }
         let mut fragment = if let Some(changed) = stale {
+            let again = if self.is_a_look() {
+                "look at it again with artifact.view"
+            } else {
+                "read it again with inspect.file"
+            };
             self.base(
                 priority,
                 Fidelity::Pointer,
                 format!(
-                    "{} read {}, which has changed since; read it again with inspect.file if it \
-                     still matters",
+                    "{} read {}, which has changed since; {again} if it still matters",
                     self.subject(),
                     changed.path
                 ),
@@ -459,6 +532,15 @@ impl Observation {
             ))
         } else if standing == Standing::EarlierTurn && self.tool.starts_with("memory.") {
             self.base(priority, Fidelity::Full, self.by_identity())
+        } else if self.is_a_look() && !self.shown.is_empty() {
+            let gone = Self {
+                text: format!(
+                    "{}\n(what it showed is not shown any more; look again to see it)",
+                    self.text.trim_end()
+                ),
+                ..self.clone()
+            };
+            gone.renderings(priority)
         } else {
             self.renderings(priority)
         };
@@ -483,6 +565,13 @@ impl Observation {
             ),
         };
         let mut fragment = self.base(priority, Fidelity::Compact, without);
+        // A document's words may stand in it too: the first line says what it was.
+        if let Some((first, _)) = line.split_once('\n') {
+            fragment = fragment.with_rendering(
+                Fidelity::Gist,
+                format!("{first}\n(what it showed and said is let go; look again to see it)"),
+            );
+        }
         if let Some(why) = &pending.withheld {
             return fragment.with_note(format!("its image withheld: {why}"));
         }
@@ -491,25 +580,37 @@ impl Observation {
         let Some(sensitivity) = pending.sensitivity else {
             return fragment.with_note("its image withheld: its class is not known");
         };
-        let facts = pending.viewed.facts;
-        let attachment = oath_core::context::Attachment {
-            artifact_id: pending.viewed.artifact_id,
-            modality: oath_core::inference::Modality::Image,
-            mime_type: facts.media_type.to_owned(),
-            // What the demand and the transport hold it.
-            sensitivity,
-            pixels: Some(facts.into()),
-        };
-        fragment = fragment.with_full_rendering(
-            Rendering::new(
-                Fidelity::Full,
-                format!(
-                    "{line}\nthe image of operation {} (artifact.view) follows this result",
-                    self.operation_id
-                ),
+        // What the demand and the transport hold it.
+        let attachments = pending.attachments(sensitivity);
+        if !pending.asks {
+            fragment = fragment.asking_nothing();
+        }
+        let files = pending.viewed.iter().any(|viewed| {
+            matches!(
+                viewed.what,
+                oath_execution::capability::artifact::Sight::File(_)
             )
-            .with_attachment(attachment),
+        });
+        let follows = match (pending.viewed.len(), files) {
+            (1, true) => "the file of".to_owned(),
+            (1, false) => "the image of".to_owned(),
+            (count, true) => format!("the {count} files, in order, of"),
+            (count, false) => format!("the {count} images, in order, of"),
+        };
+        let shown = Rendering::new(
+            Fidelity::Full,
+            format!(
+                "{line}\n{follows} operation {} (artifact.view) {} this result",
+                self.operation_id,
+                if pending.viewed.len() == 1 {
+                    "follows"
+                } else {
+                    "follow"
+                }
+            ),
         );
+        fragment =
+            fragment.with_full_rendering(attachments.fold(shown, Rendering::with_attachment));
         fragment
     }
 
@@ -694,10 +795,13 @@ mod tests {
             operation_id: OperationId::generate(),
             text: text.to_owned(),
             artifacts: Vec::new(),
+            shown: Vec::new(),
             sources: Vec::new(),
             failed: false,
             evidence: None,
             image: None,
+            carried: false,
+            notes: Vec::new(),
             asked: None,
         }
     }
@@ -1026,27 +1130,30 @@ mod tests {
             "artifact a: image/png, 1x1 pixels, 70 bytes, viewed.",
         );
         result.image = Some(PendingImage {
-            viewed: std::sync::Arc::new(oath_execution::capability::artifact::ViewedImage {
-                artifact_id: ArtifactId::generate(),
-                facts: oath_core::image::ImageFacts {
-                    media_type: "image/png",
-                    width: 1,
-                    height: 1,
-                },
-                bytes: std::sync::Arc::from(&b"\x89PNG"[..]),
-            }),
+            viewed: vec![std::sync::Arc::new(
+                oath_execution::capability::artifact::Viewed::image(
+                    ArtifactId::generate(),
+                    oath_core::image::ImageFacts {
+                        media_type: "image/png",
+                        width: 1,
+                        height: 1,
+                    },
+                    &b"\x89PNG"[..],
+                ),
+            )],
             sensitivity: Some(oath_core::sensitivity::Sensitivity::Normal),
             withheld: withheld.map(str::to_owned),
+            asks: true,
+            outdated: false,
         });
         result
     }
 
-    // A view's result carries its image only in the turn that viewed it, at
-    // `FULL`, the line before it naming the call; at `COMPACT` it is the line
-    // alone, saying the image was not sent; and an earlier turn's, or a
-    // withheld one, is the line alone.
+    // A view's result carries its image at `FULL`, the line before it naming the
+    // call; at `COMPACT` it is the line alone, saying the image was not sent; and
+    // one whose image is withheld, or let go, is the line alone, saying so.
     #[test]
-    fn a_views_image_goes_with_its_result_at_full_only_while_it_waits() {
+    fn a_views_image_goes_with_its_result_at_full_only_while_it_is_held() {
         let result = viewed(None);
         let fragment = result.fragment(Standing::CurrentTurn, None);
         assert_eq!(
@@ -1063,8 +1170,14 @@ mod tests {
         assert!(fragment.renderings[0].attachments.is_empty());
         assert!(fragment.renderings[0].text.contains("was not sent"));
 
-        let earlier = result.fragment(Standing::EarlierTurn, None);
-        assert!(earlier.renderings.iter().all(|r| r.attachments.is_empty()));
+        let mut gone = result;
+        gone.shown = vec![ArtifactId::generate()];
+        gone.image = None;
+        for standing in [Standing::CurrentTurn, Standing::EarlierTurn] {
+            let line = gone.fragment(standing, None);
+            assert!(line.renderings.iter().all(|r| r.attachments.is_empty()));
+            assert!(line.renderings[0].text.contains("not shown any more"));
+        }
 
         let withheld = viewed(Some("no route that accepts IMAGE could be had"));
         let fragment = withheld.fragment(Standing::CurrentTurn, None);

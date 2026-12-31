@@ -1050,6 +1050,8 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
         Wire::Messages => {
             if image_in(body, "image") {
                 Some("image")
+            } else if image_in(body, "document") {
+                Some("document")
             } else if has("tools") {
                 Some("tools")
             } else if body.pointer("/output_config/format").is_some() {
@@ -1063,6 +1065,8 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
         Wire::Responses => {
             if image_in(body, "input_image") {
                 Some("input_image")
+            } else if image_in(body, "input_file") {
+                Some("input_file")
             } else if has("tools") {
                 Some("tools")
             } else if body.pointer("/text/format").is_some() {
@@ -1076,6 +1080,8 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
         Wire::Interactions => {
             if image_in(body, "image") {
                 Some("image")
+            } else if image_in(body, "document") {
+                Some("document")
             } else if has("tools") {
                 Some("tools")
             } else if has("response_format") {
@@ -1087,6 +1093,7 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
             }
         }
         Wire::ChatCompletions if image_in(body, "image_url") => Some("image_url"),
+        Wire::ChatCompletions if image_in(body, "file") => Some("file"),
         Wire::ChatCompletions => ["tools", "response_format", "reasoning_effort"]
             .into_iter()
             .find(|key| has(key)),
@@ -1231,6 +1238,12 @@ fn answer(wire: Wire, body: &Value) -> Value {
         } else {
             "I was shown no image".to_owned()
         })
+    } else if text.contains("Which word does the document") {
+        Reply::Text(if shows_the_document(wire, body) {
+            oath_inference::probe::CHECK_PDF_WORD.to_owned()
+        } else {
+            "I was shown no document".to_owned()
+        })
     } else {
         Reply::Text("READY".to_owned())
     };
@@ -1300,6 +1313,40 @@ fn without_reasoning(mut reply: Value, counted: Option<u64>) -> Value {
         reply["usage"]["output_tokens_details"]["reasoning_tokens"] = json!(counted);
     }
     reply
+}
+
+/// Whether `body`, a request in `wire`'s format, carries the suite's document in the form
+/// that wire documents.
+#[must_use]
+pub fn shows_the_document(wire: Wire, body: &Value) -> bool {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(oath_inference::probe::CHECK_PDF);
+    let url = format!("data:application/pdf;base64,{data}");
+    let document = match wire.format() {
+        Wire::Messages => json!({ "type": "document", "title": "word.pdf", "source": {
+            "type": "base64", "media_type": "application/pdf", "data": data } }),
+        Wire::Responses | Wire::ResponsesPlan => json!({
+            "type": "input_file", "filename": "word.pdf", "file_data": url, "detail": "auto" }),
+        Wire::Interactions => json!({
+            "type": "document", "mime_type": "application/pdf", "data": data }),
+        Wire::ChatCompletions => json!({
+            "type": "file", "file": { "filename": "word.pdf", "file_data": url } }),
+    };
+    // What marks it for a cache is beside what it is.
+    fn holds(value: &Value, document: &Value) -> bool {
+        match value {
+            Value::Array(all) => all.iter().any(|one| holds(one, document)),
+            Value::Object(all) => {
+                document.as_object().is_some_and(|document| {
+                    document
+                        .iter()
+                        .all(|(key, said)| all.get(key) == Some(said))
+                }) || all.values().any(|one| holds(one, document))
+            }
+            _ => false,
+        }
+    }
+    holds(body, &document)
 }
 
 /// Whether `body`, a request in `wire`'s format, carries the suite's image

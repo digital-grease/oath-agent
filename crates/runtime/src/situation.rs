@@ -262,7 +262,11 @@ pub fn recent_from(
             DomainEvent::PersonQuestionAnswered(answered) if envelope.turn_id != current => {
                 TranscriptEntry {
                     speaker: "user",
-                    text: crate::questions::as_answered(answered.question_id, &answered.answer),
+                    text: format!(
+                        "{}{}",
+                        crate::questions::as_answered(answered.question_id, &answered.answer),
+                        given_note(&answered.files)
+                    ),
                 }
             }
             _ => continue,
@@ -303,10 +307,13 @@ pub fn recent_from(
                     operation_id: completed.operation_id,
                     text: render_content(&completed.observation),
                     artifacts: artifacts(),
+                    shown: crate::session::shown_by(&envelope.artifact_refs),
                     sources: completed.sources.clone(),
                     failed: false,
                     evidence: completed.evidence_authority,
                     image: None,
+                    carried: true,
+                    notes: Vec::new(),
                     asked: None,
                 });
             }
@@ -323,10 +330,13 @@ pub fn recent_from(
                     operation_id,
                     text: error.to_owned(),
                     artifacts: artifacts(),
+                    shown: Vec::new(),
                     sources: Vec::new(),
                     failed: true,
                     evidence: None,
                     image: None,
+                    carried: true,
+                    notes: Vec::new(),
                     asked: None,
                 });
             }
@@ -337,6 +347,22 @@ pub fn recent_from(
         results,
         tail_start: from,
     }
+}
+
+/// What names the files a person gave in what a later turn is shown of it.
+fn given_note(files: &[oath_core::event::GivenFile]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = files
+        .iter()
+        .map(|file| format!("{} ({})", file.name, file.artifact_id))
+        .collect();
+    format!(
+        "\n[the person gave with it: {}; look at one again with artifact.view, or read text \
+         with artifact.read]",
+        named.join(", ")
+    )
 }
 
 /// A person's message as the transcript shows it: its words, and the files
@@ -355,6 +381,7 @@ fn render_message(message: &oath_core::event::UserMessageReceived) -> String {
             named.join(", ")
         ));
     }
+    text.push_str(&given_note(&message.files));
     // An MCP prompt the person invoked with it: the server's answer is
     // compiled whole only for the turn it started, and later turns are
     // shown it as the server's words.
@@ -1012,6 +1039,7 @@ mod tests {
         // is not shown them again.
         let artifact_id = ArtifactId::generate();
         let message = oath_core::event::UserMessageReceived {
+            files: Vec::new(),
             integration_prompt: None,
             integration_prompt_answer: None,
             content: ContentRef::inline("what does this do?").unwrap(),
@@ -1027,6 +1055,7 @@ mod tests {
         assert!(text.contains(&artifact_id.to_string()), "{text}");
 
         let plain = oath_core::event::UserMessageReceived {
+            files: Vec::new(),
             attachments: Vec::new(),
             ..message
         };

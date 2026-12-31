@@ -1011,7 +1011,7 @@ fn decide(
         Err("a deployment with no key is not asked for its listing".to_owned())
     };
     let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
-    let candidates = candidates(kind, &listed, now);
+    let candidates = candidates(kind, &listed, now, flow.adding());
     let model = match model {
         Some(model) => model.to_owned(),
         None => {
@@ -1037,6 +1037,12 @@ fn decide(
         .ok()
         .and_then(|l| l.iter().find(|m| m.id == model));
     let mut draft = discovery::draft(kind.provider(), &model, found, now);
+    if draft.only_hears() && !flow.adding() {
+        return Err(CliError::Usage(format!(
+            "{model} writes down what is said in a recording, and answers nothing else: set up \
+             the model you will talk to, then add it with `oath model add`"
+        )));
+    }
     for note in draft.notes() {
         println!("  {note}");
     }
@@ -1501,13 +1507,22 @@ fn candidates(
     kind: Kind,
     listed: &Result<Vec<Listed>, String>,
     now: oath_core::time::Timestamp,
+    adding: bool,
 ) -> Vec<(String, String)> {
     let listed: &[Listed] = listed.as_deref().unwrap_or(&[]);
     let known = first_run::known_models::of(kind.provider());
+    // One that only writes down what is said is no model to begin with, and no plan
+    // serves one.
+    let offered = |id: &str| {
+        adding && kind != Kind::Chatgpt
+            || !known
+                .iter()
+                .any(|known| known.model == id && known.only_hears())
+    };
     let knows = |id: &str| known.iter().any(|k| k.model == id);
     let mut out: Vec<(String, String)> = Vec::new();
     let mut push = |id: &str, note: String| {
-        if !out.iter().any(|(seen, _)| seen == id) {
+        if offered(id) && !out.iter().any(|(seen, _)| seen == id) {
             out.push((id.to_owned(), note));
         }
     };
@@ -1540,6 +1555,9 @@ fn limits_note(
     now: oath_core::time::Timestamp,
 ) -> String {
     let draft = discovery::draft(kind.provider(), id, found, now);
+    if draft.only_hears() {
+        return "  (writes down what is said in a recording, and nothing else)".to_owned();
+    }
     let from_catalog = |key: &str, n: Option<u64>| n.is_some() && !draft.reported.contains(&key);
     let catalog = from_catalog("context_limit", draft.context_limit)
         || from_catalog("output_limit", draft.output_limit);
@@ -2007,6 +2025,12 @@ fn draft_deployment(plan: &Plan, file: &mut File) {
     if plan.local_network {
         deployment["local_network"] = toml_edit::value(true);
     }
+    // One that takes sound alone writes down what is said, and serves nothing else.
+    if draft.only_hears() {
+        let mut named = toml_edit::Array::new();
+        named.push("TRANSCRIPTION");
+        deployment["workloads"] = toml_edit::value(named);
+    }
     // What a person set of a deployment outlives its setup run again, but a
     // price or an ability said of another provider's, another model's or
     // another address's does not carry to this one: a plan has no price, and a
@@ -2236,6 +2260,13 @@ fn verify(cli: &crate::Cli, plan: &Plan) -> Result<(), CliError> {
             answer.detail.trim_start_matches("answered ")
         );
     }
+    if plan.draft.only_hears() {
+        println!(
+            "Set up. {} writes down what is said in a recording, for a model that hears none.",
+            plan.deployment
+        );
+        return Ok(());
+    }
     println!(
         "Set up. Run `oath` in a folder to start a session there, routed to {}.",
         plan.deployment
@@ -2354,10 +2385,14 @@ mod tests {
     fn every_model_offered_says_the_limits_it_would_be_written_with() {
         let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
         let known = first_run::known_models::of(Kind::Openai.provider());
-        let offered = candidates(Kind::Openai, &Err("not asked".to_owned()), now);
+        let offered = candidates(Kind::Openai, &Err("not asked".to_owned()), now, true);
         assert_eq!(offered.len(), known.len(), "{offered:?}");
         for (model, (id, note)) in known.iter().zip(&offered) {
             assert_eq!(&model.model, id);
+            if model.only_hears() {
+                assert!(note.contains("writes down what is said"), "{note}");
+                continue;
+            }
             assert!(
                 note.contains(&format!("window {} tokens", grouped(model.context_limit))),
                 "{note}"
@@ -2372,6 +2407,10 @@ mod tests {
             );
             assert!(!note.contains("served"), "{note}");
         }
+        // One that writes down what is said is no model to begin with.
+        let first = candidates(Kind::Openai, &Err("not asked".to_owned()), now, false);
+        assert_eq!(first.len(), known.len() - 1);
+        assert!(first.iter().all(|(id, _)| id != "gpt-transcribe"));
         let served = |id: &str, context_limit, output_limit| Listed {
             id: id.to_owned(),
             display_name: None,
@@ -2382,7 +2421,7 @@ mod tests {
             served("unlisted-reported", Some(131_072), None),
             served("unlisted-silent", None, None),
         ]);
-        let offered = candidates(Kind::Compatible, &listed, now);
+        let offered = candidates(Kind::Compatible, &listed, now, false);
         let note = |id: &str| {
             offered
                 .iter()

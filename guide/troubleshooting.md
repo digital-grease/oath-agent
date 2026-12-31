@@ -44,8 +44,10 @@ every folder's path a short digest, the home `~`, and no credential.
 | `cgroup_unavailable` | no delegated cgroup with the memory, pids and cpu controllers: nothing runs | run oath where a systemd user manager answers on the session bus (`loginctl enable-linger $USER` over SSH), or install the user service: `oath daemon install-service --enable` |
 | `prlimit_missing` | nothing runs, since prlimit applies each sandbox's limits | install util-linux |
 | `uv_missing` | Python, kernels and skills that run code | install uv in `/usr/local/bin` or another system directory |
+| `file_program_missing` | nothing: what an agent is not shown of a file it looks at, how an Office file's pages look or what is seen in a video | install what you want of `libreoffice`, `ffmpeg`, `tesseract` and `libheif` |
 | `keyring_unreachable` | nothing: keys are kept in protected files instead | start a Secret Service in your session, with `DBUS_SESSION_BUS_ADDRESS` set, or keep the files |
 | `credential_source_missing` | a deployment with no key: the file its identity token is read from, or the program that prints it, is not there | put it there, or name where it is in `credentials.toml`; then `oath model probe <deployment>` |
+| `model_takes_more` | nothing: your model reads documents, sound or video that its entry in `models.toml` does not say it does, so it is shown them as pictures and words | add what the finding names to its `modalities`, then `oath model probe <deployment>` |
 | `socket_path_too_long` | no daemon can start | set a shorter `XDG_RUNTIME_DIR`, or name a socket with `--socket` |
 | `deployment_unreachable` | a deployment whose provider did not list its model, with `--deployments` | `oath model probe <deployment>`; `oath model discover <deployment>` |
 | `program_agent_unready` | giving an agent program a task: it is not installed where its file says, lacks something of the system, or nobody is signed in to it | what the finding names: install it, `oath agents sign-in <name>`, or its file |

@@ -223,6 +223,7 @@ async def delegate(
     constraints=None,
     files=None,
     artifacts=None,
+    unseen=None,
     capabilities=None,
     budget=None,
     result_schema=None,
@@ -240,6 +241,9 @@ async def delegate(
     declarative skills and `tools` the MCP tools and executable skill
     exports (by local name) the child is handed: it has no catalog, uses
     those alone, and an explorer or a verifier is handed read tools alone.
+    A picture, a document or a recording among `files` and `artifacts` is
+    looked at for it; `unseen=True` hands one no model it could run on sees
+    or hears, for work on the file that needs neither.
 
     Needs `agents.spawn`; never asks the person. Returns an `AgentHandle` at
     once; the child runs when this agent waits for it. Raises
@@ -257,6 +261,7 @@ async def delegate(
             "constraints": idents(constraints),
             "files": files,
             "artifacts": idents(artifacts),
+            "unseen": unseen,
             "capabilities": capabilities,
             "budget": budget,
             "result_schema": result_schema,

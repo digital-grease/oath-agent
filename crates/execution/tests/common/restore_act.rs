@@ -81,6 +81,7 @@ pub(crate) fn said(lab: &Lab, what: &str) -> NewEvent {
         StreamRef::session(lab.world.session_id),
         lab.world.now(),
         DomainEvent::UserMessageReceived(UserMessageReceived {
+            files: Vec::new(),
             integration_prompt: None,
             integration_prompt_answer: None,
             content: ContentRef::inline(what).unwrap(),

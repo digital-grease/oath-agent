@@ -60,8 +60,9 @@ pub(crate) const FRESH_KEEPS: &[&str] = &[
 ];
 
 /// The client's keys Fresh keeps, each reported rather than rebound: Alt-F, a
-/// word forward, which Ctrl-Right also is.
-const CLASHES: &[&str] = &["Alt-F"];
+/// word forward, which Ctrl-Right also is; and Ctrl-V, the clipboard's picture,
+/// which Ctrl-X Ctrl-V also attaches.
+const CLASHES: &[&str] = &["Alt-F", "Ctrl-V"];
 
 /// A key as Fresh writes it, as the client's table writes it.
 fn as_the_client_writes(key: &str) -> String {

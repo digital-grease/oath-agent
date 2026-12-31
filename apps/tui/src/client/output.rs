@@ -98,6 +98,23 @@ impl Renderer for ClientRenderer {
         }
     }
 
+    fn asks(&mut self, label: &str, hidden: bool) {
+        self.line(&format!("({label})"));
+        let _ = self.shown.send(Shown::Asks { hidden });
+    }
+
+    fn asked_no_more(&mut self) {
+        let _ = self.shown.send(Shown::AskedNoMore);
+    }
+
+    fn with_next(&mut self, files: &[String]) {
+        let _ = self.shown.send(Shown::WithNext(files.to_vec()));
+    }
+
+    fn unsent(&mut self, message: &str) {
+        let _ = self.shown.send(Shown::Unsent(message.to_owned()));
+    }
+
     fn heading(&mut self, model: Option<&str>, reasoning: Option<&str>) {
         let _ = self.shown.send(Shown::Heading {
             model: model.map(str::to_owned),

@@ -351,6 +351,7 @@ async fn a_concurrent_write_during_a_restore_is_never_booked_to_it() {
                 StreamRef::session(undone),
                 lab.clock.now(),
                 DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                    files: Vec::new(),
                     integration_prompt: None,
                     integration_prompt_answer: None,
                     content: oath_core::event::ContentRef::inline("a restore's journal").unwrap(),
@@ -625,6 +626,7 @@ async fn a_redo_plans_the_restores_own_span_back_while_its_fork_is_untouched() {
                 StreamRef::session(original),
                 lab.clock.now(),
                 DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                    files: Vec::new(),
                     integration_prompt: None,
                     integration_prompt_answer: None,
                     content: oath_core::event::ContentRef::inline("a restore's journal").unwrap(),

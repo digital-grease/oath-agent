@@ -1006,8 +1006,23 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     /// constant says; an adapter that knows how its provider counts an image
     /// may say better.
     fn estimate_attachment_tokens(&self, attachment: &Attachment) -> u64 {
-        let _ = attachment;
-        oath_core::image::ESTIMATED_IMAGE_TOKENS
+        match &attachment.whole {
+            Some(whole) => {
+                crate::files::estimated(whole, oath_core::image::ESTIMATED_IMAGE_TOKENS, 32)
+            }
+            None => oath_core::image::ESTIMATED_IMAGE_TOKENS,
+        }
+    }
+
+    /// The most bytes of images and files one call may carry together.
+    fn attached_bytes(&self) -> u64 {
+        oath_core::image::MAX_CALL_IMAGE_BYTES
+    }
+
+    /// What files its provider reads itself, as the deployment is declared and as its
+    /// server was found to: none unless an adapter says.
+    fn files_taken(&self) -> crate::files::FilesTaken {
+        crate::files::FilesTaken::default()
     }
 
     /// Whether an answer that a deployment of `other`'s left is any use to this one,

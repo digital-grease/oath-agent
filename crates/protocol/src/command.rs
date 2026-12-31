@@ -116,6 +116,10 @@ pub enum Method {
     /// continued in a fork. The person's act on authority.
     #[serde(rename = "session.undo")]
     SessionUndo,
+    /// Take a file the person gives with their next message: read as they read it, wherever
+    /// it is, and told apart at once. Their act alone.
+    #[serde(rename = "session.give_file")]
+    SessionGiveFile,
     /// End a session `COMPLETED` and consolidate it.
     #[serde(rename = "session.close")]
     SessionClose,
@@ -343,6 +347,7 @@ impl Method {
             Self::SessionDelete => "session.delete",
             Self::SessionRestorePoints => "session.restore_points",
             Self::SessionUndo => "session.undo",
+            Self::SessionGiveFile => "session.give_file",
             Self::SessionClose => "session.close",
             Self::SessionPinRoute => "session.pin_route",
             Self::SessionUnpinRoute => "session.unpin_route",
@@ -415,6 +420,7 @@ impl Method {
             Self::SessionDelete,
             Self::SessionRestorePoints,
             Self::SessionUndo,
+            Self::SessionGiveFile,
             Self::SessionClose,
             Self::SessionPinRoute,
             Self::SessionUnpinRoute,
@@ -492,6 +498,7 @@ impl Method {
                 | Self::SessionDelete
                 | Self::SessionRestorePoints
                 | Self::SessionUndo
+                | Self::SessionGiveFile
                 | Self::TaskInspect
                 | Self::AgentInspect
                 | Self::AgentCancel
@@ -689,6 +696,75 @@ pub struct PromptAttachment {
     pub media_type: Option<String>,
     /// Its contents, as the editor showed them, perhaps unsaved.
     pub text: String,
+}
+
+/// Parameters for [`Method::SessionGiveFile`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionGiveFileParams {
+    /// Which session. Absent before there is one, its person's first message not sent yet:
+    /// the file is looked at, so what it is and what it needs are said at once, and held for
+    /// nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Where the file is, an absolute path on the host's computer.
+    pub path: String,
+    /// What it is called, where that is not its file's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The password it opens with, kept nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// Whether to take it though it looks like it holds a secret: only after the person,
+    /// told why, says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anyway: bool,
+}
+
+/// Written by hand: a password is in no log.
+impl std::fmt::Debug for SessionGiveFileParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionGiveFileParams")
+            .field("session_id", &self.session_id)
+            .field("path", &self.path)
+            .field("name", &self.name)
+            .field("locked", &self.password.is_some())
+            .field("anyway", &self.anyway)
+            .finish()
+    }
+}
+
+/// Result of [`Method::SessionGiveFile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "status")]
+pub enum SessionGiveFileResult {
+    /// It is held for the person's next message, which names it by `uri` among its
+    /// attachments, with no text.
+    Held {
+        /// What names it.
+        uri: String,
+        /// What it is called.
+        name: String,
+        /// What it is, in a few words.
+        described: String,
+        /// Its size, in bytes.
+        bytes: u64,
+    },
+    /// It may be given to the session once there is one.
+    Seen {
+        /// What it is called.
+        name: String,
+        /// What it is, in a few words.
+        described: String,
+        /// Its size, in bytes.
+        bytes: u64,
+    },
+    /// It has a password: asked again with one, or with another.
+    Locked,
+    /// It looks like it holds a secret: taken only where the person says so.
+    Secret {
+        /// Why, in a few words.
+        why: String,
+    },
 }
 
 /// Result of [`Method::SessionPrompt`].
@@ -1422,6 +1498,9 @@ pub struct QuestionAnswerParams {
     pub question_id: PersonQuestionId,
     /// The person's words.
     pub answer: String,
+    /// The files that go with them, each as [`Method::SessionGiveFile`] named it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PromptAttachment>,
 }
 
 /// Result of [`Method::QuestionAnswer`]: the session whose turn goes on with
@@ -2973,6 +3052,9 @@ pub enum Request {
     /// See [`SessionUndoParams`].
     #[serde(rename = "session.undo")]
     SessionUndo(SessionUndoParams),
+    /// See [`SessionGiveFileParams`].
+    #[serde(rename = "session.give_file")]
+    SessionGiveFile(SessionGiveFileParams),
     /// See [`TaskInspectParams`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectParams),
@@ -3139,6 +3221,7 @@ impl Request {
             Self::SessionDelete(_) => Method::SessionDelete,
             Self::SessionRestorePoints(_) => Method::SessionRestorePoints,
             Self::SessionUndo(_) => Method::SessionUndo,
+            Self::SessionGiveFile(_) => Method::SessionGiveFile,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -3233,6 +3316,8 @@ impl Request {
                 // conversation back, and a preview reads what any of it
                 // would touch: the session's person's act alone.
                 | Self::SessionUndo(_)
+                // What it gives is read as the person reads it.
+                | Self::SessionGiveFile(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
                 // The level a session's turns prefer is its person's to
@@ -3321,6 +3406,9 @@ pub enum Response {
     /// See [`SessionUndoResult`].
     #[serde(rename = "session.undo")]
     SessionUndo(SessionUndoResult),
+    /// See [`SessionGiveFileResult`].
+    #[serde(rename = "session.give_file")]
+    SessionGiveFile(SessionGiveFileResult),
     /// See [`TaskInspectResult`].
     #[serde(rename = "task.inspect")]
     TaskInspect(TaskInspectResult),
@@ -3487,6 +3575,7 @@ impl Response {
             Self::SessionDelete(_) => Method::SessionDelete,
             Self::SessionRestorePoints(_) => Method::SessionRestorePoints,
             Self::SessionUndo(_) => Method::SessionUndo,
+            Self::SessionGiveFile(_) => Method::SessionGiveFile,
             Self::TaskInspect(_) => Method::TaskInspect,
             Self::ArtifactGet(_) => Method::ArtifactGet,
             Self::AgentInspect(_) => Method::AgentInspect,
@@ -3669,6 +3758,13 @@ mod tests {
             Request::SessionRestorePoints(SessionRestorePointsParams {
                 session_id: SessionId::generate(),
             }),
+            Request::SessionGiveFile(SessionGiveFileParams {
+                session_id: Some(SessionId::generate()),
+                path: "/home/me/a report.pdf".to_owned(),
+                name: None,
+                password: Some("open".to_owned()),
+                anyway: false,
+            }),
             Request::SessionUndo(SessionUndoParams {
                 session_id: SessionId::generate(),
                 target: crate::dto::UndoTarget::Turn(TurnId::generate()),
@@ -3681,6 +3777,7 @@ mod tests {
             Request::QuestionAnswer(QuestionAnswerParams {
                 question_id: PersonQuestionId::generate(),
                 answer: "yes".into(),
+                attachments: Vec::new(),
             }),
             Request::TaskInspect(TaskInspectParams {
                 task_id: TaskId::generate(),

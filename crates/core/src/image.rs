@@ -1,7 +1,7 @@
 //! An image a model may be shown, and what its bytes say it is.
 //!
-//! `artifact.view` shows the model one image artifact of its session, once,
-//! when its route accepts `IMAGE`. What it may show is decided here, as pure
+//! `artifact.view` shows the model an image, an artifact of its session or a file
+//! of its workspace, when its route accepts `IMAGE`. What it may show is decided here, as pure
 //! rules over a media type and bytes, so the capability that reads the
 //! artifact, the runtime that sends it again after a wait, and each live
 //! adapter that puts it on the wire hold it to the same answer:
@@ -20,8 +20,12 @@
 //! - **Bounded**, in bytes and in pixels a side ([`MAX_VIEW_BYTES`],
 //!   [`MAX_VIEW_SIDE`]), so no image the host sends is one a provider
 //!   refuses for its size, which would fail the call that carried it; and
-//!   the images of one call together ([`MAX_CALL_IMAGE_BYTES`]), so no
-//!   request is one a provider refuses for the size of what it carries.
+//!   the images of one call together ([`MAX_CALL_IMAGE_BYTES`],
+//!   [`MAX_CALL_IMAGES`]), so no request is one a provider refuses for what it
+//!   carries. One past the first two is shown a copy of, up to what the host
+//!   reads of one ([`inspect_source`]); and a part of one ([`Region`]) likewise.
+//! - **The picture alone.** What its file says beside it, where and when it was
+//!   taken among it, is left out of what is sent ([`beside`]).
 
 use std::fmt;
 
@@ -56,6 +60,26 @@ pub const MAX_VIEW_BYTES: u64 = 3 * 1024 * 1024;
 /// result is its line, saying why, as an image withheld for want of a route
 /// that takes one is.
 pub const MAX_CALL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The most images one model call may carry.
+///
+/// **Provisional**: Anthropic's bound for a model of the smaller window, the least of
+/// the providers'.
+pub const MAX_CALL_IMAGES: u64 = 100;
+
+/// The most bytes an image may hold that a model is shown a copy of: one past
+/// [`MAX_VIEW_BYTES`], or a part of which it asked to see, is written again
+/// smaller.
+///
+/// **Provisional**: a photograph of a hundred megapixels, and well within what the
+/// host holds to read one.
+pub const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The most pixels either side of such an image may measure.
+///
+/// **Provisional**: twice what is shown whole; what decoding one may hold bounds it
+/// sooner.
+pub const MAX_SOURCE_SIDE: u32 = 16_384;
 
 /// The most pixels either side of an image shown to a model may measure.
 ///
@@ -130,6 +154,14 @@ pub enum ImageRefusal {
         /// How many bytes it holds.
         size: u64,
     },
+    /// It holds more than [`MAX_SOURCE_BYTES`], or a side of it measures more than
+    /// [`MAX_SOURCE_SIDE`] pixels: too large to be shown a copy of.
+    TooLargeToCopy {
+        /// How many bytes it holds.
+        size: u64,
+        /// Its longer side, where that is what is too much.
+        side: Option<u32>,
+    },
     /// Its bytes are not what its media type says: an SVG recorded as PNG.
     NotWhatItSays {
         /// The media type recorded.
@@ -168,6 +200,18 @@ impl fmt::Display for ImageRefusal {
                 f,
                 "is {size} bytes, above the {MAX_VIEW_BYTES} bytes an image shown to a model \
                  may be"
+            ),
+            Self::TooLargeToCopy {
+                size: _,
+                side: Some(side),
+            } => write!(
+                f,
+                "measures {side} pixels on its longer side, above the {MAX_SOURCE_SIDE} of an \
+                 image a copy is made of"
+            ),
+            Self::TooLargeToCopy { size, side: None } => write!(
+                f,
+                "is {size} bytes, above the {MAX_SOURCE_BYTES} bytes of an image a copy is made of"
             ),
             Self::NotWhatItSays {
                 declared,
@@ -237,15 +281,48 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 ///
 /// Returns the [`ImageRefusal`] that says why not.
 pub fn inspect(declared: &str, bytes: &[u8]) -> Result<ImageFacts, ImageRefusal> {
+    let size = bytes.len() as u64;
+    if viewable(declared).is_some() && size > MAX_VIEW_BYTES {
+        return Err(ImageRefusal::TooLarge { size });
+    }
+    let facts = read(declared, bytes)?;
+    if facts.width > MAX_VIEW_SIDE || facts.height > MAX_VIEW_SIDE {
+        return Err(ImageRefusal::TooManyPixels {
+            width: facts.width,
+            height: facts.height,
+        });
+    }
+    Ok(facts)
+}
+
+/// As [`inspect`], for an image a model may be shown a copy of, or a part.
+///
+/// # Errors
+///
+/// Returns the [`ImageRefusal`] that says why not.
+pub fn inspect_source(declared: &str, bytes: &[u8]) -> Result<ImageFacts, ImageRefusal> {
+    let size = bytes.len() as u64;
+    if viewable(declared).is_some() && size > MAX_SOURCE_BYTES {
+        return Err(ImageRefusal::TooLargeToCopy { size, side: None });
+    }
+    let facts = read(declared, bytes)?;
+    let side = facts.width.max(facts.height);
+    if side > MAX_SOURCE_SIDE {
+        return Err(ImageRefusal::TooLargeToCopy {
+            size,
+            side: Some(side),
+        });
+    }
+    Ok(facts)
+}
+
+/// What `bytes`, recorded as `declared`, are, whatever their size.
+fn read(declared: &str, bytes: &[u8]) -> Result<ImageFacts, ImageRefusal> {
     let Some(media_type) = viewable(declared) else {
         return Err(ImageRefusal::NotViewable {
             media_type: declared.to_owned(),
         });
     };
-    let size = bytes.len() as u64;
-    if size > MAX_VIEW_BYTES {
-        return Err(ImageRefusal::TooLarge { size });
-    }
     let found = sniff(bytes);
     if found != Some(media_type) {
         return Err(ImageRefusal::NotWhatItSays {
@@ -264,14 +341,287 @@ pub fn inspect(declared: &str, bytes: &[u8]) -> Result<ImageFacts, ImageRefusal>
     if width == 0 || height == 0 {
         return Err(unreadable());
     }
-    if width > MAX_VIEW_SIDE || height > MAX_VIEW_SIDE {
-        return Err(ImageRefusal::TooManyPixels { width, height });
-    }
     Ok(ImageFacts {
         media_type,
         width,
         height,
     })
+}
+
+/// A part of an image, in thousandths of its sides as a person sees it: where it
+/// begins from the left and from the top, and how much of each side it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "[u16; 4]", into = "[u16; 4]")]
+pub struct Region {
+    /// From the left edge.
+    pub left: u16,
+    /// From the top edge.
+    pub top: u16,
+    /// Of its width.
+    pub width: u16,
+    /// Of its height.
+    pub height: u16,
+}
+
+impl TryFrom<[u16; 4]> for Region {
+    type Error = &'static str;
+
+    fn try_from([left, top, width, height]: [u16; 4]) -> Result<Self, Self::Error> {
+        let past = |from: u16, of: u16| u32::from(from) + u32::from(of) > 1_000;
+        if width == 0 || height == 0 || past(left, width) || past(top, height) {
+            return Err(
+                "a region is [left, top, width, height] in thousandths of the image's sides, \
+                 within it",
+            );
+        }
+        Ok(Self {
+            left,
+            top,
+            width,
+            height,
+        })
+    }
+}
+
+impl From<Region> for [u16; 4] {
+    fn from(region: Region) -> Self {
+        [region.left, region.top, region.width, region.height]
+    }
+}
+
+/// What an image's file says beside its picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Beside {
+    /// Nothing that is not needed to show it.
+    Nothing,
+    /// Something, and the file without it: where and when it was taken, with what,
+    /// by whom, a thumbnail of it before it was cropped.
+    LeftOut(Vec<u8>),
+    /// It cannot be told, or cannot be left out without changing how the picture
+    /// is shown: it is to be written again.
+    Unknown,
+}
+
+/// What `bytes`, an image of `media_type`, say beside the picture, a model's provider
+/// having no need of it: a person who shows a photograph means the photograph.
+#[must_use]
+pub fn beside(media_type: &str, bytes: &[u8]) -> Beside {
+    let kept = match media_type {
+        "image/png" => png_alone(bytes),
+        "image/jpeg" => jpeg_alone(bytes),
+        "image/gif" => gif_alone(bytes),
+        "image/webp" => webp_alone(bytes),
+        _ => None,
+    };
+    match kept {
+        None => Beside::Unknown,
+        Some(kept) if kept == bytes => Beside::Nothing,
+        Some(kept) => Beside::LeftOut(kept),
+    }
+}
+
+/// How an EXIF block says its picture is turned, 1 where it is not; nothing where
+/// it cannot be read.
+fn turned(tiff: &[u8]) -> Option<u16> {
+    let little = match tiff.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let short = |at: usize| -> Option<u16> {
+        let two = tiff.get(at..at.checked_add(2)?)?;
+        let two = [two[0], two[1]];
+        Some(if little {
+            u16::from_le_bytes(two)
+        } else {
+            u16::from_be_bytes(two)
+        })
+    };
+    let long = |at: usize| -> Option<usize> {
+        let (first, second) = (usize::from(short(at)?), usize::from(short(at + 2)?));
+        Some(if little {
+            second << 16 | first
+        } else {
+            first << 16 | second
+        })
+    };
+    let directory = long(4)?;
+    for entry in 0..usize::from(short(directory)?) {
+        let at = directory + 2 + entry * 12;
+        if short(at)? == 0x0112 {
+            return short(at + 8);
+        }
+    }
+    Some(1)
+}
+
+/// What a PNG is drawn by.
+const PNG_CHUNKS: [&[u8; 4]; 15] = [
+    b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"cICP",
+    b"sBIT", b"bKGD", b"pHYs", b"mDCV", b"cLLI",
+];
+
+/// What a WebP is drawn by.
+const WEBP_CHUNKS: [&[u8; 4]; 7] = [
+    b"VP8X", b"VP8 ", b"VP8L", b"ALPH", b"ICCP", b"ANIM", b"ANMF",
+];
+
+/// A PNG with the chunks it is drawn by alone, and without what follows it.
+fn png_alone(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = bytes.get(..8)?.to_vec();
+    let mut at = 8;
+    loop {
+        let length = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+        let kind = bytes.get(at + 4..at + 8)?;
+        let end = at
+            .checked_add(12)?
+            .checked_add(usize::try_from(length).ok()?)?;
+        let chunk = bytes.get(at..end)?;
+        match kind {
+            // Drawn turned, it would be shown unturned without it.
+            b"eXIf" if turned(&chunk[8..chunk.len() - 4])? != 1 => return None,
+            _ if PNG_CHUNKS.iter().any(|drawn| *drawn == kind) => out.extend_from_slice(chunk),
+            _ => {}
+        }
+        if kind == b"IEND" {
+            return Some(out);
+        }
+        at = end;
+    }
+}
+
+/// A JPEG with the segments that show it, its colour profile among them, and
+/// without what follows it. One turned keeps that alone of its EXIF.
+fn jpeg_alone(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = bytes.get(..2)?.to_vec();
+    let mut at = 2;
+    loop {
+        if *bytes.get(at)? != 0xFF {
+            return None;
+        }
+        while *bytes.get(at + 1)? == 0xFF {
+            at += 1;
+        }
+        let marker = *bytes.get(at + 1)?;
+        if marker == 0xD9 {
+            out.extend_from_slice(&[0xFF, 0xD9]);
+            return Some(out);
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            out.extend_from_slice(&[0xFF, marker]);
+            at += 2;
+            continue;
+        }
+        let length = usize::try_from(be16(bytes, at + 2)?).ok()?;
+        let segment = bytes.get(at..at.checked_add(2 + length)?)?;
+        let held = segment.get(4..)?;
+        at += 2 + length;
+        match marker {
+            0xE1 if held.starts_with(b"Exif\0\0") => {
+                let turn = turned(&held[6..]).unwrap_or(1);
+                if (2..=8).contains(&turn) {
+                    out.extend_from_slice(&[0xFF, 0xE1, 0, 34]);
+                    out.extend_from_slice(b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01");
+                    out.extend_from_slice(&turn.to_be_bytes());
+                    out.extend_from_slice(&[0; 6]);
+                }
+            }
+            // The first, its colour profile, and how its colours are written.
+            0xE0 | 0xEE => out.extend_from_slice(segment),
+            0xE2 if held.starts_with(b"ICC_PROFILE\0") => out.extend_from_slice(segment),
+            0xE1..=0xEF | 0xFE => {}
+            _ => out.extend_from_slice(segment),
+        }
+        if marker == 0xDA {
+            // The scan's data, up to the next marker that is not of its own.
+            let from = at;
+            loop {
+                if *bytes.get(at)? == 0xFF
+                    && !matches!(*bytes.get(at + 1)?, 0x00 | 0xD0..=0xD7 | 0xFF)
+                {
+                    break;
+                }
+                at += 1;
+            }
+            out.extend_from_slice(&bytes[from..at]);
+        }
+    }
+}
+
+/// A GIF without its comments and what programs wrote into it, but how often it
+/// repeats, and without what follows it.
+fn gif_alone(bytes: &[u8]) -> Option<Vec<u8>> {
+    let table = |flags: u8| {
+        if flags & 0x80 == 0 {
+            0
+        } else {
+            3 * (1usize << ((flags & 0x07) + 1))
+        }
+    };
+    let past_blocks = |mut at: usize| -> Option<usize> {
+        loop {
+            let length = usize::from(*bytes.get(at)?);
+            at += 1 + length;
+            if length == 0 {
+                return Some(at);
+            }
+        }
+    };
+    let mut at = 13 + table(*bytes.get(10)?);
+    let mut out = bytes.get(..at)?.to_vec();
+    loop {
+        let end = match bytes.get(at) {
+            Some(0x3B) => {
+                out.push(0x3B);
+                return Some(out);
+            }
+            Some(0x2C) => past_blocks(at + 11 + table(*bytes.get(at + 9)?))?,
+            Some(0x21) => past_blocks(at + 2)?,
+            _ => return None,
+        };
+        let block = bytes.get(at..end)?;
+        let of_a_program =
+            block.starts_with(&[0x21, 0xFF]) && block.get(3..14) != Some(b"NETSCAPE2.0");
+        if !block.starts_with(&[0x21, 0xFE]) && !of_a_program {
+            out.extend_from_slice(block);
+        }
+        at = end;
+    }
+}
+
+/// A WebP with the chunks it is drawn by alone, its header saying so.
+fn webp_alone(bytes: &[u8]) -> Option<Vec<u8>> {
+    let size = usize::try_from(u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?)).ok()?;
+    let whole = bytes.get(..size.checked_add(8)?)?;
+    let mut out = whole.get(..12)?.to_vec();
+    let mut at = 12;
+    while at < whole.len() {
+        let length = u32::from_le_bytes(whole.get(at + 4..at + 8)?.try_into().ok()?);
+        let length = usize::try_from(length).ok()?;
+        let end = at.checked_add(8 + length + length % 2)?.min(whole.len());
+        let chunk = whole.get(at..end)?;
+        match &chunk[..4] {
+            b"EXIF" => {
+                let tiff = chunk.get(8..)?;
+                let tiff = tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff);
+                if turned(tiff)? != 1 {
+                    return None;
+                }
+            }
+            kind if !WEBP_CHUNKS.iter().any(|drawn| *drawn == kind) => {}
+            _ => {
+                let from = out.len();
+                out.extend_from_slice(chunk);
+                if &chunk[..4] == b"VP8X" {
+                    *out.get_mut(from + 8)? &= !0x0C;
+                }
+            }
+        }
+        at = end;
+    }
+    let size = u32::try_from(out.len() - 8).ok()?;
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    Some(out)
 }
 
 fn be16(bytes: &[u8], at: usize) -> Option<u32> {
@@ -582,5 +932,118 @@ mod tests {
                 media_type: "image/png"
             })
         );
+    }
+
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0; 4]);
+        out
+    }
+
+    /// An EXIF block that says its picture is turned `turn`, and where it was taken.
+    fn exif(turn: u16) -> Vec<u8> {
+        let mut out = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        out.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0]);
+        out.extend_from_slice(&turn.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0x25, 0x88, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(b"51.5007 N 0.1246 W");
+        out
+    }
+
+    // A photograph is sent without where and when it was taken, what took it and what
+    // follows it in its file, as each kind of file holds those; what is needed to show
+    // it, its colours, its turn and its frames' timing, is kept; and one that says
+    // nothing beside its picture is the same bytes.
+    #[test]
+    fn an_images_file_says_nothing_beside_its_picture() {
+        const PLACE: &[u8] = b"51.5007 N";
+        let holds = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
+        for (media_type, bytes) in [
+            ("image/png", PNG.to_vec()),
+            ("image/gif", gif(1)),
+            ("image/jpeg", jpeg(3, 2)),
+        ] {
+            assert_eq!(beside(media_type, &bytes), Beside::Nothing, "{media_type}");
+            assert_eq!(
+                beside(media_type, &bytes[..bytes.len() - 2]),
+                Beside::Unknown
+            );
+        }
+
+        let mut png = PNG[..33].to_vec();
+        png.extend(chunk(b"tEXt", PLACE));
+        png.extend(chunk(b"eXIf", &exif(1)));
+        png.extend_from_slice(&PNG[33..]);
+        png.extend_from_slice(PLACE);
+        assert_eq!(beside("image/png", &png), Beside::LeftOut(PNG.to_vec()));
+        let mut turned_png = PNG[..33].to_vec();
+        turned_png.extend(chunk(b"eXIf", &exif(6)));
+        turned_png.extend_from_slice(&PNG[33..]);
+        assert_eq!(beside("image/png", &turned_png), Beside::Unknown);
+
+        let plain = jpeg(3, 2);
+        for turn in [1, 6] {
+            let mut held = b"Exif\0\0".to_vec();
+            held.extend(exif(turn));
+            let length = u16::try_from(held.len() + 2).unwrap().to_be_bytes();
+            let mut photograph = plain[..2].to_vec();
+            photograph.extend_from_slice(&[0xFF, 0xE1, length[0], length[1]]);
+            photograph.extend_from_slice(&held);
+            photograph.extend_from_slice(&[0xFF, 0xFE, 0, 5, b'm', b'e', b'!']);
+            photograph.extend_from_slice(&plain[2..]);
+            photograph.extend_from_slice(PLACE);
+            let Beside::LeftOut(alone) = beside("image/jpeg", &photograph) else {
+                panic!("something was beside it");
+            };
+            assert!(!holds(&alone, PLACE) && !holds(&alone, b"me!"));
+            assert_eq!(inspect("image/jpeg", &alone).unwrap().width, 3);
+            if turn == 1 {
+                assert_eq!(alone, plain);
+            } else {
+                let at = alone.windows(6).position(|w| w == b"Exif\0\0").unwrap();
+                assert_eq!(turned(&alone[at + 6..]), Some(6), "it is shown as it was");
+                assert_eq!(beside("image/jpeg", &alone), Beside::Nothing);
+            }
+        }
+
+        let mut commented = gif(1);
+        let end = commented.len() - 1;
+        commented.splice(end..end, [&[0x21, 0xFE, 9][..], PLACE, &[0]].concat());
+        assert_eq!(beside("image/gif", &commented), Beside::LeftOut(gif(1)));
+
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x08\0\0\0\x02\0\0\x01\0\0".to_vec();
+        webp.extend_from_slice(b"VP8 \x02\0\0\0ab");
+        let picture = webp.len();
+        webp.extend_from_slice(b"EXIF");
+        webp.extend_from_slice(&u32::try_from(exif(1).len()).unwrap().to_le_bytes());
+        webp.extend(exif(1));
+        if exif(1).len() % 2 == 1 {
+            webp.push(0);
+        }
+        let size = u32::try_from(webp.len() - 8).unwrap().to_le_bytes();
+        webp[4..8].copy_from_slice(&size);
+        let Beside::LeftOut(alone) = beside("image/webp", &webp) else {
+            panic!("something was beside it");
+        };
+        assert_eq!(alone.len(), picture);
+        assert!(!holds(&alone, PLACE));
+        assert_eq!(alone[20], 0, "its header names no EXIF");
+    }
+
+    // A part of an image is within it, however it is asked for.
+    #[test]
+    fn a_region_is_within_its_image() {
+        assert!(Region::try_from([0, 0, 1_000, 1_000]).is_ok());
+        assert!(Region::try_from([900, 0, 100, 1]).is_ok());
+        for outside in [
+            [0, 0, 0, 10],
+            [0, 0, 10, 0],
+            [900, 0, 101, 10],
+            [u16::MAX, u16::MAX, u16::MAX, u16::MAX],
+        ] {
+            assert!(Region::try_from(outside).is_err(), "{outside:?}");
+        }
     }
 }

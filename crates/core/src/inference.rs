@@ -116,11 +116,13 @@ pub enum WorkloadClass {
     Classification,
     /// Producing embeddings.
     Embedding,
+    /// Writing down what is said in a recording.
+    Transcription,
 }
 
 impl WorkloadClass {
     /// Every class, in the order they are declared.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::AgentForeground,
         Self::AgentSubtask,
         Self::Verification,
@@ -132,6 +134,7 @@ impl WorkloadClass {
         Self::TitleGeneration,
         Self::Classification,
         Self::Embedding,
+        Self::Transcription,
     ];
 }
 
@@ -149,11 +152,19 @@ pub enum Modality {
     Audio,
     /// Paged documents such as PDF.
     Document,
+    /// Moving pictures, and what is heard with them.
+    Video,
 }
 
 impl Modality {
     /// Every modality, in the order they are declared.
-    pub const ALL: [Self; 4] = [Self::Text, Self::Image, Self::Audio, Self::Document];
+    pub const ALL: [Self; 5] = [
+        Self::Text,
+        Self::Image,
+        Self::Audio,
+        Self::Document,
+        Self::Video,
+    ];
 }
 
 /// How much a capability claim can be trusted.
@@ -344,6 +355,10 @@ pub mod capability {
     /// Found absent, it narrows `IMAGE` out of what the deployment is routed
     /// for.
     pub const IMAGE_TOOL_RESULTS: &str = "image_tool_results";
+    /// Whether it reads a document shown beside a tool's result: a flag, probed only where
+    /// the deployment claims `DOCUMENT`. Found absent, it narrows `DOCUMENT` out as an
+    /// image's does `IMAGE`, and a document's pages are shown as pictures.
+    pub const DOCUMENT_TOOL_RESULTS: &str = "document_tool_results";
     /// The longest side, in pixels, the model reads an image at: a whole
     /// number from 1 to [`crate::image::MAX_VIEW_SIDE`], declared by a
     /// model's `image_long_edge` in `models.toml`. A value of another shape is
@@ -399,6 +414,9 @@ pub struct Pricing {
     pub lasting_cache_write_micros_per_mtok: Option<u64>,
     /// Per million reasoning tokens, where priced apart from output.
     pub reasoning_micros_per_mtok: Option<u64>,
+    /// A minute of sound sent, where its provider asks for that beside any token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_minute_micros: Option<u64>,
     /// What a call costs instead once its prompt is long, every token of it,
     /// where its provider charges more for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,6 +463,7 @@ impl Pricing {
             cache_write_micros_per_mtok: long.cache_write_micros_per_mtok,
             lasting_cache_write_micros_per_mtok: long.lasting_cache_write_micros_per_mtok,
             reasoning_micros_per_mtok: self.reasoning_micros_per_mtok,
+            sound_minute_micros: self.sound_minute_micros,
             long: None,
         }
     }
@@ -465,6 +484,7 @@ impl Pricing {
             cache_write_micros_per_mtok: self.cache_write_micros_per_mtok.map(at),
             lasting_cache_write_micros_per_mtok: self.lasting_cache_write_micros_per_mtok.map(at),
             reasoning_micros_per_mtok: self.reasoning_micros_per_mtok.map(at),
+            sound_minute_micros: self.sound_minute_micros.map(at),
             long: self.long.map(|long| LongPricing {
                 over_input_tokens: long.over_input_tokens,
                 input_micros_per_mtok: at(long.input_micros_per_mtok),
@@ -493,6 +513,14 @@ impl Pricing {
             self.cache_write_micros_per_mtok,
             self.lasting_cache_write_micros_per_mtok,
         )
+    }
+
+    /// What `millis` thousandths of a second of sound cost by the minute, in
+    /// micro-units, a part of one charged whole; nothing where it is not so priced.
+    #[must_use]
+    pub fn of_sound(&self, millis: u64) -> u64 {
+        let minute = u128::from(self.sound_minute_micros.unwrap_or(0));
+        u64::try_from((u128::from(millis) * minute).div_ceil(60_000)).unwrap_or(u64::MAX)
     }
 
     /// The most one output token can cost: the dearer of the output and
@@ -733,7 +761,8 @@ pub struct DeploymentDescriptor {
 impl DeploymentDescriptor {
     /// Whether it may serve `workload`: one naming none serves every agent
     /// workload and no memory one, since serving memory is consent to send
-    /// memory content to it. One that serves the conversation serves its workers
+    /// memory content to it, nor any recording for its words, which its model may not
+    /// hear. One that serves the conversation serves its workers
     /// too, though routing takes one named for them before it
     /// ([`Self::names`]).
     #[must_use]
@@ -741,7 +770,9 @@ impl DeploymentDescriptor {
         if self.workloads.is_empty() {
             !matches!(
                 workload,
-                WorkloadClass::MemoryExtraction | WorkloadClass::MemoryConsolidation
+                WorkloadClass::MemoryExtraction
+                    | WorkloadClass::MemoryConsolidation
+                    | WorkloadClass::Transcription
             )
         } else {
             self.names(workload)
@@ -1845,6 +1876,10 @@ pub struct Usage {
     /// [`Self::cache_write_tokens`], and dearer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lasting_cache_write_tokens: Option<u64>,
+    /// How long the sound it sent lasts, in thousandths of a second, where its provider
+    /// is one that charges by the minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_millis: Option<u64>,
     /// What the call is charged of its deployment's price, in hundredths,
     /// where its provider said it served it another way than the price is for:
     /// 200 for one put ahead of others at twice the price.
@@ -2187,6 +2222,15 @@ impl AdmittedSpend {
             cost_micros,
         }
     }
+
+    /// It, with what `millis` thousandths of a second of sound cost by the minute.
+    #[must_use]
+    pub fn with_sound(mut self, millis: u64, pricing: Option<&Pricing>) -> Self {
+        if let (Some(cost), Some(pricing)) = (self.cost_micros.as_mut(), pricing) {
+            *cost = cost.saturating_add(pricing.of_sound(millis));
+        }
+        self
+    }
 }
 
 /// What is known of what a provider billed for an invocation, as it ended.
@@ -2225,6 +2269,7 @@ pub fn charged(usage: &Usage, billing: Option<Billing>, admitted: Option<&Admitt
             cached_input_tokens: None,
             cache_write_tokens: None,
             lasting_cache_write_tokens: None,
+            sound_millis: usage.sound_millis,
             price_percent: usage.price_percent,
             cost_micros: match (usage.cost_micros, admitted.cost_micros) {
                 (Some(told), Some(most)) => Some(told.max(most)),
@@ -3235,6 +3280,7 @@ mod tests {
             cache_write_micros_per_mtok: Some(3_750_000),
             lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            sound_minute_micros: None,
             long: None,
         };
         let admitted = super::AdmittedSpend::at(1_000, 101, Some(&pricing));

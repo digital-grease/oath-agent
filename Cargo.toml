@@ -17,6 +17,7 @@ members = [
     "crates/runtime",
     "crates/protocol",
     "crates/telemetry",
+    "crates/look",
     "apps/daemon",
     "apps/cli",
     "apps/tui",
@@ -44,6 +45,7 @@ oath-extensions = { path = "crates/extensions" }
 oath-runtime = { path = "crates/runtime" }
 oath-protocol = { path = "crates/protocol" }
 oath-telemetry = { path = "crates/telemetry" }
+oath-look = { path = "crates/look" }
 oath-daemon = { path = "apps/daemon" }
 oath-tui = { path = "apps/tui" }
 oath-acp = { path = "apps/acp" }
@@ -192,6 +194,22 @@ sha2 = "0.10"
 # so no decoder the host never needs is in the build. A later change of codec is
 # an ADR's.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# What reads a stranger's documents: `oath-look`'s alone, and run only in the
+# sandbox it has to itself. Each is Rust with no C under it. `hayro` draws a PDF's
+# pages and gives their letters; `lopdf` cuts pages out of one; `calamine` reads
+# sheets; an office document is XML in a zip, and one with a password that, encrypted,
+# which `msoffice-crypto` opens; `resvg` draws an SVG;
+# `symphonia` (MPL-2.0) hears a recording.
+hayro = "0.10.0"
+lopdf = { version = "0.48.0", default-features = false }
+calamine = "0.41.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+quick-xml = "0.43.0"
+tiff = "0.11.3"
+zune-bmp = "0.5.3"
+msoffice-crypto = { version = "0.1.1", features = ["crypto-ops", "legacy-binary"] }
+symphonia = { version = "0.6.1", features = ["all"] }
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 # Sign in with ChatGPT: ID tokens verified over OpenAI's published keys with the
 # RSA rustls already brings, PKCE and the host's random values from the
 # operating system, and base64url for both.

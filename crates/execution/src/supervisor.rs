@@ -443,6 +443,12 @@ impl ProcessSupervisor {
         self
     }
 
+    /// What the host makes of Landlock's restriction, where it was told.
+    #[must_use]
+    pub const fn landlock(&self) -> Option<&crate::sandbox::landlock::Landlock> {
+        self.landlock.as_ref()
+    }
+
     /// The step that applies Landlock's restriction, where it is applied.
     fn landlock_step(&self) -> Option<crate::sandbox::landlock::Step> {
         self.landlock
@@ -916,6 +922,7 @@ impl ProcessSupervisor {
         let bindings = HostBindings {
             shared: None,
             tools: None,
+            reader: None,
             // Hidden: the sandbox mounts no workspace, so none is bound.
             workspace_root: PathBuf::new(),
             layout: self.layout.clone(),
@@ -1394,6 +1401,7 @@ impl ProcessSupervisor {
             }
         });
         let bindings = HostBindings {
+            reader: None,
             workspace_root: PathBuf::from(workspace_root),
             layout: self.layout.clone(),
             python_runtime: python_runtime.map(Path::to_path_buf),

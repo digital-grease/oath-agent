@@ -29,6 +29,7 @@ mod examples;
 mod execution_waits;
 mod extension_declarations;
 mod extensions_acceptance;
+mod file_reader;
 mod first_run;
 mod follow_ups_acceptance;
 mod fresh_orchestrator;

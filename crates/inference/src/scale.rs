@@ -13,9 +13,9 @@
 //!   the request is past the provider's threshold. An image at or under its
 //!   target is sent as its own bytes, unchanged.
 //! - **The core's checks stand first** (`oath_core::image::inspect`: the
-//!   media type from the bytes, [`MAX_VIEW_SIDE`], the byte bounds): only an
+//!   media type from the bytes, [`MAX_VIEW_SIDE`](oath_core::image::MAX_VIEW_SIDE), the byte bounds): only an
 //!   image they passed is decoded, and the decoder is held to
-//!   [`MAX_VIEW_SIDE`] a side before it decodes.
+//!   [`MAX_VIEW_SIDE`](oath_core::image::MAX_VIEW_SIDE) a side before it decodes.
 //! - **The memory bound is worked out from the header** before a pixel is
 //!   allocated: everything decoding and scaling one image holds at once,
 //!   the decoded pixels at their real depth, an 8-bit copy of them, the
@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits, metadata};
 use oath_core::ids::ArtifactId;
-use oath_core::image::{MAX_CALL_IMAGE_BYTES, MAX_VIEW_BYTES, MAX_VIEW_SIDE, Pixels};
+use oath_core::image::{MAX_CALL_IMAGE_BYTES, MAX_SOURCE_SIDE, MAX_VIEW_BYTES, Pixels, Region};
 use sha2::{Digest as _, Sha256};
 
 use crate::contract::{AttachmentContent, InferenceRequest};
@@ -60,7 +60,7 @@ use crate::error::{ErrorClass, ProviderError};
 /// The most bytes decoding and scaling one image may hold at once.
 ///
 /// **Provisional**: an 8,000 by 8,000 image at four bytes a pixel, the largest
-/// the core admits ([`MAX_VIEW_SIDE`]) in the widest colour the four formats
+/// the core admits ([`MAX_VIEW_SIDE`](oath_core::image::MAX_VIEW_SIDE)) in the widest colour the four formats
 /// ordinarily decode to.
 ///
 /// It is computed from the header before a pixel is allocated, as the largest
@@ -299,7 +299,82 @@ pub fn scaled_size(width: u32, height: u32, side: u32) -> Option<(u32, u32)> {
 /// or its copy passes [`MAX_VIEW_BYTES`] or cannot be encoded; never a
 /// panic, which is caught and told as a failure.
 pub fn scale(media_type: &'static str, bytes: &[u8], side: u32) -> Result<Scaled, Unscalable> {
-    contained(|| decode_and_scale(media_type, bytes, side))
+    contained(|| decode_and_scale(media_type, bytes, side, None))
+}
+
+/// The sides a copy is tried at, the longest first, until one holds no more than an
+/// image shown to a model may.
+///
+/// **Provisional**: more than any model reads at, then what the largest and the
+/// smallest of them do.
+const COPY_SIDES: [u32; 4] = [4_096, 2_576, 2_000, 1_568];
+
+/// A copy of `bytes`, an image of `media_type` that [`oath_core::image::inspect_source`]
+/// passed, that a model may be shown: of the whole of it, or of `region`; as large as a
+/// copy may be, and never larger than the part is.
+///
+/// # Errors
+///
+/// As [`scale`].
+pub fn copy(
+    media_type: &'static str,
+    bytes: &[u8],
+    region: Option<Region>,
+) -> Result<Scaled, Unscalable> {
+    let mut why = refusal("no copy of it can be made");
+    for side in COPY_SIDES {
+        match contained(|| decode_and_scale(media_type, bytes, side, Some(region))) {
+            Err(past @ (Unscalable::PastViewBytes(_) | Unscalable::PastDecodeBound(_))) => {
+                why = past;
+            }
+            other => return other,
+        }
+    }
+    Err(why)
+}
+
+/// `region` of an image as it is stored, `turn` being how it is shown: a file may
+/// hold its picture on its side, and say so.
+fn as_stored(region: Region, turn: metadata::Orientation) -> Region {
+    use metadata::Orientation as O;
+    let Region {
+        left,
+        top,
+        width,
+        height,
+    } = region;
+    let (right, below) = (1_000 - left - width, 1_000 - top - height);
+    let of = |left, top, width, height| Region {
+        left,
+        top,
+        width,
+        height,
+    };
+    match turn {
+        O::NoTransforms => region,
+        O::Rotate90 => of(top, right, height, width),
+        O::Rotate180 => of(right, below, width, height),
+        O::Rotate270 => of(below, left, height, width),
+        O::FlipHorizontal => of(right, top, width, height),
+        O::FlipVertical => of(left, below, width, height),
+        O::Rotate90FlipH => of(top, left, height, width),
+        O::Rotate270FlipH => of(below, right, height, width),
+    }
+}
+
+/// `region` in the pixels of an image of `width` by `height`: its left, its top, its
+/// width and its height, at least one each.
+fn in_pixels(region: Region, (width, height): (u32, u32)) -> (u32, u32, u32, u32) {
+    let part = |of: u32, thousandths: u16| {
+        u32::try_from(u64::from(of) * u64::from(thousandths) / 1_000).unwrap_or(of)
+    };
+    let (left, top) = (part(width, region.left), part(height, region.top));
+    (
+        left.min(width - 1),
+        top.min(height - 1),
+        part(width, region.width).clamp(1, width - left.min(width - 1)),
+        part(height, region.height).clamp(1, height - top.min(height - 1)),
+    )
 }
 
 /// `work`, a panic in it caught and told as the image's failure, so a fault
@@ -313,8 +388,8 @@ fn contained<T>(work: impl FnOnce() -> Result<T, Unscalable>) -> Result<T, Unsca
 /// bytes for what it accounts against its `Limits` itself.
 fn limits(left: u64) -> Limits {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_VIEW_SIDE);
-    limits.max_image_height = Some(MAX_VIEW_SIDE);
+    limits.max_image_width = Some(MAX_SOURCE_SIDE);
+    limits.max_image_height = Some(MAX_SOURCE_SIDE);
     limits.max_alloc = Some(left);
     limits
 }
@@ -819,10 +894,11 @@ fn decode_and_scale(
     media_type: &'static str,
     bytes: &[u8],
     side: u32,
+    part: Option<Option<Region>>,
 ) -> Result<Scaled, Unscalable> {
     let refused = |e: image::ImageError| match e {
         image::ImageError::Limits(limit) => Unscalable::PastDecodeBound(format!(
-            "it passes the bounds the host decodes an image within ({MAX_VIEW_SIDE} pixels a \
+            "it passes the bounds the host decodes an image within ({MAX_SOURCE_SIDE} pixels a \
              side, {MAX_DECODE_BYTES} bytes at once): {limit}"
         )),
         other => refusal(format!("it does not decode: {other}")),
@@ -842,9 +918,32 @@ fn decode_and_scale(
     };
     let header = Header::read(format, bytes)?;
     let (width, height) = header.size();
-    // A GIF may be asked for at its own size, for the form of its copy.
+    // A GIF may be asked for at its own size, for the form of its copy, and a part of
+    // an image, or a copy to show in its place, at no more than its own.
+    let whole = Region {
+        left: 0,
+        top: 0,
+        width: 1_000,
+        height: 1_000,
+    };
+    let sized = |region: Region| {
+        let (_, _, width, height) = in_pixels(region, (width, height));
+        scaled_size(width, height, side).unwrap_or((width, height))
+    };
     let same = (format == ImageFormat::Gif && side == width.max(height)).then_some((width, height));
-    let Some(scaled) = scaled_size(width, height, side).or(same) else {
+    // The largest it can come to, however the file says it is turned: bounded by it.
+    let asked = part.map(|region| {
+        let region = region.unwrap_or(whole);
+        let across = Region {
+            left: region.top,
+            top: region.left,
+            width: region.height,
+            height: region.width,
+        };
+        let (one, other) = (sized(region), sized(across));
+        (one.0.max(other.0), one.1.max(other.1))
+    });
+    let Some(scaled) = asked.or_else(|| scaled_size(width, height, side)).or(same) else {
         return Err(refusal(format!(
             "it is not past {side} pixels as its header gives it"
         )));
@@ -899,7 +998,15 @@ fn decode_and_scale(
     if (decoded.width(), decoded.height()) != (width, height) {
         return Err(refusal("it decodes at a size its header does not give"));
     }
-    let (width, height) = scaled;
+    // The part of it to be shown, as it is stored: read where it stands, not copied out
+    // of it first.
+    let (from, (width, height)) = match part {
+        Some(region) => {
+            let region = region.map_or(whole, |region| as_stored(region, orientation));
+            (in_pixels(region, (width, height)), sized(region))
+        }
+        None => ((0, 0, width, height), scaled),
+    };
     // Area averaging, not Lanczos3: `imageops::resize` holds a buffer of
     // sixteen bytes a pixel, the source's width by the target's height,
     // which for an 8,000 pixel square scaled to 3,000 is past the decode
@@ -908,32 +1015,39 @@ fn decode_and_scale(
     // down, the only way this scales.
     let color = decoded.color();
     let mut small = match (color.has_color(), color.has_alpha()) {
-        (false, false) => DynamicImage::ImageLuma8(image::imageops::thumbnail(
-            &decoded.into_luma8(),
-            width,
-            height,
-        )),
-        (false, true) => DynamicImage::ImageLumaA8(image::imageops::thumbnail(
-            &decoded.into_luma_alpha8(),
-            width,
-            height,
-        )),
-        (true, false) => DynamicImage::ImageRgb8(image::imageops::thumbnail(
-            &decoded.into_rgb8(),
-            width,
-            height,
-        )),
-        (true, true) => DynamicImage::ImageRgba8(image::imageops::thumbnail(
-            &decoded.into_rgba8(),
-            width,
-            height,
-        )),
+        (false, false) => {
+            DynamicImage::ImageLuma8(averaged(&decoded.into_luma8(), from, width, height))
+        }
+        (false, true) => {
+            DynamicImage::ImageLumaA8(averaged(&decoded.into_luma_alpha8(), from, width, height))
+        }
+        (true, false) => {
+            DynamicImage::ImageRgb8(averaged(&decoded.into_rgb8(), from, width, height))
+        }
+        (true, true) => {
+            DynamicImage::ImageRgba8(averaged(&decoded.into_rgba8(), from, width, height))
+        }
     };
     // The copy carries no metadata, so the turn a camera recorded is
     // applied to its pixels, after scaling, where the image is small: the
     // model is shown it as a person's viewer shows it.
     small.apply_orientation(orientation);
     encode(media_type, &small)
+}
+
+/// The part of `image` that begins `from` the left and the top and is so wide and so
+/// high, averaged to `width` by `height`.
+fn averaged<P: image::Pixel<Subpixel = u8> + 'static>(
+    image: &image::ImageBuffer<P, Vec<u8>>,
+    (left, top, across, down): (u32, u32, u32, u32),
+    width: u32,
+    height: u32,
+) -> image::ImageBuffer<P, Vec<u8>> {
+    if (left, top, across, down) == (0, 0, image.width(), image.height()) {
+        return image::imageops::thumbnail(image, width, height);
+    }
+    let part = image::imageops::crop_imm(image, left, top, across, down);
+    image::imageops::thumbnail(&*part, width, height)
 }
 
 #[cfg(test)]
@@ -1198,6 +1312,7 @@ pub(crate) fn target_for(
 fn occurrences(request: &InferenceRequest) -> Vec<AttachmentContent> {
     crate::wire::user_input(request)
         .flat_map(|(_, message)| &message.attachments)
+        .filter(|attachment| attachment.whole.is_none())
         .filter_map(|attachment| request.content_of(attachment).cloned())
         .collect()
 }
@@ -1349,6 +1464,77 @@ pub(crate) async fn prepare_off_executor(
 mod tests {
     use super::*;
 
+    // A part of an image is the part a person would point at, whichever way its file
+    // holds it: cut out at full size, scaled only past what a copy may be, and the
+    // whole likewise for one too large to be shown as it is.
+    #[test]
+    fn a_part_of_an_image_is_the_part_as_it_is_shown() {
+        use metadata::Orientation as O;
+        // Its four quarters of four colours.
+        let quarters = image::RgbaImage::from_fn(40, 20, |x, y| {
+            image::Rgba(match (x < 20, y < 10) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 0, 255],
+            })
+        });
+        for turn in [
+            O::NoTransforms,
+            O::Rotate90,
+            O::Rotate180,
+            O::Rotate270,
+            O::FlipHorizontal,
+            O::FlipVertical,
+            O::Rotate90FlipH,
+            O::Rotate270FlipH,
+        ] {
+            let stored = DynamicImage::ImageRgba8(quarters.clone());
+            let mut shown = stored.clone();
+            shown.apply_orientation(turn);
+            for (left, top) in [(0, 0), (500, 0), (0, 500), (500, 500)] {
+                let region = Region::try_from([left, top, 500, 500]).unwrap();
+                let (x, y, w, h) = in_pixels(region, (shown.width(), shown.height()));
+                let pointed_at = shown.crop_imm(x, y, w, h);
+                let size = (stored.width(), stored.height());
+                let (x, y, w, h) = in_pixels(as_stored(region, turn), size);
+                let mut cut = stored.crop_imm(x, y, w, h);
+                cut.apply_orientation(turn);
+                assert_eq!(cut, pointed_at, "{turn:?} {left} {top}");
+            }
+        }
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(quarters)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let region = Region::try_from([500, 0, 500, 500]).unwrap();
+        let part = copy("image/png", &png, Some(region)).unwrap();
+        assert_eq!((part.width, part.height), (20, 10), "never made larger");
+        let read = image::load_from_memory(&part.bytes).unwrap().to_rgba8();
+        assert!(read.pixels().all(|pixel| pixel.0 == [0, 255, 0, 255]));
+        let whole = copy("image/png", &png, None).unwrap();
+        assert_eq!((whole.width, whole.height), (40, 20));
+    }
+
+    // A photograph past what a model may be shown whole is shown a copy, as large as
+    // a copy may be.
+    #[test]
+    fn an_image_too_large_to_show_is_shown_a_copy() {
+        let wide = image::RgbImage::from_fn(9_000, 900, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x * y) % 239) as u8])
+        });
+        let mut jpeg = Vec::new();
+        DynamicImage::ImageRgb8(wide)
+            .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        assert!(oath_core::image::inspect("image/jpeg", &jpeg).is_err());
+        assert!(oath_core::image::inspect_source("image/jpeg", &jpeg).is_ok());
+        let shown = copy("image/jpeg", &jpeg, None).unwrap();
+        assert!(oath_core::image::inspect(shown.media_type, &shown.bytes).is_ok());
+        assert!((1_568..=4_096).contains(&shown.width), "{}", shown.width);
+        assert!(shown.bytes.len() as u64 <= MAX_VIEW_BYTES);
+    }
+
     // A provider that takes no GIF is sent its first frame as a PNG, at its own size
     // where nothing makes it smaller; every other image of the call is as it was, and
     // a provider that takes one is sent it as it is.
@@ -1499,6 +1685,8 @@ mod tests {
             mime_type: "image/png".into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
             pixels: None,
+            closely: false,
+            whole: None,
         });
         let request = InferenceRequest::new(
             oath_core::ids::InvocationId::generate(),
@@ -1665,7 +1853,7 @@ mod tests {
     // reaches it.
     #[test]
     fn the_decoder_refuses_a_side_past_the_bound_before_it_decodes() {
-        for (width, height) in [(8_001, 10), (10, 8_001)] {
+        for (width, height) in [(MAX_SOURCE_SIDE + 1, 10), (10, MAX_SOURCE_SIDE + 1)] {
             let refused =
                 scale("image/png", &header_png(width, height, 8, 2, true), 100).unwrap_err();
             assert!(
@@ -1888,6 +2076,8 @@ mod tests {
                     mime_type: image.media_type.clone(),
                     sensitivity: oath_core::sensitivity::Sensitivity::Normal,
                     pixels: None,
+                    closely: false,
+                    whole: None,
                 });
                 message
             })
@@ -2638,7 +2828,7 @@ mod tests {
             .iter()
             .filter_map(|part| match part {
                 crate::wire::Part::Text(text) => Some(text.matches("was not sent").count()),
-                crate::wire::Part::Image { .. } => None,
+                crate::wire::Part::Image { .. } | crate::wire::Part::File { .. } => None,
             })
             .sum();
         assert_eq!(

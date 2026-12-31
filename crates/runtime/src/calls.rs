@@ -298,7 +298,18 @@ impl CallLedger<'_> {
             payload,
         );
         for artifact_id in &outcome.artifacts {
-            builder = builder.artifact(ArtifactRef::new(*artifact_id, ArtifactRole::FullReport));
+            // What a look showed is told from what it was made of, so that a turn that
+            // goes on after a wait shows the same.
+            let shown = outcome
+                .viewed
+                .iter()
+                .any(|one| one.artifact_id == *artifact_id);
+            let role = if shown {
+                ArtifactRole::Output
+            } else {
+                ArtifactRole::FullReport
+            };
+            builder = builder.artifact(ArtifactRef::new(*artifact_id, role));
         }
 
         // An answer still held for the call is spent with a read's outcome,

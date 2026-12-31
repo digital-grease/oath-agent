@@ -122,6 +122,21 @@ impl InProcessSessionRuntime {
         question_id: PersonQuestionId,
         answer: &str,
     ) -> RuntimeResult<AnsweredQuestion> {
+        self.answer_question_giving(by, question_id, answer, Vec::new())
+    }
+
+    /// [`Self::answer_question`], with the files they gave with it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::answer_question`], and for a file that may not be attached.
+    pub fn answer_question_giving(
+        &self,
+        by: PrincipalId,
+        question_id: PersonQuestionId,
+        answer: &str,
+        attachments: Vec<crate::editor::Attachment>,
+    ) -> RuntimeResult<AnsweredQuestion> {
         let reader = self.db.reader()?;
         let question = question_repo::get(&reader, question_id)?
             .ok_or_else(|| RuntimeError::NotFound(format!("question {question_id}")))?;
@@ -145,6 +160,26 @@ impl InProcessSessionRuntime {
             )));
         }
         let answer = crate::questions::checked_answer(answer).map_err(RuntimeError::Refused)?;
+        let (edited, mut files) = self.attach(
+            &self.identity(question.session_id)?,
+            question.task_id,
+            attachments,
+        )?;
+        self.given.taken(question.session_id, &files);
+        // A file of the folder, given by an editor, is one given like any other.
+        files.extend(edited.into_iter().map(|attached| {
+            let path = crate::editor::file_path(&attached.uri).ok();
+            let name = path.as_deref().and_then(std::path::Path::file_name);
+            oath_core::event::GivenFile {
+                artifact_id: attached.artifact_id,
+                name: name.map_or_else(
+                    || attached.uri.clone(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                media_type: attached.media_type,
+                path: path.map(|path| path.to_string_lossy().into_owned()),
+            }
+        }));
         // Attributed to the turn that waits on it, when one does.
         let waiting = self
             .waiting_turn(question.session_id)?
@@ -162,6 +197,7 @@ impl InProcessSessionRuntime {
                 question_id,
                 answer: answer.clone(),
                 answered_by: by,
+                files,
             }),
         )
         .principal(by)

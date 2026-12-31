@@ -32,8 +32,9 @@
 //! result carries; [`waits`] holds a call from code inside its execution for its person's answer, its children, a
 //! process or its person's sign-in. What an execution displays is kept by `displays`: each representation a `DISPLAY`
 //! artifact, each display recorded as `kernel.display.produced` as it arrives, and a line per display in the
-//! execution's observation. An image of the session that `artifact.view` reads is shown to the model once, beside its
-//! result, in the call after the view, and withheld where no route takes one ([`observation`]); one classed
+//! execution's observation. An image of the session, or of its folder, that `artifact.view` reads is shown to the
+//! model beside its result, for the rest of the turn and into the next while there is room for it (`looks`), and
+//! withheld where no route takes one ([`observation`]); one classed
 //! `SENSITIVE` or `SECRET_ADJACENT` is shown only where the route keeps it on the host, its call asks routing for
 //! such a route, and where none that takes an image can be had it is withheld, saying why. [`kernel_environments`]
 //! records the packages a person adds for a folder, mounted into each of its kernels.
@@ -531,9 +532,11 @@
 pub mod accounts;
 pub mod action;
 pub mod agents;
+mod asking;
 pub mod budget;
 mod calls;
 pub mod checkpoint;
+mod citing;
 pub mod client_sign_in;
 pub mod cloud_identity;
 pub mod config;
@@ -547,12 +550,15 @@ pub mod error;
 pub mod eval;
 mod examples;
 pub mod extensions;
+mod files;
 pub mod first_run;
 pub mod gateway;
+pub mod given;
 pub mod grant_sweep;
 pub mod grants;
 pub mod handed;
 pub mod harness;
+mod hearing;
 pub mod history_tools;
 pub mod host_commands;
 pub mod inspect;
@@ -562,6 +568,7 @@ pub mod interruption;
 pub mod kernel_environments;
 pub mod kernels;
 pub mod leases;
+mod looks;
 pub mod mcp_sign_in;
 pub mod memory;
 pub mod memory_tools;
@@ -803,6 +810,14 @@ pub use oath_execution::program_agent::tools_link::{
 /// The host's own executable, opened at its start and bound into its
 /// sandboxes from that descriptor, never its path.
 pub use oath_execution::sandbox::executable::HostExecutable;
+
+/// This host's own folder of its person's runtime directory, gone with the host however
+/// it ends: `None` where the platform names no such directory.
+#[must_use]
+pub fn host_run_folder() -> Option<std::path::PathBuf> {
+    use oath_execution::program_agent::start;
+    start::host_folder(&start::default_root()?)
+}
 /// The Landlock step's body, which the installed binary's hidden subcommand
 /// runs inside a sandbox before its command.
 pub use oath_execution::sandbox::landlock::{

@@ -654,6 +654,7 @@ mod tests {
     fn the_answer_is_one_p1_fragment_of_external_evidence_or_a_pointer() {
         let artifact = ArtifactId::generate();
         let message = UserMessageReceived {
+            files: Vec::new(),
             content: ContentRef::inline("").unwrap(),
             attachments: Vec::new(),
             integration_prompt: Some(invocation()),
@@ -677,6 +678,7 @@ mod tests {
         let pointer = super::fragment(&message, &|_| None).unwrap();
         assert!(pointer.renderings[0].text.contains("could not be read"));
         let plain = UserMessageReceived {
+            files: Vec::new(),
             integration_prompt: None,
             integration_prompt_answer: None,
             ..message
@@ -692,6 +694,7 @@ mod tests {
     #[test]
     fn later_turns_see_the_servers_words_indented_and_the_instruction_is_the_hosts() {
         let message = UserMessageReceived {
+            files: Vec::new(),
             content: ContentRef::inline("").unwrap(),
             attachments: Vec::new(),
             integration_prompt: Some(invocation()),

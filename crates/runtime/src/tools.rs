@@ -46,7 +46,7 @@ use oath_core::event::ContentRef;
 use oath_core::ids::{ArtifactId, OperationId};
 use oath_core::operation::{OperationStatus, RecoveryStrategy};
 use oath_execution::capability::artifact::{
-    ArtifactCapability, ArtifactLine, ArtifactReadRequest, ArtifactSearchRequest, ViewedImage,
+    ArtifactCapability, ArtifactLine, ArtifactReadRequest, ArtifactSearchRequest, Viewed,
 };
 use oath_execution::capability::filesystem::{
     FilesystemCapability, PatchRequest, ReadRequest, SearchRequest,
@@ -58,6 +58,8 @@ use oath_execution::{
     Authorization, CapabilityContext, CapabilityError, DispatchMark, ResultPayload,
 };
 use oath_inference::contract::{ToolCall, ToolDescriptor};
+
+use crate::files::ViewRequest;
 
 /// How much of a tool result reaches the model as an observation.
 ///
@@ -155,10 +157,12 @@ pub struct ToolOutcome {
     /// returned, recorded on its `operation.completed`. `None` for every other
     /// call.
     pub evidence_authority: Option<oath_core::authority::EvidenceAuthority>,
-    /// The image an `artifact.view` read, to go with its result into the
-    /// model's next context and no later one. Held in memory alone: its bytes
-    /// are the artifact's, never the record's.
-    pub viewed: Option<Arc<ViewedImage>>,
+    /// The images an `artifact.view` showed, to go with its result into the
+    /// model's context. Held in memory alone: their bytes are the artifacts',
+    /// never the record's.
+    pub viewed: Vec<Arc<Viewed>>,
+    /// What other models the call asked were paid: its turn's, as its own model's calls are.
+    pub spent: Vec<oath_core::inference::Usage>,
     /// The taints its result carries into the calling task, committed with
     /// its `operation.completed` and only if it completed: a read from a
     /// private source, or a joined child's or remote task's result, or a
@@ -224,6 +228,9 @@ pub struct ToolCatalog {
     /// an `EPHEMERAL` one. The broker refuses what its grants do not cover
     /// whatever is offered; offering more would only invite a refusal.
     child: Option<oath_core::workspace::WorkspaceMode>,
+    /// What reads a file from outside for this host, where it has a sandbox to read
+    /// one in.
+    files: Option<Arc<crate::files::Files>>,
     /// The overlay an implementer works in and the service that makes its
     /// change set, when this is an implementer's catalogue: its task's
     /// completion finalizes the overlay.
@@ -304,6 +311,7 @@ impl ToolCatalog {
             messages: None,
             extensions: None,
             child: None,
+            files: None,
             overlay: None,
             program: None,
             programs: None,
@@ -866,8 +874,11 @@ impl ToolCatalog {
                         "constraints": { "type": "array", "items": { "type": "string" },
                                          "description": "Ids of this task's active constraints to bind the child by." },
                         "files": { "type": "array", "items": { "type": "string" },
-                                   "description": "Workspace paths to offer the child." },
-                        "artifacts": { "type": "array", "items": { "type": "string" } },
+                                   "description": "Workspace paths to offer the child: text is given to it, and a picture, a document or a recording is looked at for it." },
+                        "artifacts": { "type": "array", "items": { "type": "string" },
+                                       "description": "Artifacts to offer the child, a picture or a document among them looked at for it." },
+                        "unseen": { "type": "boolean",
+                                    "description": "Hand it a picture or a recording that no model it could run on sees or hears, for work on the file that needs neither." },
                         "capabilities": { "type": "array", "items": { "type": "string" },
                                           "description": "Defaults to the profile's ceiling." },
                         "budget": {
@@ -1044,6 +1055,28 @@ impl ToolCatalog {
     /// What looks like it holds a secret in this catalogue's workspace.
     pub(crate) fn secret_rules(&self) -> Arc<oath_execution::secret_paths::SecretRules> {
         self.filesystem.secret_rules()
+    }
+
+    /// The same catalogue, looking at files of every kind through `files`.
+    pub(crate) fn with_files(mut self, files: Option<Arc<crate::files::Files>>) -> Self {
+        self.files = files;
+        self
+    }
+
+    pub(crate) fn files(&self) -> Option<&crate::files::Files> {
+        self.files.as_deref()
+    }
+
+    pub(crate) fn output_store(&self) -> Option<&Arc<dyn oath_store::artifact::ArtifactStore>> {
+        self.output.as_ref()
+    }
+
+    pub(crate) fn filesystem(&self) -> &dyn FilesystemCapability {
+        self.filesystem.as_ref()
+    }
+
+    pub(crate) fn artifact_capability(&self) -> &dyn ArtifactCapability {
+        self.artifacts.as_ref()
     }
 
     /// Whether this catalogue offers `history.mine`.
@@ -1484,23 +1517,64 @@ impl ToolCatalog {
     /// image: a host whose routes take none never offers a tool that could only
     /// be refused.
     #[must_use]
-    pub fn view_descriptor() -> ToolDescriptor {
+    pub fn view_descriptor(reads: bool) -> ToolDescriptor {
+        let part = |what: &str| serde_json::json!({ "type": "string", "description": what });
+        let seconds =
+            |what: &str| serde_json::json!({ "type": "number", "minimum": 0, "description": what });
+        let mut properties = serde_json::json!({
+            "path": part("A file of the workspace."),
+            "artifact_id": part("In place of `path`."),
+            "region": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "The part of the picture, or of each page, to show: [left, top, \
+                                width, height], in thousandths of its sides."
+            },
+            "closely": {
+                "type": "boolean",
+                "description": "Show it at the finest detail there is, at a greater cost."
+            }
+        });
+        let mut description =
+            "Look at a file of the workspace by its `path`, or at an artifact of \
+             this session by its `artifact_id`: a picture, such as a screenshot or a plot your \
+             Python code displayed"
+                .to_owned();
+        if reads {
+            description.push_str(
+                "; or a PDF, a Word document, slides, a spreadsheet, a video or a recording. Its \
+                 words become an artifact you can search and read, and what you ask for of it is \
+                 shown: `pages` of a document or slides, `cells` of a `sheet`, a time of a video \
+                 or a recording. A document shows its first pages where you name none",
+            );
+            let more = serde_json::json!({
+                "pages": part("Which pages or slides: `5`, `3-7` or `3-`."),
+                "sheet": part("Which sheet of a spreadsheet, by its name."),
+                "cells": part("Which of its cells: `B2:F40`, `B:F` or `2:40`."),
+                "from_seconds": seconds("From when in a recording."),
+                "to_seconds": seconds("Until when."),
+                "frames_per_second": seconds("How often to show a frame of a video.")
+            });
+            if let (Some(all), serde_json::Value::Object(more)) = (properties.as_object_mut(), more)
+            {
+                all.extend(more);
+            }
+        }
+        description.push_str(
+            ". What is shown stays with this call's result while the turn has room for it. A \
+             large picture is shown as a smaller copy: to read small print or a detail, ask for a \
+             `region` of it, which is shown at its own size, or look `closely`. Anything else is \
+             refused, saying why.",
+        );
         ToolDescriptor {
             name: "artifact.view".into(),
-            description: format!(
-                "See one image artifact of this session, such as a plot your Python code \
-                 displayed: it is shown to you once, with this call's result, in your next \
-                 step, and later steps keep only the result's line. Only {} of at most {} \
-                 bytes; refused, saying why, for anything else, and when the model serving \
-                 you takes no image.",
-                oath_core::image::VIEWABLE_MEDIA_TYPES.join(", "),
-                oath_core::image::MAX_VIEW_BYTES
-            ),
+            description,
             input_schema: serde_json::json!({
                 "type": "object",
-                "required": ["artifact_id"],
                 "additionalProperties": false,
-                "properties": { "artifact_id": { "type": "string" } }
+                "properties": properties
             }),
         }
     }
@@ -1677,15 +1751,23 @@ impl ToolCatalog {
             // reaches its model on this host's network, is the loop's to say,
             // before it runs ([`PreparedCall::on_route`]); until it says,
             // neither.
-            "artifact.view" => parse::<ViewRequest>(&call.arguments).and_then(|request| {
-                Ok((
-                    self.artifacts.authorize_read(context)?,
-                    PreparedRequest::ArtifactView {
-                        artifact_id: request.artifact_id,
-                        route: ViewRoute::default(),
-                    },
-                ))
-            }),
+            // A file of the workspace is read as `inspect.file` reads one, a
+            // secret one asked about first.
+            "artifact.view" => parse::<ViewRequest>(&call.arguments)
+                .and_then(|request| request.checked(call.call_id == HOSTS))
+                .and_then(|request| {
+                    let authorization = match request.path() {
+                        Some(path) => self.filesystem.authorize_read_file(context, path)?,
+                        None => self.artifacts.authorize_read(context)?,
+                    };
+                    Ok((
+                        authorization,
+                        PreparedRequest::ArtifactView {
+                            request: Box::new(request),
+                            route: Box::default(),
+                        },
+                    ))
+                }),
             // Running Python is running a process.
             "python.execute" => parse::<PythonRequest>(&call.arguments)
                 .and_then(PythonRequest::checked)
@@ -1719,12 +1801,15 @@ impl ToolCatalog {
                         // its arguments.
                         request.at_turn_end = host_join;
                         let authorization = capability.authorize_spawn(context)?;
-                        let targets = host.join_targets(
+                        let mut targets = host.join_targets(
                             context.agent_id,
                             &request.agent_ids,
                             &request.remote_task_ids,
                             &request.program_task_ids,
                         )?;
+                        if targets.is_empty() && !host_join {
+                            targets = host.paused_programs(context.agent_id)?;
+                        }
                         // What ends it early: its workers' unread questions
                         // and blocks, of which the host's own join shows a
                         // program's alone.
@@ -2194,6 +2279,7 @@ impl ToolCatalog {
                 state: success.state,
                 evidence_authority: None,
                 viewed: success.viewed,
+                spent: success.spent,
                 needs_sign_in: false,
                 taints: success.taints,
             },
@@ -2263,7 +2349,8 @@ impl ToolCatalog {
                     read_messages: success.read_messages,
                     state: success.state,
                     evidence_authority: None,
-                    viewed: None,
+                    viewed: Vec::new(),
+                    spent: Vec::new(),
                     needs_sign_in: false,
                     taints: success.taints,
                 }
@@ -2513,7 +2600,8 @@ impl ToolCatalog {
                     sources: Vec::new(),
                     read_messages: Vec::new(),
                     state: Vec::new(),
-                    viewed: None,
+                    viewed: Vec::new(),
+                    spent: Vec::new(),
                     taints: Vec::new(),
                     bound: MAX_OBSERVATION_BYTES,
                 }
@@ -2555,7 +2643,8 @@ impl ToolCatalog {
                     sources: Vec::new(),
                     read_messages: Vec::new(),
                     state: Vec::new(),
-                    viewed: None,
+                    viewed: Vec::new(),
+                    spent: Vec::new(),
                     taints: Vec::new(),
                     bound: MAX_OBSERVATION_BYTES,
                 }
@@ -2827,29 +2916,8 @@ impl ToolCatalog {
             // before anything is read; then whatever is not an image of this
             // session a model is shown, and one classed to stay on the host
             // where the route does not reach its model on this host's network.
-            PreparedRequest::ArtifactView { artifact_id, route } => {
-                if !route.takes_images {
-                    return Err(CapabilityError::UnsupportedOperation {
-                        detail: format!(
-                            "this session's current route does not accept IMAGE, so no image \
-                             can be shown to it; artifact {artifact_id}'s line says what it is"
-                        ),
-                    });
-                }
-                let viewed =
-                    self.artifacts
-                        .view_authorized(&authorization, artifact_id, route.on_host)?;
-                let facts = viewed.facts;
-                let value = serde_json::json!({
-                    "artifact_id": artifact_id,
-                    "media_type": facts.media_type,
-                    "width": facts.width,
-                    "height": facts.height,
-                    "size": viewed.bytes.len(),
-                });
-                let mut success = Success::text(viewed_line(&viewed)).with_value(&value);
-                success.viewed = Some(Arc::new(viewed));
-                Ok(success)
+            PreparedRequest::ArtifactView { request, route } => {
+                self.look(&authorization, &request, *route).await
             }
         }
     }
@@ -2918,6 +2986,9 @@ fn descriptor_for_programs(descriptor: &mut ToolDescriptor) {
     }
 }
 
+/// How the host names a call it makes itself: no provider's name for one is this.
+pub(crate) const HOSTS: &str = "host";
+
 /// What the route whose answer called an `artifact.view` is to it, as the
 /// loop says before the view runs ([`PreparedCall::on_route`]). Neither,
 /// until it says, so a view never told is refused.
@@ -2930,30 +3001,15 @@ pub struct ViewRoute {
     /// process: what an image classed `SENSITIVE` or `SECRET_ADJACENT` is
     /// shown only.
     pub on_host: bool,
-}
-
-/// What an `artifact.view`'s result says, in every context that carries it:
-/// the image's media type, size and artifact, and that it went once with
-/// this result into the next model call.
-fn viewed_line(viewed: &ViewedImage) -> String {
-    let facts = viewed.facts;
-    format!(
-        "artifact {}: {}, {}x{} pixels, {} bytes, viewed. The image goes with this result into \
-         the next model call only, unless that call's context leaves it out; view it again to \
-         see it again.",
-        viewed.artifact_id,
-        facts.media_type,
-        facts.width,
-        facts.height,
-        viewed.bytes.len()
-    )
-}
-
-/// `artifact.view`'s arguments.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ViewRequest {
-    artifact_id: ArtifactId,
+    /// What files its model's provider reads itself, and the most of each.
+    pub files: oath_inference::files::FilesTaken,
+    /// How much of its model's input one look may take, in tokens, where that is known.
+    pub room: Option<u64>,
+    /// What a page drawn is taken to cost of it, and one drawn to be looked at closely.
+    pub page_tokens: (u64, u64),
+    /// The most another model may be paid to write down what a recording says, in
+    /// micro-units, where its turn's cost is bounded.
+    pub may_spend_micros: Option<u64>,
 }
 
 /// Parse a process control call: its arguments, under its tool's name.
@@ -3035,7 +3091,8 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 sources: Vec::new(),
                 read_messages: Vec::new(),
                 state: Vec::new(),
-                viewed: None,
+                viewed: Vec::new(),
+                spent: Vec::new(),
                 taints: Vec::new(),
                 bound: MAX_OBSERVATION_BYTES,
             }
@@ -3049,7 +3106,8 @@ fn render_control(outcome: ControlOutcome) -> Success {
             sources: Vec::new(),
             read_messages: Vec::new(),
             state: Vec::new(),
-            viewed: None,
+            viewed: Vec::new(),
+            spent: Vec::new(),
             taints: Vec::new(),
             bound: MAX_OBSERVATION_BYTES,
         },
@@ -3077,7 +3135,8 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 sources: Vec::new(),
                 read_messages: Vec::new(),
                 state: Vec::new(),
-                viewed: None,
+                viewed: Vec::new(),
+                spent: Vec::new(),
                 taints: Vec::new(),
                 bound: MAX_OBSERVATION_BYTES,
             }
@@ -3204,7 +3263,7 @@ impl PreparedCall {
     /// nothing for any other call. A view never told is refused.
     pub fn on_route(&mut self, view_route: ViewRoute) {
         if let PreparedRequest::ArtifactView { route, .. } = &mut self.request {
-            *route = view_route;
+            **route = view_route;
         }
     }
 
@@ -3346,8 +3405,8 @@ enum PreparedRequest {
     /// `artifact.view`, and what the session's current route is to it,
     /// which the loop says.
     ArtifactView {
-        artifact_id: ArtifactId,
-        route: ViewRoute,
+        request: Box<ViewRequest>,
+        route: Box<ViewRoute>,
     },
     Python(PythonRequest),
     Skill(Box<crate::skills::SkillCall>),
@@ -3576,7 +3635,8 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
         read_messages: Vec::new(),
         state: Vec::new(),
         evidence_authority: None,
-        viewed: None,
+        viewed: Vec::new(),
+        spent: Vec::new(),
         needs_sign_in: matches!(error, CapabilityError::SignInNeeded { .. }),
         taints: Vec::new(),
     }
@@ -3595,14 +3655,16 @@ struct Carried {
     stopped: Option<(String, String)>,
 }
 
-struct Success {
+pub(crate) struct Success {
     observation: String,
-    artifacts: Vec<ArtifactId>,
+    pub(crate) artifacts: Vec<ArtifactId>,
     value: Option<serde_json::Value>,
     sources: Vec<oath_core::context::SourceFile>,
     read_messages: Vec<oath_core::ids::AgentMessageId>,
     state: Vec<oath_store::StateMutation>,
-    viewed: Option<Arc<ViewedImage>>,
+    pub(crate) viewed: Vec<Arc<Viewed>>,
+    /// What other models asked for it were paid.
+    pub(crate) spent: Vec<oath_core::inference::Usage>,
     taints: Vec<crate::taint::Tainting>,
     /// The most of `observation` recorded: [`MAX_OBSERVATION_BYTES`], or a
     /// file read's [`MAX_FILE_OBSERVATION_BYTES`].
@@ -3618,13 +3680,14 @@ impl Success {
             sources: Vec::new(),
             read_messages: Vec::new(),
             state: result.state,
-            viewed: None,
+            viewed: Vec::new(),
+            spent: Vec::new(),
             taints: result.taints,
             bound: MAX_OBSERVATION_BYTES,
         }
     }
 
-    fn text(observation: impl Into<String>) -> Self {
+    pub(crate) fn text(observation: impl Into<String>) -> Self {
         Self {
             observation: observation.into(),
             artifacts: Vec::new(),
@@ -3632,7 +3695,8 @@ impl Success {
             sources: Vec::new(),
             read_messages: Vec::new(),
             state: Vec::new(),
-            viewed: None,
+            viewed: Vec::new(),
+            spent: Vec::new(),
             taints: Vec::new(),
             bound: MAX_OBSERVATION_BYTES,
         }
@@ -3640,17 +3704,17 @@ impl Success {
 
     /// Recorded within `bound` rather than [`MAX_OBSERVATION_BYTES`]: a file
     /// read's, whose rendering fits its lines to the bound itself.
-    fn bounded_at(mut self, bound: usize) -> Self {
+    pub(crate) fn bounded_at(mut self, bound: usize) -> Self {
         self.bound = bound;
         self
     }
 
-    fn with_sources(mut self, sources: Vec<oath_core::context::SourceFile>) -> Self {
+    pub(crate) fn with_sources(mut self, sources: Vec<oath_core::context::SourceFile>) -> Self {
         self.sources = sources;
         self
     }
 
-    fn with_value(mut self, value: &impl serde::Serialize) -> Self {
+    pub(crate) fn with_value(mut self, value: &impl serde::Serialize) -> Self {
         self.value = serde_json::to_value(value).ok();
         self
     }
@@ -4226,21 +4290,29 @@ mod tests {
     }
 
     // `artifact.view` is offered apart, by a host whose deployments take an
-    // image; it takes one artifact, is a read that is safe to retry, and is
+    // image; it takes a file or an artifact, is a read that is safe to retry, and is
     // offered to a child in every view, as `artifact.read` is, whose grant
     // decides it.
     #[test]
     fn the_view_is_offered_apart_and_is_a_read() {
         assert!(!ToolCatalog::offers("artifact.view"));
-        let view = ToolCatalog::view_descriptor();
+        let view = ToolCatalog::view_descriptor(true);
         assert_eq!(view.name, "artifact.view");
-        assert_eq!(
-            view.input_schema["required"],
-            serde_json::json!(["artifact_id"])
-        );
         assert_eq!(view.input_schema["additionalProperties"], false);
-        assert!(view.description.contains("image/png"));
-        assert!(!view.description.contains("svg"));
+        let asked = |arguments: serde_json::Value| {
+            parse::<ViewRequest>(&arguments.to_string()).and_then(|request| request.checked(false))
+        };
+        let id = ArtifactId::generate();
+        assert!(asked(serde_json::json!({ "artifact_id": id })).is_ok());
+        assert!(asked(serde_json::json!({ "path": "a.png", "closely": true })).is_ok());
+        assert!(asked(serde_json::json!({})).is_err(), "nothing named");
+        assert!(asked(serde_json::json!({ "path": "a.png", "artifact_id": id })).is_err());
+        assert!(
+            asked(serde_json::json!({ "path": "a.png", "region": [900, 0, 200, 10] })).is_err()
+        );
+        let pictures_alone = ToolCatalog::view_descriptor(false);
+        assert!(!pictures_alone.input_schema.to_string().contains("pages"));
+        assert!(!pictures_alone.description.contains("PDF"));
         assert_eq!(recovery_for("artifact.view"), RecoveryStrategy::SafeRetry);
         use oath_core::workspace::WorkspaceMode as Mode;
         for mode in [Mode::SnapshotRo, Mode::OverlayRw, Mode::Ephemeral] {

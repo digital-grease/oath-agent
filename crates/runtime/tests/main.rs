@@ -54,6 +54,7 @@ mod kernel_restart;
 mod live_chat;
 mod live_provider;
 mod local_mcp_servers;
+mod looking_at_files;
 mod mcp_accounts;
 mod mcp_calls;
 mod mcp_resources_prompts;

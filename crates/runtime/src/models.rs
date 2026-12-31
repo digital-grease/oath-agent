@@ -339,6 +339,8 @@ pub(crate) struct Registries {
     /// Whether any deployment serves a memory workload, without which the
     /// rules curate alone.
     pub(crate) curates: bool,
+    /// Whether any is named to write down what is said in a recording.
+    pub(crate) transcribes: bool,
 }
 
 /// What policy permits routing to do for one invocation in `context`: each
@@ -583,9 +585,13 @@ pub(crate) fn load(
         b.deployment.serves(WorkloadClass::MemoryExtraction)
             || b.deployment.serves(WorkloadClass::MemoryConsolidation)
     });
+    let transcribes = all
+        .iter()
+        .any(|b| b.deployment.serves(WorkloadClass::Transcription));
     Ok(Registries {
         registry: registry(&all),
         curates,
+        transcribes,
     })
 }
 
@@ -1165,6 +1171,7 @@ fn record_deployment(
             cache_write_micros_per_mtok: p.cache_write_micros_per_mtok,
             lasting_cache_write_micros_per_mtok: p.lasting_cache_write_micros_per_mtok,
             reasoning_micros_per_mtok: p.reasoning_micros_per_mtok,
+            sound_minute_micros: p.sound_minute_micros,
             long: p.long,
         };
         // A price the file does not date took effect when first recorded,
@@ -1384,6 +1391,48 @@ fn adapter(
             Arc::clone(resolver),
             https()?,
         ))),
+        // A model that takes sound alone is asked for its words, in its provider's own
+        // form for that.
+        AdapterPlan::Configured if planned.model.only_hears() => {
+            use oath_inference::transcription::{TranscriptionAdapter, TranscriptionDeployment};
+            if binding
+                .as_ref()
+                .is_some_and(|binding| binding.credential_type != CredentialType::ApiKey)
+                || deployment.provider == ProviderKind::Anthropic
+            {
+                return Err(RuntimeError::Configuration(format!(
+                    "deployment `{}` writes down what is said, which only a key of OpenAI's or \
+                     Google's, or a server of your own, serves",
+                    deployment.name
+                )));
+            }
+            Ok(Arc::new(TranscriptionAdapter::new(
+                TranscriptionDeployment {
+                    provider: deployment.provider,
+                    model: deployment.provider_model.clone(),
+                    endpoint: deployment.endpoint.clone(),
+                    constraints,
+                    binding: binding.map(|binding| CredentialBinding {
+                        id: binding.id,
+                        name: binding.name,
+                        kind: CredentialKind::ApiKey,
+                        provider: deployment.provider.config_name().to_owned(),
+                        sources: binding.storage_ref,
+                    }),
+                    timeout: planned
+                        .deployment
+                        .timeout
+                        .unwrap_or(oath_inference::transcription::DEFAULT_TIMEOUT),
+                    reach: if planned.deployment.local_network {
+                        oath_inference::http::Reach::ThisNetwork { plain_http: true }
+                    } else {
+                        oath_inference::http::Reach::Anywhere
+                    },
+                },
+                Arc::clone(resolver),
+                https()?,
+            )))
+        }
         AdapterPlan::Configured => match deployment.provider {
             ProviderKind::Anthropic => {
                 let binding = binding.expect("a live deployment of Anthropic names its binding");

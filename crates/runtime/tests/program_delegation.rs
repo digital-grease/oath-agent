@@ -1320,6 +1320,41 @@ fn paused(event: &DomainEvent) -> bool {
     matches!(event, DomainEvent::ProgramTaskPaused(_))
 }
 
+// A task may stop just before it is waited for, with nothing else running: a join that names
+// none says where it stands, not that there is nothing to wait for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_after_a_task_paused_says_where_it_stands() {
+    let lab = Arc::new(Lab::new().await);
+    let (emptying, script) = (Arc::clone(&lab), Arc::clone(&lab));
+    let model = model(vec![
+        fixed(delegate("implementer", &["DO step one", "DO wait"])),
+        Box::new(move |body| {
+            emptying.wait_for("one", |e| matches!(e, DomainEvent::ProgramStepEnded(_)));
+            emptying.plan(&[window("Gemini Neon", 0.0, Some("2036-01-01T00:00:00Z"))]);
+            call(
+                "agents.message",
+                json!({"to_program_task": task_in(body), "type": "COORDINATION",
+                       "body": "Go on."}),
+            )
+        }),
+        Box::new(move |_| {
+            script.wait_for("paused", paused);
+            call("agents.join", json!({}))
+        }),
+        fixed(said("later, then")),
+    ])
+    .await;
+    let host = lab.host(&model);
+    let session = host.create_session("a").await.unwrap();
+    lab.say(&host, session, "write it").await;
+    let joins = lab.observed(session, "agents.join");
+    assert!(
+        joins[0].1.contains("nothing left until 2036-01-01"),
+        "{joins:?}"
+    );
+    host.shutdown().await;
+}
+
 // A plan with nothing left begins no task, and says when it returns; one that
 // runs out part way pauses the task with its work kept, and another model whose
 // limit is left goes on with it.

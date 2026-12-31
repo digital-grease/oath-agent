@@ -113,10 +113,30 @@ fn input_part(part: Part) -> Value {
 fn input_part_ref(part: &Part) -> Value {
     match part {
         Part::Text(text) => json!({ "type": "input_text", "text": text }),
-        Part::Image { media_type, data } => json!({
+        Part::Image {
+            media_type,
+            data,
+            closely,
+        } => json!({
             "type": "input_image",
             "image_url": format!("data:{media_type};base64,{data}"),
-            "detail": "auto",
+            // What it reads a picture at unasked, which a model before its
+            // newest takes for less than the whole of it.
+            "detail": if *closely { "original" } else { "auto" },
+        }),
+        Part::File { whole, data, .. } if whole.essence.starts_with("audio/") => json!({
+            "type": "input_audio",
+            "audio_url": format!("data:{};base64,{data}", whole.essence),
+        }),
+        Part::File {
+            whole,
+            data,
+            closely,
+        } => json!({
+            "type": "input_file",
+            "filename": whole.name,
+            "file_data": format!("data:{};base64,{data}", whole.essence),
+            "detail": if *closely { "high" } else { "auto" },
         }),
     }
 }
@@ -155,6 +175,28 @@ const IMAGE_SQUARES: crate::scale::Squares = crate::scale::Squares {
     most: 30_000,
 };
 
+/// What a page of a PDF is taken to cost beside its words.
+///
+/// **Provisional**: OpenAI's pages name no figure; this is a page drawn whole at the size
+/// its `high` detail allows a picture.
+const FILE_PAGE_TOKENS: u64 = 3_000;
+
+/// The kinds of recording it hears.
+const SOUNDS: &[&str] = &[
+    "audio/wav",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/webm",
+    "audio/ogg",
+];
+
+/// What a second of sound costs: 1,200 tokens a minute.
+const SOUND_TOKENS: u64 = 20;
+
+/// The most bytes of files a call carries: 50 MB in all, as its pages say, kept to once
+/// written as text.
+const FILE_BYTES: u64 = 34 * 1024 * 1024;
+
 /// The namespace a plan's request offers its tools in, the form OpenAI's
 /// plan route takes them.
 pub const PLAN_NAMESPACE: &str = "host";
@@ -189,6 +231,9 @@ struct Takes {
     /// Calls held to their tools' schemas where they can be, by leaving `strict`
     /// unsaid.
     held: bool,
+    /// A picture looked at closely, as it is, which a model before some takes no
+    /// such word for.
+    closely: bool,
 }
 
 impl Takes {
@@ -199,6 +244,7 @@ impl Takes {
         inside: true,
         summary: true,
         held: true,
+        closely: true,
     };
 
     /// What to send instead of this to a server that refused a request saying
@@ -206,6 +252,13 @@ impl Takes {
     /// nothing where it names nothing of it.
     fn without(self, said: &str, showed: bool) -> Option<Self> {
         let names = |word: &str| said.contains(word);
+        // Before a picture's place is judged: it may be named by its place.
+        if self.closely && showed && (names(".detail") || names("'original'")) {
+            return Some(Self {
+                closely: false,
+                ..self
+            });
+        }
         if showed && self.inside && (names("].output") || names("'output'")) {
             return Some(Self {
                 inside: false,
@@ -473,6 +526,8 @@ pub struct OpenaiAdapter {
     takes: Mutex<Takes>,
     /// The schemas its server refused.
     refused: fitting::Refused,
+    /// What its server was found to take of files.
+    files: crate::files::Refusals,
     /// Whether its server counts a prompt it is asked to.
     counts: AtomicBool,
 }
@@ -505,6 +560,7 @@ impl OpenaiAdapter {
             shown: ThinkingShown::default(),
             takes: Mutex::new(Takes::ALL),
             refused: fitting::Refused::default(),
+            files: crate::files::Refusals::default(),
             counts: AtomicBool::new(true),
         }
     }
@@ -529,6 +585,7 @@ impl OpenaiAdapter {
             shown: ThinkingShown::default(),
             takes: Mutex::new(Takes::ALL),
             refused: fitting::Refused::default(),
+            files: crate::files::Refusals::default(),
             // The plan's route documents no way to ask.
             counts: AtomicBool::new(false),
         }
@@ -656,18 +713,22 @@ impl OpenaiAdapter {
         sending: &Sending,
     ) -> Result<Rendering, ProviderError> {
         let carry = sending.carry;
+        let mut rendered = split(
+            request,
+            &self.deployment.constraints,
+            images,
+            Pairing::Native,
+        )?;
+        if !sending.takes.closely {
+            rendered = rendered.seen_plainly();
+        }
         let Rendered {
             system,
             user,
             stable_end,
             pairs,
             words,
-        } = split(
-            request,
-            &self.deployment.constraints,
-            images,
-            Pairing::Native,
-        )?;
+        } = rendered;
         let (tools, names) = tool_names(request)?;
         let constraints = &self.deployment.constraints;
         let max_output_tokens = request
@@ -805,7 +866,12 @@ impl OpenaiAdapter {
             }
             let mut shown: Vec<Value> = Vec::new();
             for pair in order.iter().map(|&at| &answer[at]) {
-                let inside = takes.inside && !pair.images.is_empty();
+                // Sound stands in a message alone, by the API's own list of what a call's
+                // output may hold.
+                let heard = pair.images.iter().any(|part| {
+                    matches!(part, Part::File { whole, .. } if whole.essence.starts_with("audio/"))
+                });
+                let inside = takes.inside && !pair.images.is_empty() && !heard;
                 showed |= inside;
                 let output = if inside {
                     std::iter::once(json!({ "type": "input_text", "text": pair.output }))
@@ -825,7 +891,7 @@ impl OpenaiAdapter {
                 if !pair.images.is_empty() {
                     shown.push(json!({
                         "type": "input_text",
-                        "text": format!("The image call {} returned:", pair.call_id),
+                        "text": format!("What call {} showed:", pair.call_id),
                     }));
                 }
                 shown.extend(pair.images.iter().map(input_part_ref));
@@ -1008,10 +1074,27 @@ impl OpenaiAdapter {
         ])
     }
 
+    /// What `request` came to, its files left out where the server takes none, or not one
+    /// of these.
+    async fn answered(
+        &self,
+        request: &InferenceRequest,
+        streamed: bool,
+    ) -> Result<Answered, ProviderError> {
+        let carried = self.files.carried(request);
+        match self.answered_with_files(&carried, streamed).await {
+            Err(error) => match self.files.less(&carried, &error) {
+                Some(less) => self.answered_with_files(&less, streamed).await,
+                None => Err(error),
+            },
+            answered => answered,
+        }
+    }
+
     /// `request` answered, whole or `streamed`, sent again without the
     /// reasoning state its server refuses it for. Each time it is sent with
     /// less, so it ends.
-    async fn answered(
+    async fn answered_with_files(
         &self,
         request: &InferenceRequest,
         streamed: bool,
@@ -1047,6 +1130,18 @@ impl OpenaiAdapter {
                 }
                 Err(error) => error,
             };
+            // A file its results may not hold may stand after them; one it takes nowhere
+            // is left out.
+            if let Some(refuses) = crate::files::refuses_one(request, &error) {
+                if refuses == crate::files::Refuses::AnySuch
+                    && beside.showed
+                    && sending.takes.inside
+                {
+                    sending.takes.inside = false;
+                    continue;
+                }
+                return Err(error);
+            }
             let Some((less, for_life)) =
                 without(&sending, asked, &placed, beside, &error, self.own())
             else {
@@ -1232,6 +1327,7 @@ fn usage_of(response: &Value, paid: Paid) -> Usage {
         cached_input_tokens: cached,
         cache_write_tokens: written,
         lasting_cache_write_tokens: lasting,
+        sound_millis: None,
         price_percent: (!plan && percent != 100).then_some(percent),
         cost_micros: plan.then_some(0),
         provider_reported: true,
@@ -1835,7 +1931,7 @@ fn counted_prompt(message: &str) -> Option<u64> {
 
 /// A non-200 response, normalized: an error status, which the provider does
 /// not bill.
-fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
+pub(crate) fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
     error_said(response, request_id).reported()
 }
 
@@ -1937,6 +2033,41 @@ impl ProviderAdapter for OpenaiAdapter {
         oath_core::inference::ProviderKind::Openai
     }
 
+    fn attached_bytes(&self) -> u64 {
+        if self.own() {
+            FILE_BYTES
+        } else {
+            oath_core::image::MAX_CALL_IMAGE_BYTES
+        }
+    }
+
+    fn files_taken(&self) -> crate::files::FilesTaken {
+        let most = crate::files::Most {
+            kinds: crate::files::PDF,
+            bytes: self.attached_bytes(),
+            pages: 1_000,
+            millis: 20 * 60 * 1_000,
+            tokens: FILE_PAGE_TOKENS,
+        };
+        let taken = crate::files::FilesTaken {
+            pdf: Some(most),
+            // Of what an office program writes it reads the words alone, which this host
+            // gives with the pictures in it.
+            office: None,
+            // Only on a key.
+            sound: (!self.on_a_plan()).then_some(crate::files::Most {
+                kinds: SOUNDS,
+                tokens: SOUND_TOKENS,
+                ..most
+            }),
+            video: None,
+            parts: false,
+            cites: false,
+        };
+        self.files
+            .within(taken.of(&self.deployment.constraints.supported_modalities))
+    }
+
     fn constraints(&self) -> ModelConstraints {
         self.deployment.constraints.clone()
     }
@@ -1968,6 +2099,7 @@ impl ProviderAdapter for OpenaiAdapter {
         if !self.counts.load(Ordering::Relaxed) {
             return None;
         }
+        let request = &*self.files.carried(request);
         let prepared = crate::scale::prepare_off_executor(request, self.image_target())
             .await
             .ok()?;
@@ -1992,6 +2124,9 @@ impl ProviderAdapter for OpenaiAdapter {
     /// pixels an image covers as it is sent, its models reading one whole. One
     /// whose size is not known costs what a picture of a megapixel does.
     fn estimate_attachment_tokens(&self, attachment: &oath_core::context::Attachment) -> u64 {
+        if let Some(whole) = &attachment.whole {
+            return crate::files::estimated(whole, FILE_PAGE_TOKENS, SOUND_TOKENS);
+        }
         let pixels = attachment.pixels.unwrap_or(oath_core::image::Pixels {
             width: 1_000,
             height: 1_000,

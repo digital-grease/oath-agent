@@ -55,6 +55,7 @@
 use std::sync::Arc;
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use oath_core::ids::{ChangeSetId, ExtensionId, SessionId};
 use oath_protocol::client::{Client, ClientError, EventStream};
@@ -67,6 +68,7 @@ use oath_protocol::dto::{LeftOutDirectory, RestorePointListing, UndoTarget};
 use oath_protocol::envelope::EventFrame;
 use tokio::io::AsyncBufReadExt;
 
+use crate::giving::Typed;
 use crate::render::Renderer;
 
 /// Why the shell stopped.
@@ -170,14 +172,32 @@ impl<I: tokio::io::AsyncRead + Unpin + Send> LineSource for ReadLines<'_, I> {
     }
 }
 
+/// The prompt that makes a session, and the files its person gave with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FirstPrompt {
+    /// The prompt.
+    pub text: String,
+    /// The files, given to the session once it is there.
+    pub files: Vec<crate::giving::Wanted>,
+}
+
+impl From<String> for FirstPrompt {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            files: Vec::new(),
+        }
+    }
+}
+
 /// The presentation client.
 #[derive(Debug)]
 pub struct Shell {
     client: Arc<Client>,
     session_id: SessionId,
     /// A prompt to send as the shell attaches, as if typed: the first
-    /// prompt of a session made by it.
-    first_prompt: Option<String>,
+    /// prompt of a session made by it, and the files given with it.
+    first_prompt: Option<FirstPrompt>,
     /// Whether the shell recaps the session's last exchange from what it
     /// replays rather than showing the replay.
     recap: bool,
@@ -198,8 +218,8 @@ impl Shell {
     /// The same shell, sending `prompt` as it attaches, as if the person
     /// typed it: a session's first prompt, which made it.
     #[must_use]
-    pub fn with_first_prompt(mut self, prompt: String) -> Self {
-        self.first_prompt = Some(prompt);
+    pub fn with_first_prompt(mut self, prompt: impl Into<FirstPrompt>) -> Self {
+        self.first_prompt = Some(prompt.into());
         self
     }
 
@@ -357,7 +377,12 @@ impl Shell {
             }
         }
 
-        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(8);
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<Sent>(8);
+        // The files the person gives with their next message, and what the host says of each.
+        let mut giving = crate::giving::Giving::default();
+        let (given_tx, mut given_rx) = tokio::sync::mpsc::channel::<crate::giving::Answered>(8);
+        let (wanted_tx, mut wanted_rx) =
+            tokio::sync::mpsc::channel::<Result<Vec<crate::giving::Wanted>, String>>(8);
         let (said_tx, mut said_rx) = tokio::sync::mpsc::channel::<Vec<String>>(8);
         // The model the session's route holds and the level its turns
         // prefer, read again quietly where they may have changed, for the
@@ -389,18 +414,55 @@ impl Shell {
         // shell while one is outstanding: the person asked for something, and
         // the events it produces are what they asked to see.
         let mut awaiting = 0u64;
+        // The message that goes next, its files answered.
+        let mut to_send: Option<String> = None;
         // The prompt that made the session, sent as if typed.
-        if let Some(prompt) = self.first_prompt.clone() {
-            match send_prompt(&self.client, session_id, prompt, &sent_tx) {
-                Ok(()) => {
-                    outcome.prompts_sent += 1;
-                    awaiting += 1;
-                }
-                Err(why) => renderer.line(&format!("(not sent: {why})")),
+        if let Some(FirstPrompt { text, files }) = self.first_prompt.clone() {
+            for wanted in files {
+                giving.add(wanted);
             }
+            to_send = giving.message(text);
+            giving.go_on(&self.client, Some(session_id), &given_tx);
         }
 
         loop {
+            // An MCP prompt the person invokes, with their words after `--`; a command that
+            // cannot be read is not sent at all.
+            while let Some(line) = to_send.take().or_else(|| giving.waited(renderer)) {
+                // An answer to the agent's question takes the files as a message does.
+                if let Some(command) = oath_protocol::client_commands::named(&line)
+                    && command.name == ":answer"
+                {
+                    match question_answer(&mut questions, after_name(command, &line)) {
+                        Err(why) => renderer.line(&format!("(not answered: {why})")),
+                        Ok((question, words)) => {
+                            let client = Arc::clone(&self.client);
+                            let (files, sent) = (giving.take(renderer), sent_tx.clone());
+                            awaiting += 1;
+                            tokio::spawn(async move {
+                                let _ = sent
+                                    .send(answer(&client, question, words, files).await)
+                                    .await;
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let files = giving.take(renderer);
+                match send_prompt(&self.client, session_id, line, files, &sent_tx) {
+                    Ok(()) => {
+                        outcome.prompts_sent += 1;
+                        awaiting += 1;
+                    }
+                    Err((why, files)) => {
+                        giving.put_back(files, renderer);
+                        renderer.line(&format!("(not sent: {why})"));
+                    }
+                }
+            }
+            if !input_open && awaiting == 0 && !giving.holds() {
+                break;
+            }
             tokio::select! {
                 // Events first: a shell that answered input before drawing what
                 // already happened would show a stale session to type into.
@@ -645,18 +707,43 @@ impl Shell {
                     }
                 },
 
-                Some(result) = sent_rx.recv() => {
+                Some(Sent { said, unused }) = sent_rx.recv() => {
                     awaiting = awaiting.saturating_sub(1);
-                    if let Err(message) = result {
-                        renderer.line(&format!("(the prompt was refused: {message})"));
+                    if let Some(said) = said {
+                        renderer.line(&said);
                     }
-                    if !input_open && awaiting == 0 {
-                        break;
+                    giving.put_back(unused, renderer);
+                },
+
+                Some(wanted) = wanted_rx.recv() => {
+                    giving.came(wanted, renderer);
+                    giving.go_on(&self.client, Some(session_id), &given_tx);
+                },
+
+                Some(answered) = given_rx.recv() => {
+                    giving.answered(answered, renderer);
+                    if !input_open {
+                        // Nobody is there to answer what it needs.
+                        giving.typed("", renderer);
                     }
+                    giving.go_on(&self.client, Some(session_id), &given_tx);
                 },
 
                 line = lines.next_line(), if input_open => match line? {
                     Some(line) => {
+                        // What a file they give needs of them: its password as they typed
+                        // it, or a yes.
+                        let line = match giving.typed(&line, renderer) {
+                            Typed::Line => line,
+                            Typed::Answer => {
+                                giving.go_on(&self.client, Some(session_id), &given_tx);
+                                continue;
+                            }
+                            Typed::Message(line) => {
+                                to_send = giving.message(line);
+                                continue;
+                            }
+                        };
                         let line = line.trim().to_owned();
                         if line.is_empty() {
                             continue;
@@ -705,6 +792,14 @@ impl Shell {
                                 });
                                 continue;
                             }
+                            Some(":attach") => {
+                                attach(&mut giving, rest, folder.as_deref(), &wanted_tx);
+                                continue;
+                            }
+                            Some(":detach") => {
+                                giving.leave(rest, renderer);
+                                continue;
+                            }
                             Some(":new") => {
                                 // The session goes on; the opening asks for
                                 // the prompt that starts the new one.
@@ -731,17 +826,7 @@ impl Shell {
                                 continue;
                             }
                             Some(":answer") => {
-                                match question_answer(&mut questions, rest) {
-                                    Err(why) => renderer.line(&format!("(not answered: {why})")),
-                                    Ok((question, words)) => {
-                                        let client = Arc::clone(&self.client);
-                                        let said = said_tx.clone();
-                                        tokio::spawn(async move {
-                                            let lines = answer(&client, question, words).await;
-                                            let _ = said.send(lines).await;
-                                        });
-                                    }
-                                }
+                                to_send = giving.message(line);
                                 continue;
                             }
                             Some(":show approval") => {
@@ -1092,15 +1177,12 @@ impl Shell {
                             renderer.line(&misread(command));
                             continue;
                         }
-                        // An MCP prompt the person invokes, with their words
-                        // after `--`; a command that cannot be read is not
-                        // sent at all.
-                        match send_prompt(&self.client, session_id, line, &sent_tx) {
-                            Ok(()) => {
-                                outcome.prompts_sent += 1;
-                                awaiting += 1;
-                            }
-                            Err(why) => renderer.line(&format!("(not sent: {why})")),
+                        if giving.offers(&line, folder.as_deref().map(Path::new), renderer) {
+                            continue;
+                        }
+                        to_send = giving.message(line);
+                        if to_send.is_none() {
+                            renderer.line(ONCE_ATTACHED);
                         }
                     }
                     None => {
@@ -1108,8 +1190,9 @@ impl Shell {
                         // ending. Closing a client does not cancel a session,
                         // makes detaching a subscription change.
                         input_open = false;
-                        if awaiting == 0 {
-                            break;
+                        // Nobody is there to answer what a file needs.
+                        if let Typed::Message(line) = giving.typed("", renderer) {
+                            to_send = giving.message(line);
                         }
                     }
                 },
@@ -1141,11 +1224,11 @@ pub const NO_SESSION_YET: &str = "(there is no session here yet: your first prom
 ///
 /// [`ShellError::Input`] when the input cannot be read.
 pub async fn first_prompt<I, R>(
-    client: &Client,
+    client: &Arc<Client>,
     folder: &str,
     input: &mut tokio::io::BufReader<I>,
     renderer: &mut R,
-) -> Result<Option<String>, ShellError>
+) -> Result<Option<FirstPrompt>, ShellError>
 where
     I: tokio::io::AsyncRead + Unpin + Send,
     R: Renderer,
@@ -1160,37 +1243,120 @@ where
 ///
 /// [`ShellError::Input`] when the input cannot be read.
 pub async fn first_prompt_from<S, R>(
-    client: &Client,
+    client: &Arc<Client>,
     folder: &str,
     input: &mut S,
     renderer: &mut R,
-) -> Result<Option<String>, ShellError>
+) -> Result<Option<FirstPrompt>, ShellError>
 where
     S: LineSource,
     R: Renderer,
 {
+    // The files the person gives with it: told what each is at once, and given to the session
+    // once their prompt has made it.
+    let mut giving = crate::giving::Giving::default();
+    let (given_tx, mut given_rx) = tokio::sync::mpsc::channel::<crate::giving::Answered>(8);
+    let (wanted_tx, mut wanted_rx) =
+        tokio::sync::mpsc::channel::<Result<Vec<crate::giving::Wanted>, String>>(8);
+    let mut open = true;
     loop {
-        let Some(line) = input.next_line().await? else {
+        if let Some(text) = giving.waited(renderer) {
+            return Ok(Some(FirstPrompt {
+                text,
+                files: giving.wanted(),
+            }));
+        }
+        if !open && !giving.holds() {
             return Ok(None);
+        }
+        let line = tokio::select! {
+            Some(wanted) = wanted_rx.recv() => {
+                giving.came(wanted, renderer);
+                giving.go_on(client, None, &given_tx);
+                continue;
+            }
+            Some(answered) = given_rx.recv() => {
+                giving.answered(answered, renderer);
+                if !open {
+                    // Nobody is there to answer what it needs.
+                    giving.typed("", renderer);
+                }
+                giving.go_on(client, None, &given_tx);
+                continue;
+            }
+            line = input.next_line(), if open => line?,
+        };
+        let Some(line) = line else {
+            open = false;
+            if let Typed::Message(text) = giving.typed("", renderer)
+                && let Some(text) = giving.message(text)
+            {
+                return Ok(Some(FirstPrompt {
+                    text,
+                    files: giving.wanted(),
+                }));
+            }
+            continue;
+        };
+        let (line, sure) = match giving.typed(&line, renderer) {
+            Typed::Line => (line, false),
+            Typed::Answer => {
+                giving.go_on(client, None, &given_tx);
+                continue;
+            }
+            Typed::Message(line) => (line, true),
         };
         let line = line.trim();
-        match line {
-            "" => {}
-            ":quit" | ":q" => return Ok(None),
-            ":help" => {
+        let command = oath_protocol::client_commands::named(line);
+        let rest = command.map_or("", |command| after_name(command, line));
+        match command.map(|command| command.name) {
+            _ if line.is_empty() => {}
+            Some(":quit") => return Ok(None),
+            Some(":help") => {
                 for said in help_lines() {
                     renderer.line(&said);
                 }
             }
-            ":sessions" => {
+            Some(":sessions") => {
                 for said in folder_sessions(client, Some(folder), None).await {
                     renderer.line(&said);
                 }
             }
-            command if command.starts_with(':') => renderer.line(NO_SESSION_YET),
-            prompt => return Ok(Some(prompt.to_owned())),
+            Some(":attach") => attach(&mut giving, rest, Some(folder), &wanted_tx),
+            Some(":detach") => giving.leave(rest, renderer),
+            _ if line.starts_with(':') => renderer.line(NO_SESSION_YET),
+            _ if !sure && giving.offers(line, Some(Path::new(folder)), renderer) => {}
+            _ => match giving.message(line.to_owned()) {
+                Some(text) => {
+                    return Ok(Some(FirstPrompt {
+                        text,
+                        files: giving.wanted(),
+                    }));
+                }
+                None => renderer.line(ONCE_ATTACHED),
+            },
         }
     }
+}
+
+/// What is said of a message typed before a file it goes with is answered.
+const ONCE_ATTACHED: &str = "(sent once your files are attached)";
+
+/// Find what `:attach` with `rest` after it gives, in a session of `folder`, away from the
+/// screen: what is found comes on `wanted`.
+fn attach(
+    giving: &mut crate::giving::Giving,
+    rest: &str,
+    folder: Option<&str>,
+    wanted: &tokio::sync::mpsc::Sender<Result<Vec<crate::giving::Wanted>, String>>,
+) {
+    giving.expect();
+    let (rest, wanted) = (rest.to_owned(), wanted.clone());
+    let folder = folder.map(std::path::PathBuf::from);
+    tokio::spawn(async move {
+        let found = crate::giving::wanted(&rest, folder.as_deref()).await;
+        let _ = wanted.send(found).await;
+    });
 }
 
 /// The sessions of `folder`, as a listing's lines, the one the shell is
@@ -1245,11 +1411,12 @@ fn send_prompt(
     client: &Arc<Client>,
     session_id: SessionId,
     line: String,
-    sent: &tokio::sync::mpsc::Sender<Result<(), String>>,
-) -> Result<(), String> {
+    files: Vec<crate::giving::HeldFile>,
+    sent: &tokio::sync::mpsc::Sender<Sent>,
+) -> Result<(), (String, Vec<crate::giving::HeldFile>)> {
     let (text, integration_prompt) = match oath_protocol::prompt_command::parse(&line) {
         Some(Ok((invoked, words))) => (words, Some(invoked)),
-        Some(Err(why)) => return Err(why),
+        Some(Err(why)) => return Err((why, files)),
         None => (line, None),
     };
     let client = Arc::clone(client);
@@ -1259,17 +1426,31 @@ fn send_prompt(
             .call(Request::SessionPrompt(SessionPromptParams {
                 session_id,
                 text,
-                attachments: Vec::new(),
+                attachments: crate::giving::attachments(&files),
                 integration_prompt,
                 // The person watches it here, and can stop it.
                 intent: Some(oath_protocol::dto::TurnIntent::Interactive),
             }))
             .await;
         let _ = sent
-            .send(call.map(|_| ()).map_err(|error| error.to_string()))
+            .send(match call {
+                Ok(_) => Sent::default(),
+                Err(error) => Sent {
+                    said: Some(format!("(the prompt was refused: {error})")),
+                    unused: files,
+                },
+            })
             .await;
     });
     Ok(())
+}
+
+/// What came of a prompt or an answer sent: a line to say of it, and the files that went with
+/// one the host refused, the next message's again.
+#[derive(Default)]
+struct Sent {
+    said: Option<String>,
+    unused: Vec<crate::giving::HeldFile>,
 }
 
 /// The prompts the host's integrations that take part offer, as lines of
@@ -2108,22 +2289,31 @@ async fn answer(
     client: &Client,
     question_id: oath_core::ids::PersonQuestionId,
     words: String,
-) -> Vec<String> {
+    files: Vec<crate::giving::HeldFile>,
+) -> Sent {
+    let refused = |said: String| Sent {
+        said: Some(said),
+        unused: files.clone(),
+    };
     match client
         .call(Request::QuestionAnswer(
             oath_protocol::command::QuestionAnswerParams {
                 question_id,
                 answer: words,
+                attachments: crate::giving::attachments(&files),
             },
         ))
         .await
     {
-        Ok(Response::QuestionAnswer(_)) => vec![format!(
-            "(answered question …{})",
-            oath_core::ids::short_form(&question_id)
-        )],
-        Ok(_) => vec!["(the host answered something else)".to_owned()],
-        Err(error) => vec![format!("(not answered: {})", said_by_host(&error))],
+        Ok(Response::QuestionAnswer(_)) => Sent {
+            said: Some(format!(
+                "(answered question …{})",
+                oath_core::ids::short_form(&question_id)
+            )),
+            unused: Vec::new(),
+        },
+        Ok(_) => refused("(the host answered something else)".to_owned()),
+        Err(error) => refused(format!("(not answered: {})", said_by_host(&error))),
     }
 }
 
@@ -2355,7 +2545,7 @@ async fn session_act(client: &Client, request: Request) -> Vec<String> {
 
 /// The host's refusal as the shell prints it: revealed, since a refusal
 /// may quote a path or a name.
-fn said_by_host(error: &ClientError) -> String {
+pub(crate) fn said_by_host(error: &ClientError) -> String {
     oath_core::text::reveal(&error.to_string()).into_owned()
 }
 
@@ -3416,5 +3606,84 @@ mod tests {
             said.ends_with("the host has no method model.list)"),
             "{printed:#?}"
         );
+    }
+
+    // A file given in the line shell is handed to the host by where it is, asked about, and
+    // goes with the next message, which waits for it; one refused gives the message back.
+    #[tokio::test]
+    async fn a_file_is_given_with_the_message_that_follows_it() {
+        use oath_protocol::Method;
+        use oath_protocol::command::SessionGiveFileResult as Gave;
+        use tokio::io::AsyncWriteExt as _;
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let (_host, client, events) =
+            crate::test_host::serve_reading(move |method, params| match method {
+                Method::SessionAttach => {
+                    Some(crate::test_host::attached(crate::test_host::snapshot()))
+                }
+                Method::SessionGiveFile => {
+                    seen.lock().unwrap().push(params.clone());
+                    let path = params["path"].as_str().unwrap();
+                    Some(if path.ends_with("gone.pdf") {
+                        Err(oath_protocol::error::ProtocolError::new(
+                            oath_protocol::ProtocolErrorCode::InvalidRequest,
+                            "gone.pdf could not be read",
+                        ))
+                    } else if params["password"] != "open sesame " {
+                        Ok(Response::SessionGiveFile(Gave::Locked))
+                    } else {
+                        Ok(Response::SessionGiveFile(Gave::Held {
+                            uri: "oath:artifact_a".into(),
+                            name: "plan.pdf".into(),
+                            described: "a PDF of 2 pages".into(),
+                            bytes: 2_150_000,
+                        }))
+                    })
+                }
+                Method::SessionPrompt => {
+                    seen.lock().unwrap().push(params.clone());
+                    Some(Ok(Response::SessionPrompt(
+                        oath_protocol::command::SessionPromptResult {
+                            cursor: EventCursor::BEGINNING,
+                        },
+                    )))
+                }
+                _ => None,
+            })
+            .await;
+        let (mut keyboard, input) = tokio::io::duplex(1024);
+        let (written, mut printed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shell = Shell::new(client, crate::test_host::SESSION.parse().unwrap());
+        let running = tokio::spawn(async move {
+            let mut renderer = crate::render::LineRenderer::new(Written(written));
+            shell.run(events, input, &mut renderer, None).await
+        });
+        let mut printed = String::new();
+        for (typed, until) in [
+            (":attach plan.pdf\nwhat does it cost?\n", "has a password"),
+            ("open says me\n", "that is not its password"),
+            ("open sesame \n", "plan.pdf, a PDF of 2 pages, 2.1 MB"),
+            (":attach gone.pdf\nand this?\n", "type it again"),
+        ] {
+            keyboard.write_all(typed.as_bytes()).await.unwrap();
+            while !printed.contains(until) {
+                let wait = std::time::Duration::from_secs(30);
+                let bytes = tokio::time::timeout(wait, printed_rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("{until:?} was not printed:\n{printed}"))
+                    .expect("the shell is still running");
+                printed.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        drop(keyboard);
+        running.await.unwrap().unwrap();
+        assert!(!printed.contains("sesame"), "{printed}");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls[0]["path"], "/home/pat/project/plan.pdf");
+        assert_eq!(calls[3]["text"], "what does it cost?");
+        assert_eq!(calls[3]["attachments"][0]["uri"], "oath:artifact_a");
+        assert_eq!(calls[4]["path"], "/home/pat/project/gone.pdf");
     }
 }

@@ -1,0 +1,45 @@
+[package]
+name = "oath-look"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+autotests = false
+description = "Reads a document, a picture or a recording from outside, in a sandbox of its own"
+
+[lints]
+workspace = true
+
+[dependencies]
+oath-core = { workspace = true }
+serde_json = { workspace = true }
+# Draws a page of a PDF, and gives its letters with their places.
+hayro = { workspace = true }
+# Cuts pages out of a PDF, and says what else it holds.
+lopdf = { workspace = true }
+# Writes the pictures, and reads those the host does.
+image = { workspace = true }
+# And the kinds the host's own codec leaves out, so that it goes on having no decoder it
+# never needs.
+tiff = { workspace = true }
+zune-bmp = { workspace = true }
+# Sheets of every kind Excel and LibreOffice write.
+calamine = { workspace = true }
+# An office document: XML in a zip.
+quick-xml = { workspace = true }
+zip = { workspace = true }
+# A recording's length and its sound.
+symphonia = { workspace = true }
+# An SVG drawn, reading nothing it names.
+resvg = { workspace = true }
+# One with a password, opened with it.
+msoffice-crypto = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

@@ -205,6 +205,7 @@ impl Lab {
             StreamRef::session(self.world.session_id),
             self.world.now(),
             DomainEvent::UserMessageReceived(UserMessageReceived {
+                files: Vec::new(),
                 integration_prompt: None,
                 integration_prompt_answer: None,
                 content: ContentRef::inline("a scan").unwrap(),

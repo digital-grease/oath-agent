@@ -219,7 +219,8 @@ pub(super) fn python_outcome(
         read_messages: section.told,
         state: Vec::new(),
         evidence_authority: None,
-        viewed: None,
+        viewed: Vec::new(),
+        spent: Vec::new(),
         needs_sign_in: false,
         taints: Vec::new(),
     })

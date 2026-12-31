@@ -71,6 +71,11 @@ you, `:cancel` cancels the running turn, and `:undo`, `:show`, `:accept`,
 `:` and a letter begin it; one beginning `:)` or `: ` is a prompt, as in
 the line shell. The client's own are never sent as a prompt:
 
+- `:attach <path>` gives a file with your next message, or with your answer to
+  the agent's question, and `:attach` alone, or Ctrl-V, the picture on your
+  clipboard ([Files](files.md#a-file-of-yours)). Paste a file's path or drop
+  the file on the terminal, and the box offers it: Tab attaches it, and nothing
+  in it is read before. The box names what goes with the message.
 - `:edit` composes a prompt in your editor, as Ctrl-X Ctrl-E does with what
   the box holds: `$VISUAL`, else `$EDITOR`, else `vi`, on a file only you
   can read in the runtime directory. Once the editor ends the client takes
@@ -234,6 +239,7 @@ back to the input box.
 | Ctrl-U | the input box | delete to the line's start |
 | Ctrl-K | the input box | delete to the line's end |
 | Ctrl-R | the input box | search the prompts sent before: type to narrow, Ctrl-R or Up for an older one, Down a newer, Enter takes it, Esc closes |
+| Ctrl-V, Ctrl-X Ctrl-V | the input box | attach the picture on your clipboard, as `:attach` does; Tab attaches the files a paste names |
 | Ctrl-X Ctrl-E | the input box | compose the prompt in your editor, as `:edit` does |
 | Up | the transcript | select the message above |
 | Down | the transcript | select the message below |
@@ -278,6 +284,8 @@ few it can as its `/` commands.
 | `:status` | both shells | the session's state, route, pending questions, processes, usage and context |
 | `:usage` | both shells | the session's tokens and calls so far |
 | `:context` | both shells | the latest context budget, as `oath context budget` shows it |
+| `:attach [<path>]` | both shells | give a file with your next message, read as you from anywhere you can: a picture, a document, a sheet, a recording; with no path, the picture on the clipboard |
+| `:detach [<name>]` | both shells | leave out a file `:attach` gave, or every one with none named |
 | `:pin [<model>]` | both shells | hold the session's routing to a model `models.toml` declares; with none named, the models it can be pinned to, to pick from in the full-screen client |
 | `:unpin` | both shells | let the session's routing choose again |
 | `:reasoning [<level>\|default]` | both shells | how hard the session's turns think, from the next model call: off, minimal, low, medium, high, xhigh or max, the nearest a model offers where it lacks it; `default` for the host's; with none named, the level now, and in the full-screen client the levels to pick from |

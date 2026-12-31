@@ -98,6 +98,8 @@ pub enum Action {
     HistorySearch,
     /// Compose the prompt in the person's editor.
     Compose,
+    /// Attach the picture on the clipboard.
+    Attach,
     /// Select the message above.
     SelectUp,
     /// Select the message below.
@@ -449,6 +451,14 @@ pub const KEY_BINDINGS: &[KeyBinding] = &[
                Down a newer, Enter takes it, Esc closes",
         action: Action::HistorySearch,
         chords: &[&[Chord::ctrl('r')]],
+    },
+    KeyBinding {
+        keys: "Ctrl-V, Ctrl-X Ctrl-V",
+        places: INPUT,
+        help: "attach the picture on your clipboard, as `:attach` does; Tab attaches the files \
+               a paste names",
+        action: Action::Attach,
+        chords: &[&[Chord::ctrl('v')], &[Chord::ctrl('x'), Chord::ctrl('v')]],
     },
     KeyBinding {
         keys: "Ctrl-X Ctrl-E",

@@ -304,6 +304,7 @@ fn launched(
     let bindings = HostBindings {
         shared: None,
         tools: None,
+        reader: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,
@@ -1338,6 +1339,7 @@ fn spawned_by(
     let bindings = HostBindings {
         shared: None,
         tools: None,
+        reader: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout,
         python_runtime: None,

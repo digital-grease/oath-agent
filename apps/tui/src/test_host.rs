@@ -90,6 +90,13 @@ impl Drop for Host {
 pub(crate) async fn serve(
     answer: impl Fn(Method) -> Option<Answer> + Send + 'static,
 ) -> (Host, Arc<Client>, EventStream) {
+    serve_reading(move |method, _| answer(method)).await
+}
+
+/// [`serve`], `answer` told what each call was given.
+pub(crate) async fn serve_reading(
+    answer: impl Fn(Method, &serde_json::Value) -> Option<Answer> + Send + 'static,
+) -> (Host, Arc<Client>, EventStream) {
     let folder = tempfile::tempdir().unwrap();
     let endpoint = Endpoint::unix(folder.path().join("host.sock"));
     let listener = listen(&endpoint).expect("bind the host's socket");
@@ -105,7 +112,7 @@ pub(crate) async fn serve(
                     capabilities: Vec::new(),
                 }))),
                 Method::SessionDetach => Some(Ok(Response::SessionDetach)),
-                method => answer(method),
+                method => answer(method, &command.params),
             }
             .unwrap_or_else(|| {
                 Err(ProtocolError::new(

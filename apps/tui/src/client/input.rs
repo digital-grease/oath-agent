@@ -69,6 +69,35 @@ impl InputBox {
         self.cursor = 0;
     }
 
+    /// The buffer with each character a dot, for what is not to be seen.
+    #[must_use]
+    pub fn unseen(&self) -> Self {
+        Self {
+            chars: vec!['•'; self.chars.len()],
+            cursor: self.cursor,
+        }
+    }
+
+    /// `text`, as it was last put in, taken out again, the cursor where it was.
+    pub fn remove(&mut self, text: &str) {
+        let text: Vec<char> = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .collect();
+        if text.is_empty() {
+            return;
+        }
+        let found = self
+            .chars
+            .windows(text.len())
+            .rposition(|within| within == text.as_slice());
+        if let Some(at) = found {
+            self.chars.drain(at..at + text.len());
+            self.cursor = at;
+        }
+    }
+
     /// Take the text, leaving the buffer empty.
     pub fn take(&mut self) -> String {
         let text = self.text();

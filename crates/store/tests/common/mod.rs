@@ -196,6 +196,7 @@ impl Harness {
             StreamRef::session(session_id),
             self.now(),
             DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
+                files: Vec::new(),
                 integration_prompt: None,
                 integration_prompt_answer: None,
                 content: oath_core::event::ContentRef::inline(text).expect("small enough"),

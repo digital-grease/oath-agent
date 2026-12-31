@@ -114,6 +114,7 @@ impl Lab {
                     StreamRef::session(session_id),
                     self.world.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
+                        files: Vec::new(),
                         integration_prompt: None,
                         integration_prompt_answer: None,
                         content: oath_core::event::ContentRef::inline("a plot").unwrap(),
@@ -186,8 +187,11 @@ fn a_sessions_image_is_viewed_whole_with_what_its_bytes_are() {
     let authorization = tool.authorize_read(&lab.context).unwrap();
     let viewed = tool.view_authorized(&authorization, id, false).unwrap();
     assert_eq!(&*viewed.bytes, PNG);
-    assert_eq!(viewed.facts.media_type, "image/png");
-    assert_eq!((viewed.facts.width, viewed.facts.height), (1, 1));
+    let oath_execution::capability::artifact::Sight::Image(facts) = &viewed.what else {
+        panic!("{viewed:?}");
+    };
+    assert_eq!(facts.media_type, "image/png");
+    assert_eq!((facts.width, facts.height), (1, 1));
     assert!(
         !format!("{viewed:?}").contains("137"),
         "no bytes in a log line"
@@ -261,7 +265,7 @@ fn an_oversized_or_purged_image_is_refused() {
     let tool = lab.tool(&["artifact.read"]);
     let mut big = PNG.to_vec();
     big.resize(
-        usize::try_from(oath_core::image::MAX_VIEW_BYTES).unwrap() + 1,
+        usize::try_from(oath_core::image::MAX_SOURCE_BYTES).unwrap() + 1,
         0,
     );
     let oversized = lab.image(&big, "image/png");

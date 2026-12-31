@@ -692,6 +692,8 @@ pub(crate) struct Answering {
     pub(crate) question: oath_core::ids::PersonQuestionId,
     /// The person's words.
     pub(crate) answer: String,
+    /// The files they gave with them.
+    pub(crate) attachments: Vec<oath_protocol::command::PromptAttachment>,
     /// How the turn is reported.
     pub(crate) output: TurnOutput,
 }
@@ -714,6 +716,7 @@ pub(crate) async fn answer(answering: Answering) -> Result<(), CliError> {
         session,
         question,
         answer,
+        attachments,
         output,
     } = answering;
     let waits = waiting_on(&endpoint, session).await?;
@@ -731,6 +734,7 @@ pub(crate) async fn answer(answering: Answering) -> Result<(), CliError> {
     let request = Request::QuestionAnswer(oath_protocol::command::QuestionAnswerParams {
         question_id: question,
         answer,
+        attachments,
     });
     if waits.snapshot.session.status == oath_protocol::dto::SessionState::Paused {
         if output.no_wait {

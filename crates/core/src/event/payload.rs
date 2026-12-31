@@ -176,6 +176,11 @@ pub struct UserMessageReceived {
     /// could attach anything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<EditorAttachment>,
+    /// The files the person gave with it, each stored whole: looked at first by the turn it
+    /// starts. Absent from a message given none, and from every record written before one
+    /// could be.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<GivenFile>,
     /// The MCP prompt the person invoked with it, the integration, the
     /// prompt and the arguments they gave, as their words. What the server
     /// answered is not here: it is stored as an artifact and compiled as the
@@ -222,6 +227,21 @@ pub struct EditorAttachment {
     /// Its media type, as the editor gave it, or `text/plain` where it gave
     /// none.
     pub media_type: String,
+}
+
+/// A file a person gave with a message or an answer, read as they read it and stored whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct GivenFile {
+    /// Its contents, without its password where it had one.
+    pub artifact_id: ArtifactId,
+    /// What it is called.
+    pub name: String,
+    /// Its media type, by what it holds.
+    pub media_type: String,
+    /// Where it was, where it was a file of the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// A continuation cycle began.
@@ -1575,6 +1595,9 @@ pub struct PersonQuestionAnswered {
     pub answer: String,
     /// Who answered it.
     pub answered_by: PrincipalId,
+    /// The files they gave with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<GivenFile>,
 }
 
 /// A question ended unanswered: its turn was cancelled, or its session
@@ -1959,6 +1982,10 @@ pub struct AssistantMessageCompleted {
     /// cut off at its output limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_by: Option<CutBy>,
+    /// Where in the files it was shown it says it took things from, in the order it does.
+    /// Additive: a message recorded before says none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<crate::citation::Citation>,
 }
 
 impl AssistantMessageCompleted {
@@ -5062,8 +5089,12 @@ impl DomainEvent {
                     .artifact_id()
                     .into_iter()
                     .chain(e.attachments.iter().map(|a| a.artifact_id))
+                    .chain(e.files.iter().map(|file| file.artifact_id))
                     .chain(answer)
                     .collect();
+            }
+            Self::PersonQuestionAnswered(e) => {
+                return e.files.iter().map(|file| file.artifact_id).collect();
             }
             Self::AssistantMessageCompleted(e) => Some(&e.content),
             Self::AssistantProgressRecorded(e) => Some(&e.content),
@@ -5159,6 +5190,7 @@ mod tests {
                 fork_cursor: None,
             }),
             DomainEvent::UserMessageReceived(UserMessageReceived {
+                files: Vec::new(),
                 integration_prompt: Some(crate::extension::IntegrationPromptInvocation {
                     integration_id: crate::ids::ExtensionId::generate(),
                     prompt: "triage".into(),
@@ -5255,6 +5287,7 @@ mod tests {
                 content: ContentRef::inline("done").unwrap(),
                 cut_off: true,
                 cut_by: None,
+                citations: Vec::new(),
             }),
             DomainEvent::TurnCompleted(TurnCompleted {
                 turn_id: TurnId::generate(),
@@ -6233,6 +6266,7 @@ mod tests {
                 question_id: crate::ids::PersonQuestionId::generate(),
                 answer: "main".into(),
                 answered_by: crate::principal::LOCAL_USER,
+                files: Vec::new(),
             }),
             DomainEvent::PersonQuestionWithdrawn(PersonQuestionWithdrawn {
                 question_id: crate::ids::PersonQuestionId::generate(),
@@ -6881,6 +6915,7 @@ mod tests {
             content: ContentRef::inline("done").unwrap(),
             cut_off: false,
             cut_by: None,
+            citations: Vec::new(),
         };
         let older = serde_json::to_string(&message).unwrap();
         assert!(!older.contains("cut_off"), "{older}");

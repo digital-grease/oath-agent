@@ -4986,6 +4986,50 @@ impl From<oath_core::event::CutBy> for CutBy {
     }
 }
 
+/// One thing an answer took from a file its model was shown, as
+/// `session.assistant_message.completed` says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CitedSource {
+    /// The file, as the answer names it.
+    pub name: String,
+    /// Its path in the workspace, where it is a file there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Where in it, as a person writes it: `p. 5`, `slide 3`, `sheet Costs`, `4:30`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// The page, where the place is one: what a viewer is opened at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// Its words there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+    /// Whether the host found the words there; absent where it could not be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<bool>,
+}
+
+impl From<&oath_core::citation::Citation> for CitedSource {
+    fn from(cited: &oath_core::citation::Citation) -> Self {
+        use oath_core::citation::{CitationStanding, Place};
+        Self {
+            name: cited.name.clone(),
+            path: cited.path.clone(),
+            place: cited.place.as_ref().map(ToString::to_string),
+            page: match cited.place {
+                Some(Place::Page { number }) => Some(number),
+                _ => None,
+            },
+            words: cited.words.clone(),
+            found: match cited.standing {
+                CitationStanding::Found => Some(true),
+                CitationStanding::NotFound => Some(false),
+                CitationStanding::Unchecked => None,
+            },
+        }
+    }
+}
+
 /// What `agent.thinking.delta` carries a part of. A deliberate copy, for the
 /// reason given on [`SessionState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]

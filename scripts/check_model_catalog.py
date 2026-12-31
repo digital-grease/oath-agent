@@ -37,8 +37,10 @@ OPTIONAL = {"modalities", "tools", "structured_output", "image_long_edge", "pric
 # A price per million tokens; a long prompt's need the length they begin past.
 PRICES = {"input", "output", "cached_input", "cache_write", "lasting_cache_write"}
 LONG_PRICES = {f"long_{key}" for key in PRICES}
+# What a minute of sound costs, where its provider asks for that and no token.
+MINUTE = "minute"
 PROVIDERS = {"anthropic", "openai", "google"}
-MODALITIES = {"TEXT", "IMAGE", "AUDIO", "DOCUMENT"}
+MODALITIES = {"TEXT", "IMAGE", "AUDIO", "DOCUMENT", "VIDEO"}
 STALE_DAYS = 180
 # The largest side an image shown to a model may have, `MAX_VIEW_SIDE` in
 # `crates/core/src/image.rs`: an `image_long_edge` is a whole number from 1
@@ -72,7 +74,9 @@ def problems_in(text: str, today: datetime.date) -> tuple[list[str], list[str]]:
         if not isinstance(entry, dict):
             problems.append(f"{at}: not a table")
             continue
-        missing = REQUIRED - set(entry)
+        # One that takes sound alone is sent it a part at a time: it may say no limit.
+        hears = entry.get("modalities") == ["AUDIO"]
+        missing = REQUIRED - set(entry) - ({"context_limit", "output_limit"} if hears else set())
         unknown = set(entry) - REQUIRED - OPTIONAL
         if missing:
             problems.append(f"{at}: missing {sorted(missing)}")
@@ -87,6 +91,8 @@ def problems_in(text: str, today: datetime.date) -> tuple[list[str], list[str]]:
         limits = {}
         for key in ("context_limit", "output_limit"):
             value = entry.get(key)
+            if hears and value is None:
+                continue
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 problems.append(f"{at}: {key} is not a positive whole number")
             else:
@@ -130,12 +136,12 @@ def pricing_problems(pricing: object) -> list[str]:
     if not isinstance(pricing, dict):
         return ["pricing is not a table"]
     problems = []
-    unknown = set(pricing) - PRICES - LONG_PRICES - {"long_over"}
+    unknown = set(pricing) - PRICES - LONG_PRICES - {"long_over", MINUTE}
     if unknown:
         problems.append(f"pricing has unknown keys {sorted(unknown)}")
-    if missing := {"input", "output"} - set(pricing):
+    if MINUTE not in pricing and (missing := {"input", "output"} - set(pricing)):
         problems.append(f"pricing lacks {sorted(missing)}")
-    for key in (PRICES | LONG_PRICES) & set(pricing):
+    for key in (PRICES | LONG_PRICES | {MINUTE}) & set(pricing):
         value = pricing[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
             problems.append(f"pricing.{key} is not a price")

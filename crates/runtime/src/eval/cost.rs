@@ -458,6 +458,7 @@ mod tests {
             cache_write_micros_per_mtok: write,
             lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: reasoning,
+            sound_minute_micros: None,
             long: None,
         };
         let list = declared(Some(100_000), Some(2_500_000), None);

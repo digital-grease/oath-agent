@@ -49,6 +49,20 @@ pub(crate) struct Rendered<'r> {
     pub words: HashMap<u32, String>,
 }
 
+impl Rendered<'_> {
+    /// The same, its images asked for as closely as they are read unasked: for a
+    /// server that takes no more.
+    pub(crate) fn seen_plainly(mut self) -> Self {
+        let images = self.pairs.iter_mut().flat_map(|pair| &mut pair.images);
+        for part in self.user.iter_mut().chain(images) {
+            if let Part::Image { closely, .. } | Part::File { closely, .. } = part {
+                *closely = false;
+            }
+        }
+        self
+    }
+}
+
 /// Whether a renderer sends the turn's calls as its provider's own pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pairing {
@@ -124,6 +138,17 @@ pub(crate) enum Part {
         media_type: &'static str,
         /// Its bytes, as base64.
         data: String,
+        /// Whether it is asked to be read at its provider's finest detail.
+        closely: bool,
+    },
+    /// A file for its model's provider to read.
+    File {
+        /// What it is, and what of it is shown.
+        whole: oath_core::look::Whole,
+        /// Its bytes, as base64: empty when only measured.
+        data: String,
+        /// As an image's.
+        closely: bool,
     },
 }
 
@@ -571,6 +596,9 @@ fn image_part(
     images: Images<'_>,
     nth: usize,
 ) -> Result<Option<Part>, ProviderError> {
+    if let Some(whole) = &attachment.whole {
+        return file_part(request, constraints, attachment, whole, images).map(Some);
+    }
     if attachment.modality != Modality::Image {
         return Err(ProviderError::new(
             ErrorClass::UnsupportedParameter,
@@ -613,15 +641,18 @@ fn image_part(
     match images {
         Images::Measured => Ok(Some(Part::Image {
             media_type: facts.media_type,
+            closely: attachment.closely,
             data: String::new(),
         })),
         Images::Sent(prepared) => match prepared.of(attachment.artifact_id, nth) {
             Some(crate::scale::Outcome::Original) => Ok(Some(Part::Image {
                 media_type: facts.media_type,
+                closely: attachment.closely,
                 data: base64(&content.bytes),
             })),
             Some(crate::scale::Outcome::Scaled(scaled)) => Ok(Some(Part::Image {
                 media_type: scaled.media_type,
+                closely: attachment.closely,
                 data: base64(&scaled.bytes),
             })),
             Some(crate::scale::Outcome::Withheld(_)) => Ok(None),
@@ -636,6 +667,47 @@ fn image_part(
             )),
         },
     }
+}
+
+/// The part a file becomes, checked: of a kind this deployment takes, its bytes those
+/// the host gave.
+fn file_part(
+    request: &InferenceRequest,
+    constraints: &ModelConstraints,
+    attachment: &oath_core::context::Attachment,
+    whole: &oath_core::look::Whole,
+    images: Images<'_>,
+) -> Result<Part, ProviderError> {
+    if !constraints
+        .supported_modalities
+        .contains(&attachment.modality)
+        || oath_core::look::Whole::modality_of(&whole.essence) != Some(attachment.modality)
+    {
+        return Err(ProviderError::new(
+            ErrorClass::UnsupportedParameter,
+            format!(
+                "this deployment does not declare {:?}, and a context message carries {}",
+                attachment.modality, whole.name
+            ),
+        ));
+    }
+    let content = request.content_of(attachment).ok_or_else(|| {
+        ProviderError::new(
+            ErrorClass::InvalidRequest,
+            format!(
+                "the context names {} and the host gave none of its bytes",
+                whole.name
+            ),
+        )
+    })?;
+    Ok(Part::File {
+        whole: whole.clone(),
+        data: match images {
+            Images::Measured => String::new(),
+            Images::Sent(_) => base64::engine::general_purpose::STANDARD.encode(&content.bytes),
+        },
+        closely: attachment.closely,
+    })
 }
 
 /// Whether `error` is a server refusing a request as one it cannot take,
@@ -727,7 +799,8 @@ pub(crate) async fn counted(
         .await
         .ok()?;
     if response.status != 200 {
-        if matches!(response.status, 400 | 404 | 405 | 422) {
+        // One refused with a file in it may be refused for the file.
+        if matches!(response.status, 400 | 404 | 405 | 422) && !crate::files::any(request) {
             counts.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         return None;
@@ -1001,6 +1074,8 @@ mod tests {
                 mime_type: "image/png".into(),
                 sensitivity,
                 pixels: None,
+                closely: false,
+                whole: None,
             });
             InferenceRequest::new(
                 oath_core::ids::InvocationId::generate(),
@@ -1425,6 +1500,8 @@ mod tests {
             mime_type: "image/png".into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
             pixels: None,
+            closely: false,
+            whole: None,
         });
         let request = InferenceRequest::new(
             oath_core::ids::InvocationId::generate(),

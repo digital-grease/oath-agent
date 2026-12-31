@@ -219,8 +219,10 @@ setup` and `oath model add` write it. A file that cannot be read stops
 every start.
 
 A `[models.<name>]` entry says what a model can do: `family`, `version`,
-`context_limit` and `output_limit` (tokens, required), and as the provider
-documents them `modalities` (`TEXT`, `IMAGE`), `tools`,
+`context_limit` and `output_limit` (tokens, required but of a model that takes
+`AUDIO` alone), and as the provider
+documents them `modalities` (`TEXT`, `IMAGE`, `DOCUMENT` for a PDF given as
+itself, `AUDIO`, `VIDEO`), `tools`,
 `structured_output`, `reasoning`, `lifecycle`, `quality`,
 `provider_agnostic_name`, `image_long_edge` and `after_refusal`. Nothing is
 assumed: a capability not declared is not used.
@@ -263,7 +265,9 @@ on this host's network), `context_limit` (narrower than the model's),
 agent. `AGENT_FOREGROUND` is the conversation, `AGENT_SUBTASK` the workers it
 hands tasks to, `VERIFICATION` a worker that checks another's change, and
 `MEMORY_EXTRACTION` and `MEMORY_CONSOLIDATION` what turns a session into memory,
-which only a deployment that names them is sent. So a conversation on one
+which only a deployment that names them is sent, as is `TRANSCRIPTION`, writing
+down what is said in a recording for a model that hears nothing
+([Files](files.md)). So a conversation on one
 provider can have its workers on another: name `AGENT_SUBTASK` on the workers'
 deployment and nothing else, and every worker goes there while it can serve
 them, and where the conversation does when it cannot. A worker's model must
@@ -300,7 +304,8 @@ are priced apart `cached_input`, `cache_write`, `lasting_cache_write` (a write
 kept for longer, above) and `reasoning`; and `effective_from`, a date. Some models cost more once a prompt is long, every
 token of it: `long_over` is that length in tokens, and `long_input`,
 `long_output`, `long_cached_input`, `long_cache_write` and
-`long_lasting_cache_write` the prices past it.
+`long_lasting_cache_write` the prices past it. A model that writes down what is
+said may be charged by the `minute` of sound instead.
 You are told before a call passes it. `oath setup` fills in what the provider
 listed on the day it says, for a deployment on a key at the provider's own
 address; change it if you pay another price. Without `pricing` a turn is "not

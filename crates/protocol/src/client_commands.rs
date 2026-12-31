@@ -242,6 +242,27 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":context",
     },
     ClientCommand {
+        name: ":attach",
+        aliases: &[],
+        arguments: "[<path>]",
+        help: "give a file with your next message, read as you from anywhere you can: a picture, \
+               a document, a sheet, a recording; with no path, the picture on the clipboard",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: Offered::No("the editor attaches files with its own controls"),
+        example: ":attach ~/Downloads/report.pdf",
+    },
+    ClientCommand {
+        name: ":detach",
+        aliases: &[],
+        arguments: "[<name>]",
+        help: "leave out a file `:attach` gave, or every one with none named",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: Offered::No("the editor removes files with its own controls"),
+        example: ":detach report.pdf",
+    },
+    ClientCommand {
         name: ":pin",
         aliases: &[],
         arguments: "[<model>]",

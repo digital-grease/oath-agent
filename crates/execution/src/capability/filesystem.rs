@@ -54,6 +54,12 @@ use crate::workspace::WorkspaceRoot;
 /// at a disk image is a typed error rather than an allocation.
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// The largest file whose bytes [`FilesystemCapability::read_bytes_authorized`]
+/// returns, to be looked at rather than read as text.
+///
+/// **Provisional**: what the largest request a provider takes may hold.
+pub const MAX_LOOKED_AT_BYTES: u64 = oath_core::look::MAX_FILE_BYTES;
+
 /// The most lines one `inspect.file` returns when no range is asked for.
 ///
 /// **Provisional**, for the same reason: enough to read a whole ordinary source
@@ -112,6 +118,28 @@ pub struct FileContent {
     pub lines: Vec<FileLine>,
     /// Whether lines were withheld.
     pub truncated: bool,
+}
+
+/// A file's bytes, to be looked at.
+///
+/// `Debug` is written by hand: it says how many bytes, never what they are.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileBytes {
+    /// The workspace-relative path.
+    pub path: String,
+    /// The whole file's content hash.
+    pub content_hash: String,
+    /// The whole of it.
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for FileBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileBytes")
+            .field("path", &self.path)
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request to read a file.
@@ -334,6 +362,24 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
         authorization: Authorization,
         request: &ReadRequest,
     ) -> CapabilityResult<FileContent>;
+
+    /// The whole of the file at `path`, at most [`MAX_LOOKED_AT_BYTES`], whatever it
+    /// holds, under an authorization to read it. The default has none, so a host
+    /// that has not built it refuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`FilesystemCapability::read_authorized`].
+    async fn read_bytes_authorized(
+        &self,
+        authorization: &Authorization,
+        path: &str,
+    ) -> CapabilityResult<FileBytes> {
+        let _ = authorization;
+        Err(CapabilityError::UnsupportedOperation {
+            detail: format!("this host shows no file: {path}"),
+        })
+    }
 
     /// Find lines containing a literal query, under an authorization.
     ///
@@ -715,20 +761,17 @@ impl LocalFilesystem {
             .map_err(|error| crate::workspace::unresolved(path, error))
     }
 
-    /// Read the regular file `resolved` names as text, `path` as the call
+    /// The regular file `resolved` names, opened, `path` as the call
     /// named it: the failpoint `file.resolved` reached, every directory on
     /// the way and the file looked at again, and the file opened from its
     /// held directory without following a link and without blocking, its
     /// handle's own type judged, so a FIFO, a socket or a device an agent
     /// put in place of a file is refused rather than read, and a link swapped
-    /// in since the resolution is never followed. With the text, the file's
-    /// identity and its link count, which a write in place is held to and its
-    /// dispatch mark judged by.
-    fn read_resolved(
-        &self,
+    /// in since the resolution is never followed.
+    fn opened(
         resolved: &Resolved<'_>,
         path: &str,
-    ) -> CapabilityResult<(String, (u64, u64), u64)> {
+    ) -> CapabilityResult<(std::fs::File, rustix::fs::Stat)> {
         if resolved.is_directory() {
             return Err(CapabilityError::InvalidArguments {
                 detail: format!("{path} is a directory"),
@@ -743,15 +786,33 @@ impl LocalFilesystem {
         oath_core::failpoint!("file.resolved", at = resolved.subject("read"));
         let changed = |error| crate::workspace::unresolved(path, error);
         resolved.verify().map_err(changed)?;
-        let Some((file, stat)) = resolved.open_read().map_err(changed)? else {
-            return Err(CapabilityError::UnsupportedOperation {
+        resolved.open_read().map_err(changed)?.ok_or_else(|| {
+            CapabilityError::UnsupportedOperation {
                 detail: format!("{path} is not a regular file"),
-            });
-        };
+            }
+        })
+    }
+
+    /// Read the regular file `resolved` names as text ([`Self::opened`]). With the
+    /// text, the file's identity and its link count, which a write in place is held to
+    /// and its dispatch mark judged by.
+    fn read_resolved(
+        &self,
+        resolved: &Resolved<'_>,
+        path: &str,
+    ) -> CapabilityResult<(String, (u64, u64), u64)> {
+        let (file, stat) = Self::opened(resolved, path)?;
         let text = text_of(file, &stat, path)?;
         #[allow(clippy::useless_conversion)]
         let links = u64::from(stat.st_nlink);
         Ok((text, identity(&stat), links))
+    }
+
+    /// The whole of the regular file `resolved` names, at most
+    /// [`MAX_LOOKED_AT_BYTES`], whatever it holds.
+    fn bytes_resolved(&self, resolved: &Resolved<'_>, path: &str) -> CapabilityResult<Vec<u8>> {
+        let (file, stat) = Self::opened(resolved, path)?;
+        bytes_of(file, &stat, path, MAX_LOOKED_AT_BYTES)
     }
 }
 
@@ -843,28 +904,46 @@ fn linked_secrets(
 /// read bounded whatever that status claimed, and refused when it is larger
 /// than [`MAX_FILE_BYTES`] or is not UTF-8.
 fn text_of(file: std::fs::File, stat: &rustix::fs::Stat, path: &str) -> CapabilityResult<String> {
+    let bytes = bytes_of(file, stat, path, MAX_FILE_BYTES)?;
+    String::from_utf8(bytes).map_err(|not_text| CapabilityError::UnsupportedOperation {
+        detail: match oath_core::look::sniffed(not_text.as_bytes(), path) {
+            Some((what, media_type)) => format!(
+                "{path} is {what}, {media_type}, not text: look at it with artifact.view, \
+                 given this path"
+            ),
+            None => format!("{path} is not UTF-8 text"),
+        },
+    })
+}
+
+/// The bytes of the regular file `file`, `stat` its status on its handle, read
+/// bounded whatever that status claimed, and refused when it is larger than `most`.
+fn bytes_of(
+    file: std::fs::File,
+    stat: &rustix::fs::Stat,
+    path: &str,
+    most: u64,
+) -> CapabilityResult<Vec<u8>> {
     use std::io::Read as _;
     let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
-    if size > MAX_FILE_BYTES {
+    if size > most {
         return Err(CapabilityError::UnsupportedOperation {
-            detail: format!("{path} is {size} bytes, above the {MAX_FILE_BYTES}-byte read limit"),
+            detail: format!("{path} is {size} bytes, above the {most}-byte read limit"),
         });
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
+    file.take(most + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| CapabilityError::Io {
             path: path.to_owned(),
             source: e,
         })?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
+    if bytes.len() as u64 > most {
         return Err(CapabilityError::UnsupportedOperation {
-            detail: format!("{path} grew past the {MAX_FILE_BYTES}-byte read limit"),
+            detail: format!("{path} grew past the {most}-byte read limit"),
         });
     }
-    String::from_utf8(bytes).map_err(|_| CapabilityError::UnsupportedOperation {
-        detail: format!("{path} is not UTF-8 text"),
-    })
+    Ok(bytes)
 }
 
 /// Split `text` into lines, discarding the terminators.
@@ -1082,8 +1161,7 @@ impl FilesystemCapability for LocalFilesystem {
     fn current_hash(&self, path: &str) -> Option<String> {
         let tree = self.tree().ok()?;
         let resolved = self.resolve(&tree, path).ok()?;
-        let (text, _, _) = self.read_resolved(&resolved, path).ok()?;
-        Some(content_hash(text.as_bytes()))
+        Some(content_hash(&self.bytes_resolved(&resolved, path).ok()?))
     }
 
     fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
@@ -1249,6 +1327,27 @@ impl FilesystemCapability for LocalFilesystem {
             total_lines,
             truncated: last < total_lines || first > 1,
             lines,
+        })
+    }
+
+    async fn read_bytes_authorized(
+        &self,
+        authorization: &Authorization,
+        path: &str,
+    ) -> CapabilityResult<FileBytes> {
+        authorization.require(&[read_capability()])?;
+        let tree = self.tree()?;
+        let resolved = self.resolve(&tree, path)?;
+        // As a read of its text is: a secret path only under its own read.
+        self.require_secrets(authorization, &tree, path, &resolved)?;
+        let bytes = self.bytes_resolved(&resolved, path)?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            Self::require_credential_read(authorization, &resolved, text)?;
+        }
+        Ok(FileBytes {
+            path: path.to_owned(),
+            content_hash: content_hash(&bytes),
+            bytes,
         })
     }
 

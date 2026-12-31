@@ -80,6 +80,18 @@ pub enum Shown {
     /// A command's options to pick from, the session loop's: `:pin`'s
     /// models.
     Choose(crate::render::Choices),
+    /// A file the person gives needs a word of theirs, which the input box takes: its
+    /// password, hidden, or a yes.
+    Asks {
+        /// Whether what they type is not to be seen.
+        hidden: bool,
+    },
+    /// What was asked was answered.
+    AskedNoMore,
+    /// The files that go with the person's next message, by name.
+    WithNext(Vec<String>),
+    /// A message that was not sent, since a file it was to go with was not attached.
+    Unsent(String),
 }
 
 /// What one transcript message is, which decides how it is drawn.
@@ -662,6 +674,24 @@ pub struct Match {
     pub len: usize,
 }
 
+/// Files a paste named, which Tab attaches: nothing in them was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    /// What was pasted, still in the input box; nothing for the clipboard's picture.
+    pub written: String,
+    /// What they are, as the offer says it.
+    pub what: String,
+}
+
+/// A word the input box takes for a file the person gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    /// Whether what is typed is not to be seen.
+    pub hidden: bool,
+    /// The message the box held, put back once it is answered.
+    before: String,
+}
+
 /// What the loop does outside the state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -694,6 +724,8 @@ pub enum Effect {
     Suspend,
     /// Ring the terminal's bell.
     Bell,
+    /// See whether what was pasted names files that are there, to offer to attach them.
+    Offer(String),
     /// Read every theme again (`:theme reload`): the command line's
     /// reading, which the loop runs and answers with [`Input::Themes`].
     ReloadThemes,
@@ -828,6 +860,12 @@ pub struct ClientState {
     /// The agent's question the input box answers, once the person chose
     /// it in the panel; `None` while the box holds a prompt.
     pub answering: Option<oath_core::ids::PersonQuestionId>,
+    /// The files that go with the next message, by name.
+    pub with_next: Vec<String>,
+    /// What the input box takes for a file, in place of a message.
+    pub asked: Option<Asked>,
+    /// Files a paste named, for Tab to attach.
+    pub offer: Option<Offer>,
     /// A prompt typed while a question waited, held rather than sent
     /// where the host would take it for an answer.
     pub held: Option<String>,
@@ -892,6 +930,9 @@ impl ClientState {
                 confirm: None,
             },
             answering: None,
+            with_next: Vec::new(),
+            asked: None,
+            offer: None,
             held: None,
             turn_ended_since_held: false,
             overlay: None,
@@ -1095,6 +1136,10 @@ impl ClientState {
                 Vec::new()
             }
             Input::Composed(composed) => self.composed(composed),
+            Input::Offered(offer) => {
+                self.offered(offer);
+                Vec::new()
+            }
             Input::Themes(catalog) => {
                 self.reloaded(catalog);
                 Vec::new()
@@ -1202,6 +1247,34 @@ impl ClientState {
                 });
             }
             Shown::Wanted(_) => {}
+            Shown::Asks { hidden } => {
+                self.asked = Some(Asked {
+                    hidden,
+                    before: self.input.take(),
+                });
+                self.offer = None;
+                self.recall = None;
+                self.focus = Focus::Input;
+            }
+            Shown::AskedNoMore => {
+                if let Some(asked) = self.asked.take() {
+                    self.input.set(&asked.before);
+                }
+            }
+            Shown::WithNext(files) => self.with_next = files,
+            Shown::Unsent(message) => {
+                if self.input.is_empty() {
+                    self.input.set(&message);
+                    self.say(
+                        "not sent: a file was not attached; Enter sends it without".to_owned(),
+                    );
+                } else {
+                    self.push(Message::new(
+                        Kind::Note,
+                        &format!("not sent, since a file was not attached: {message}"),
+                    ));
+                }
+            }
             Shown::Choose(choices) => {
                 self.picker = Some(super::picker::Picker::new(
                     choices,
@@ -1545,7 +1618,23 @@ impl ClientState {
                     }
                     // Whole, never sent by its own newlines: the input box
                     // shows its lines, and Enter sends them all.
-                    (_, Focus::Input) if self.help.is_none() => self.input.insert_str(&text),
+                    (_, Focus::Input) if self.help.is_none() => {
+                        self.input.insert_str(&text);
+                        if self.asked.is_some() {
+                            return Vec::new();
+                        }
+                        // A terminal pastes a picture as nothing at all.
+                        if text.is_empty() {
+                            self.offered(Offer {
+                                written: String::new(),
+                                what: "the picture on your clipboard".to_owned(),
+                            });
+                            return Vec::new();
+                        }
+                        if crate::giving::may_be_files(&text) {
+                            return vec![Effect::Offer(text)];
+                        }
+                    }
                     _ => {}
                 }
                 Vec::new()
@@ -1642,9 +1731,53 @@ impl ClientState {
         }
     }
 
+    /// Files a paste named, offered while what was pasted is still there.
+    fn offered(&mut self, offer: Offer) {
+        if self.asked.is_some() || !self.input.text().contains(&offer.written) {
+            return;
+        }
+        if !self.areas().full {
+            self.say(format!("Tab attaches {}", drawable(&offer.what)));
+        }
+        self.offer = Some(offer);
+    }
+
+    /// The word the input box took for a file, sent; nothing where it is left out.
+    fn answer_asked(&mut self, left_out: bool) -> Vec<Effect> {
+        let Some(asked) = self.asked.take() else {
+            return Vec::new();
+        };
+        let typed = self.input.take();
+        self.input.set(&asked.before);
+        vec![Effect::Send(if left_out { String::new() } else { typed })]
+    }
+
     /// What a binding's action does.
     fn act(&mut self, action: Action) -> Vec<Effect> {
+        if self.focus == Focus::Input {
+            // A word for a file is no message: it is kept in no history, and goes to no
+            // editor.
+            if self.asked.is_some() {
+                match action {
+                    Action::Send => return self.answer_asked(false),
+                    Action::Close | Action::Interrupt => return self.answer_asked(true),
+                    Action::Up
+                    | Action::Down
+                    | Action::HistorySearch
+                    | Action::Compose
+                    | Action::Newline
+                    | Action::Attach => return Vec::new(),
+                    _ => {}
+                }
+            }
+            if let Some(offer) = self.offer.take_if(|_| action == Action::FocusNext) {
+                self.input.remove(&offer.written);
+                let line = format!(":attach {}", offer.written);
+                return vec![Effect::Send(line.trim_end().to_owned())];
+            }
+        }
         match action {
+            Action::Attach => return vec![Effect::Send(":attach".to_owned())],
             Action::Help => self.help = Some(0),
             Action::PageUp => self.scroll_up(self.height().saturating_sub(1).max(1)),
             Action::PageDown => self.scroll_down(self.height().saturating_sub(1).max(1)),
@@ -1778,6 +1911,7 @@ impl ClientState {
         }
         let line = self.input.take();
         self.walk = None;
+        self.offer = None;
         self.submit(line)
     }
 
@@ -2570,6 +2704,8 @@ pub enum Input {
     /// What the person's editor composed (`:edit`, Ctrl-X Ctrl-E): the
     /// prompt, nothing for an empty file, or why nothing is sent.
     Composed(Result<Option<String>, String>),
+    /// What was pasted names files that are there.
+    Offered(Offer),
     /// Every theme read again, for `:theme reload`.
     Themes(std::sync::Arc<crate::theme::Catalog>),
 }

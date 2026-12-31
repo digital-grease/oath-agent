@@ -45,8 +45,8 @@ impl CredentialResolver for Resolver {
     }
 }
 
-struct Lab {
-    dir: crate::scratch::Scratch,
+pub(crate) struct Lab {
+    pub(crate) dir: crate::scratch::Scratch,
     db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
@@ -75,7 +75,7 @@ fn propose(content: &str) -> serde_json::Value {
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("work")).unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
@@ -105,17 +105,17 @@ impl Lab {
     }
 
     /// Write the person's `models.toml`.
-    fn models(&self, text: &str) {
+    pub(crate) fn models(&self, text: &str) {
         std::fs::write(self.config_dir().join("models.toml"), text).unwrap();
     }
 
     /// Write the person's `credentials.toml`.
-    fn credentials(&self, text: &str) {
+    pub(crate) fn credentials(&self, text: &str) {
         std::fs::write(self.config_dir().join("credentials.toml"), text).unwrap();
     }
 
     /// A script file answering `turns`, by its absolute path.
-    fn script(&self, name: &str, turns: &[serde_json::Value]) -> PathBuf {
+    pub(crate) fn script(&self, name: &str, turns: &[serde_json::Value]) -> PathBuf {
         let path = self.dir.path().join(format!("{name}.json"));
         std::fs::write(&path, json!({ "turns": turns }).to_string()).unwrap();
         path
@@ -242,7 +242,15 @@ impl Lab {
     }
 
     /// A runtime with a place of its own for its children's views.
-    fn runtime_with_children(&self) -> InProcessSessionRuntime {
+    pub(crate) fn runtime_with_children(&self) -> InProcessSessionRuntime {
+        self.runtime_with(|config| config)
+    }
+
+    /// As [`Self::runtime_with_children`], configured further by `more`.
+    pub(crate) fn runtime_with(
+        &self,
+        more: impl FnOnce(RuntimeConfig) -> RuntimeConfig,
+    ) -> InProcessSessionRuntime {
         let config = RuntimeConfig::new(self.dir.path().join("work"), ModelSource::Configured)
             .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
             .granting(tool_capabilities())
@@ -258,13 +266,13 @@ impl Lab {
             Arc::clone(&self.writer),
             Arc::clone(&self.artifacts),
             self.clock.clone(),
-            config,
+            more(config),
             Arc::new(Resolver::default()),
         )
         .unwrap()
     }
 
-    fn events(&self) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::default())
             .unwrap()
@@ -334,8 +342,24 @@ impl Lab {
             .collect()
     }
 
+    /// What each completed operation told its model, in order.
+    pub(crate) fn results(&self) -> Vec<String> {
+        self.events()
+            .iter()
+            .filter_map(|e| match &e.payload {
+                DomainEvent::OperationCompleted(done) => match &done.observation {
+                    oath_core::event::ContentRef::Inline { text, .. } => Some(text.clone()),
+                    stored => stored
+                        .artifact_id()
+                        .map(|id| String::from_utf8(self.artifacts.get(id).unwrap()).unwrap()),
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Every lease begun, in order, as it stands now.
-    fn leases(&self) -> Vec<oath_core::inference::RouteLease> {
+    pub(crate) fn leases(&self) -> Vec<oath_core::inference::RouteLease> {
         self.events()
             .iter()
             .filter_map(|e| match &e.payload {
@@ -366,7 +390,7 @@ fn scripted_file(entries: &[(&str, &Path, &str)]) -> String {
     text
 }
 
-async fn turn(
+pub(crate) async fn turn(
     rt: &InProcessSessionRuntime,
     message: &str,
 ) -> (oath_core::ids::SessionId, oath_runtime::TurnOutcome) {
@@ -537,7 +561,7 @@ fn a_refused_file_refuses_the_host() {
 /// A loopback server at `path`, answering each request with the next of
 /// `replies`, as a status and a body, the last again once they run out, and
 /// keeping what it was sent.
-async fn loopback_server(
+pub(crate) async fn loopback_server(
     path: &str,
     replies: Vec<(u16, serde_json::Value)>,
 ) -> (String, Arc<Mutex<Vec<String>>>) {

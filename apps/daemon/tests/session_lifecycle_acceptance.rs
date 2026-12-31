@@ -334,6 +334,7 @@ async fn a_snapshot_lists_processes_and_questions_and_never_a_deleted_sessions()
         .call(Request::QuestionAnswer(QuestionAnswerParams {
             question_id: pending.question_id,
             answer: format!("{PHRASE} goes to dev"),
+            attachments: Vec::new(),
         }))
         .await
         .expect("answer");

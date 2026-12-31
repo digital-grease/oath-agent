@@ -707,6 +707,21 @@ async fn carry(
         Effect::Send(line) => {
             let _ = sent.send(line);
         }
+        // Only whether they are there, and their sizes.
+        Effect::Offer(written) => {
+            let folder = state.folder.clone().map(PathBuf::from);
+            let pasted = written.clone();
+            let seen = tokio::task::spawn_blocking(move || {
+                crate::giving::offered(&pasted, folder.as_deref())
+            })
+            .await;
+            if let Ok(Some(what)) = seen {
+                state.update(Input::Offered(super::client::state::Offer {
+                    written,
+                    what,
+                }));
+            }
+        }
         // The command line's reading of the themes, run again away from
         // the screen's loop; the client reads no file itself.
         Effect::ReloadThemes => match settings.theme.reload.clone() {

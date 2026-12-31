@@ -1,13 +1,13 @@
 //! `artifact.view` through real sessions.
 //!
-//! The model is shown one image artifact of its session once: in the model
-//! call after the call that viewed it, beside that call's result, priced as
-//! an image in the context's budget and asking routing for a route that
-//! takes one; every later call carries the result's line alone. A route that
-//! takes no image refuses the view, saying why; an image of another session,
-//! an SVG renamed as PNG and one too large are refused before anything is
-//! shown; and a call that would carry an image no route that takes one can
-//! serve goes on without it, its line saying why.
+//! The model is shown an image, one of its session's artifacts or a file of its
+//! workspace, beside the result of the call that looked at it, for the rest of
+//! the turn and with the last few of them into the next: priced as an image in
+//! the context's budget and asking routing for a route that takes one. A route
+//! that takes no image refuses the view, saying why; an image of another
+//! session, an SVG renamed as PNG and one too large to read are refused before
+//! anything is shown; and a call that would carry an image no route that takes
+//! one can serve goes on without it, its line saying why.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -40,16 +40,16 @@ const PNG: &[u8] = &[
 
 const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
 
-struct Lab {
+pub(crate) struct Lab {
     dir: crate::scratch::Scratch,
     db: Arc<Database>,
-    writer: Arc<EventWriter>,
+    pub(crate) writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<FixedClock>,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
@@ -108,8 +108,13 @@ impl Lab {
         })
     }
 
+    /// The folder its sessions work in.
+    pub(crate) fn workspace(&self) -> std::path::PathBuf {
+        self.dir.path().join("workspace")
+    }
+
     /// A session, made by a host with nothing to say.
-    async fn session(&self) -> SessionId {
+    pub(crate) async fn session(&self) -> SessionId {
         self.scripted(&[], &[Modality::Text])
             .create_session("look at the plot")
             .await
@@ -130,6 +135,7 @@ impl Lab {
                     StreamRef::session(session_id),
                     self.clock.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
+                        files: Vec::new(),
                         integration_prompt: None,
                         integration_prompt_answer: None,
                         content: ContentRef::inline("here is a plot").unwrap(),
@@ -236,13 +242,14 @@ fn view_fragment(manifest: &ContextManifest) -> &SelectedFragment {
         .expect("the view's result is in the context")
 }
 
-// An image goes with its view's result into the next model call alone. That
-// call's demand asks for `IMAGE`, its manifest says the image went and prices
-// it as one; the scripted model, which refuses an image named without its bytes
-// as a live adapter does, was given them, or the turn would have failed; and
-// the call after carries the result's line, asking for no image.
+// An image stands in its view's result to the end of its turn, and in the next.
+// Each call of its turn asks for `IMAGE`, its manifest saying the image went and
+// pricing it as one; the scripted model, which refuses an image named without its
+// bytes as a live adapter does, was given them, or the turn would have failed. The
+// next turn's calls carry it and ask for no route that takes one: what is said next
+// may have nothing to do with it.
 #[tokio::test]
-async fn an_image_goes_with_its_views_result_into_the_next_model_call_alone() {
+async fn an_image_stays_with_its_views_result_to_the_end_of_its_turn_and_into_the_next() {
     let lab = Lab::new();
     let session = lab.session().await;
     let image = lab.image(session, PNG, "image/png");
@@ -255,6 +262,7 @@ async fn an_image_goes_with_its_views_result_into_the_next_model_call_alone() {
                 json!({ "path": "notes.txt" }),
             )]),
             text("a single pixel"),
+            text("still one"),
         ],
         &[Modality::Text, Modality::Image],
     );
@@ -272,30 +280,44 @@ async fn an_image_goes_with_its_views_result_into_the_next_model_call_alone() {
     let [Ok(line)] = views.as_slice() else {
         panic!("the view did not complete: {views:?}");
     };
-    assert!(line.contains("image/png, 1x1 pixels, 70 bytes"), "{line}");
+    assert!(line.contains("image/png, 1x1 pixels, viewed"), "{line}");
 
     let turn = *lab.turns(session).last().unwrap();
     let manifests = lab.manifests(turn);
     assert_eq!(manifests.len(), 3, "the view, the read, the answer");
     assert_eq!(lab.modalities(&manifests[0]), vec![Modality::Text]);
 
-    let shown = view_fragment(&manifests[1]);
-    assert_eq!(shown.fidelity, Fidelity::Full);
-    assert!(
-        shown.reason.contains(&format!("with its IMAGE {image}")),
-        "{}",
-        shown.reason
-    );
-    assert!(shown.token_cost >= oath_core::image::ESTIMATED_IMAGE_TOKENS);
-    assert_eq!(
-        lab.modalities(&manifests[1]),
-        vec![Modality::Text, Modality::Image]
-    );
+    let shows = |manifest: &ContextManifest| {
+        let shown = view_fragment(manifest);
+        assert_eq!(shown.fidelity, Fidelity::Full);
+        assert!(
+            shown.reason.contains(&format!("with its IMAGE {image}")),
+            "{}",
+            shown.reason
+        );
+        assert!(shown.token_cost >= oath_core::image::ESTIMATED_IMAGE_TOKENS);
+    };
+    for manifest in &manifests[1..] {
+        shows(manifest);
+        assert_eq!(
+            lab.modalities(manifest),
+            vec![Modality::Text, Modality::Image]
+        );
+    }
 
-    let later = view_fragment(&manifests[2]);
-    assert!(!later.reason.contains("IMAGE"), "{}", later.reason);
-    assert!(later.token_cost < oath_core::image::ESTIMATED_IMAGE_TOKENS);
-    assert_eq!(lab.modalities(&manifests[2]), vec![Modality::Text]);
+    let next = host
+        .prompt(session, "and now?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        next.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        next.failure
+    );
+    let manifests = lab.manifests(*lab.turns(session).last().unwrap());
+    shows(&manifests[0]);
+    assert_eq!(lab.modalities(&manifests[0]), vec![Modality::Text]);
 }
 
 // A session whose route takes no image is refused the view, saying why, and
@@ -328,7 +350,7 @@ async fn a_view_on_a_route_that_takes_no_image_is_refused_saying_why() {
 }
 
 // Adversarial: an image of another session, an SVG renamed as PNG and an image
-// past the bound are each refused, saying why, and the call after them carries
+// larger than the host reads are each refused, saying why, and the call after them carries
 // no image and asks for none.
 #[tokio::test]
 async fn another_sessions_image_an_svg_renamed_png_and_an_oversized_image_are_refused() {
@@ -338,10 +360,7 @@ async fn another_sessions_image_an_svg_renamed_png_and_an_oversized_image_are_re
     let theirs = lab.image(other, PNG, "image/png");
     let renamed = lab.image(session, SVG, "image/png");
     let mut big = PNG.to_vec();
-    big.resize(
-        usize::try_from(oath_core::image::MAX_VIEW_BYTES).unwrap() + 1,
-        0,
-    );
+    big[16..20].copy_from_slice(&(oath_core::image::MAX_SOURCE_SIDE + 1).to_be_bytes());
     let oversized = lab.image(session, &big, "image/png");
     let host = lab.scripted(
         &[
@@ -607,7 +626,7 @@ impl oath_inference::credential::CredentialResolver for FixedKey {
 }
 
 impl Lab {
-    fn live(&self, model: ModelSource) -> InProcessSessionRuntime {
+    pub(crate) fn live(&self, model: ModelSource) -> InProcessSessionRuntime {
         InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&self.db),
             Arc::clone(&self.writer),
@@ -673,9 +692,10 @@ fn within_results(body: &Value) -> bool {
 // takes an image is offered `artifact.view`; the call after the view carries
 // the image as the Messages API documents one, its bytes whole, within the
 // `tool_result` of the view, right after its text, which names its operation;
-// and the call after that carries the result's line and no image.
+// and the call after that carries what the one before it did, unchanged, so the
+// provider reads it from its cache.
 #[tokio::test]
-async fn the_live_adapter_sends_the_image_beside_its_result_once() {
+async fn the_live_adapter_sends_the_image_beside_its_result_and_leaves_it_there() {
     let lab = Lab::new();
     let session = lab.session().await;
     let image = lab.image(session, PNG, "image/png");
@@ -729,16 +749,20 @@ async fn the_live_adapter_sends_the_image_beside_its_result_once() {
         before.contains("(artifact.view) follows this result"),
         "{before}"
     );
-    assert!(images_in(&sent[2]).is_empty(), "once: {}", sent[2]);
-    assert!(
-        sent[2]
-            .to_string()
-            .contains("image/png, 1x1 pixels, 70 bytes"),
-        "the line stays"
-    );
+    let unmarked = |body: &Value, messages: usize| {
+        let mut messages = body["messages"].as_array().unwrap()[..messages].to_vec();
+        for message in &mut messages {
+            for block in message["content"].as_array_mut().into_iter().flatten() {
+                block.as_object_mut().unwrap().remove("cache_control");
+            }
+        }
+        messages
+    };
+    let before = sent[1]["messages"].as_array().unwrap().len();
+    assert_eq!(unmarked(&sent[2], before), unmarked(&sent[1], before));
 }
 
-// (its item 8), through the live Anthropic adapter over a loopback server:
+// Through the live Anthropic adapter over a loopback server:
 // eight views in one answer, each image just under `MAX_VIEW_BYTES`, are never
 // sent together. The call after them carries the first five, at most
 // `MAX_CALL_IMAGE_BYTES` in all, and a request well under the Messages API's 32
@@ -750,12 +774,16 @@ async fn the_live_adapter_sends_the_image_beside_its_result_once() {
 async fn the_images_of_one_call_never_pass_the_bound_together_and_the_rest_go_as_their_lines() {
     let lab = Lab::new();
     let session = lab.session().await;
-    let near_the_bound = usize::try_from(oath_core::image::MAX_VIEW_BYTES).unwrap() - 8;
+    // Its colour profile, which it is drawn by, as large as it may be.
+    let profile = usize::try_from(oath_core::image::MAX_VIEW_BYTES).unwrap() - PNG.len() - 20;
     let images: Vec<ArtifactId> = (0..8_u8)
         .map(|i| {
-            let mut bytes = PNG.to_vec();
-            bytes.resize(near_the_bound, 0);
-            bytes.push(i);
+            let mut bytes = PNG[..33].to_vec();
+            bytes.extend_from_slice(&u32::try_from(profile).unwrap().to_be_bytes());
+            bytes.extend_from_slice(b"iCCP");
+            bytes.resize(bytes.len() + profile, i);
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&PNG[33..]);
             lab.image(session, &bytes, "image/png")
         })
         .collect();
@@ -979,11 +1007,10 @@ async fn an_image_viewed_before_a_wait_goes_with_the_call_after_it() {
     );
 }
 
-// Once means once across a wait too: an image the call after its view carried
-// is not read again on resuming, and the call after the wait carries the view's
-// line alone.
+// And one a call before the wait carried is there after it too, read again on
+// resuming.
 #[tokio::test]
-async fn an_image_sent_before_a_wait_is_not_sent_again_after_it() {
+async fn an_image_sent_before_a_wait_is_still_there_after_it() {
     let lab = Lab::new();
     lab.require_approval_to_read();
     let session = lab.session().await;
@@ -996,7 +1023,7 @@ async fn an_image_sent_before_a_wait_is_not_sent_again_after_it() {
                 "inspect.file",
                 json!({ "path": "notes.txt" }),
             )]),
-            text("seen once"),
+            text("still seen"),
         ],
         &[Modality::Text, Modality::Image],
     );
@@ -1016,12 +1043,210 @@ async fn an_image_sent_before_a_wait_is_not_sent_again_after_it() {
     let turn = *lab.turns(session).last().unwrap();
     let manifests = lab.manifests(turn);
     assert_eq!(manifests.len(), 3);
+    for manifest in &manifests[1..] {
+        let shown = view_fragment(manifest);
+        assert!(shown.reason.contains("with its IMAGE"), "{}", shown.reason);
+        assert_eq!(
+            lab.modalities(manifest),
+            vec![Modality::Text, Modality::Image]
+        );
+    }
+}
+
+/// A picture of 400 by 200 pixels, its left half red and its right half blue, which
+/// says in its file where it was taken.
+pub(crate) fn halves() -> Vec<u8> {
+    let mut png = Vec::new();
+    image::RgbImage::from_fn(400, 200, |x, _| {
+        image::Rgb(if x < 200 { [255, 0, 0] } else { [0, 0, 255] })
+    })
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .unwrap();
+    let place = b"Comment\0taken at 51.5007 N 0.1246 W";
+    let mut chunk = u32::try_from(place.len()).unwrap().to_be_bytes().to_vec();
+    chunk.extend_from_slice(b"tEXt");
+    chunk.extend_from_slice(place);
+    chunk.extend_from_slice(&[0; 4]);
+    png.splice(33..33, chunk);
+    png
+}
+
+/// The picture an image block of a Messages API request holds.
+fn drawn(block: &Value) -> image::RgbImage {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(block["source"]["data"].as_str().unwrap())
+        .unwrap();
     assert!(
-        view_fragment(&manifests[1])
-            .reason
-            .contains("with its IMAGE")
+        !bytes.windows(7).any(|w| w == b"51.5007"),
+        "where it was taken left with it"
     );
-    let after = view_fragment(&manifests[2]);
-    assert!(!after.reason.contains("IMAGE"), "{}", after.reason);
-    assert_eq!(lab.modalities(&manifests[2]), vec![Modality::Text]);
+    image::load_from_memory(&bytes).unwrap().to_rgb8()
+}
+
+// A picture in the workspace is looked at by its path, a part of it at its own size:
+// two looks at one file show two parts, each beside its own result; what its file says
+// beside the picture is never sent; and once the file has changed, what was seen is
+// there still, and the model is told, after its newest result and once, that the file
+// is not so any more.
+#[tokio::test]
+async fn a_file_is_looked_at_by_its_path_and_said_to_have_changed_since() {
+    let lab = Lab::new();
+    let session = lab.session().await;
+    let file = lab.dir.path().join("workspace/page.png");
+    std::fs::write(&file, halves()).unwrap();
+    let look = |id: &str, region: Value| {
+        json!({ "type": "tool_use", "id": id, "name": "artifact_view",
+                "input": { "path": "page.png", "region": region } })
+    };
+    let read = |id: &str, path: &str| {
+        message(
+            json!([{ "type": "tool_use", "id": id, "name": "inspect_file",
+                     "input": { "path": path } }]),
+            "tool_use",
+        )
+    };
+    let (url, seen) = messages_api(vec![
+        message(
+            json!([
+                look("left", json!([0, 0, 500, 1000])),
+                look("right", json!([500, 0, 500, 500])),
+            ]),
+            "tool_use",
+        ),
+        read("picture", "page.png"),
+        read("notes", "notes.txt"),
+        message(json!([{ "type": "text", "text": "done" }]), "end_turn"),
+    ])
+    .await;
+    let host = lab.live(anthropic(url, &[Modality::Text, Modality::Image]));
+    let turn = host.prompt(session, "compare its halves", Cancellation::new());
+    let changing = async {
+        loop {
+            if seen.lock().unwrap().len() >= 2 {
+                std::fs::write(&file, PNG).unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let (outcome, ()) = tokio::join!(turn, changing);
+    let outcome = outcome.unwrap();
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    let sent = seen.lock().unwrap().clone();
+    let shown = images_in(&sent[1]);
+    assert_eq!(shown.len(), 2, "{}", sent[1]);
+    let (left, right) = (drawn(&shown[0].1), drawn(&shown[1].1));
+    assert_eq!(left.dimensions(), (200, 200));
+    assert!(left.pixels().all(|pixel| pixel.0 == [255, 0, 0]));
+    assert_eq!(right.dimensions(), (200, 100));
+    assert!(right.pixels().all(|pixel| pixel.0 == [0, 0, 255]));
+    assert!(
+        shown[1]
+            .0
+            .contains("page.png: image/png, 400x200 pixels, viewed")
+            && shown[1].0.contains("its part [500, 0, 500, 500]"),
+        "{}",
+        shown[1].0
+    );
+
+    let last = &sent[3];
+    assert_eq!(images_in(last), shown, "what was seen is still there");
+    let said = last.to_string();
+    assert!(
+        said.contains("is a picture, image/png, not text: look at it with artifact.view"),
+        "{said}"
+    );
+    assert_eq!(
+        said.matches("page.png has changed since operation").count(),
+        2,
+        "once of each look: {said}"
+    );
+    assert!(
+        !images_in(last)[0].0.contains("has changed since"),
+        "what the provider holds was not changed"
+    );
+}
+
+// A secret file is no less one for being a picture: it is asked about before a byte
+// of it is read, as reading its words is.
+#[tokio::test]
+async fn a_secret_file_is_not_looked_at_unasked() {
+    let lab = Lab::new();
+    let session = lab.session().await;
+    std::fs::write(lab.dir.path().join("workspace/.env"), PNG).unwrap();
+    let host = lab.scripted(
+        &[
+            calls(vec![call("v", "artifact.view", json!({ "path": ".env" }))]),
+            text("I may not"),
+        ],
+        &[Modality::Text, Modality::Image],
+    );
+    let waited = host
+        .prompt(session, "look at it", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.outcome, LoopOutcome::Waiting, "{:?}", waited.failure);
+}
+
+// A model that takes no image, answering while the one that does is out, is sent
+// none, and an image seen before asks for no other: the turn goes on with it.
+#[tokio::test]
+async fn an_image_seen_before_keeps_no_turn_from_a_model_that_takes_none() {
+    let lab = Lab::new();
+    let session = lab.session().await;
+    let image = lab.image(session, PNG, "image/png");
+    let read = || {
+        calls(vec![call(
+            "r",
+            "inspect.file",
+            json!({ "path": "notes.txt" }),
+        )])
+    };
+    let busy = json!({ "kind": "FAIL", "class": "OVERLOADED", "message": "busy" });
+    let eyes = lab.dir.path().join("eyes.json");
+    std::fs::write(
+        &eyes,
+        json!({ "turns": [view(image), read(), busy, busy, busy, busy] }).to_string(),
+    )
+    .unwrap();
+    let words = lab.dir.path().join("words.json");
+    std::fs::write(
+        &words,
+        json!({ "turns": [read(), text("from what I saw")] }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        lab.dir.path().join("config/models.toml"),
+        two_deployments(&eyes, &words),
+    )
+    .unwrap();
+    let host = lab.runtime(ModelSource::Configured);
+    let outcome = host
+        .prompt(session, "what does the plot show?", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    let manifests = lab.manifests(*lab.turns(session).last().unwrap());
+    let seen = view_fragment(&manifests[1]);
+    assert!(seen.reason.contains("with its IMAGE"), "{}", seen.reason);
+    for manifest in &manifests[manifests.len() - 2..] {
+        let unseen = view_fragment(manifest);
+        assert_eq!(lab.modalities(manifest), vec![Modality::Text]);
+        assert!(
+            unseen.reason.contains("the route does not accept IMAGE"),
+            "{}",
+            unseen.reason
+        );
+    }
 }

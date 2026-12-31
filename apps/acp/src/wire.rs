@@ -35,6 +35,17 @@ pub(crate) struct ClientCapabilities {
     /// Its session capabilities.
     #[serde(default)]
     pub(crate) session: Option<ClientSessionCapabilities>,
+    /// How it can put a question to its person.
+    #[serde(default)]
+    pub(crate) elicitation: Option<ClientElicitation>,
+}
+
+/// The ways the editor can put a question to its person.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ClientElicitation {
+    /// Present, as an object, when it opens a page for them.
+    #[serde(default)]
+    pub(crate) url: Option<Value>,
 }
 
 /// The editor's session capabilities.

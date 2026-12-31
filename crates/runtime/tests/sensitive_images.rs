@@ -170,6 +170,7 @@ impl Lab {
                     StreamRef::session(session_id),
                     self.clock.now(),
                     DomainEvent::UserMessageReceived(UserMessageReceived {
+                        files: Vec::new(),
                         integration_prompt: None,
                         integration_prompt_answer: None,
                         content: ContentRef::inline("here is a plot").unwrap(),
@@ -410,9 +411,8 @@ const READING: &str = "\"TEXT\"";
 
 // On a route that stays on the host, the scripted model in the host's own
 // process, an image classed `SENSITIVE` or `SECRET_ADJACENT` is shown as a
-// `NORMAL` one is, and the call that carries it asks routing for a local route,
-// which the call after it, carrying the line alone, does not; a `NORMAL`
-// image's call asks for none.
+// `NORMAL` one is, and each call that carries it asks routing for a local route; a
+// `NORMAL` image's asks for none.
 #[tokio::test]
 async fn a_sensitive_image_is_shown_to_a_local_route_and_its_call_asks_for_one() {
     for (sensitivity, local) in [
@@ -438,21 +438,18 @@ async fn a_sensitive_image_is_shown_to_a_local_route_and_its_call_asks_for_one()
         assert!(views[0].is_ok(), "{sensitivity:?}: {views:?}");
         let manifests = lab.manifests(session);
         assert_eq!(manifests.len(), 3);
-        assert!(
-            view_reason(&manifests[1]).contains(&format!("with its IMAGE {image}")),
-            "{sensitivity:?}: {}",
-            view_reason(&manifests[1])
-        );
-        assert_eq!(
-            lab.asked(&manifests[1]),
-            (vec![Modality::Text, Modality::Image], local),
-            "{sensitivity:?}"
-        );
-        assert_eq!(
-            lab.asked(&manifests[2]),
-            (vec![Modality::Text], false),
-            "{sensitivity:?}"
-        );
+        for manifest in &manifests[1..] {
+            assert!(
+                view_reason(manifest).contains(&format!("with its IMAGE {image}")),
+                "{sensitivity:?}: {}",
+                view_reason(manifest)
+            );
+            assert_eq!(
+                lab.asked(manifest),
+                (vec![Modality::Text, Modality::Image], local),
+                "{sensitivity:?}"
+            );
+        }
     }
 }
 

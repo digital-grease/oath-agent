@@ -368,7 +368,7 @@ impl Opening {
                         .call(Request::SessionCreate(SessionCreateParams {
                             // The host mints the principal.
                             principal_id: None,
-                            objective: objective_of(&prompt),
+                            objective: objective_of(&prompt.text),
                             workspace: Some(folder.clone()),
                         }))
                         .await?;

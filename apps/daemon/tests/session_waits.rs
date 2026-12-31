@@ -153,6 +153,7 @@ async fn a_question_is_in_the_snapshot_and_its_answer_over_the_socket_resumes_th
         .call(Request::QuestionAnswer(QuestionAnswerParams {
             question_id: pending.question_id,
             answer: "dev".into(),
+            attachments: Vec::new(),
         }))
         .await
         .expect("answer")
@@ -180,6 +181,7 @@ async fn a_question_is_in_the_snapshot_and_its_answer_over_the_socket_resumes_th
         .call(Request::QuestionAnswer(QuestionAnswerParams {
             question_id: pending.question_id,
             answer: "main".into(),
+            attachments: Vec::new(),
         }))
         .await
     {

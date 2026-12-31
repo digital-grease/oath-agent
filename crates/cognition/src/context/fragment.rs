@@ -24,7 +24,7 @@ pub struct Rendering {
     /// The text.
     pub text: String,
     /// What goes with the text that is not text, by identity: an image
-    /// `artifact.view` shows the model once, beside its result. Each is priced
+    /// `artifact.view` shows the model, beside its result. Each is priced
     /// as the route's estimator prices one, and a rendering with one the route
     /// does not accept is never chosen.
     pub attachments: Vec<Attachment>,
@@ -91,6 +91,9 @@ pub struct FragmentSource {
     /// of the turn's model calls wrote it: carried onto its message, as
     /// [`Self::call`] is.
     pub beside: Option<u32>,
+    /// Whether what it attaches asks nothing of the route: it goes where the route
+    /// that was chosen takes it, and chooses none.
+    pub asks_nothing: bool,
 }
 
 impl FragmentSource {
@@ -117,7 +120,17 @@ impl FragmentSource {
             stable: false,
             call: None,
             beside: None,
+            asks_nothing: false,
         }
+    }
+
+    /// The same fragment, what it attaches going only where the route chosen for
+    /// the rest takes it: an image of an earlier turn's, which is no reason to
+    /// leave the model its person is speaking to.
+    #[must_use]
+    pub const fn asking_nothing(mut self) -> Self {
+        self.asks_nothing = true;
+        self
     }
 
     /// The same fragment, written beside the calls of the turn's model call
@@ -156,9 +169,11 @@ impl FragmentSource {
     /// image among them: what a demand asks a route to accept.
     #[must_use]
     pub fn attaches(&self, modality: oath_core::inference::Modality) -> bool {
-        self.renderings
-            .iter()
-            .any(|r| r.attachments.iter().any(|a| a.modality == modality))
+        !self.asks_nothing
+            && self
+                .renderings
+                .iter()
+                .any(|r| r.attachments.iter().any(|a| a.modality == modality))
     }
 
     /// Whether any rendering of it carries an attachment that may go only
@@ -167,9 +182,11 @@ impl FragmentSource {
     /// a local route.
     #[must_use]
     pub fn attaches_what_stays_on_host(&self) -> bool {
-        self.renderings
-            .iter()
-            .any(|r| r.attachments.iter().any(Attachment::stays_on_host))
+        !self.asks_nothing
+            && self
+                .renderings
+                .iter()
+                .any(|r| r.attachments.iter().any(Attachment::stays_on_host))
     }
 
     /// Record where the fragment's claim gets its support.

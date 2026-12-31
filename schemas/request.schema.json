@@ -259,6 +259,23 @@
       ]
     },
     {
+      "description": "See [`SessionGiveFileParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.give_file"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionGiveFileParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`TaskInspectParams`].",
       "type": "object",
       "properties": {
@@ -1620,6 +1637,48 @@
       "type": "string",
       "pattern": "^restore_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
+    "SessionGiveFileParams": {
+      "description": "Parameters for [`Method::SessionGiveFile`].",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session. Absent before there is one, its person's first message not sent yet:\nthe file is looked at, so what it is and what it needs are said at once, and held for\nnobody.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "description": "Where the file is, an absolute path on the host's computer.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What it is called, where that is not its file's name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "password": {
+          "description": "The password it opens with, kept nowhere.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "anyway": {
+          "description": "Whether to take it though it looks like it holds a secret: only after the person,\ntold why, says so.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    },
     "TaskInspectParams": {
       "description": "Parameters for [`Method::TaskInspect`].",
       "type": "object",
@@ -2010,6 +2069,13 @@
         "answer": {
           "description": "The person's words.",
           "type": "string"
+        },
+        "attachments": {
+          "description": "The files that go with them, each as [`Method::SessionGiveFile`] named it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PromptAttachment"
+          }
         }
       },
       "required": [

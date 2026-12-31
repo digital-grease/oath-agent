@@ -764,6 +764,7 @@ fn a_spec_naming_no_filter_or_an_unknown_version_is_refused_before_anything_runs
     let bindings = HostBindings {
         shared: None,
         tools: None,
+        reader: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout: layout.clone(),
         python_runtime: None,

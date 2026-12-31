@@ -1402,6 +1402,8 @@ async fn a_picture_goes_inside_its_result_until_a_server_refuses_it_there() {
             mime_type: "image/png".to_owned(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
             pixels: None,
+            closely: false,
+            whole: None,
         });
         asked
     };
@@ -1457,6 +1459,70 @@ async fn a_picture_goes_inside_its_result_until_a_server_refuses_it_there() {
             .contains("operation_c")
     );
     assert_eq!(after["content"][1]["type"], "input_image");
+}
+
+// A picture looked at closely is asked for as it is; a model that takes no such word
+// is sent it as any other from then on, in the place it was.
+#[tokio::test]
+async fn a_picture_looked_at_closely_is_asked_for_as_it_is() {
+    use oath_inference::probe::CHECK_IMAGE;
+    let shown = |closely: bool| {
+        let artifact_id = oath_core::ids::ArtifactId::generate();
+        let mut asked =
+            with_calls(request()).with_attachment(oath_inference::contract::AttachmentContent {
+                artifact_id,
+                media_type: "image/png".to_owned(),
+                bytes: CHECK_IMAGE.into(),
+            });
+        let result = asked.context.messages.last_mut().unwrap();
+        result.attachments.push(oath_core::context::Attachment {
+            artifact_id,
+            modality: Modality::Image,
+            mime_type: "image/png".to_owned(),
+            sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            pixels: None,
+            closely,
+            whole: None,
+        });
+        asked
+    };
+    let detail = |body: &Value| {
+        body["input"].as_array().unwrap().last().unwrap()["output"][1]["detail"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let server = support::Server::answering(
+        |body| {
+            if body.to_string().contains("\"original\"") {
+                Reply::error(
+                    400,
+                    "invalid_request_error",
+                    None,
+                    "Invalid value: 'original'. Supported values are: 'low', 'high', and 'auto'.",
+                )
+            } else {
+                Reply::ok(answer(json!([said("done")])))
+            }
+        },
+        "/v1/responses",
+    )
+    .await;
+    let mut declared = deployment(&server.url);
+    declared.constraints.supported_modalities = vec![Modality::Text, Modality::Image];
+    let adapter = OpenaiAdapter::new(
+        declared,
+        Arc::new(Env(Some(KEY))),
+        Arc::new(HyperTransport::new().unwrap()),
+    );
+    for closely in [false, true, true] {
+        adapter.invoke(shown(closely)).await.unwrap();
+    }
+    let asked: Vec<_> = server.requests().iter().map(|r| detail(&r.body)).collect();
+    let asked: Vec<_> = asked.iter().map(Option::as_deref).collect();
+    assert_eq!(
+        asked,
+        [Some("auto"), Some("original"), Some("auto"), Some("auto")]
+    );
 }
 
 /// A server that refuses any request carrying or asking for reasoning

@@ -167,6 +167,7 @@ async fn preparations(world: &World, runs: usize) -> BenchResult<Vec<Duration>> 
     let bindings = HostBindings {
         shared: None,
         tools: None,
+        reader: None,
         workspace_root: world.workspace.clone(),
         layout,
         python_runtime: None,

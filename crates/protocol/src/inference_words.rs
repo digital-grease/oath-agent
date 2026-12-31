@@ -7,7 +7,7 @@ use std::time::Duration;
 use oath_core::text::reveal;
 use serde_json::Value;
 
-use crate::dto::{CutBy, ProviderErrorClass, ServingNoteKind};
+use crate::dto::{CitedSource, CutBy, ProviderErrorClass, ServingNoteKind};
 use crate::envelope::EventFrame;
 
 /// A wait a turn began, as its frame says it.
@@ -56,6 +56,68 @@ pub fn cut_off(frame: &EventFrame) -> Option<&'static str> {
         .and_then(|by| serde_json::from_value::<CutBy>(by.clone()).ok())
         .unwrap_or(CutBy::OutputLimit);
     Some(by.words())
+}
+
+/// The most of a file's words shown of each thing an answer took from one, in characters.
+const WORDS_SHOWN: usize = 160;
+
+/// What an answer's `frame` says it took from files, and where, as Markdown to stand under
+/// it: each file and place once, with its words there, linked where `link` gives an address
+/// for one. Nothing for an answer that took nothing.
+#[must_use]
+pub fn sources(
+    frame: &EventFrame,
+    link: impl Fn(&CitedSource) -> Option<String>,
+) -> Option<String> {
+    let cited: Vec<CitedSource> = frame
+        .data
+        .get("citations")
+        .and_then(|cited| serde_json::from_value(cited.clone()).ok())?;
+    let mut lines: Vec<String> = Vec::new();
+    for one in &cited {
+        let place = one
+            .place
+            .as_ref()
+            .map_or_else(String::new, |place| format!(" {place}"));
+        let called = format!("{}{place}", one.path.as_deref().unwrap_or(&one.name));
+        // A bracket would end the link's own.
+        let called = called.replace(['[', ']'], "");
+        let called = link(one).map_or_else(
+            || called.clone(),
+            |address| format!("[{called}]({address})"),
+        );
+        let words = one.words.as_ref().map_or_else(String::new, |words| {
+            let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+            let shown: String = words.chars().take(WORDS_SHOWN).collect();
+            let more = if shown.len() < words.len() { "…" } else { "" };
+            format!(": \"{shown}{more}\"")
+        });
+        let standing = match one.found {
+            Some(true) => "",
+            Some(false) => " (not found there)",
+            None => " (not checked)",
+        };
+        let line = format!("- {called}{words}{standing}");
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty()).then(|| format!("Taken from:\n{}", lines.join("\n")))
+}
+
+/// The files a person gave with the message or the answer in `frame`, by name: `with
+/// report.pdf, notes.txt`.
+#[must_use]
+pub fn given(frame: &EventFrame) -> Option<String> {
+    let names: Vec<String> = frame
+        .data
+        .get("files")?
+        .as_array()?
+        .iter()
+        .filter_map(|file| file.get("name")?.as_str())
+        .map(|name| oath_core::text::reveal(name).into_owned())
+        .collect();
+    (!names.is_empty()).then(|| format!("with {}", names.join(", ")))
 }
 
 /// `length` as a person reads it, a part of a second counted whole: `45s`,
@@ -153,6 +215,47 @@ mod tests {
             recorded_at: Some(Timestamp::UNIX_EPOCH),
             data,
         }
+    }
+
+    // What an answer took is said under it, each file and place once with its words there,
+    // and whether they were found; linked where the client has an address for it, whatever
+    // its name holds.
+    #[test]
+    fn what_an_answer_took_is_said_once_for_each_place() {
+        let cited = |place: &str, page: Option<u32>, found: Option<bool>| {
+            serde_json::json!({ "name": "a [b].pdf", "path": "docs/a [b].pdf", "place": place,
+                "page": page, "found": found,
+                "words": format!("the {} lamp", "very ".repeat(60)) })
+        };
+        let said = sources(
+            &frame(
+                PublicEvent::AssistantMessageCompleted,
+                serde_json::json!({ "content": { "text": "so" }, "citations": [
+                    cited("p. 5", Some(5), Some(true)),
+                    cited("p. 5", Some(5), Some(true)),
+                    cited("1:01", None, Some(false)),
+                    cited("p. 7", Some(7), None),
+                ] }),
+            ),
+            |cited| cited.page.map(|page| format!("file:///x#page={page}")),
+        )
+        .expect("it took something");
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines[0], "Taken from:");
+        assert_eq!(lines.len(), 4, "a place is said once: {said}");
+        assert!(
+            lines[1].starts_with("- [docs/a b.pdf p. 5](file:///x#page=5): \"the very"),
+            "{said}"
+        );
+        assert!(lines[1].ends_with("…\""), "{said}");
+        assert!(lines[2].starts_with("- docs/a b.pdf 1:01: "), "{said}");
+        assert!(lines[2].ends_with("(not found there)"), "{said}");
+        assert!(lines[3].ends_with("(not checked)"), "{said}");
+        let nothing = frame(
+            PublicEvent::AssistantMessageCompleted,
+            serde_json::json!({ "content": { "text": "so" } }),
+        );
+        assert_eq!(sources(&nothing, |_| None), None);
     }
 
     // A wait says for what and how long, from when the host recorded it, so a

@@ -160,6 +160,15 @@ pub struct ModelDeclaration {
     pub digest: String,
 }
 
+impl ModelDeclaration {
+    /// Whether it takes sound and nothing else: a model that writes down what is said, by
+    /// its provider's own request for that, and is told nothing.
+    #[must_use]
+    pub fn only_hears(&self) -> bool {
+        self.modalities == [Modality::Audio]
+    }
+}
+
 /// A deployment's prices as declared, in micro-units of the accounting
 /// currency per million tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +187,8 @@ pub struct DeclaredPricing {
     pub lasting_cache_write_micros_per_mtok: Option<u64>,
     /// Per million reasoning tokens, where priced apart.
     pub reasoning_micros_per_mtok: Option<u64>,
+    /// A minute of sound, where its provider asks for that.
+    pub sound_minute_micros: Option<u64>,
     /// What a call costs instead once its prompt is long, where priced apart.
     pub long: Option<LongPricing>,
 }
@@ -197,9 +208,17 @@ impl DeclaredPricing {
             }
         };
         let long = self.long;
+        // One asked for by the minute alone says nothing of tokens.
+        let by_the_token = self.sound_minute_micros.is_none()
+            || self.input_micros_per_mtok > 0
+            || self.output_micros_per_mtok > 0;
         [
-            ("input", Some(self.input_micros_per_mtok)),
-            ("output", Some(self.output_micros_per_mtok)),
+            ("minute", self.sound_minute_micros),
+            ("input", by_the_token.then_some(self.input_micros_per_mtok)),
+            (
+                "output",
+                by_the_token.then_some(self.output_micros_per_mtok),
+            ),
             ("cached_input", self.cached_input_micros_per_mtok),
             ("cache_write", self.cache_write_micros_per_mtok),
             (
@@ -608,6 +627,32 @@ pub fn check(declarations: &Declarations) -> Result<()> {
                 ),
             )));
         };
+        // A model that takes sound and no text writes down what is said in it, and does
+        // nothing else; and none that hears nothing does that.
+        let transcribes = deployment.workloads.contains(&WorkloadClass::Transcription);
+        let clash = if model.only_hears() && deployment.workloads != [WorkloadClass::Transcription]
+        {
+            Some(format!(
+                "deployment `{}` serves `{}`, which takes sound alone and so only writes down \
+                 what is said: its `workloads` are [\"TRANSCRIPTION\"]",
+                deployment.name, model.name
+            ))
+        } else if transcribes && !model.modalities.contains(&Modality::Audio) {
+            Some(format!(
+                "deployment `{}` is named for TRANSCRIPTION, and the `modalities` of `{}` do not \
+                 name AUDIO",
+                deployment.name, model.name
+            ))
+        } else {
+            None
+        };
+        if let Some(clash) = clash {
+            return Err(ConfigurationError::at(ConfigFault::new(
+                ConfigErrorKind::Conflict,
+                at.key("workloads"),
+                clash,
+            )));
+        }
         if deployment
             .context_limit
             .is_some_and(|limit| limit > model.context_limit)
@@ -897,6 +942,7 @@ pub const PRICING_KEYS: &[&str] = &[
     "long_cached_input",
     "long_cache_write",
     "long_lasting_cache_write",
+    "minute",
     "effective_from",
 ];
 
@@ -1001,6 +1047,11 @@ pub fn location(provider: ProviderKind, endpoint: &str, local_network: bool) -> 
     })
 }
 
+/// The window and the output limit of a model that takes sound alone, where its entry gives
+/// none: its sound is sent a part at a time, so its provider need not say either. They are
+/// what Google says of its own.
+pub(crate) const HEARING_LIMITS: (u64, u64) = (1_048_576, 262_144);
+
 fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
     let entry = Entry::new("model", name, table, MODEL_KEYS)?;
     let modalities = entry
@@ -1009,6 +1060,22 @@ fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
     if modalities.is_empty() {
         return entry.fail("`modalities` names at least one");
     }
+    let (context_limit, output_limit) = if modalities == [Modality::Audio] {
+        let (context, output) = HEARING_LIMITS;
+        (
+            entry
+                .positive("context_limit", i64::MAX.unsigned_abs())?
+                .unwrap_or(context),
+            entry
+                .positive("output_limit", i64::MAX.unsigned_abs())?
+                .unwrap_or(output),
+        )
+    } else {
+        (
+            entry.required_positive("context_limit")?,
+            entry.required_positive("output_limit")?,
+        )
+    };
     let lifecycle = match entry.text("lifecycle", 32)?.as_deref() {
         None | Some("ACTIVE") => ModelLifecycle::Active,
         Some("DEPRECATED") => ModelLifecycle::Deprecated,
@@ -1034,8 +1101,8 @@ fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
         version: entry.required_text("version", 64)?,
         provider_agnostic_name: entry.text("provider_agnostic_name", 128)?,
         modalities,
-        context_limit: entry.required_positive("context_limit")?,
-        output_limit: entry.required_positive("output_limit")?,
+        context_limit,
+        output_limit,
         lifecycle,
         capabilities: entry.capabilities()?,
         quality,
@@ -1272,7 +1339,7 @@ pub fn read_pricing(table: &toml::Table) -> std::result::Result<DeclaredPricing,
             "`pricing` names `input`, `output`, `cached_input`, `cache_write`, \
              `lasting_cache_write`, `reasoning`, `effective_from`, and for a long prompt \
              `long_over`, `long_input`, `long_output`, `long_cached_input`, `long_cache_write` \
-             and `long_lasting_cache_write` only"
+             and `long_lasting_cache_write`, or `minute`, of sound, only"
                 .to_owned(),
         );
     }
@@ -1327,6 +1394,15 @@ pub fn read_pricing(table: &toml::Table) -> std::result::Result<DeclaredPricing,
             })
         }
     };
+    let sound_minute_micros = price("minute")?;
+    // What is asked for by the minute asks for no token unless it says so.
+    let by_the_token = |key: &str| {
+        if sound_minute_micros.is_some() {
+            price(key).map(Option::unwrap_or_default)
+        } else {
+            required(key)
+        }
+    };
     let effective_from = match table.get("effective_from") {
         None => None,
         Some(toml::Value::Datetime(when)) => Some(timestamp(when).ok_or(DATED)?),
@@ -1334,12 +1410,13 @@ pub fn read_pricing(table: &toml::Table) -> std::result::Result<DeclaredPricing,
     };
     Ok(DeclaredPricing {
         effective_from,
-        input_micros_per_mtok: required("input")?,
-        output_micros_per_mtok: required("output")?,
+        input_micros_per_mtok: by_the_token("input")?,
+        output_micros_per_mtok: by_the_token("output")?,
         cached_input_micros_per_mtok: price("cached_input")?,
         cache_write_micros_per_mtok: price("cache_write")?,
         lasting_cache_write_micros_per_mtok: price("lasting_cache_write")?,
         reasoning_micros_per_mtok: price("reasoning")?,
+        sound_minute_micros,
         long,
     })
 }
@@ -1599,6 +1676,52 @@ timeout_seconds = 120
             Some(Timestamp::parse_rfc3339("2026-01-01T00:00:00Z").unwrap())
         );
         check(&declared).unwrap();
+    }
+
+    // A model that takes sound alone writes down what is said: its deployment is named for
+    // that and nothing else, its provider need say no window, and its price may be asked by
+    // the minute; and one named for it hears.
+    #[test]
+    fn a_model_that_takes_sound_alone_is_named_for_transcription_alone() {
+        let file = |modalities: &str, limits: &str, workloads: &str| {
+            format!(
+                "schema_version = 1\n[models.m]\nfamily = \"f\"\nversion = \"1\"\n\
+                 modalities = [{modalities}]\n{limits}[deployments.d]\nmodel = \"m\"\n\
+                 provider = \"openai\"\nprovider_model = \"gpt-transcribe\"\n\
+                 credential = \"d\"\npricing = {{ minute = 0.0045 }}\n{workloads}"
+            )
+        };
+        let limits = "context_limit = 1000\noutput_limit = 100\n";
+        let named = "workloads = [\"TRANSCRIPTION\"]\n";
+        let declared = read(&file("\"AUDIO\"", "", named)).unwrap();
+        check(&declared).unwrap();
+        assert!(declared.models[0].only_hears());
+        assert_eq!(declared.models[0].context_limit, HEARING_LIMITS.0);
+        let pricing = declared.deployments[0].pricing.clone().unwrap();
+        assert_eq!(pricing.sound_minute_micros, Some(4_500));
+        assert_eq!(pricing.prices(), [("minute", "0.0045".to_owned())]);
+        // One that does more than hear may be named for it too.
+        let both = read(&file("\"TEXT\", \"AUDIO\"", limits, named)).unwrap();
+        check(&both).unwrap();
+
+        for (modalities, limits, workloads, why) in [
+            ("\"AUDIO\"", "", "", "takes sound alone"),
+            (
+                "\"AUDIO\"",
+                "",
+                "workloads = [\"TRANSCRIPTION\", \"AGENT_FOREGROUND\"]\n",
+                "takes sound alone",
+            ),
+            ("\"TEXT\"", limits, named, "do not name AUDIO"),
+        ] {
+            let declared = read(&file(modalities, limits, workloads)).unwrap();
+            let refused = check(&declared).unwrap_err().to_string();
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert!(
+            read(&file("\"TEXT\"", "", "")).is_err(),
+            "its window is not said"
+        );
     }
 
     // What a declaration says it can do becomes its DECLARED claims, and what

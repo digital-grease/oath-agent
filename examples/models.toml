@@ -11,7 +11,7 @@ family = "claude"
 version = "sonnet-5.5"
 context_limit = 1000000
 output_limit = 128000
-modalities = ["TEXT", "IMAGE"]
+modalities = ["TEXT", "IMAGE", "DOCUMENT"]
 tools = true
 # The longest side, in pixels, the model reads an image at, as Anthropic
 # documents it: a larger image is scaled down to it before it is sent,
@@ -46,7 +46,7 @@ family = "gpt"
 version = "6.1-terra"
 context_limit = 1050000
 output_limit = 128000
-modalities = ["TEXT", "IMAGE"]
+modalities = ["TEXT", "IMAGE", "DOCUMENT"]
 tools = true
 structured_output = true
 
@@ -73,7 +73,7 @@ family = "gemini"
 version = "4-neon"
 context_limit = 1048576
 output_limit = 65536
-modalities = ["TEXT", "IMAGE"]
+modalities = ["TEXT", "IMAGE", "DOCUMENT", "AUDIO", "VIDEO"]
 tools = true
 structured_output = true
 

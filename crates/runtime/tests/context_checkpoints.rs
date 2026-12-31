@@ -826,6 +826,7 @@ async fn only_the_persons_own_words_are_kept_never_a_prompts_answer_an_attachmen
             .unwrap()
     };
     let plain = |text: &str| UserMessageReceived {
+        files: Vec::new(),
         content: ContentRef::inline(text).unwrap(),
         attachments: Vec::new(),
         integration_prompt: None,
@@ -833,6 +834,7 @@ async fn only_the_persons_own_words_are_kept_never_a_prompts_answer_an_attachmen
     };
     let first = say(plain("PLAIN WORDS"));
     let prompted = say(UserMessageReceived {
+        files: Vec::new(),
         integration_prompt: Some(oath_core::extension::IntegrationPromptInvocation {
             integration_id: oath_core::ids::ExtensionId::generate(),
             prompt: "triage".into(),
@@ -847,6 +849,7 @@ async fn only_the_persons_own_words_are_kept_never_a_prompts_answer_an_attachmen
         ..plain("WORDS WITH A PROMPT")
     });
     let attached = say(UserMessageReceived {
+        files: Vec::new(),
         attachments: vec![EditorAttachment {
             artifact_id: put("THE ATTACHED FILE"),
             uri: "file:///srv/ATTACHED.rs".into(),
@@ -856,17 +859,20 @@ async fn only_the_persons_own_words_are_kept_never_a_prompts_answer_an_attachmen
     });
     let long = "L".repeat(9_000);
     let stored = say(UserMessageReceived {
+        files: Vec::new(),
         content: ContentRef::artifact(put(&long), "9000 characters, beginning: LLL").unwrap(),
         ..plain("")
     });
     let purged_artifact = put("PURGED WORDS");
     let purged = say(UserMessageReceived {
+        files: Vec::new(),
         content: ContentRef::artifact(purged_artifact, "12 characters, beginning: PURGED").unwrap(),
         ..plain("")
     });
     h.artifacts.purge_content(purged_artifact).unwrap();
     // An MCP prompt invoked with nothing said: no words of the person's.
     let silent = say(UserMessageReceived {
+        files: Vec::new(),
         integration_prompt: Some(oath_core::extension::IntegrationPromptInvocation {
             integration_id: oath_core::ids::ExtensionId::generate(),
             prompt: "triage".into(),
@@ -979,6 +985,7 @@ async fn only_the_persons_own_words_are_kept_never_a_prompts_answer_an_attachmen
     // its first bytes are read, and it is described by its digest.
     let huge = "H".repeat(requests::BUDGET_CHARS * 4 + 10);
     let huge_event = say(UserMessageReceived {
+        files: Vec::new(),
         content: ContentRef::artifact(put(&huge), "huge, beginning: HHH").unwrap(),
         ..plain("")
     });

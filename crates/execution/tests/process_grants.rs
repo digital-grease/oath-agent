@@ -1842,6 +1842,7 @@ fn a_launch_delivers_only_the_values_its_spec_names() {
     let bindings = HostBindings {
         shared: None,
         tools: None,
+        reader: None,
         workspace_root: PathBuf::from("/nonexistent"),
         layout: layout.clone(),
         python_runtime: None,

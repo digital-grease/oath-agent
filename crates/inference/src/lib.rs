@@ -208,6 +208,7 @@ pub mod embedding;
 pub mod error;
 pub mod fallback;
 pub mod federation;
+pub mod files;
 mod fitting;
 pub mod google;
 pub mod health;
@@ -221,6 +222,7 @@ pub mod scale;
 pub mod script;
 pub mod scripted;
 pub mod sse;
+pub mod transcription;
 pub mod validation;
 mod wire;
 

@@ -1667,6 +1667,7 @@ mod tests {
             cache_write_micros_per_mtok: None,
             lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            sound_minute_micros: None,
             long: None,
         });
         entry.model.name = model.into();
@@ -3385,6 +3386,7 @@ mod tests {
             cache_write_micros_per_mtok: None,
             lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            sound_minute_micros: None,
             long: None,
         });
         match plan {

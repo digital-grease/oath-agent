@@ -468,7 +468,7 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
                 " your answer to: {}; Esc for a prompt ",
                 super::state::drawable(&asked.question).replace('\n', " ")
             ),
-            None => " prompt ".to_owned(),
+            None => prompt_title(state),
         };
         let block = block(state, Borders::ALL)
             .title(title)
@@ -488,7 +488,11 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
     };
     let prefix_width = unicode_width::UnicodeWidthStr::width(prefix);
     let width = usize::from(inner.width).saturating_sub(prefix_width);
-    let drawn = state.input.drawn(width);
+    let drawn = if state.asked.as_ref().is_some_and(|asked| asked.hidden) {
+        state.input.unseen().drawn(width)
+    } else {
+        state.input.drawn(width)
+    };
     let height = usize::from(inner.height).max(1);
     let (row, column) = drawn.cursor;
     let top = (row + 1).saturating_sub(height);
@@ -526,6 +530,31 @@ fn input(frame: &mut Frame<'_>, state: &ClientState, area: Rect, full: bool) {
                 .min(inner.width.saturating_sub(1));
         let y = inner.y + u16::try_from(row - top).unwrap_or(0);
         frame.set_cursor_position((x, y));
+    }
+}
+
+/// The input box's title: what it takes for a file, the files that go with the message, or
+/// those a paste named.
+fn prompt_title(state: &ClientState) -> String {
+    if let Some(asked) = &state.asked {
+        return if asked.hidden {
+            " its password, not shown; Esc leaves the file out ".to_owned()
+        } else {
+            " y or n; Esc leaves the file out ".to_owned()
+        };
+    }
+    if let Some(offer) = &state.offer {
+        return format!(
+            " prompt: Tab attaches {} ",
+            super::state::drawable(&offer.what)
+        );
+    }
+    match state.with_next.as_slice() {
+        [] => " prompt ".to_owned(),
+        files => format!(
+            " prompt, with {} ",
+            super::state::drawable(&files.join(", "))
+        ),
     }
 }
 

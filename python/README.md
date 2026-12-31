@@ -22,7 +22,7 @@ timeout, and raises `CapabilityDenied` if they say no; `ApprovalRequired` is
 raised only where no one can be asked, in an evaluation lab and from a skill's
 runner. A join and `ProcessHandle.wait()` wait inside the execution too,
 counted against it. `oath.artifacts` has no `view`: `artifact.view`, which
-shows the model an image once, is the model's act alone, so code
+shows the model an image, is the model's act alone, so code
 reads an artifact's lines and its own displays' lines, and the model views the
 image. A call names the execution its code runs in, and the host answers only a
 call naming the execution running. The kernel starts every `threading.Thread`

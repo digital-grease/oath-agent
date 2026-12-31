@@ -113,6 +113,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod giving;
 pub mod questions;
 pub mod render;
 pub mod shell;

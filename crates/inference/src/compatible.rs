@@ -107,6 +107,8 @@ pub struct CompatibleAdapter {
     takes: Mutex<Takes>,
     /// The schemas its server refused.
     refused: fitting::Refused,
+    /// What its server was found to take of files.
+    files: crate::files::Refusals,
 }
 
 impl std::fmt::Debug for CompatibleAdapter {
@@ -134,6 +136,7 @@ impl CompatibleAdapter {
             bounds: crate::sse::StreamBounds::default(),
             takes: Mutex::new(Takes::ALL),
             refused: fitting::Refused::default(),
+            files: crate::files::Refusals::default(),
         }
     }
 
@@ -249,10 +252,7 @@ impl CompatibleAdapter {
                     .iter()
                     .map(|part| match part {
                         Part::Text(text) => json!({ "type": "text", "text": text }),
-                        Part::Image { media_type, data } => json!({
-                            "type": "image_url",
-                            "image_url": { "url": format!("data:{media_type};base64,{data}") },
-                        }),
+                        shows => shown_part(shows),
                     })
                     .collect(),
             ),
@@ -322,16 +322,10 @@ impl CompatibleAdapter {
                 if !pair.images.is_empty() {
                     shown.push(json!({
                         "type": "text",
-                        "text": format!("The image call {} returned:", pair.call_id),
+                        "text": format!("What call {} showed:", pair.call_id),
                     }));
                 }
-                shown.extend(pair.images.iter().filter_map(|image| match image {
-                    Part::Image { media_type, data } => Some(json!({
-                        "type": "image_url",
-                        "image_url": { "url": format!("data:{media_type};base64,{data}") },
-                    })),
-                    Part::Text(_) => None,
-                }));
+                shown.extend(pair.images.iter().map(shown_part));
             }
             if !shown.is_empty() {
                 messages.push(json!({ "role": "user", "content": shown }));
@@ -454,10 +448,27 @@ impl CompatibleAdapter {
         Ok(headers)
     }
 
+    /// What `request` came to, its files left out where the server takes none, or not one
+    /// of these.
+    async fn answered(
+        &self,
+        request: &InferenceRequest,
+        streamed: bool,
+    ) -> Result<Answered, ProviderError> {
+        let carried = self.files.carried(request);
+        match self.answered_with_files(&carried, streamed).await {
+            Err(error) => match self.files.less(&carried, &error) {
+                Some(less) => self.answered_with_files(&less, streamed).await,
+                None => Err(error),
+            },
+            answered => answered,
+        }
+    }
+
     /// `request` answered, whole or `streamed`, sent again without each thing
     /// its server refuses it for that it may be sent without. Each time it is
     /// sent with less, so it ends.
-    async fn answered(
+    async fn answered_with_files(
         &self,
         request: &InferenceRequest,
         streamed: bool,
@@ -493,6 +504,9 @@ impl CompatibleAdapter {
                 }
                 Err(error) => error,
             };
+            if crate::files::refuses_one(request, &error).is_some() {
+                return Err(error);
+            }
             // What was left out on a guess is put back where that was not it.
             if let Some(sent) = before.take() {
                 (takes, learned) = sent;
@@ -609,6 +623,27 @@ impl Takes {
         pairs: true,
         strict: true,
     };
+}
+
+/// What a message shows, as the format takes it: an image by a data URL, a file by its
+/// name and one.
+fn shown_part(part: &Part) -> Value {
+    match part {
+        Part::Text(text) => json!({ "type": "text", "text": text }),
+        Part::Image {
+            media_type, data, ..
+        } => json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:{media_type};base64,{data}") },
+        }),
+        Part::File { whole, data, .. } => json!({
+            "type": "file",
+            "file": {
+                "filename": whole.name,
+                "file_data": format!("data:{};base64,{data}", whole.essence),
+            },
+        }),
+    }
 }
 
 /// Whether `error` is a server that cannot hold a call to its tool's schema,
@@ -783,6 +818,7 @@ fn usage_of(usage: &Value) -> Usage {
         cached_input_tokens: cached,
         cache_write_tokens: None,
         lasting_cache_write_tokens: None,
+        sound_millis: None,
         price_percent: None,
         cost_micros: None,
         provider_reported: true,
@@ -1310,7 +1346,7 @@ const fn status_class(status: u16, overflow: bool) -> ErrorClass {
 /// An unsuccessful response, normalized. Servers differ in where they put the
 /// message: the format's `error.message`, a bare `message`, or a `detail`.
 /// An error status, which the server does not bill.
-fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
+pub(crate) fn error_from(response: &HttpResponse, request_id: Option<String>) -> ProviderError {
     error_said(response, request_id).reported()
 }
 
@@ -1387,6 +1423,21 @@ impl ProviderAdapter for CompatibleAdapter {
 
     fn provider_kind(&self) -> oath_core::inference::ProviderKind {
         oath_core::inference::ProviderKind::OpenaiCompatible
+    }
+
+    fn files_taken(&self) -> crate::files::FilesTaken {
+        let taken = crate::files::FilesTaken {
+            pdf: Some(crate::files::Most {
+                kinds: crate::files::PDF,
+                bytes: oath_core::image::MAX_CALL_IMAGE_BYTES,
+                pages: 100,
+                millis: 0,
+                tokens: oath_core::image::ESTIMATED_IMAGE_TOKENS,
+            }),
+            ..crate::files::FilesTaken::default()
+        };
+        self.files
+            .within(taken.of(&self.deployment.constraints.supported_modalities))
     }
 
     fn constraints(&self) -> ModelConstraints {

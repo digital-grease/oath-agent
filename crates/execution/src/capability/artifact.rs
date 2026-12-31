@@ -9,9 +9,10 @@
 //! Content comes back in bounded line ranges, never whole.
 //!
 //! `artifact.view` is authorized by `artifact.read` too, and reaches the same
-//! artifacts: one image of the session, whole, for the model to be shown once,
-//! refused when it is not an image a model is shown ([`oath_core::image`]): its
-//! media type, its bytes, its size.
+//! artifacts: one image of the session, whole, for the model to be shown, refused
+//! when it is not an image a model is shown ([`oath_core::image`]): its media
+//! type, its bytes, its size. A file of the workspace is looked at as it is read,
+//! by [`super::filesystem`].
 
 use std::sync::Arc;
 
@@ -128,7 +129,8 @@ pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
     }
 
     /// An image this session's events reference, whole, for `artifact.view`
-    /// to show the model once: refused when its content is no longer held, and
+    /// to show the model, itself or a copy where it is too large to be
+    /// ([`oath_core::image::inspect_source`]): refused when its content is no longer held, and
     /// when it is not an image a model is shown, by its recorded media type and
     /// then by its bytes ([`oath_core::image`]); and one classed `SENSITIVE` or
     /// `SECRET_ADJACENT` refused unless `route_on_host`, the route whose answer
@@ -146,33 +148,115 @@ pub trait ArtifactCapability: Send + Sync + std::fmt::Debug {
         authorization: &Authorization,
         artifact_id: ArtifactId,
         route_on_host: bool,
-    ) -> CapabilityResult<ViewedImage> {
+    ) -> CapabilityResult<Viewed> {
         let _ = (authorization, artifact_id, route_on_host);
         Err(CapabilityError::UnsupportedOperation {
             detail: "this host shows the model no image".to_owned(),
         })
     }
+
+    /// An artifact this session's events reference, whole, for `artifact.view` to
+    /// show the model what it holds: refused when its content is no longer held or is
+    /// more than [`crate::capability::filesystem::MAX_LOOKED_AT_BYTES`]; and one
+    /// classed to stay on this host as [`Self::view_authorized`] refuses it. The
+    /// default shows nothing, so a host that has not built it refuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::view_authorized`].
+    fn open_authorized(
+        &self,
+        authorization: &Authorization,
+        artifact_id: ArtifactId,
+        route_on_host: bool,
+    ) -> CapabilityResult<OpenedArtifact> {
+        let _ = (authorization, artifact_id, route_on_host);
+        Err(CapabilityError::UnsupportedOperation {
+            detail: "this host shows the model no artifact".to_owned(),
+        })
+    }
 }
 
-/// An image of the session, read whole and checked, for `artifact.view` to
-/// show the model once.
+/// An artifact of the session, read whole, for `artifact.view` to show the model what it
+/// holds.
 ///
 /// `Debug` is written by hand: it says how many bytes, never what they are.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ViewedImage {
-    /// The artifact.
-    pub artifact_id: ArtifactId,
-    /// What its bytes are: its media type and its size in pixels.
-    pub facts: oath_core::image::ImageFacts,
+pub struct OpenedArtifact {
+    /// What it is recorded as.
+    pub media_type: String,
+    /// How its record classes it, which what is made of it is classed as too.
+    pub sensitivity: Sensitivity,
     /// Its bytes.
     pub bytes: Arc<[u8]>,
 }
 
-impl std::fmt::Debug for ViewedImage {
+impl std::fmt::Debug for OpenedArtifact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ViewedImage")
+        f.debug_struct("OpenedArtifact")
+            .field("media_type", &self.media_type)
+            .field("sensitivity", &self.sensitivity)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// What `artifact.view` shows the model: an image, or a file for its provider to read,
+/// whole and checked.
+///
+/// `Debug` is written by hand: it says how many bytes, never what they are.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Viewed {
+    /// The artifact.
+    pub artifact_id: ArtifactId,
+    /// What its bytes are.
+    pub what: Sight,
+    /// Its bytes.
+    pub bytes: Arc<[u8]>,
+    /// Whether it is to be shown at the finest detail its model's provider has.
+    pub closely: bool,
+}
+
+/// What a model is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sight {
+    /// An image: its media type and its size in pixels.
+    Image(oath_core::image::ImageFacts),
+    /// A file as itself, and what of it is meant.
+    File(oath_core::look::Whole),
+}
+
+impl Viewed {
+    /// An image.
+    #[must_use]
+    pub fn image(
+        artifact_id: ArtifactId,
+        facts: oath_core::image::ImageFacts,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Self {
+        Self {
+            artifact_id,
+            what: Sight::Image(facts),
+            bytes: bytes.into(),
+            closely: false,
+        }
+    }
+
+    /// Its media type, without parameters.
+    #[must_use]
+    pub fn essence(&self) -> &str {
+        match &self.what {
+            Sight::Image(facts) => facts.media_type,
+            Sight::File(whole) => &whole.essence,
+        }
+    }
+}
+
+impl std::fmt::Debug for Viewed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Viewed")
             .field("artifact_id", &self.artifact_id)
-            .field("facts", &self.facts)
+            .field("what", &self.what)
             .field("bytes", &self.bytes.len())
             .finish()
     }
@@ -245,6 +329,32 @@ impl LocalArtifacts {
     }
 }
 
+impl LocalArtifacts {
+    /// The record of an artifact to be shown, of this session's and still held.
+    fn recorded(
+        &self,
+        authorization: &Authorization,
+        artifact_id: ArtifactId,
+    ) -> CapabilityResult<oath_core::artifact::Artifact> {
+        use oath_store::artifact::ArtifactCatalog as _;
+        authorization.require(&[read_capability()])?;
+        // Another session's artifact is not found, as `artifact.read` has
+        // it, so nothing says it exists.
+        self.readable(authorization.context(), artifact_id)?;
+        let record = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&self.db))
+            .get(artifact_id)?
+            .ok_or_else(|| CapabilityError::InvalidArguments {
+                detail: format!("no artifact {artifact_id} in this session"),
+            })?;
+        if record.content_state == oath_core::artifact::ArtifactContentState::Purged {
+            return Err(CapabilityError::UnsupportedOperation {
+                detail: format!("artifact {artifact_id} is no longer held, its content purged"),
+            });
+        }
+        Ok(record)
+    }
+}
+
 impl ArtifactCapability for LocalArtifacts {
     fn authorize_read(&self, context: &CapabilityContext) -> CapabilityResult<Authorization> {
         context.authorize_all(self.broker.as_ref(), &[read_capability()])
@@ -291,28 +401,43 @@ impl ArtifactCapability for LocalArtifacts {
         })
     }
 
+    fn open_authorized(
+        &self,
+        authorization: &Authorization,
+        artifact_id: ArtifactId,
+        route_on_host: bool,
+    ) -> CapabilityResult<OpenedArtifact> {
+        let most = crate::capability::filesystem::MAX_LOOKED_AT_BYTES;
+        let record = self.recorded(authorization, artifact_id)?;
+        let refused = |why: String| CapabilityError::UnsupportedOperation {
+            detail: format!("artifact {artifact_id} {why}"),
+        };
+        if record.size > most {
+            return Err(refused(format!(
+                "is {} bytes, above the {most} bytes of one that is looked at",
+                record.size
+            )));
+        }
+        if record.sensitivity > Sensitivity::Normal && !route_on_host {
+            return Err(refused(sensitive_off_host(record.sensitivity)));
+        }
+        Ok(OpenedArtifact {
+            media_type: record.mime_type,
+            sensitivity: record.sensitivity,
+            bytes: Arc::from(self.artifacts.get(artifact_id)?),
+        })
+    }
+
     fn view_authorized(
         &self,
         authorization: &Authorization,
         artifact_id: ArtifactId,
         route_on_host: bool,
-    ) -> CapabilityResult<ViewedImage> {
-        use oath_store::artifact::ArtifactCatalog as _;
-        authorization.require(&[read_capability()])?;
-        // Another session's artifact is not found, as `artifact.read` has
-        // it, so nothing says it exists.
-        self.readable(authorization.context(), artifact_id)?;
+    ) -> CapabilityResult<Viewed> {
         let refused = |why: String| CapabilityError::UnsupportedOperation {
             detail: format!("artifact {artifact_id} {why}"),
         };
-        let record = oath_store::artifact::SqliteArtifactCatalog::new(Arc::clone(&self.db))
-            .get(artifact_id)?
-            .ok_or_else(|| CapabilityError::InvalidArguments {
-                detail: format!("no artifact {artifact_id} in this session"),
-            })?;
-        if record.content_state == oath_core::artifact::ArtifactContentState::Purged {
-            return Err(refused("is no longer held, its content purged".to_owned()));
-        }
+        let record = self.recorded(authorization, artifact_id)?;
         // What it says it is, and its size, before a byte is read.
         if oath_core::image::viewable(&record.mime_type).is_none() {
             return Err(refused(
@@ -322,9 +447,13 @@ impl ArtifactCapability for LocalArtifacts {
                 .to_string(),
             ));
         }
-        if record.size > oath_core::image::MAX_VIEW_BYTES {
+        if record.size > oath_core::image::MAX_SOURCE_BYTES {
             return Err(refused(
-                oath_core::image::ImageRefusal::TooLarge { size: record.size }.to_string(),
+                oath_core::image::ImageRefusal::TooLargeToCopy {
+                    size: record.size,
+                    side: None,
+                }
+                .to_string(),
             ));
         }
         // One classed to stay on the host is shown only to a model this host
@@ -337,13 +466,9 @@ impl ArtifactCapability for LocalArtifacts {
         // Then what its bytes are: the record is what a producer said, and
         // a producer may be the model's own code.
         let bytes = self.artifacts.get(artifact_id)?;
-        let facts = oath_core::image::inspect(&record.mime_type, &bytes)
+        let facts = oath_core::image::inspect_source(&record.mime_type, &bytes)
             .map_err(|refusal| refused(refusal.to_string()))?;
-        Ok(ViewedImage {
-            artifact_id,
-            facts,
-            bytes: Arc::from(bytes),
-        })
+        Ok(Viewed::image(artifact_id, facts, bytes))
     }
 
     fn read_authorized(

@@ -36,7 +36,7 @@
 //!   `apps/cli/tests/kernel_restart_commands.rs`.
 //! - What an execution displays: `apps/daemon/tests/sdk_acceptance.rs`'
 //!   `a_display_reaches_a_client_recorded_as_artifacts_fetched_in_slices`; the model's line and
-//!   `artifact.view`, `the_model_reads_a_displays_line_and_sees_its_image_once_when_it_asks`
+//!   `artifact.view`, `the_model_reads_a_displays_line_and_sees_its_image_when_it_asks`
 //!   here; `kernel_displays.rs`, `artifact_view.rs`; the shell's line, `apps/tui/src/render.rs`'
 //!   `a_display_reads_as_its_representations_and_its_text_form`; an editor's image and link,
 //!   `apps/cli/tests/acp.rs`' `an_editor_sees_an_image_display_as_an_image_and_html_as_a_link`.
@@ -1256,15 +1256,14 @@ fn views(lab: &Lab, session_id: SessionId) -> Vec<Result<String, String>> {
 
 // "To the model": what a real kernel displays reaches the model as a line
 // naming its media type, size and artifact, never the image; the model asks to
-// see it with `artifact.view`, and the next model call alone carries it,
-// through the live Anthropic adapter over a loopback server, as exactly the
-// bytes the code displayed, right after the result that showed it; the call
-// after carries the line again and no image. A display another session's kernel
+// see it with `artifact.view`, and the turn's calls after carry it, through the
+// live Anthropic adapter over a loopback server, as exactly the bytes the code
+// displayed, right after the result that showed it. A display another session's kernel
 // made is not the session's: its view is refused as not found, and nothing of
 // it is sent. (`artifact_view.rs` holds the rest: routing and the budget, the
 // wait, a route that takes no image, the withheld image.)
 #[test]
-fn the_model_reads_a_displays_line_and_sees_its_image_once_when_it_asks() {
+fn the_model_reads_a_displays_line_and_sees_its_image_when_it_asks() {
     use crate::artifact_view::{FixedKey, PNG_BASE64, anthropic, images_in, message, messages_api};
     use oath_core::inference::Modality;
 
@@ -1362,7 +1361,7 @@ fn the_model_reads_a_displays_line_and_sees_its_image_once_when_it_asks() {
         panic!("{ended:?}");
     };
     assert!(refused.contains("no artifact"), "{refused}");
-    assert!(shown.contains("image/png, 1x1 pixels, 70 bytes"), "{shown}");
+    assert!(shown.contains("image/png, 1x1 pixels, viewed"), "{shown}");
     assert!(images_in(&sent[0]).is_empty() && images_in(&sent[1]).is_empty());
     let carried = images_in(&sent[2]);
     assert_eq!(carried.len(), 1, "the one view's image, once: {}", sent[2]);
@@ -1373,20 +1372,5 @@ fn the_model_reads_a_displays_line_and_sees_its_image_once_when_it_asks() {
         before.contains("(artifact.view) follows this result"),
         "{before}"
     );
-    assert!(images_in(&sent[3]).is_empty(), "once: {}", sent[3]);
-    assert!(
-        sent[3]
-            .to_string()
-            .contains("image/png, 1x1 pixels, 70 bytes"),
-        "the line stays"
-    );
-    let every: Vec<Value> = sent
-        .iter()
-        .flat_map(|body| images_in(body).into_iter().map(|(_, image)| image))
-        .collect();
-    assert_eq!(
-        every.len(),
-        1,
-        "nothing of the other session's display is sent"
-    );
+    assert_eq!(images_in(&sent[3]), carried, "it stays where it was");
 }

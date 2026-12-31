@@ -1616,14 +1616,7 @@ impl Daemon {
                 let principal = connection.principal;
                 // What the person's editor attached, checked and stored by the
                 // runtime before the message is recorded.
-                let attachments: Vec<oath_runtime::editor::Attachment> = attachments
-                    .into_iter()
-                    .map(|attachment| oath_runtime::editor::Attachment {
-                        uri: attachment.uri,
-                        media_type: attachment.media_type,
-                        text: attachment.text,
-                    })
-                    .collect();
+                let attachments = crate::given_attachments(attachments);
                 // The ledger position is read *inside* the worker, after this
                 // continuation has the session to itself. Reading it before the
                 // queue would give two prompts arriving together the same
@@ -2001,6 +1994,25 @@ impl Daemon {
                 Ok((Response::SessionRestorePoints(Box::new(listing)), None))
             }
 
+            Request::SessionGiveFile(params) => {
+                // Read as its person reads it, so theirs alone to give.
+                let by = identified(connection.principal)?;
+                let given = self
+                    .runtime
+                    .give_file(
+                        by,
+                        params.session_id,
+                        oath_runtime::given::Giving {
+                            path: params.path.into(),
+                            name: params.name,
+                            password: params.password,
+                            anyway: params.anyway,
+                        },
+                    )
+                    .await?;
+                Ok((Response::SessionGiveFile(crate::given_file(given)), None))
+            }
+
             Request::SessionUndo(params) => {
                 // The person's act on authority, its preview included,
                 // which reads all a restore would touch: refused a connection
@@ -2072,6 +2084,7 @@ impl Daemon {
             Request::QuestionAnswer(oath_protocol::command::QuestionAnswerParams {
                 question_id,
                 answer,
+                attachments,
             }) => {
                 let by = identified(connection.principal)?;
                 // Recorded at once rather than through the session's worker,
@@ -2079,7 +2092,12 @@ impl Daemon {
                 // doing; the turn that waits on it resumes behind that, as
                 // after an answered approval, and a paused session's only
                 // once its person resumes it. The answer grants nothing.
-                let answered = self.runtime.answer_question(by, question_id, &answer)?;
+                let answered = self.runtime.answer_question_giving(
+                    by,
+                    question_id,
+                    &answer,
+                    crate::given_attachments(attachments),
+                )?;
                 self.resume_in_background(answered.session_id);
                 Ok((
                     Response::QuestionAnswer(oath_protocol::command::QuestionAnswerResult {

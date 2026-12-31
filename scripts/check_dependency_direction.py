@@ -36,6 +36,10 @@ ALLOWED: dict[str, set[str]] = {
     "oath-core": set(),
     "oath-store": {"oath-core"},
     "oath-telemetry": {"oath-core"},
+    # What reads a stranger's file: only the domain it answers in, and only the
+    # installed binary may link it, whose hidden subcommand it is. No crate of the
+    # host's has a parser of such a file beside its state.
+    "oath-look": {"oath-core"},
     "oath-cognition": {"oath-core", "oath-store"},
     "oath-inference": {"oath-core", "oath-telemetry"},
     "oath-execution": {"oath-core", "oath-store", "oath-telemetry"},
@@ -70,6 +74,7 @@ ALLOWED: dict[str, set[str]] = {
         "oath-daemon",
         "oath-tui",
         "oath-acp",
+        "oath-look",
     },
     "oath-tui": {"oath-core", "oath-protocol", "oath-telemetry"},
     # The editor adapter: a client of the client protocol, held to what the
@@ -91,6 +96,15 @@ ALLOWED: dict[str, set[str]] = {
         "oath-protocol",
         "oath-daemon",
     },
+}
+
+# Edges a crate's own tests alone may have, among its dev-dependencies and nowhere
+# else: never part of what is built to be run.
+TESTS_ONLY: dict[str, set[str]] = {
+    # The sandbox a stranger's file is read in, driven with the installed binary.
+    "oath-cli": {"oath-execution"},
+    # What reads such a file, called as it is where a library's test has no binary.
+    "oath-runtime": {"oath-look"},
 }
 
 # External crates `core` must never pull in, by category, with the decision that
@@ -309,7 +323,22 @@ def workspace_problems(
             name in manifest.get(section, {}) for section in ("dependencies", "build-dependencies")
         ):
             internal.discard(name)
-        for edge in sorted(internal - ALLOWED[name]):
+        built = declared_dependencies(
+            {
+                key: (
+                    {
+                        platform: {k: v for k, v in table.items() if k != "dev-dependencies"}
+                        for platform, table in value.items()
+                    }
+                    if key == "target"
+                    else value
+                )
+                for key, value in manifest.items()
+                if key != "dev-dependencies"
+            }
+        )
+        tests_only = TESTS_ONLY.get(name, set()) - built
+        for edge in sorted(internal - ALLOWED[name] - tests_only):
             problems.append(
                 f"{name} -> {edge}: forbidden dependency direction "
                 f"(the layers point one way)"

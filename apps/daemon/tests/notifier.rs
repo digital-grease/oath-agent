@@ -245,6 +245,7 @@ async fn a_notifier_runs_once_per_question_and_once_per_turns_end_and_answers_no
         .call(Request::QuestionAnswer(QuestionAnswerParams {
             question_id,
             answer: "dev".into(),
+            attachments: Vec::new(),
         }))
         .await
         .expect("answer");

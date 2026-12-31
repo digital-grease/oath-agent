@@ -354,7 +354,17 @@ impl TurnRunner<'_> {
         let apart: Vec<oath_core::ids::EventId> = std::iter::once(handle.trigger_event)
             .chain(beside.iter().map(|(_, event, _)| *event))
             .collect();
-        let recent = situation::recent_from(&all, &apart, Some(turn_id), tail);
+        let mut recent = situation::recent_from(&all, &apart, Some(turn_id), tail);
+        // Those whose images are still shown, as the turn holds them.
+        for look in progress.earlier_looks.iter().flatten() {
+            if let Some(result) = recent
+                .results
+                .iter_mut()
+                .find(|result| result.operation_id == look.operation_id)
+            {
+                *result = look.clone();
+            }
+        }
         if let Some(fragment) = situation::transcript_fragment(&recent.tail) {
             fragments.push(fragment);
         }
@@ -390,6 +400,46 @@ impl TurnRunner<'_> {
             }
         }
         fragments
+    }
+
+    /// What images may take of the model's input by the session's last call, and the
+    /// last images its earlier turns looked at, read again to be shown with their
+    /// results: of those its transcript still holds.
+    pub(super) fn earlier_looks(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        room: crate::looks::Room,
+        cost: &impl Fn(&oath_core::context::Attachment) -> u64,
+    ) -> (
+        Option<u64>,
+        Vec<crate::citing::Looked>,
+        Vec<crate::observation::Observation>,
+    ) {
+        let Ok(all) = self.events.read_history(handle.session_id, None, None) else {
+            return (None, Vec::new(), Vec::new());
+        };
+        let all = situation::without_declined(situation::own_events(&all, handle.agent_id));
+        let tokens = all.iter().rev().find_map(|event| match &event.payload {
+            // An agent's, not one the host compiled for a call of its own.
+            DomainEvent::ContextCompiled(compiled) if event.turn_id.is_some() => {
+                Some(compiled.input_budget / crate::looks::SHARE)
+            }
+            _ => None,
+        });
+        let tail = self.harness.context.transcript_tail_messages as usize;
+        let recent = situation::recent_from(&all, &[handle.trigger_event], Some(turn_id), tail);
+        let looked = recent
+            .results
+            .iter()
+            .filter(|result| result.is_a_look())
+            .filter_map(|result| crate::files::looked_at(&result.text))
+            .collect();
+        let room = crate::looks::Room { tokens, ..room };
+        let last = crate::looks::last_of(recent.results, room, cost, |id| {
+            crate::looks::again(self.writer.database(), self.artifacts.as_ref(), id)
+        });
+        (tokens, looked, last)
     }
 
     /// What a message holds, whole up to [`WORDS_BESIDE_BYTES`] where it is
@@ -778,6 +828,12 @@ impl TurnRunner<'_> {
                                     .and_then(|bytes| String::from_utf8(bytes).ok())
                             },
                         ));
+                        fragments.extend(crate::given::fragments(&message.files, &|file| {
+                            self.artifacts
+                                .get(file.artifact_id)
+                                .ok()
+                                .and_then(|bytes| String::from_utf8(bytes).ok())
+                        }));
                         // The answer to the MCP prompt the person invoked
                         // with it, the server's words at P1 for this turn.
                         fragments.extend(crate::integration_prompts::fragment(

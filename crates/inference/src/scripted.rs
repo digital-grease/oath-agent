@@ -455,6 +455,12 @@ impl ScriptedModel {
                         },
                     )
                 });
+                if attachment.whole.is_some() && request.content_of(attachment).is_none() {
+                    return Err(ProviderError::new(
+                        ErrorClass::InvalidRequest,
+                        format!("{} is named without its bytes", attachment.artifact_id),
+                    ));
+                }
                 if attachment.modality == Modality::Image && !given {
                     return Err(ProviderError::new(
                         ErrorClass::InvalidRequest,
@@ -582,6 +588,28 @@ impl ProviderAdapter for ScriptedModel {
 
     fn constraints(&self) -> ModelConstraints {
         self.constraints.clone()
+    }
+
+    /// A PDF, and a minute of sound, where it is declared to take one.
+    fn files_taken(&self) -> crate::files::FilesTaken {
+        crate::files::FilesTaken {
+            pdf: Some(crate::files::Most {
+                kinds: crate::files::PDF,
+                bytes: self.attached_bytes(),
+                pages: 100,
+                millis: 0,
+                tokens: oath_core::image::ESTIMATED_IMAGE_TOKENS,
+            }),
+            sound: Some(crate::files::Most {
+                kinds: &["audio/wav"],
+                bytes: self.attached_bytes(),
+                pages: 0,
+                millis: 60_000,
+                tokens: 32,
+            }),
+            ..crate::files::FilesTaken::default()
+        }
+        .of(&self.constraints.supported_modalities)
     }
 
     fn estimate_text_tokens(&self, text: &str) -> u64 {

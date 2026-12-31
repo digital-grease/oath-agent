@@ -65,11 +65,22 @@ pub fn constraints_of(
         .filter(|levels| !levels.is_empty())
         .unwrap_or_else(|| vec![ReasoningIntensity::Off]);
     // A deployment a probe found not to read an image beside a tool's
-    // result is not routed an image, whatever its model declares: a claim
-    // is not a verification.
+    // result is not routed an image, whatever its model declares, nor a document one
+    // found not to read one: a claim is not a verification.
     let mut modalities = model.modalities.clone();
-    if flag(capability::IMAGE_TOOL_RESULTS) == Some(false) {
-        modalities.retain(|modality| *modality != oath_core::inference::Modality::Image);
+    for (shown, modality) in [
+        (
+            capability::IMAGE_TOOL_RESULTS,
+            oath_core::inference::Modality::Image,
+        ),
+        (
+            capability::DOCUMENT_TOOL_RESULTS,
+            oath_core::inference::Modality::Document,
+        ),
+    ] {
+        if flag(shown) == Some(false) {
+            modalities.retain(|declared| *declared != modality);
+        }
     }
     ModelConstraints {
         context_limit: deployment
@@ -140,7 +151,9 @@ pub fn priced(mut usage: Usage, pricing: Option<&Pricing>) -> Usage {
         )
         + tokens(usage.reasoning_tokens, pricing.reasoning_micros_per_mtok, 0);
     let total = total * u128::from(usage.price_percent.unwrap_or(100));
-    usage.cost_micros = Some(u64::try_from(total.div_ceil(100_000_000)).unwrap_or(u64::MAX));
+    let tokens = u64::try_from(total.div_ceil(100_000_000)).unwrap_or(u64::MAX);
+    let sound = pricing.of_sound(usage.sound_millis.unwrap_or(0));
+    usage.cost_micros = Some(tokens.saturating_add(sound));
     usage.cost_source = Some(CostSource::Price);
     usage
 }
@@ -535,6 +548,38 @@ mod tests {
         }
     }
 
+    // A minute of sound costs what its provider asks for one, a part of a micro-unit
+    // charged whole, beside any token; and a call is admitted at it before it is made.
+    #[test]
+    fn sound_is_priced_by_the_minute() {
+        let pricing = Pricing {
+            effective_from: oath_core::time::Timestamp::UNIX_EPOCH,
+            input_micros_per_mtok: 0,
+            output_micros_per_mtok: 0,
+            cached_input_micros_per_mtok: None,
+            cache_write_micros_per_mtok: None,
+            lasting_cache_write_micros_per_mtok: None,
+            reasoning_micros_per_mtok: None,
+            sound_minute_micros: Some(4_500),
+            long: None,
+        };
+        let heard = |millis| Usage {
+            input_tokens: 500,
+            sound_millis: Some(millis),
+            provider_reported: true,
+            ..Usage::default()
+        };
+        for (millis, cost) in [(60_000, 4_500), (90_000, 6_750), (1, 1), (0, 0)] {
+            let usage = priced(heard(millis), Some(&pricing));
+            assert_eq!(usage.cost_micros, Some(cost), "{millis}");
+        }
+        let admitted = oath_core::inference::AdmittedSpend::at(500, 10, Some(&pricing))
+            .with_sound(90_000, Some(&pricing));
+        assert_eq!(admitted.cost_micros, Some(6_750));
+        let unpriced = oath_core::inference::AdmittedSpend::at(500, 10, None);
+        assert_eq!(unpriced.with_sound(90_000, None).cost_micros, None);
+    }
+
     // A deployment's claim is read before its model's, and the strongest of its
     // claims wins.
     #[test]
@@ -731,6 +776,7 @@ mod tests {
             cache_write_micros_per_mtok: None,
             lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            sound_minute_micros: None,
             long: None,
         }
     }

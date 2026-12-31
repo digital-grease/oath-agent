@@ -176,6 +176,7 @@ impl TurnRunner<'_> {
         let invocation_id = request.invocation_id;
         let mut began = None;
         let entry = self.router.registry().get(deployment_id);
+        let looked = &progress.looked;
         let answered = tokio::select! {
             answered = async {
                 let _deployment_slot = match entry {
@@ -200,11 +201,28 @@ impl TurnRunner<'_> {
                 }
                 // Streamed, what it says published as it arrives, transient:
                 // the answer is what the completion carries, as an invoked
-                // call's is.
-                streamed(adapter.as_ref(), request, opened, |arriving| {
-                    self.publish(handle, turn_id, invocation_id, arriving);
+                // call's is. What it says it took from a file is looked for as
+                // it says so, and shown as the message will be recorded.
+                let read = |id| self.words_kept(id);
+                let cites = crate::citing::Cites {
+                    looked,
+                    read: &read,
+                };
+                let mut settling = crate::citing::Settling::default();
+                let show = |text: String| {
+                    if !text.is_empty() {
+                        self.publish(handle, turn_id, invocation_id, Arriving::Text(text));
+                    }
+                };
+                let answered = streamed(adapter.as_ref(), request, opened, |arriving| {
+                    match arriving {
+                        Arriving::Text(text) => show(settling.push(&cites, &text)),
+                        other => self.publish(handle, turn_id, invocation_id, other),
+                    }
                 })
-                .await
+                .await;
+                show(settling.finish());
+                answered
             } => Some(answered),
             () = self.cancellation.cancelled() => None,
         };

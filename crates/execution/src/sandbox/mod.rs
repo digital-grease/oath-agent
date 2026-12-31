@@ -38,6 +38,8 @@ pub mod filter_probe;
 #[cfg(target_os = "linux")]
 pub mod names;
 pub mod orphans;
+// The program that reads a file from outside.
+pub mod reader;
 #[cfg(target_os = "linux")]
 pub mod secret_environment;
 pub mod shared;
@@ -1097,6 +1099,11 @@ pub struct HostBindings {
     /// [`MountSource::ToolsSocket`]: `None` for every other process, whose spec
     /// naming them is then refused.
     pub tools: Option<crate::program_agent::tools_link::ToolsBinding>,
+    /// The host's executable where the process is the one that reads a file from
+    /// outside ([`reader`]), for the [`MountSource::HostBinary`] at
+    /// [`reader::TARGET`]: `None` for every other, whose spec naming it is then
+    /// refused.
+    pub reader: Option<executable::HostExecutable>,
 }
 
 /// Where a process's gateway and the forwarder it starts are on the host.

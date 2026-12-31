@@ -317,6 +317,21 @@ fn a_configuration_given_a_credential_before_its_read_is_not_returned() {
     }
 }
 
+// A file looked at rather than read as text is held to what was resolved alike: one
+// swapped in from outside is never shown.
+#[test]
+fn a_look_swapped_after_its_resolution_shows_nothing_outside() {
+    for swap in Swap::ALL {
+        let lab = Lab::new();
+        let subject = format!("read {}", lab.workspace.join("src/lib.rs").display());
+        let (_guard, reached) = arm_once("file.resolved", subject, swap.make(&lab, "src/lib.rs"));
+        let authorization = lab.fs.authorize_read(&lab.context()).unwrap();
+        let looked = runtime().block_on(lab.fs.read_bytes_authorized(&authorization, "src/lib.rs"));
+        assert!(looked.is_err(), "{swap:?}: {looked:?}");
+        assert_eq!(reached.load(Ordering::SeqCst), 1, "{swap:?}");
+    }
+}
+
 // The host's own hash of a file, which it takes to tell a fragment stale, never
 // hashes a file outside the folder swapped in.
 #[test]

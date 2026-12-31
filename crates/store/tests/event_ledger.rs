@@ -699,6 +699,7 @@ fn a_committed_event_round_trips_with_every_envelope_field() {
         StreamRef::session(b.session_id),
         h.now(),
         DomainEvent::UserMessageReceived(UserMessageReceived {
+            files: Vec::new(),
             integration_prompt: None,
             integration_prompt_answer: None,
             content: ContentRef::inline("hello").unwrap(),
@@ -862,6 +863,7 @@ fn a_large_payload_is_refused_so_bulk_data_goes_to_artifacts() {
         .unwrap();
     let mut event = h.user_message(b.session_id, "see the log");
     event.payload = DomainEvent::UserMessageReceived(UserMessageReceived {
+        files: Vec::new(),
         integration_prompt: None,
         integration_prompt_answer: None,
         content: ContentRef::artifact(artifact.id, "65 KiB of output").unwrap(),
@@ -909,6 +911,7 @@ fn an_artifact_named_only_by_the_payload_is_still_referenced() {
 
     let mut event = h.user_message(b.session_id, "");
     event.payload = DomainEvent::UserMessageReceived(UserMessageReceived {
+        files: Vec::new(),
         integration_prompt: None,
         integration_prompt_answer: None,
         content: ContentRef::artifact(artifact.id, "10 bytes").unwrap(),
@@ -1074,6 +1077,7 @@ fn a_second_handle_appending_to_the_same_stream_does_not_lose_a_write() {
             StreamRef::session(session_id),
             oath_core::Timestamp::UNIX_EPOCH,
             DomainEvent::UserMessageReceived(UserMessageReceived {
+                files: Vec::new(),
                 integration_prompt: None,
                 integration_prompt_answer: None,
                 content: ContentRef::inline(text).unwrap(),
@@ -1135,6 +1139,7 @@ fn an_explicit_expected_position_still_conflicts_across_handles() {
             StreamRef::session(session_id),
             oath_core::Timestamp::UNIX_EPOCH,
             DomainEvent::UserMessageReceived(UserMessageReceived {
+                files: Vec::new(),
                 integration_prompt: None,
                 integration_prompt_answer: None,
                 content: ContentRef::inline(text).unwrap(),

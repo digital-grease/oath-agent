@@ -247,6 +247,23 @@
       ]
     },
     {
+      "description": "See [`SessionGiveFileResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.give_file"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionGiveFileResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "See [`TaskInspectResult`].",
       "type": "object",
       "properties": {
@@ -5070,6 +5087,107 @@
         "restore_id",
         "status",
         "counts"
+      ]
+    },
+    "SessionGiveFileResult": {
+      "description": "Result of [`Method::SessionGiveFile`].",
+      "oneOf": [
+        {
+          "description": "It is held for the person's next message, which names it by `uri` among its\nattachments, with no text.",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "What names it.",
+              "type": "string"
+            },
+            "name": {
+              "description": "What it is called.",
+              "type": "string"
+            },
+            "described": {
+              "description": "What it is, in a few words.",
+              "type": "string"
+            },
+            "bytes": {
+              "description": "Its size, in bytes.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "const": "HELD"
+            }
+          },
+          "required": [
+            "status",
+            "uri",
+            "name",
+            "described",
+            "bytes"
+          ]
+        },
+        {
+          "description": "It may be given to the session once there is one.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "What it is called.",
+              "type": "string"
+            },
+            "described": {
+              "description": "What it is, in a few words.",
+              "type": "string"
+            },
+            "bytes": {
+              "description": "Its size, in bytes.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "status": {
+              "type": "string",
+              "const": "SEEN"
+            }
+          },
+          "required": [
+            "status",
+            "name",
+            "described",
+            "bytes"
+          ]
+        },
+        {
+          "description": "It has a password: asked again with one, or with another.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "LOCKED"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "It looks like it holds a secret: taken only where the person says so.",
+          "type": "object",
+          "properties": {
+            "why": {
+              "description": "Why, in a few words.",
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "SECRET"
+            }
+          },
+          "required": [
+            "status",
+            "why"
+          ]
+        }
       ]
     },
     "TaskInspectResult": {
