@@ -26,6 +26,7 @@ use oath_core::inference::{Modality, ProviderKind, ReasoningIntensity, valid_cat
 use oath_core::time::Timestamp;
 use serde_json::Value;
 
+use crate::aws::encoded;
 use crate::configuration::DeclaredPricing;
 use crate::credential::Secret;
 use crate::http::{HttpTransport, Reach};
@@ -431,6 +432,9 @@ pub enum DiscoveryError {
     /// The endpoint is not one whose listing can be found from it.
     #[error("{0}")]
     Endpoint(String),
+    /// The cloud it is at lists no models.
+    #[error("the cloud it is at lists no models")]
+    ListsNone,
     /// The request did not come back.
     #[error("{url} could not be asked: {detail}")]
     Transport {
@@ -680,9 +684,31 @@ fn credential_headers(
     Ok(headers)
 }
 
-/// Ask `provider`'s endpoint what it serves, with `credential` where it
-/// needs one, connecting only where `reach` permits: its listing, and for a
-/// compatible server whose listing says which it is, the window it serves.
+/// Where a listing is asked, as a deployment there is reached but for its credential.
+#[derive(Debug, Clone, Copy)]
+pub struct Place<'a> {
+    /// Whose listing it is.
+    pub provider: ProviderKind,
+    /// The endpoint its deployments call.
+    pub endpoint: &'a str,
+    /// Where a connection may go.
+    pub reach: Reach,
+    /// The workspace calls there are made in, where the place asks one.
+    pub workspace: Option<&'a str>,
+    /// What every request there carries besides, by name.
+    pub beside: Option<&'a std::collections::BTreeMap<String, String>>,
+}
+
+impl Place<'_> {
+    /// Its headers, as a request carries them.
+    fn headers(&self) -> Vec<(HeaderName, HeaderValue)> {
+        self.beside.map(crate::access::beside).unwrap_or_default()
+    }
+}
+
+/// Ask a place what it serves, with the key `credential` where it needs one: its listing, and
+/// for a compatible server whose listing says which it is, the window it serves. At a cloud a
+/// key is sent as a deployment's there is ([`list_by`]).
 ///
 /// # Errors
 ///
@@ -690,13 +716,24 @@ fn credential_headers(
 /// server's own page cannot give is left absent, not an error.
 pub async fn list(
     transport: &dyn HttpTransport,
-    provider: ProviderKind,
-    endpoint: &str,
+    place: &Place<'_>,
     credential: Option<&Secret>,
-    reach: Reach,
 ) -> Result<Listing, DiscoveryError> {
+    let Place {
+        provider,
+        endpoint,
+        reach,
+        ..
+    } = *place;
+    if crate::places::cloud(endpoint).is_some() {
+        let access = credential.map_or_else(crate::access::Access::nobody, |key| {
+            crate::access::Access::given(Secret::new(key.expose_to_send().to_owned()))
+        });
+        return list_by(transport, place, &access).await;
+    }
     let url = models_url(provider, endpoint)?;
-    let headers = credential_headers(provider, credential)?;
+    let mut headers = credential_headers(provider, credential)?;
+    headers.extend(place.headers());
     let response = transport
         .get_limited(
             &url,
@@ -737,7 +774,7 @@ pub async fn list(
     };
     // LM Studio's list says nothing of whose it is, so it is asked for its own page, and only
     // where the endpoint is on this machine or its network: no stranger's server is.
-    let near = matches!(reach, Reach::ThisNetwork { .. }) || loopback(&base);
+    let near = matches!(reach, Reach::ThisNetwork { .. }) || crate::http::is_this_machine(&base);
     if provider == ProviderKind::OpenaiCompatible
         && listing.server.is_none()
         && near
@@ -799,28 +836,148 @@ pub async fn list(
     Ok(listing)
 }
 
-/// Whether `base`, an endpoint's scheme and authority, is this machine's own.
-fn loopback(base: &str) -> bool {
-    let Ok(uri) = base.parse::<http::Uri>() else {
-        return false;
+/// The most pages of Amazon's list that are read.
+const MOST_PAGES: usize = 10;
+
+/// The names of `maker`'s models Amazon's newer endpoint in `region` lists as those it serves:
+/// none where it says nothing of them, since its page promises the list for some makers alone.
+async fn listed_by_amazons_newer(
+    ask: impl AsyncFn(&str, Vec<(HeaderName, HeaderValue)>) -> Result<Vec<u8>, DiscoveryError>,
+    region: &str,
+    maker: &str,
+) -> Vec<Listed> {
+    let url = format!("https://bedrock-mantle.{region}.api.aws/v1/models");
+    let Ok(body) = ask(&url, Vec::new()).await else {
+        return Vec::new();
     };
-    let host = uri.host().unwrap_or("").trim_matches(['[', ']']);
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    parse_listing(ProviderKind::Openai, &body).map_or_else(
+        |_| Vec::new(),
+        |mut listing| {
+            listing.models.retain(|model| model.id.starts_with(maker));
+            listing.models
+        },
+    )
 }
 
-/// `text` as a query's value.
-fn encoded(text: &str) -> String {
-    text.bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                char::from(byte).to_string()
+/// What a place serves, asked as a deployment there is reached, by `access`: its own listing
+/// where it has one, and at Amazon the names Amazon lists of the provider's models, less those
+/// it is known not to serve there.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError`] when it cannot be had, a place that lists none among them.
+pub async fn list_by(
+    transport: &dyn HttpTransport,
+    place: &Place<'_>,
+    access: &crate::access::Access,
+) -> Result<Listing, DiscoveryError> {
+    use crate::access::KeyIn;
+    use crate::places::{ClaudeAt, Cloud, cloud, known_elsewhere, own_name};
+    let Place {
+        provider, endpoint, ..
+    } = *place;
+    let at = ClaudeAt::of(endpoint);
+    let amazon = match cloud(endpoint) {
+        Some(Cloud::Amazon(scope)) if scope.service != "aws-external-anthropic" => Some(scope),
+        _ => None,
+    };
+    let key_in = if provider == ProviderKind::Anthropic && amazon.is_none() && !at.key_is_a_bearer()
+    {
+        KeyIn::Header("x-api-key")
+    } else {
+        KeyIn::Bearer
+    };
+    let ask = async |url: &str, headers: Vec<(HeaderName, HeaderValue)>| {
+        let response = access
+            .get(transport, url, headers, place.reach, key_in)
+            .await
+            .map_err(|error| DiscoveryError::Transport {
+                url: url.to_owned(),
+                detail: error.message,
+            })?;
+        if response.status == 200 {
+            Ok(response.body)
+        } else {
+            Err(DiscoveryError::Refused {
+                url: url.to_owned(),
+                status: response.status,
+            })
+        }
+    };
+    if let Some(scope) = amazon {
+        let maker = match provider {
+            ProviderKind::Anthropic => "anthropic.",
+            _ => "openai.",
+        };
+        let newer = scope.service == "bedrock-mantle";
+        if newer {
+            let models = listed_by_amazons_newer(ask, &scope.region, maker).await;
+            if !models.is_empty() {
+                return Ok(Listing {
+                    models,
+                    ..Listing::default()
+                });
             }
-            byte => format!("%{byte:02X}"),
-        })
-        .collect()
+        }
+        let base = format!(
+            "https://bedrock.{}.amazonaws.com/inference-profiles?maxResults=1000",
+            scope.region
+        );
+        let (mut listing, mut url) = (Listing::default(), base.clone());
+        for _ in 0..MOST_PAGES {
+            let body = ask(&url, Vec::new()).await?;
+            let page: Value =
+                serde_json::from_slice(&body).map_err(|e| DiscoveryError::Malformed {
+                    url: url.clone(),
+                    detail: e.to_string(),
+                })?;
+            let names = page["inferenceProfileSummaries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|one| one["inferenceProfileId"].as_str());
+            for name in names {
+                let Some(at_maker) = name.find(maker) else {
+                    continue;
+                };
+                // Its newer endpoint takes the name without the geography.
+                let id = if newer { &name[at_maker..] } else { name };
+                if !known_elsewhere(provider, endpoint, &own_name(provider, id))
+                    && listing.models.iter().all(|known| known.id != id)
+                {
+                    listing.models.push(Listed {
+                        id: id.to_owned(),
+                        ..Listed::default()
+                    });
+                }
+            }
+            match page["nextToken"].as_str() {
+                Some(next) if listing.models.len() < MAX_LISTED => {
+                    url = format!("{base}&nextToken={}", encoded(next));
+                }
+                _ => break,
+            }
+        }
+        return Ok(listing);
+    }
+    let lists = match provider {
+        ProviderKind::Anthropic => at.lists(),
+        _ => cloud(endpoint).is_none(),
+    };
+    if !lists {
+        return Err(DiscoveryError::ListsNone);
+    }
+    let url = models_url(provider, endpoint)?;
+    let mut headers = credential_headers(provider, None)?;
+    if let Some(workspace) = place
+        .workspace
+        .and_then(|id| HeaderValue::from_str(id).ok())
+    {
+        headers.push((HeaderName::from_static("anthropic-workspace-id"), workspace));
+    }
+    headers.extend(place.headers());
+    let body = ask(&url, headers).await?;
+    parse_listing(provider, &body).map_err(|detail| DiscoveryError::Malformed { url, detail })
 }
 
 /// Where a draft's catalog entry came from.
@@ -927,8 +1084,10 @@ pub fn draft(
     now: Timestamp,
 ) -> Draft {
     let known: Option<&KnownModel> = known_models::find(provider, provider_model);
+    // Its maker's name for it, whatever a cloud calls it.
+    let own = crate::places::own_name(provider, provider_model);
     let (family, version) = known.map_or_else(
-        || family_and_version(provider_model),
+        || family_and_version(&own),
         |k| (k.family.clone(), k.version.clone()),
     );
     let mut reported = Vec::new();
@@ -965,7 +1124,7 @@ pub fn draft(
         reported.push("reasoning");
     }
     Draft {
-        name: configured_name(provider_model),
+        name: configured_name(&own),
         provider_model: provider_model.to_owned(),
         family,
         version,
@@ -1367,6 +1526,17 @@ mod tests {
         asked: std::sync::Mutex<Vec<(String, Vec<String>)>>,
     }
 
+    /// `endpoint` of `provider`'s, with nothing more said of it.
+    const fn place(provider: ProviderKind, endpoint: &str, reach: Reach) -> Place<'_> {
+        Place {
+            provider,
+            endpoint,
+            reach,
+            workspace: None,
+            beside: None,
+        }
+    }
+
     impl Answers {
         fn answer(
             &self,
@@ -1424,10 +1594,8 @@ mod tests {
     async fn listed_at(answers: &Answers, endpoint: &str) -> Listing {
         list(
             answers,
-            ProviderKind::OpenaiCompatible,
-            endpoint,
+            &place(ProviderKind::OpenaiCompatible, endpoint, Reach::Anywhere),
             None,
-            Reach::Anywhere,
         )
         .await
         .unwrap()
@@ -1567,10 +1735,8 @@ mod tests {
         answers.by_path.insert("/props", r#"{"n_ctx":4096}"#);
         let listing = list(
             &answers,
-            ProviderKind::OpenaiCompatible,
-            base,
+            &place(ProviderKind::OpenaiCompatible, base, Reach::Anywhere),
             None,
-            Reach::Anywhere,
         )
         .await
         .unwrap();
@@ -1586,10 +1752,12 @@ mod tests {
         };
         let listing = list(
             &far,
-            ProviderKind::OpenaiCompatible,
-            "https://models.example",
+            &place(
+                ProviderKind::OpenaiCompatible,
+                "https://models.example",
+                Reach::Anywhere,
+            ),
             None,
-            Reach::Anywhere,
         )
         .await
         .unwrap();
@@ -1604,10 +1772,8 @@ mod tests {
         answers.by_path.insert("/props", r#"{"n_ctx":4096}"#);
         let listing = list(
             &answers,
-            ProviderKind::OpenaiCompatible,
-            base,
+            &place(ProviderKind::OpenaiCompatible, base, Reach::Anywhere),
             None,
-            Reach::Anywhere,
         )
         .await
         .unwrap();
@@ -1624,10 +1790,8 @@ mod tests {
             .insert("/api/show", r#"{"parameters":"num_ctx 2048"}"#);
         let listing = list(
             &answers,
-            ProviderKind::OpenaiCompatible,
-            base,
+            &place(ProviderKind::OpenaiCompatible, base, Reach::Anywhere),
             None,
-            Reach::Anywhere,
         )
         .await
         .unwrap();
@@ -1640,10 +1804,12 @@ mod tests {
         let key = Secret::new("sk-ant-discovery-test-key-0123".to_owned());
         list(
             &answers,
-            ProviderKind::Anthropic,
-            "https://api.anthropic.com/v1/messages",
+            &place(
+                ProviderKind::Anthropic,
+                "https://api.anthropic.com/v1/messages",
+                Reach::Anywhere,
+            ),
             Some(&key),
-            Reach::Anywhere,
         )
         .await
         .unwrap();
@@ -1653,10 +1819,8 @@ mod tests {
         assert!(!asked[0].0.contains("sk-ant"));
         let refused = list(
             &Answers::default(),
-            ProviderKind::Openai,
-            base,
+            &place(ProviderKind::Openai, base, Reach::Anywhere),
             None,
-            Reach::Anywhere,
         )
         .await
         .unwrap_err();
@@ -1695,5 +1859,116 @@ mod tests {
         assert_eq!(configured_name("--"), "model");
         assert_eq!(key("gpt-6.1-sol"), "\"gpt-6.1-sol\"");
         assert_eq!(key("claude-opus-5-5"), "claude-opus-5-5");
+    }
+
+    const PROFILES: &str = r#"{"inferenceProfileSummaries": [
+        {"inferenceProfileId": "global.anthropic.claude-opus-5-6"},
+        {"inferenceProfileId": "us.anthropic.claude-opus-5-5"},
+        {"inferenceProfileId": "global.anthropic.claude-opus-5-5"},
+        {"inferenceProfileId": "us.openai.gpt-6.2-sol"},
+        {"inferenceProfileId": "us-gov.openai.gpt-oss-120b-1:0"}]}"#;
+
+    fn ids(listing: &Listing) -> Vec<&str> {
+        listing.models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    // At Amazon a key is sent to Amazon's list as a deployment sends it there, and what the
+    // endpoint asked of does not serve is not offered for it.
+    #[tokio::test]
+    async fn a_key_at_amazon_lists_what_the_endpoint_serves() {
+        const RUNTIME: &str = "https://bedrock-runtime.us-east-1.amazonaws.com";
+        const NEWER: &str = "https://bedrock-mantle.us-east-1.api.aws";
+        let page = "/inference-profiles?maxResults=1000";
+        let key = Secret::new("a-key".to_owned());
+        let listed = async |answers: &Answers, provider, endpoint: String| {
+            list(
+                answers,
+                &place(provider, &endpoint, Reach::Anywhere),
+                Some(&key),
+            )
+            .await
+            .unwrap()
+        };
+        let answers = Answers {
+            by_path: [(page, PROFILES)].into(),
+            ..Answers::default()
+        };
+        let runtime = listed(
+            &answers,
+            ProviderKind::Anthropic,
+            format!("{RUNTIME}/model"),
+        )
+        .await;
+        assert_eq!(
+            ids(&runtime),
+            [
+                "global.anthropic.claude-opus-5-6",
+                "us.anthropic.claude-opus-5-5",
+                "global.anthropic.claude-opus-5-5"
+            ]
+        );
+        assert!(
+            answers.asked.lock().unwrap()[0]
+                .1
+                .contains(&"authorization".to_owned())
+        );
+        let openai = format!("{RUNTIME}/openai/v1/responses");
+        let openai = listed(&answers, ProviderKind::Openai, openai).await;
+        assert_eq!(ids(&openai), ["us.openai.gpt-6.2-sol"]);
+        // The newer endpoint says nothing here of Claude, so the names Amazon lists are taken,
+        // less those it serves at the other alone.
+        let newer = format!("{NEWER}/anthropic/v1/messages");
+        let claude = listed(&answers, ProviderKind::Anthropic, newer.clone()).await;
+        assert_eq!(ids(&claude), ["anthropic.claude-opus-5-5"]);
+        // Where it lists them itself, that is what it serves.
+        let own = r#"{"data": [{"id": "anthropic.claude-opus-6"}, {"id": "openai.gpt-oss-120b"}]}"#;
+        let answers = Answers {
+            by_path: [(page, PROFILES), ("/v1/models", own)].into(),
+            ..Answers::default()
+        };
+        let claude = listed(&answers, ProviderKind::Anthropic, newer).await;
+        assert_eq!(ids(&claude), ["anthropic.claude-opus-6"]);
+    }
+
+    // Anthropic's own service at another's address is asked with its key in its own header, in
+    // its workspace, and with what its deployment's requests carry; a cloud that lists nothing
+    // is not asked.
+    #[tokio::test]
+    async fn a_place_is_asked_as_its_deployments_are_or_not_at_all() {
+        let answers = Answers {
+            by_path: [("/v1/models", r#"{"data": [{"id": "claude-opus-5-6"}]}"#)].into(),
+            ..Answers::default()
+        };
+        let key = Secret::new("a-key".to_owned());
+        let beside = [("x-team".to_owned(), "one".to_owned())].into();
+        let at = Place {
+            workspace: Some("wrkspc_1"),
+            beside: Some(&beside),
+            ..place(
+                ProviderKind::Anthropic,
+                "https://aws-external-anthropic.us-east-1.api.aws/v1/messages",
+                Reach::Anywhere,
+            )
+        };
+        let listing = list(&answers, &at, Some(&key)).await.unwrap();
+        assert_eq!(ids(&listing), ["claude-opus-5-6"]);
+        let gateway = Place {
+            workspace: None,
+            endpoint: "https://gateway.example/v1/messages",
+            ..at
+        };
+        list(&answers, &gateway, Some(&key)).await.unwrap();
+        for (_, carried) in answers.asked.lock().unwrap().iter() {
+            for name in ["x-api-key", "x-team"] {
+                assert!(carried.contains(&name.to_owned()), "{carried:?}");
+            }
+        }
+        let asked = answers.asked.lock().unwrap().len();
+        assert_eq!(asked, 2);
+        let foundry = "https://mine.services.ai.azure.com/anthropic/v1/messages";
+        let foundry = place(ProviderKind::Anthropic, foundry, Reach::Anywhere);
+        let refused = list(&answers, &foundry, Some(&key)).await.unwrap_err();
+        assert_eq!(refused, DiscoveryError::ListsNone);
+        assert_eq!(answers.asked.lock().unwrap().len(), asked);
     }
 }

@@ -31,7 +31,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use oath_core::inference::{CredentialSource, IdentityTokenSource, TokenCommand};
+use oath_core::inference::{
+    CredentialSource, GoogleCredentialsFrom, IdentityTokenSource, TokenCommand,
+};
 use oath_core::secret::Secret;
 use oath_core::time::{Clock, Timestamp};
 use oath_execution::account::{
@@ -45,12 +47,15 @@ use oath_execution::credential::remember_handed_out;
 use oath_execution::reserved::ReservedDirectories;
 use oath_execution::token_command::{self, COMMAND_WAIT, CommandError};
 use oath_inference::credential::{TokenError, TokenSource};
-use oath_inference::federation::{
-    self, ExchangeError, Exchanged, Federation, MAX_IDENTITY_TOKEN_BYTES,
+use oath_inference::federation::{self, ExchangeError, Exchanged, Federation, is_jwt};
+use oath_inference::google_credentials::{
+    Exchanges, GoogleEndpoints, GoogleIdentity, MAX_FILE_BYTES, SubjectFrom, subject_in,
 };
 use oath_inference::http::HttpTransport;
 
 use crate::sign_in::{self, unix_seconds};
+
+pub mod amazon;
 
 /// How long access a program printed is used before the program is asked
 /// again, in seconds.
@@ -87,6 +92,12 @@ pub struct Endpoints {
     pub token: String,
     /// The Messages endpoint a deployment with no key names.
     pub messages: String,
+    /// The token endpoint an identity token for OpenAI is sent to.
+    pub openai_token: String,
+    /// The addresses OpenAI's access is sent to, a region's among them.
+    pub openai: Vec<String>,
+    /// Where Google's exchanges are.
+    pub google: GoogleEndpoints,
 }
 
 impl Endpoints {
@@ -96,6 +107,12 @@ impl Endpoints {
         Self {
             token: federation::TOKEN_ENDPOINT.to_owned(),
             messages: oath_inference::anthropic::DEFAULT_ENDPOINT.to_owned(),
+            openai_token: federation::OPENAI_TOKEN_ENDPOINT.to_owned(),
+            openai: ["", "us.", "eu."]
+                .iter()
+                .map(|region| format!("https://{region}api.openai.com/v1/responses"))
+                .collect(),
+            google: GoogleEndpoints::googles(),
         }
     }
 
@@ -105,7 +122,20 @@ impl Endpoints {
         Self {
             token: format!("{base}/v1/oauth/token"),
             messages: format!("{base}/v1/messages"),
+            openai_token: format!("{base}/openai/oauth/token"),
+            openai: vec![format!("{base}/v1/responses")],
+            google: GoogleEndpoints::under(base),
         }
+    }
+
+    /// Whether `endpoint` is a test's, in the place of an address of Google's.
+    #[must_use]
+    pub fn stands_for_google(&self, endpoint: &str) -> bool {
+        self.google
+            .machine
+            .as_deref()
+            .and_then(|machine| machine.strip_suffix("/google/machine"))
+            .is_some_and(|base| endpoint.starts_with(base))
     }
 
     /// The host's: Anthropic's, or, in a build with the `test-issuer`
@@ -238,16 +268,48 @@ impl CloudIdentities {
                 identity,
             } => Way::Exchanged {
                 name: name_of(source).map_err(|e| e.to_string())?,
-                federation: Federation {
-                    organization: organization.clone(),
-                    rule: rule.clone(),
-                    service_account: service_account.clone(),
-                    workspace: workspace.clone(),
+                ask: Ask::Anthropic {
+                    federation: Federation {
+                        organization: organization.clone(),
+                        rule: rule.clone(),
+                        service_account: service_account.clone(),
+                        workspace: workspace.clone(),
+                    },
+                    identity: identity.clone(),
                 },
-                identity: identity.clone(),
             },
-            CredentialSource::AccessCommand(command) => Way::Printed {
-                command: command.clone(),
+            CredentialSource::OpenaiFederation {
+                identity_provider,
+                service_account,
+                identity,
+            } => Way::Exchanged {
+                name: name_of(source).map_err(|e| e.to_string())?,
+                ask: Ask::Openai {
+                    provider: identity_provider.clone(),
+                    account: service_account.clone(),
+                    identity: identity.clone(),
+                },
+            },
+            CredentialSource::GoogleCredentials {
+                from,
+                impersonate,
+                identity,
+            } => match google_file(from) {
+                Some(path) => Way::Google {
+                    path: path?,
+                    impersonate: impersonate.clone(),
+                    program: identity.clone(),
+                    quota: Arc::default(),
+                },
+                None => Way::Kept {
+                    from: From::Machine {
+                        impersonate: impersonate.clone(),
+                    },
+                    kept: Arc::default(),
+                },
+            },
+            CredentialSource::AccessCommand(command) => Way::Kept {
+                from: From::Program(command.clone()),
                 kept: Arc::default(),
             },
             _ => return Err("the binding is read from a key or a sign-in".to_owned()),
@@ -270,23 +332,97 @@ impl CloudIdentities {
                 absence(missing_from(source))
             ),
             CredentialSource::AnthropicFederation { rule, identity, .. } => {
-                let kept = name_of(source)
-                    .ok()
-                    .and_then(|name| self.store.read::<CloudAccessRecord>(&name).ok().flatten())
-                    .filter(|record| record.usable(unix_seconds(self.clock.now())))
-                    .and_then(|record| record.access_expires_at)
-                    .map_or_else(
-                        || "no access held, exchanged at the next call".to_owned(),
-                        |at| format!("access held until {}", moment(at)),
-                    );
+                let kept = self.held_until(source);
                 format!(
                     "workload identity, rule {rule}, {kept}{}",
                     absence(missing(identity))
                 )
             }
+            CredentialSource::OpenaiFederation {
+                identity_provider,
+                service_account,
+                identity,
+            } => format!(
+                "workload identity at OpenAI, provider {identity_provider}, as \
+                 {service_account}, {}{}",
+                self.held_until(source),
+                absence(missing(identity))
+            ),
+            CredentialSource::GoogleCredentials {
+                from, impersonate, ..
+            } => {
+                let whom = impersonate.as_ref().map_or_else(String::new, |account| {
+                    format!(", standing in for {account}")
+                });
+                let who = match google_file(from) {
+                    None => GoogleIdentity::Machine.said(),
+                    Some(path) => {
+                        match path.and_then(|path| read_google(&path).map(|(who, _)| who)) {
+                            Ok(who) => who.said(),
+                            Err(why) => format!("not usable: {why}"),
+                        }
+                    }
+                };
+                format!("Google's credentials, {who}{whom}")
+            }
+            CredentialSource::AwsCommand(command) => format!(
+                "requests signed for Amazon, by the session `{}` prints{}",
+                command.command.first().map_or("", String::as_str),
+                absence(missing_from(source))
+            ),
             _ => "no cloud identity".to_owned(),
         }
     }
+
+    /// Until when the access `source` names is held, in words.
+    fn held_until(&self, source: &CredentialSource) -> String {
+        name_of(source)
+            .ok()
+            .and_then(|name| self.store.read::<CloudAccessRecord>(&name).ok().flatten())
+            .filter(|record| record.usable(unix_seconds(self.clock.now())))
+            .and_then(|record| record.access_expires_at)
+            .map_or_else(
+                || "no access held, exchanged at the next call".to_owned(),
+                |at| format!("access held until {}", moment(at)),
+            )
+    }
+}
+
+/// The file `from` names; none for this machine's own identity.
+///
+/// # Errors
+///
+/// Within, says so where there is no home to find the usual one in.
+#[must_use]
+pub fn google_file(from: &GoogleCredentialsFrom) -> Option<Result<PathBuf, String>> {
+    match from {
+        GoogleCredentialsFrom::Machine => None,
+        GoogleCredentialsFrom::File { path } => Some(Ok(PathBuf::from(path))),
+        GoogleCredentialsFrom::Default => Some(
+            oath_execution::reserved::homes()
+                .into_iter()
+                .next()
+                .map(|home| home.join(GCLOUD_FILE))
+                .ok_or_else(|| "there is no home directory to find it in".to_owned()),
+        ),
+    }
+}
+
+/// Where `gcloud auth application-default login` writes, under the home.
+const GCLOUD_FILE: &str = ".config/gcloud/application_default_credentials.json";
+
+/// Who the credential file at `path` is, and a digest of it whole.
+///
+/// # Errors
+///
+/// Says why it is nobody, quoting nothing secret.
+pub fn read_google(path: &Path) -> Result<(GoogleIdentity, String), String> {
+    let named = path.display();
+    let text =
+        token_command::read_text(path, MAX_FILE_BYTES).map_err(|why| format!("{named} {why}"))?;
+    let who = GoogleIdentity::read(text.expose_to_send())
+        .map_err(|why| format!("{named} is not used: {why}"))?;
+    Ok((who, digest_of(&text)))
 }
 
 /// `why`, as what follows a state.
@@ -326,13 +462,35 @@ pub fn missing(identity: &IdentityTokenSource) -> Option<String> {
 #[must_use]
 pub fn missing_from(source: &CredentialSource) -> Option<String> {
     match source {
-        CredentialSource::AnthropicFederation { identity, .. } => missing(identity),
-        CredentialSource::AccessCommand(command) => {
+        CredentialSource::AnthropicFederation { identity, .. }
+        | CredentialSource::OpenaiFederation { identity, .. } => missing(identity),
+        CredentialSource::AccessCommand(command) | CredentialSource::AwsCommand(command) => {
             token_command::check(command).err().map(|e| e.to_string())
+        }
+        CredentialSource::GoogleCredentials { from, identity, .. } => {
+            let (who, _) = match google_file(from)?.and_then(|path| read_google(&path)) {
+                Ok(read) => read,
+                Err(why) => return Some(why),
+            };
+            match (who.subject()?, identity) {
+                (SubjectFrom::File { path, .. }, _) => {
+                    missing(&IdentityTokenSource::File { path: path.clone() })
+                }
+                (SubjectFrom::Program, Some(command)) => {
+                    token_command::check(command).err().map(|e| e.to_string())
+                }
+                (SubjectFrom::Program, None) => Some(NAMES_A_PROGRAM.to_owned()),
+                (SubjectFrom::Address { .. }, _) => None,
+            }
         }
         _ => None,
     }
 }
+
+/// What a person is told of a federation file that names a program to run.
+const NAMES_A_PROGRAM: &str = "its file names a program that prints its identity token, and a \
+                               file's own words are never run: write the program and its \
+                               arguments as `identity_token_command` in credentials.toml";
 
 /// `reserved`, with the files the cloud identities `directories` declare come
 /// from: each program run for one, where a bare name is found among them; each
@@ -351,23 +509,38 @@ pub fn reserving_sources(
         .bindings
     {
         for source in &binding.storage_ref {
-            let command = match source {
-                CredentialSource::AccessCommand(command)
-                | CredentialSource::AnthropicFederation {
-                    identity: IdentityTokenSource::Command(command),
-                    ..
-                } => command,
+            let token = |reserved: ReservedDirectories, path: &Path| {
+                reserved.reserving_secret(
+                    path,
+                    &format!("the identity token of credential `{}`", binding.name),
+                )
+            };
+            match source {
                 CredentialSource::AnthropicFederation {
                     identity: IdentityTokenSource::File { path },
                     ..
-                } => {
-                    reserved = reserved.reserving_secret(
-                        Path::new(path),
-                        &format!("the identity token of credential `{}`", binding.name),
-                    );
-                    continue;
                 }
-                _ => continue,
+                | CredentialSource::OpenaiFederation {
+                    identity: IdentityTokenSource::File { path },
+                    ..
+                } => reserved = token(reserved, Path::new(path)),
+                CredentialSource::GoogleCredentials { from, .. } => {
+                    if let Some(Ok(file)) = google_file(from) {
+                        reserved = reserved.reserving_secret(
+                            &file,
+                            &format!("Google's credentials, credential `{}`", binding.name),
+                        );
+                        if let Ok((who, _)) = read_google(&file)
+                            && let Some(SubjectFrom::File { path, .. }) = who.subject()
+                        {
+                            reserved = token(reserved, Path::new(path));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let Some(command) = source.command() else {
+                continue;
             };
             let what = format!("what the host runs for credential `{}`", binding.name);
             // A bare name's program is the system's by where it is looked for,
@@ -408,25 +581,80 @@ fn paths_given(command: &TokenCommand) -> Vec<PathBuf> {
         .collect()
 }
 
-/// How a [`CloudIdentity`] is given access.
+/// Who asks for access, and whom.
 #[derive(Clone)]
-enum Way {
-    /// An identity token is exchanged for it.
-    Exchanged {
-        /// The name it is kept under.
-        name: String,
+enum Ask {
+    /// Anthropic, for an identity token.
+    Anthropic {
         /// Whom it is for.
         federation: Federation,
         /// Where the identity token comes from.
         identity: IdentityTokenSource,
     },
+    /// OpenAI, for an identity token.
+    Openai {
+        /// The identity provider set up there.
+        provider: String,
+        /// The service account it is for.
+        account: String,
+        /// Where the identity token comes from.
+        identity: IdentityTokenSource,
+    },
+    /// Google, for a credential of its own.
+    Google {
+        /// Whose.
+        who: Arc<GoogleIdentity>,
+        /// The service account it stands in for, where the binding says one.
+        impersonate: Option<String>,
+        /// The program that prints its identity token, where its file names one.
+        program: Option<TokenCommand>,
+    },
+}
+
+/// Where access kept in memory alone comes from.
+#[derive(Clone)]
+enum From {
     /// A program prints it.
-    Printed {
-        /// The program.
-        command: TokenCommand,
-        /// What it last printed, and when, held while it runs so that one
-        /// run serves every call that waits.
-        kept: Arc<tokio::sync::Mutex<Option<(i64, Secret)>>>,
+    Program(TokenCommand),
+    /// The machine is asked, and may stand in for a service account.
+    Machine {
+        /// Which.
+        impersonate: Option<String>,
+    },
+}
+
+/// Access, and until when it is used before it is asked for again, in Unix seconds.
+type Kept = Arc<tokio::sync::Mutex<Option<(i64, Secret)>>>;
+
+/// How a [`CloudIdentity`] is given access.
+#[derive(Clone)]
+enum Way {
+    /// An identity is exchanged for it.
+    Exchanged {
+        /// The name it is kept under.
+        name: String,
+        /// Who asks.
+        ask: Ask,
+    },
+    /// A credential file of Google's is, read again at each call: who it is is what it says
+    /// then, and access is kept under that.
+    Google {
+        /// The file.
+        path: PathBuf,
+        /// The service account it stands in for, where the binding says one.
+        impersonate: Option<String>,
+        /// The program that prints its identity token, where its file names one.
+        program: Option<TokenCommand>,
+        /// Whose quota its calls count to, as the file last said.
+        quota: Arc<std::sync::Mutex<Option<String>>>,
+    },
+    /// It is asked for and kept in memory alone, held while it is, so that one asking serves
+    /// every call that waits.
+    Kept {
+        /// Where it comes from.
+        from: From,
+        /// What it last gave.
+        kept: Kept,
     },
 }
 
@@ -523,13 +751,7 @@ impl CloudIdentity {
 
     /// Exchange an identity token for access, under the identity's `lock`,
     /// held until what it gives is written.
-    async fn renew(
-        &self,
-        lock: SignInLock,
-        name: &str,
-        federation: &Federation,
-        identity: &IdentityTokenSource,
-    ) -> Result<Secret, TokenError> {
+    async fn renew(&self, lock: SignInLock, name: &str, ask: &Ask) -> Result<Secret, TokenError> {
         let held = self.held(name).await?;
         let now = self.now();
         if let Some(access) = held.when(|record| !record.due(now)) {
@@ -537,9 +759,7 @@ impl CloudIdentity {
             return Ok(access);
         }
         let still = held.when(|record| record.usable(now));
-        let given = self
-            .exchange(name, federation, identity, &held, still.is_some())
-            .await;
+        let given = self.exchange(name, ask, &held, still.is_some()).await;
         drop(lock);
         match (given, still) {
             (Ok(Some(access)), _) | (Ok(None), Some(access)) => {
@@ -557,28 +777,18 @@ impl CloudIdentity {
     /// Other access than what is `held`, which is due and still good: waited
     /// for moments, and what is held where it is not had by then, while it
     /// still serves.
-    async fn renew_ahead(
-        &self,
-        name: &str,
-        federation: &Federation,
-        identity: &IdentityTokenSource,
-        held: &Held,
-    ) -> Result<Secret, TokenError> {
+    async fn renew_ahead(&self, name: &str, ask: &Ask, held: &Held) -> Result<Secret, TokenError> {
         let failed = self.host.failures().get(name).copied();
         let lately = failed
             .is_some_and(|at| (at..at.saturating_add(AHEAD_AGAIN_SECONDS)).contains(&self.now()));
         let error = if lately {
             None
         } else {
-            let (this, name) = (self.clone(), name.to_owned());
-            let (federation, identity) = (federation.clone(), identity.clone());
+            let (this, name, ask) = (self.clone(), name.to_owned(), ask.clone());
             let renewing = sign_in::to_its_end(async move {
                 let store = &this.host.store;
                 match sign_in::hold_within(store, &name, Duration::ZERO).await {
-                    Ok(lock) => this
-                        .renew(lock, &name, &federation, &identity)
-                        .await
-                        .map(Some),
+                    Ok(lock) => this.renew(lock, &name, &ask).await.map(Some),
                     // Another call, deployment or process is at it already.
                     Err(StoreError::Busy(_)) => Ok(None),
                     Err(error) => Err(this.kept_error(&error)),
@@ -604,43 +814,85 @@ impl CloudIdentity {
         })
     }
 
-    /// Exchange an identity token and keep what it gives; `None`, sending
-    /// nothing, where the token is the one the access held was given for and
-    /// that access `serves` still.
+    /// Ask for access and keep what is given; `None`, sending nothing, where the
+    /// identity token is the one the access held was given for and that access
+    /// `serves` still.
     async fn exchange(
         &self,
         name: &str,
-        federation: &Federation,
-        identity: &IdentityTokenSource,
+        ask: &Ask,
         held: &Held,
         serves: bool,
     ) -> Result<Option<Secret>, TokenError> {
-        let token = self.identity_token(identity).await?;
-        remember_handed_out(&token);
-        let digest = digest_of(&token);
-        let spent = held
-            .record
-            .as_ref()
-            .is_some_and(|record| record.identity == digest);
-        if spent && serves {
-            tracing::debug!(binding = %self.binding,
-                "the identity token is the one already exchanged; the access held serves");
-            return Ok(None);
-        }
-        let Exchanged { access, expires_in } = federation::exchange(
-            self.host.transport.as_ref(),
-            &self.host.endpoints.token,
-            federation,
-            &token,
-        )
-        .await
-        .map_err(|error| match error {
-            ExchangeError::Refused => {
-                self.wrong(format!("{error}{}", hint(federation, identity, spent)))
+        let transport = self.host.transport.as_ref();
+        let endpoints = &self.host.endpoints;
+        // An identity token exchanged before is not sent again while what it bought serves.
+        let spent = |digest: &str| {
+            held.record
+                .as_ref()
+                .is_some_and(|record| record.identity == digest)
+        };
+        let (given, digest, whom) = match ask {
+            Ask::Anthropic {
+                federation,
+                identity,
+            } => {
+                let token = self.identity_token(identity).await?;
+                remember_handed_out(&token);
+                let digest = digest_of(&token);
+                let spent = spent(&digest);
+                if spent && serves {
+                    return Ok(self.spent_and_serves());
+                }
+                let given = federation::exchange(transport, &endpoints.token, federation, &token)
+                    .await
+                    .map_err(|error| match error {
+                        ExchangeError::Refused => {
+                            self.wrong(format!("{error}{}", hint(federation, identity, spent)))
+                        }
+                        error => self.not_given(&error),
+                    })?;
+                let whom = (federation.organization.clone(), federation.rule.clone());
+                (given, digest, whom)
             }
-            ExchangeError::Invalid(_) => self.wrong(error),
-            ExchangeError::Unavailable(_) => self.later(error),
-        })?;
+            Ask::Openai {
+                provider,
+                account,
+                identity,
+            } => {
+                let token = self.identity_token(identity).await?;
+                remember_handed_out(&token);
+                let digest = digest_of(&token);
+                if spent(&digest) && serves {
+                    return Ok(self.spent_and_serves());
+                }
+                let given = federation::exchange_at_openai(
+                    transport,
+                    &endpoints.openai_token,
+                    provider,
+                    account,
+                    &token,
+                )
+                .await
+                .map_err(|error| self.not_given(&error))?;
+                (given, digest, (provider.clone(), account.clone()))
+            }
+            Ask::Google {
+                who,
+                impersonate,
+                program,
+            } => {
+                let subject = self.subject(who, program.as_ref()).await?;
+                let given = self
+                    .exchanges()
+                    .access(who, subject.as_ref(), impersonate.as_deref())
+                    .await
+                    .map_err(|error| self.not_given(&error))?;
+                let whom = ("google".to_owned(), who.said());
+                (given, String::new(), whom)
+            }
+        };
+        let Exchanged { access, expires_in } = given;
         remember_handed_out(&access);
         // The identity token is spent; until the access is written, what it
         // bought is held by this process alone.
@@ -650,8 +902,8 @@ impl CloudIdentity {
         let record = CloudAccessRecord {
             schema_version: CLOUD_ACCESS_VERSION,
             name: name.to_owned(),
-            organization: federation.organization.clone(),
-            rule: federation.rule.clone(),
+            organization: whom.0,
+            rule: whom.1,
             identity: digest,
             given_at,
             access_expires_at: Some(
@@ -672,6 +924,62 @@ impl CloudIdentity {
                 "the access given could not be kept");
         }
         Ok(Some(access))
+    }
+
+    /// What an exchange is told where its token is spent and what it bought serves.
+    fn spent_and_serves(&self) -> Option<Secret> {
+        tracing::debug!(binding = %self.binding,
+            "the identity token is the one already exchanged; the access held serves");
+        None
+    }
+
+    /// Why no access was given, for a person or for a later try.
+    fn not_given(&self, error: &ExchangeError) -> TokenError {
+        match error {
+            ExchangeError::Unavailable(_) => self.later(error),
+            _ => self.wrong(error),
+        }
+    }
+
+    /// Google's exchanges, as this host makes them.
+    fn exchanges(&self) -> Exchanges<'_> {
+        Exchanges {
+            transport: self.host.transport.as_ref(),
+            endpoints: &self.host.endpoints.google,
+            now: self.host.clock.now(),
+            learns: remember_handed_out,
+        }
+    }
+
+    /// The identity token `who` is exchanged for, where a file holds it or a program
+    /// prints it: one an address gives is asked for as it is exchanged.
+    async fn subject(
+        &self,
+        who: &GoogleIdentity,
+        program: Option<&TokenCommand>,
+    ) -> Result<Option<Secret>, TokenError> {
+        let token = match who.subject() {
+            None | Some(SubjectFrom::Address { .. }) => return Ok(None),
+            Some(SubjectFrom::File { path, field }) => {
+                let (named, field) = (PathBuf::from(path), field.clone());
+                tokio::task::spawn_blocking(move || {
+                    let text = token_command::read_text(&named, MAX_FILE_BYTES)?;
+                    subject_in(text.expose_to_send().as_bytes(), field.as_deref())
+                })
+                .await
+                .map_err(|e| self.later(e))?
+                .map_err(|why| self.wrong(format!("its identity token's file, {path}: {why}")))?
+            }
+            Some(SubjectFrom::Program) => {
+                let Some(program) = program else {
+                    return Err(self.wrong(NAMES_A_PROGRAM));
+                };
+                self.identity_token(&IdentityTokenSource::Command(program.clone()))
+                    .await?
+            }
+        };
+        remember_handed_out(&token);
+        Ok(Some(token))
     }
 
     /// An identity token, from where the binding says.
@@ -715,23 +1023,130 @@ impl CloudIdentity {
             })
     }
 
-    /// The access `command` prints, or printed moments ago.
+    /// All `command` prints.
+    async fn printed_text(&self, command: &TokenCommand) -> Result<Secret, TokenError> {
+        let environment = match &self.host.environment {
+            Some(given) => token_command::environment(command, given.clone()),
+            None => token_command::environment(command, std::env::vars_os()),
+        };
+        token_command::run_text(command, environment, self.host.wait)
+            .await
+            .map_err(|error| match error {
+                CommandError::Failed(why) => self.wrong(why),
+                CommandError::OutOfTime(why) => self.later(why),
+            })
+    }
+
+    /// What `command` prints of access: the token alone, or the JSON a cloud's own tools
+    /// print, which says when it ends.
     async fn printed_access(
         &self,
         command: &TokenCommand,
+    ) -> Result<(Secret, Option<i64>), TokenError> {
+        let printed = self.printed_text(command).await?;
+        access_in(&printed, self.now()).map_err(|why| {
+            self.wrong(format!(
+                "`{}` printed {why}",
+                command.command.first().map_or("", String::as_str)
+            ))
+        })
+    }
+
+    /// The access `from` gives, or gave and is good still.
+    async fn kept_access(
+        &self,
+        from: &From,
         kept: &tokio::sync::Mutex<Option<(i64, Secret)>>,
     ) -> Result<Secret, TokenError> {
         let mut kept = kept.lock().await;
-        let now = self.now();
-        if let Some((at, access)) = kept.as_ref()
-            && (*at..at.saturating_add(PRINTED_KEPT_SECONDS)).contains(&now)
+        if let Some((until, access)) = kept.as_ref()
+            && self.now() < *until
         {
             return Ok(again(access));
         }
         *kept = None;
-        let access = self.printed(command).await?;
+        let (access, ends) = match from {
+            From::Program(command) => self.printed_access(command).await?,
+            From::Machine { impersonate } => {
+                let given = self
+                    .exchanges()
+                    .access(&GoogleIdentity::Machine, None, impersonate.as_deref())
+                    .await
+                    .map_err(|error| self.not_given(&error))?;
+                let lives = i64::try_from(given.expires_in).unwrap_or(i64::MAX);
+                (given.access, Some(self.now().saturating_add(lives)))
+            }
+        };
         remember_handed_out(&access);
-        *kept = Some((self.now(), again(&access)));
+        let now = self.now();
+        // Asked for again two minutes before it ends, or a quarter of its life: whichever is
+        // nearer its end.
+        let until = ends.map_or(now.saturating_add(PRINTED_KEPT_SECONDS), |ends| {
+            let ahead = (ends.saturating_sub(now) / 4).clamp(0, AHEAD_SECONDS);
+            ends.saturating_sub(ahead)
+        });
+        *kept = Some((until, again(&access)));
+        Ok(access)
+    }
+
+    /// The access Google gives the credential file at `path`, as it stands now.
+    async fn googles_access(
+        &self,
+        path: &Path,
+        impersonate: Option<&String>,
+        program: Option<&TokenCommand>,
+        quota: &std::sync::Mutex<Option<String>>,
+    ) -> Result<Secret, TokenError> {
+        let named = path.to_owned();
+        let (who, digest) = tokio::task::spawn_blocking(move || read_google(&named))
+            .await
+            .map_err(|e| self.later(e))?
+            .map_err(|why| self.wrong(why))?;
+        for secret in who.secrets() {
+            remember_handed_out(secret);
+        }
+        // One it stands in for has a project of its own, and may not use its person's.
+        *quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = who
+            .quota_project()
+            .filter(|_| impersonate.is_none())
+            .map(str::to_owned);
+        // Who it is is what the file says now: signed in to as another, it is another's.
+        let name = name_of(&CredentialSource::GoogleCredentials {
+            from: GoogleCredentialsFrom::File { path: digest },
+            impersonate: impersonate.cloned(),
+            identity: program.cloned(),
+        })
+        .map_err(|e| self.wrong(e))?;
+        let ask = Ask::Google {
+            who: Arc::new(who),
+            impersonate: impersonate.cloned(),
+            program: program.cloned(),
+        };
+        self.exchanged(&name, &ask).await
+    }
+
+    /// The access held under `name`, renewed as it runs out by asking as `ask`.
+    async fn exchanged(&self, name: &str, ask: &Ask) -> Result<Secret, TokenError> {
+        let held = self.held(name).await?;
+        let now = self.now();
+        let access = if let Some(access) = held.when(|record| !record.due(now)) {
+            access
+        } else if held.when(|record| record.usable(now)).is_some() {
+            self.renew_ahead(name, ask, &held).await?
+        } else {
+            let (this, name, ask) = (self.clone(), name.to_owned(), ask.clone());
+            sign_in::to_its_end(async move {
+                let lock = sign_in::hold(&this.host.store, &name)
+                    .await
+                    .map_err(|e| this.kept_error(&e))?;
+                this.renew(lock, &name, &ask).await
+            })
+            .await
+            .map_err(|why| self.later(why))??
+        };
+        remember_handed_out(&access);
         Ok(access)
     }
 
@@ -740,40 +1155,95 @@ impl CloudIdentity {
     async fn current(&self) -> Result<Secret, TokenError> {
         let this = self.clone();
         match &self.way {
-            Way::Exchanged {
-                name,
-                federation,
-                identity,
+            Way::Exchanged { name, ask } => self.exchanged(name, ask).await,
+            Way::Google {
+                path,
+                impersonate,
+                program,
+                quota,
             } => {
-                let held = self.held(name).await?;
-                let now = self.now();
-                let access = if let Some(access) = held.when(|record| !record.due(now)) {
-                    access
-                } else if held.when(|record| record.usable(now)).is_some() {
-                    self.renew_ahead(name, federation, identity, &held).await?
-                } else {
-                    let (name, federation, identity) =
-                        (name.clone(), federation.clone(), identity.clone());
-                    sign_in::to_its_end(async move {
-                        let lock = sign_in::hold(&this.host.store, &name)
-                            .await
-                            .map_err(|e| this.kept_error(&e))?;
-                        this.renew(lock, &name, &federation, &identity).await
-                    })
+                self.googles_access(path, impersonate.as_ref(), program.as_ref(), quota)
                     .await
-                    .map_err(|why| self.later(why))??
-                };
-                remember_handed_out(&access);
-                Ok(access)
             }
-            Way::Printed { command, kept } => {
-                let (command, kept) = (command.clone(), Arc::clone(kept));
-                sign_in::to_its_end(async move { this.printed_access(&command, &kept).await })
+            Way::Kept { from, kept } => {
+                let (from, kept) = (from.clone(), Arc::clone(kept));
+                sign_in::to_its_end(async move { this.kept_access(&from, &kept).await })
                     .await
                     .map_err(|why| self.later(why))?
             }
         }
     }
+
+    /// The name the access of a file of Google's is kept under now, where it can be read.
+    fn googles_name(
+        path: &Path,
+        impersonate: Option<&String>,
+        program: Option<&TokenCommand>,
+    ) -> Option<String> {
+        let (_, digest) = read_google(path).ok()?;
+        name_of(&CredentialSource::GoogleCredentials {
+            from: GoogleCredentialsFrom::File { path: digest },
+            impersonate: impersonate.cloned(),
+            identity: program.cloned(),
+        })
+        .ok()
+    }
+
+    /// Mark what is held under `name` refused, so the next call asks for other.
+    async fn mark(&self, name: &str, access: &Secret) {
+        if let Err(error) = sign_in::mark_refused::<CloudAccessRecord, CloudAccess>(
+            &self.host.store,
+            name,
+            again(access),
+            self.now(),
+        )
+        .await
+        {
+            tracing::warn!(binding = %self.binding, %error,
+                "refused access could not be marked, so it may be sent again");
+        }
+    }
+}
+
+/// How long before access ends it is asked for again, at most.
+const AHEAD_SECONDS: i64 = 120;
+
+/// The access `printed` is, and when it ends where it says.
+///
+/// # Errors
+///
+/// Says what it is instead, quoting nothing of it.
+fn access_in(printed: &Secret, now: i64) -> Result<(Secret, Option<i64>), String> {
+    let text = printed.expose_to_send();
+    if !text.starts_with('{') {
+        return token_command::token(text.as_bytes())
+            .map(|token| (token, None))
+            .map_err(str::to_owned);
+    }
+    let said: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "what begins as JSON and is not".to_owned())?;
+    let token = ["access_token", "accessToken", "token"]
+        .iter()
+        .find_map(|name| said[*name].as_str())
+        .ok_or("JSON with no `access_token`")?;
+    let token = token_command::token(token.as_bytes()).map_err(str::to_owned)?;
+    let number = |name: &str| {
+        said[name]
+            .as_i64()
+            .or_else(|| said[name].as_str().and_then(|text| text.parse().ok()))
+    };
+    let moment = |name: &str| {
+        let at = Timestamp::parse_rfc3339(said[name].as_str()?).ok()?;
+        Some(unix_seconds(at))
+    };
+    let ends = number("expires_in")
+        .map(|lives| now.saturating_add(lives))
+        .or_else(|| number("expires_on"))
+        .or_else(|| number("expires_at"))
+        .or_else(|| moment("expiry"))
+        .or_else(|| moment("expireTime"))
+        .or_else(|| moment("expires_at"));
+    Ok((token, ends))
 }
 
 /// What a person may look at first when an identity token was refused, which
@@ -824,19 +1294,6 @@ fn keep(
     Ok(())
 }
 
-/// Whether `text` has a JWT's shape: three parts of base64url.
-fn is_jwt(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('.').collect();
-    text.len() <= MAX_IDENTITY_TOKEN_BYTES
-        && parts.len() == 3
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-}
-
 #[async_trait::async_trait]
 impl TokenSource for CloudIdentity {
     fn account(&self) -> &str {
@@ -849,20 +1306,24 @@ impl TokenSource for CloudIdentity {
 
     async fn refused(&self, access: &Secret) {
         match &self.way {
-            Way::Exchanged { name, .. } => {
-                if let Err(error) = sign_in::mark_refused::<CloudAccessRecord, CloudAccess>(
-                    &self.host.store,
-                    name,
-                    again(access),
-                    self.now(),
-                )
-                .await
-                {
-                    tracing::warn!(binding = %self.binding, %error,
-                        "refused access could not be marked, so it may be sent again");
+            Way::Exchanged { name, .. } => self.mark(name, access).await,
+            Way::Google {
+                path,
+                impersonate,
+                program,
+                ..
+            } => {
+                let (path, impersonate, program) =
+                    (path.clone(), impersonate.clone(), program.clone());
+                let name = tokio::task::spawn_blocking(move || {
+                    Self::googles_name(&path, impersonate.as_ref(), program.as_ref())
+                })
+                .await;
+                if let Ok(Some(name)) = name {
+                    self.mark(&name, access).await;
                 }
             }
-            Way::Printed { kept, .. } => {
+            Way::Kept { kept, .. } => {
                 let mut kept = kept.lock().await;
                 if kept
                     .as_ref()
@@ -872,6 +1333,16 @@ impl TokenSource for CloudIdentity {
                 }
             }
         }
+    }
+
+    fn quota_project(&self) -> Option<String> {
+        let Way::Google { quota, .. } = &self.way else {
+            return None;
+        };
+        quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

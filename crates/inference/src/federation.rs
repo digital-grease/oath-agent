@@ -80,6 +80,9 @@ pub enum ExchangeError {
     /// The identity token was refused, with no reason given.
     #[error("the identity token was refused; Anthropic gives the reason only at {HISTORY_PAGE}")]
     Refused,
+    /// Whoever asked was refused, and why.
+    #[error("{0}")]
+    Denied(String),
     /// The request named something the endpoint does not take, in its words.
     #[error("the token endpoint refused the request: {0}")]
     Invalid(String),
@@ -144,6 +147,73 @@ pub async fn exchange(
             words(&response.body, identity).unwrap_or_else(|| format!("it answered {status}")),
         )),
     }
+}
+
+/// Where OpenAI exchanges an identity token.
+pub const OPENAI_TOKEN_ENDPOINT: &str = "https://auth.openai.com/oauth/token";
+
+/// Exchange `identity`, an identity token the issuer behind `provider` gave, for access as
+/// `account`, a service account of OpenAI's, at `endpoint`: [`OPENAI_TOKEN_ENDPOINT`] unless a
+/// test's.
+///
+/// # Errors
+///
+/// Returns [`ExchangeError`].
+pub async fn exchange_at_openai(
+    transport: &dyn HttpTransport,
+    endpoint: &str,
+    provider: &str,
+    account: &str,
+    identity: &Secret,
+) -> Result<Exchanged, ExchangeError> {
+    let body = serde_json::json!({
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "subject_token": identity.expose_to_send(),
+        "identity_provider_id": provider,
+        "service_account_id": account,
+    });
+    let response = transport
+        .post(
+            endpoint,
+            vec![(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body.to_string().into_bytes(),
+            EXCHANGE_TIMEOUT,
+            Reach::Anywhere,
+        )
+        .await
+        .map_err(|e| ExchangeError::Unavailable(e.to_string()))?;
+    let said =
+        || words(&response.body, identity).map_or_else(String::new, |words| format!(" ({words})"));
+    match response.status {
+        200 => read(&response.body),
+        status @ (408 | 429 | 500..) => Err(ExchangeError::Unavailable(format!(
+            "it answered {status}{}",
+            said()
+        ))),
+        status => Err(ExchangeError::Denied(format!(
+            "OpenAI refused the identity token, {status}{}; its organization's workload identity \
+             settings say which issuer, audience and claims it takes",
+            said()
+        ))),
+    }
+}
+
+/// Whether `text` has a JWT's shape: three parts of base64url.
+#[must_use]
+pub fn is_jwt(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    text.len() <= MAX_IDENTITY_TOKEN_BYTES
+        && parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 /// The access of an answer that gives one.

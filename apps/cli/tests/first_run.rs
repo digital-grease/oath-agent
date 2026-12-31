@@ -945,21 +945,254 @@ fn a_deployment_with_no_key_is_added_by_flags_and_asks_for_none() {
         let output = add("refused", refused);
         assert!(!output.status.success(), "{refused:?}");
     }
-    let other = person.run(
-        &[
-            "model",
-            "add",
+    // Each way in is refused where what it gives would not be taken, saying why.
+    let openais = [
+        "--identity-provider",
+        "idp_1",
+        "--service-account",
+        "sa_1",
+        "--identity-token-file",
+        "/t",
+    ];
+    let signs = ["--aws-credentials-command", "aws", "configure"];
+    for (kind, model, given, why) in [
+        (
             "openai",
             "gpt-5.5",
-            "--yes",
-            "--access-token-command",
-            "ant",
-        ],
-        None,
-    );
-    assert!(said(&other).contains("Anthropic's"), "{}", said(&other));
+            &with(&["--identity-token-file", "/t"])[..],
+            "Anthropic's federation",
+        ),
+        (
+            "anthropic",
+            "claude-sonnet-5-5",
+            &openais[..],
+            "OpenAI's federation",
+        ),
+        (
+            "google",
+            "gemini-4-neon",
+            &["--google-credentials", "default"][..],
+            "Google Cloud",
+        ),
+        ("anthropic", "claude-sonnet-5-5", &signs[..], "Amazon's"),
+        (
+            "openai",
+            "gpt-5.5",
+            &[
+                &["--endpoint", "https://gateway.example/v1/responses"][..],
+                &openais[..],
+            ]
+            .concat(),
+            "https://eu.api.openai.com/v1/responses",
+        ),
+        (
+            "compatible",
+            "m",
+            &[
+                "--endpoint",
+                "http://192.168.1.20:8000/v1",
+                "--local-network",
+                "--access-token-command",
+                "echo",
+            ],
+            "plain HTTP",
+        ),
+        (
+            "anthropic",
+            "claude-sonnet-5-5",
+            &["--workspace", "wrkspc_1"],
+            "Claude Platform on AWS",
+        ),
+    ] {
+        let args: Vec<&str> = ["model", "add", kind, model, "--yes", "--deployment", "no"]
+            .into_iter()
+            .chain(given.iter().copied())
+            .collect();
+        let output = person.run(&args, None);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(said(&output).contains(why), "{why}: {}", said(&output));
+    }
     assert_eq!(person.file("credentials.toml"), credentials);
     assert_eq!(person.file("models.toml"), models);
+}
+
+// A model at a cloud is known by the name the cloud has for it: its limits are drafted, its
+// price a tenth more where it is kept to a region, and who calls is what the cloud takes. A
+// setting that says nothing there is refused.
+#[test]
+fn a_model_at_a_cloud_is_drafted_by_the_clouds_name_for_it() {
+    let person = Person::new();
+    let add = |kind: &str, model: &str, name: &str, endpoint: &str, rest: &[&str]| {
+        let args: Vec<&str> = [
+            "model",
+            "add",
+            kind,
+            model,
+            "--yes",
+            "--deployment",
+            name,
+            "--endpoint",
+            endpoint,
+        ]
+        .into_iter()
+        .chain(rest.iter().copied())
+        .collect();
+        person.run(&args, None)
+    };
+    let amazon = "https://bedrock-runtime.us-west-2.amazonaws.com";
+    let session = [
+        "--keep-variable",
+        "AWS_PROFILE",
+        "--aws-credentials-command",
+        "aws",
+        "configure",
+        "export-credentials",
+        "--format",
+        "process",
+    ];
+    ok(&add(
+        "anthropic",
+        "us.anthropic.claude-opus-5-5",
+        "bedrock",
+        &format!("{amazon}/model"),
+        &session,
+    ));
+    ok(&add(
+        "openai",
+        "global.openai.gpt-6.1-terra",
+        "gpt-at-amazon",
+        &format!("{amazon}/openai/v1/responses"),
+        &session,
+    ));
+    ok(&add(
+        "google",
+        "gemini-4-neon",
+        "vertex",
+        "https://aiplatform.googleapis.com/v1/projects/p/locations/global/interactions",
+        &[
+            "--google-credentials",
+            "machine",
+            "--impersonate",
+            "bot@p.iam.gserviceaccount.com",
+        ],
+    ));
+    let doc: toml::Table = person.file("models.toml").parse().unwrap();
+    let bedrock = &doc["deployments"]["bedrock"];
+    assert_eq!(bedrock["model"].as_str(), Some("claude-opus-5-5"));
+    assert_eq!(
+        bedrock["provider_model"].as_str(),
+        Some("us.anthropic.claude-opus-5-5")
+    );
+    assert!(doc["models"]["claude-opus-5-5"]["context_limit"].is_integer());
+    let known = oath_runtime::first_run::known_models::find(
+        oath_runtime::first_run::ProviderKind::Anthropic,
+        "claude-opus-5-5",
+    )
+    .unwrap();
+    let listed = known.pricing.as_ref().unwrap().input_micros_per_mtok;
+    let priced = &bedrock["pricing"]["input"];
+    let priced = priced
+        .as_float()
+        .unwrap_or_else(|| f64::from(u32::try_from(priced.as_integer().unwrap()).unwrap()));
+    let expected = f64::from(u32::try_from(listed).unwrap()) * 1.1 / 1e6;
+    assert!((priced - expected).abs() < 1e-6, "{priced}, not {expected}");
+    let credentials = person.file("credentials.toml");
+    for line in [
+        "aws_credentials_command = [\"aws\", \"configure\", \"export-credentials\", ",
+        "environment_kept = [\"AWS_PROFILE\"]",
+        "google_credentials = \"machine\"",
+        "impersonate = \"bot@p.iam.gserviceaccount.com\"",
+    ] {
+        assert!(credentials.contains(line), "{line}: {credentials}");
+    }
+    let status = ok(&person.run(&["model", "key", "status"], None));
+    for held in [
+        "requests signed for Amazon",
+        "this machine's own identity in Google's cloud, standing in for bot@p",
+    ] {
+        assert!(status.contains(held), "{held}: {status}");
+    }
+    // Anthropic's own service there is asked in a workspace, given as it is set up; and set up
+    // again at another address, what its requests carried stays behind.
+    let platform = "https://aws-external-anthropic.us-east-1.api.aws/v1/messages";
+    let aws = ["--aws-credentials-command", "aws"];
+    let asked = add("anthropic", "claude-opus-5-5", "platform", platform, &aws);
+    assert!(!asked.status.success());
+    assert!(said(&asked).contains("--workspace"), "{}", said(&asked));
+    let headers = ["--set", "deployment.headers={ x-team = \"one\" }"];
+    let whole = [&["--workspace", "wrkspc_1"][..], &headers[..], &aws[..]].concat();
+    ok(&add(
+        "anthropic",
+        "claude-opus-5-5",
+        "platform",
+        platform,
+        &whole,
+    ));
+    let deployment = |name: &str| {
+        let doc: toml::Table = person.file("models.toml").parse().unwrap();
+        doc["deployments"][name].clone()
+    };
+    let written = deployment("platform");
+    assert_eq!(written["workspace"].as_str(), Some("wrkspc_1"));
+    assert_eq!(written["headers"]["x-team"].as_str(), Some("one"));
+    let again = |endpoint: &str, rest: &[&str]| {
+        ok(&add(
+            "anthropic",
+            "claude-opus-5-5",
+            "platform",
+            endpoint,
+            &[&["--replace"][..], rest, &aws[..]].concat(),
+        ));
+        deployment("platform")
+    };
+    let same = again(platform, &["--workspace", "wrkspc_1"]);
+    assert_eq!(same["headers"]["x-team"].as_str(), Some("one"));
+    let moved = again(&format!("{amazon}/model"), &[]);
+    assert!(moved.get("headers").is_none(), "{moved}");
+    assert!(moved.get("workspace").is_none(), "{moved}");
+    // One the newer endpoint does not serve is not set up at it.
+    let newer = "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages";
+    let elsewhere = add("anthropic", "claude-opus-5-6", "newer", newer, &aws);
+    assert!(!elsewhere.status.success());
+    assert!(
+        said(&elsewhere).contains("bedrock-runtime"),
+        "{}",
+        said(&elsewhere)
+    );
+    // OpenAI's open models are at a path of their own there.
+    ok(&add(
+        "openai",
+        "openai.gpt-oss-120b",
+        "open",
+        "https://bedrock-mantle.us-west-2.api.aws/openai/v1/responses",
+        &[
+            &["--context-limit", "131072", "--output-limit", "32768"][..],
+            &aws[..],
+        ]
+        .concat(),
+    ));
+    assert_eq!(
+        deployment("open")["endpoint"].as_str(),
+        Some("https://bedrock-mantle.us-west-2.api.aws/v1/responses")
+    );
+    let geo = add(
+        "anthropic",
+        "global.anthropic.claude-opus-5-5",
+        "elsewhere",
+        &format!("{amazon}/model"),
+        &[
+            "--set",
+            "deployment.inference_geo=us",
+            "--aws-credentials-command",
+            "aws",
+        ],
+    );
+    assert!(!geo.status.success());
+    assert!(
+        said(&geo).contains("says nothing to Amazon"),
+        "{}",
+        said(&geo)
+    );
 }
 
 // A deployment with no key: `oath model key status` says how its access is got
@@ -1836,7 +2069,8 @@ fn every_way_to_reach_claude_is_offered_and_each_asks_what_it_needs() {
             "  2) Anthropic's `ant`, signed in with your browser",
             "  3) Another program that prints an access token",
             "  4) The identity your cloud, cluster or CI gives this machine",
-            "Access (1 to 4) [1]: ",
+            "  5) Through a cloud you pay: Amazon, Google or Microsoft",
+            "Access (1 to 5) [1]: ",
             &format!("Where `ant` is [{ant}]: "),
             &format!("run `{ant} auth login`"),
         ],
@@ -1873,7 +2107,7 @@ fn every_way_to_reach_claude_is_offered_and_each_asks_what_it_needs() {
         "y",
     ]);
     for asked_again in [
-        "\"9\" is not one of 1 to 4",
+        "\"9\" is not one of 1 to 5",
         "an Anthropic organization's id is a UUID",
         "a federation rule's id begins `fdrl_`",
         "a token command's PATH is the system's",
@@ -1925,6 +2159,63 @@ fn every_way_to_reach_claude_is_offered_and_each_asks_what_it_needs() {
     assert_eq!(
         doc["credentials"]["pod"]["identity_token_file"].as_str(),
         Some(token.as_str())
+    );
+
+    // A cloud: whose, where in it, the region, who calls and as which profile; the model goes
+    // by Amazon's name for it, and nothing is asked that says no more.
+    a_program(&bin.join("aws"));
+    let text = add(&[
+        "5",
+        "1",
+        "",
+        "us-west-2",
+        "",
+        "",
+        "work",
+        "amazon",
+        "",
+        "",
+        "y",
+    ]);
+    in_order(
+        &text,
+        &[
+            "Whose cloud?",
+            "Cloud (1 to 3): ",
+            "  1) Amazon Bedrock: every model it has",
+            "Where (1 to 3) [1]: ",
+            "lets what is sent",
+            "Its region",
+            "Who calls?",
+            "Who (1 to 3) [1]: ",
+            &format!("Where `aws` is [{}]: ", bin.join("aws").display()),
+            "Which profile",
+            "Deployment name [",
+            "Write these changes?",
+        ],
+    );
+    let doc: toml::Table = person.file("models.toml").parse().unwrap();
+    let amazon = &doc["deployments"]["amazon"];
+    assert_eq!(
+        amazon["provider_model"].as_str(),
+        Some("global.anthropic.claude-sonnet-5-5")
+    );
+    assert_eq!(
+        amazon["endpoint"].as_str(),
+        Some("https://bedrock-runtime.us-west-2.amazonaws.com/model")
+    );
+    let doc: toml::Table = person.file("credentials.toml").parse().unwrap();
+    let words = doc["credentials"]["amazon"]["aws_credentials_command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        words,
+        "configure export-credentials --profile work --format process"
     );
 
     // Enter takes a key, and a provider with an address of its own is offered

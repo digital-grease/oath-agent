@@ -3847,15 +3847,18 @@ pub(crate) fn build_embedder(
             model,
             dimensions,
             credential,
-        } => Arc::new(
-            EndpointEmbedder::new(
-                url,
-                model,
-                *dimensions,
-                credential.clone().map(|binding| (binding, resolver)),
+            local_network,
+        } => {
+            let credential = credential.clone().map(|binding| (binding, resolver));
+            Arc::new(
+                if *local_network {
+                    EndpointEmbedder::on_this_network(url, model, *dimensions, credential)
+                } else {
+                    EndpointEmbedder::new(url, model, *dimensions, credential)
+                }
+                .map_err(unusable)?,
             )
-            .map_err(unusable)?,
-        ),
+        }
         crate::config::EmbeddingConfig::Local { dir } => {
             Arc::new(LocalEmbedder::load(dir).map_err(unusable)?)
         }

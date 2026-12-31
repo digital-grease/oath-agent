@@ -134,7 +134,11 @@ pub(crate) fn openai(error: &Value) -> Option<Coded> {
             ErrorClass::Billing,
             "the account is out of credit or at a limit on its spending",
         ),
-        _ => return None,
+        // What Microsoft calls a failure that comes part way through an answer.
+        _ if kind == "too_many_requests" => (ErrorClass::RateLimit, ""),
+        _ if kind == "forbidden" => (ErrorClass::Authorization, ""),
+        _ if kind == "user_error" => (ErrorClass::InvalidRequest, ""),
+        _ => return amazon(kind),
     })
 }
 
@@ -156,6 +160,9 @@ const SPEND_LIMIT_SAID: [&str; 2] = [
 pub(crate) fn anthropic(status: u16, error: &Value) -> Option<Coded> {
     let kind = error["type"].as_str().unwrap_or_default();
     let message = error["message"].as_str().unwrap_or_default();
+    if let Some(coded) = amazon(kind) {
+        return Some(coded);
+    }
     match error["details"]["error_code"].as_str() {
         Some("enforced_spend_limit_reached") => {
             return Some((
@@ -224,6 +231,55 @@ pub(crate) fn anthropic(status: u16, error: &Value) -> Option<Coded> {
         return Some((class, ""));
     }
     None
+}
+
+/// The class of what Amazon calls a failure, in an error's status or within a stream, and
+/// what a person is told of one whose cause is the account; nothing for a name not known,
+/// nor for one whose words say more than it does.
+pub(crate) fn amazon(name: &str) -> Option<Coded> {
+    let name = name.strip_suffix("Exception").unwrap_or(name);
+    let is = |known: &str| name.eq_ignore_ascii_case(known);
+    let class = if is("throttling") || is("tooManyRequests") {
+        (ErrorClass::RateLimit, "")
+    } else if is("serviceQuotaExceeded") {
+        (
+            ErrorClass::RateLimit,
+            "the account used what its quota at Amazon allows; its owner can ask for more in \
+             Service Quotas",
+        )
+    } else if is("modelNotReady") || is("serviceUnavailable") {
+        (ErrorClass::Overloaded, "")
+    } else if is("modelTimeout") || is("requestTimeout") {
+        (ErrorClass::Timeout, "")
+    } else if [
+        "internalServer",
+        "internalFailure",
+        "modelStreamError",
+        "modelError",
+    ]
+    .into_iter()
+    .any(is)
+    {
+        (ErrorClass::ProviderInternal, "")
+    } else if is("accessDenied") {
+        (
+            ErrorClass::Authorization,
+            "the caller may not run this model: its owner allows it in Amazon's console, under \
+             model access and in the caller's own permissions",
+        )
+    } else if is("resourceNotFound") {
+        (ErrorClass::NotFound, "")
+    } else if is("expiredToken")
+        || is("unrecognizedClient")
+        || is("invalidClientTokenId")
+        || is("incompleteSignature")
+        || is("invalidSignature")
+    {
+        (ErrorClass::Authentication, "")
+    } else {
+        return None;
+    };
+    Some(class)
 }
 
 /// The class of an error of Google's Interactions API by its `code`, and its words

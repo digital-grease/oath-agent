@@ -194,6 +194,32 @@ pub struct DeclaredPricing {
 }
 
 impl DeclaredPricing {
+    /// The same, each price a tenth more: what a cloud asks to keep a call to a region.
+    #[must_use]
+    pub fn a_tenth_more(&self) -> Self {
+        let more = |price: u64| price.saturating_mul(11) / 10;
+        Self {
+            effective_from: self.effective_from,
+            input_micros_per_mtok: more(self.input_micros_per_mtok),
+            output_micros_per_mtok: more(self.output_micros_per_mtok),
+            cached_input_micros_per_mtok: self.cached_input_micros_per_mtok.map(more),
+            cache_write_micros_per_mtok: self.cache_write_micros_per_mtok.map(more),
+            lasting_cache_write_micros_per_mtok: self.lasting_cache_write_micros_per_mtok.map(more),
+            reasoning_micros_per_mtok: self.reasoning_micros_per_mtok.map(more),
+            sound_minute_micros: self.sound_minute_micros,
+            long: self.long.as_ref().map(|long| LongPricing {
+                over_input_tokens: long.over_input_tokens,
+                input_micros_per_mtok: more(long.input_micros_per_mtok),
+                output_micros_per_mtok: more(long.output_micros_per_mtok),
+                cached_input_micros_per_mtok: long.cached_input_micros_per_mtok.map(more),
+                cache_write_micros_per_mtok: long.cache_write_micros_per_mtok.map(more),
+                lasting_cache_write_micros_per_mtok: long
+                    .lasting_cache_write_micros_per_mtok
+                    .map(more),
+            }),
+        }
+    }
+
     /// Its keys and prices as a file gives them, in units per million tokens,
     /// its date apart.
     #[must_use]
@@ -409,6 +435,12 @@ pub struct DeploymentDeclaration {
     pub serving: crate::serving::Serving,
     /// `request`: fields every request to a compatible server carries.
     pub request: serde_json::Map<String, serde_json::Value>,
+    /// `headers`: what every request carries besides, by name.
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// `identify`: whether its provider is told which person a call is for.
+    pub identify: bool,
+    /// `workspace`: which of an account's, where Anthropic is reached through Amazon.
+    pub workspace: Option<String>,
     /// The digest of its entry.
     pub digest: String,
 }
@@ -737,6 +769,9 @@ pub const DEPLOYMENT_KEYS: &[&str] = &[
     "prompt_cache",
     "thinking_shown",
     "request",
+    "headers",
+    "identify",
+    "workspace",
     "speed",
     "inference_geo",
     "verbosity",
@@ -1126,6 +1161,157 @@ fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
     })
 }
 
+/// The headers a deployment's `headers` may not name: those that say who is calling, and those
+/// the host sets.
+const NOT_BESIDE: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "x-goog-user-project",
+    "anthropic-version",
+    "anthropic-beta",
+    "anthropic-workspace-id",
+    "host",
+    "content-type",
+    "content-length",
+    "content-encoding",
+    "accept-encoding",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "expect",
+];
+
+/// The most headers a deployment names, and the longest of them.
+///
+/// **Provisional**: a provider's, a guardrail's and a gateway's own.
+const MOST_HEADERS: (usize, usize) = (16, 2 * 1024);
+
+/// What every request carries besides: whom it is billed to, a guardrail, a gateway's own.
+fn headers(entry: &Entry<'_>) -> Result<std::collections::BTreeMap<String, String>> {
+    let Some(value) = entry.table.get("headers") else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let Some(table) = value.as_table() else {
+        return entry.fail("`headers` is a table of names and their values");
+    };
+    if table.len() > MOST_HEADERS.0 {
+        return entry.fail(format!("`headers` names at most {}", MOST_HEADERS.0));
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for (name, value) in table {
+        let lower = name.to_ascii_lowercase();
+        if NOT_BESIDE.contains(&lower.as_str()) || lower.starts_with("x-amz-") {
+            return entry.fail(format!(
+                "`headers` may not name `{name}`: who calls is the deployment's credential, and \
+                 the rest of a request is oath's"
+            ));
+        }
+        let Some(value) = value.as_str() else {
+            return entry.fail(format!("`headers.{name}` is text"));
+        };
+        if http::HeaderName::from_bytes(lower.as_bytes()).is_err()
+            || http::HeaderValue::from_str(value).is_err()
+            || value.len() > MOST_HEADERS.1
+        {
+            return entry.fail(format!("`headers.{name}` is no header a request can carry"));
+        }
+        // Judged by its name too: a token that looks like nothing is one by what it is called.
+        if oath_core::secret::screen(value).is_err()
+            || oath_core::secret::screen(&format!("{name}: {value}")).is_err()
+        {
+            return entry.fail(format!(
+                "`headers.{name}` holds a credential, which no file of oath's does: a \
+                 deployment's `credential` says who calls"
+            ));
+        }
+        if out.insert(lower, value.to_owned()).is_some() {
+            return entry.fail(format!("`headers` names `{name}` twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a call says which person it is for, where its provider has a place for it.
+fn identify(entry: &Entry<'_>, provider: ProviderKind) -> Result<bool> {
+    let told = entry.flag("identify")?.unwrap_or(false);
+    if told && !matches!(provider, ProviderKind::Anthropic | ProviderKind::Openai) {
+        return entry.fail("`identify` is Anthropic's and OpenAI's: another is told nobody's name");
+    }
+    Ok(told)
+}
+
+/// The workspace a call is made in, which one address of Anthropic's asks and no other takes.
+fn workspace(entry: &Entry<'_>, provider: ProviderKind, endpoint: &str) -> Result<Option<String>> {
+    use crate::places::ClaudeAt;
+    let named = entry.text("workspace", 128)?;
+    let asks = provider == ProviderKind::Anthropic
+        && ClaudeAt::of(endpoint) == ClaudeAt::AmazonByAnthropic;
+    match (asks, &named) {
+        (true, None) => entry.fail(
+            "Claude Platform on AWS is asked in a `workspace`, whose id begins `wrkspc_`: its \
+             page in Amazon's console shows it",
+        ),
+        (false, Some(_)) => entry.fail(
+            "`workspace` is for Claude Platform on AWS: elsewhere a key or a federation is one \
+             workspace's",
+        ),
+        (true, Some(id))
+            if !id.strip_prefix("wrkspc_").is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+            }) =>
+        {
+            entry.fail("a `workspace`'s id begins `wrkspc_`")
+        }
+        _ => Ok(named),
+    }
+}
+
+/// `serving`, judged by where `endpoint` is: a setting the place it runs at does not apply is
+/// refused, and says what does there.
+fn at_its_place(
+    entry: &Entry<'_>,
+    provider: ProviderKind,
+    endpoint: &str,
+    serving: crate::serving::Serving,
+) -> Result<crate::serving::Serving> {
+    use crate::places::{ClaudeAt, Cloud};
+    if provider != ProviderKind::Anthropic {
+        return Ok(serving);
+    }
+    let at = ClaudeAt::of(endpoint);
+    if serving.geo.is_some() && !at.runs_where_told() {
+        return entry.fail(match crate::places::cloud(endpoint) {
+            Some(Cloud::Amazon(_)) => {
+                "`inference_geo` says nothing to Amazon: the model's name says where it runs, \
+                 `us.anthropic...` for the United States, `global.` for anywhere"
+            }
+            Some(Cloud::Azure) => {
+                "`inference_geo` says nothing to Microsoft: a deployment there of the type `US \
+                 Data Zone Standard` keeps its calls in the United States"
+            }
+            _ => {
+                "`inference_geo` says nothing to Google: the endpoint's host and its \
+                 `locations/` say where it runs, `us` for the United States"
+            }
+        });
+    }
+    if serving.speed.is_some_and(|speed| speed != Speed::Standard) && !at.hurries() {
+        return entry.fail(match at {
+            ClaudeAt::Foundry => {
+                "Microsoft's page has `speed` left out: a deployment there of a model whose name \
+                 ends in `-fast` is the faster one, and is named by `provider_model`"
+            }
+            _ => "Amazon serves Claude at one speed",
+        });
+    }
+    Ok(serving)
+}
+
 /// What the host sets of a request itself, which `request` may not.
 const THE_HOSTS: &[&str] = &[
     "model",
@@ -1328,6 +1514,8 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
         }
         (entry.required_text("provider_model", 256)?, endpoint, None)
     };
+    let serving = at_its_place(&entry, provider, &endpoint, serving(&entry, provider)?)?;
+    let workspace = workspace(&entry, provider, &endpoint)?;
     let policy_tags = entry.names::<PolicyTag>("policy_tags")?.unwrap_or_default();
     if policy_tags.iter().any(|t| t.is_location()) {
         return entry.fail(
@@ -1397,8 +1585,11 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
                 }
             }
         },
-        serving: serving(&entry, provider)?,
+        serving,
         request: request(&entry, provider)?,
+        headers: headers(&entry)?,
+        identify: identify(&entry, provider)?,
+        workspace,
         thinking_shown: match entry.text("thinking_shown", 16)?.as_deref() {
             None => ThinkingShown::Auto,
             Some(_) if provider == ProviderKind::OpenaiCompatible => {
@@ -1458,6 +1649,12 @@ fn check_endpoint(
     } else {
         crate::http::Reach::Anywhere
     };
+    let claude = provider == ProviderKind::Anthropic;
+    if matches!(provider, ProviderKind::Anthropic | ProviderKind::Google)
+        && let Err(why) = crate::places::check(endpoint, claude)
+    {
+        return entry.fail(format!("`endpoint` {why}"));
+    }
     match crate::http::check_reach(endpoint, reach) {
         Ok(uri) if uri.host().is_some() => Ok(()),
         Ok(_) => entry.fail("`endpoint` names a host"),
@@ -1678,6 +1875,79 @@ timeout_seconds = 120
             "[deployments.sonnet-direct]",
             &format!("{extra_model}\n[deployments.sonnet-direct]\n{extra_deployment}"),
         )
+    }
+
+    // What goes beside every request is a person's to say, but for who is calling and what the
+    // host sets; and no credential is ever written there.
+    #[test]
+    fn headers_say_nothing_of_who_calls() {
+        let one = |headers: &str| read(&with("", &format!("headers = {headers}\n")));
+        let declared =
+            one("{ OpenAI-Project = \"proj_1\", X-Amzn-Bedrock-Service-Tier = \"flex\" }").unwrap();
+        let sent = &declared.deployments[0].headers;
+        assert_eq!(sent["openai-project"], "proj_1");
+        assert_eq!(sent["x-amzn-bedrock-service-tier"], "flex");
+        for (wrong, why) in [
+            ("{ Authorization = \"Bearer x\" }", "who calls"),
+            ("{ x-amz-date = \"1\" }", "who calls"),
+            (
+                "{ x = \"sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" }",
+                "credential",
+            ),
+            // Looking like nothing, it is one by what it is called.
+            (
+                "{ CF-Access-Client-Secret = \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b\" }",
+                "credential",
+            ),
+            (
+                "{ X-Gateway-Token = \"q7Rz2MxK4bWn8T3pLs9VyA\" }",
+                "credential",
+            ),
+            ("{ \"a b\" = \"1\" }", "no header"),
+            ("{ x = 1 }", "is text"),
+        ] {
+            let refused = one(wrong).unwrap_err().to_string();
+            assert!(refused.contains(why), "{wrong}: {refused}");
+        }
+    }
+
+    // Where a call may run is never quietly dropped: a place that does not apply the setting
+    // refuses it and says what does; and an address is written as its cloud writes it.
+    #[test]
+    fn a_setting_a_place_does_not_apply_is_refused_there() {
+        let at = |endpoint: &str, also: &str| {
+            read(&with("", &format!("endpoint = \"{endpoint}\"\n{also}\n")))
+        };
+        let amazon = "https://bedrock-runtime.us-west-2.amazonaws.com/model";
+        assert!(at(amazon, "").is_ok());
+        let refused = at(amazon, "inference_geo = \"us\"")
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("us.anthropic"), "{refused}");
+        let foundry = "https://mine.services.ai.azure.com/anthropic/v1/messages";
+        for (endpoint, also, why) in [
+            (foundry, "inference_geo = \"us\"", "Data Zone Standard"),
+            (foundry, "speed = \"fast\"", "`-fast`"),
+            (amazon, "speed = \"fast\"", "one speed"),
+        ] {
+            let refused = at(endpoint, also).unwrap_err().to_string();
+            assert!(refused.contains(why), "{refused}");
+        }
+        let google = "https://aiplatform.googleapis.com/v1/projects/p/locations/global/\
+                      publishers/anthropic/models";
+        let refused = at(google, "inference_geo = \"us\"")
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("locations/"), "{refused}");
+        let refused = at(&google.replace("global", "us"), "")
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("locations/global"), "{refused}");
+        let platform = "https://aws-external-anthropic.us-west-2.api.aws/v1/messages";
+        let refused = at(platform, "").unwrap_err().to_string();
+        assert!(refused.contains("wrkspc_"), "{refused}");
+        assert!(at(platform, "workspace = \"wrkspc_01\"").is_ok());
+        assert!(at(amazon, "workspace = \"wrkspc_01\"").is_err());
     }
 
     // What a server of a person's own needs of a request is theirs to give, but for what the

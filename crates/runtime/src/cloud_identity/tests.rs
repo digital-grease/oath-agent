@@ -619,3 +619,308 @@ async fn both_tokens_are_scrubbed_from_the_hosts_log() {
         "{scrubbed}"
     );
 }
+
+/// A provider's exchanges, each answering what a test says, and a clock it moves.
+#[derive(Debug, Default)]
+struct Cloud {
+    /// What each address answers.
+    answers: Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+    asked: Mutex<Vec<(String, String)>>,
+}
+
+impl Cloud {
+    fn answer(&self, url: &str, body: serde_json::Value) {
+        self.answers.lock().unwrap().insert(url.to_owned(), body);
+    }
+
+    fn asked(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpTransport for Cloud {
+    async fn post(
+        &self,
+        url: &str,
+        _: Vec<(HeaderName, HeaderValue)>,
+        body: Vec<u8>,
+        _: Duration,
+        _: Reach,
+    ) -> Result<HttpResponse, TransportError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((url.to_owned(), String::from_utf8(body).unwrap()));
+        let answer = self.answers.lock().unwrap().get(url).cloned();
+        answer.map_or_else(
+            || Err(TransportError::Connect("no route".into())),
+            |body| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.to_string().into_bytes(),
+                    peer: None,
+                })
+            },
+        )
+    }
+}
+
+/// `lab`'s host, its exchanges `cloud`'s.
+fn clouded(lab: &Lab, cloud: &Arc<Cloud>) -> CloudIdentities {
+    CloudIdentities::new(
+        StateDirectory::at(lab.dir.path().join("state")),
+        Arc::clone(&lab.keyring) as Arc<dyn AccountKeyring>,
+        Arc::clone(cloud) as Arc<dyn HttpTransport>,
+        Arc::clone(&lab.clock) as Arc<dyn Clock>,
+        Endpoints::anthropic(),
+    )
+    .telling(Vec::new(), Duration::from_secs(10))
+}
+
+// OpenAI is asked in its own words for the same exchange, and what it gives is kept and shared
+// as Anthropic's is.
+#[tokio::test]
+async fn openais_exchange_is_kept_as_anthropics_is() {
+    let (lab, cloud) = (Lab::giving(1), Arc::new(Cloud::default()));
+    cloud.answer(
+        "https://auth.openai.com/oauth/token",
+        serde_json::json!({ "access_token": "oai-1", "token_type": "Bearer", "expires_in": 3600 }),
+    );
+    let source = CredentialSource::OpenaiFederation {
+        identity_provider: "idp_1".into(),
+        service_account: "sa_1".into(),
+        identity: IdentityTokenSource::File {
+            path: lab.file().display().to_string(),
+        },
+    };
+    for _ in 0..2 {
+        let identity = clouded(&lab, &cloud).of("openai", &source).unwrap();
+        assert_eq!(given(&identity).await, "oai-1");
+    }
+    let asked = cloud.asked();
+    assert_eq!(asked.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&asked[0].1).unwrap();
+    assert_eq!(body["identity_provider_id"], "idp_1");
+    assert_eq!(body["service_account_id"], "sa_1");
+    assert_eq!(body["subject_token"], jwt("one"));
+}
+
+// Who Google's file is, is what it says at each call: signed in to as somebody else, the access
+// held for the first is not sent, and going back uses it again.
+#[tokio::test]
+async fn a_file_of_googles_is_whoever_it_says_now() {
+    const TOKENS: &str = "https://oauth2.googleapis.com/token";
+    let (lab, cloud) = (Lab::giving(1), Arc::new(Cloud::default()));
+    let path = lab.dir.path().join("adc.json");
+    let write = |who: &str| {
+        let file = serde_json::json!({
+            "type": "authorized_user", "client_id": "c", "client_secret": "s",
+            "refresh_token": who, "quota_project_id": format!("{who}-project"),
+        });
+        std::fs::write(&path, file.to_string()).unwrap();
+    };
+    let gives = |access: &str| {
+        cloud.answer(
+            TOKENS,
+            serde_json::json!({ "access_token": access, "expires_in": 3600 }),
+        );
+    };
+    let source = CredentialSource::GoogleCredentials {
+        from: GoogleCredentialsFrom::File {
+            path: path.display().to_string(),
+        },
+        impersonate: None,
+        identity: None,
+    };
+    let identity = clouded(&lab, &cloud).of("google", &source).unwrap();
+    write("ada");
+    gives("ya29.ada");
+    assert_eq!(given(&identity).await, "ya29.ada");
+    assert_eq!(identity.quota_project().as_deref(), Some("ada-project"));
+    write("bob");
+    gives("ya29.bob");
+    assert_eq!(given(&identity).await, "ya29.bob");
+    assert_eq!(identity.quota_project().as_deref(), Some("bob-project"));
+    write("ada");
+    assert_eq!(given(&identity).await, "ya29.ada");
+    assert_eq!(cloud.asked().len(), 2, "each was asked for once");
+    // Refused, it is asked for again.
+    gives("ya29.ada2");
+    identity.refused(&Secret::new("ya29.ada".to_owned())).await;
+    assert_eq!(given(&identity).await, "ya29.ada2");
+    // Standing in for a service account, it is that account's project a call counts to, which
+    // need not let it use its person's.
+    let account = "bot@p.iam.gserviceaccount.com";
+    cloud.answer(
+        &format!(
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{account}:\
+             generateAccessToken"
+        ),
+        serde_json::json!({ "accessToken": "ya29.bot", "expires_in": 3600 }),
+    );
+    let CredentialSource::GoogleCredentials { from, .. } = source else {
+        unreachable!()
+    };
+    let standing_in = CredentialSource::GoogleCredentials {
+        from,
+        impersonate: Some(account.to_owned()),
+        identity: None,
+    };
+    let bot = clouded(&lab, &cloud).of("bot", &standing_in).unwrap();
+    assert_eq!(given(&bot).await, "ya29.bot");
+    assert_eq!(bot.quota_project(), None);
+    // What proves who it is, and the access on the way, are in no line of the host's log.
+    gives("ya29.on-the-way");
+    write("a-refresh-token-of-ada");
+    given(&bot).await;
+    let line = "a-refresh-token-of-ada ya29.on-the-way ya29.bot";
+    let scrubbed = oath_execution::credential::scrub_handed_out(line);
+    for secret in line.split(' ') {
+        assert!(!scrubbed.contains(secret), "{scrubbed}");
+    }
+    std::fs::write(&path, "{}").unwrap();
+    let why = identity.access().await.unwrap_err().to_string();
+    assert!(why.contains("no `type`"), "{why}");
+}
+
+// A cloud's own tool may print its access as JSON that says when it ends, and is then used
+// until near that rather than for moments.
+#[tokio::test]
+async fn access_printed_with_its_end_is_kept_until_near_it() {
+    let lab = Lab::giving(1);
+    let count = lab.dir.path().join("count");
+    let program = lab.dir.path().join("prints");
+    let script = format!(
+        "#!/bin/sh\necho x >> {0}\nn=$(wc -l < {0})\n\
+         echo \"{{\\\"accessToken\\\": \\\"entra-$n\\\", \\\"expires_in\\\": 3600}}\"\n",
+        count.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let source = CredentialSource::AccessCommand(command(&[&program.display().to_string()], &[]));
+    let identity = lab.host().of("foundry", &source).unwrap();
+    assert_eq!(given(&identity).await, "entra-1");
+    lab.wait(3_400);
+    assert_eq!(given(&identity).await, "entra-1");
+    lab.wait(100);
+    assert_eq!(
+        given(&identity).await,
+        "entra-2",
+        "two minutes before its end"
+    );
+}
+
+#[test]
+fn what_a_program_prints_of_access_is_read_in_every_clouds_words() {
+    let read = |text: &str| access_in(&Secret::new(text.to_owned()), 1_000);
+    for (text, ends) in [
+        ("token", None),
+        (r#"{"access_token":"token","expires_in":60}"#, Some(1_060)),
+        (
+            r#"{"access_token":"token","expires_on":"5000"}"#,
+            Some(5_000),
+        ),
+        (
+            r#"{"token":"token","expiry":"1970-01-01T02:00:00Z"}"#,
+            Some(7_200),
+        ),
+        (r#"{"accessToken":"token"}"#, None),
+    ] {
+        let (token, said) = read(text).unwrap();
+        assert_eq!((token.expose_to_send(), said), ("token", ends), "{text}");
+    }
+    for wrong in ["two words", "{", r#"{"id":"x"}"#, "[]"] {
+        assert!(read(wrong).is_err(), "{wrong}");
+    }
+}
+
+// A turn stopped while the program that renews a sign-in runs does not stop the program, which
+// would leave the sign-in spent and what replaces it unsaved: it ends, and what it printed is
+// there for the next call.
+#[tokio::test]
+async fn a_program_that_renews_a_sign_in_runs_to_its_end_though_its_turn_is_stopped() {
+    use oath_inference::aws::SessionSource as _;
+    let lab = Lab::giving(1);
+    let (began, may, saved) = (
+        lab.dir.path().join("began"),
+        lab.dir.path().join("may"),
+        lab.dir.path().join("saved"),
+    );
+    let script = format!(
+        "echo x >> {}; while [ ! -e {} ]; do sleep 0.02; done; echo x > {}; \
+         echo '{{\"Version\": 1, \"AccessKeyId\": \"KEY\", \"SecretAccessKey\": \"hidden\"}}'",
+        began.display(),
+        may.display(),
+        saved.display()
+    );
+    let source = CredentialSource::AwsCommand(command(&["sh", "-c", &script], &[]));
+    let sessions = lab.host().sessions("amazon", &source).unwrap();
+    let there = async |path: &std::path::Path| {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = sessions.session() => panic!("it was not let end"),
+        () = there(&began) => {}
+    }
+    std::fs::write(&may, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), there(&saved))
+        .await
+        .expect("the program ran to its end");
+    assert_eq!(sessions.session().await.unwrap().access_key_id, "KEY");
+    assert_eq!(
+        std::fs::read_to_string(&began).unwrap().lines().count(),
+        1,
+        "it was run once"
+    );
+}
+
+// Amazon's session is had by its person's program, used until near its end, and had again once
+// Amazon says it is good no more; nothing of it is written anywhere.
+#[tokio::test]
+async fn a_session_of_amazons_is_kept_in_memory_until_it_is_refused_or_near_its_end() {
+    use oath_inference::aws::SessionSource as _;
+    let lab = Lab::giving(1);
+    let count = lab.dir.path().join("count");
+    let program = lab.dir.path().join("prints");
+    let script = format!(
+        "#!/bin/sh\necho x >> {0}\nn=$(wc -l < {0})\n\
+         echo \"{{\\\"Version\\\": 1, \\\"AccessKeyId\\\": \\\"KEY$n\\\", \
+         \\\"SecretAccessKey\\\": \\\"hidden\\\", \\\"SessionToken\\\": \\\"session\\\", \
+         \\\"Expiration\\\": \\\"2001-02-03T13:00:00Z\\\"}}\"\n",
+        count.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let source = CredentialSource::AwsCommand(command(&[&program.display().to_string()], &[]));
+    let sessions = lab.host().sessions("amazon", &source).unwrap();
+    let name = async || sessions.session().await.unwrap().access_key_id.clone();
+    assert_eq!(name().await, "KEY1");
+    lab.wait(54 * 60);
+    assert_eq!(name().await, "KEY1");
+    let held = sessions.session().await.unwrap();
+    sessions.refused(&held).await;
+    assert_eq!(name().await, "KEY2");
+    lab.wait(7 * 60);
+    let ended = sessions.session().await.unwrap_err().to_string();
+    assert!(ended.contains("has ended"), "{ended}");
+    assert!(
+        !lab.dir.path().join("state").exists(),
+        "kept in memory alone"
+    );
+    let wrong = CredentialSource::AwsCommand(command(&["echo", "{}"], &[]));
+    let sessions = lab.host().sessions("amazon", &wrong).unwrap();
+    let why = sessions.session().await.unwrap_err().to_string();
+    assert!(why.contains("`Version`"), "{why}");
+}

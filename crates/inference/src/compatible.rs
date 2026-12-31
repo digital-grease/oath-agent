@@ -47,13 +47,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderValue;
 use oath_core::ids::InvocationId;
 use oath_core::inference::{
     FinishReason, ModelConstraints, ReasoningIntensity, ServingNote, Usage,
 };
 use serde_json::{Value, json};
 
+use crate::access::{Access, Call as Sent, KeyIn};
 use crate::contract::{
     Arrived, InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream,
     ProviderAdapter, ReasoningCarried, ReasoningState, StreamEvent, ToolCall,
@@ -101,7 +102,7 @@ pub struct CompatibleDeployment {
 /// credential source can leak material through a log line about it.
 pub struct CompatibleAdapter {
     deployment: CompatibleDeployment,
-    resolver: Arc<dyn CredentialResolver>,
+    access: Access,
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
     bounds: crate::sse::StreamBounds,
@@ -130,9 +131,19 @@ impl CompatibleAdapter {
         resolver: Arc<dyn CredentialResolver>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
+        Self::reached_by(deployment, Access::key(resolver), transport)
+    }
+
+    /// An adapter for `deployment`, `access` saying who calls.
+    #[must_use]
+    pub fn reached_by(
+        deployment: CompatibleDeployment,
+        access: Access,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
         Self {
             deployment,
-            resolver,
+            access,
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
@@ -431,31 +442,22 @@ impl CompatibleAdapter {
         })
     }
 
-    fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let mut headers = vec![(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )];
-        let Some(binding) = &self.deployment.binding else {
-            return Ok(headers);
-        };
-        let secret = binding.resolve(self.resolver.as_ref()).map_err(|e| {
-            ProviderError::new(ErrorClass::Authentication, e.to_string()).not_sent()
-        })?;
-        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
-            .map_err(|_| {
-                ProviderError::new(
-                    ErrorClass::Authentication,
-                    format!(
-                        "credential binding {} holds material that is not a valid header value",
-                        binding.name
-                    ),
-                )
-                .not_sent()
-            })?;
-        bearer.set_sensitive(true);
-        headers.push((http::header::AUTHORIZATION, bearer));
-        Ok(headers)
+    /// `body` as it is sent, but for who is calling.
+    fn call(&self, body: &Value, request: &InferenceRequest) -> Result<Sent<'_>, ProviderError> {
+        Ok(Sent {
+            binding: self.deployment.binding.as_ref(),
+            url: &self.deployment.endpoint,
+            headers: vec![(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body: serde_json::to_vec(body).map_err(|e| {
+                ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+            })?,
+            timeout: self.deployment.timeout,
+            reach: reach(self.deployment.reach, request),
+            key_in: KeyIn::Bearer,
+        })
     }
 
     /// What `request` came to, its files left out where the server takes none, or not one
@@ -560,23 +562,8 @@ impl CompatibleAdapter {
     ) -> Result<InferenceResult, ProviderError> {
         let kept = Kept::of(&rendering, self.keeps(request));
         let Rendering { body, names, .. } = rendering;
-        // Resolved after rendering, so a request this deployment cannot carry
-        // never reads the credential at all.
-        let headers = self.headers()?;
-        let body = serde_json::to_vec(&body).map_err(|e| {
-            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
-        })?;
-        let response = self
-            .transport
-            .post(
-                &self.deployment.endpoint,
-                headers,
-                body,
-                self.deployment.timeout,
-                reach(self.deployment.reach, request),
-            )
-            .await
-            .map_err(transport_error)?;
+        let call = self.call(&body, request)?;
+        let response = self.access.send(self.transport.as_ref(), call).await?;
         reached_through(&response, normalize(request, &response, &names, &kept))
     }
 }
@@ -1542,21 +1529,8 @@ impl CompatibleAdapter {
         } = rendering;
         body["stream"] = Value::Bool(true);
         body["stream_options"] = json!({ "include_usage": true });
-        let headers = self.headers()?;
-        let body = serde_json::to_vec(&body).map_err(|e| {
-            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
-        })?;
-        let mut response = self
-            .transport
-            .post_streaming(
-                &self.deployment.endpoint,
-                headers,
-                body,
-                self.deployment.timeout,
-                reach(self.deployment.reach, &request),
-            )
-            .await
-            .map_err(transport_error)?;
+        let call = self.call(&body, &request)?;
+        let mut response = self.access.stream(self.transport.as_ref(), call).await?;
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("x-request-id").map(str::to_owned);
         if !(200..300).contains(&response.status) {

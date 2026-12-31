@@ -1115,8 +1115,8 @@ impl CredentialBinding {
 
 impl CredentialBinding {
     /// Refuse a cloud identity that is not a deployment's, read from its one
-    /// source: a `CLOUD_IDENTITY` binding has exactly one, an
-    /// `ANTHROPIC_FEDERATION` or an `ACCESS_COMMAND`, and either is the source
+    /// source: a `CLOUD_IDENTITY` binding has exactly one, a federation, a cloud's
+    /// credentials or a command that prints access, and each is the source
     /// of a `CLOUD_IDENTITY` binding alone, so no integration, exporter or
     /// process is handed what a person's own program printed for a model's
     /// provider.
@@ -1130,14 +1130,18 @@ impl CredentialBinding {
         let exchanged = |source: &CredentialSource| {
             matches!(
                 source,
-                CredentialSource::AnthropicFederation { .. } | CredentialSource::AccessCommand(_)
+                CredentialSource::AnthropicFederation { .. }
+                    | CredentialSource::AccessCommand(_)
+                    | CredentialSource::OpenaiFederation { .. }
+                    | CredentialSource::GoogleCredentials { .. }
+                    | CredentialSource::AwsCommand(_)
             )
         };
         if self.credential_type != CredentialType::CloudIdentity {
             if self.storage_ref.iter().any(exchanged) {
                 return malformed(
-                    "a federation and an access command are the source of a CLOUD_IDENTITY \
-                     binding alone",
+                    "a federation, a cloud's credentials and a command that prints access are \
+                     the source of a CLOUD_IDENTITY binding alone",
                 );
             }
             return Ok(());
@@ -1153,7 +1157,8 @@ impl CredentialBinding {
         };
         if !exchanged(source) {
             return malformed(
-                "a CLOUD_IDENTITY binding is read from a federation or an access command alone",
+                "a CLOUD_IDENTITY binding is read from a federation, a cloud's credentials or a \
+                 command that prints access alone",
             );
         }
         source.validate()
@@ -1257,6 +1262,50 @@ pub enum CredentialSource {
     /// sign-in of its own keeps fresh, for a
     /// [`CredentialType::CloudIdentity`] binding alone and its one source.
     AccessCommand(TokenCommand),
+    /// OpenAI's workload identity federation, as
+    /// [`CredentialSource::AnthropicFederation`] is Anthropic's.
+    OpenaiFederation {
+        /// The identity provider set up at OpenAI for whoever issues the token.
+        identity_provider: String,
+        /// The service account the access is for.
+        service_account: String,
+        /// Where the identity token comes from.
+        identity: IdentityTokenSource,
+    },
+    /// Google's own credentials, as its clients read them, for a
+    /// [`CredentialType::CloudIdentity`] binding alone and its one source: what the file holds
+    /// is read at each use and is never recorded here.
+    GoogleCredentials {
+        /// Where they are.
+        from: GoogleCredentialsFrom,
+        /// The service account they stand in for, by its address, where they do.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        impersonate: Option<String>,
+        /// The program that prints the identity token a federation file is for, where the
+        /// file names one: a file's own words are never run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<TokenCommand>,
+    },
+    /// A program of the person's that prints a session of Amazon's, in the form its own tools
+    /// read (`credential_process`), for a [`CredentialType::CloudIdentity`] binding alone and
+    /// its one source. Each request is signed with it, and it is sent nowhere.
+    AwsCommand(TokenCommand),
+}
+
+/// Where Google's credentials are. Closed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum GoogleCredentialsFrom {
+    /// The file `gcloud auth application-default login` writes.
+    Default,
+    /// The file at an absolute path.
+    File {
+        /// The path.
+        path: String,
+    },
+    /// This machine's own, in Google's cloud, asked for at its one address.
+    Machine,
 }
 
 /// Where an identity token to exchange comes from. Closed.
@@ -1420,6 +1469,28 @@ pub const MAX_OAUTH_SCOPES: usize = 32;
 pub const MAX_OAUTH_FIELD_BYTES: usize = 512;
 
 impl CredentialSource {
+    /// The program of the person's it is read from, where it is one's.
+    #[must_use]
+    pub const fn command(&self) -> Option<&TokenCommand> {
+        match self {
+            Self::AccessCommand(command)
+            | Self::AwsCommand(command)
+            | Self::AnthropicFederation {
+                identity: IdentityTokenSource::Command(command),
+                ..
+            }
+            | Self::OpenaiFederation {
+                identity: IdentityTokenSource::Command(command),
+                ..
+            }
+            | Self::GoogleCredentials {
+                identity: Some(command),
+                ..
+            } => Some(command),
+            _ => None,
+        }
+    }
+
     /// Refuse an OAuth session's source that could not name a sign-in: an
     /// issuer that is not an `https` or `http` URL with a host and no
     /// fragment, a client identity outside RFC 6749's visible characters, a
@@ -1445,7 +1516,13 @@ impl CredentialSource {
                 scopes,
             } => (integration, issuer, client_id, redirect_port, scopes),
             Self::AnthropicFederation { .. } => return self.validate_federation(),
-            Self::AccessCommand(command) => return command.validate(),
+            Self::AccessCommand(command) | Self::AwsCommand(command) => return command.validate(),
+            Self::OpenaiFederation { .. } => return self.validate_openai(),
+            Self::GoogleCredentials {
+                from,
+                impersonate,
+                identity,
+            } => return validate_google(from, impersonate.as_deref(), identity.as_ref()),
             Self::Keyring { .. }
             | Self::Environment { .. }
             | Self::Account { .. }
@@ -1555,21 +1632,106 @@ impl CredentialSource {
                 "a workspace's id begins `wrkspc_`, the default workspace's too",
             );
         }
-        match identity {
-            IdentityTokenSource::Command(command) => command.validate(),
-            IdentityTokenSource::File { path } => {
-                if !path.starts_with('/')
-                    || path.len() > MAX_TOKEN_COMMAND_ARGUMENT_BYTES
-                    || path.chars().any(char::is_control)
-                {
-                    return malformed(
-                        "credential_binding.storage_ref.identity.path",
-                        "an identity token's file is named by its absolute path",
-                    );
-                }
-                Ok(())
-            }
+        identity.validate()
+    }
+
+    /// Refuse a federation of OpenAI's whose identifiers could be none, or whose identity
+    /// token could come from nowhere.
+    fn validate_openai(&self) -> Result<(), crate::error::DomainError> {
+        let Self::OpenaiFederation {
+            identity_provider,
+            service_account,
+            identity,
+        } = self
+        else {
+            return Ok(());
+        };
+        let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+        if !is_tagged_id(identity_provider, "") {
+            return malformed(
+                "credential_binding.storage_ref.identity_provider",
+                "an identity provider's id, as OpenAI's settings show it",
+            );
         }
+        if !is_tagged_id(service_account, "") {
+            return malformed(
+                "credential_binding.storage_ref.service_account",
+                "a service account's id, as OpenAI's settings show it",
+            );
+        }
+        identity.validate()
+    }
+}
+
+impl IdentityTokenSource {
+    /// Refuse a source an identity token could not come from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::DomainError::Malformed`] naming the rule.
+    pub fn validate(&self) -> Result<(), crate::error::DomainError> {
+        match self {
+            Self::Command(command) => command.validate(),
+            Self::File { path } if !is_absolute(path) => {
+                Err(crate::error::DomainError::Malformed {
+                    field: "credential_binding.storage_ref.identity.path",
+                    reason: "an identity token's file is named by its absolute path",
+                })
+            }
+            Self::File { .. } => Ok(()),
+        }
+    }
+}
+
+/// Whether `path` is an absolute one a binding may name.
+fn is_absolute(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= MAX_TOKEN_COMMAND_ARGUMENT_BYTES
+        && !path.chars().any(char::is_control)
+}
+
+/// Whether `text` is a service account's address at Google.
+#[must_use]
+pub fn is_google_service_account(text: &str) -> bool {
+    let word = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    };
+    text.len() <= 256
+        && text.split_once('@').is_some_and(|(name, host)| {
+            word(name) && word(host) && host.ends_with(".gserviceaccount.com")
+        })
+}
+
+fn validate_google(
+    from: &GoogleCredentialsFrom,
+    impersonate: Option<&str>,
+    identity: Option<&TokenCommand>,
+) -> Result<(), crate::error::DomainError> {
+    let malformed = |field, reason| Err(crate::error::DomainError::Malformed { field, reason });
+    if let GoogleCredentialsFrom::File { path } = from
+        && !is_absolute(path)
+    {
+        return malformed(
+            "credential_binding.storage_ref.from.path",
+            "Google's credentials are `default`, `machine` or a file's absolute path",
+        );
+    }
+    if impersonate.is_some_and(|account| !is_google_service_account(account)) {
+        return malformed(
+            "credential_binding.storage_ref.impersonate",
+            "a service account's address, `name@project.iam.gserviceaccount.com`",
+        );
+    }
+    match identity {
+        Some(_) if *from == GoogleCredentialsFrom::Machine => malformed(
+            "credential_binding.storage_ref.identity",
+            "this machine's own credentials need no identity token",
+        ),
+        Some(command) => command.validate(),
+        None => Ok(()),
     }
 }
 
@@ -2339,6 +2501,8 @@ pub enum ServedSetting {
     Verbosity,
     /// `reasoning_mode`.
     ReasoningMode,
+    /// `identify`.
+    Identify,
 }
 
 impl ServedSetting {
@@ -2348,6 +2512,7 @@ impl ServedSetting {
         match self {
             Self::Verbosity => "verbosity",
             Self::ReasoningMode => "reasoning_mode",
+            Self::Identify => "identify",
         }
     }
 }

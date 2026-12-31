@@ -359,7 +359,7 @@ impl Status {
     }
 
     /// The session's tokens so far, and with `cost` its cost, "not priced"
-    /// or "plan"; `None` before any call contributed.
+    /// or "ChatGPT plan"; `None` before any call contributed.
     #[must_use]
     pub fn usage_words(&self, cost: bool) -> Option<String> {
         let tally = &self.tally;
@@ -374,7 +374,7 @@ impl Status {
             said.push_str(&match priced {
                 Priced::Priced => crate::render::cost(tally.cost_micros),
                 Priced::Unpriced => "not priced".to_owned(),
-                Priced::Plan => "plan".to_owned(),
+                Priced::Plan => "ChatGPT plan".to_owned(),
             });
         }
         Some(said)

@@ -436,6 +436,24 @@ pub const GROUPS: &[Group] = &[
                 example: "pro",
             },
             Offered {
+                key: "deployment.headers",
+                about: "headers every request carries, as your provider or gateway takes them: \
+                        `{ OpenAI-Organization = \"org_...\", OpenAI-Project = \"proj_...\" }` \
+                        says who pays, for a key good for several; never a credential",
+                takes: Takes::Table,
+                unset: "none",
+                example: "{ OpenAI-Project = \"proj_1\" }",
+            },
+            Offered {
+                key: "deployment.identify",
+                about: "whether each call says which person it is for, by a name this machine \
+                        made up: for a key several people share, so what one does is not \
+                        answered by stopping all",
+                takes: Takes::YesNo,
+                unset: "no",
+                example: "yes",
+            },
+            Offered {
                 key: "deployment.request",
                 about: "fields every request to a server of yours carries, as it takes them: \
                         `{ temperature = 0.6, chat_template_kwargs = { enable_thinking = true } }`",
@@ -1310,6 +1328,7 @@ pub const ASKED: &[(&str, &[&str])] = &[
             "provider_model",
             "endpoint",
             "credential",
+            "workspace",
         ],
     ),
     (
@@ -1326,6 +1345,10 @@ pub const ASKED: &[(&str, &[&str])] = &[
             "identity_token_file",
             "identity_token_command",
             "access_token_command",
+            "identity_provider",
+            "google_credentials",
+            "impersonate",
+            "aws_credentials_command",
             "environment_kept",
         ],
     ),

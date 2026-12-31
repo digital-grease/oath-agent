@@ -340,7 +340,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
         invocation("STOP", None, used(100, 10, Some(0), "PLAN")),
         Some(11),
     );
-    assert!(status_line(&state).ends_with("idle · 100 in 10 out · plan"));
+    assert!(status_line(&state).ends_with("idle · 100 in 10 out · ChatGPT plan"));
     // Replayed, at or before the snapshot's position: not counted twice.
     said_at(
         &mut state,
@@ -348,7 +348,7 @@ fn the_sessions_usage_is_not_priced_never_zero_and_a_plans_is_plan() {
         invocation("STOP", None, used(5_000, 10, None, "UNPRICED")),
         Some(9),
     );
-    assert!(status_line(&state).ends_with("idle · 100 in 10 out · plan"));
+    assert!(status_line(&state).ends_with("idle · 100 in 10 out · ChatGPT plan"));
     // A priced call beside the plan's: priced, its cost; then one with no
     // price leaves the whole with none, never a partial sum.
     said_at(

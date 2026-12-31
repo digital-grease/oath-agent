@@ -424,6 +424,8 @@ pub enum EmbeddingConfig {
         dimensions: u32,
         /// Its key, if it needs one, resolved by the host at each call.
         credential: Option<oath_inference::credential::CredentialBinding>,
+        /// Whether it is on this host's network, and is reached there alone.
+        local_network: bool,
     },
     /// The pinned local model, installed in `dir` by
     /// `oath memory install-embedder`.

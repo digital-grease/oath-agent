@@ -148,6 +148,9 @@ pub fn deployments_that_serve_less(
                 oath_core::inference::ServedSetting::ReasoningMode => {
                     "refused `reasoning_mode`, so its calls go without it"
                 }
+                oath_core::inference::ServedSetting::Identify => {
+                    "refused `identify`, so its calls say nobody"
+                }
             },
             ServingNote::RanElsewhere => "ran a call elsewhere than `inference_geo` says",
             // What a call costs or how soon it comes, not what a deployment does without.

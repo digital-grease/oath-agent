@@ -287,17 +287,41 @@ pub fn of(provider: ProviderKind) -> Vec<&'static KnownModel> {
         .collect()
 }
 
-/// The shipped entry for `provider`'s `model`, if there is one.
+/// The shipped entry for `provider`'s `model`, if there is one: by its maker's own name,
+/// whatever a cloud that serves it calls it.
 #[must_use]
 pub fn find(provider: ProviderKind, model: &str) -> Option<&'static KnownModel> {
+    let own = crate::places::own_name(provider, model);
     catalog()
         .iter()
-        .find(|m| m.provider == provider && m.model == model)
+        .find(|m| m.provider == provider && m.model == own)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A model is known whichever cloud serves it, by each cloud's name for it.
+    #[test]
+    fn a_model_is_known_by_every_clouds_name_for_it() {
+        let own = &of(ProviderKind::Anthropic)[0].model;
+        for named in [
+            own.clone(),
+            format!("anthropic.{own}"),
+            format!("global.anthropic.{own}"),
+            format!("us.anthropic.{own}-v1:0"),
+        ] {
+            assert_eq!(
+                find(ProviderKind::Anthropic, &named).unwrap().model,
+                *own,
+                "{named}"
+            );
+        }
+        let own = &of(ProviderKind::Openai)[0].model;
+        let named = format!("global.openai.{own}");
+        assert_eq!(find(ProviderKind::Openai, &named).unwrap().model, *own);
+        assert!(find(ProviderKind::Anthropic, "my-deployment").is_none());
+    }
 
     // [Q2]: the shipped catalog reads, every provider's entries alike, and
     // holds no credential.

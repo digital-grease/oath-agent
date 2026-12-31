@@ -107,8 +107,10 @@ again, and nothing in oath changes.
   backup.
 - It is renewed about two minutes before it runs out, without holding you up.
   If that fails, the access you have is used to its end.
-- It is sent to Anthropic's own endpoint and nowhere else, so such a
-  deployment names no other `endpoint`.
+- What federation gives is sent to Anthropic's own endpoint and nowhere else, so
+  such a deployment names no other `endpoint`. What a program prints goes to the
+  `endpoint` you wrote for its deployment, a cloud's or a gateway's among them
+  ([Models through a cloud](clouds.md)).
 - A program you name is run by oath itself, as you, outside the sandbox, so
   it is taken only from your `credentials.toml` or the system's, never a
   project's. It is run as written, with no shell, and ended after 30 seconds.
@@ -132,4 +134,4 @@ program is not there. `oath model probe <deployment>` tries the whole.
 | it is the one already exchanged | most identity tokens work once. Make the rule's token lifetime longer than the time between two tokens in the file, or use a command that asks for a new one each time |
 | the program is not in `/usr/local/bin:/usr/bin:/bin` | give its full path: oath does not use your shell's `PATH` |
 | a variable is not set where the host runs | the background daemon has only the variables you named, as they were where it was started: run `oath daemon restart` in a shell that has them. The user service is started by no shell, so there let the program read a file |
-| printed JSON | ask the program for the token alone, as text |
+| printed JSON with no `access_token` | ask the program for the token alone, as text, or for JSON that names it `access_token` |

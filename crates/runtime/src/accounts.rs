@@ -408,8 +408,9 @@ pub enum SignInFailure {
 }
 
 /// Sign `request.account` in: listen on `127.0.0.1`, hand the
-/// authorization URL to `open` (which shows or opens it), wait for the
-/// browser to come back, and keep the account once every check holds. `host_id`
+/// authorization URL to `open` (which shows it, and opens it or, where it is
+/// given one, the page of this listener's that sends the person's own browser on
+/// as who they were), wait for the browser to come back, and keep the account once every check holds. `host_id`
 /// is this host's identity.
 ///
 /// # Errors
@@ -422,9 +423,16 @@ pub async fn sign_in(
     clock: &dyn Clock,
     host_id: &str,
     request: &SignInRequest,
-    open: &(dyn Fn(&Secret) + Send + Sync),
+    open: &(dyn Fn(&Secret, Option<&str>) + Send + Sync),
 ) -> Result<SignedIn, SignInFailure> {
     let previous = store.read(&request.account)?;
+    // Who signed in before: OpenAI then asks no returning person which of their accounts
+    // they mean. One signed out, or whose tokens cannot be read, is asked.
+    let before = previous
+        .as_ref()
+        .filter(|record| record.tokens.is_some())
+        .and_then(|record| store.tokens(record).ok())
+        .and_then(|tokens| tokens.id_token);
     let listener = sign_in::listen(Some(chatgpt::PREFERRED_PORT))
         .await
         .map_err(SignInFailure::Listener)?;
@@ -448,13 +456,25 @@ pub async fn sign_in(
     let mut retried = false;
     let (attempt, client_id, tokens) = loop {
         let attempt = Attempt::new(client, port)?;
-        open(&attempt.authorization_url(issuer, host_id));
+        let shown = attempt.authorization_url(issuer, host_id);
+        let start = before
+            .as_ref()
+            .map(|id_token| {
+                sign_in::Start::new(
+                    attempt.authorization_url(issuer, host_id),
+                    attempt.hinted_url(issuer, host_id, id_token),
+                )
+            })
+            .transpose()
+            .map_err(SignInFailure::Listener)?;
+        let page = start.as_ref().map(|start| start.address(port));
+        open(&shown, page.as_deref());
         // A request to the callback's path without this attempt's state is
         // answered as not this sign-in's, and the wait goes on; a decline with
         // it ends the sign-in.
         let callback = tokio::time::timeout(
             SIGN_IN_WAIT,
-            sign_in::wait_for_callback(&listener, Callback::read, |callback| {
+            sign_in::wait_from(&listener, start.as_ref(), Callback::read, |callback| {
                 attempt.is_for(callback)
             }),
         )

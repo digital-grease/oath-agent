@@ -103,7 +103,10 @@
 //! A `CLOUD_IDENTITY` is for a deployment alone, and is read from no key: either Anthropic's
 //! workload identity federation, its `organization`, its `rule`, its `service_account` and
 //! `workspace` where named, and one of `identity_token_file` and `identity_token_command`;
-//! or an `access_token_command` and none of those. A command is an argument list the host
+//! or an `access_token_command` and none of those; or OpenAI's federation, its
+//! `identity_provider` and `service_account`; or `google_credentials`, `default`, `machine` or
+//! a file's path, perhaps to `impersonate` a service account; or an
+//! `aws_credentials_command`, whose session signs each request. A command is an argument list the host
 //! runs itself, never a shell's line, with the host's fixed environment and the variables
 //! `environment_kept` names; an argument that is a credential refuses the binding. That a
 //! command may be named at all rests on this file being the system's or the person's: a
@@ -130,8 +133,8 @@ use std::collections::BTreeMap;
 
 use oath_core::egress::NetworkDestination;
 use oath_core::inference::{
-    CredentialInjection, CredentialSource, CredentialType, IdentityTokenSource,
-    MAX_BINDING_DESTINATIONS, TokenCommand, deployment_binding_target,
+    CredentialInjection, CredentialSource, CredentialType, GoogleCredentialsFrom,
+    IdentityTokenSource, MAX_BINDING_DESTINATIONS, TokenCommand, deployment_binding_target,
 };
 
 use oath_core::config_error::{ConfigError, ConfigErrorKind, ConfigFault, ConfigLayer, KeyPath};
@@ -282,6 +285,10 @@ pub const BINDING_KEYS: &[(&str, &str)] = &[
     ("identity_token_file", "text"),
     ("identity_token_command", "a list"),
     ("access_token_command", "a list"),
+    ("identity_provider", "text"),
+    ("google_credentials", "text"),
+    ("impersonate", "text"),
+    ("aws_credentials_command", "a list"),
     ("environment_kept", "a list"),
 ];
 
@@ -294,6 +301,10 @@ const CLOUD_IDENTITY_KEYS: &[&str] = &[
     "identity_token_file",
     "identity_token_command",
     "access_token_command",
+    "identity_provider",
+    "google_credentials",
+    "impersonate",
+    "aws_credentials_command",
     "environment_kept",
 ];
 
@@ -688,48 +699,108 @@ fn cloud_identity_binding(
         environment_kept: kept.clone().unwrap_or_default(),
     };
     let access = list("access_token_command")?;
+    let signs = list("aws_credentials_command")?;
     let printed = list("identity_token_command")?;
     let file = text("identity_token_file")?;
-    if kept.is_some() && access.is_none() && printed.is_none() {
+    if kept.is_some() && access.is_none() && signs.is_none() && printed.is_none() {
         return Err(refuse(
-            "`environment_kept` is for a command, `identity_token_command` or \
-             `access_token_command`",
+            "`environment_kept` is for a command, `identity_token_command`, \
+             `access_token_command` or `aws_credentials_command`",
         ));
     }
-    let source = if let Some(access) = access {
-        if let Some(key) = CLOUD_IDENTITY_KEYS.iter().find(|key| {
-            !matches!(**key, "access_token_command" | "environment_kept")
-                && entry.contains_key(**key)
-        }) {
-            return Err(refuse(format!(
-                "an `access_token_command` prints the access itself, so nothing is exchanged \
-                 and the binding names no `{key}`"
-            )));
+    // Each way in has its own keys, and one binding has one way in.
+    let ways: Vec<&str> = [
+        "access_token_command",
+        "aws_credentials_command",
+        "google_credentials",
+        "identity_provider",
+        "rule",
+    ]
+    .into_iter()
+    .filter(|key| entry.contains_key(*key))
+    .collect();
+    let alone = |way: &str, takes: &[&str]| -> Result<(), Refusal> {
+        match CLOUD_IDENTITY_KEYS
+            .iter()
+            .find(|key| **key != way && !takes.contains(key) && entry.contains_key(**key))
+        {
+            Some(key) => Err(refuse(format!(
+                "a binding by `{way}` takes no `{key}`: it says who calls all by itself"
+            ))),
+            None => Ok(()),
         }
-        CredentialSource::AccessCommand(command(access))
-    } else {
-        let (Some(organization), Some(rule)) = (text("organization")?, text("rule")?) else {
-            return Err(refuse(
-                "a `CLOUD_IDENTITY` binding names an `organization` and a `rule`, or an \
-                 `access_token_command`",
-            ));
-        };
-        let identity = match (file, printed) {
-            (Some(path), None) => IdentityTokenSource::File { path },
-            (None, Some(printed)) => IdentityTokenSource::Command(command(printed)),
-            _ => {
-                return Err(refuse(
-                    "a federated binding names where its identity token comes from: an \
-                     `identity_token_file` or an `identity_token_command`, exactly one",
-                ));
+    };
+    let identity = |file: Option<String>, printed: Option<Vec<String>>| match (file, printed) {
+        (Some(path), None) => Ok(IdentityTokenSource::File { path }),
+        (None, Some(printed)) => Ok(IdentityTokenSource::Command(command(printed))),
+        _ => Err(refuse(
+            "a federated binding names where its identity token comes from: an \
+             `identity_token_file` or an `identity_token_command`, exactly one",
+        )),
+    };
+    let source = match ways.first().copied() {
+        Some(way @ "access_token_command") => {
+            alone(way, &["environment_kept"])?;
+            CredentialSource::AccessCommand(command(access.unwrap_or_default()))
+        }
+        Some(way @ "aws_credentials_command") => {
+            alone(way, &["environment_kept"])?;
+            CredentialSource::AwsCommand(command(signs.unwrap_or_default()))
+        }
+        Some(way @ "google_credentials") => {
+            alone(
+                way,
+                &["impersonate", "identity_token_command", "environment_kept"],
+            )?;
+            CredentialSource::GoogleCredentials {
+                from: match text("google_credentials")?.unwrap_or_default().as_str() {
+                    "default" => GoogleCredentialsFrom::Default,
+                    "machine" => GoogleCredentialsFrom::Machine,
+                    path => GoogleCredentialsFrom::File {
+                        path: path.to_owned(),
+                    },
+                },
+                impersonate: text("impersonate")?,
+                identity: printed.map(command),
             }
-        };
-        CredentialSource::AnthropicFederation {
-            organization,
-            rule,
-            service_account: text("service_account")?,
-            workspace: text("workspace")?,
-            identity,
+        }
+        Some(way @ "identity_provider") => {
+            alone(
+                way,
+                &[
+                    "service_account",
+                    "identity_token_file",
+                    "identity_token_command",
+                    "environment_kept",
+                ],
+            )?;
+            CredentialSource::OpenaiFederation {
+                identity_provider: text("identity_provider")?.unwrap_or_default(),
+                service_account: text("service_account")?.ok_or_else(|| {
+                    refuse("OpenAI's federation is for a `service_account`, by its id")
+                })?,
+                identity: identity(file, printed)?,
+            }
+        }
+        _ => {
+            let (Some(organization), Some(rule)) = (text("organization")?, text("rule")?) else {
+                return Err(refuse(
+                    "a `CLOUD_IDENTITY` binding says how it is given access: an \
+                     `access_token_command`; an `organization` and a `rule`, Anthropic's; an \
+                     `identity_provider`, OpenAI's; `google_credentials`; or an \
+                     `aws_credentials_command`",
+                ));
+            };
+            if let Some(key) = entry.contains_key("impersonate").then_some("impersonate") {
+                return Err(refuse(format!("`{key}` is for `google_credentials`")));
+            }
+            CredentialSource::AnthropicFederation {
+                organization,
+                rule,
+                service_account: text("service_account")?,
+                workspace: text("workspace")?,
+                identity: identity(file, printed)?,
+            }
         }
     };
     source.validate().map_err(|e| refuse(e.to_string()))?;
@@ -1377,5 +1448,87 @@ mod tests {
         let merged = merge(read(FILE).unwrap(), read(FILE).unwrap());
         assert!(merged.bindings.is_empty());
         assert_eq!(merged.refused.len(), 2);
+    }
+
+    // Each further way in reads its own keys and none of another's, and one binding has one.
+    #[test]
+    fn each_way_in_has_its_own_keys_and_a_binding_one_way() {
+        let read_one = |body: &str| {
+            read_file(
+                std::path::Path::new("/home/someone/.config/oath/credentials.toml"),
+                ConfigLayer::Person,
+                &format!(
+                    "schema_version = 1\n[credentials.x]\ndeployment = \"x\"\n\
+                     type = \"CLOUD_IDENTITY\"\n{body}\n"
+                ),
+            )
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|read| match read.bindings.as_slice() {
+                [one] => Ok(one.storage_ref[0].clone()),
+                _ => Err(format!("{:?}", read.refused)),
+            })
+        };
+        assert!(matches!(
+            read_one(
+                "identity_provider = \"idp_1\"\nservice_account = \"sa_1\"\n\
+                 identity_token_file = \"/var/run/token\""
+            ),
+            Ok(CredentialSource::OpenaiFederation { .. })
+        ));
+        for (from, read) in [
+            ("default", GoogleCredentialsFrom::Default),
+            ("machine", GoogleCredentialsFrom::Machine),
+            (
+                "/etc/key.json",
+                GoogleCredentialsFrom::File {
+                    path: "/etc/key.json".into(),
+                },
+            ),
+        ] {
+            let source = read_one(&format!("google_credentials = \"{from}\"")).unwrap();
+            assert_eq!(
+                source,
+                CredentialSource::GoogleCredentials {
+                    from: read,
+                    impersonate: None,
+                    identity: None,
+                }
+            );
+        }
+        let source = read_one(
+            "aws_credentials_command = [\"aws\", \"configure\"]\n\
+             environment_kept = [\"AWS_PROFILE\"]",
+        )
+        .unwrap();
+        assert_eq!(
+            source.command().unwrap().environment_kept,
+            ["AWS_PROFILE".to_owned()]
+        );
+        for (wrong, why) in [
+            ("google_credentials = \"key.json\"", "absolute path"),
+            (
+                "google_credentials = \"default\"\nimpersonate = \"me@example.com\"",
+                "service account's address",
+            ),
+            (
+                "google_credentials = \"default\"\naws_credentials_command = [\"aws\"]",
+                "takes no",
+            ),
+            (
+                "aws_credentials_command = [\"aws\"]\naccess_token_command = [\"ant\"]",
+                "takes no",
+            ),
+            (
+                "identity_provider = \"idp_1\"\nidentity_token_file = \"/t\"",
+                "service_account",
+            ),
+            (
+                "impersonate = \"bot@p.iam.gserviceaccount.com\"",
+                "says how it is given",
+            ),
+        ] {
+            let refused = read_one(wrong).unwrap_err();
+            assert!(refused.contains(why), "{wrong}: {refused}");
+        }
     }
 }

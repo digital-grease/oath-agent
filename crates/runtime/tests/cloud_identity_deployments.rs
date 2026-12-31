@@ -506,20 +506,100 @@ async fn a_program_that_prints_access_serves_a_deployment() {
     assert_eq!(lab.exchanges(), 0);
 }
 
-// A cloud identity serves an `anthropic` deployment at Anthropic's own endpoint
-// alone: one of another provider, or at a proxy, refuses the host, naming why,
-// before anything is recorded of it or sent.
+// What an exchange or a cloud gives goes to whose it is and nowhere else: a deployment of
+// another provider, at a proxy, or at an address that only ends as a cloud's does refuses the
+// host, naming why, before anything is recorded of it or sent.
 #[tokio::test]
-async fn a_cloud_identity_anywhere_but_anthropic_refuses_the_host() {
+async fn access_that_was_given_for_one_place_is_sent_to_no_other() {
     let lab = Lab::new().await;
-    let elsewhere = Lab::deployment("sonnet", "http://127.0.0.1:1/v1/messages");
-    let openai = Lab::deployment("sonnet", &lab.messages()).replace("\"anthropic\"", "\"openai\"");
-    for (deployment, why) in [(elsewhere, "alone, never"), (openai, "`anthropic`")] {
-        lab.files(&deployment, &lab.federated("sonnet"));
+    let binding = |rest: &str| {
+        format!(
+            "[credentials.sonnet]\ndeployment = \"sonnet\"\ntype = \"CLOUD_IDENTITY\"\n{rest}\n"
+        )
+    };
+    let anthropic = lab.federated("sonnet");
+    let openai = binding(
+        "identity_provider = \"idp_1\"\nservice_account = \"sa_1\"\n\
+         identity_token_file = \"/var/run/token\"",
+    );
+    let google = binding("google_credentials = \"machine\"");
+    let amazon = binding("aws_credentials_command = [\"aws\", \"configure\"]");
+    let proxy = "http://127.0.0.1:1/v1/messages";
+    let of_openai =
+        |endpoint: &str| Lab::deployment("sonnet", endpoint).replace("\"anthropic\"", "\"openai\"");
+    for (deployment, credentials, why) in [
+        (Lab::deployment("sonnet", proxy), &anthropic, "alone, never"),
+        (
+            of_openai(&lab.messages()),
+            &anthropic,
+            "federation with anthropic",
+        ),
+        (
+            of_openai("https://gateway.example/v1/responses"),
+            &openai,
+            "alone, never",
+        ),
+        (
+            Lab::deployment("sonnet", proxy),
+            &openai,
+            "federation with openai",
+        ),
+        (
+            Lab::deployment(
+                "sonnet",
+                "https://aiplatform.googleapis.com.evil.example/v1/messages",
+            ),
+            &google,
+            "Google's own addresses",
+        ),
+        (
+            Lab::deployment(
+                "sonnet",
+                "https://1.execute-api.us-east-1.amazonaws.com/v1/messages",
+            ),
+            &amazon,
+            "Amazon's own addresses",
+        ),
+    ] {
+        lab.files(&deployment, credentials);
         let error = lab.try_runtime().err().unwrap().to_string();
         assert!(error.contains(why), "{error}");
     }
+    // Nor over a network where whoever shares it would read it.
+    let printed = binding("access_token_command = [\"echo\", \"token\"]");
+    let server = |endpoint: &str| {
+        Lab::deployment("sonnet", endpoint).replace("\"anthropic\"", "\"openai_compatible\"")
+            + "local_network = true\n"
+    };
+    lab.files(
+        &server("http://192.168.1.20:8000/v1/chat/completions"),
+        &printed,
+    );
+    let error = lab.try_runtime().err().unwrap().to_string();
+    assert!(error.contains("plain HTTP"), "{error}");
+    lab.files(
+        &server("http://127.0.0.1:8000/v1/chat/completions"),
+        &printed,
+    );
+    assert!(lab.try_runtime().is_ok());
     assert!(lab.served.lock().unwrap().asked.is_empty());
+    // At a cloud's own address each serves, as a program's own access does where its person
+    // wrote.
+    let bedrock = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages";
+    let vertex = "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/\
+                  anthropic/models";
+    for (endpoint, credentials) in [
+        (bedrock, &amazon),
+        (vertex, &google),
+        (
+            "https://mine.services.ai.azure.com/anthropic/v1/messages",
+            &printed,
+        ),
+        (proxy, &printed),
+    ] {
+        lab.files(&Lab::deployment("sonnet", endpoint), credentials);
+        assert!(lab.try_runtime().is_ok(), "{endpoint}");
+    }
 }
 
 // No session works in a folder that holds the file an identity token is read

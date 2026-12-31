@@ -48,19 +48,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderValue;
 use oath_core::ids::InvocationId;
 use oath_core::inference::{FinishReason, ModelConstraints, ReasoningIntensity, Usage};
 use oath_core::time::Timestamp;
 use serde_json::{Map, Value, json};
 
+use crate::access::{Access, Call, KeyIn};
 use crate::configuration::ThinkingShown;
 use crate::contract::{
     Arrived, InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream,
     ProviderAdapter, ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
     Unfinished,
 };
-use crate::credential::{Access, CredentialBinding, CredentialResolver, Secret};
+use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
 use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
@@ -402,9 +403,19 @@ impl GoogleAdapter {
         resolver: Arc<dyn CredentialResolver>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
+        Self::reached_by(deployment, Access::key(resolver), transport)
+    }
+
+    /// An adapter for `deployment`, `access` saying who calls.
+    #[must_use]
+    pub fn reached_by(
+        deployment: GoogleDeployment,
+        access: Access,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
         Self {
             deployment,
-            access: Access::Key(resolver),
+            access,
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
@@ -578,6 +589,17 @@ impl GoogleAdapter {
                 ));
             }
             ReasoningIntensity::Off => None,
+            // Google's own API takes it of the same models.
+            ReasoningIntensity::Minimal
+                if self.deployment.model.starts_with("gemini-4")
+                    && crate::places::cloud(&self.deployment.endpoint)
+                        == Some(crate::places::Cloud::Google) =>
+            {
+                return Err(ProviderError::new(
+                    ErrorClass::UnsupportedParameter,
+                    "Gemini 4 has no `minimal` level of thinking on Google Cloud",
+                ));
+            }
             ReasoningIntensity::Minimal => Some("minimal"),
             ReasoningIntensity::Low => Some("low"),
             ReasoningIntensity::Medium => Some("medium"),
@@ -661,28 +683,27 @@ impl GoogleAdapter {
         })
     }
 
-    async fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let secret: Secret = self.access.credential(&self.deployment.binding).await?;
-        let mut key = HeaderValue::from_str(secret.expose_to_send()).map_err(|_| {
-            ProviderError::new(
-                ErrorClass::Authentication,
-                format!(
-                    "credential binding {} holds material that is not a valid header value",
-                    self.deployment.binding.name
-                ),
-            )
-            .not_sent()
-        })?;
-        // Kept out of any debug rendering of the request, and out of HPACK's
-        // dynamic table on HTTP/2.
-        key.set_sensitive(true);
-        Ok(vec![
-            (HeaderName::from_static("x-goog-api-key"), key),
-            (
+    /// `body` as it is sent to `url`, but for who is calling.
+    fn call<'a>(
+        &'a self,
+        url: &'a str,
+        body: &Value,
+        request: &InferenceRequest,
+    ) -> Result<Call<'a>, ProviderError> {
+        Ok(Call {
+            binding: Some(&self.deployment.binding),
+            url,
+            headers: vec![(
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
-            ),
-        ])
+            )],
+            body: serde_json::to_vec(body).map_err(|e| {
+                ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+            })?,
+            timeout: self.deployment.timeout,
+            reach: reach(Reach::Anywhere, request),
+            key_in: KeyIn::Header("x-goog-api-key"),
+        })
     }
 
     /// What `request` came to, its files left out where the server takes none, or not one
@@ -819,23 +840,8 @@ impl GoogleAdapter {
         earlier: Vec<Value>,
         used: u64,
     ) -> Result<InferenceStream, ProviderError> {
-        // Resolved after rendering, so a request this deployment cannot carry never
-        // reads the credential at all.
-        let headers = self.headers().await?;
-        let body = serde_json::to_vec(&body).map_err(|e| {
-            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
-        })?;
-        let mut response = self
-            .transport
-            .post_streaming(
-                &self.deployment.endpoint,
-                headers,
-                body,
-                self.deployment.timeout,
-                reach(Reach::Anywhere, request),
-            )
-            .await
-            .map_err(transport_error)?;
+        let call = self.call(&self.deployment.endpoint, &body, request)?;
+        let mut response = self.access.stream(self.transport.as_ref(), call).await?;
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("x-request-id").map(str::to_owned);
         let date = response.header("date").and_then(crate::codes::http_date);
@@ -1788,12 +1794,21 @@ impl ProviderAdapter for GoogleAdapter {
         let sending = self
             .rendered(request, Images::Sent(&prepared), takes, true)
             .ok()?;
-        let headers = self.headers().await.ok()?;
+        let mut body = to_count(model, &sending.body);
+        // Google Cloud counts what the older API there is asked, with nothing around it.
+        let url = if crate::places::cloud(&self.deployment.endpoint).is_some() {
+            if let Some(whole) = body.get_mut("generateContentRequest") {
+                body = whole.take();
+            }
+            format!("{base}/publishers/google/models/{model}:countTokens")
+        } else {
+            format!("{base}/models/{model}:countTokens")
+        };
+        let call = self.call(&url, &body, request).ok()?;
         crate::wire::counted(
+            &self.access,
             self.transport.as_ref(),
-            &format!("{base}/models/{model}:countTokens"),
-            headers,
-            &to_count(model, &sending.body),
+            call,
             "totalTokens",
             request,
             &self.counts,

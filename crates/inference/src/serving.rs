@@ -123,6 +123,7 @@ struct Refused {
     budget: bool,
     verbosity: bool,
     mode: bool,
+    person: bool,
     /// Until when a faster speed is not asked for, having been at its limit.
     ordinary_until: Option<Instant>,
     /// What each call not answered yet learned, for its result to tell.
@@ -133,6 +134,8 @@ struct Refused {
 #[derive(Debug, Default)]
 pub(crate) struct Asks {
     serving: Serving,
+    /// Which person its calls are for, as nobody but this machine knows them.
+    person: Option<String>,
     refused: Mutex<Refused>,
 }
 
@@ -148,8 +151,13 @@ impl Asks {
     pub(crate) fn of(serving: Serving) -> Self {
         Self {
             serving,
-            refused: Mutex::default(),
+            ..Self::default()
         }
+    }
+
+    /// The same, each call said to be for `person`.
+    pub(crate) fn known_as(&mut self, person: Option<String>) {
+        self.person = person;
     }
 
     fn refused(&self) -> std::sync::MutexGuard<'_, Refused> {
@@ -173,6 +181,15 @@ impl Asks {
     /// Put what is asked for into `body`, in `wire`'s words.
     pub(crate) fn put(&self, request: &InferenceRequest, body: &mut Value, wire: Wire) {
         let speed = self.speed(request.speed);
+        if let Some(person) = &self.person
+            && !self.refused().person
+        {
+            match wire {
+                Wire::Anthropic => body["metadata"] = json!({ "user_id": person }),
+                Wire::Openai => body["safety_identifier"] = json!(person),
+                Wire::Google => {}
+            }
+        }
         match wire {
             Wire::Anthropic => {
                 // It has one faster speed, and says the ordinary one by saying nothing.
@@ -286,6 +303,16 @@ impl Asks {
                     setting: ServedSetting::Verbosity,
                 }
             }
+            _ if self.person.is_some()
+                && !refused.person
+                && (error.message.contains("safety_identifier")
+                    || error.message.contains("metadata")) =>
+            {
+                refused.person = true;
+                ServingNote::SettingRefused {
+                    setting: ServedSetting::Identify,
+                }
+            }
             _ if self.serving.mode.is_some()
                 && !refused.mode
                 && error.message.contains("reasoning.mode") =>
@@ -381,6 +408,30 @@ mod tests {
             sent["model"] = json!(model);
             assert_eq!(Asks::betas(&sent).collect::<Vec<_>>(), beta);
         }
+    }
+
+    // Which person a call is for is said in each provider's own place and only where a person
+    // turned it on, and a server that knows no such word is asked without it.
+    #[test]
+    fn a_person_is_known_only_where_they_said_so() {
+        let mut asks = Asks::default();
+        asks.known_as(Some("abc".to_owned()));
+        let call = request(None);
+        assert_eq!(
+            body(&asks, &call, Wire::Anthropic),
+            json!({ "metadata": { "user_id": "abc" } })
+        );
+        assert_eq!(
+            body(&asks, &call, Wire::Openai),
+            json!({ "safety_identifier": "abc" })
+        );
+        assert_eq!(body(&asks, &call, Wire::Google), json!({}));
+        let unknown = ProviderError::new(
+            ErrorClass::InvalidRequest,
+            "Unknown parameter: 'safety_identifier'",
+        );
+        assert!(asks.again(&call, &unknown));
+        assert_eq!(body(&asks, &call, Wire::Openai), json!({}));
     }
 
     // A faster speed at its limit is left for a while, one its server does not know for good,

@@ -83,8 +83,9 @@ impl World {
         let issuer = Arc::clone(&self.issuer);
         let opened: Arc<Mutex<Vec<String>>> = Arc::default();
         let seen = Arc::clone(&opened);
-        let open = move |url: &Secret| {
+        let open = move |url: &Secret, page: Option<&str>| {
             let url = url.expose_to_send().to_owned();
+            let page = page.map(str::to_owned);
             seen.lock().unwrap().push(url.clone());
             let target = issuer.authorize(&url);
             let port: u16 = url
@@ -95,6 +96,15 @@ impl World {
                 .expect("the redirect names a loopback port");
             tokio::spawn(async move {
                 assert!(get(port, "/favicon.ico").await.starts_with("HTTP/1.1 404"));
+                // One signed in before is sent on as who they were, by a page of this
+                // machine's and by no address anyone is shown.
+                if let Some(page) = page {
+                    assert!(!page.contains("hint"), "{page}");
+                    let path = page.split_once(&format!(":{port}")).unwrap().1;
+                    let sent = get(port, path).await;
+                    assert!(sent.starts_with("HTTP/1.1 302"), "{sent}");
+                    assert!(sent.contains("id_token_hint="), "{sent}");
+                }
                 let answer = get(port, &target).await;
                 assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
                 assert!(
@@ -668,7 +678,8 @@ async fn an_accounts_models_are_listed_with_its_access() {
 async fn a_stray_callback_is_told_it_is_not_this_sign_in_and_the_wait_goes_on() {
     let world = World::new();
     let issuer = Arc::clone(&world.issuer);
-    let open = move |url: &Secret| {
+    let open = move |url: &Secret, page: Option<&str>| {
+        assert_eq!(page, None, "nobody signed in before");
         let url = url.expose_to_send().to_owned();
         let target = issuer.authorize(&url);
         let port: u16 = url

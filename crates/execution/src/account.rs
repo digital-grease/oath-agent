@@ -303,6 +303,12 @@ impl StateDirectory {
     }
 }
 
+/// Who this process runs as, by the number the kernel knows them by.
+#[must_use]
+pub fn this_person() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
 /// The sign-ins of one kind in a state directory, their tokens in a
 /// keyring where kept there.
 #[derive(Clone)]

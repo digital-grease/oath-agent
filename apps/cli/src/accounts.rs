@@ -82,14 +82,16 @@ fn issuer() -> Issuer {
 /// Hand `url` to the person: print it, and open it in their browser unless
 /// they asked not to. The browser is given it as an argument, which is why
 /// it carries no hint of the account.
-fn show(url: &oath_core::secret::Secret, open: bool) {
+/// The address shown says nobody's name, and opens anywhere; `page`, for a browser on this
+/// machine, says who signed in before to it alone.
+fn show(url: &oath_core::secret::Secret, page: Option<&str>, open: bool) {
     use std::io::Write as _;
     println!("Sign in to ChatGPT in your browser. If it does not open, open this address:");
     println!("{}", url.expose_to_send());
     let _ = std::io::stdout().flush();
     if open {
         let opened = std::process::Command::new("xdg-open")
-            .arg(url.expose_to_send())
+            .arg(page.unwrap_or_else(|| url.expose_to_send()))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -113,7 +115,9 @@ pub(crate) fn login(account: &str, no_browser: bool, store_in: Store) -> Result<
         .state()
         .host_id(accounts::new_host_id)
         .map_err(account_error)?;
-    let open = move |url: &oath_core::secret::Secret| show(url, !no_browser);
+    let open = move |url: &oath_core::secret::Secret, page: Option<&str>| {
+        show(url, page, !no_browser);
+    };
     let issuer = issuer();
     let transport = transport()?;
     let request = SignInRequest {

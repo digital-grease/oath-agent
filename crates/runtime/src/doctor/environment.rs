@@ -674,19 +674,15 @@ pub async fn deployments(directories: &oath_extensions::ExtensionDirectories) ->
                 }
             },
         };
-        match crate::first_run::list_models(
-            target.provider,
-            &target.endpoint,
-            key.as_ref(),
-            target.local_network,
-        )
-        .await
-        {
+        // A cloud's name of a model says where it runs too: the model is the same.
+        let at_a_cloud = oath_inference::places::cloud(&target.endpoint).is_some();
+        let own = |id: &str| oath_inference::places::own_name(target.provider, id);
+        match crate::first_run::list_models(&target, key.as_ref()).await {
             Ok(listing) => {
-                let served = listing
-                    .models
-                    .iter()
-                    .find(|listed| listed.id == deployment.provider_model);
+                let served = listing.models.iter().find(|listed| {
+                    listed.id == deployment.provider_model
+                        || at_a_cloud && own(&listed.id) == own(&deployment.provider_model)
+                });
                 if let Some(listed) = served {
                     checked.reached.push(deployment.name.clone());
                     let mut listed = listed.clone();
@@ -740,6 +736,17 @@ pub async fn deployments(directories: &oath_extensions::ExtensionDirectories) ->
                             ),
                         ));
                     }
+                } else if at_a_cloud {
+                    // Amazon lists its own names, and an account may have others.
+                    checked.not_asked.push((
+                        deployment.name.clone(),
+                        format!(
+                            "the cloud it is at does not list `{}`, which may be a name of your \
+                             account's; `oath model probe {}` checks it",
+                            one_line(&deployment.provider_model),
+                            deployment.name
+                        ),
+                    ));
                 } else {
                     checked.findings.push(unreachable(
                         oath_inference::error::ErrorClass::NotFound,
@@ -750,6 +757,15 @@ pub async fn deployments(directories: &oath_extensions::ExtensionDirectories) ->
                         ),
                     ));
                 }
+            }
+            Err(oath_inference::discovery::DiscoveryError::ListsNone) => {
+                checked.not_asked.push((
+                    deployment.name.clone(),
+                    format!(
+                        "the cloud it is at lists no models; `oath model probe {}` checks it",
+                        deployment.name
+                    ),
+                ));
             }
             Err(error) => {
                 let (class, why) = listing_failure(&error);
@@ -770,6 +786,7 @@ fn listing_failure(
     use oath_inference::error::ErrorClass;
     match error {
         DiscoveryError::Endpoint(why) => (ErrorClass::InvalidRequest, one_line(why)),
+        DiscoveryError::ListsNone => (ErrorClass::InvalidRequest, error.to_string()),
         DiscoveryError::Transport { detail, .. } => {
             let class = if detail.contains("timed out") {
                 ErrorClass::Timeout

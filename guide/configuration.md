@@ -70,7 +70,7 @@ Yours and the system's, never a project's. Every key is optional.
 | Key | Default | What it does |
 | --- | --- | --- |
 | `[instructions] compatible` | none | other files besides `AGENTS.md` read as a folder's instructions |
-| `[memory] embedding` | none | an OpenAI-compatible embedding endpoint `{ endpoint, model, dimensions, credential }`, or `{ local = true }` for the model `oath memory install-embedder` fetched; without either, memory is searched by its words |
+| `[memory] embedding` | none | an OpenAI-compatible embedding endpoint `{ endpoint, model, dimensions, credential }`, with `local_network = true` for one on your network, or `{ local = true }` for the model `oath memory install-embedder` fetched; without either, memory is searched by its words |
 | `[memory] curator` | none | the deployment that curates memory; without one the rules curate alone |
 | `[memory] idle_consolidation_minutes` | `30` | how long a daemon is idle before it consolidates memory, 0 to 10,080; 0 never does |
 | `[grants] default` | every capability the built-in tools use | what a turn may do when no `--allow` says; `[]` grants none. A file naming `[grants]` that cannot be read stops every start rather than being set aside |
@@ -263,9 +263,10 @@ on this host's network), `context_limit` (narrower than the model's),
 `pricing` (below), `slots`, `region`, `service_tier`, `policy_tags`,
 `workloads`, `tools`, `structured_output`, `reasoning`, `timeout_seconds`,
 `first_event_seconds`, `stall_seconds`, `prompt_cache`, `thinking_shown`,
-`speed`, `inference_geo`, `verbosity`, `reasoning_mode` and `request`, fields
-every request to a server of your own carries
-([Models on your own machine](local-models.md)).
+`speed`, `inference_geo`, `verbosity`, `reasoning_mode`, `headers` and `identify`
+([Models through a cloud](clouds.md#a-key-several-people-use)), `workspace`, which
+Claude Platform on AWS asks, and `request`, fields every request to a server of
+your own carries ([Models on your own machine](local-models.md)).
 
 `workloads` is what a deployment is for; one that names none serves every
 agent. `AGENT_FOREGROUND` is the conversation, `AGENT_SUBTASK` the workers it
@@ -365,7 +366,10 @@ the credential itself.
 | an API key | `deployment`, `keyring = { service = "oath", account = "<name>" }`, optionally `environment` as a fallback |
 | a ChatGPT plan | `deployment`, `type = "SUBSCRIPTION"`, `account` (the one `oath model login --account` signed in) |
 | Anthropic by a workload's identity | `deployment`, `type = "CLOUD_IDENTITY"`, `organization`, `rule`, optionally `service_account` and `workspace`, and one of `identity_token_file` and `identity_token_command` |
-| Anthropic by a program that prints access | `deployment`, `type = "CLOUD_IDENTITY"`, `access_token_command` |
+| OpenAI by a workload's identity | `deployment`, `type = "CLOUD_IDENTITY"`, `identity_provider`, `service_account`, and one of `identity_token_file` and `identity_token_command` |
+| a model on Google Cloud, by Google's own credentials | `deployment`, `type = "CLOUD_IDENTITY"`, `google_credentials` (`default`, `machine` or a file's path), optionally `impersonate` and `identity_token_command` |
+| a model on Amazon, each request signed | `deployment`, `type = "CLOUD_IDENTITY"`, `aws_credentials_command` |
+| any of them by a program that prints access | `deployment`, `type = "CLOUD_IDENTITY"`, `access_token_command` |
 | a remote MCP server's sign-in | `integration`, `type = "OAUTH"`, optionally `issuer`, `client_id`, `redirect_port`, `scopes` |
 | a credential for a process | `process = true` and `reveal = true`, or `destinations` with `inject` (`bearer`, `basic` with `username`, or `header` with `header`) |
 
@@ -381,8 +385,8 @@ A command is a list, a program and its arguments, never a shell's line:
 `access_token_command = ["ant", "auth", "print-credentials",
 "--access-token"]`. `environment_kept` lists the variables it is given
 beside the few oath always passes on. [Anthropic with no API
-key](anthropic-without-a-key.md) says how to set one up and what oath does
-with it.
+key](anthropic-without-a-key.md) and [Models through a cloud](clouds.md) say how
+to set each up and what oath does with it.
 
 ## `harness.toml` and `eval.toml`
 

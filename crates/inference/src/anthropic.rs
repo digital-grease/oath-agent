@@ -117,16 +117,18 @@ use oath_core::inference::{
 };
 use serde_json::{Value, json};
 
+use crate::access::{Access, Call, KeyIn};
 use crate::configuration::{PromptCache, ThinkingShown};
 use crate::contract::{
     Arrived, CarriedReasoning, InferenceOutputItem, InferenceRequest, InferenceResult,
     InferenceStream, ProviderAdapter, ReasoningCarried, ReasoningState, ReasoningUnkept,
     StreamEvent, ToolCall, Unfinished,
 };
-use crate::credential::{Access, CredentialBinding, CredentialResolver, Secret, TokenSource};
+use crate::credential::{CredentialBinding, CredentialResolver, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
 use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
+use crate::places::ClaudeAt;
 use crate::wire::{
     Answered, Images, Pair, Pairing, Part, Rendered, answers, bounded, measured, reach,
     reached_through, refused_as_asked, split, tool_names, transport_error,
@@ -853,6 +855,10 @@ pub struct AnthropicDeployment {
 /// through a log line about the adapter.
 pub struct AnthropicAdapter {
     deployment: AnthropicDeployment,
+    /// Where its endpoint is, and so what a call says there.
+    at: ClaudeAt,
+    /// Which workspace its calls are made in, where the place asks.
+    workspace: Option<String>,
     access: Access,
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
@@ -892,7 +898,7 @@ impl AnthropicAdapter {
         resolver: Arc<dyn CredentialResolver>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        Self::reached_by(deployment, Access::Key(resolver), transport)
+        Self::reached_by(deployment, Access::key(resolver), transport)
     }
 
     /// An adapter for `deployment` with no key: `tokens` gives the access each
@@ -903,15 +909,19 @@ impl AnthropicAdapter {
         tokens: Arc<dyn TokenSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        Self::reached_by(deployment, Access::Tokens(tokens), transport)
+        Self::reached_by(deployment, Access::tokens(tokens), transport)
     }
 
-    fn reached_by(
+    /// An adapter for `deployment`, `access` saying who calls.
+    #[must_use]
+    pub fn reached_by(
         deployment: AnthropicDeployment,
         access: Access,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         Self {
+            at: ClaudeAt::of(&deployment.endpoint),
+            workspace: None,
             deployment,
             access,
             transport,
@@ -928,11 +938,26 @@ impl AnthropicAdapter {
         }
     }
 
+    /// The same adapter, its calls made in `workspace`: which of an account's, where Anthropic
+    /// is reached through Amazon and asks.
+    #[must_use]
+    pub fn in_workspace(mut self, workspace: Option<String>) -> Self {
+        self.workspace = workspace;
+        self
+    }
+
     /// The same adapter, asking to be served as `serving` says: a deployment's `speed` and
     /// the settings beside it.
     #[must_use]
     pub fn served_as(mut self, serving: crate::serving::Serving) -> Self {
         self.asks = crate::serving::Asks::of(serving);
+        self
+    }
+
+    /// The same adapter, each of its calls said to be for `person`: a deployment's `identify`.
+    #[must_use]
+    pub fn known_as(mut self, person: Option<String>) -> Self {
+        self.asks.known_as(person);
         self
     }
 
@@ -1015,8 +1040,13 @@ impl AnthropicAdapter {
 
     /// Whether the server is Anthropic's own, which knows everything this
     /// adapter sends.
-    fn own(&self) -> bool {
-        self.deployment.endpoint == DEFAULT_ENDPOINT
+    const fn own(&self) -> bool {
+        self.at.is_anthropics()
+    }
+
+    /// Whether a request to it may be as large as Anthropic's own API takes.
+    const fn reads_all(&self) -> bool {
+        self.own() && self.at.most_bytes().is_none()
     }
 
     /// How this adapter turns thinking off: `between_tools` once its server
@@ -1411,58 +1441,50 @@ impl AnthropicAdapter {
         })
     }
 
-    /// The credential a call sends; a call without one is never sent.
-    async fn credential(&self) -> Result<Secret, ProviderError> {
-        self.access.credential(&self.deployment.binding).await
-    }
-
-    /// The headers of a call that sends `secret`, a key in the API's own
-    /// header and renewed access as a bearer, never both, under `betas`.
-    fn headers(
-        &self,
-        secret: &Secret,
+    /// `body` as it is sent for `model` under `betas`, and what it is sent with but for who is
+    /// calling: each place asks for its version, its betas and its model where it asks.
+    fn call<'a>(
+        &'a self,
+        url: &'a str,
+        mut body: Value,
         betas: &[&'static str],
-    ) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let (name, value) = match &self.access {
-            Access::Key(_) => (
-                HeaderName::from_static("x-api-key"),
-                HeaderValue::from_str(secret.expose_to_send()),
-            ),
-            Access::Tokens(_) => (
-                http::header::AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send())),
-            ),
-        };
-        let mut value = value.map_err(|_| {
-            ProviderError::new(
-                ErrorClass::Authentication,
-                format!(
-                    "credential binding {} holds material that is not a valid header value",
-                    self.deployment.binding.name
-                ),
-            )
-            .not_sent()
-        })?;
-        // Kept out of any debug rendering of the request, and out of HPACK's
-        // dynamic table on HTTP/2.
-        value.set_sensitive(true);
-        let mut headers = vec![
-            (name, value),
-            (
+        request: &InferenceRequest,
+    ) -> Result<Call<'a>, ProviderError> {
+        let unsent = |why: String| ProviderError::new(ErrorClass::InvalidRequest, why).not_sent();
+        self.at.wrap(&mut body, API_VERSION, betas);
+        let mut headers = vec![(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )];
+        if !self.at.says_in_the_body() {
+            headers.push((
                 HeaderName::from_static("anthropic-version"),
                 HeaderValue::from_static(API_VERSION),
-            ),
-            (
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-        ];
-        if let Ok(betas) = HeaderValue::from_str(&betas.join(","))
+            ));
+        }
+        if self.at != ClaudeAt::AmazonInvoke
+            && let Ok(betas) = HeaderValue::from_str(&betas.join(","))
             && !betas.is_empty()
         {
             headers.push((HeaderName::from_static("anthropic-beta"), betas));
         }
-        Ok(headers)
+        if let Some(workspace) = &self.workspace {
+            let workspace = HeaderValue::from_str(workspace).map_err(|e| unsent(e.to_string()))?;
+            headers.push((HeaderName::from_static("anthropic-workspace-id"), workspace));
+        }
+        Ok(Call {
+            binding: Some(&self.deployment.binding),
+            url,
+            headers,
+            body: serde_json::to_vec(&body).map_err(|e| unsent(e.to_string()))?,
+            timeout: self.deployment.timeout,
+            reach: reach(Reach::Anywhere, request),
+            key_in: if self.at.key_is_a_bearer() {
+                KeyIn::Bearer
+            } else {
+                KeyIn::Header("x-api-key")
+            },
+        })
     }
 
     /// What `request` came to, its files left out where the server takes none, or not one
@@ -1657,41 +1679,14 @@ impl AnthropicAdapter {
         rendered: &Value,
         earlier: &[Value],
     ) -> Result<InferenceResult, ProviderError> {
-        // Resolved after rendering, so a request this deployment cannot carry
+        // Who is calling is read after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
-        let mut secret = self.credential().await?;
-        let mut body = serde_json::to_vec(rendered).map_err(|e| {
-            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
-        })?;
-        let sent = Sent::of(rendered, body.len());
-        // Sent once more, with other access, where the API refuses the first's.
-        let mut spare = self.access.renews().then(|| body.clone());
-        let response = loop {
-            let response = self
-                .transport
-                .post(
-                    &self.deployment.endpoint,
-                    self.headers(&secret, &sending.betas)?,
-                    std::mem::take(&mut body),
-                    self.deployment.timeout,
-                    reach(Reach::Anywhere, request),
-                )
-                .await
-                .map_err(transport_error)?;
-            let other = self
-                .access
-                .instead_of(
-                    &self.deployment.binding,
-                    &secret,
-                    response.status,
-                    spare.is_some(),
-                )
-                .await?;
-            let (Some(other), Some(again)) = (other, spare.take()) else {
-                break response;
-            };
-            (secret, body) = (other, again);
-        };
+        let url = self
+            .at
+            .url(&self.deployment.endpoint, &self.deployment.model, false);
+        let call = self.call(&url, rendered.clone(), &sending.betas, request)?;
+        let sent = Sent::of(rendered, call.body.len());
+        let response = self.access.send(self.transport.as_ref(), call).await?;
         reached_through(
             &response,
             normalize(request, &response, sending, earlier, sent),
@@ -1706,39 +1701,12 @@ impl AnthropicAdapter {
         rendered: &Value,
         earlier: Vec<Value>,
     ) -> Result<InferenceStream, ProviderError> {
-        let mut secret = self.credential().await?;
-        let mut body = serde_json::to_vec(rendered).map_err(|e| {
-            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
-        })?;
-        let sent = Sent::of(rendered, body.len());
-        // As `post`'s: once more, with other access.
-        let mut spare = self.access.renews().then(|| body.clone());
-        let mut response = loop {
-            let response = self
-                .transport
-                .post_streaming(
-                    &self.deployment.endpoint,
-                    self.headers(&secret, &sending.betas)?,
-                    std::mem::take(&mut body),
-                    self.deployment.timeout,
-                    reach(Reach::Anywhere, &request),
-                )
-                .await
-                .map_err(transport_error)?;
-            let other = self
-                .access
-                .instead_of(
-                    &self.deployment.binding,
-                    &secret,
-                    response.status,
-                    spare.is_some(),
-                )
-                .await?;
-            let (Some(other), Some(again)) = (other, spare.take()) else {
-                break response;
-            };
-            (secret, body) = (other, again);
-        };
+        let url = self
+            .at
+            .url(&self.deployment.endpoint, &self.deployment.model, true);
+        let call = self.call(&url, rendered.clone(), &sending.betas, &request)?;
+        let sent = Sent::of(rendered, call.body.len());
+        let mut response = self.access.stream(self.transport.as_ref(), call).await?;
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("request-id").map(str::to_owned);
         if response.status != 200 {
@@ -1749,6 +1717,9 @@ impl AnthropicAdapter {
                 .await
                 .map_err(|e| transport_error(e).reported())?;
             return Err(error_from(&whole, request_id, Some(sent)).with_reached(reached));
+        }
+        if self.at == ClaudeAt::AmazonInvoke {
+            response = crate::aws::unframed(response);
         }
         if !crate::sse::is_event_stream(&mut response).await {
             let whole = response.collect().await.map_err(transport_error)?;
@@ -2830,7 +2801,7 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 
     fn attached_bytes(&self) -> u64 {
-        if self.own() {
+        if self.reads_all() {
             2 * OWN_DOCUMENT_BYTES
         } else {
             oath_core::image::MAX_CALL_IMAGE_BYTES
@@ -2847,7 +2818,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let taken = crate::files::FilesTaken {
             pdf: Some(crate::files::Most {
                 kinds: crate::files::PDF,
-                bytes: if self.own() {
+                bytes: if self.reads_all() {
                     OWN_DOCUMENT_BYTES
                 } else {
                     DOCUMENT_BYTES
@@ -2914,15 +2885,33 @@ impl ProviderAdapter for AnthropicAdapter {
         } else {
             &[]
         };
-        let secret = self.credential().await.ok()?;
-        let headers = self.headers(&secret, betas).ok()?;
-        let endpoint = format!("{}/count_tokens", self.deployment.endpoint);
-        crate::wire::count(
+        let (endpoint, model) = (&self.deployment.endpoint, &self.deployment.model);
+        let url = self.at.counts_at(endpoint, model)?;
+        rendering
+            .body
+            .as_object_mut()?
+            .retain(|key, _| KEYS.contains(&key.as_str()));
+        let mut call = self.call(&url, rendering.body, betas, request).ok()?;
+        let mut field = "input_tokens";
+        if self.at == ClaudeAt::AmazonInvoke {
+            // Amazon counts a call as it would be made, whole.
+            let mut whole: Value = serde_json::from_slice(&call.body).ok()?;
+            whole["max_tokens"] = json!(1);
+            let whole = crate::aws::base64(whole.to_string().as_bytes());
+            call.body = json!({ "input": { "invokeModel": { "body": whole } } })
+                .to_string()
+                .into_bytes();
+            field = "inputTokens";
+        } else if self.at == ClaudeAt::GoogleRun {
+            let mut whole: Value = serde_json::from_slice(&call.body).ok()?;
+            whole["model"] = json!(model);
+            call.body = whole.to_string().into_bytes();
+        }
+        crate::wire::counted(
+            &self.access,
             self.transport.as_ref(),
-            &endpoint,
-            headers,
-            rendering.body,
-            &KEYS,
+            call,
+            field,
             request,
             &self.counts,
         )

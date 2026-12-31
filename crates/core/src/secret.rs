@@ -146,6 +146,11 @@ const PREFIXES: &[(&str, usize, &str)] = &[
     ("xoxr-", 20, "a Slack token"),
     ("xapp-", 20, "a Slack token"),
     ("AIza", 35, "a Google API key"),
+    ("ya29.", 20, "a Google access token"),
+    ("1//0", 30, "a Google sign-in"),
+    ("GOCSPX-", 20, "a Google client secret"),
+    ("ABSK", 30, "an Amazon Bedrock key"),
+    ("bedrock-api-key-", 20, "an Amazon Bedrock key"),
     ("npm_", 30, "an npm token"),
     ("pypi-", 30, "a PyPI token"),
     ("hf_", 30, "a Hugging Face token"),
@@ -312,14 +317,28 @@ fn credential_tokens(text: &str) -> impl Iterator<Item = (usize, usize, &'static
             Some(reason) => vec![(start, start + token.len(), reason)],
             None => {
                 let mut offset = start;
-                token
+                let pieces: Vec<_> = token
                     .split(PIECE_SEPARATORS)
                     .filter_map(|piece| {
                         let at = offset;
                         offset += piece.len() + 1;
                         credential_token(piece).map(|reason| (at, at + piece.len(), reason))
                     })
-                    .collect()
+                    .collect();
+                if pieces.is_empty() {
+                    // One written with a separator within it, `ya29.…` or a signed token, is
+                    // no single piece: it runs from its start to the end.
+                    token
+                        .match_indices(PIECE_SEPARATORS)
+                        .find_map(|(at, _)| {
+                            let reason = credential_token(&token[at + 1..])?;
+                            Some((start + at + 1, start + token.len(), reason))
+                        })
+                        .into_iter()
+                        .collect()
+                } else {
+                    pieces
+                }
             }
         };
         found
@@ -504,6 +523,9 @@ mod tests {
             format!("clientSecret: {RANDOM}"),
             format!("GH=ghp_{BODY}"),
             format!("https://host/x?t=ghp_{BODY}"),
+            format!("https://host/x?t=ya29.{BODY}"),
+            format!("R=1//0{BODY}"),
+            format!("https://host/x?t={}", signed_token()),
             format!("AWS_ACCESS_KEY_ID={}", access_key()),
             format!("SECRET_KEY_BASE={RANDOM}"),
             format!("DB_PASSWORD_PROD={RANDOM}"),

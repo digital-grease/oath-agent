@@ -36,6 +36,8 @@ pub(super) struct Subject<'a> {
     pub(super) model: &'a str,
     /// Whether its binding is an API key's.
     pub(super) key: bool,
+    /// Whether it is on a ChatGPT plan, which is asked as its account and paid by no token.
+    pub(super) plan: bool,
     /// Whose wire it speaks: a compatible server alone may be said to be on this
     /// host's network, and what a provider is asked to keep and to show is each
     /// one's own.
@@ -52,8 +54,9 @@ fn located(setting: &Offered, subject: Option<Subject<'_>>) -> Option<(Which, Ve
     Some(match place {
         Place::Deployment => {
             let subject = subject.filter(|s| match key {
+                "headers" | "identify" | "pricing" if s.plan => false,
                 "local_network" | "request" => s.provider == ProviderKind::OpenaiCompatible,
-                "prompt_cache" => {
+                "prompt_cache" | "identify" => {
                     matches!(s.provider, ProviderKind::Anthropic | ProviderKind::Openai)
                 }
                 "thinking_shown" | "speed" => s.provider != ProviderKind::OpenaiCompatible,
@@ -132,6 +135,16 @@ fn set(
         return Err(match setting.place().0 {
             Place::Credential if subject.is_some() => {
                 "is an API key's, and this deployment has none".to_owned()
+            }
+            _ if subject.is_some_and(|s| s.plan)
+                && matches!(
+                    setting.key,
+                    "deployment.headers" | "deployment.identify" | "deployment.pricing"
+                ) =>
+            {
+                "is no plan's: a ChatGPT plan is asked as its account, and is not paid by the \
+                 token"
+                    .to_owned()
             }
             _ if matches!(
                 setting.key,
@@ -423,8 +436,17 @@ fn embedding_server(endpoint: &str, asker: &Asker) -> Result<Result<Item, String
         "Its key, by the name `oath model key set` keeps it under (Enter if it needs none)",
         "--set",
     )?;
+    let near = super::plain_http_off_loopback(endpoint)
+        && asker.confirm(
+            "Is it on this host's network (plain HTTP is confined to it)?",
+            false,
+            "--set",
+        )?;
     let mut source = InlineTable::new();
     source.insert("endpoint", endpoint.into());
+    if near {
+        source.insert("local_network", true.into());
+    }
     source.insert("model", model.into());
     source.insert("dimensions", dimensions.into());
     if !credential.is_empty() {
@@ -719,6 +741,7 @@ mod tests {
         deployment: "compatible",
         model: "m",
         key: true,
+        plan: false,
         provider: ProviderKind::OpenaiCompatible,
     });
 
@@ -746,6 +769,7 @@ mod tests {
             // provider is asked to keep, a provider's own deployment's.
             let whose = match setting.key {
                 "deployment.prompt_cache"
+                | "deployment.identify"
                 | "deployment.thinking_shown"
                 | "deployment.speed"
                 | "deployment.inference_geo" => Some("anthropic"),
@@ -866,6 +890,16 @@ mod tests {
                 "Anthropic's and OpenAI's",
             ),
             (SUBJECT, "deployment.verbosity=low", "OpenAI's alone"),
+            (
+                SUBJECT.map(|s| Subject {
+                    key: false,
+                    plan: true,
+                    provider: ProviderKind::Openai,
+                    ..s
+                }),
+                "deployment.identify=yes",
+                "is no plan's",
+            ),
             (
                 SUBJECT,
                 "deployment.speed=fast",

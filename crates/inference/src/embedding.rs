@@ -88,6 +88,19 @@ pub trait Embedder: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`EmbedError`] when no usable vectors came back.
     fn embed(&self, texts: &[String], purpose: EmbedPurpose) -> Result<Vec<Vec<f32>>, EmbedError>;
+
+    /// As [`Embedder::embed`], each text's own: a source that refuses one of them gives the
+    /// others all the same.
+    fn embed_each(
+        &self,
+        texts: &[String],
+        purpose: EmbedPurpose,
+    ) -> Vec<Result<Vec<f32>, EmbedError>> {
+        match self.embed(texts, purpose) {
+            Ok(vectors) => vectors.into_iter().map(Ok).collect(),
+            Err(error) => texts.iter().map(|_| Err(error.clone())).collect(),
+        }
+    }
 }
 
 /// Check what a source answered: one vector per text, each of `dimensions`
@@ -457,7 +470,24 @@ pub struct EndpointEmbedder {
     url: String,
     credential: Option<(CredentialBinding, Arc<dyn CredentialResolver>)>,
     transport: Arc<dyn HttpTransport>,
+    reach: Reach,
+    /// Whether it is told how long a vector to give: once it gave another length unasked.
+    sized: std::sync::atomic::AtomicBool,
 }
+
+/// Why a batch has no vectors.
+enum Unanswered {
+    /// The server refused what it was sent, saying why, and whether it is for its length.
+    Refused { why: String, long: bool },
+    /// Nothing usable came, whatever was sent.
+    Failed(EmbedError),
+}
+
+/// The least of a text worth asking for in halves: a server that refuses one this short
+/// refuses it for something else.
+///
+/// **Provisional**: under a thousandth of what the shortest embedding model in use reads.
+const LEAST_HALVED: usize = 512;
 
 impl EndpointEmbedder {
     /// The endpoint at `url` (the full URL of its embeddings route), serving
@@ -478,6 +508,30 @@ impl EndpointEmbedder {
         Self::with_transport(url, model, dimensions, credential, Arc::new(transport))
     }
 
+    /// As [`EndpointEmbedder::new`], for a server on this host's network, which may be plain
+    /// HTTP and is reached nowhere else.
+    ///
+    /// # Errors
+    ///
+    /// As [`EndpointEmbedder::new`].
+    pub fn on_this_network(
+        url: &str,
+        model: &str,
+        dimensions: u32,
+        credential: Option<(CredentialBinding, Arc<dyn CredentialResolver>)>,
+    ) -> Result<Self, EmbedError> {
+        let transport = HyperTransport::new().map_err(|e| EmbedError::Source(e.to_string()))?;
+        let reach = Reach::ThisNetwork { plain_http: true };
+        Self::reaching(
+            url,
+            model,
+            dimensions,
+            credential,
+            Arc::new(transport),
+            reach,
+        )
+    }
+
     /// As [`EndpointEmbedder::new`], over `transport`.
     ///
     /// # Errors
@@ -490,7 +544,25 @@ impl EndpointEmbedder {
         credential: Option<(CredentialBinding, Arc<dyn CredentialResolver>)>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, EmbedError> {
-        crate::http::check_url(url)
+        Self::reaching(
+            url,
+            model,
+            dimensions,
+            credential,
+            transport,
+            Reach::Anywhere,
+        )
+    }
+
+    fn reaching(
+        url: &str,
+        model: &str,
+        dimensions: u32,
+        credential: Option<(CredentialBinding, Arc<dyn CredentialResolver>)>,
+        transport: Arc<dyn HttpTransport>,
+        reach: Reach,
+    ) -> Result<Self, EmbedError> {
+        crate::http::check_reach(url, reach)
             .map_err(|e: TransportError| EmbedError::Source(e.to_string()))?;
         if dimensions == 0 || model.is_empty() {
             return Err(EmbedError::Source(
@@ -507,8 +579,191 @@ impl EndpointEmbedder {
             url: url.to_owned(),
             credential,
             transport,
+            reach,
+            sized: std::sync::atomic::AtomicBool::new(false),
         })
     }
+
+    /// `batch`'s vectors, asked for once, and once more where the server is busy.
+    fn asked(&self, batch: &[String], sized: bool) -> Result<Vec<Vec<f32>>, Unanswered> {
+        let failed = |why: String| Unanswered::Failed(EmbedError::Source(why));
+        let mut body = serde_json::json!({ "model": self.identity.model, "input": batch });
+        if sized {
+            body["dimensions"] = self.identity.dimensions.into();
+        }
+        let body = serde_json::to_vec(&body).map_err(|e| failed(e.to_string()))?;
+        let mut headers = vec![(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        )];
+        if let Some((binding, resolver)) = &self.credential {
+            // Resolved at the call, held for it alone.
+            let secret = binding
+                .resolve(resolver.as_ref())
+                .map_err(|e| failed(e.to_string()))?;
+            let mut value =
+                http::HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
+                    .map_err(|_| failed("the credential is not a header value".to_owned()))?;
+            value.set_sensitive(true);
+            headers.push((http::header::AUTHORIZATION, value));
+        }
+        let (transport, url, reach) = (Arc::clone(&self.transport), self.url.clone(), self.reach);
+        let response = bounded(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| EmbedError::Source(e.to_string()))?;
+            runtime
+                .block_on(async {
+                    let ask = || {
+                        transport.post(&url, headers.clone(), body.clone(), EMBED_TIMEOUT, reach)
+                    };
+                    let first = ask().await?;
+                    if !matches!(first.status, 429 | 500 | 502 | 503 | 529) {
+                        return Ok(first);
+                    }
+                    let wait = first
+                        .header("retry-after")
+                        .and_then(|seconds| seconds.trim().parse().ok())
+                        .map_or(BUSY_WAIT, Duration::from_secs);
+                    if wait > BUSY_WAIT {
+                        return Ok(first);
+                    }
+                    tokio::time::sleep(wait).await;
+                    ask().await
+                })
+                .map_err(|e| match e {
+                    TransportError::Timeout(t) => EmbedError::Timeout(t),
+                    other => EmbedError::Source(other.to_string()),
+                })
+        })
+        .map_err(Unanswered::Failed)?;
+        if !(200..300).contains(&response.status) {
+            let said: serde_json::Value =
+                serde_json::from_slice(&response.body).unwrap_or_default();
+            let said = said["error"]["message"]
+                .as_str()
+                .or(said["error"].as_str())
+                .or(said["message"].as_str())
+                .map(oath_core::secret::redact)
+                .map(|said| format!(": {}", said.chars().take(200).collect::<String>()))
+                .unwrap_or_default();
+            let why = format!("status {}{said}", response.status);
+            return Err(if matches!(response.status, 400 | 413 | 422) {
+                let words = why.to_lowercase();
+                let long = response.status == 413
+                    || ["token", "length", "too long", "too large", "context"]
+                        .iter()
+                        .any(|word| words.contains(word));
+                Unanswered::Refused { why, long }
+            } else {
+                failed(why)
+            });
+        }
+        let malformed = |why: String| Unanswered::Failed(EmbedError::Malformed(why));
+        let mut parsed: EmbeddingsResponse =
+            serde_json::from_slice(&response.body).map_err(|e| malformed(e.to_string()))?;
+        parsed.data.sort_by_key(|d| d.index);
+        if parsed.data.iter().enumerate().any(|(i, d)| d.index != i)
+            || parsed.data.len() != batch.len()
+        {
+            return Err(malformed(
+                "the vectors' indices do not match the texts".to_owned(),
+            ));
+        }
+        Ok(parsed.data.into_iter().map(|d| d.embedding).collect())
+    }
+
+    /// `batch`'s vectors, the server told their length once it gave another: a model gives its
+    /// own unless told, and one that gives the length declared is told nothing it may not know.
+    fn answered(&self, batch: &[String]) -> Result<Vec<Vec<f32>>, Unanswered> {
+        use std::sync::atomic::Ordering;
+        let sized = self.sized.load(Ordering::Relaxed);
+        let wanted = self.identity.dimensions as usize;
+        let mut vectors = self.asked(batch, sized)?;
+        if !sized && vectors.iter().any(|vector| vector.len() != wanted) {
+            vectors = self.asked(batch, true).map_err(|why| match why {
+                Unanswered::Refused { why: said, .. } => Unanswered::Failed(EmbedError::Malformed(format!(
+                    "its vectors are not of {wanted} dimensions, and asked for that it answered \
+                     {said}"
+                ))),
+                failed => failed,
+            })?;
+            self.sized.store(true, Ordering::Relaxed);
+        }
+        checked(vectors, batch.len(), self.identity.dimensions).map_err(Unanswered::Failed)
+    }
+
+    /// Each of `batch` asked for alone, or none of them where the shortest is refused.
+    fn one_by_one(&self, batch: &[String]) -> Vec<Result<Vec<f32>, EmbedError>> {
+        let shortest = (0..batch.len())
+            .min_by_key(|at| batch[*at].len())
+            .unwrap_or(0);
+        let first = self.alone(&batch[shortest]);
+        if let (Err(error), true) = (&first, batch.len() > 1) {
+            return batch.iter().map(|_| Err(error.clone())).collect();
+        }
+        batch
+            .iter()
+            .enumerate()
+            .map(|(at, text)| {
+                if at == shortest {
+                    first.clone()
+                } else {
+                    self.alone(text)
+                }
+            })
+            .collect()
+    }
+
+    /// One text's vector, a text its server finds too long read in halves, whose vectors are
+    /// joined by how much of it each stands for.
+    fn alone(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+        match self.answered(std::slice::from_ref(&text.to_owned())) {
+            Ok(mut vectors) => Ok(vectors.remove(0)),
+            Err(Unanswered::Failed(error)) => Err(error),
+            Err(Unanswered::Refused { why, long }) if !long || text.len() < LEAST_HALVED => {
+                Err(EmbedError::Source(why))
+            }
+            Err(Unanswered::Refused { .. }) => {
+                let middle = halfway(text);
+                let (first, rest) = text.split_at(middle);
+                let (one, other) = (self.alone(first)?, self.alone(rest)?);
+                let (all, part) = (text.len() as f32, first.len() as f32);
+                let joined: Vec<f32> = one
+                    .iter()
+                    .zip(&other)
+                    .map(|(a, b)| (a * part + b * (all - part)) / all)
+                    .collect();
+                let length = joined.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if !(length.is_finite() && length > 0.0) {
+                    return Err(EmbedError::Malformed(
+                        "halves whose vectors cancel out".to_owned(),
+                    ));
+                }
+                Ok(joined.into_iter().map(|v| v / length).collect())
+            }
+        }
+    }
+}
+
+/// How long a busy server is waited for before it is asked once more.
+///
+/// **Provisional**: recall is a small part of a turn's start.
+const BUSY_WAIT: Duration = Duration::from_secs(2);
+
+/// Where `text` parts in two, at a space or a line's end near its middle where there is one.
+fn halfway(text: &str) -> usize {
+    let mut middle = text.len() / 2;
+    while !text.is_char_boundary(middle) {
+        middle += 1;
+    }
+    text[middle..]
+        .char_indices()
+        .take(200)
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(middle, |(at, c)| middle + at + c.len_utf8())
+        .min(text.len())
 }
 
 #[derive(serde::Deserialize)]
@@ -527,60 +782,28 @@ impl Embedder for EndpointEmbedder {
         &self.identity
     }
 
-    fn embed(&self, texts: &[String], _purpose: EmbedPurpose) -> Result<Vec<Vec<f32>>, EmbedError> {
+    fn embed(&self, texts: &[String], purpose: EmbedPurpose) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.embed_each(texts, purpose).into_iter().collect()
+    }
+
+    fn embed_each(
+        &self,
+        texts: &[String],
+        _purpose: EmbedPurpose,
+    ) -> Vec<Result<Vec<f32>, EmbedError>> {
         let mut out = Vec::with_capacity(texts.len());
         for batch in texts.chunks(MAX_BATCH) {
-            let body = serde_json::to_vec(&serde_json::json!({
-                "model": self.identity.model,
-                "input": batch,
-            }))
-            .map_err(|e| EmbedError::Source(e.to_string()))?;
-            let mut headers = vec![(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/json"),
-            )];
-            if let Some((binding, resolver)) = &self.credential {
-                // Resolved at the call, held for it alone.
-                let secret = binding
-                    .resolve(resolver.as_ref())
-                    .map_err(|e| EmbedError::Source(e.to_string()))?;
-                let value =
-                    http::HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
-                        .map_err(|_| {
-                            EmbedError::Source("the credential is not a header value".to_owned())
-                        })?;
-                headers.push((http::header::AUTHORIZATION, value));
+            match self.answered(batch) {
+                Ok(vectors) => out.extend(vectors.into_iter().map(Ok)),
+                // One of them, or all together, was too much: each for itself, the shortest
+                // first. Where that is refused too, it is not the texts that are.
+                Err(Unanswered::Refused { .. }) => out.extend(self.one_by_one(batch)),
+                Err(Unanswered::Failed(error)) => {
+                    out.extend(batch.iter().map(|_| Err(error.clone())));
+                }
             }
-            let (transport, url, count) =
-                (Arc::clone(&self.transport), self.url.clone(), batch.len());
-            let response = bounded(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| EmbedError::Source(e.to_string()))?;
-                runtime
-                    .block_on(transport.post(&url, headers, body, EMBED_TIMEOUT, Reach::Anywhere))
-                    .map_err(|e| match e {
-                        TransportError::Timeout(t) => EmbedError::Timeout(t),
-                        other => EmbedError::Source(other.to_string()),
-                    })
-            })?;
-            if !(200..300).contains(&response.status) {
-                return Err(EmbedError::Source(format!("status {}", response.status)));
-            }
-            let mut parsed: EmbeddingsResponse = serde_json::from_slice(&response.body)
-                .map_err(|e| EmbedError::Malformed(e.to_string()))?;
-            parsed.data.sort_by_key(|d| d.index);
-            if parsed.data.iter().enumerate().any(|(i, d)| d.index != i)
-                || parsed.data.len() != count
-            {
-                return Err(EmbedError::Malformed(
-                    "the vectors' indices do not match the texts".to_owned(),
-                ));
-            }
-            out.extend(parsed.data.into_iter().map(|d| d.embedding));
         }
-        checked(out, texts.len(), self.identity.dimensions)
+        out
     }
 }
 
@@ -735,6 +958,7 @@ mod tests {
         let sent = canned.sent.lock().unwrap();
         let (headers, body) = &sent[0];
         assert_eq!(body["model"], "text-embed");
+        assert!(body["dimensions"].is_null(), "told nothing it gave unasked");
         assert_eq!(body["input"], serde_json::json!(["first", "second"]));
         assert!(
             headers
@@ -802,5 +1026,124 @@ mod tests {
         let vectors = embedder.embed(&texts, EmbedPurpose::Passage).unwrap();
         assert_eq!(vectors.len(), 32);
         assert!(vectors.iter().all(|v| v.len() == 384));
+    }
+
+    /// A server that reads at most `reads` bytes of a text, and gives vectors of three unless
+    /// told another length.
+    #[derive(Debug)]
+    struct Strict {
+        reads: usize,
+        asked: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for Strict {
+        async fn post(
+            &self,
+            _: &str,
+            _: Vec<(http::HeaderName, http::HeaderValue)>,
+            body: Vec<u8>,
+            _: Duration,
+            _: Reach,
+        ) -> Result<crate::http::HttpResponse, TransportError> {
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            self.asked.lock().unwrap().push(body.clone());
+            let texts = body["input"].as_array().unwrap();
+            let long = texts.iter().any(|t| t.as_str().unwrap().len() > self.reads);
+            let length = body["dimensions"].as_u64().unwrap_or(3);
+            let data: Vec<_> = (0..texts.len())
+                .map(|index| {
+                    let vector: Vec<f32> = (0..length)
+                        .map(|at| if at == 0 { 1.0 } else { 0.0 })
+                        .collect();
+                    serde_json::json!({ "index": index, "embedding": vector })
+                })
+                .collect();
+            let (status, answer) = if long {
+                (
+                    400,
+                    serde_json::json!({ "error": { "message": "maximum context length" } }),
+                )
+            } else {
+                (200, serde_json::json!({ "data": data }))
+            };
+            Ok(crate::http::HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: answer.to_string().into_bytes(),
+                peer: None,
+            })
+        }
+    }
+
+    // A server is told a vector's length once it gave another; a text too long for it is read
+    // in halves; and one it refuses whatever is done stops none of the others.
+    #[test]
+    fn one_long_memory_stops_no_other_and_a_length_is_asked_for_where_it_differs() {
+        let strict = Arc::new(Strict {
+            reads: 700,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let embedder = EndpointEmbedder::with_transport(
+            "https://embeddings.example/v1/embeddings",
+            "text-embed",
+            2,
+            None,
+            Arc::clone(&strict) as Arc<dyn HttpTransport>,
+        )
+        .unwrap();
+        let texts = ["short".to_owned(), "a word ".repeat(300), "also".to_owned()];
+        let each = embedder.embed_each(&texts, EmbedPurpose::Passage);
+        for vector in &each {
+            assert_eq!(vector.as_ref().unwrap(), &vec![1.0, 0.0]);
+        }
+        let asked = strict.asked.lock().unwrap().len();
+        assert!(embedder.embed(&texts[..1], EmbedPurpose::Query).is_ok());
+        let all = strict.asked.lock().unwrap();
+        assert_eq!(all.len(), asked + 1, "told at once from then on");
+        assert_eq!(all.last().unwrap()["dimensions"], 2);
+    }
+
+    // A server that refuses the shortest of a batch refuses something else than a text, and
+    // is asked no more.
+    #[test]
+    fn a_server_that_takes_none_of_a_batch_is_asked_twice() {
+        let strict = Arc::new(Strict {
+            reads: 2,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let embedder = EndpointEmbedder::with_transport(
+            "https://embeddings.example/v1/embeddings",
+            "text-embed",
+            3,
+            None,
+            Arc::clone(&strict) as Arc<dyn HttpTransport>,
+        )
+        .unwrap();
+        let texts = ["shorter".to_owned(), "x".repeat(4000), "y".repeat(4000)];
+        let each = embedder.embed_each(&texts, EmbedPurpose::Passage);
+        assert!(each.iter().all(Result::is_err));
+        assert_eq!(strict.asked.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_text_its_server_never_takes_is_left_out_alone() {
+        let strict = Arc::new(Strict {
+            reads: 10,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let embedder = EndpointEmbedder::with_transport(
+            "https://embeddings.example/v1/embeddings",
+            "text-embed",
+            3,
+            None,
+            strict as Arc<dyn HttpTransport>,
+        )
+        .unwrap();
+        let texts = ["short".to_owned(), "x".repeat(100)];
+        let each = embedder.embed_each(&texts, EmbedPurpose::Passage);
+        assert!(each[0].is_ok());
+        let why = each[1].as_ref().unwrap_err().to_string();
+        assert!(why.contains("maximum context length"), "{why}");
     }
 }

@@ -62,6 +62,40 @@ fn adapter(url: &str) -> GoogleAdapter {
     )
 }
 
+// Gemini 4 takes `minimal` of Google's own API and not on Google Cloud, where it is refused
+// before it is sent.
+#[tokio::test]
+async fn a_level_google_cloud_does_not_take_is_not_sent_there() {
+    let deployment = |endpoint: &str| GoogleDeployment {
+        model: "gemini-4-flash".into(),
+        endpoint: endpoint.into(),
+        constraints: adapter(endpoint).constraints().clone(),
+        binding: CredentialBinding::for_provider(
+            CredentialBindingId::generate(),
+            "google",
+            "google",
+            None,
+        ),
+        timeout: Duration::from_millis(1),
+    };
+    let ask = async |endpoint: &str| {
+        let adapter = GoogleAdapter::new(
+            deployment(endpoint),
+            Arc::new(Key),
+            Arc::new(HyperTransport::new().unwrap()),
+        );
+        let mut request = request_of(Vec::new());
+        request.reasoning = ReasoningIntensity::Minimal;
+        adapter.invoke(request).await.unwrap_err().class
+    };
+    let cloud = "https://aiplatform.googleapis.com/v1/projects/p/locations/global/interactions";
+    assert_eq!(ask(cloud).await, ErrorClass::UnsupportedParameter);
+    assert_ne!(
+        ask("http://127.0.0.1:1/v1beta/interactions").await,
+        ErrorClass::UnsupportedParameter
+    );
+}
+
 fn said(role: SemanticRole, text: &str) -> SemanticMessage {
     SemanticMessage::text(role, ContextAuthority::ActiveTaskState, text)
 }

@@ -16,10 +16,10 @@ step differs, as the kind needs.
 
 | Kind | `--provider` | Its name by default | What the third step asks | Where the model list comes from |
 | --- | --- | --- | --- | --- |
-| Anthropic | `anthropic` | `anthropic` | how oath gets access: a key, a browser sign-in with `ant`, another program that prints access, or this machine's own identity ([Anthropic with no API key](anthropic-without-a-key.md)); then what that way needs | Anthropic's model list with a key, and the catalog |
+| Anthropic | `anthropic` | `anthropic` | how oath gets access: a key, a browser sign-in with `ant`, another program that prints access, this machine's own identity ([Anthropic with no API key](anthropic-without-a-key.md)), or a cloud you pay ([Models through a cloud](clouds.md)); then what that way needs | Anthropic's model list with a key, and the catalog |
 | ChatGPT plan | `chatgpt` | `chatgpt` | a name for the account, and a sign-in to it in a browser | your plan's model list, and the catalog |
-| Google Gemini API key | `google` | `google` | the address, Google's own or a gateway's, and the key, typed with the echo off | Google's model list, and the catalog |
-| OpenAI API key | `openai` | `openai` | the address, OpenAI's own or a gateway's, and the key, typed with the echo off | OpenAI's model list, and the catalog |
+| Google Gemini API key | `google` | `google` | the key, typed with the echo off, and the address, Google's own or a gateway's; or a project on Google Cloud ([Models through a cloud](clouds.md)) | Google's model list, and the catalog |
+| OpenAI API key | `openai` | `openai` | how oath gets access: a key, this machine's own identity, a program that prints access, or Amazon or Microsoft ([Models through a cloud](clouds.md)); then what that way needs | OpenAI's model list, and the catalog |
 | OpenAI-compatible server | `compatible` | `compatible` | the server's address, whether plain HTTP to it stays on this network, and whether it needs a key | the server's own model list, and the catalog |
 
 **Gemini.** A key is made at `https://aistudio.google.com/apikey`. Gemini Neon

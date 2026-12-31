@@ -41,6 +41,7 @@ pub use oath_execution::credential::{
 pub use oath_inference::configuration::DeploymentDeclaration as Deployment;
 pub use oath_inference::discovery::{self, DiscoveryError, Draft, Listed, Listing};
 pub use oath_inference::known_models::{self, KnownModel};
+pub use oath_inference::places;
 
 /// Whether the keyring account `account`, of service [`KEYRING_SERVICE`],
 /// holds access a cloud identity was given, which runs out within a day and is
@@ -90,6 +91,36 @@ pub struct DiscoveryTarget {
     /// The binding whose material the listing is asked with, and its
     /// sources.
     pub binding: Option<(String, Vec<CredentialSource>)>,
+    /// The workspace its calls are made in, where its place asks one.
+    pub workspace: Option<String>,
+    /// What its requests carry besides.
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+impl DiscoveryTarget {
+    /// `provider`'s endpoint `endpoint`, with nothing more said of it.
+    #[must_use]
+    pub fn at(provider: ProviderKind, endpoint: &str) -> Self {
+        Self {
+            provider,
+            endpoint: endpoint.to_owned(),
+            local_network: false,
+            binding: None,
+            workspace: None,
+            headers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Where its listing is asked.
+    fn place(&self) -> discovery::Place<'_> {
+        discovery::Place {
+            provider: self.provider,
+            endpoint: &self.endpoint,
+            reach: reach(self.local_network),
+            workspace: self.workspace.as_deref(),
+            beside: Some(&self.headers),
+        }
+    }
 }
 
 /// The deployment `target` names in the system's or the person's
@@ -107,12 +138,7 @@ pub fn discovery_target(
     if target.contains("://") {
         discovery::origin(target)
             .ok_or_else(|| format!("{target:?} is not an http or https URL"))?;
-        return Ok(DiscoveryTarget {
-            provider: ProviderKind::OpenaiCompatible,
-            endpoint: target.to_owned(),
-            local_network: false,
-            binding: None,
-        });
+        return Ok(DiscoveryTarget::at(ProviderKind::OpenaiCompatible, target));
     }
     let declared = crate::models::read_declarations(directories).map_err(|e| e.to_string())?;
     let deployment = declared
@@ -161,6 +187,8 @@ pub fn discovery_target(
         endpoint: deployment.endpoint.clone(),
         local_network: deployment.local_network,
         binding,
+        workspace: deployment.workspace.clone(),
+        headers: deployment.headers.clone(),
     })
 }
 
@@ -525,7 +553,7 @@ pub fn resolve_key(name: &str, sources: &[CredentialSource]) -> Result<Secret, C
     HostCredentialResolver::system().resolve(name, sources)
 }
 
-/// Ask `provider`'s endpoint what it serves, with `credential` where it
+/// Ask `target`'s endpoint what it serves, with the key `credential` where it
 /// needs one: HTTPS anywhere and plain HTTP to loopback, or, for a
 /// compatible deployment on this host's network, that network alone.
 ///
@@ -533,17 +561,42 @@ pub fn resolve_key(name: &str, sources: &[CredentialSource]) -> Result<Secret, C
 ///
 /// Returns [`DiscoveryError`] when the listing cannot be had.
 pub async fn list_models(
-    provider: ProviderKind,
-    endpoint: &str,
+    target: &DiscoveryTarget,
     credential: Option<&Secret>,
-    local_network: bool,
 ) -> Result<Listing, DiscoveryError> {
     let transport = transport().map_err(|detail| DiscoveryError::Transport {
-        url: endpoint.to_owned(),
+        url: target.endpoint.clone(),
         detail,
     })?;
-    let reach = reach(local_network);
-    discovery::list(&transport, provider, endpoint, credential, reach).await
+    discovery::list(&transport, &target.place(), credential).await
+}
+
+/// As [`list_models`], asked with no key, as a deployment read from `source` is reached: what
+/// it is given access by is run or exchanged as a call of its would have it.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError`] when the listing cannot be had.
+pub async fn list_by(
+    target: &DiscoveryTarget,
+    source: &CredentialSource,
+) -> Result<Listing, DiscoveryError> {
+    let failed = |detail: String| DiscoveryError::Transport {
+        url: target.endpoint.clone(),
+        detail,
+    };
+    let transport = transport().map_err(failed)?;
+    let identities = crate::cloud_identity::CloudIdentities::host().map_err(failed)?;
+    let access = match source {
+        CredentialSource::AwsCommand(_) => identities
+            .sessions("setup", source)
+            .map(|sessions| oath_inference::access::Access::signed(std::sync::Arc::new(sessions))),
+        _ => identities
+            .of("setup", source)
+            .map(|identity| oath_inference::access::Access::tokens(std::sync::Arc::new(identity))),
+    }
+    .map_err(failed)?;
+    discovery::list_by(&transport, &target.place(), &access).await
 }
 
 fn transport() -> Result<oath_inference::http::HyperTransport, String> {

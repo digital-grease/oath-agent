@@ -409,6 +409,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0056_speed.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 57,
+        name: "ways_in",
+        sql: include_str!("migrations/0057_ways_in.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version
@@ -3227,6 +3233,63 @@ mod tests {
             set(all, "1000, 500, NULL, 'LOST'").is_err(),
             "no such billing"
         );
+    }
+
+    // 0057 rebuilds `credential_bindings` again, keeping every row, and admits a cloud
+    // identity's three further sources, each a deployment's and a cloud identity's alone.
+    #[test]
+    fn migration_0057_keeps_every_binding_and_admits_the_further_ways_in() {
+        let connection = store_before(Schema::Operational, 57);
+        connection
+            .execute_batch(
+                "INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                 VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        let binding = |name: &str, kind: &str, target: &str, source: &str| {
+            connection.execute(
+                "INSERT INTO credential_bindings (id, name, credential_type,
+                     provider_or_integration, principal_id, storage_ref, status)
+                 VALUES (?1, ?1, ?2, ?3, 'principal_1', ?4, 'ACTIVE')",
+                rusqlite::params![name, kind, target, format!("[{source}]")],
+            )
+        };
+        const ACCESS: &str = r#"{"kind":"ACCESS_COMMAND","command":["ant"]}"#;
+        const NEW: [&str; 3] = [
+            r#"{"kind":"OPENAI_FEDERATION","identity_provider":"i","service_account":"s","identity":{"kind":"FILE","path":"/t"}}"#,
+            r#"{"kind":"GOOGLE_CREDENTIALS","from":{"kind":"MACHINE"}}"#,
+            r#"{"kind":"AWS_COMMAND","command":["aws"]}"#,
+        ];
+        binding("printed", "CLOUD_IDENTITY", "deployment:a", ACCESS).unwrap();
+        for source in NEW {
+            assert!(binding("early", "CLOUD_IDENTITY", "deployment:a", source).is_err());
+        }
+        let before = every_row(&connection);
+        migrate_between(&connection, Schema::Operational, 57, 58);
+        assert_eq!(
+            every_row(&connection),
+            before,
+            "every table, column and row kept"
+        );
+        for (n, source) in NEW.iter().enumerate() {
+            binding(
+                &format!("new-{n}"),
+                "CLOUD_IDENTITY",
+                "deployment:a",
+                source,
+            )
+            .unwrap();
+            for (kind, target) in [
+                ("CLOUD_IDENTITY", "github"),
+                ("CLOUD_IDENTITY", "process:x"),
+                ("API_KEY", "deployment:a"),
+            ] {
+                assert!(
+                    binding("wrong", kind, target, source).is_err(),
+                    "{kind} {target}"
+                );
+            }
+        }
     }
 
     // 0051 rebuilds `credential_bindings`, keeping its every column and row, a

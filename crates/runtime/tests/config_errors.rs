@@ -805,6 +805,7 @@ fn the_daily_settings_are_read_and_a_wrong_value_sets_the_file_aside() {
     assert_eq!(
         values.memory.embedding,
         Some(oath_runtime::settings::EmbeddingKey::Endpoint {
+            local_network: false,
             endpoint: "http://127.0.0.1:8081/v1/embeddings".into(),
             model: "nomic-embed-text".into(),
             dimensions: 768,

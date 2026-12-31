@@ -182,10 +182,10 @@ pub fn valid_host_id(id: &str) -> bool {
 pub enum ClientChoice {
     /// A new account: register a client for it.
     Register,
-    /// An account signed in before, with the client it was issued. No hint
-    /// of the account is sent: the URL is handed to a browser as a process
-    /// argument other users can read, so the person chooses the account
-    /// there.
+    /// An account signed in before, with the client it was issued. The URL
+    /// shown names no account, since a browser is handed it as a process
+    /// argument other users can read: the hint of one goes to the person's own
+    /// browser by another way ([`Attempt::hinted_url`]).
     Returning {
         /// The issued client.
         client_id: String,
@@ -240,7 +240,7 @@ impl Attempt {
     /// What this attempt asks OpenAI for, for host `host_id`: a
     /// registration or the returning client, every scope, and the API as
     /// the resource.
-    fn request(&self, host_id: &str) -> AuthorizationRequest {
+    fn request(&self, host_id: &str, hint: Option<&Secret>) -> AuthorizationRequest {
         let mut parameters = Vec::new();
         let client_id = match &self.client {
             ClientChoice::Register => {
@@ -254,6 +254,9 @@ impl Attempt {
                 client_id.clone()
             }
         };
+        if let Some(hint) = hint {
+            parameters.push(("id_token_hint".to_owned(), hint.expose_to_send().to_owned()));
+        }
         parameters.push(("ext_agent_host_id".to_owned(), host_id.to_owned()));
         AuthorizationRequest {
             client_id,
@@ -268,7 +271,16 @@ impl Attempt {
     #[must_use]
     pub fn authorization_url(&self, issuer: &Issuer, host_id: &str) -> Secret {
         self.attempt
-            .authorization_url(&issuer.server(), &self.request(host_id))
+            .authorization_url(&issuer.server(), &self.request(host_id, None))
+    }
+
+    /// [`Attempt::authorization_url`], with `id_token`, who signed in before, so the person
+    /// is not asked which of their accounts they mean. It says who they are, so it is sent
+    /// to their own browser and shown nowhere.
+    #[must_use]
+    pub fn hinted_url(&self, issuer: &Issuer, host_id: &str, id_token: &Secret) -> Secret {
+        self.attempt
+            .authorization_url(&issuer.server(), &self.request(host_id, Some(id_token)))
     }
 
     /// The callback checked against this attempt at `issuer`: the client to

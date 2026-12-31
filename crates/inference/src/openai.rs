@@ -81,7 +81,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderValue;
 use oath_core::ids::InvocationId;
 use oath_core::inference::{
     FinishReason, ModelConstraints, ReasoningIntensity, ServingNote, Usage,
@@ -89,12 +89,13 @@ use oath_core::inference::{
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::access::{Access, Call, KeyIn};
 use crate::configuration::{PromptCache, ThinkingShown};
 use crate::contract::{
     Arrived, InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream,
     ProviderAdapter, ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
 };
-use crate::credential::{Access, CredentialBinding, CredentialResolver, Secret, TokenSource};
+use crate::credential::{CredentialBinding, CredentialResolver, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
 use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
@@ -539,12 +540,12 @@ pub struct OpenaiAdapter {
     counts: AtomicBool,
     /// What is a compatible server's own, where it is one's.
     server: Option<Server>,
+    /// Whether it is paid for by a person's plan.
+    plan: bool,
 }
 
 /// What a server of a person's own that speaks this API has beside OpenAI's.
 struct Server {
-    /// Whether it asks for a credential.
-    asks_who: bool,
     /// Where its calls may connect.
     reach: Reach,
     /// Fields its operator has every request carry.
@@ -568,9 +569,19 @@ impl OpenaiAdapter {
         resolver: Arc<dyn CredentialResolver>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
+        Self::reached_by(deployment, Access::key(resolver), transport)
+    }
+
+    /// An adapter for `deployment`, `access` saying who calls.
+    #[must_use]
+    pub fn reached_by(
+        deployment: OpenaiDeployment,
+        access: Access,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
         Self {
             deployment,
-            access: Access::Key(resolver),
+            access,
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
@@ -583,6 +594,7 @@ impl OpenaiAdapter {
             asks: crate::serving::Asks::default(),
             counts: AtomicBool::new(true),
             server: None,
+            plan: false,
         }
     }
 
@@ -593,7 +605,7 @@ impl OpenaiAdapter {
     #[must_use]
     pub fn on_a_server(
         deployment: crate::compatible::CompatibleDeployment,
-        resolver: Arc<dyn CredentialResolver>,
+        access: Access,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         let crate::compatible::CompatibleDeployment {
@@ -605,7 +617,6 @@ impl OpenaiAdapter {
             reach,
             request,
         } = deployment;
-        let asks_who = binding.is_some();
         let binding = binding.unwrap_or_else(|| CredentialBinding {
             id: oath_core::ids::CredentialBindingId::generate(),
             name: "none".to_owned(),
@@ -628,12 +639,8 @@ impl OpenaiAdapter {
                 summary: false,
                 ..Takes::ALL
             }),
-            server: Some(Server {
-                asks_who,
-                reach,
-                request,
-            }),
-            ..Self::new(deployment, resolver, transport)
+            server: Some(Server { reach, request }),
+            ..Self::reached_by(deployment, access, transport)
         }
     }
 
@@ -654,21 +661,10 @@ impl OpenaiAdapter {
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         Self {
-            deployment,
-            access: Access::Tokens(plan),
-            transport,
-            inflight: Arc::new(Mutex::new(HashMap::new())),
-            bounds: crate::sse::StreamBounds::default(),
-            refuses_state: AtomicBool::new(false),
-            cache: PromptCache::default(),
-            shown: ThinkingShown::default(),
-            takes: Mutex::new(Takes::ALL),
-            refused: fitting::Refused::default(),
-            files: crate::files::Refusals::default(),
-            asks: crate::serving::Asks::default(),
             // The plan's route documents no way to ask.
             counts: AtomicBool::new(false),
-            server: None,
+            plan: true,
+            ..Self::reached_by(deployment, Access::tokens(plan), transport)
         }
     }
 
@@ -676,7 +672,7 @@ impl OpenaiAdapter {
     /// deployments have that is renewed.
     #[must_use]
     pub const fn on_a_plan(&self) -> bool {
-        matches!(self.access, Access::Tokens(_))
+        self.plan
     }
 
     /// The same adapter, asking to be served as `serving` says: a deployment's `speed` and
@@ -684,6 +680,13 @@ impl OpenaiAdapter {
     #[must_use]
     pub fn served_as(mut self, serving: crate::serving::Serving) -> Self {
         self.asks = crate::serving::Asks::of(serving);
+        self
+    }
+
+    /// The same adapter, each of its calls said to be for `person`: a deployment's `identify`.
+    #[must_use]
+    pub fn known_as(mut self, person: Option<String>) -> Self {
+        self.asks.known_as(person);
         self
     }
 
@@ -1132,49 +1135,30 @@ impl OpenaiAdapter {
         })
     }
 
-    async fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let secret = self.credential().await?;
-        self.headers_with(secret.as_ref())
-    }
-
-    /// The bearer this call sends: the binding's key, or the plan's access.
-    /// A call without one is never sent.
-    async fn credential(&self) -> Result<Option<Secret>, ProviderError> {
-        if self.server.as_ref().is_some_and(|server| !server.asks_who) {
-            return Ok(None);
-        }
-        self.access
-            .credential(&self.deployment.binding)
-            .await
-            .map(Some)
-    }
-
-    fn headers_with(
-        &self,
-        secret: Option<&Secret>,
-    ) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let json = (
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        let Some(secret) = secret else {
-            return Ok(vec![json]);
-        };
-        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
-            .map_err(|_| {
-                ProviderError::new(
-                    ErrorClass::Authentication,
-                    format!(
-                        "credential binding {} holds material that is not a valid header value",
-                        self.deployment.binding.name
-                    ),
-                )
-                .not_sent()
-            })?;
-        // Kept out of any debug rendering of the request, and out of HPACK's
-        // dynamic table on HTTP/2.
-        bearer.set_sensitive(true);
-        Ok(vec![(http::header::AUTHORIZATION, bearer), json])
+    /// `body` as it is sent to `url`, but for who is calling.
+    fn call<'a>(
+        &'a self,
+        url: &'a str,
+        body: &Value,
+        request: &InferenceRequest,
+    ) -> Result<Call<'a>, ProviderError> {
+        Ok(Call {
+            binding: Some(&self.deployment.binding),
+            url,
+            headers: vec![(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body: serde_json::to_vec(body).map_err(|e| {
+                ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
+            })?,
+            timeout: self.deployment.timeout,
+            reach: reach(self.reach(), request),
+            key_in: match crate::places::cloud(&self.deployment.endpoint) {
+                Some(crate::places::Cloud::Azure) => KeyIn::Header("api-key"),
+                _ => KeyIn::Bearer,
+            },
+        })
     }
 
     /// What `request` came to, its files left out where the server takes none, or not one
@@ -1301,23 +1285,8 @@ impl OpenaiAdapter {
     ) -> Result<InferenceResult, ProviderError> {
         let kept = Kept::from(&rendering);
         let Rendering { body, names, .. } = rendering;
-        // Resolved after rendering, so a request this deployment cannot carry
-        // never reads the credential at all.
-        let headers = self.headers().await?;
-        let body = serde_json::to_vec(&body).map_err(|e| {
-            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
-        })?;
-        let response = self
-            .transport
-            .post(
-                &self.deployment.endpoint,
-                headers,
-                body,
-                self.deployment.timeout,
-                reach(self.reach(), request),
-            )
-            .await
-            .map_err(transport_error)?;
+        let call = self.call(&self.deployment.endpoint, &body, request)?;
+        let response = self.access.send(self.transport.as_ref(), call).await?;
         reached_through(
             &response,
             normalize(
@@ -2284,14 +2253,16 @@ impl ProviderAdapter for OpenaiAdapter {
         let rendering = self
             .render_with(request, Images::Sent(&prepared), &self.sending(request))
             .ok()?;
-        let headers = self.headers().await.ok()?;
-        let endpoint = format!("{}/input_tokens", self.deployment.endpoint);
-        crate::wire::count(
+        let mut body = rendering.body;
+        body.as_object_mut()?
+            .retain(|key, _| KEYS.contains(&key.as_str()));
+        let url = format!("{}/input_tokens", self.deployment.endpoint);
+        let call = self.call(&url, &body, request).ok()?;
+        crate::wire::counted(
+            &self.access,
             self.transport.as_ref(),
-            &endpoint,
-            headers,
-            rendering.body,
-            &KEYS,
+            call,
+            "input_tokens",
             request,
             &self.counts,
         )
@@ -2383,42 +2354,8 @@ impl OpenaiAdapter {
             mut body, names, ..
         } = rendering;
         body["stream"] = Value::Bool(true);
-        let mut secret = self.credential().await?;
-        let mut body = serde_json::to_vec(&body).map_err(|e| {
-            ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
-        })?;
-        // Sent once more, with other access, where the plan's is refused.
-        let mut spare = self.access.renews().then(|| body.clone());
-        let mut response = loop {
-            let response = self
-                .transport
-                .post_streaming(
-                    &self.deployment.endpoint,
-                    self.headers_with(secret.as_ref())?,
-                    std::mem::take(&mut body),
-                    self.deployment.timeout,
-                    reach(self.reach(), &request),
-                )
-                .await
-                .map_err(transport_error)?;
-            let other = match &secret {
-                Some(secret) => {
-                    self.access
-                        .instead_of(
-                            &self.deployment.binding,
-                            secret,
-                            response.status,
-                            spare.is_some(),
-                        )
-                        .await?
-                }
-                None => None,
-            };
-            let (Some(other), Some(again)) = (other, spare.take()) else {
-                break response;
-            };
-            (secret, body) = (Some(other), again);
-        };
+        let call = self.call(&self.deployment.endpoint, &body, &request)?;
+        let mut response = self.access.stream(self.transport.as_ref(), call).await?;
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("x-request-id").map(str::to_owned);
         if response.status != 200 {
@@ -2430,7 +2367,6 @@ impl OpenaiAdapter {
                 .map_err(|e| transport_error(e).reported())?;
             return Err(error_from(&whole, request_id).with_reached(reached));
         }
-        drop(secret);
         if !crate::sse::is_event_stream(&mut response).await {
             let whole = response.collect().await.map_err(transport_error)?;
             let schema_requested = request.output_schema.is_some();

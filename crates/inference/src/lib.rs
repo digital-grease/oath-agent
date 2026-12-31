@@ -193,8 +193,10 @@
 //! the images sent as their own bytes counted first.
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod allowance;
 pub mod anthropic;
+pub mod aws;
 pub mod catalog;
 pub mod chain;
 pub mod chatgpt;
@@ -211,11 +213,13 @@ pub mod federation;
 pub mod files;
 mod fitting;
 pub mod google;
+pub mod google_credentials;
 pub mod health;
 pub mod http;
 pub mod known_models;
 pub mod oauth;
 pub mod openai;
+pub mod places;
 pub mod probe;
 pub mod routing;
 pub mod scale;

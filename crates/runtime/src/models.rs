@@ -36,6 +36,7 @@ use oath_core::inference::{
     ModelLifecycle, Pricing, ProviderKind, WorkloadClass, deployment_binding_target,
 };
 use oath_core::time::{Clock, Timestamp};
+use oath_inference::access::Access;
 use oath_inference::anthropic::{AnthropicAdapter, AnthropicDeployment};
 use oath_inference::catalog::{ModelRegistry, RegisteredDeployment, constraints_of};
 use oath_inference::compatible::{CompatibleAdapter, CompatibleDeployment};
@@ -774,6 +775,9 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
             prompt_cache: configuration::PromptCache::default(),
             serving: oath_inference::serving::Serving::default(),
             request: serde_json::Map::new(),
+            headers: std::collections::BTreeMap::new(),
+            identify: false,
+            workspace: None,
             thinking_shown: configuration::ThinkingShown::default(),
             digest: String::new(),
         },
@@ -921,6 +925,13 @@ fn plan_account(
             "is on a ChatGPT plan and declares a price; a plan is not billed per token".to_owned(),
         );
     }
+    if !planned.deployment.headers.is_empty() || planned.deployment.identify {
+        return refuse(
+            "is on a ChatGPT plan, which is asked as its account and carries neither `headers` \
+             nor `identify`"
+                .to_owned(),
+        );
+    }
     if config.accounts.is_none() {
         return refuse(format!(
             "is on the ChatGPT plan of account `{account}`, and this host keeps no accounts"
@@ -929,14 +940,16 @@ fn plan_account(
     Ok(Some(account.clone()))
 }
 
-/// The access of `planned`'s cloud identity, if its binding is one, once
-/// every rule such a deployment keeps holds: it is Anthropic's, at Anthropic's
-/// one endpoint, and the host has somewhere to keep what it is given.
+/// The access of `planned`'s cloud identity, if its binding is one, once every rule such a
+/// deployment keeps holds: what an exchange gives goes to the provider it was made with and
+/// nowhere else, a cloud's to that cloud's own addresses, and the host has somewhere to keep
+/// it. What a program of the person's prints goes to the address the person wrote beside it.
 fn cloud_identity(
     planned: &Planned,
     binding: Option<&oath_core::inference::CredentialBinding>,
     config: &RuntimeConfig,
-) -> RuntimeResult<Option<crate::cloud_identity::CloudIdentity>> {
+) -> RuntimeResult<Option<Access>> {
+    use oath_inference::places::{Cloud, cloud};
     let Some(binding) = binding.filter(|b| b.credential_type == CredentialType::CloudIdentity)
     else {
         return Ok(None);
@@ -950,12 +963,6 @@ fn cloud_identity(
     let [source] = binding.storage_ref.as_slice() else {
         return refuse("names a cloud identity that is not read from one source".to_owned());
     };
-    if planned.deployment.provider != ProviderKind::Anthropic {
-        return refuse(format!(
-            "is of {}, and a `CLOUD_IDENTITY` credential serves an `anthropic` deployment only",
-            planned.deployment.provider.config_name()
-        ));
-    }
     let Some(identities) = &config.cloud_identities else {
         return refuse(
             "has a `CLOUD_IDENTITY` credential, and this host has no state directory to keep \
@@ -963,17 +970,149 @@ fn cloud_identity(
                 .to_owned(),
         );
     };
-    let endpoint = &identities.endpoints().messages;
-    if planned.deployment.endpoint != *endpoint {
-        return refuse(format!(
-            "has a `CLOUD_IDENTITY` credential, whose access is sent to {endpoint} alone, never \
-             anywhere else"
-        ));
+    let (provider, endpoint) = (planned.deployment.provider, &planned.deployment.endpoint);
+    let endpoints = identities.endpoints();
+    // Why a federation's access may not serve this deployment.
+    let misplaced = |of: ProviderKind, to: &[String]| {
+        if provider != of {
+            Some(format!(
+                "is of {}, and its credential is a federation with {}, whose access serves that \
+                 provider's deployments only",
+                provider.config_name(),
+                of.config_name()
+            ))
+        } else if !to.contains(endpoint) {
+            Some(format!(
+                "has a `CLOUD_IDENTITY` credential, whose access is sent to {} alone, never \
+                 anywhere else",
+                to.join(" or ")
+            ))
+        } else {
+            None
+        }
+    };
+    match source {
+        CredentialSource::AnthropicFederation { .. } => {
+            let to = std::slice::from_ref(&endpoints.messages);
+            if let Some(why) = misplaced(ProviderKind::Anthropic, to) {
+                return refuse(why);
+            }
+        }
+        CredentialSource::OpenaiFederation { .. } => {
+            if let Some(why) = misplaced(ProviderKind::Openai, &endpoints.openai) {
+                return refuse(why);
+            }
+        }
+        CredentialSource::AccessCommand(_)
+            if endpoint.starts_with("http://")
+                && !oath_inference::http::is_this_machine(endpoint) =>
+        {
+            return refuse(
+                "has access a program prints, which is sent by HTTPS, or to this machine: over \
+                 plain HTTP whoever shares the network reads it"
+                    .to_owned(),
+            );
+        }
+        CredentialSource::GoogleCredentials { .. }
+            if cloud(endpoint) != Some(Cloud::Google) && !endpoints.stands_for_google(endpoint) =>
+        {
+            return refuse(
+                "has Google's credentials, whose access is sent to Google's own addresses for \
+                 models alone: `aiplatform.googleapis.com`, those of its regions, and \
+                 `claude.googleapis.com`"
+                    .to_owned(),
+            );
+        }
+        CredentialSource::AwsCommand(_) => {
+            if !matches!(cloud(endpoint), Some(Cloud::Amazon(_))) {
+                return refuse(
+                    "has a session of Amazon's, which signs requests to Amazon's own addresses \
+                     for models alone: `bedrock-runtime.<region>.amazonaws.com`, \
+                     `bedrock-mantle.<region>.api.aws` and \
+                     `aws-external-anthropic.<region>.api.aws`"
+                        .to_owned(),
+                );
+            }
+            return identities
+                .sessions(&binding.name, source)
+                .map(|sessions| Some(Access::signed(Arc::new(sessions))))
+                .or_else(|why| refuse(format!("has a credential that signs nothing: {why}")));
+        }
+        _ => {}
     }
     identities
         .of(&binding.name, source)
-        .map(Some)
+        .map(|identity| Some(Access::tokens(Arc::new(identity))))
         .or_else(|why| refuse(format!("has a credential that gives no access: {why}")))
+}
+
+/// `binding`, a deployment's of `provider`, as an adapter names it.
+fn named(
+    binding: oath_core::inference::CredentialBinding,
+    provider: ProviderKind,
+) -> CredentialBinding {
+    CredentialBinding {
+        id: binding.id,
+        name: binding.name,
+        kind: match binding.credential_type {
+            CredentialType::CloudIdentity => CredentialKind::CloudIdentity,
+            CredentialType::Subscription => CredentialKind::Subscription,
+            _ => CredentialKind::ApiKey,
+        },
+        provider: provider.config_name().to_owned(),
+        sources: binding.storage_ref,
+    }
+}
+
+/// Who calls for `planned`, by `binding`: its key, its cloud identity, or nobody where its
+/// server asks nobody; and what each of its requests carries besides.
+fn caller(
+    planned: &Planned,
+    binding: Option<&oath_core::inference::CredentialBinding>,
+    config: &RuntimeConfig,
+    resolver: &Arc<dyn CredentialResolver>,
+) -> RuntimeResult<Access> {
+    let access = match cloud_identity(planned, binding, config)? {
+        Some(access) => access,
+        None if binding.is_some() => Access::key(Arc::clone(resolver)),
+        None => Access::nobody(),
+    };
+    Ok(access.with_headers(oath_inference::access::beside(&planned.deployment.headers)))
+}
+
+/// The identifier `planned`'s calls say their person by, where its person turned that on: 128
+/// bits this machine made once, hashed, so it names nobody and is the same each time.
+fn person(planned: &Planned, config: &RuntimeConfig) -> RuntimeResult<Option<String>> {
+    if !planned.deployment.identify {
+        return Ok(None);
+    }
+    let state = match (&config.accounts, &config.cloud_identities) {
+        (Some(accounts), _) => Ok(accounts.state().clone()),
+        (None, Some(identities)) => Ok(identities.store().state().clone()),
+        (None, None) => oath_execution::account::StateDirectory::host().map_err(|e| e.to_string()),
+    };
+    state
+        .and_then(|state| {
+            state
+                .host_id(crate::accounts::new_host_id)
+                .map_err(|e| e.to_string())
+        })
+        .map(|id| {
+            let mut name =
+                blake3::derive_key("oath 2026-12-29 the person a call is for", id.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+            name.truncate(32);
+            Some(name)
+        })
+        .map_err(|why| {
+            RuntimeError::Configuration(format!(
+                "deployment `{}` says which person its calls are for, and this machine's \
+                 identity cannot be kept: {why}",
+                planned.deployment.name
+            ))
+        })
 }
 
 /// A deployment `models.toml` declares, ready to be probed: its records, as a host start records them, and
@@ -1399,16 +1538,17 @@ fn adapter(
             use oath_inference::transcription::{TranscriptionAdapter, TranscriptionDeployment};
             if binding
                 .as_ref()
-                .is_some_and(|binding| binding.credential_type != CredentialType::ApiKey)
+                .is_some_and(|binding| binding.credential_type == CredentialType::Subscription)
                 || deployment.provider == ProviderKind::Anthropic
             {
                 return Err(RuntimeError::Configuration(format!(
-                    "deployment `{}` writes down what is said, which only a key of OpenAI's or \
-                     Google's, or a server of your own, serves",
+                    "deployment `{}` writes down what is said, which OpenAI's API, Google's or a \
+                     server of your own serves, and no plan",
                     deployment.name
                 )));
             }
-            Ok(Arc::new(TranscriptionAdapter::new(
+            let access = caller(planned, binding.as_ref(), config, resolver)?;
+            Ok(Arc::new(TranscriptionAdapter::reached_by(
                 TranscriptionDeployment {
                     provider: deployment.provider,
                     model: deployment.provider_model.clone(),
@@ -1431,45 +1571,31 @@ fn adapter(
                         oath_inference::http::Reach::Anywhere
                     },
                 },
-                Arc::clone(resolver),
+                access,
                 https()?,
             )))
         }
         AdapterPlan::Configured => match deployment.provider {
             ProviderKind::Anthropic => {
                 let binding = binding.expect("a live deployment of Anthropic names its binding");
-                let cloud_identity = cloud_identity(planned, Some(&binding), config)?;
+                let access = caller(planned, Some(&binding), config, resolver)?;
                 let declared = AnthropicDeployment {
                     model: deployment.provider_model.clone(),
                     endpoint: deployment.endpoint.clone(),
                     constraints,
-                    binding: CredentialBinding {
-                        id: binding.id,
-                        name: binding.name,
-                        kind: if cloud_identity.is_some() {
-                            CredentialKind::CloudIdentity
-                        } else {
-                            CredentialKind::ApiKey
-                        },
-                        provider: ProviderKind::Anthropic.config_name().to_owned(),
-                        sources: binding.storage_ref,
-                    },
+                    binding: named(binding, ProviderKind::Anthropic),
                     timeout: planned
                         .deployment
                         .timeout
                         .unwrap_or(oath_inference::anthropic::DEFAULT_TIMEOUT),
                 };
-                let adapter = match cloud_identity {
-                    Some(identity) => {
-                        AnthropicAdapter::on_tokens(declared, Arc::new(identity), https()?)
-                    }
-                    None => AnthropicAdapter::new(declared, Arc::clone(resolver), https()?),
-                };
                 Ok(Arc::new(
-                    adapter
+                    AnthropicAdapter::reached_by(declared, access, https()?)
+                        .in_workspace(planned.deployment.workspace.clone())
                         .with_stream_bounds(stream_bounds(&planned.deployment))
                         .with_prompt_cache(planned.deployment.prompt_cache)
                         .served_as(planned.deployment.serving)
+                        .known_as(person(planned, config)?)
                         .with_thinking_shown(planned.deployment.thinking_shown),
                 ))
             }
@@ -1534,54 +1660,45 @@ fn adapter(
                         .with_thinking_shown(planned.deployment.thinking_shown),
                     ));
                 }
+                let access = caller(planned, Some(&binding), config, resolver)?;
                 Ok(Arc::new(
-                    OpenaiAdapter::new(
+                    OpenaiAdapter::reached_by(
                         OpenaiDeployment {
                             model: deployment.provider_model.clone(),
                             endpoint: deployment.endpoint.clone(),
                             constraints,
-                            binding: CredentialBinding {
-                                id: binding.id,
-                                name: binding.name,
-                                kind: CredentialKind::ApiKey,
-                                provider: ProviderKind::Openai.config_name().to_owned(),
-                                sources: binding.storage_ref,
-                            },
+                            binding: named(binding, ProviderKind::Openai),
                             timeout: planned
                                 .deployment
                                 .timeout
                                 .unwrap_or(oath_inference::openai::DEFAULT_TIMEOUT),
                         },
-                        Arc::clone(resolver),
+                        access,
                         https()?,
                     )
                     .with_stream_bounds(stream_bounds(&planned.deployment))
                     .with_prompt_cache(planned.deployment.prompt_cache)
                     .served_as(planned.deployment.serving)
+                    .known_as(person(planned, config)?)
                     .with_thinking_shown(planned.deployment.thinking_shown),
                 ))
             }
             ProviderKind::Google => {
                 let binding = binding.expect("a live deployment of Google names its binding");
+                let access = caller(planned, Some(&binding), config, resolver)?;
                 Ok(Arc::new(
-                    GoogleAdapter::new(
+                    GoogleAdapter::reached_by(
                         GoogleDeployment {
                             model: deployment.provider_model.clone(),
                             endpoint: deployment.endpoint.clone(),
                             constraints,
-                            binding: CredentialBinding {
-                                id: binding.id,
-                                name: binding.name,
-                                kind: CredentialKind::ApiKey,
-                                provider: ProviderKind::Google.config_name().to_owned(),
-                                sources: binding.storage_ref,
-                            },
+                            binding: named(binding, ProviderKind::Google),
                             timeout: planned
                                 .deployment
                                 .timeout
                                 .unwrap_or(oath_inference::google::DEFAULT_TIMEOUT),
                         },
-                        Arc::clone(resolver),
+                        access,
                         https()?,
                     )
                     .with_stream_bounds(stream_bounds(&planned.deployment))
@@ -1590,18 +1707,13 @@ fn adapter(
                 ))
             }
             ProviderKind::OpenaiCompatible => {
+                let access = caller(planned, binding.as_ref(), config, resolver)?;
                 let server = CompatibleDeployment {
                     model: deployment.provider_model.clone(),
                     endpoint: deployment.endpoint.clone(),
                     constraints,
                     // A server that asks for none names none.
-                    binding: binding.map(|binding| CredentialBinding {
-                        id: binding.id,
-                        name: binding.name,
-                        kind: CredentialKind::ApiKey,
-                        provider: ProviderKind::OpenaiCompatible.config_name().to_owned(),
-                        sources: binding.storage_ref,
-                    }),
+                    binding: binding.map(|b| named(b, ProviderKind::OpenaiCompatible)),
                     timeout: planned
                         .deployment
                         .timeout
@@ -1619,13 +1731,13 @@ fn adapter(
                 let bounds = stream_bounds(&planned.deployment);
                 if server.endpoint.ends_with("/responses") {
                     return Ok(Arc::new(
-                        OpenaiAdapter::on_a_server(server, Arc::clone(resolver), https()?)
+                        OpenaiAdapter::on_a_server(server, access, https()?)
                             .with_stream_bounds(bounds)
                             .with_thinking_shown(planned.deployment.thinking_shown),
                     ));
                 }
                 Ok(Arc::new(
-                    CompatibleAdapter::new(server, Arc::clone(resolver), https()?)
+                    CompatibleAdapter::reached_by(server, access, https()?)
                         .with_stream_bounds(bounds),
                 ))
             }

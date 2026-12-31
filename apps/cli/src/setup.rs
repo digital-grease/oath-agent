@@ -67,6 +67,7 @@ use oath_runtime::options::grouped;
 use crate::CliError;
 
 mod access;
+mod clouds;
 mod options;
 pub(crate) mod programs;
 
@@ -208,10 +209,10 @@ pub(crate) struct Answers {
     pub(crate) workload: Workload,
 }
 
-/// An Anthropic deployment's access with no key: workload identity federation,
-/// or a program that prints an access token.
-#[derive(Debug, Default, clap::Args)]
-#[command(next_help_heading = "Anthropic with no API key")]
+/// A deployment's access with no key: workload identity federation, a program that prints an
+/// access token, or a cloud's own credentials.
+#[derive(Debug, Clone, Default, clap::Args)]
+#[command(next_help_heading = "With no API key")]
 pub(crate) struct Workload {
     /// Workload identity federation: your Anthropic organization's id.
     #[arg(long, value_name = "UUID", requires = "rule")]
@@ -221,16 +222,32 @@ pub(crate) struct Workload {
     #[arg(long, value_name = "ID", requires = "organization")]
     pub(crate) rule: Option<String>,
 
-    /// The rule's service account, `svac_...`; the rule decides without it.
-    #[arg(long, value_name = "ID", requires = "rule")]
+    /// The rule's service account, `svac_...`, the rule deciding without it; or OpenAI's.
+    #[arg(long, value_name = "ID")]
     pub(crate) service_account: Option<String>,
 
-    /// The workspace, `wrkspc_...`, where the rule covers more than one.
-    #[arg(long, value_name = "ID", requires = "rule")]
+    /// The workspace, `wrkspc_...`: where the rule covers more than one, or for Claude
+    /// Platform on AWS.
+    #[arg(long, value_name = "ID")]
     pub(crate) workspace: Option<String>,
 
+    /// Workload identity federation at OpenAI: the identity provider set up there.
+    #[arg(long, value_name = "ID", requires = "service_account",
+          conflicts_with_all = ["organization", "rule", "workspace"])]
+    pub(crate) identity_provider: Option<String>,
+
+    /// Google's own credentials, for a model on Google Cloud: `default`, what `gcloud auth
+    /// application-default login` keeps; `machine`, this machine's own there; or a file's path.
+    #[arg(long, value_name = "WHICH", conflicts_with_all = ["organization", "rule",
+          "workspace", "service_account", "identity_provider", "identity_token_file"])]
+    pub(crate) google_credentials: Option<String>,
+
+    /// The service account Google's credentials stand in for, by its address.
+    #[arg(long, value_name = "ADDRESS", requires = "google_credentials")]
+    pub(crate) impersonate: Option<String>,
+
     /// The file your platform keeps the identity token in.
-    #[arg(long, value_name = "PATH", requires = "rule")]
+    #[arg(long, value_name = "PATH")]
     pub(crate) identity_token_file: Option<String>,
 
     /// A variable the program below needs, by name; repeat for each.
@@ -240,23 +257,49 @@ pub(crate) struct Workload {
     /// The program that prints the identity token, and its arguments: the
     /// last flag, since everything after it is the program's.
     #[arg(long, value_name = "PROGRAM", num_args = 1.., allow_hyphen_values = true,
-          requires = "rule", conflicts_with = "identity_token_file")]
+          conflicts_with = "identity_token_file")]
     pub(crate) identity_token_command: Vec<String>,
+
+    /// A program that prints a session of Amazon's, as `aws configure export-credentials
+    /// --format process` does, each request signed with it; and its arguments: the last flag,
+    /// as the one above.
+    #[arg(long, value_name = "PROGRAM", num_args = 1.., allow_hyphen_values = true,
+          conflicts_with_all = ["organization", "rule", "service_account",
+                                "identity_provider", "google_credentials", "identity_token_file",
+                                "identity_token_command"])]
+    pub(crate) aws_credentials_command: Vec<String>,
 
     /// Instead of federation, a program that prints an access token, and its
     /// arguments: the last flag, as the one above.
     #[arg(long, value_name = "PROGRAM", num_args = 1.., allow_hyphen_values = true,
-          conflicts_with_all = ["organization", "rule", "service_account", "workspace",
-                                "identity_token_file", "identity_token_command"])]
+          conflicts_with_all = ["organization", "rule", "service_account",
+                                "identity_provider", "google_credentials", "identity_token_file",
+                                "identity_token_command", "aws_credentials_command"])]
     pub(crate) access_token_command: Vec<String>,
 }
+
+/// Why access a program prints is not sent to a server on the network by plain HTTP.
+const OVER_PLAIN_HTTP: &str = "access a program prints is sent by HTTPS, or to this machine: over \
+                               plain HTTP whoever shares the network reads it";
 
 impl Workload {
     /// Whether any of it was given.
     fn given(&self) -> bool {
         self.rule.is_some()
+            || self.identity_provider.is_some()
+            || self.google_credentials.is_some()
+            || !self.aws_credentials_command.is_empty()
             || !self.access_token_command.is_empty()
             || !self.keep_variable.is_empty()
+    }
+
+    /// The workspace, where it is one a rule covers.
+    const fn of_the_rule(&self) -> &Option<String> {
+        if self.rule.is_some() {
+            &self.workspace
+        } else {
+            &None
+        }
     }
 
     /// The binding's keys beside its deployment and its type, in the order
@@ -266,8 +309,12 @@ impl Workload {
         for (key, value) in [
             ("organization", &self.organization),
             ("rule", &self.rule),
+            ("identity_provider", &self.identity_provider),
+            ("google_credentials", &self.google_credentials),
+            ("impersonate", &self.impersonate),
             ("service_account", &self.service_account),
-            ("workspace", &self.workspace),
+            // Another's is the deployment's own to say.
+            ("workspace", self.of_the_rule()),
             ("identity_token_file", &self.identity_token_file),
         ] {
             if let Some(value) = value {
@@ -276,6 +323,7 @@ impl Workload {
         }
         for (key, words) in [
             ("identity_token_command", &self.identity_token_command),
+            ("aws_credentials_command", &self.aws_credentials_command),
             ("access_token_command", &self.access_token_command),
             ("environment_kept", &self.keep_variable),
         ] {
@@ -285,6 +333,98 @@ impl Workload {
             }
         }
         out
+    }
+
+    /// Why it does not serve `kind`, or the address `endpoint` where one is named.
+    fn misplaced(&self, kind: Kind, endpoint: Option<&str>) -> Option<String> {
+        use first_run::places::{Cloud, cloud};
+        let own = default_endpoint(kind);
+        let elsewhere = endpoint.filter(|given| *given != own);
+        let theirs = if self.rule.is_some() {
+            (
+                kind != Kind::Anthropic,
+                "Anthropic's federation is for Anthropic's models",
+            )
+        } else if self.identity_provider.is_some() {
+            (
+                kind != Kind::Openai,
+                "OpenAI's federation is for OpenAI's API",
+            )
+        } else {
+            (false, "")
+        };
+        if theirs.0 {
+            return Some(theirs.1.to_owned());
+        }
+        if self.rule.is_some() && elsewhere.is_some() {
+            return Some(format!(
+                "a deployment by a federation is served at {own} alone, so --endpoint names no \
+                 other"
+            ));
+        }
+        let regions = oath_runtime::cloud_identity::Endpoints::anthropic().openai;
+        if self.identity_provider.is_some()
+            && elsewhere.is_some_and(|given| !regions.iter().any(|region| region == given))
+        {
+            return Some(format!(
+                "a deployment by OpenAI's federation is served at {} alone",
+                regions.join(", ")
+            ));
+        }
+        if !self.access_token_command.is_empty() && endpoint.is_some_and(plain_http_off_loopback) {
+            return Some(OVER_PLAIN_HTTP.to_owned());
+        }
+        if self.google_credentials.is_some() && endpoint.and_then(cloud) != Some(Cloud::Google) {
+            return Some(
+                "Google's credentials are for a model on Google Cloud, by its --endpoint"
+                    .to_owned(),
+            );
+        }
+        if !self.aws_credentials_command.is_empty()
+            && !matches!(endpoint.and_then(cloud), Some(Cloud::Amazon(_)))
+        {
+            return Some(
+                "a session of Amazon's is for a model at one of its addresses, by its --endpoint"
+                    .to_owned(),
+            );
+        }
+        if kind == Kind::Chatgpt {
+            return Some("a ChatGPT plan is signed in to with your browser".to_owned());
+        }
+        None
+    }
+
+    /// The source a binding of it is read from, for asking a cloud what it serves; none for a
+    /// federation, whose identity token may be good once.
+    fn asked_with(&self) -> Option<oath_core::inference::CredentialSource> {
+        use oath_core::inference::{CredentialSource, GoogleCredentialsFrom, TokenCommand};
+        let command = |command: &Vec<String>| TokenCommand {
+            command: command.clone(),
+            environment_kept: self.keep_variable.clone(),
+        };
+        if !self.aws_credentials_command.is_empty() {
+            return Some(CredentialSource::AwsCommand(command(
+                &self.aws_credentials_command,
+            )));
+        }
+        if !self.access_token_command.is_empty() {
+            return Some(CredentialSource::AccessCommand(command(
+                &self.access_token_command,
+            )));
+        }
+        let from = match self.google_credentials.as_deref()? {
+            "default" => GoogleCredentialsFrom::Default,
+            "machine" => GoogleCredentialsFrom::Machine,
+            path => GoogleCredentialsFrom::File {
+                path: path.to_owned(),
+            },
+        };
+        Some(CredentialSource::GoogleCredentials {
+            from,
+            impersonate: self.impersonate.clone(),
+            identity: (!self.identity_token_command.is_empty())
+                .then(|| command(&self.identity_token_command)),
+        })
     }
 }
 
@@ -561,8 +701,12 @@ struct Plan {
     endpoint: Option<String>,
     /// A key the person gave, kept for this deployment's own binding.
     key: Option<Secret>,
+    /// How it is reached with no key, where it is.
+    by: Workload,
     /// The keys of a binding with no key, where the person gave one's flags.
     workload: Vec<(&'static str, toml_edit::Item)>,
+    /// The workspace its calls are made in, where its place asks one.
+    workspace: Option<String>,
     /// A key already kept for another deployment, which this one's binding
     /// reads (`oath model add`).
     shared: Option<Shared>,
@@ -677,9 +821,15 @@ fn offer_transcriber(plan: &Plan, asker: &Asker) -> Result<(), CliError> {
     let written_down = declared()
         .iter()
         .any(|deployment| deployment.workloads.contains(&WorkloadClass::Transcription));
-    if hears || written_down || !plan.has_binding() {
+    // At the provider's own address, a region's among them: a cloud serves none.
+    let own = plan
+        .endpoint
+        .as_deref()
+        .is_none_or(|at| at == default_endpoint(plan.kind) || plan.by.identity_provider.is_some());
+    if hears || written_down || !plan.has_binding() || !own {
         return Ok(());
     }
+    let with_a_key = plan.workload.is_empty();
     println!();
     println!(
         "{} hears nothing. {model} writes down what is said in a recording or a video you give \
@@ -688,7 +838,15 @@ fn offer_transcriber(plan: &Plan, asker: &Asker) -> Result<(), CliError> {
     );
     // Setup is done by now: nobody there to answer is no failure of it.
     let now = asker
-        .confirm("Add it too, on the same key?", false, "`oath model add`")
+        .confirm(
+            if with_a_key {
+                "Add it too, on the same key?"
+            } else {
+                "Add it too, reached the same way?"
+            },
+            false,
+            "`oath model add`",
+        )
         .unwrap_or(false);
     if !now {
         println!(
@@ -700,9 +858,11 @@ fn offer_transcriber(plan: &Plan, asker: &Asker) -> Result<(), CliError> {
     add(&AddArgs {
         provider: Some(plan.kind),
         model: Some(model.to_owned()),
-        credential: Some(plan.deployment.clone()),
+        credential: with_a_key.then(|| plan.deployment.clone()),
         answers: Answers {
             yes: true,
+            endpoint: plan.endpoint.clone(),
+            workload: plan.by.clone(),
             ..Answers::default()
         },
     })
@@ -737,6 +897,7 @@ fn subject(plan: &Plan) -> options::Subject<'_> {
         deployment: &plan.deployment,
         model: &plan.draft.name,
         key: plan.key.is_some() || plan.shared.is_some(),
+        plan: plan.account.is_some(),
         provider: plan.kind.provider(),
     }
 }
@@ -821,6 +982,15 @@ fn declared() -> Vec<oath_runtime::first_run::Deployment> {
     let directories = oath_runtime::extensions::ExtensionDirectories::host();
     oath_runtime::models::read_declarations(&directories)
         .map(|declared| declared.deployments)
+        .unwrap_or_default()
+}
+
+/// What the deployment `name`, set up before at `endpoint`, has its requests there carry.
+fn said_beside(name: &str, endpoint: &str) -> std::collections::BTreeMap<String, String> {
+    declared()
+        .into_iter()
+        .find(|known| known.name == name && known.endpoint == endpoint)
+        .map(|known| known.headers)
         .unwrap_or_default()
 }
 
@@ -929,23 +1099,9 @@ fn decide(
     let mut shared = None;
     let mut account = None;
     let mut local_network = answers.local_network;
-    let mut workload = answers.workload.entries();
     if answers.workload.given() {
-        if kind != Kind::Anthropic {
-            return Err(CliError::Usage(format!(
-                "a deployment with no key, by an identity token or a program that prints \
-                 access, is Anthropic's; {} is not",
-                kind.shown()
-            )));
-        }
-        if endpoint
-            .as_deref()
-            .is_some_and(|given| given != default_endpoint(kind))
-        {
-            return Err(CliError::Usage(format!(
-                "a deployment with no key is served at {} alone, so --endpoint names no other",
-                default_endpoint(kind)
-            )));
+        if let Some(why) = answers.workload.misplaced(kind, endpoint.as_deref()) {
+            return Err(CliError::Usage(why));
         }
         if named.is_some() || answers.key_stdin {
             return Err(CliError::Usage(
@@ -955,23 +1111,31 @@ fn decide(
             ));
         }
     }
-    // How Anthropic is reached is asked unless an answer given says it: a key's
-    // flags, or an address that is not Anthropic's own, which takes a key.
-    if kind == Kind::Anthropic
+    // How a provider is reached is asked unless an answer given says it: a key's
+    // flags, or an address that is not its own, which takes a key.
+    let mut reached = clouds::Reached::default();
+    if matches!(kind, Kind::Anthropic | Kind::Google | Kind::Openai)
         && asker.closed.is_none()
         && !answers.workload.given()
         && named.is_none()
         && endpoint
             .as_deref()
             .is_none_or(|given| given == default_endpoint(kind))
-        && let Some(chosen) = access::ask(&asker)?
     {
-        workload = chosen.entries();
+        reached = access::ask(kind, &asker)?;
+        endpoint = reached.endpoint.take().or(endpoint);
     }
+    let by = if reached.workload.given() {
+        &reached.workload
+    } else {
+        &answers.workload
+    };
+    let workload = by.entries();
+    let workspace = clouds::workspace(kind, endpoint.as_deref(), answers, &asker)?;
     match kind {
-        Kind::Anthropic if !workload.is_empty() => {}
+        Kind::Anthropic | Kind::Google | Kind::Openai if !workload.is_empty() => {}
         Kind::Anthropic | Kind::Google | Kind::Openai => {
-            if kind == Kind::Google && asker.closed.is_none() {
+            if kind == Kind::Google && endpoint.is_none() && asker.closed.is_none() {
                 println!("{ABOUT_GOOGLE}");
             }
             if asker.closed.is_none() && endpoint.is_none() {
@@ -992,7 +1156,10 @@ fn decide(
                             .to_owned(),
                     ));
                 } else {
-                    crate::keys::read_secret(&format!("{} (not shown): ", kind.shown()))?
+                    crate::keys::read_secret(&format!(
+                        "{} (not shown): ",
+                        reached.key.unwrap_or_else(|| kind.shown())
+                    ))?
                 }));
             }
         }
@@ -1036,11 +1203,15 @@ fn decide(
                     "--local-network",
                 )?;
             }
-            if flow.adding() && !answers.no_key {
+            if !by.access_token_command.is_empty() && plain_http_off_loopback(&url) {
+                return Err(CliError::Usage(OVER_PLAIN_HTTP.to_owned()));
+            }
+            let by_key = workload.is_empty();
+            if by_key && flow.adding() && !answers.no_key {
                 shared = kept(kind, &url, named, answers, &asker)?;
             }
             endpoint = Some(url);
-            let needs_key = if shared.is_some() {
+            let needs_key = if shared.is_some() || !by_key {
                 false
             } else if answers.key_stdin {
                 true
@@ -1085,21 +1256,60 @@ fn decide(
 
     // The model: the endpoint's own listing, and the catalog's entries for
     // the provider.
-    let listed = if workload.is_empty() {
-        listing(
+    let cloud = endpoint.as_deref().filter(|given| {
+        matches!(kind, Kind::Anthropic | Kind::Google | Kind::Openai)
+            && first_run::places::cloud(given).is_some()
+    });
+    let at = first_run::DiscoveryTarget {
+        local_network,
+        workspace: workspace.clone(),
+        headers: deployment
+            .as_deref()
+            .map(|name| said_beside(name, endpoint.as_deref().unwrap_or(default_endpoint(kind))))
+            .unwrap_or_default(),
+        ..first_run::DiscoveryTarget::at(
+            kind.provider(),
+            endpoint.as_deref().unwrap_or(default_endpoint(kind)),
+        )
+    };
+    let listed = match (cloud, by.asked_with()) {
+        // Asked only where a person chooses: a cloud's list is names and nothing more.
+        (Some(_), _) if model.is_some() => Err("it is not asked for its listing".to_owned()),
+        (Some(_), Some(source)) => {
+            crate::block_on_multi(async { Ok(first_run::list_by(&at, &source).await) })?
+                .map(|listing| listing.models)
+                .map_err(|e| e.to_string())
+        }
+        (_, None) if workload.is_empty() => listing(
             kind,
             &asker,
-            endpoint.as_deref(),
+            &at,
             key.as_ref().or(shared.as_ref().map(|s| &s.material)),
             account.as_deref(),
-            local_network,
-        )
-    } else {
-        Err("a deployment with no key is not asked for its listing".to_owned())
+        ),
+        (Some(_), None) => Err("its access is not spent on a listing".to_owned()),
+        (None, _) => Err("a deployment with no key is not asked for its listing".to_owned()),
     };
     let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
-    let candidates = candidates(kind, &listed, now, flow.adding());
+    let candidates = candidates(kind, cloud, &listed, now, flow.adding());
     let model = match model {
+        // One given by its maker's name goes by the cloud's at a cloud.
+        Some(model)
+            if cloud.is_some()
+                && first_run::known_models::find(kind.provider(), model)
+                    .is_some_and(|known| known.model == model) =>
+        {
+            if cloud
+                .is_some_and(|at| first_run::places::known_elsewhere(kind.provider(), at, model))
+            {
+                return Err(CliError::Usage(format!(
+                    "{model} is not at {}: Amazon serves it at \
+                     https://bedrock-runtime.<region>.amazonaws.com/model",
+                    cloud.unwrap_or_default()
+                )));
+            }
+            clouds::named_there(kind, cloud, model)
+        }
         Some(model) => model.to_owned(),
         None => {
             if asker.closed.is_none() && !candidates.is_empty() {
@@ -1130,7 +1340,17 @@ fn decide(
         with_room(&asker, endpoint, key, local_network, answers, found)?;
         model.clone_from(&found.id);
     }
+    // One served at a path of its own there is asked at it.
+    let asked_at = cloud.map(|at| first_run::places::asked_at(kind.provider(), at, &model));
     let mut draft = discovery::draft(kind.provider(), &model, found.as_ref(), now);
+    if cloud.is_some() && asker.closed.is_none() {
+        which_model(kind, &asker, &mut draft, now)?;
+    }
+    if let (Some(cloud), Some(pricing)) = (cloud, &draft.pricing)
+        && first_run::places::costs_a_tenth_more(cloud, &model)
+    {
+        draft.pricing = Some(pricing.a_tenth_more());
+    }
     if draft.only_hears() && !flow.adding() {
         return Err(CliError::Usage(format!(
             "{model} writes down what is said in a recording, and answers nothing else: set up \
@@ -1196,14 +1416,49 @@ fn decide(
     Ok(Plan {
         kind,
         deployment,
-        endpoint,
+        endpoint: asked_at.or(endpoint),
         key,
+        by: by.clone(),
         workload,
+        workspace,
         shared,
         account,
         local_network,
         draft,
     })
+}
+
+/// `draft`, a cloud's name for a model that says nothing of which it is, drafted as the model
+/// its person says it is.
+fn which_model(
+    kind: Kind,
+    asker: &Asker,
+    draft: &mut Draft,
+    now: oath_core::time::Timestamp,
+) -> Result<(), CliError> {
+    if draft.catalog.is_some() {
+        return Ok(());
+    }
+    let known: Vec<_> = first_run::known_models::of(kind.provider())
+        .into_iter()
+        .filter(|model| !model.only_hears())
+        .collect();
+    println!("Which model is {}?", draft.provider_model);
+    for (n, model) in known.iter().enumerate() {
+        println!("  {}) {}", n + 1, model.model);
+    }
+    let Some(chosen) = asker.pick(
+        "Model (a number, or Enter for none of them)",
+        "--context-limit and --output-limit",
+        known.len(),
+    )?
+    else {
+        return Ok(());
+    };
+    let there = std::mem::take(&mut draft.provider_model);
+    *draft = discovery::draft(kind.provider(), &known[chosen].model, None, now);
+    draft.provider_model = there;
+    Ok(())
 }
 
 /// The most of an answer offered for a server that says nothing of it.
@@ -1621,10 +1876,9 @@ const BETWEEN_TRIES: std::time::Duration = std::time::Duration::from_secs(10);
 fn listing(
     kind: Kind,
     asker: &Asker,
-    endpoint: Option<&str>,
+    at: &first_run::DiscoveryTarget,
     key: Option<&Secret>,
     account: Option<&str>,
-    local_network: bool,
 ) -> Result<Vec<Listed>, String> {
     let listed = if kind == Kind::Chatgpt {
         let account = account.unwrap_or(crate::accounts::DEFAULT_ACCOUNT);
@@ -1641,12 +1895,7 @@ fn listing(
             })
             .map_err(|e| e.to_string())
     } else {
-        let endpoint = endpoint.map_or_else(|| default_endpoint(kind).to_owned(), str::to_owned);
-        let ask = || {
-            crate::block_on_multi(async {
-                Ok(first_run::list_models(kind.provider(), &endpoint, key, local_network).await)
-            })
-        };
+        let ask = || crate::block_on_multi(async { Ok(first_run::list_models(at, key).await) });
         let mut answered = ask();
         // Google refuses a key it was made a moment ago as it would a wrong one.
         let refused = |answered: &Result<Result<_, discovery::DiscoveryError>, CliError>| {
@@ -1705,6 +1954,7 @@ const fn default_endpoint(kind: Kind) -> &'static str {
 /// would be written with ([`limits_note`]).
 fn candidates(
     kind: Kind,
+    cloud: Option<&str>,
     listed: &Result<Vec<Listed>, String>,
     now: oath_core::time::Timestamp,
     adding: bool,
@@ -1719,7 +1969,7 @@ fn candidates(
                 .iter()
                 .any(|known| known.model == id && known.only_hears())
     };
-    let knows = |id: &str| known.iter().any(|k| k.model == id);
+    let knows = |id: &str| first_run::known_models::find(kind.provider(), id).is_some();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut push = |id: &str, note: String| {
         if offered(id) && !out.iter().any(|(seen, _)| seen == id) {
@@ -1730,11 +1980,15 @@ fn candidates(
     for model in listed.iter().filter(|m| knows(&m.id)) {
         push(&model.id, note(&model.id));
     }
-    // A plan serves what it lists; the catalog's others are offered only
-    // where the endpoint could not be asked.
-    if kind != Kind::Chatgpt || listed.is_empty() {
-        for model in &known {
-            push(&model.model, note(&model.model));
+    // A plan and a cloud that says what it has serve what they list; the catalog's others, by
+    // the name the place has for them, are offered only where neither could be asked.
+    if !(kind == Kind::Chatgpt || cloud.is_some()) || listed.is_empty() {
+        let served = |own: &str| {
+            !cloud.is_some_and(|at| first_run::places::known_elsewhere(kind.provider(), at, own))
+        };
+        for model in known.iter().filter(|model| served(&model.model)) {
+            let there = clouds::named_there(kind, cloud, &model.model);
+            push(&there, note(&there));
         }
     }
     for model in listed {
@@ -2147,6 +2401,7 @@ fn set_entry(
 /// whatever model it serves, and those said of the model it serves. Whether it
 /// is on this host's network goes with its address, which each setup asks.
 const OF_THE_DEPLOYMENT: &[&str] = &[
+    "identify",
     "workloads",
     "policy_tags",
     "timeout_seconds",
@@ -2161,6 +2416,8 @@ const OF_THE_DEPLOYMENT: &[&str] = &[
     "region",
     "service_tier",
 ];
+/// Those said of its address, which go with it to no other.
+const OF_ITS_ADDRESS: &[&str] = &["workspace", "headers"];
 const OF_WHAT_IT_SERVES: &[&str] = &[
     "pricing",
     "context_limit",
@@ -2231,6 +2488,9 @@ fn draft_deployment(plan: &Plan, file: &mut File) {
     if let Some(endpoint) = &plan.endpoint {
         deployment["endpoint"] = toml_edit::value(endpoint.as_str());
     }
+    if let Some(workspace) = &plan.workspace {
+        deployment["workspace"] = toml_edit::value(workspace.as_str());
+    }
     if plan.has_binding() {
         deployment["credential"] = toml_edit::value(plan.deployment.as_str());
     }
@@ -2258,6 +2518,11 @@ fn draft_deployment(plan: &Plan, file: &mut File) {
     let mut kept: Vec<&str> = Vec::new();
     if said("provider").as_deref() == Some(plan.kind.provider().config_name()) {
         kept.extend(OF_THE_DEPLOYMENT);
+        if said("endpoint") == plan.endpoint {
+            // Asked with its address, and kept with it; what its requests carry was written
+            // for the server there, and goes to no other.
+            kept.extend(OF_ITS_ADDRESS);
+        }
         if said("provider_model").as_deref() == Some(draft.provider_model.as_str())
             && said("endpoint") == plan.endpoint
         {
@@ -2274,16 +2539,21 @@ fn draft_deployment(plan: &Plan, file: &mut File) {
             .and_then(|d| d.get(&plan.deployment))
             .and_then(|d| d.get("pricing"))
             .is_some();
+    let cloud = plan
+        .endpoint
+        .as_deref()
+        .is_some_and(|endpoint| first_run::places::cloud(endpoint).is_some());
     if !priced
         && plan.account.is_none()
-        && plan.endpoint.is_none()
+        && (plan.endpoint.is_none() || cloud)
         && let (Some(pricing), Some(note)) = (&draft.pricing, &draft.catalog)
         && let Ok(value) = discovery::pricing_toml(pricing).parse::<toml_edit::Value>()
     {
         deployment["pricing"] = toml_edit::value(value);
         if let Some(mut key) = deployment.key_mut("pricing") {
             key.leaf_decor_mut().set_prefix(format!(
-                "# as its provider listed it on {}; change it where you pay another price\n",
+                "# as its {} listed it on {}; change it where you pay another price\n",
+                if cloud { "maker" } else { "provider" },
                 note.checked
             ));
         }
@@ -2499,14 +2769,9 @@ pub(crate) fn discover(args: &DiscoverArgs) -> Result<(), CliError> {
         None => None,
     };
     let listing = crate::block_on_multi(async {
-        first_run::list_models(
-            target.provider,
-            &target.endpoint,
-            key.as_ref(),
-            target.local_network,
-        )
-        .await
-        .map_err(|e| CliError::Usage(e.to_string()))
+        first_run::list_models(&target, key.as_ref())
+            .await
+            .map_err(|e| CliError::Usage(e.to_string()))
     })?;
     drop(key);
     let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
@@ -2597,7 +2862,7 @@ mod tests {
     fn every_model_offered_says_the_limits_it_would_be_written_with() {
         let now = oath_core::time::Clock::now(&oath_core::time::SystemClock);
         let known = first_run::known_models::of(Kind::Openai.provider());
-        let offered = candidates(Kind::Openai, &Err("not asked".to_owned()), now, true);
+        let offered = candidates(Kind::Openai, None, &Err("not asked".to_owned()), now, true);
         assert_eq!(offered.len(), known.len(), "{offered:?}");
         for (model, (id, note)) in known.iter().zip(&offered) {
             assert_eq!(&model.model, id);
@@ -2620,7 +2885,7 @@ mod tests {
             assert!(!note.contains("served"), "{note}");
         }
         // One that writes down what is said is no model to begin with.
-        let first = candidates(Kind::Openai, &Err("not asked".to_owned()), now, false);
+        let first = candidates(Kind::Openai, None, &Err("not asked".to_owned()), now, false);
         assert_eq!(first.len(), known.len() - 1);
         assert!(first.iter().all(|(id, _)| id != "gpt-transcribe"));
         let served = |id: &str, context_limit, output_limit| Listed {
@@ -2634,7 +2899,7 @@ mod tests {
             served("unlisted-reported", Some(131_072), None),
             served("unlisted-silent", None, None),
         ]);
-        let offered = candidates(Kind::Compatible, &listed, now, false);
+        let offered = candidates(Kind::Compatible, None, &listed, now, false);
         let note = |id: &str| {
             offered
                 .iter()
@@ -2723,7 +2988,12 @@ mod tests {
             .map(|(_, key)| key)
             .collect();
         let with_its_address = ["local_network"];
-        let judged: Vec<&str> = [OF_THE_DEPLOYMENT, OF_WHAT_IT_SERVES].concat();
+        // The workspace is asked as the address is, and not in the list of settings.
+        let judged: Vec<&str> = [OF_THE_DEPLOYMENT, OF_WHAT_IT_SERVES, OF_ITS_ADDRESS]
+            .concat()
+            .into_iter()
+            .filter(|key| *key != "workspace")
+            .collect();
         let judged: Vec<&str> = [&judged[..], &with_its_address].concat();
         assert_eq!(judged.len(), offered.len());
         assert_eq!(
@@ -2746,7 +3016,9 @@ mod tests {
             deployment: "main".to_owned(),
             endpoint: endpoint.map(str::to_owned),
             key: None,
+            by: Workload::default(),
             workload: Vec::new(),
+            workspace: None,
             shared: None,
             account: account.map(str::to_owned),
             local_network: false,

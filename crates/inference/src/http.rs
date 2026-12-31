@@ -80,6 +80,9 @@ pub enum Reach {
         /// The refused classes this request may still reach.
         also: oath_core::address::ClassSet,
     },
+    /// Only to this one address, which the URL names itself: where a cloud's machine answers
+    /// who it is. Plain HTTP, as each serves it there.
+    Only(std::net::IpAddr),
 }
 
 /// What came back.
@@ -170,6 +173,17 @@ impl StreamingResponse {
             body: bytes,
             peer,
         })
+    }
+}
+
+impl From<HttpResponse> for StreamingResponse {
+    fn from(whole: HttpResponse) -> Self {
+        Self {
+            status: whole.status,
+            headers: whole.headers,
+            peer: whole.peer,
+            body: Box::pin(futures_util::stream::once(async move { Ok(whole.body) })),
+        }
     }
 }
 
@@ -590,7 +604,8 @@ impl HyperTransport {
     ) -> Result<hyper::Response<hyper::body::Incoming>, TransportError> {
         let sent = match reach {
             Reach::Anywhere => self.client.request(request).await,
-            Reach::ThisNetwork { .. } => self.this_network.request(request).await,
+            // One that names its address resolves nothing.
+            Reach::ThisNetwork { .. } | Reach::Only(_) => self.this_network.request(request).await,
             Reach::Public { also } => self.public_client(also)?.request(request).await,
         };
         // A request no connection took was never sent: the connector failed,
@@ -676,6 +691,7 @@ pub fn check_reach(url: &str, reach: Reach) -> Result<hyper::Uri, TransportError
     let plain_http = match reach {
         Reach::Anywhere => return check_url(url),
         Reach::Public { also } => return check_public(url, also),
+        Reach::Only(only) => return check_only(url, only),
         Reach::ThisNetwork { plain_http } => plain_http,
     };
     let uri: hyper::Uri = url
@@ -706,6 +722,23 @@ pub fn check_reach(url: &str, reach: Reach) -> Result<hyper::Uri, TransportError
     {
         return Err(TransportError::Refused(format!(
             "{ip} is not on this host's network"
+        )));
+    }
+    Ok(uri)
+}
+
+/// Refuse a URL that names anything but `only`, on HTTP's own port.
+fn check_only(url: &str, only: std::net::IpAddr) -> Result<hyper::Uri, TransportError> {
+    let uri: hyper::Uri = url
+        .parse()
+        .map_err(|e| TransportError::Refused(format!("not a URL: {e}")))?;
+    let named = match only {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    if uri.scheme_str() != Some("http") || uri.authority().map(|a| a.as_str()) != Some(&named) {
+        return Err(TransportError::Refused(format!(
+            "this request goes to {only} alone"
         )));
     }
     Ok(uri)
@@ -757,9 +790,16 @@ pub fn check_public(
     Ok(uri)
 }
 
+/// Whether `url` is of this machine itself, whose requests cross no network.
+#[must_use]
+pub fn is_this_machine(url: &str) -> bool {
+    url.parse::<http::Uri>()
+        .is_ok_and(|uri| uri.host().is_some_and(is_loopback))
+}
+
 fn is_loopback(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    host == "localhost"
+    host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())

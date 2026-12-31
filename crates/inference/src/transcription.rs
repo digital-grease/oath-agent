@@ -23,17 +23,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{StreamExt as _, TryStreamExt as _};
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderValue;
 use oath_core::inference::{FinishReason, ModelConstraints, ProviderKind, Usage};
 use serde_json::{Value, json};
 
+use crate::access::{Access, Call, KeyIn};
 use crate::contract::{
     InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
 };
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
 use crate::http::{HttpResponse, HttpTransport, Reach};
-use crate::wire::{reach, reached_through, refused_as_asked, transport_error};
+use crate::wire::{reach, reached_through, refused_as_asked};
 
 /// How long one call may take where its deployment names no limit.
 ///
@@ -303,7 +304,7 @@ pub struct TranscriptionDeployment {
 /// material through a log line about it.
 pub struct TranscriptionAdapter {
     deployment: TranscriptionDeployment,
-    resolver: Arc<dyn CredentialResolver>,
+    access: Access,
     transport: Arc<dyn HttpTransport>,
     /// Whether Google's model is asked for each word's time and who said it, until it
     /// refuses.
@@ -334,8 +335,18 @@ impl TranscriptionAdapter {
     /// through `transport`.
     #[must_use]
     pub fn new(
-        mut deployment: TranscriptionDeployment,
+        deployment: TranscriptionDeployment,
         resolver: Arc<dyn CredentialResolver>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self::reached_by(deployment, Access::key(resolver), transport)
+    }
+
+    /// An adapter for `deployment`, `access` saying who calls.
+    #[must_use]
+    pub fn reached_by(
+        mut deployment: TranscriptionDeployment,
+        access: Access,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         if deployment.provider != ProviderKind::Google {
@@ -343,7 +354,7 @@ impl TranscriptionAdapter {
         }
         Self {
             deployment,
-            resolver,
+            access,
             transport,
             timed: AtomicBool::new(true),
         }
@@ -355,58 +366,34 @@ impl TranscriptionAdapter {
         &self.deployment
     }
 
-    fn headers(&self, content_type: &str) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
-        let invalid =
-            |what: &str| ProviderError::new(ErrorClass::Authentication, what.to_owned()).not_sent();
-        let mut headers = vec![(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_str(content_type).map_err(|_| invalid("no such content"))?,
-        )];
-        let Some(binding) = &self.deployment.binding else {
-            return Ok(headers);
-        };
-        let secret = binding.resolve(self.resolver.as_ref()).map_err(|error| {
-            ProviderError::new(ErrorClass::Authentication, error.to_string()).not_sent()
-        })?;
-        let (name, value) = if self.deployment.provider == ProviderKind::Google {
-            (
-                HeaderName::from_static("x-goog-api-key"),
-                HeaderValue::from_str(secret.expose_to_send()),
-            )
-        } else {
-            (
-                http::header::AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send())),
-            )
-        };
-        let mut value = value.map_err(|_| {
-            invalid(&format!(
-                "credential binding {} holds material that is not a valid header value",
-                binding.name
-            ))
-        })?;
-        value.set_sensitive(true);
-        headers.push((name, value));
-        Ok(headers)
-    }
-
     async fn post(
         &self,
         request: &InferenceRequest,
         content_type: &str,
         body: Vec<u8>,
     ) -> Result<HttpResponse, ProviderError> {
-        let response = self
-            .transport
-            .post(
-                &self.deployment.endpoint,
-                self.headers(content_type)?,
-                body,
-                self.deployment.timeout,
-                reach(self.deployment.reach, request),
-            )
-            .await
-            .map_err(transport_error)?;
+        let call = Call {
+            binding: self.deployment.binding.as_ref(),
+            url: &self.deployment.endpoint,
+            headers: vec![(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_str(content_type).map_err(|_| {
+                    ProviderError::new(ErrorClass::InvalidRequest, "no such content").not_sent()
+                })?,
+            )],
+            body,
+            timeout: self.deployment.timeout,
+            reach: reach(self.deployment.reach, request),
+            key_in: match (
+                self.deployment.provider,
+                crate::places::cloud(&self.deployment.endpoint),
+            ) {
+                (ProviderKind::Google, _) => KeyIn::Header("x-goog-api-key"),
+                (_, Some(crate::places::Cloud::Azure)) => KeyIn::Header("api-key"),
+                _ => KeyIn::Bearer,
+            },
+        };
+        let response = self.access.send(self.transport.as_ref(), call).await?;
         if (200..300).contains(&response.status) {
             return Ok(response);
         }

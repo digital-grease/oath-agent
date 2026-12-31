@@ -133,6 +133,22 @@ pub async fn run(
     environment: Vec<(OsString, OsString)>,
     wait: Duration,
 ) -> Result<Secret, CommandError> {
+    let printed = run_text(command, environment, wait).await?;
+    token(printed.expose_to_send().as_bytes())
+        .map_err(|why| CommandError::Failed(format!("`{}` printed {why}", command.command[0])))
+}
+
+/// As [`run`], all it prints, which may say more of a token than the token: a cloud's own
+/// tools print JSON.
+///
+/// # Errors
+///
+/// As [`run`]'s, and where it prints nothing or what is no text.
+pub async fn run_text(
+    command: &TokenCommand,
+    environment: Vec<(OsString, OsString)>,
+    wait: Duration,
+) -> Result<Secret, CommandError> {
     let program = check(command)?;
     let named = &command.command[0];
     let missing: Vec<&str> = command
@@ -208,7 +224,11 @@ pub async fn run(
             told(&complaint).map_or_else(String::new, |line| format!(": {line}"))
         )));
     }
-    token(&printed).map_err(|why| failed(format!("printed {why}")))
+    match std::str::from_utf8(&printed).map(str::trim) {
+        Ok("") => Err(failed("printed nothing".to_owned())),
+        Ok(text) => Ok(Secret::new(text.to_owned())),
+        Err(_) => Err(failed("printed what is not text".to_owned())),
+    }
 }
 
 /// End every process of the group `leader` leads.
@@ -300,6 +320,16 @@ pub fn token(printed: &[u8]) -> Result<Secret, &'static str> {
 ///
 /// Returns why it gives none, quoting nothing of it.
 pub fn read_file(path: &Path) -> Result<Secret, String> {
+    let text = read_text(path, MAX_PRINTED_BYTES)?;
+    token(text.expose_to_send().as_bytes()).map_err(|why| format!("holds {why}"))
+}
+
+/// All the file at `path` holds, at most `most` bytes, opened as [`read_file`] opens one.
+///
+/// # Errors
+///
+/// Returns why it gives none, quoting nothing of it.
+pub fn read_text(path: &Path, most: usize) -> Result<Secret, String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
@@ -310,14 +340,19 @@ pub fn read_file(path: &Path) -> Result<Secret, String> {
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err("is not a file".to_owned());
     }
-    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(MAX_PRINTED_BYTES + 1));
-    file.take(MAX_PRINTED_BYTES as u64 + 1)
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(most + 1));
+    file.take(most as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot be read: {e}"))?;
-    if bytes.len() > MAX_PRINTED_BYTES {
-        return Err("holds more than a token is, 16 KiB at most".to_owned());
+    if bytes.len() > most {
+        return Err(format!(
+            "holds more than a token is, {} KiB at most",
+            most / 1024
+        ));
     }
-    token(&bytes).map_err(|why| format!("holds {why}"))
+    std::str::from_utf8(&bytes)
+        .map(|text| Secret::new(text.to_owned()))
+        .map_err(|_| "holds what is not text".to_owned())
 }
 
 #[cfg(test)]

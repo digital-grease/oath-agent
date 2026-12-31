@@ -8,23 +8,25 @@ How to install oath, set it up and use it day to day.
    a Gemini key, an OpenAI key or an OpenAI-compatible server, and every setting oath has.
 3. [Anthropic with no API key](anthropic-without-a-key.md): workload
    identity federation, and signing in with your browser.
-4. [Configuration](configuration.md): every file oath reads, every key,
+4. [Models through a cloud, and with no API key](clouds.md): Amazon,
+   Google Cloud, Microsoft Foundry, and OpenAI with no key.
+5. [Configuration](configuration.md): every file oath reads, every key,
    its default and its layers, and where an error says it is.
-5. [The shell](shell.md): the full-screen client, its keys and commands.
-6. [Your editor](editor.md): Neovim through ACP, and Fresh.
-7. [Pictures, documents and recordings](files.md): what an agent can look
+6. [The shell](shell.md): the full-screen client, its keys and commands.
+7. [Your editor](editor.md): Neovim through ACP, and Fresh.
+8. [Pictures, documents and recordings](files.md): what an agent can look
    at, and what of it leaves your computer.
-8. [Agent programs as workers](agent-programs.md): giving tasks to
+9. [Agent programs as workers](agent-programs.md): giving tasks to
    Antigravity, on the plan you have, or to any other agent you run.
-9. [Models on your own machine](local-models.md): Ollama, LM Studio,
+10. [Models on your own machine](local-models.md): Ollama, LM Studio,
    llama.cpp, vLLM, and how much of a prompt they read.
-10. [The sandbox](sandbox.md): what an agent's commands can see, your
+11. [The sandbox](sandbox.md): what an agent's commands can see, your
    toolchain, kernels, and answering what they ask.
-11. [Data](data.md): every place oath writes, backup, restore and
+12. [Data](data.md): every place oath writes, backup, restore and
    uninstall.
-12. [Headless use](headless.md): exit codes, JSON lines, `--no-wait` and
+13. [Headless use](headless.md): exit codes, JSON lines, `--no-wait` and
    standard input.
-13. [Troubleshooting](troubleshooting.md): where every file lives, what
+14. [Troubleshooting](troubleshooting.md): where every file lives, what
    doctor finds and what each provider failure means.
 
 Commented copies of every configuration file are in

@@ -89,7 +89,7 @@ pub fn turn_end_brief(frame: &EventFrame) -> Option<String> {
         parts.push(format!("{} out", tokens(usage.output_tokens)));
         match (usage.priced, usage.cost_micros) {
             (Priced::Priced, Some(micros)) => parts.push(format!("cost {}", cost(micros))),
-            (Priced::Plan, _) => parts.push("plan".to_owned()),
+            (Priced::Plan, _) => parts.push("ChatGPT plan".to_owned()),
             _ => {}
         }
     }
@@ -163,7 +163,9 @@ pub fn usage_line(usage: &TurnUsageSummary) -> String {
 pub fn price_words(priced: Priced, cost_micros: Option<u64>) -> String {
     match (priced, cost_micros) {
         (Priced::Priced, Some(micros)) => format!("cost {}", cost(micros)),
-        (Priced::Plan, _) => "plan (its remaining window unknown)".to_owned(),
+        (Priced::Plan, _) => "using your ChatGPT plan; manage usage at \
+                              https://chatgpt.com/settings/usage"
+            .to_owned(),
         // A cost absent where one is priced is not a cost of zero either.
         (Priced::Unpriced | Priced::Priced, _) => "not priced".to_owned(),
     }
@@ -276,7 +278,7 @@ mod tests {
         );
         assert_eq!(
             turn_end_brief(&ended("TURN_COMPLETE", None, &usage(Priced::Plan, None))),
-            Some("  done · 12.3k in · 1.1k out · plan".to_owned())
+            Some("  done · 12.3k in · 1.1k out · ChatGPT plan".to_owned())
         );
         assert_eq!(
             turn_end_brief(&ended(

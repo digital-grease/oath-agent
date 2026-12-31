@@ -92,6 +92,18 @@ workloads = ["AGENT_SUBTASK"]
 # is counted as written.
 pricing = { input = 3, output = 15, cached_input = 0.15, cache_write = 3.75, effective_from = 2026-12-28 }
 
+# The same models through a cloud, by its endpoint and its name for them:
+# [deployments.bedrock]
+# model = "claude-opus-5-5"
+# provider = "anthropic"
+# provider_model = "global.anthropic.claude-opus-5-5"
+# endpoint = "https://bedrock-runtime.us-east-1.amazonaws.com/model"
+# credential = "bedrock"
+# What every request carries besides; for OpenAI, who pays:
+# headers = { OpenAI-Project = "proj_your-project" }
+# Which person each call is for, by a name this machine made up, for a shared key:
+# identify = true
+
 # An OpenAI-compatible server on this machine (Ollama, llama.cpp, vLLM):
 # plain HTTP to a loopback address needs no credential and no consent.
 [models.qwen3-coder]

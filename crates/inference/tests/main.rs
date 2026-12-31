@@ -5,6 +5,7 @@
 mod support;
 
 mod anthropic_adapter;
+mod claude_on_clouds;
 mod compatible_adapter;
 mod files_sent;
 mod google_adapter;

@@ -750,54 +750,19 @@ impl Answered {
 /// a second where it answers at all.
 const COUNTING: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// What the provider at `endpoint` counts in a request of which `rendered` is
-/// the whole body, `keys` those of it a count is asked with. One that refuses to
-/// count is not asked again, `counts` saying so for the adapter's life.
-pub(crate) async fn count(
-    transport: &dyn crate::http::HttpTransport,
-    endpoint: &str,
-    headers: Vec<(http::header::HeaderName, http::header::HeaderValue)>,
-    mut rendered: serde_json::Value,
-    keys: &[&str],
-    request: &InferenceRequest,
-    counts: &std::sync::atomic::AtomicBool,
-) -> Option<u64> {
-    rendered
-        .as_object_mut()?
-        .retain(|key, _| keys.contains(&key.as_str()));
-    counted(
-        transport,
-        endpoint,
-        headers,
-        &rendered,
-        "input_tokens",
-        request,
-        counts,
-    )
-    .await
-}
-
-/// What the provider at `endpoint` answers in `field` to `body`, which asks it to
-/// count `request`'s prompt; as [`count`] otherwise.
+/// How long a prompt is, by the provider's own count: what it answers in `field` to `call`,
+/// which asks it to count `request`'s; nothing where it cannot say, which a server that does
+/// not count is remembered for in `counts`.
 pub(crate) async fn counted(
+    access: &crate::access::Access,
     transport: &dyn crate::http::HttpTransport,
-    endpoint: &str,
-    headers: Vec<(http::header::HeaderName, http::header::HeaderValue)>,
-    body: &serde_json::Value,
+    mut call: crate::access::Call<'_>,
     field: &str,
     request: &InferenceRequest,
     counts: &std::sync::atomic::AtomicBool,
 ) -> Option<u64> {
-    let response = transport
-        .post(
-            endpoint,
-            headers,
-            serde_json::to_vec(body).ok()?,
-            COUNTING,
-            reach(Reach::Anywhere, request),
-        )
-        .await
-        .ok()?;
+    call.timeout = COUNTING;
+    let response = access.send(transport, call).await.ok()?;
     if response.status != 200 {
         // One refused with a file in it may be refused for the file.
         if matches!(response.status, 400 | 404 | 405 | 422) && !crate::files::any(request) {
@@ -1009,7 +974,7 @@ pub(crate) fn reach(own: Reach, request: &InferenceRequest) -> Reach {
         request.this_network_only || request.carries_what_stays_on_host(),
         own,
     ) {
-        (false, own) | (true, own @ Reach::ThisNetwork { .. }) => own,
+        (false, own) | (true, own @ (Reach::ThisNetwork { .. } | Reach::Only(_))) => own,
         (true, Reach::Anywhere | Reach::Public { .. }) => Reach::ThisNetwork { plain_http: false },
     }
 }

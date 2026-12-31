@@ -100,6 +100,104 @@ pub async fn wait_for_callback<T>(
     read: impl Fn(&str) -> Option<T>,
     ours: impl Fn(&T) -> bool,
 ) -> std::io::Result<T> {
+    wait_from(listener, None, read, ours).await
+}
+
+/// Where a browser on this machine begins a sign-in whose address says who is signing in: a
+/// page of this listener's that sends it on, so that address is on no command line, where
+/// another person of the machine could read it.
+#[derive(Debug)]
+pub struct Start {
+    path: String,
+    /// Where anyone is sent.
+    plain: Secret,
+    /// Where this person's own browser is.
+    theirs: Secret,
+}
+
+impl Start {
+    /// A page that sends this person's own processes on to `theirs` and any other to `plain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the random source's error.
+    pub fn new(plain: Secret, theirs: Secret) -> std::io::Result<Self> {
+        let mut bytes = [0_u8; 16];
+        getrandom(&mut bytes)?;
+        let name: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Self {
+            path: format!("/start/{name}"),
+            plain,
+            theirs,
+        })
+    }
+
+    /// Its address, on the listener's `port`.
+    #[must_use]
+    pub fn address(&self, port: u16) -> String {
+        format!("http://127.0.0.1:{port}{}", self.path)
+    }
+
+    /// Where whoever asks for `target` over `stream` is sent, where it is this page.
+    fn sends(&self, target: &str, stream: &tokio::net::TcpStream) -> Option<&Secret> {
+        if target != self.path {
+            return None;
+        }
+        let owner = stream
+            .peer_addr()
+            .ok()
+            .zip(stream.local_addr().ok())
+            .and_then(|(theirs, ours)| {
+                let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+                owner_in(&table, theirs, ours)
+            });
+        let me = oath_execution::account::this_person();
+        Some(if owner == Some(me) {
+            &self.theirs
+        } else {
+            &self.plain
+        })
+    }
+}
+
+fn getrandom(bytes: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read as _;
+    std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+}
+
+/// Whose process holds the end `theirs` of the connection to `ours`, as the kernel's `table` of
+/// connections says; nothing where no row is that end, which this process's own end is not.
+fn owner_in(table: &str, theirs: std::net::SocketAddr, ours: std::net::SocketAddr) -> Option<u32> {
+    let written = |at: std::net::SocketAddr| {
+        let std::net::IpAddr::V4(ip) = at.ip() else {
+            return None;
+        };
+        Some(format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(ip.octets()),
+            at.port()
+        ))
+    };
+    let (theirs, ours) = (written(theirs)?, written(ours)?);
+    table.lines().skip(1).find_map(|row| {
+        let columns: Vec<&str> = row.split_whitespace().collect();
+        let is_theirs =
+            columns.get(1) == Some(&theirs.as_str()) && columns.get(2) == Some(&ours.as_str());
+        is_theirs.then(|| columns.get(7)?.parse().ok()).flatten()
+    })
+}
+
+/// As [`wait_for_callback`], a browser that asks for `start`'s page sent on to sign in.
+///
+/// # Errors
+///
+/// As [`wait_for_callback`].
+pub async fn wait_from<T>(
+    listener: &tokio::net::TcpListener,
+    start: Option<&Start>,
+    read: impl Fn(&str) -> Option<T>,
+    ours: impl Fn(&T) -> bool,
+) -> std::io::Result<T> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     loop {
         let (mut stream, _) = listener.accept().await?;
@@ -125,6 +223,22 @@ pub async fn wait_for_callback<T>(
             .next()
             .and_then(|l| l.strip_prefix("GET "))
             .and_then(|l| l.split(' ').next());
+        if let (Ok(Ok(())), Some(sent)) = (
+            &read_all,
+            start
+                .zip(target)
+                .and_then(|(start, target)| start.sends(target, &stream)),
+        ) {
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\n\
+                 Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+                 Connection: close\r\n\r\n",
+                sent.expose_to_send()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            continue;
+        }
         let callback = match read_all {
             Ok(Ok(())) => target.and_then(&read),
             _ => None,

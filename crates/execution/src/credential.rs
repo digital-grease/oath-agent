@@ -570,7 +570,10 @@ impl HostCredentialResolver {
                 // here would run a person's program, or spend an identity
                 // token that is exchanged once.
                 CredentialSource::AnthropicFederation { .. }
-                | CredentialSource::AccessCommand(_) => {
+                | CredentialSource::AccessCommand(_)
+                | CredentialSource::OpenaiFederation { .. }
+                | CredentialSource::GoogleCredentials { .. }
+                | CredentialSource::AwsCommand(_) => {
                     return Err(CredentialError::Invalid {
                         binding: name.to_owned(),
                         detail: "a cloud identity is used through its token source, not read \

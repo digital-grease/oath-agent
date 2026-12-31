@@ -1482,6 +1482,11 @@ struct EmbeddingArgs {
     #[arg(long, value_name = "NAME", requires = "embedding_endpoint")]
     embedding_credential: Option<String>,
 
+    /// The endpoint is on this host's network, where it may be plain HTTP; it is reached
+    /// nowhere else.
+    #[arg(long, requires = "embedding_endpoint")]
+    embedding_local_network: bool,
+
     /// Embed with the local model `oath memory install-embedder` installed.
     #[arg(long)]
     local_embedder: bool,
@@ -5067,6 +5072,7 @@ fn embedding_config(
         );
     };
     Ok(Some(oath_runtime::EmbeddingConfig::Endpoint {
+        local_network: args.embedding_local_network,
         url: url.clone(),
         model: args.embedding_model.clone().unwrap_or_default(),
         dimensions: args.embedding_dimensions.unwrap_or_default(),
@@ -5102,7 +5108,9 @@ fn embedding_setting(
             model,
             dimensions,
             credential,
+            local_network,
         }) => Ok(Some(oath_runtime::EmbeddingConfig::Endpoint {
+            local_network: *local_network,
             url: endpoint.clone(),
             model: model.clone(),
             dimensions: *dimensions,

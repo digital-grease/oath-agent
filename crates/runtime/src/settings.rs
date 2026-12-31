@@ -166,7 +166,14 @@ pub fn theme_name(name: &str) -> bool {
 pub const MEMORY_KEYS: &[&str] = &["embedding", "curator", "idle_consolidation_minutes"];
 
 /// The keys an endpoint's `memory.embedding` reads.
-pub const EMBEDDING_KEYS: &[&str] = &["endpoint", "model", "dimensions", "credential", "local"];
+pub const EMBEDDING_KEYS: &[&str] = &[
+    "endpoint",
+    "model",
+    "dimensions",
+    "credential",
+    "local_network",
+    "local",
+];
 
 /// The keys `[grants]` reads.
 pub const GRANTS_KEYS: &[&str] = &["default"];
@@ -528,6 +535,9 @@ pub enum EmbeddingKey {
         /// needs one.
         #[serde(skip_serializing_if = "Option::is_none")]
         credential: Option<String>,
+        /// Whether it is on this host's network, where it may be plain HTTP.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        local_network: bool,
     },
     /// The local model `oath memory install-embedder` installs.
     Local {
@@ -1072,8 +1082,10 @@ fn parse_embedding(
                 "is true, or the key is left out",
             ));
         }
-        if let Some(key) = ["endpoint", "model", "dimensions", "credential"]
-            .into_iter()
+        if let Some(key) = EMBEDDING_KEYS
+            .iter()
+            .copied()
+            .filter(|key| *key != "local")
             .find(|k| source.contains_key(*k))
         {
             return Err(ConfigFault::new(
@@ -1097,9 +1109,14 @@ fn parse_embedding(
     if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
         return Err(ConfigFault::invalid(
             at.key("endpoint"),
-            "is an HTTPS URL, or plain HTTP to a loopback address",
+            "is an HTTPS URL, or plain HTTP to a loopback address or, with `local_network`, to \
+             this host's network",
         ));
     }
+    let local_network = match source.get("local_network") {
+        Some(value) => flag(value, at.clone().key("local_network"))?,
+        None => false,
+    };
     let model = text(required("model")?, at.clone().key("model"), 256)?;
     let dimensions = whole(
         required("dimensions")?,
@@ -1134,6 +1151,7 @@ fn parse_embedding(
         model,
         dimensions,
         credential,
+        local_network,
     })
 }
 

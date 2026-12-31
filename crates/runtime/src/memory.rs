@@ -782,29 +782,30 @@ impl MemoryHost {
         };
         let (embedder, space_id) = space;
         let texts: Vec<String> = memories.iter().map(|(_, text)| text.clone()).collect();
-        match embedder.embed(&texts, oath_inference::embedding::EmbedPurpose::Passage) {
-            Ok(vectors) => {
-                let mut stored = 0;
-                for ((memory_id, _), vector) in memories.iter().zip(vectors) {
-                    match memory_repo::put_vector(
-                        &self.db,
-                        memory_repo::IndexOwner::Memory(*memory_id),
-                        space_id,
-                        &vector,
-                    ) {
-                        Ok(()) => stored += 1,
-                        Err(error) => {
-                            tracing::warn!(%error, %memory_id, "could not store a vector")
-                        }
-                    }
+        let mut stored = 0;
+        let vectors = embedder.embed_each(&texts, oath_inference::embedding::EmbedPurpose::Passage);
+        for ((memory_id, _), vector) in memories.iter().zip(vectors) {
+            let vector = match vector {
+                Ok(vector) => vector,
+                Err(error) => {
+                    tracing::warn!(
+                        %error, %memory_id,
+                        "could not embed a memory; recall has its other channels"
+                    );
+                    continue;
                 }
-                stored
-            }
-            Err(error) => {
-                tracing::warn!(%error, "could not embed memory; recall has its other channels");
-                0
+            };
+            match memory_repo::put_vector(
+                &self.db,
+                memory_repo::IndexOwner::Memory(*memory_id),
+                space_id,
+                &vector,
+            ) {
+                Ok(()) => stored += 1,
+                Err(error) => tracing::warn!(%error, %memory_id, "could not store a vector"),
             }
         }
+        stored
     }
 
     /// Rebuild the configured space's index from canonical memory: every

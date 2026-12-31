@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 
-use oath_core::inference::{CredentialSource, IdentityTokenSource};
+use oath_core::inference::CredentialSource;
 
 /// The variables a daemon keeps, a closed list, beside every `LC_*` set, and
 /// the `PATH` it is given: what every program the host itself runs is given.
@@ -99,24 +99,13 @@ fn variables_in(path: &Path, layer: oath_core::config_error::ConfigLayer) -> Vec
             // One a daemon keeps anyway is not a credential's for being named
             // here too, so what is run without the credentials' variables, the
             // notifier, still has it.
-            CredentialSource::AccessCommand(command)
-            | CredentialSource::AnthropicFederation {
-                identity: IdentityTokenSource::Command(command),
-                ..
-            } => command
-                .environment_kept
-                .iter()
+            other => other
+                .command()
+                .into_iter()
+                .flat_map(|command| &command.environment_kept)
                 .filter(|name| !DAEMON_ENVIRONMENT.contains(&name.as_str()))
                 .cloned()
                 .collect(),
-            CredentialSource::AnthropicFederation {
-                identity: IdentityTokenSource::File { .. },
-                ..
-            }
-            | CredentialSource::Keyring { .. }
-            | CredentialSource::Account { .. }
-            | CredentialSource::OAuthSession { .. }
-            | CredentialSource::ProtectedFile => Vec::new(),
         })
         .collect()
 }

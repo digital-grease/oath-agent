@@ -1,5 +1,5 @@
-//! How an Anthropic deployment gets its access, asked: a key, or one of the
-//! ways with none, each with what it needs asked in turn.
+//! How a deployment gets its access, asked: a key, or one of the ways with none, each with
+//! what it needs asked in turn; or a cloud its person pays ([`super::clouds`]).
 //!
 //! Every way is a line of one question, so a person who has no key, or is not
 //! allowed one, need not know already that oath can do without. What each
@@ -13,16 +13,9 @@ use oath_core::error::DomainError;
 use oath_core::inference::{CredentialSource, IdentityTokenSource, TokenCommand};
 use oath_core::process::shell_words;
 
-use super::{Asker, Workload};
+use super::clouds::Reached;
+use super::{Asker, Kind, Workload};
 use crate::CliError;
-
-/// The ways, as they are listed; the first, a key, is what Enter takes.
-const WAYS: [&str; 4] = [
-    "An API key",
-    "Anthropic's `ant`, signed in with your browser on this machine",
-    "Another program that prints an access token",
-    "The identity your cloud, cluster or CI gives this machine (workload identity federation)",
-];
 
 /// Where Anthropic says how `ant` is installed.
 const ANT_PAGE: &str = "https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart";
@@ -32,34 +25,130 @@ const ANT_PAGE: &str = "https://platform.claude.com/docs/en/cli-sdks-libraries/c
 const ORGANIZATION: &str = "00000000-0000-0000-0000-000000000000";
 const RULE: &str = "fdrl_0";
 
-/// Ask how Anthropic is reached: the binding's answers, or none for a key.
-pub(super) fn ask(asker: &Asker) -> Result<Option<Workload>, CliError> {
-    println!("How does oath get access to Claude?");
-    for (n, way) in WAYS.iter().enumerate() {
-        println!("  {}) {way}", n + 1);
+/// A way a provider is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Key,
+    Ant,
+    Program,
+    Identity,
+    Cloud,
+}
+
+/// The ways `kind` is reached, as they are listed; the first, a key, is what Enter takes.
+const fn ways(kind: Kind) -> &'static [(Way, &'static str)] {
+    match kind {
+        Kind::Anthropic => &[
+            (Way::Key, "An API key"),
+            (
+                Way::Ant,
+                "Anthropic's `ant`, signed in with your browser on this machine",
+            ),
+            (Way::Program, "Another program that prints an access token"),
+            (
+                Way::Identity,
+                "The identity your cloud, cluster or CI gives this machine (workload identity \
+                 federation)",
+            ),
+            (
+                Way::Cloud,
+                "Through a cloud you pay: Amazon, Google or Microsoft",
+            ),
+        ],
+        Kind::Google => &[
+            (Way::Key, "A Gemini API key, from Google AI Studio"),
+            (Way::Cloud, "Google Cloud, by a project of yours there"),
+        ],
+        _ => &[
+            (Way::Key, "An API key"),
+            (
+                Way::Identity,
+                "The identity your cloud, cluster or CI gives this machine (workload identity \
+                 federation)",
+            ),
+            (Way::Program, "A program that prints an access token"),
+            (Way::Cloud, "Through a cloud you pay: Amazon or Microsoft"),
+        ],
+    }
+}
+
+/// Ask how `kind` is reached: the binding's answers, an address where it is not the
+/// provider's own, and a key asked next where it is by one.
+pub(super) fn ask(kind: Kind, asker: &Asker) -> Result<Reached, CliError> {
+    println!(
+        "How does oath get access to {}?",
+        match kind {
+            Kind::Anthropic => "Claude",
+            Kind::Google => "Gemini",
+            _ => "OpenAI's models",
+        }
+    );
+    let ways = ways(kind);
+    for (n, (_, said)) in ways.iter().enumerate() {
+        println!("  {}) {said}", n + 1);
     }
     let way = asker.choose(
         "Access",
-        "--key-stdin, --access-token-command or --rule",
-        WAYS.len(),
+        "--key-stdin, --access-token-command or --endpoint",
+        ways.len(),
         Some(0),
     )?;
-    Ok(match way {
-        0 => None,
-        1 => Some(Workload {
+    Ok(match ways[way].0 {
+        Way::Key => Reached::default(),
+        Way::Ant => Reached::by(Workload {
             access_token_command: ant(asker)?,
             ..Workload::default()
         }),
-        2 => {
+        Way::Program => {
             let flag = "--access-token-command";
             let access_token_command = program(asker, flag)?;
-            Some(Workload {
+            Reached::by(Workload {
                 keep_variable: variables(asker, &access_token_command)?,
                 access_token_command,
                 ..Workload::default()
             })
         }
-        _ => Some(federation(asker)?),
+        Way::Identity if kind == Kind::Openai => at_openai(asker)?,
+        Way::Identity => Reached::by(federation(asker)?),
+        Way::Cloud => super::clouds::ask(kind, asker)?,
+    })
+}
+
+/// A federation at OpenAI: what names it, and where its identity token comes from.
+fn at_openai(asker: &Asker) -> Result<Reached, CliError> {
+    println!(
+        "An owner of your organization sets this up in OpenAI's settings, under workload \
+         identity, which gives the two ids asked for here."
+    );
+    let id = |prompt: &str, flag: &str| {
+        asker.until(prompt, flag, |answer| {
+            let fits = !answer.is_empty()
+                && answer.len() <= 128
+                && answer
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+            fits.then(|| answer.to_owned())
+                .ok_or_else(|| "an id, as OpenAI's settings show it".to_owned())
+        })
+    };
+    let named = Workload {
+        identity_provider: Some(id("The identity provider's id", "--identity-provider")?),
+        service_account: Some(id("The service account's id", "--service-account")?),
+        ..Workload::default()
+    };
+    println!("Is its project kept to a region?");
+    println!("  1) To none");
+    println!("  2) To the United States");
+    println!("  3) To Europe");
+    let region = asker.choose("Region", "--endpoint", 3, Some(0))?;
+    let endpoint = oath_runtime::cloud_identity::Endpoints::anthropic()
+        .openai
+        .into_iter()
+        .nth(region)
+        .filter(|_| region > 0);
+    Ok(Reached {
+        endpoint,
+        ..Reached::by(identity_token(asker, named)?)
     })
 }
 
@@ -148,6 +237,11 @@ fn federation(asker: &Asker) -> Result<Workload, CliError> {
         workspace,
         ..Workload::default()
     };
+    identity_token(asker, named)
+}
+
+/// `named`, with where this machine's identity token comes from.
+fn identity_token(asker: &Asker, named: Workload) -> Result<Workload, CliError> {
     println!("Where is this machine's identity token?");
     println!("  1) In a file something keeps fresh");
     println!("  2) Printed by a program");
@@ -219,7 +313,7 @@ fn reason(error: DomainError) -> String {
 }
 
 /// A program and its arguments, typed as a person types them.
-fn program(asker: &Asker, flag: &str) -> Result<Vec<String>, CliError> {
+pub(super) fn program(asker: &Asker, flag: &str) -> Result<Vec<String>, CliError> {
     asker.until(
         "The program and its arguments, as you would type them",
         flag,
@@ -240,7 +334,7 @@ fn program(asker: &Asker, flag: &str) -> Result<Vec<String>, CliError> {
 /// `command`, where it is one the host would run: a program its own `PATH`
 /// lacks and the person's has is named by its full path, since the host never
 /// reads the person's.
-fn runs(mut command: Vec<String>) -> Result<Vec<String>, String> {
+pub(super) fn runs(mut command: Vec<String>) -> Result<Vec<String>, String> {
     let source = |command: &[String]| {
         CredentialSource::AccessCommand(TokenCommand {
             command: command.to_vec(),
@@ -261,7 +355,7 @@ fn runs(mut command: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 /// The variables `command` is given beside the ones every program is.
-fn variables(asker: &Asker, command: &[String]) -> Result<Vec<String>, CliError> {
+pub(super) fn variables(asker: &Asker, command: &[String]) -> Result<Vec<String>, CliError> {
     asker.until(
         "Variables it needs from your environment, by name (Enter for none)",
         "--keep-variable",
@@ -284,7 +378,7 @@ fn variables(asker: &Asker, command: &[String]) -> Result<Vec<String>, CliError>
 
 /// `given` with a leading `~/` as the home's path, which no shell will do for a
 /// program the host runs.
-fn at_home(given: &str) -> String {
+pub(super) fn at_home(given: &str) -> String {
     match (given.strip_prefix("~/"), std::env::var("HOME")) {
         (Some(rest), Ok(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
         _ => given.to_owned(),
@@ -292,7 +386,7 @@ fn at_home(given: &str) -> String {
 }
 
 /// Every executable called `name` on the person's `PATH`, in its order.
-fn on_path(name: &str) -> Vec<PathBuf> {
+pub(super) fn on_path(name: &str) -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
     std::env::var_os("PATH")
         .map(|path| {

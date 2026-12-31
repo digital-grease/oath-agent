@@ -384,6 +384,7 @@ fn with_semantic_retrieval_off_the_embedding_source_is_never_asked() {
         vec![answer("nextest")],
     );
     let unreachable = EmbeddingConfig::Endpoint {
+        local_network: false,
         url: "http://127.0.0.1:9/v1/embeddings".into(),
         model: "nothing".into(),
         dimensions: 8,

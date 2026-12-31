@@ -223,6 +223,57 @@ async fn the_listener_waits_for_its_own_callback_and_answers_anything_else_with_
     assert_ne!(again.local_addr().unwrap().port(), port);
 }
 
+// The page a sign-in begins at sends this person's own browser on with who they are, and says
+// nothing of it to a request the kernel lists as somebody else's or does not list; no other
+// path of its is one.
+#[tokio::test]
+async fn a_sign_in_begins_by_saying_who_to_its_own_person_alone() {
+    let secret = |text: &str| Secret::new(text.to_owned());
+    let start = Start::new(
+        secret("https://issuer/?a=1"),
+        secret("https://issuer/?a=1&who=ada"),
+    )
+    .unwrap();
+    let listener = listen(None).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let page = start.address(port);
+    let path = page.split_once(&format!(":{port}")).unwrap().1.to_owned();
+    assert!(path.starts_with("/start/") && path.len() == "/start/".len() + 32);
+    let browser = tokio::spawn(async move {
+        let mine = get(port, &path).await;
+        assert!(mine.starts_with("HTTP/1.1 302"), "{mine}");
+        assert!(
+            mine.contains("Location: https://issuer/?a=1&who=ada\r\n"),
+            "{mine}"
+        );
+        assert!(mine.contains("no-referrer"), "{mine}");
+        let other = get(port, "/start/").await;
+        assert!(other.starts_with("HTTP/1.1 404"), "{other}");
+        get(port, "/callback?state=s&code=c").await
+    });
+    wait_from(
+        &listener,
+        Some(&start),
+        |t| Callback::read(t, "/callback"),
+        |c| c.state.as_deref() == Some("s"),
+    )
+    .await
+    .unwrap();
+    browser.await.unwrap();
+
+    let at = |text: &str| text.parse::<std::net::SocketAddr>().unwrap();
+    let (theirs, ours) = (at("127.0.0.1:40000"), at("127.0.0.1:1455"));
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n\
+                 0: 0100007F:05AF 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000 0 1\n\
+                 1: 0100007F:9C40 0100007F:05AF 01 00000000:00000000 00:00000000 00000000  1001 0 2\n";
+    assert_eq!(
+        owner_in(table, theirs, ours),
+        Some(1001),
+        "their end, never ours"
+    );
+    assert_eq!(owner_in(table, at("127.0.0.1:40001"), ours), None);
+}
+
 // Renewal is due five minutes before expiry, or with no expiry known.
 #[test]
 fn renewal_is_due_five_minutes_before_expiry_or_with_none_known() {
