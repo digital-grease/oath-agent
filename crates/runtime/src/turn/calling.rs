@@ -186,7 +186,7 @@ impl TurnRunner<'_> {
         let invocation_id = request.invocation_id;
         let mut began = None;
         let entry = self.router.registry().get(deployment_id);
-        let looked = &progress.looked;
+        let (looked, pages) = (&progress.looked, &progress.pages);
         let arrived = std::sync::Mutex::new(String::new());
         let mut told = false;
         let answered = tokio::select! {
@@ -218,6 +218,7 @@ impl TurnRunner<'_> {
                 let read = |id| self.words_kept(id);
                 let cites = crate::citing::Cites {
                     looked,
+                    pages,
                     read: &read,
                 };
                 let mut settling = crate::citing::Settling::default();

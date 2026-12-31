@@ -16,6 +16,7 @@ mod openai_plan;
 mod said_since;
 mod schema_validation;
 mod scripted_model;
+mod searching_the_web;
 mod transport_failures;
 mod unfinished_answers;
 mod what_is_shown;

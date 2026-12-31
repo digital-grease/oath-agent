@@ -142,12 +142,46 @@ impl InProcessSessionRuntime {
             name: program.name,
             commands: program.config.commands,
             memory: self.memory_in_effect().is_some(),
+            searches_itself: at_work.could_search,
             could_search: at_work.could_search.into(),
             view: folder,
             details: at_work.details,
             heard: at_work.heard,
+            cost_left: self.cost_left_of(
+                task.session_id,
+                task.requested_by_agent_id,
+                at_work.delegated_in,
+            ),
             task,
         }))
+    }
+
+    /// What says how much is left of what `turn`, of `agent` in `session`, may cost.
+    fn cost_left_of(
+        &self,
+        session: oath_core::ids::SessionId,
+        agent: oath_core::ids::AgentId,
+        turn: TurnId,
+    ) -> crate::program_calls::CostLeft {
+        use oath_store::EventStore as _;
+        let (db, writer) = (Arc::clone(&self.db), Arc::clone(&self.writer));
+        let config = self.config.clone();
+        Box::new(move || {
+            let intent = db
+                .reader()
+                .and_then(|reader| oath_store::repository::session::get_turn(&reader, turn))
+                .ok()
+                .flatten()
+                .and_then(|turn| turn.intent)
+                .unwrap_or(config.intent);
+            let most = config.limits_for(intent).resources.max_cost_micros?;
+            // One that cannot be counted is held to nothing more.
+            let spent = oath_store::SqliteEventStore::from_writer(&writer)
+                .read(&oath_store::EventQuery::for_session(session))
+                .and_then(|all| crate::agents::turn_spend(&db, &all, agent, turn))
+                .map_or(u64::MAX, |spent| spent.cost_micros);
+            Some(most.saturating_sub(spent))
+        })
     }
 
     /// What the program's `task`, which works in `view`, is given of what the

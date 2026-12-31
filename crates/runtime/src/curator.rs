@@ -198,6 +198,8 @@ impl ModelCurator {
             contents: Vec::new(),
             within: CURATOR_TIMEOUT,
             most_cost_micros: None,
+            to: None,
+            stop: None,
         };
         self.model
             .ask(origin, ask, caused_by, &mut Vec::new())

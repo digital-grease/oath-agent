@@ -23,8 +23,8 @@ use oath_runtime::policy_files::{
 };
 use oath_runtime::required_checks::{VERIFY_KEYS, VERIFY_REQUIRED_KEYS};
 use oath_runtime::settings::{
-    GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SHELL_KEYS, TURN_KEYS,
-    TURN_UNATTENDED_KEYS,
+    GRANTS_KEYS, MEMORY_KEYS, NOTIFY_KEYS, PYTHON_KEYS, SANDBOX_KEYS, SEARCH_KEYS, SHELL_KEYS,
+    TURN_KEYS, TURN_UNATTENDED_KEYS,
 };
 use oath_store::repository::policy;
 use oath_store::{Database, DatabaseConfig, EventWriter};
@@ -46,6 +46,8 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("python", false),
             // A program the daemon runs outside every sandbox.
             ("notify", true),
+            // Whom the words of a search go to.
+            ("search", true),
             // What a turn may spend before it is stopped; a file naming it that
             // is set aside refuses a start, as one naming `[grants]` does.
             ("turn", true),
@@ -94,6 +96,21 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
     (
         "config.toml [notify]",
         &[("bell", false), ("command", true)],
+    ),
+    (
+        "config.toml [search]",
+        &[
+            ("by", true),
+            ("credential", true),
+            ("address", true),
+            ("local_network", true),
+            ("searches", true),
+            // Said to whoever answers.
+            ("country", true),
+            ("region", true),
+            ("city", true),
+            ("timezone", true),
+        ],
     ),
     (
         "config.toml [turn]",
@@ -170,6 +187,7 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("constraints", true),
             ("integration", true),
             ("tool", true),
+            ("search", true),
         ],
     ),
     (
@@ -242,6 +260,7 @@ fn read_keys() -> Vec<(&'static str, &'static [&'static str])> {
         ("config.toml [python]", PYTHON_KEYS),
         ("config.toml [shell]", SHELL_KEYS),
         ("config.toml [notify]", NOTIFY_KEYS),
+        ("config.toml [search]", SEARCH_KEYS),
         ("config.toml [turn]", TURN_KEYS),
         ("config.toml [turn.unattended]", TURN_UNATTENDED_KEYS),
         ("config.toml [verify]", VERIFY_KEYS),
@@ -327,6 +346,13 @@ fn no_configuration_key_allows_more_empty_or_absent_than_today() {
         parse_config_values("schema_version = 1\n[notify]\ncommand = []\n").is_err(),
         "an empty command is refused"
     );
+
+    // No service is asked where none is named, and none on another machine
+    // unless it is said.
+    for text in ["", "[search]\n", "[search]\nsearches = 5\n"] {
+        let search = config(text).search;
+        assert_eq!((search.by, search.local_network), (None, None), "{text:?}");
+    }
 
     // The checks a pass must have run before a standing answer publishes
     // it: absent or empty, none is required, as today, which narrows nothing

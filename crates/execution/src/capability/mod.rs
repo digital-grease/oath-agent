@@ -31,6 +31,7 @@ pub mod history;
 pub mod integration;
 pub mod memory;
 pub mod process;
+pub mod web;
 
 use std::sync::Arc;
 

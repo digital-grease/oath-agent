@@ -153,7 +153,8 @@ pub fn priced(mut usage: Usage, pricing: Option<&Pricing>) -> Usage {
     let total = total * u128::from(usage.price_percent.unwrap_or(100));
     let tokens = u64::try_from(total.div_ceil(100_000_000)).unwrap_or(u64::MAX);
     let sound = pricing.of_sound(usage.sound_millis.unwrap_or(0));
-    usage.cost_micros = Some(tokens.saturating_add(sound));
+    let searches = pricing.of_searches(usage.searches.unwrap_or(0));
+    usage.cost_micros = Some(tokens.saturating_add(sound).saturating_add(searches));
     usage.cost_source = Some(CostSource::Price);
     usage
 }
@@ -562,6 +563,7 @@ mod tests {
             reasoning_micros_per_mtok: None,
             sound_minute_micros: Some(4_500),
             long: None,
+            search_thousand_micros: None,
         };
         let heard = |millis| Usage {
             input_tokens: 500,
@@ -778,6 +780,7 @@ mod tests {
             reasoning_micros_per_mtok: None,
             sound_minute_micros: None,
             long: None,
+            search_thousand_micros: None,
         }
     }
 

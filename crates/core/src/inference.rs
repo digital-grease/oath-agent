@@ -118,11 +118,13 @@ pub enum WorkloadClass {
     Embedding,
     /// Writing down what is said in a recording.
     Transcription,
+    /// Searching the web, and writing down what its pages say.
+    WebSearch,
 }
 
 impl WorkloadClass {
     /// Every class, in the order they are declared.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AgentForeground,
         Self::AgentSubtask,
         Self::Verification,
@@ -135,6 +137,7 @@ impl WorkloadClass {
         Self::Classification,
         Self::Embedding,
         Self::Transcription,
+        Self::WebSearch,
     ];
 }
 
@@ -393,6 +396,10 @@ pub struct WorkloadScore {
     pub score: u32,
 }
 
+/// What a thousand searches of the web cost where a deployment's price does not
+/// say, in micro-units: ten dollars, as Anthropic and OpenAI both ask.
+pub const USUAL_SEARCH_THOUSAND: u64 = 10_000_000;
+
 /// What a deployment costs, from a date, in micro-units of the accounting
 /// currency per million tokens of each class.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +424,9 @@ pub struct Pricing {
     /// A minute of sound sent, where its provider asks for that beside any token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound_minute_micros: Option<u64>,
+    /// A thousand searches of the web, where its provider makes any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_thousand_micros: Option<u64>,
     /// What a call costs instead once its prompt is long, every token of it,
     /// where its provider charges more for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -465,6 +475,7 @@ impl Pricing {
             reasoning_micros_per_mtok: self.reasoning_micros_per_mtok,
             sound_minute_micros: self.sound_minute_micros,
             long: None,
+            search_thousand_micros: None,
         }
     }
 
@@ -495,6 +506,7 @@ impl Pricing {
                     .lasting_cache_write_micros_per_mtok
                     .map(at),
             }),
+            search_thousand_micros: None,
         }
     }
 
@@ -521,6 +533,14 @@ impl Pricing {
     pub fn of_sound(&self, millis: u64) -> u64 {
         let minute = u128::from(self.sound_minute_micros.unwrap_or(0));
         u64::try_from((u128::from(millis) * minute).div_ceil(60_000)).unwrap_or(u64::MAX)
+    }
+
+    /// What `searches` of the web cost, in micro-units, a part of one charged
+    /// whole; what every provider asks for one where it is not said.
+    #[must_use]
+    pub fn of_searches(&self, searches: u32) -> u64 {
+        let thousand = u128::from(self.search_thousand_micros.unwrap_or(USUAL_SEARCH_THOUSAND));
+        u64::try_from((u128::from(searches) * thousand).div_ceil(1_000)).unwrap_or(u64::MAX)
     }
 
     /// The most one output token can cost: the dearer of the output and
@@ -762,7 +782,7 @@ impl DeploymentDescriptor {
     /// Whether it may serve `workload`: one naming none serves every agent
     /// workload and no memory one, since serving memory is consent to send
     /// memory content to it, nor any recording for its words, which its model may not
-    /// hear. One that serves the conversation serves its workers
+    /// hear, nor a search of the web, which it may not make. One that serves the conversation serves its workers
     /// too, though routing takes one named for them before it
     /// ([`Self::names`]).
     #[must_use]
@@ -773,6 +793,7 @@ impl DeploymentDescriptor {
                 WorkloadClass::MemoryExtraction
                     | WorkloadClass::MemoryConsolidation
                     | WorkloadClass::Transcription
+                    | WorkloadClass::WebSearch
             )
         } else {
             self.names(workload)
@@ -2042,6 +2063,9 @@ pub struct Usage {
     /// is one that charges by the minute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound_millis: Option<u64>,
+    /// How many searches of the web its provider made for it, and charges for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searches: Option<u32>,
     /// What the call is charged of its deployment's price, in hundredths,
     /// where its provider said it served it another way than the price is for:
     /// 200 for one put ahead of others at twice the price.
@@ -2362,6 +2386,9 @@ pub struct AdmittedSpend {
     /// price; absent where the deployment has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_micros: Option<u64>,
+    /// The most searches of the web it was allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searches: Option<u32>,
 }
 
 impl AdmittedSpend {
@@ -2382,7 +2409,18 @@ impl AdmittedSpend {
             input_tokens: input,
             output_tokens: output,
             cost_micros,
+            searches: None,
         }
+    }
+
+    /// It, allowed `searches` of the web, and what they cost.
+    #[must_use]
+    pub fn with_searches(mut self, searches: u32, pricing: Option<&Pricing>) -> Self {
+        self.searches = Some(searches);
+        if let (Some(cost), Some(pricing)) = (self.cost_micros.as_mut(), pricing) {
+            *cost = cost.saturating_add(pricing.of_searches(searches));
+        }
+        self
     }
 
     /// It, with what `millis` thousandths of a second of sound cost by the minute.
@@ -2434,6 +2472,7 @@ pub fn charged(usage: &Usage, billing: Option<Billing>, admitted: Option<&Admitt
             cache_write_tokens: None,
             lasting_cache_write_tokens: None,
             sound_millis: usage.sound_millis,
+            searches: usage.searches.or(admitted.searches),
             price_percent: usage.price_percent,
             cost_micros: match (usage.cost_micros, admitted.cost_micros) {
                 (Some(told), Some(most)) => Some(told.max(most)),
@@ -3534,6 +3573,7 @@ mod tests {
             reasoning_micros_per_mtok: None,
             sound_minute_micros: None,
             long: None,
+            search_thousand_micros: None,
         };
         let admitted = super::AdmittedSpend::at(1_000, 101, Some(&pricing));
         // 1,000 at the cache-write price, 3.75, and 101 at 15: 3,750 + 1,515.
@@ -3561,6 +3601,7 @@ mod tests {
             input_tokens: 1_000,
             output_tokens: 500,
             cost_micros: Some(9_000),
+            searches: None,
         };
         let partial = Usage {
             input_tokens: 200,

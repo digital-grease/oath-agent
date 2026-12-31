@@ -268,6 +268,11 @@ pub struct ToolCatalog {
         Arc<dyn oath_execution::capability::integration::IntegrationCapability>,
         oath_core::ids::ExtensionId,
     )>,
+    /// The authority of searching the web, and who searches it for this host.
+    web: Option<(
+        Arc<dyn oath_execution::capability::web::WebCapability>,
+        crate::searching::Searcher,
+    )>,
     /// The authority of giving a task to an agent program, and the host that
     /// runs them, when this agent may.
     programs: Option<(
@@ -348,6 +353,7 @@ impl ToolCatalog {
             files: None,
             overlay: None,
             program: None,
+            web: None,
             programs: None,
         }
     }
@@ -1091,6 +1097,46 @@ impl ToolCatalog {
         self.filesystem.secret_rules()
     }
 
+    /// The same catalogue, with `web.search`, authorized by `capability` and answered by
+    /// whoever `searcher` finds.
+    pub(crate) fn with_web(
+        mut self,
+        capability: Arc<dyn oath_execution::capability::web::WebCapability>,
+        searcher: crate::searching::Searcher,
+    ) -> Self {
+        self.web = Some((capability, searcher));
+        self
+    }
+
+    /// `web.search`, as it is offered where anybody here could answer one.
+    #[must_use]
+    pub fn search_descriptor() -> ToolDescriptor {
+        crate::searching::descriptor()
+    }
+
+    /// `web.search` as a model is told of it, where anybody could answer one.
+    pub(crate) fn web_descriptor(&self) -> Option<ToolDescriptor> {
+        self.web
+            .as_ref()
+            .filter(|(_, searcher)| searcher.offers())
+            .map(|_| crate::searching::descriptor())
+    }
+
+    /// What a person asked about `call`, a search of the web, is asked: `None` for any other,
+    /// and for one nobody can answer now, which its own dispatch has refused.
+    pub(crate) fn search_question(
+        &self,
+        context: &CapabilityContext,
+        call: &ToolCall,
+    ) -> Option<String> {
+        if call.name != crate::searching::TOOL {
+            return None;
+        }
+        let (_, searcher) = self.web.as_ref()?;
+        let request = crate::searching::Request::read(&call.arguments).ok()?;
+        Some(searcher.settle(context, request).ok()?.question())
+    }
+
     /// The same catalogue, looking at files of every kind through `files`.
     pub(crate) fn with_files(mut self, files: Option<Arc<crate::files::Files>>) -> Self {
         self.files = files;
@@ -1643,7 +1689,7 @@ impl ToolCatalog {
                           authority as the direct tools, each method the tool it names: \
                           `oath.fs` (inspect.file, inspect.search, patch), `oath.proc` (exec, \
                           process.*), `oath.artifacts`, `oath.memory` (memory.*), \
-                          `oath.history` (history.*), `oath.agents` (agents.*, with \
+                          `oath.history` (history.*), `oath.web` (web.search), `oath.agents` (agents.*, with \
                           `agents.group()`), `oath.integrations` (integrations.*, \
                           skills.activate, and a selected MCP tool as \
                           `integrations.mcp.<server>.<tool>(...)`), `oath.workspace.publish` \
@@ -1918,6 +1964,19 @@ impl ToolCatalog {
                     }),
                 None => Err(CapabilityError::UnsupportedOperation {
                     detail: "this agent has no children to restart".to_owned(),
+                }),
+            },
+            crate::searching::TOOL => match &self.web {
+                Some((capability, searcher)) => crate::searching::Request::read(&call.arguments)
+                    .and_then(|request| {
+                        let settled = searcher.settle(context, request)?;
+                        Ok((
+                            capability.authorize_search(context, &settled.by())?,
+                            PreparedRequest::WebSearch(Box::new(settled)),
+                        ))
+                    }),
+                None => Err(CapabilityError::UnsupportedOperation {
+                    detail: "this host searches no web".to_owned(),
                 }),
             },
             PROGRAM_SEARCH => match &self.program {
@@ -2331,7 +2390,7 @@ impl ToolCatalog {
                 sources: success.sources,
                 read_messages: success.read_messages,
                 state: success.state,
-                evidence_authority: None,
+                evidence_authority: success.worth,
                 viewed: success.viewed,
                 spent: success.spent,
                 needs_sign_in: false,
@@ -2343,6 +2402,7 @@ impl ToolCatalog {
                 let mut outcome = self.failed_call(operation_id, &call, &error);
                 outcome.taints = carried.taints;
                 outcome.artifacts = carried.artifacts;
+                outcome.spent = carried.spent;
                 // A command stopped part way: its failure's observation
                 // carries what it printed, and its reason, which is what
                 // an outcome left unknown keeps, the summary's tail.
@@ -2657,6 +2717,7 @@ impl ToolCatalog {
                     viewed: Vec::new(),
                     spent: Vec::new(),
                     taints: Vec::new(),
+                    worth: None,
                     bound: MAX_OBSERVATION_BYTES,
                 }
                 .with_value(&outcome))
@@ -2700,6 +2761,7 @@ impl ToolCatalog {
                     viewed: Vec::new(),
                     spent: Vec::new(),
                     taints: Vec::new(),
+                    worth: None,
                     bound: MAX_OBSERVATION_BYTES,
                 }
                 .with_value(&outcome))
@@ -2973,6 +3035,21 @@ impl ToolCatalog {
             PreparedRequest::ArtifactView { request, route } => {
                 self.look(&authorization, &request, *route).await
             }
+            PreparedRequest::WebSearch(settled) => {
+                oath_execution::capability::web::require_search(&authorization)?;
+                let Some((_, searcher)) = &self.web else {
+                    return Err(CapabilityError::UnsupportedOperation {
+                        detail: "this host searches no web".to_owned(),
+                    });
+                };
+                searcher
+                    .search(*settled, cancel)
+                    .await
+                    .map_err(|(error, spent)| {
+                        carried.spent = spent;
+                        error
+                    })
+            }
         }
     }
 }
@@ -3064,6 +3141,8 @@ pub struct ViewRoute {
     /// The most another model may be paid to write down what a recording says, in
     /// micro-units, where its turn's cost is bounded.
     pub may_spend_micros: Option<u64>,
+    /// The most tokens it may have other models write, where the turn is held to so many.
+    pub may_write: Option<u64>,
 }
 
 /// Parse a process control call: its arguments, under its tool's name.
@@ -3148,6 +3227,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 viewed: Vec::new(),
                 spent: Vec::new(),
                 taints: Vec::new(),
+                worth: None,
                 bound: MAX_OBSERVATION_BYTES,
             }
         }
@@ -3163,6 +3243,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
             viewed: Vec::new(),
             spent: Vec::new(),
             taints: Vec::new(),
+            worth: None,
             bound: MAX_OBSERVATION_BYTES,
         },
         // A wait's answer names each process and how it ended, or that it
@@ -3192,6 +3273,7 @@ fn render_control(outcome: ControlOutcome) -> Success {
                 viewed: Vec::new(),
                 spent: Vec::new(),
                 taints: Vec::new(),
+                worth: None,
                 bound: MAX_OBSERVATION_BYTES,
             }
         }
@@ -3316,8 +3398,13 @@ impl PreparedCall {
     /// which an image classed `SENSITIVE` or `SECRET_ADJACENT` is refused;
     /// nothing for any other call. A view never told is refused.
     pub fn on_route(&mut self, view_route: ViewRoute) {
-        if let PreparedRequest::ArtifactView { route, .. } = &mut self.request {
-            **route = view_route;
+        match &mut self.request {
+            PreparedRequest::ArtifactView { route, .. } => **route = view_route,
+            PreparedRequest::WebSearch(settled) => {
+                settled.may_spend_micros = view_route.may_spend_micros;
+                settled.may_write = view_route.may_write;
+            }
+            _ => {}
         }
     }
 
@@ -3522,6 +3609,8 @@ enum PreparedRequest {
     Message(Box<crate::messages::MessageRequest>),
     /// [`PROGRAM_SEARCH`]: what a person answered is the whole of it.
     ProgramSearch,
+    /// `web.search`, checked, and who answers it.
+    WebSearch(Box<crate::searching::Settled>),
 }
 
 /// Whether a child working in a view of `mode` is offered the direct tool
@@ -3713,6 +3802,8 @@ fn failure(operation_id: OperationId, call: &ToolCall, error: &CapabilityError) 
 struct Carried {
     taints: Vec<crate::taint::Tainting>,
     artifacts: Vec<ArtifactId>,
+    /// What other models it asked were paid all the same.
+    spent: Vec<oath_core::inference::Usage>,
     /// A command stopped at its timeout or by a cancellation: what it
     /// printed until then, as its observation renders it, and its summary.
     stopped: Option<(String, String)>,
@@ -3729,6 +3820,8 @@ pub(crate) struct Success {
     /// What other models asked for it were paid.
     pub(crate) spent: Vec<oath_core::inference::Usage>,
     taints: Vec<crate::taint::Tainting>,
+    /// The evidence authority it carries, where that is weaker than its tool's.
+    worth: Option<oath_core::authority::EvidenceAuthority>,
     /// The most of `observation` recorded: [`MAX_OBSERVATION_BYTES`], or a
     /// file read's [`MAX_FILE_OBSERVATION_BYTES`].
     bound: usize,
@@ -3746,6 +3839,7 @@ impl Success {
             viewed: Vec::new(),
             spent: Vec::new(),
             taints: result.taints,
+            worth: None,
             bound: MAX_OBSERVATION_BYTES,
         }
     }
@@ -3761,6 +3855,7 @@ impl Success {
             viewed: Vec::new(),
             spent: Vec::new(),
             taints: Vec::new(),
+            worth: None,
             bound: MAX_OBSERVATION_BYTES,
         }
     }
@@ -3779,6 +3874,15 @@ impl Success {
 
     pub(crate) fn with_value(mut self, value: &impl serde::Serialize) -> Self {
         self.value = serde_json::to_value(value).ok();
+        self
+    }
+
+    /// Worth no more than `authority` as evidence.
+    pub(crate) const fn worth(
+        mut self,
+        authority: oath_core::authority::EvidenceAuthority,
+    ) -> Self {
+        self.worth = Some(authority);
         self
     }
 
@@ -3850,6 +3954,8 @@ pub(crate) fn recovery_for_call(tool: &str, arguments: &str) -> RecoveryStrategy
 /// How an interruption to this tool may be recovered.
 pub(crate) fn recovery_for(tool: &str) -> RecoveryStrategy {
     match tool {
+        // A search changes nothing: asked again, it is another, paid for again.
+        crate::searching::TOOL => RecoveryStrategy::Recompute,
         // A read has no side effect at all.
         "inspect.file"
         | "inspect.search"

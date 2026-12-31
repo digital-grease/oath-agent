@@ -5021,6 +5021,8 @@ fn with_config_files(
         .with_reasoning(files.settings.turn.reasoning);
     // The person's notifier, `[notify]`, which a daemon runs.
     config = config.with_notify(files.settings.notify.clone());
+    // Who searches the web for its agents, `[search]`.
+    config = config.with_search(files.settings.search.clone());
     // The checks a pass must have run, by folder, before a standing answer
     // publishes it, `[verify]`: every broker, workspace service and publish
     // question the host builds holds them.

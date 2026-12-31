@@ -352,6 +352,18 @@ impl Live {
         seen: Arc<Mutex<Vec<Value>>>,
         approve_reads: bool,
     ) -> Self {
+        Self::shaped(deployment, "", seen, approve_reads, |config| config)
+    }
+
+    /// As [`Self::against`], with `credentials` declared beside its own and its
+    /// configuration as `shape` makes it.
+    pub(crate) fn shaped(
+        deployment: &str,
+        credentials: &str,
+        seen: Arc<Mutex<Vec<Value>>>,
+        approve_reads: bool,
+        shape: impl FnOnce(RuntimeConfig) -> RuntimeConfig,
+    ) -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         let folder = dir.path().join("work");
         let config = dir.path().join("config");
@@ -370,8 +382,10 @@ impl Live {
         .unwrap();
         std::fs::write(
             config.join("credentials.toml"),
-            "schema_version = 1\n[credentials.key]\ndeployment = \"live\"\n\
-             keyring = { service = \"oath\", account = \"live\" }\n",
+            format!(
+                "schema_version = 1\n[credentials.key]\ndeployment = \"live\"\n\
+                 keyring = {{ service = \"oath\", account = \"live\" }}\n{credentials}"
+            ),
         )
         .unwrap();
         let db =
@@ -402,6 +416,7 @@ impl Live {
                 user: Some(config),
                 project: false,
             });
+        let config = shape(config);
         let rt = InProcessSessionRuntime::with_credential_resolver(
             Arc::clone(&db),
             Arc::clone(&writer),

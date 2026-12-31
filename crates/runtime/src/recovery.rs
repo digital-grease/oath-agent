@@ -877,6 +877,7 @@ impl HostRecovery {
                 cost_micros: None,
                 cost_source: None,
                 provider_reported: false,
+                searches: None,
             };
             let mut event = NewEvent::builder(
                 StreamRef::inference(invocation.id),

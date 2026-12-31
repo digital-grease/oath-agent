@@ -5,7 +5,8 @@
 //! a route decision, a manifest and an invocation, each naming the session it serves and no
 //! turn, agent or task. A failed call falls back as an agent's does: the same attempt chain,
 //! each attempt its own decision and invocation. A session's pin does not bound it: such
-//! work goes only where configuration names a deployment for it.
+//! work goes only where configuration names a deployment for it. Or it goes to the one its
+//! person was asked about ([`To`]), and then nowhere else.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,12 +64,60 @@ pub(crate) struct Ask {
     pub(crate) within: Duration,
     /// The most all of it may cost, in micro-units, where that is bounded.
     pub(crate) most_cost_micros: Option<u64>,
+    /// The one deployment that may answer, where it was settled before.
+    pub(crate) to: Option<To>,
+    /// Ends it where it is raised: nothing more is asked, and what the call at its provider
+    /// may cost is what it is counted at.
+    pub(crate) stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
+
+/// The deployment an answer is asked of and of no other, and how: with a search of the web
+/// of its provider's.
+#[derive(Debug, Clone)]
+pub(crate) struct To {
+    pub(crate) deployment_id: DeploymentId,
+    /// How much its model reasons.
+    pub(crate) reasoning: oath_core::inference::ReasoningIntensity,
+    /// What it may search with.
+    pub(crate) searching: oath_inference::search::Searching,
+    /// The most tokens it may write, and those its searches may put before its model, which
+    /// nobody can count beforehand.
+    pub(crate) most_output_tokens: u64,
+    pub(crate) results_tokens: u64,
+}
+
+/// How often an answer its provider paused is gone on with.
+///
+/// **Provisional**: a pause comes where searches take long, and three of them is long.
+const MOST_PAUSES: u32 = 3;
 
 /// What a call answered: its text, and the version of the model that answered it.
 pub(crate) struct Answer {
     pub(crate) text: String,
     pub(crate) version: String,
+    /// What its provider's searches found, where it searched.
+    pub(crate) found: Option<Box<oath_inference::search::Found>>,
+}
+
+/// Why no answer came.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    /// In words that quote nothing of what was asked and nothing a provider said.
+    pub(crate) said: String,
+    /// What the provider said, for a caller that reads it, where one answered.
+    pub(crate) error: Option<Box<ProviderError>>,
+}
+
+impl From<String> for Failed {
+    fn from(said: String) -> Self {
+        Self { said, error: None }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(said: &str) -> Self {
+        said.to_owned().into()
+    }
 }
 
 /// What the calls the host made for the operations `requested` name were charged, of a
@@ -136,6 +185,19 @@ impl HostModel {
         caused_by: Option<EventId>,
         spent: &mut Vec<Usage>,
     ) -> Result<Answer, String> {
+        self.answer(origin, ask, caused_by, spent)
+            .await
+            .map_err(|failed| failed.said)
+    }
+
+    /// As [`Self::ask`], with what the provider said where it failed.
+    pub(crate) async fn answer(
+        &self,
+        origin: &Origin,
+        ask: Ask,
+        caused_by: Option<EventId>,
+        spent: &mut Vec<Usage>,
+    ) -> Result<Answer, Failed> {
         let Ask {
             who,
             workload,
@@ -143,6 +205,8 @@ impl HostModel {
             contents,
             within,
             most_cost_micros,
+            to,
+            mut stop,
         } = ask;
         let session_id = origin
             .session_id
@@ -158,7 +222,7 @@ impl HostModel {
             structured_output_required: false,
             extra_tool_definitions: Vec::new(),
         };
-        let failed = |error: RuntimeError| error.to_string();
+        let failed = |error: RuntimeError| Failed::from(error.to_string());
         let mut last = caused_by;
         // A failed call's chain, carried to its next attempt, and the failure
         // it last met, which a chain left with nowhere to go reports.
@@ -246,7 +310,11 @@ impl HostModel {
             };
             let (mut route, lease, verdict) = loop {
                 let route_id: RouteDecisionId = self.writer.ids().next();
-                let lease = crate::leases::held(self.writer.database(), &holder).map_err(failed)?;
+                // One settled for this call alone holds no route for the next.
+                let lease = match &to {
+                    Some(_) => None,
+                    None => crate::leases::held(self.writer.database(), &holder).map_err(failed)?,
+                };
                 let step = steps.front().copied().flatten();
                 let given_up: Vec<DeploymentId> = attempting
                     .as_ref()
@@ -256,6 +324,7 @@ impl HostModel {
                     permissions,
                     lease: lease.as_ref(),
                     already_tried: &given_up,
+                    only_deployment: to.as_ref().map(|to| to.deployment_id),
                     fallback: step.and_then(|step| {
                         attempting
                             .as_ref()
@@ -282,22 +351,30 @@ impl HostModel {
                             Some((_, last)) => format!(
                                 "the provider failed: {last}; and the fallback found no route: \
                                  {routing}"
-                            ),
-                            None => routing.to_string(),
+                            )
+                            .into(),
+                            None => routing.to_string().into(),
                         });
                     }
                 }
             };
-            let begins = verdict != oath_inference::routing::LeaseVerdict::Held;
-            let (mut batch, cause) = crate::leases::follow(
-                &self.writer,
-                self.clock.now(),
-                &holder,
-                lease.as_ref(),
-                verdict,
-                &mut route,
-                last,
-            );
+            let begins = to.is_none() && verdict != oath_inference::routing::LeaseVerdict::Held;
+            let (mut batch, cause) = if to.is_some() {
+                (Vec::new(), last)
+            } else {
+                crate::leases::follow(
+                    &self.writer,
+                    self.clock.now(),
+                    &holder,
+                    lease.as_ref(),
+                    verdict,
+                    &mut route,
+                    last,
+                )
+            };
+            if let Some(to) = &to {
+                route.reasoning_effort = to.reasoning;
+            }
             batch.push((
                 self.builder(
                     origin,
@@ -369,7 +446,9 @@ impl HostModel {
                     &situation,
                     self.clock.now(),
                 )
-                .map_err(|condition| format!("{who}\'s context did not fit: {condition:?}"))?;
+                .map_err(|condition| {
+                    Failed::from(format!("{who}\'s context did not fit: {condition:?}"))
+                })?;
             last = Some(
                 self.record(
                     origin,
@@ -391,290 +470,390 @@ impl HostModel {
             );
 
             // Each attempt is a new invocation, naming the one it retries and
-            // why.
-            let invocation_id: InvocationId = self.writer.ids().next();
+            // why; and so is each call that goes on with an answer its provider
+            // paused, naming the one it goes on from.
             let retry = retrying.take();
-            let attempt_index =
-                retry.map_or(oath_core::inference::first_attempt(), |(_, _, index)| index);
-            let retry_of_invocation_id = retry.map(|(id, _, _)| id);
-            let retry_reason = retry.map(|(_, reason, _)| reason);
-            // With the cloud denied, the call connects only on this host's
-            // network, as an agent's does. A model that reasons is told none at
-            // the `OFF` a curator asks for.
-            let request =
-                InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort)
-                    // What it reads is a conversation, others' words among them.
-                    .marked(ElementMark::of(session_id))
-                    .within_this_network(!permissions.cloud)
-                    .reasoning_by_default(adapter.constraints().reasons());
-            let request = contents
-                .iter()
-                .cloned()
-                .fold(request, InferenceRequest::with_attachment);
-            let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
-            // The most the call may cost, recorded as it starts, as an
-            // agent's call's is.
-            let health = self.router.health();
-            let scale = health.estimate_scale(route.selected_deployment_id);
-            let expected_input = oath_inference::health::scaled(estimated_input, scale);
-            let pricing_now = entry.deployment.pricing.as_ref().map(|pricing| {
-                pricing.charged_at(
-                    health
-                        .charges(route.selected_deployment_id)
-                        .max(adapter.costs_at_most(None)),
+            let mut paused: Option<(InvocationId, oath_inference::contract::Unfinished)> = None;
+            let mut pauses = 0;
+            let (invocation_id, attempt_index, deployment_id, estimated_input, admitted, error) = loop {
+                let invocation_id: InvocationId = self.writer.ids().next();
+                let attempt_index =
+                    retry.map_or(oath_core::inference::first_attempt(), |(_, _, index)| index);
+                let goes_on_from = paused.as_ref().map(|(from, _)| *from);
+                let retry_of_invocation_id =
+                    retry.map(|(id, _, _)| id).filter(|_| paused.is_none());
+                let retry_reason = retry
+                    .map(|(_, reason, _)| reason)
+                    .filter(|_| paused.is_none());
+                // With the cloud denied, the call connects only on this host's
+                // network, as an agent's does. A model that reasons is told none at
+                // the `OFF` a curator asks for.
+                let request = InferenceRequest::new(
+                    invocation_id,
+                    compiled.context.clone(),
+                    route.reasoning_effort,
                 )
-            });
-            let admitted = oath_core::inference::AdmittedSpend::at(
-                expected_input,
-                request
-                    .max_output_tokens
-                    .unwrap_or(adapter.constraints().output_limit),
-                pricing_now.as_ref(),
-            )
-            .with_sound(sound_millis(&request), pricing_now.as_ref());
-            // Beside what it has cost so far, before anything is sent.
-            let so_far = spent.iter().fold(0_u64, |all, one| {
-                all.saturating_add(one.cost_micros.unwrap_or(0))
-            });
-            if let (Some(most), Some(cost)) = (most_cost_micros, admitted.cost_micros)
-                && so_far.saturating_add(cost) > most
-            {
-                return Err(format!(
-                    "{who}'s model call could cost more than is left of what this turn may"
-                ));
-            }
-            last = Some(
-                self.record(
-                    origin,
-                    StreamRef::inference(invocation_id),
-                    DomainEvent::InferenceInvocationStarted(
-                        oath_core::event::InferenceInvocationStarted {
-                            invocation_id,
-                            route_decision_id: route.id,
-                            context_manifest_id: compiled.manifest.id,
-                            attempt_index,
-                            retry_of_invocation_id,
-                            continues_invocation_id: None,
-                            retry_reason,
-                            admitted: Some(admitted),
-                        },
-                    ),
-                    last,
-                    vec![StateMutation::InsertInferenceInvocation(Box::new(
-                        InferenceInvocation {
-                            id: invocation_id,
-                            route_decision_id: route.id,
-                            context_manifest_id: compiled.manifest.id,
-                            status: InvocationStatus::Started,
-                            started_at: self.clock.now(),
-                            completed_at: None,
-                            usage: Usage::default(),
-                            finish_reason: None,
-                            provider_request_id: None,
-                            provider_response_id: None,
-                            provider_state_ref: None,
-                            structured_output_mechanism: None,
-                            output_schema_artifact_ref: None,
-                            output_schema_digest: None,
-                            attempt_index,
-                            retry_of_invocation_id,
-                            continues_invocation_id: None,
-                            retry_reason,
-                            error_class: None,
-                            reasoning_carried: None,
-                            admitted: Some(admitted),
-                            billing: None,
-                        },
-                    ))],
-                )
-                .map_err(failed)?,
-            );
-
-            // How long it took is timed from the slot's grant, as an agent's
-            // call is.
-            let mut began = None;
-            let deployment_id = route.selected_deployment_id;
-            // Its place among the calls about to go to its deployment, as an
-            // agent's has one; its wait counts against the timeout too.
-            let place = self.router.health().pace(
-                deployment_id,
-                oath_inference::allowance::Needs {
-                    input_tokens: expected_input,
-                    cached_tokens: 0,
-                },
-                self.clock.now(),
-            );
-            let answered = tokio::time::timeout(within, async {
-                if self.retry_timing.patience != Some(std::time::Duration::ZERO) {
-                    tokio::time::sleep(place.wait).await;
+                // What it reads is a conversation, others' words among them.
+                .marked(ElementMark::of(session_id))
+                .within_this_network(!permissions.cloud)
+                .reasoning_by_default(adapter.constraints().reasons())
+                .searching(to.as_ref().map(|to| to.searching.clone()));
+                let mut request = contents
+                    .iter()
+                    .cloned()
+                    .fold(request, InferenceRequest::with_attachment);
+                if let Some(to) = &to {
+                    request.max_output_tokens = Some(to.most_output_tokens);
                 }
-                // A host workload's call takes one of the host's model slots,
-                // and one of its deployment's where it has any, as an agent's
-                // does; the waits count against the timeout.
-                let _deployment_slot = entry.slot().await;
-                let _slot = self.slots.acquire().await.ok();
-                began = Some(self.clock.now());
-                adapter.invoke(request).await
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Err(ProviderError::new(
-                    ErrorClass::Timeout,
-                    format!("{who}'s model did not answer in time"),
-                ))
-            });
-            drop(place);
-            self.router.health().allowed(
-                deployment_id,
-                match &answered {
-                    Ok(result) => &result.allowances,
-                    Err(error) => error.allowances(),
-                },
-                self.clock.now(),
-            );
-            if let Ok(result) = &answered
-                && result.usage.provider_reported
-            {
+                if let Some((_, unfinished)) = paused.take() {
+                    request = request.going_on_with(unfinished);
+                }
+                let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
+                // The most the call may cost, recorded as it starts, as an
+                // agent's call's is.
                 let health = self.router.health();
-                let counted = result.usage.sent_input_tokens();
-                health.measure_estimate(deployment_id, counted, estimated_input);
-                health.charged(deployment_id, result.usage.price_percent);
-            }
-            let latency = began.map_or_else(Default::default, |began| {
-                self.clock.now().saturating_duration_since(began)
-            });
-            let pricing = entry.deployment.pricing.clone();
-            // Where the call's connection went is where its deployment is,
-            // as an agent's call says.
-            crate::models::record_place(
-                &self.writer,
-                self.clock.now(),
-                &self.router,
-                route.selected_deployment_id,
-                match &answered {
-                    Ok(result) => result.reached,
-                    Err(error) => error.reached,
-                },
-                last,
-            )
-            .map_err(failed)?;
-            // Its calls are the deployment's as an agent's are, and teach the
-            // host the same of its health; a refusal teaches it nothing, and
-            // nor does a timeout spent waiting for a slot, since the deployment
-            // was never called.
-            let observed = match &answered {
-                Ok(_) => Some(Observed::Answered { latency }),
-                Err(error) if error.class.is_refusal() => None,
-                Err(_) if began.is_none() => None,
-                Err(error) => Some(Observed::failed(error)),
-            };
-            match observed {
-                Some(observed) => {
-                    let now = self.clock.now();
-                    self.router
-                        .health()
-                        .record_then(route.selected_deployment_id, observed, now, |changed| {
-                            crate::models::record_health(&self.writer, now, changed, last)
-                        })
-                        .map_err(failed)?;
-                }
-                // An open circuit's trial it was is given back.
-                None => self
-                    .router
-                    .health()
-                    .release_trial(route.selected_deployment_id),
-            }
-            let error = match answered {
-                Ok(result) => {
-                    let text: String = result
-                        .items
-                        .iter()
-                        .filter_map(|item| match item {
-                            InferenceOutputItem::AssistantText { text } => Some(text.clone()),
-                            InferenceOutputItem::StructuredOutput { value } => {
-                                Some(value.to_string())
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.close(
-                        origin,
-                        invocation_id,
-                        InvocationStatus::Completed,
-                        {
-                            spent.push(priced(result.usage, pricing.as_ref()));
-                            priced(result.usage, pricing.as_ref())
-                        },
-                        result.finish_reason,
-                        None,
-                        Billing::Reported,
-                        last,
+                let scale = health.estimate_scale(route.selected_deployment_id);
+                let results = to.as_ref().map_or(0, |to| to.results_tokens);
+                let expected_input =
+                    oath_inference::health::scaled(estimated_input, scale).saturating_add(results);
+                let pricing_now = entry.deployment.pricing.as_ref().map(|pricing| {
+                    pricing.charged_at(
+                        health
+                            .charges(route.selected_deployment_id)
+                            .max(adapter.costs_at_most(None)),
                     )
-                    .map_err(failed)?;
-                    return Ok(Answer { text, version });
+                });
+                let admitted = oath_core::inference::AdmittedSpend::at(
+                    expected_input,
+                    request
+                        .max_output_tokens
+                        .unwrap_or(adapter.constraints().output_limit),
+                    pricing_now.as_ref(),
+                )
+                .with_sound(sound_millis(&request), pricing_now.as_ref());
+                let admitted = match &to {
+                    Some(to) => admitted.with_searches(to.searching.most, pricing_now.as_ref()),
+                    None => admitted,
+                };
+                // Beside what it has cost so far, before anything is sent.
+                let so_far = spent.iter().fold(0_u64, |all, one| {
+                    all.saturating_add(one.cost_micros.unwrap_or(0))
+                });
+                if let (Some(most), Some(cost)) = (most_cost_micros, admitted.cost_micros)
+                    && so_far.saturating_add(cost) > most
+                {
+                    return Err(format!(
+                        "{who}'s model call could cost more than is left of what this turn may"
+                    )
+                    .into());
                 }
-                // A refusal returned as an error is the model's answer, closing
-                // its invocation as one, and never retried. It decides nothing,
-                // so the proposal stays as it was.
-                Err(error) if error.class.is_refusal() => {
-                    self.close(
+                last = Some(
+                    self.record(
                         origin,
-                        invocation_id,
-                        InvocationStatus::Completed,
-                        priced(
-                            error.usage.as_deref().copied().unwrap_or_default(),
-                            pricing.as_ref(),
+                        StreamRef::inference(invocation_id),
+                        DomainEvent::InferenceInvocationStarted(
+                            oath_core::event::InferenceInvocationStarted {
+                                invocation_id,
+                                route_decision_id: route.id,
+                                context_manifest_id: compiled.manifest.id,
+                                attempt_index,
+                                retry_of_invocation_id,
+                                continues_invocation_id: goes_on_from,
+                                retry_reason,
+                                admitted: Some(admitted),
+                            },
                         ),
-                        if error.class == ErrorClass::ContentPolicy {
-                            FinishReason::ContentFilter
-                        } else {
-                            FinishReason::Refusal
-                        },
-                        None,
-                        Billing::Reported,
                         last,
+                        vec![StateMutation::InsertInferenceInvocation(Box::new(
+                            InferenceInvocation {
+                                id: invocation_id,
+                                route_decision_id: route.id,
+                                context_manifest_id: compiled.manifest.id,
+                                status: InvocationStatus::Started,
+                                started_at: self.clock.now(),
+                                completed_at: None,
+                                usage: Usage::default(),
+                                finish_reason: None,
+                                provider_request_id: None,
+                                provider_response_id: None,
+                                provider_state_ref: None,
+                                structured_output_mechanism: None,
+                                output_schema_artifact_ref: None,
+                                output_schema_digest: None,
+                                attempt_index,
+                                retry_of_invocation_id,
+                                continues_invocation_id: goes_on_from,
+                                retry_reason,
+                                error_class: None,
+                                reasoning_carried: None,
+                                admitted: Some(admitted),
+                                billing: None,
+                            },
+                        ))],
                     )
-                    .map_err(failed)?;
-                    return Err(format!("{who}'s model refused"));
+                    .map_err(failed)?,
+                );
+
+                // How long it took is timed from the slot's grant, as an agent's
+                // call is.
+                let mut began = None;
+                let deployment_id = route.selected_deployment_id;
+                let pauses_left = pauses < MOST_PAUSES;
+                // Its place among the calls about to go to its deployment, as an
+                // agent's has one; its wait counts against the timeout too.
+                let place = self.router.health().pace(
+                    deployment_id,
+                    oath_inference::allowance::Needs {
+                        input_tokens: expected_input,
+                        cached_tokens: 0,
+                    },
+                    self.clock.now(),
+                );
+                let answered = tokio::time::timeout(within, async {
+                    if self.retry_timing.patience != Some(std::time::Duration::ZERO) {
+                        tokio::time::sleep(place.wait).await;
+                    }
+                    // A host workload's call takes one of the host's model slots,
+                    // and one of its deployment's where it has any, as an agent's
+                    // does; the waits count against the timeout.
+                    let _deployment_slot = entry.slot().await;
+                    let _slot = self.slots.acquire().await.ok();
+                    began = Some(self.clock.now());
+                    let stopped = async {
+                        match &mut stop {
+                            Some(stop) => {
+                                if stop.wait_for(|stop| *stop).await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        answered = adapter.invoke(request) => answered,
+                        () = stopped => Err(ProviderError::new(
+                            ErrorClass::Cancelled,
+                            format!("{who} was stopped"),
+                        )),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ProviderError::new(
+                        ErrorClass::Timeout,
+                        format!("{who}'s model did not answer in time"),
+                    ))
+                });
+                drop(place);
+                self.router.health().allowed(
+                    deployment_id,
+                    match &answered {
+                        Ok(result) => &result.allowances,
+                        Err(error) => error.allowances(),
+                    },
+                    self.clock.now(),
+                );
+                if let Ok(result) = &answered
+                    && result.usage.provider_reported
+                {
+                    let health = self.router.health();
+                    let counted = result.usage.sent_input_tokens();
+                    health.measure_estimate(deployment_id, counted, estimated_input);
+                    health.charged(deployment_id, result.usage.price_percent);
                 }
-                Err(error) => error,
+                let latency = began.map_or_else(Default::default, |began| {
+                    self.clock.now().saturating_duration_since(began)
+                });
+                let pricing = entry.deployment.pricing.clone();
+                // Where the call's connection went is where its deployment is,
+                // as an agent's call says.
+                crate::models::record_place(
+                    &self.writer,
+                    self.clock.now(),
+                    &self.router,
+                    route.selected_deployment_id,
+                    match &answered {
+                        Ok(result) => result.reached,
+                        Err(error) => error.reached,
+                    },
+                    last,
+                )
+                .map_err(failed)?;
+                // Its calls are the deployment's as an agent's are, and teach the
+                // host the same of its health; a refusal teaches it nothing, and
+                // nor does a timeout spent waiting for a slot, since the deployment
+                // was never called.
+                let observed = match &answered {
+                    Ok(_) => Some(Observed::Answered { latency }),
+                    Err(error) if error.class.is_refusal() => None,
+                    Err(_) if began.is_none() => None,
+                    Err(error) => Some(Observed::failed(error)),
+                };
+                match observed {
+                    Some(observed) => {
+                        let now = self.clock.now();
+                        self.router
+                            .health()
+                            .record_then(route.selected_deployment_id, observed, now, |changed| {
+                                crate::models::record_health(&self.writer, now, changed, last)
+                            })
+                            .map_err(failed)?;
+                    }
+                    // An open circuit's trial it was is given back.
+                    None => self
+                        .router
+                        .health()
+                        .release_trial(route.selected_deployment_id),
+                }
+                match answered {
+                    Ok(mut result) => {
+                        let goes_on = result.unfinished.take().filter(|_| {
+                            to.is_some()
+                                && pauses_left
+                                && result.finish_reason == FinishReason::Length
+                        });
+                        let text: String = result
+                            .items
+                            .iter()
+                            .filter_map(|item| match item {
+                                InferenceOutputItem::AssistantText { text } => Some(text.clone()),
+                                InferenceOutputItem::StructuredOutput { value } => {
+                                    Some(value.to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.close(
+                            origin,
+                            invocation_id,
+                            InvocationStatus::Completed,
+                            {
+                                spent.push(priced(result.usage, pricing.as_ref()));
+                                priced(result.usage, pricing.as_ref())
+                            },
+                            result.finish_reason,
+                            None,
+                            Billing::Reported,
+                            goes_on.is_some(),
+                            last,
+                        )
+                        .map_err(failed)?;
+                        if let Some(unfinished) = goes_on {
+                            pauses += 1;
+                            paused = Some((invocation_id, unfinished));
+                            continue;
+                        }
+                        return Ok(Answer {
+                            text,
+                            version,
+                            found: result.found,
+                        });
+                    }
+                    // A refusal returned as an error is the model's answer, closing
+                    // its invocation as one, and never retried. It decides nothing,
+                    // so the proposal stays as it was.
+                    Err(error) if error.class.is_refusal() => {
+                        self.close(
+                            origin,
+                            invocation_id,
+                            InvocationStatus::Completed,
+                            priced(
+                                error.usage.as_deref().copied().unwrap_or_default(),
+                                pricing.as_ref(),
+                            ),
+                            if error.class == ErrorClass::ContentPolicy {
+                                FinishReason::ContentFilter
+                            } else {
+                                FinishReason::Refusal
+                            },
+                            None,
+                            Billing::Reported,
+                            false,
+                            last,
+                        )
+                        .map_err(failed)?;
+                        return Err(Failed {
+                            said: format!("{who}'s model refused"),
+                            error: Some(Box::new(error)),
+                        });
+                    }
+                    Err(error) => {
+                        // A call timed out waiting for a slot was never made.
+                        let billing = if began.is_none() {
+                            Billing::NotSent
+                        } else {
+                            error.billed.into()
+                        };
+                        break (
+                            invocation_id,
+                            attempt_index,
+                            deployment_id,
+                            estimated_input,
+                            (admitted, billing),
+                            error,
+                        );
+                    }
+                }
             };
+            let (admitted, billing) = admitted;
+            let pricing = entry.deployment.pricing.clone();
             // An overflow the provider counted corrects the route's estimate
             // as an agent's does. The curator's context is a proposal and its
             // evidence, nothing a checkpoint compacts, so the chain moves to a
             // larger route.
             if let Some(counted) = error.reported_input_tokens() {
-                self.router.health().correct_estimate(
-                    route.selected_deployment_id,
-                    counted,
-                    estimated_input,
-                );
+                self.router
+                    .health()
+                    .correct_estimate(deployment_id, counted, estimated_input);
             }
-            if let Some(usage) = error.usage.as_deref() {
-                spent.push(priced(*usage, pricing.as_ref()));
+            // One whose answer was lost is charged what it was admitted, as a turn's own is.
+            let usage = priced(
+                error.usage.as_deref().copied().unwrap_or_default(),
+                pricing.as_ref(),
+            );
+            if error.usage.is_some() || billing == Billing::AtMost {
+                spent.push(oath_core::inference::charged(
+                    &usage,
+                    Some(billing),
+                    Some(&admitted),
+                ));
             }
+            let stopped = error.class == ErrorClass::Cancelled;
             last = Some(
                 self.close(
                     origin,
                     invocation_id,
-                    InvocationStatus::Failed,
-                    priced(
-                        error.usage.as_deref().copied().unwrap_or_default(),
-                        pricing.as_ref(),
-                    ),
-                    FinishReason::Error,
-                    Some(RetryReason::from(error.class)),
-                    // A call timed out waiting for a slot was never made.
-                    if began.is_none() {
-                        Billing::NotSent
+                    if stopped {
+                        InvocationStatus::Cancelled
                     } else {
-                        error.billed.into()
+                        InvocationStatus::Failed
                     },
+                    usage,
+                    if stopped {
+                        FinishReason::Cancelled
+                    } else {
+                        FinishReason::Error
+                    },
+                    (!stopped).then(|| RetryReason::from(error.class)),
+                    billing,
+                    false,
                     last,
                 )
                 .map_err(failed)?,
             );
+            // Settled before it was asked: nobody else is, and it is asked again only where
+            // nothing of the first can have been billed or searched for.
+            if to.is_some()
+                && (stopped
+                    || billing != Billing::NotSent
+                    || attempt_index > oath_core::inference::first_attempt())
+            {
+                return Err(Failed {
+                    said: format!("{who} failed: {:?}", error.class),
+                    error: Some(Box::new(error)),
+                });
+            }
 
             // Everything else is the attempt chain's, as an agent's failure is.
             let failed_route = FailedRoute {
@@ -698,14 +877,15 @@ impl HostModel {
                 }
                 Next::Fallback => {}
                 Next::Stop(Stopped::Terminal) => {
-                    return Err(format!("{who}'s model call failed: {last_error}"));
+                    return Err(format!("{who}'s model call failed: {last_error}").into());
                 }
                 Next::Stop(Stopped::Spent) => {
                     return Err(format!(
                         "{who}'s model call failed: {last_error}; the attempt chain made \
                          its {} invocations",
                         oath_inference::chain::MAX_ATTEMPTS
-                    ));
+                    )
+                    .into());
                 }
             }
             retrying = Some((
@@ -727,6 +907,7 @@ impl HostModel {
         finish_reason: FinishReason,
         error_class: Option<RetryReason>,
         billing: Billing,
+        goes_on: bool,
         caused_by: Option<EventId>,
     ) -> RuntimeResult<EventId> {
         self.record(
@@ -742,7 +923,7 @@ impl HostModel {
                     // The curator's calls keep no reasoning, so carry none.
                     reasoning_carried: None,
                     billing: Some(billing),
-                    goes_on: false,
+                    goes_on,
                 },
             ),
             caused_by,

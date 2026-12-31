@@ -2282,7 +2282,7 @@ fn setup_shows_every_setting_and_writes_those_changed_with_the_rest() {
         "",
         "",
         // Elsewhere, and on.
-        "15",
+        "16",
         "",
         "y",
     ];
@@ -2573,4 +2573,126 @@ fn setup_never_writes_over_what_it_did_not_read() {
         said(&output)
     );
     assert_eq!(person.file("config.toml"), theirs);
+}
+
+// Who searches the web is chosen by its number: a service's key is kept under its name, in a
+// binding for it alone, and the choice in the person's file; a server of one's own by its
+// address, said to be read by others where it is another machine; and naming another drops what
+// was said of the one before. By flags it asks nothing.
+#[test]
+fn setup_chooses_who_searches_the_web() {
+    let person = Person::new();
+    let search = |answers: &str| ok(&person.run(&["setup", "--search"], Some(answers)));
+    let text = search(&format!("2\n{KEY}\ny\n"));
+    for part in ["only they are sent", "train on them", "Nobody"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains(KEY), "{text}");
+    let config = person.file("config.toml");
+    assert!(config.contains("by = \"tavily\""), "{config}");
+    let credentials = person.file("credentials.toml");
+    assert!(credentials.contains("search = \"tavily\""), "{credentials}");
+    assert_eq!(
+        std::fs::read_to_string(person.key_file("tavily"))
+            .unwrap()
+            .trim(),
+        KEY
+    );
+    ok(&person.run(&["config", "validate"], None));
+    let doctor = said(&person.run(&["doctor"], None));
+    assert!(!doctor.contains("search_unanswered"), "{doctor}");
+
+    let text = search("4\nnot an address\nhttp://192.168.1.20:8080\nn\ny\n");
+    assert!(text.contains("whoever shares the network"), "{text}");
+    let config: toml::Table = person.file("config.toml").parse().unwrap();
+    let search_table = &config["search"];
+    assert_eq!(search_table["by"].as_str(), Some("searxng"));
+    assert_eq!(
+        search_table["address"].as_str(),
+        Some("http://192.168.1.20:8080")
+    );
+    assert_eq!(search_table["local_network"].as_bool(), Some(true));
+
+    search("5\ny\n");
+    let config: toml::Table = person.file("config.toml").parse().unwrap();
+    assert_eq!(config["search"]["by"].as_str(), Some("off"));
+    assert!(config["search"].get("address").is_none(), "{config:?}");
+
+    let by_flags = person.run(
+        &[
+            "setup",
+            "--search",
+            "--set",
+            "search.by=exa",
+            "--key-stdin",
+            "--yes",
+        ],
+        Some(KEY),
+    );
+    ok(&by_flags);
+    assert!(person.file("credentials.toml").contains("search = \"exa\""));
+    assert!(person.key_file("exa").exists());
+
+    // A server of one's own that asks who calls is told, and what tells it is kept as a key is.
+    search("4\nhttps://search.example\ny\nme:sesame\ny\n");
+    assert!(
+        person
+            .file("credentials.toml")
+            .contains("search = \"searxng\"")
+    );
+    let kept = std::fs::read_to_string(person.key_file("searxng")).unwrap();
+    assert_eq!(kept.trim(), "me:sesame");
+}
+
+// With a provider whose own servers search set up, a smaller model of its is offered for that
+// alone, on the same key; and doctor says where nobody would answer.
+#[test]
+fn a_smaller_model_of_the_same_key_may_search() {
+    let person = Person::new();
+    std::fs::create_dir_all(person.config()).unwrap();
+    std::fs::write(
+        person.config().join("models.toml"),
+        "schema_version = 1\n[models.big]\nfamily = \"claude\"\nversion = \"5\"\n\
+         context_limit = 1000000\noutput_limit = 128000\n\
+         [deployments.work]\nmodel = \"big\"\nprovider = \"anthropic\"\n\
+         provider_model = \"claude-opus-5-5\"\ncredential = \"work\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        person.config().join("credentials.toml"),
+        "schema_version = 1\n[credentials.work]\ndeployment = \"work\"\n\
+         keyring = { service = \"oath\", account = \"work\" }\n",
+    )
+    .unwrap();
+    // Without a key kept for it, none is offered on it.
+    let text = said(&person.run(&["setup", "--search"], Some("5\nn\n")));
+    assert!(!text.contains("A smaller model"), "{text}");
+    ok(&person.run(&["model", "key", "set", "work", "--stdin"], Some(KEY)));
+    let text = said(&person.run(&["setup", "--search"], Some("2\n")));
+    assert!(
+        text.contains("claude-haiku-5-5 on your anthropic key"),
+        "{text}"
+    );
+    let doc: toml::Table = person.file("models.toml").parse().unwrap();
+    let added = doc["deployments"]
+        .as_table()
+        .unwrap()
+        .values()
+        .find(|one| one["provider_model"].as_str() == Some("claude-haiku-5-5"))
+        .unwrap_or_else(|| panic!("{text}\n{doc:?}"));
+    assert_eq!(added["workloads"], toml::Value::from(vec!["WEB_SEARCH"]));
+
+    let own = Person::new();
+    std::fs::create_dir_all(own.config()).unwrap();
+    std::fs::write(
+        own.config().join("models.toml"),
+        "schema_version = 1\n[models.m]\nfamily = \"m\"\nversion = \"5\"\n\
+         context_limit = 100000\noutput_limit = 8000\n\
+         [deployments.mine]\nmodel = \"m\"\nprovider = \"openai_compatible\"\n\
+         provider_model = \"m\"\nendpoint = \"http://127.0.0.1:1/v1/chat/completions\"\n",
+    )
+    .unwrap();
+    let doctor = said(&own.run(&["doctor"], None));
+    assert!(doctor.contains("search_unanswered"), "{doctor}");
+    assert!(doctor.contains("oath setup --search"), "{doctor}");
 }

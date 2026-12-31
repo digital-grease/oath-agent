@@ -201,6 +201,19 @@ pub const MAX_KERNELS_BOUND: u32 = 64;
 /// The keys `[notify]` reads.
 pub const NOTIFY_KEYS: &[&str] = &["bell", "command"];
 
+/// The keys `[search]` reads.
+pub const SEARCH_KEYS: &[&str] = &[
+    "by",
+    "credential",
+    "address",
+    "local_network",
+    "searches",
+    "country",
+    "region",
+    "city",
+    "timezone",
+];
+
 /// The keys `[turn]` reads.
 pub const TURN_KEYS: &[&str] = &[
     "max_model_calls",
@@ -502,6 +515,135 @@ pub struct NotifySettings {
     pub command: Option<Vec<String>>,
 }
 
+/// The most searches `[search] searches` may let a model make for one question.
+///
+/// **Provisional**: what a provider's own page says its models use for research.
+pub const MAX_SEARCHES: u32 = 10;
+
+/// How many a model may make for one question unless `[search] searches` says.
+pub const DEFAULT_SEARCHES: u32 = 3;
+
+/// A service that searches the web, which its person named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchService {
+    /// Tavily, by its API.
+    Tavily,
+    /// Exa, by its API.
+    Exa,
+    /// SearXNG, a server of the person's own, or one they name.
+    Searxng,
+}
+
+impl SearchService {
+    /// Each, as `[search] by` and a binding's `search` name it.
+    pub const ALL: [Self; 3] = [Self::Tavily, Self::Exa, Self::Searxng];
+
+    /// Its name in a file, and in what a person is asked and told.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tavily => "tavily",
+            Self::Exa => "exa",
+            Self::Searxng => "searxng",
+        }
+    }
+
+    /// The one `name` names.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|one| one.name() == name)
+    }
+}
+
+/// Who `[search] by` says answers a search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchBy {
+    /// Nobody named: a model whose provider searches.
+    #[default]
+    Model,
+    /// This service.
+    Service(SearchService),
+    /// Nobody at all.
+    Off,
+}
+
+impl SearchBy {
+    /// Every word `by` takes.
+    pub const NAMES: [&'static str; 5] = ["model", "tavily", "exa", "searxng", "off"];
+
+    /// It as a file writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Service(service) => service.name(),
+            Self::Off => "off",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "model" => Some(Self::Model),
+            "off" => Some(Self::Off),
+            name => SearchService::named(name).map(Self::Service),
+        }
+    }
+}
+
+/// `[search]`'s keys, each absent where a file gives none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchKeys {
+    /// `by`.
+    pub by: Option<SearchBy>,
+    /// `credential`.
+    pub credential: Option<String>,
+    /// `address`.
+    pub address: Option<String>,
+    /// `local_network`.
+    pub local_network: Option<bool>,
+    /// `searches`.
+    pub searches: Option<u32>,
+    /// `country`, `region`, `city` and `timezone`.
+    pub near: oath_inference::search::Near,
+}
+
+/// `[search]` in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchSettings {
+    /// Who answers.
+    pub by: SearchBy,
+    /// The binding in `credentials.toml` a service is called with.
+    pub credential: Option<String>,
+    /// Where the person's SearXNG is.
+    pub address: Option<String>,
+    /// Whether that address may be another machine of this network's, and plain HTTP to it.
+    pub local_network: bool,
+    /// The most searches a model may make for one question.
+    pub searches: u32,
+    /// Where the person is, for what is found near them.
+    pub near: oath_inference::search::Near,
+}
+
+impl SearchSettings {
+    /// Whether its person said where they are, any of it.
+    pub(crate) fn is_somewhere(&self) -> bool {
+        self.near != oath_inference::search::Near::default()
+    }
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self {
+            by: SearchBy::Model,
+            credential: None,
+            address: None,
+            local_network: false,
+            searches: DEFAULT_SEARCHES,
+            near: oath_inference::search::Near::default(),
+        }
+    }
+}
+
 /// The keys `[shell]` reads.
 pub const SHELL_KEYS: &[&str] = &[
     "history",
@@ -720,6 +862,8 @@ pub struct DailySettings {
     pub python: PythonSettings,
     /// The bell and the notifier.
     pub notify: NotifySettings,
+    /// Who searches the web, and how.
+    pub search: SearchSettings,
     /// The bounds a turn of the person's runs within.
     pub turn: TurnSettings,
     /// The checks a pass must have run, by folder, before a standing answer
@@ -740,6 +884,7 @@ impl Default for DailySettings {
             sandbox: SandboxSettings::default(),
             python: PythonSettings::default(),
             notify: NotifySettings::default(),
+            search: SearchSettings::default(),
             turn: TurnSettings::default(),
             verify: crate::required_checks::VerifySettings::none(),
         }
@@ -905,6 +1050,44 @@ impl DailySettings {
         }
         if let Some(command) = &notify.command {
             self.notify.command = Some(command.clone());
+        }
+        self
+    }
+
+    /// These settings with `search`'s keys over them, key by key: a file that names who
+    /// answers says how they are reached too, so nothing beneath it of another's stays.
+    #[must_use]
+    pub fn with_search(mut self, search: &SearchKeys) -> Self {
+        if let Some(by) = search.by {
+            if by != self.search.by {
+                self.search.credential = None;
+                self.search.address = None;
+                self.search.local_network = false;
+            }
+            self.search.by = by;
+        }
+        if let Some(credential) = &search.credential {
+            self.search.credential = Some(credential.clone());
+        }
+        if let Some(address) = &search.address {
+            self.search.address = Some(address.clone());
+        }
+        if let Some(local) = search.local_network {
+            self.search.local_network = local;
+        }
+        if let Some(searches) = search.searches {
+            self.search.searches = searches;
+        }
+        let near = &mut self.search.near;
+        for (over, own) in [
+            (&search.near.country, &mut near.country),
+            (&search.near.region, &mut near.region),
+            (&search.near.city, &mut near.city),
+            (&search.near.timezone, &mut near.timezone),
+        ] {
+            if over.is_some() {
+                own.clone_from(over);
+            }
         }
         self
     }
@@ -1646,6 +1829,117 @@ pub fn notify_entries(notify: &NotifyKeys) -> Vec<(&'static str, serde_json::Val
     out
 }
 
+/// `[search]`, its unknown keys added to `notices`.
+///
+/// # Errors
+///
+/// The fault that sets the file aside: a value of the wrong type, or one its key does not
+/// take.
+pub fn parse_search(
+    value: &toml::Value,
+    notices: &mut Vec<ConfigFault>,
+) -> Result<SearchKeys, ConfigFault> {
+    let at = KeyPath::of(&["search"]);
+    let section = table(value, &at)?;
+    notices.extend(unknown_keys(section, &at, SEARCH_KEYS));
+    let line = |key: &str, max: usize| {
+        section
+            .get(key)
+            .map(|value| text(value, at.clone().key(key), max))
+            .transpose()
+    };
+    let mut keys = SearchKeys {
+        credential: line("credential", 64)?,
+        near: oath_inference::search::Near {
+            country: line("country", 2)?,
+            region: line("region", 64)?,
+            city: line("city", 64)?,
+            timezone: line("timezone", 64)?,
+        },
+        ..SearchKeys::default()
+    };
+    if let Some(name) = line("by", 16)? {
+        let by = SearchBy::named(&name).ok_or_else(|| {
+            ConfigFault::invalid(
+                at.clone().key("by"),
+                format!("is one of {}", SearchBy::NAMES.join(", ")),
+            )
+        })?;
+        keys.by = Some(by);
+    }
+    if let Some(country) = &keys.near.country
+        && (country.len() != 2 || !country.chars().all(|c| c.is_ascii_uppercase()))
+    {
+        return Err(ConfigFault::invalid(
+            at.key("country"),
+            "is a country by its two letters, such as DE",
+        ));
+    }
+    if let Some(zone) = &keys.near.timezone
+        && !zone
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+    {
+        return Err(ConfigFault::invalid(
+            at.key("timezone"),
+            "is a time zone's name, such as Europe/Berlin",
+        ));
+    }
+    if let Some(address) = line("address", 2_048)? {
+        let host = address
+            .strip_prefix("https://")
+            .or_else(|| address.strip_prefix("http://"))
+            .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+        if host.is_none_or(|host| host.is_empty() || host.contains('@'))
+            || address.contains(['?', '#', ' '])
+        {
+            return Err(ConfigFault::invalid(
+                at.key("address"),
+                "is a server's address, such as http://127.0.0.1:8080, with no name or key in it",
+            ));
+        }
+        keys.address = Some(address.trim_end_matches('/').to_owned());
+    }
+    if let Some(local) = section.get("local_network") {
+        keys.local_network = Some(flag(local, at.clone().key("local_network"))?);
+    }
+    if let Some(searches) = section.get("searches") {
+        let here = at.key("searches");
+        let most = whole(searches, here.clone(), u64::from(MAX_SEARCHES))?;
+        if most == 0 {
+            return Err(ConfigFault::invalid(
+                here,
+                format!("is a whole number from 1 to {MAX_SEARCHES}"),
+            ));
+        }
+        keys.searches = u32::try_from(most).ok();
+    }
+    Ok(keys)
+}
+
+/// Each key `search` gives, by its dotted path, as the inspection shows it.
+#[must_use]
+pub fn search_entries(search: &SearchKeys) -> Vec<(&'static str, serde_json::Value)> {
+    let near = &search.near;
+    [
+        ("search.by", search.by.map(|by| by.name().into())),
+        (
+            "search.credential",
+            search.credential.clone().map(Into::into),
+        ),
+        ("search.address", search.address.clone().map(Into::into)),
+        ("search.local_network", search.local_network.map(Into::into)),
+        ("search.searches", search.searches.map(Into::into)),
+        ("search.country", near.country.clone().map(Into::into)),
+        ("search.region", near.region.clone().map(Into::into)),
+        ("search.city", near.city.clone().map(Into::into)),
+        ("search.timezone", near.timezone.clone().map(Into::into)),
+    ]
+    .into_iter()
+    .filter_map(|(key, value): (_, Option<serde_json::Value>)| Some((key, value?)))
+    .collect()
+}
+
 /// Each key `turn` gives, by its dotted path, as the inspection shows it.
 #[must_use]
 pub fn turn_entries(turn: &TurnKeys) -> Vec<(&'static str, serde_json::Value)> {
@@ -1850,6 +2144,9 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
             crate::kernels::MAX_LIVE_KERNELS.into(),
         ),
         ("notify.bell", false.into()),
+        ("search.by", SearchBy::Model.name().into()),
+        ("search.local_network", false.into()),
+        ("search.searches", DEFAULT_SEARCHES.into()),
         (
             "turn.max_iterations_without_progress",
             crate::budget::NO_PROGRESS_ITERATIONS.into(),

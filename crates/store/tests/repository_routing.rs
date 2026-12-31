@@ -83,6 +83,7 @@ fn deployment(h: &Harness, name: &str, model_id: ModelId) -> DeploymentDescripto
             reasoning_micros_per_mtok: None,
             sound_minute_micros: None,
             long: None,
+            search_thousand_micros: None,
         }),
         policy_tags: vec![PolicyTag::Lan],
         workloads: vec![WorkloadClass::MemoryExtraction],

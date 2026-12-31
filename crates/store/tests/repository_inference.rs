@@ -893,6 +893,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
         cost_micros: Some(4_200),
         provider_reported: true,
         cost_source: None,
+        searches: None,
     };
     h.writer
         .commit(
@@ -980,6 +981,7 @@ fn an_invocations_admission_and_billing_round_trip() {
                 input_tokens: 12_000,
                 output_tokens: 4_096,
                 cost_micros: Some(97_440),
+                searches: None,
             }),
             Billing::AtMost,
         ),
@@ -988,6 +990,7 @@ fn an_invocations_admission_and_billing_round_trip() {
                 input_tokens: 800,
                 output_tokens: 1_000,
                 cost_micros: None,
+                searches: None,
             }),
             Billing::NotSent,
         ),
@@ -1964,6 +1967,7 @@ fn a_computed_cost_keeps_its_source_beside_reported_tokens() {
         cost_micros: Some(6_000),
         cost_source: Some(oath_core::inference::CostSource::Price),
         provider_reported: true,
+        searches: None,
     };
     commit_closing(
         &h,

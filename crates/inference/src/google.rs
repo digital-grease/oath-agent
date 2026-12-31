@@ -1107,6 +1107,7 @@ impl Answer {
             unfinished,
             allowances: Vec::new(),
             reached: None,
+            found: None,
         })
     }
 
@@ -1218,6 +1219,7 @@ pub(crate) fn usage_of(usage: &Value, tier: Option<&str>, uncached: bool) -> Usa
         cost_micros: None,
         provider_reported: usage.is_object(),
         cost_source: None,
+        searches: None,
     }
 }
 

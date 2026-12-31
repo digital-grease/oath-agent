@@ -92,6 +92,11 @@ Yours and the system's, never a project's. Every key is optional.
 | `[python] max_kernels` | `4` | the most kernels a host runs at once, 1 to 64 |
 | `[notify] bell` | `false` | ring the terminal's bell when a question arrives and when the session's main turn ends, never a child agent's ([The shell](shell.md)) |
 | `[notify] command` | none | a program the daemon runs for each question and each end of a turn of the session's main agent, given `waiting` or `finished`, the session's short id and one line |
+| `[search] by` | `"model"` | who searches the web for your agents: `model`, the one that answers where its provider searches, or a deployment named for `WEB_SEARCH`; `tavily` or `exa`, with a key of yours; `searxng`, a server of yours; or `off` ([Searching the web](web-search.md)) |
+| `[search] credential` | the one made for the service | the binding in `credentials.toml` a service is called with, one with `search = "tavily"` |
+| `[search] address`, `local_network` | none, `false` | where your SearXNG is, and whether that may be another machine of your network, by plain HTTP |
+| `[search] searches` | `3` | how many searches a model may make for one question, 1 to 10 |
+| `[search] country`, `region`, `city`, `timezone` | none | where you are, told to whoever searches, for what is found near you |
 | `[turn] max_model_calls`, `max_tool_calls` | none | the most model calls, and tool calls, one turn makes before it stops, 1 to 1,000,000; without them a turn has no limit on either. A child agent's share is carved from what is left |
 | `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000. Halfway there, oath tells the model so, once, so it can change course before it is stopped |
 | `[turn] max_running_minutes` | none | the most minutes one turn runs before it stops, 1 to 10,080: time it works, never time it waits on you, a sign-in, a process or a pause. Checked before each call, so a turn ends the call it is in |
@@ -110,7 +115,7 @@ Yours and the system's, never a project's. Every key is optional.
 | `[[verify.required]] folder`, `checks` | none | for a folder, by its absolute path, and every folder within it, the commands a verifier must have run, and listed, before a `policy` answer publishes its pass without asking you; one to 64, each as the verifier would run it ([below](#required-checks)) |
 
 A daemon applies a change to `[sandbox]`, `[python]`, `[memory]`,
-`[notify]`, `[turn]` and `[verify]` at `oath daemon restart`. A turn keeps the `[turn]`
+`[notify]`, `[search]`, `[turn]` and `[verify]` at `oath daemon restart`. A turn keeps the `[turn]`
 limits it started with to its end, through a wait and a restart; a change
 bounds the turns that start after it.
 
@@ -274,7 +279,8 @@ hands tasks to, `VERIFICATION` a worker that checks another's change, and
 `MEMORY_EXTRACTION` and `MEMORY_CONSOLIDATION` what turns a session into memory,
 which only a deployment that names them is sent, as is `TRANSCRIPTION`, writing
 down what is said in a recording for a model that hears nothing
-([Files](files.md)). So a conversation on one
+([Files](files.md)), and `WEB_SEARCH`, searching the web for the others
+([Searching the web](web-search.md)). So a conversation on one
 provider can have its workers on another: name `AGENT_SUBTASK` on the workers'
 deployment and nothing else, and every worker goes there while it can serve
 them, and where the conversation does when it cannot. A worker's model must
@@ -338,7 +344,8 @@ kept for longer, above) and `reasoning`; and `effective_from`, a date. Some mode
 token of it: `long_over` is that length in tokens, and `long_input`,
 `long_output`, `long_cached_input`, `long_cache_write` and
 `long_lasting_cache_write` the prices past it. A model that writes down what is
-said may be charged by the `minute` of sound instead.
+said may be charged by the `minute` of sound instead. `search` is what a thousand
+searches of the web cost, $10 unless you say.
 You are told before a call passes it. `oath setup` fills in what the provider
 listed on the day it says, for a deployment on a key at the provider's own
 address; change it if you pay another price. Without `pricing` a turn is "not

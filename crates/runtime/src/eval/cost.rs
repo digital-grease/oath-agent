@@ -460,6 +460,7 @@ mod tests {
             reasoning_micros_per_mtok: reasoning,
             sound_minute_micros: None,
             long: None,
+            search_thousand_micros: None,
         };
         let list = declared(Some(100_000), Some(2_500_000), None);
         assert_eq!(list.dearest_input_micros_per_mtok(), 2_500_000);

@@ -169,6 +169,22 @@ impl ClaudeAt {
         )
     }
 
+    /// Whether it searches the web for its model's answer: Amazon's own two endpoints have no
+    /// search, and what a gateway has nobody here knows.
+    #[must_use]
+    pub const fn searches(self) -> crate::search::Searches {
+        use crate::search::Searches;
+        match self {
+            Self::Anthropic
+            | Self::AmazonByAnthropic
+            | Self::GoogleByAnthropic
+            | Self::GoogleRun
+            | Self::Foundry => Searches::Itself,
+            Self::AmazonMessages | Self::AmazonInvoke => Searches::Never,
+            Self::Elsewhere => Searches::WhereNamed,
+        }
+    }
+
     /// Whether a key goes to it as a bearer, and not in Anthropic's own header.
     #[must_use]
     pub const fn key_is_a_bearer(self) -> bool {

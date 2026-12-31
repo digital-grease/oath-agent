@@ -85,7 +85,8 @@ New value (Enter keeps it, - for the default): 200
 
 A value oath would refuse is refused as you type it. The list's last line
 names what has a file or a command of its own instead: MCP servers, rules,
-profiles, themes and more. [Configuration](configuration.md) describes each
+profiles, themes and more. `oath setup --search` alone chooses who searches
+the web for your agents ([Searching the web](web-search.md)). [Configuration](configuration.md) describes each
 setting in full.
 
 Run `oath setup` again whenever you want the list: with a provider set up,

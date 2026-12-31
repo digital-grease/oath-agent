@@ -8,8 +8,12 @@
 //! in the mark's place. Words found on another page are given that page; words found
 //! nowhere are said not to be found.
 //!
-//! What is written `[[` and names no file looked at is left as it is: it is the answer's own,
-//! a shell's test for one.
+//! A page of the web that a search found is said by its address, `[[https://a.org/x: "its
+//! words"]]`, and is looked for among the pages the session's searches found: its words in
+//! what the search was given of it, since the host opened no page itself.
+//!
+//! What is written `[[` and names no file looked at, and no page where none was searched for,
+//! is left as it is: it is the answer's own, a shell's test for one.
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
@@ -20,6 +24,9 @@ use oath_core::look::{Kind, MARK};
 
 /// The longest a mark may be, in bytes: what is longer is no mark.
 const LONGEST: usize = 2_000;
+
+/// The most of a page's title shown where it is cited, in characters.
+const LONGEST_TITLE: usize = 60;
 
 /// How many parts, pages or lines of speech, words that go on from one into the next may
 /// run over.
@@ -264,6 +271,8 @@ fn holds(plain: &str, pieces: &[String]) -> bool {
 pub(crate) struct Cites<'c> {
     /// The newest last.
     pub(crate) looked: &'c [Looked],
+    /// The pages the session's searches found.
+    pub(crate) pages: &'c [crate::searching::Seen],
     pub(crate) read: &'c (dyn Fn(ArtifactId) -> Option<String> + Sync),
 }
 
@@ -304,6 +313,9 @@ impl Cites<'_> {
             _ => (Cow::Borrowed(head), words),
         };
         let head = head.trim().trim_end_matches(':').trim();
+        if head.starts_with("https://") || head.starts_with("http://") {
+            return self.page_at(head, words);
+        }
         let (looked, rest) = self
             .looked
             .iter()
@@ -326,6 +338,71 @@ impl Cites<'_> {
             place,
             words: words.map(bounded),
             standing,
+            address: None,
+        })
+    }
+
+    /// The page at `address`, said to hold `words`; nothing where the session searched for no
+    /// page. Its words stand there where the search was given them; where it was not, that
+    /// says nothing against them. One no search found is said to be so.
+    fn page_at(&self, address: &str, words: Option<&str>) -> Option<Citation> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let address = oath_inference::search::address_of(address)?;
+        let same = |one: &str| {
+            let bare = |address: &str| {
+                let address = address.split('#').next().unwrap_or_default();
+                address.trim_end_matches('/').to_owned()
+            };
+            bare(one) == bare(&address)
+        };
+        let found: Vec<&crate::searching::Seen> = self
+            .pages
+            .iter()
+            .filter(|page| same(&page.address))
+            .collect();
+        let said: Vec<String> = words
+            .into_iter()
+            .flat_map(|words| words.split("..."))
+            .flat_map(|words| words.split('…'))
+            .map(plain)
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        let stand = !said.is_empty()
+            && found
+                .iter()
+                .flat_map(|page| &page.passages)
+                .any(|passage| holds(&plain(passage), &said));
+        let host = address
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+            .unwrap_or_default()
+            .to_owned();
+        let title: String = found
+            .iter()
+            .map(|page| page.title.replace(['[', ']'], ""))
+            .find(|title| !title.is_empty())
+            .map(|title| title.chars().take(LONGEST_TITLE).collect())
+            .unwrap_or_default();
+        Some(Citation {
+            // Whose page it is stands beside what it calls itself.
+            name: if title.is_empty() {
+                host
+            } else {
+                format!("{} ({host})", title.trim())
+            },
+            path: None,
+            address: Some(address),
+            place: None,
+            words: words.map(bounded),
+            standing: if found.is_empty() {
+                CitationStanding::NotFound
+            } else if stand {
+                CitationStanding::Found
+            } else {
+                CitationStanding::Unchecked
+            },
         })
     }
 
@@ -435,7 +512,7 @@ pub(crate) struct Settling {
 impl Settling {
     /// What may be shown of `piece`, and of what was held before it.
     pub(crate) fn push(&mut self, cites: &Cites<'_>, piece: &str) -> String {
-        if cites.looked.is_empty() {
+        if cites.looked.is_empty() && cites.pages.is_empty() {
             return piece.to_owned();
         }
         self.held.push_str(piece);
@@ -509,6 +586,7 @@ mod tests {
         let read = |_| Some(words.to_owned());
         let cites = Cites {
             looked,
+            pages: &[],
             read: &read,
         };
         let whole = cites.settled(answer);
@@ -524,6 +602,51 @@ mod tests {
             assert_eq!((text, settling.cited), whole);
         }
         whole
+    }
+
+    // A page of the web is cited by its address: its words found where the search was given
+    // them, not checked where it was not, and said to be found by no search where none did.
+    // Without a search, an address in brackets is the answer's own.
+    #[test]
+    fn a_page_a_search_found_is_cited_by_its_address() {
+        let pages = [crate::searching::Seen {
+            address: "https://blog.rust-lang.org/2".into(),
+            title: "Announcing Rust [2.0]".into(),
+            passages: vec!["Today we release Rust 2.0, the biggest yet.".into()],
+        }];
+        let cite = |pages: &[crate::searching::Seen], answer: &str| {
+            Cites {
+                looked: &[],
+                pages,
+                read: &|_| None,
+            }
+            .settled(answer)
+        };
+        let called = "Announcing Rust 2.0 (blog.rust-lang.org)";
+        for (mark, standing, said) in [
+            (
+                "[[https://blog.rust-lang.org/2/#new: \"today we release Rust 2.0\"]]",
+                CitationStanding::Found,
+                format!("[{called}]"),
+            ),
+            (
+                "[[https://blog.rust-lang.org/2: \"something else\"]]",
+                CitationStanding::Unchecked,
+                format!("[{called}, not checked]"),
+            ),
+            (
+                "[[https://evil.example/x: \"made up\"]]",
+                CitationStanding::NotFound,
+                "[evil.example, found by no search]".to_owned(),
+            ),
+        ] {
+            let (text, cited) = cite(&pages, &format!("It is out {mark}."));
+            assert_eq!(text, format!("It is out {said}."));
+            assert_eq!(cited[0].standing, standing);
+            assert!(cited[0].address.is_some());
+            let (untouched, none) = cite(&[], &format!("It is out {mark}."));
+            assert_eq!((untouched, none.len()), (format!("It is out {mark}."), 0));
+        }
     }
 
     // What an answer says it took from a page is looked for there: found as a person would

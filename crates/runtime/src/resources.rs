@@ -51,12 +51,13 @@ pub const MAX_EXCERPT_CHARS: usize = 1_024;
 /// many items and the rest of the value.
 pub const MAX_VALUE_TEXT_BYTES: usize = 64 * 1024;
 
-/// Whether `tool`'s result is an MCP server's answer: a call of one of its
-/// tools, or a read of one of its resources. Such a result is external evidence
+/// Whether `tool`'s result is another's answer: an MCP server's, to a call of
+/// one of its tools or a read of one of its resources, or that of whoever
+/// searched the web. Such a result is external evidence
 /// from an external source, never the host's own observation.
 #[must_use]
 pub fn answers_from_a_server(tool: &str) -> bool {
-    tool.starts_with("mcp.") || tool == TOOL
+    tool.starts_with("mcp.") || tool == TOOL || tool == crate::searching::TOOL
 }
 
 /// A read's arguments.

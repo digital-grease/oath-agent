@@ -2036,6 +2036,10 @@ pub fn describe_resource(
         ResourceScope::WorkspacePath { workspace_id, path } => {
             format!("{} in workspace {workspace_id}", visible(path))
         }
+        ResourceScope::Search { by } => match by.strip_prefix("deployment:") {
+            Some(name) => format!("the web, by deployment {}", visible(name)),
+            None => format!("the web, by {}", visible(by)),
+        },
         // A scope added later is not described until someone decides how.
         _ => "another resource".to_owned(),
     }
@@ -5030,6 +5034,9 @@ pub struct CitedSource {
     /// Its path in the workspace, where it is a file there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Its address, where it is a page of the web: what a link to it opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// Where in it, as a person writes it: `p. 5`, `slide 3`, `sheet Costs`, `4:30`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
@@ -5050,6 +5057,7 @@ impl From<&oath_core::citation::Citation> for CitedSource {
         Self {
             name: cited.name.clone(),
             path: cited.path.clone(),
+            address: cited.address.clone(),
             place: cited.place.as_ref().map(ToString::to_string),
             page: match cited.place {
                 Some(Place::Page { number }) => Some(number),

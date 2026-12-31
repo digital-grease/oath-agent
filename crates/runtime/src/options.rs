@@ -224,6 +224,10 @@ fn policy_tags() -> Vec<String> {
     spelled(PolicyTag::ALL.into_iter().filter(|tag| !tag.is_location()))
 }
 
+fn who_searches() -> Vec<String> {
+    settings::SearchBy::NAMES.map(str::to_owned).to_vec()
+}
+
 fn modalities() -> Vec<String> {
     spelled(Modality::ALL)
 }
@@ -1006,6 +1010,80 @@ pub const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        title: "Searching the web: who answers, and how much",
+        settings: &[
+            Offered {
+                key: "search.by",
+                about: "who searches: model, the conversation's own or the one named for \
+                        WEB_SEARCH, where its provider can; a service, with a key of yours; \
+                        searxng, a server of yours; or off, nobody",
+                takes: Takes::OneOf(who_searches),
+                unset: "model",
+                example: "tavily",
+            },
+            Offered {
+                key: "search.credential",
+                about: "the credential a service is called with, by its name in credentials.toml",
+                takes: Takes::Text,
+                unset: "the one named for the service",
+                example: "tavily",
+            },
+            Offered {
+                key: "search.address",
+                about: "where your SearXNG is; its settings must allow the json format",
+                takes: Takes::Text,
+                unset: "none",
+                example: "http://127.0.0.1:8080",
+            },
+            Offered {
+                key: "search.local_network",
+                about: "whether that server may be another machine of your network",
+                takes: Takes::YesNo,
+                unset: "no",
+                example: "yes",
+            },
+            Offered {
+                key: "search.searches",
+                about: "how many searches a model may make for one question, each paid for",
+                takes: Takes::Whole {
+                    from: 1,
+                    to: settings::MAX_SEARCHES as u64,
+                },
+                unset: "3",
+                example: "10",
+            },
+            Offered {
+                key: "search.country",
+                about: "the country you are in, by its two letters, for what is found near you: \
+                        said to whoever searches",
+                takes: Takes::Text,
+                unset: "not said",
+                example: "DE",
+            },
+            Offered {
+                key: "search.region",
+                about: "your region or state, said to whoever searches",
+                takes: Takes::Text,
+                unset: "not said",
+                example: "Bavaria",
+            },
+            Offered {
+                key: "search.city",
+                about: "your city, said to whoever searches",
+                takes: Takes::Text,
+                unset: "not said",
+                example: "Munich",
+            },
+            Offered {
+                key: "search.timezone",
+                about: "your time zone, said to whoever searches",
+                takes: Takes::Text,
+                unset: "not said",
+                example: "Europe/Berlin",
+            },
+        ],
+    },
+    Group {
         title: "Undo: what is kept to put a folder back",
         settings: &[
             Offered {
@@ -1387,6 +1465,11 @@ pub const NOT_OFFERED: &[(&str, &str, &str)] = &[
     ("a binding", "reveal", "a process's binding"),
     ("a binding", "inject", "a process's binding"),
     ("a binding", "username", "a process's binding"),
+    (
+        "a binding",
+        "search",
+        "a search service's binding, made with its key by `oath setup --search`",
+    ),
     ("a binding", "header", "a process's binding"),
 ];
 
@@ -1494,6 +1577,7 @@ mod tests {
             ("sandbox", settings::SANDBOX_KEYS),
             ("python", settings::PYTHON_KEYS),
             ("notify", settings::NOTIFY_KEYS),
+            ("search", settings::SEARCH_KEYS),
             ("turn", settings::TURN_KEYS),
             ("verify", crate::required_checks::VERIFY_KEYS),
         ];

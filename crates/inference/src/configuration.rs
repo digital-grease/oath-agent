@@ -189,6 +189,8 @@ pub struct DeclaredPricing {
     pub reasoning_micros_per_mtok: Option<u64>,
     /// A minute of sound, where its provider asks for that.
     pub sound_minute_micros: Option<u64>,
+    /// A thousand searches of the web, where its provider makes any.
+    pub search_thousand_micros: Option<u64>,
     /// What a call costs instead once its prompt is long, where priced apart.
     pub long: Option<LongPricing>,
 }
@@ -207,6 +209,7 @@ impl DeclaredPricing {
             lasting_cache_write_micros_per_mtok: self.lasting_cache_write_micros_per_mtok.map(more),
             reasoning_micros_per_mtok: self.reasoning_micros_per_mtok.map(more),
             sound_minute_micros: self.sound_minute_micros,
+            search_thousand_micros: self.search_thousand_micros,
             long: self.long.as_ref().map(|long| LongPricing {
                 over_input_tokens: long.over_input_tokens,
                 input_micros_per_mtok: more(long.input_micros_per_mtok),
@@ -240,6 +243,7 @@ impl DeclaredPricing {
             || self.output_micros_per_mtok > 0;
         [
             ("minute", self.sound_minute_micros),
+            ("search", self.search_thousand_micros),
             ("input", by_the_token.then_some(self.input_micros_per_mtok)),
             (
                 "output",
@@ -1818,6 +1822,7 @@ pub fn read_pricing(table: &toml::Table) -> std::result::Result<DeclaredPricing,
         lasting_cache_write_micros_per_mtok: price("lasting_cache_write")?,
         reasoning_micros_per_mtok: price("reasoning")?,
         sound_minute_micros,
+        search_thousand_micros: price("search")?,
         long,
     })
 }

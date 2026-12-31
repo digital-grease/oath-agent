@@ -279,6 +279,9 @@ pub struct RouteRequest<'a> {
     /// The one model that may answer, by its configured name: the one its
     /// person named to answer where another declined.
     pub only_model: Option<&'a str>,
+    /// The one deployment that may answer, whatever it is named to serve: one
+    /// settled before the call, which its person was asked about by name.
+    pub only_deployment: Option<DeploymentId>,
 }
 
 /// What a decision after a failure is restricted: the step, and the route that
@@ -372,6 +375,7 @@ impl<'a> RouteRequest<'a> {
             fallback: None,
             other_family_than: None,
             only_model: None,
+            only_deployment: None,
         }
     }
 }
@@ -1026,6 +1030,14 @@ fn exclusion(
             "`{only}` answers here, named for when another model declined"
         )));
     }
+    if request
+        .only_deployment
+        .is_some_and(|only| only != entry.id())
+    {
+        return Some(Excluded::Unfit(
+            "another answers this, settled before it was asked".to_owned(),
+        ));
+    }
     if let Some(fallback) = request.fallback
         && let Some(excluded) = outside_step(entry, intent, fallback, minimum, request.permissions)
     {
@@ -1034,7 +1046,7 @@ fn exclusion(
     // A deployment serves only what its configuration names, and a memory
     // workload only where it is named, since naming it is consent to send
     // memory there.
-    if !entry.deployment.serves(intent.workload_class) {
+    if request.only_deployment.is_none() && !entry.deployment.serves(intent.workload_class) {
         return Some(Excluded::Unfit(format!(
             "it does not serve {} invocations",
             workload_name(intent.workload_class)
@@ -1669,6 +1681,7 @@ mod tests {
             reasoning_micros_per_mtok: None,
             sound_minute_micros: None,
             long: None,
+            search_thousand_micros: None,
         });
         entry.model.name = model.into();
         entry
@@ -3388,6 +3401,7 @@ mod tests {
             reasoning_micros_per_mtok: None,
             sound_minute_micros: None,
             long: None,
+            search_thousand_micros: None,
         });
         match plan {
             Some(account) => e.on_plan(account),

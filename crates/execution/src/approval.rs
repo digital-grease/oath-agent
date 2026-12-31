@@ -281,7 +281,7 @@ impl ApprovalDesk {
         // and named, with its source, in the question its person reads. Read
         // here, where every question is raised, so no caller can raise one
         // without it.
-        let taint = crate::taint::constraining_for(&self.db, request, operation_id)?;
+        let taint = crate::taint::constraining_for(&self.db, &self.events, request, operation_id)?;
         let mut reason = reason.into();
         if let Some(taint) = &taint {
             reason = format!(
@@ -312,7 +312,7 @@ impl ApprovalDesk {
             resolved_by: None,
             extension_id,
             resolved_via: None,
-            taint: taint.map(|taint| taint.kind),
+            taint: taint.map(|_| oath_core::task::TaintKind::PrivateData),
         };
         let mut event = NewEvent::builder(
             StreamRef::task(raised.task_id),
@@ -491,7 +491,15 @@ impl ApprovalDesk {
             reason: format!("{}: {}", describe(resolution), request.reason),
             parent_grant_id: None,
             lifetime,
-            delegation_policy: DelegationPolicy::default(),
+            // An answer about a search covers whoever the asker gives work to
+            // while it holds, so that no child asks again what was answered.
+            delegation_policy: if is_search(&request.capability)
+                && lifetime != oath_core::capability::GrantLifetime::OneUse
+            {
+                DelegationPolicy::one_level()
+            } else {
+                DelegationPolicy::default()
+            },
             created_at: self.clock.now(),
             expires_at: None,
             consumed_at: None,
@@ -522,6 +530,41 @@ impl ApprovalDesk {
         Ok(ApprovalOutcome::Granted {
             grant: Box::new(grant),
         })
+    }
+
+    /// Every other question waiting in the task of `answered` that its answer
+    /// covers: of the same capability, over nothing it does not, asked for the
+    /// same holder, and constrained by nothing the answered one was not. Calls
+    /// asked about side by side are then one question.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub fn covered_by(
+        &self,
+        answered: &ApprovalRequest,
+        resolution: ApprovalResolution,
+    ) -> Result<Vec<ApprovalRequestId>, ApprovalError> {
+        if matches!(
+            resolution,
+            ApprovalResolution::AllowedOnce | ApprovalResolution::Denied
+        ) {
+            return Ok(Vec::new());
+        }
+        let reader = self.db.reader().map_err(ApprovalError::Store)?;
+        let waiting = approval::list_for_task(&reader, answered.task_id)?;
+        Ok(waiting
+            .into_iter()
+            .filter(|other| {
+                other.id != answered.id
+                    && other.status == ApprovalStatus::Pending
+                    && other.requesting_agent_id == answered.requesting_agent_id
+                    && other.capability == answered.capability
+                    && answered.resource_scope.contains(&other.resource_scope)
+                    && (other.taint.is_none() || answered.taint.is_some())
+            })
+            .map(|other| other.id)
+            .collect())
     }
 
     /// Record that nobody answered in time.
@@ -783,4 +826,8 @@ fn refusal(error: StoreError, approval_id: ApprovalRequestId) -> ApprovalError {
         StoreError::NotFound { .. } => ApprovalError::NotFound(approval_id),
         other => ApprovalError::Store(other),
     }
+}
+/// Whether `capability` is that of searching the web.
+fn is_search(capability: &oath_core::capability::Capability) -> bool {
+    capability.to_string() == "web.search"
 }

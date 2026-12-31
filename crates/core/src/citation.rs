@@ -65,7 +65,7 @@ impl std::fmt::Display for Place {
 pub enum CitationStanding {
     /// They do: the host found them there.
     Found,
-    /// They are nowhere in the file.
+    /// They are nowhere in the file, or the page is one no search found.
     NotFound,
     /// It cannot be told: no words were given, or none of that place can be read, as of a
     /// scan.
@@ -81,6 +81,9 @@ pub struct Citation {
     /// Its path in the workspace, where it is a file there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Its address, where it is a page of the web and no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// Where in it, where that was said or found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
@@ -100,6 +103,9 @@ impl std::fmt::Display for Citation {
         }
         match self.standing {
             CitationStanding::Found => {}
+            CitationStanding::NotFound if self.address.is_some() => {
+                f.write_str(", found by no search")?;
+            }
             CitationStanding::NotFound => f.write_str(", not found there")?,
             CitationStanding::Unchecked => f.write_str(", not checked")?,
         }
@@ -119,6 +125,7 @@ mod tests {
             place,
             words: None,
             standing,
+            address: None,
         };
         use CitationStanding as S;
         for (place, standing, said) in [

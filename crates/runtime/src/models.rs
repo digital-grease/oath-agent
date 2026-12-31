@@ -1314,6 +1314,7 @@ fn record_deployment(
             lasting_cache_write_micros_per_mtok: p.lasting_cache_write_micros_per_mtok,
             reasoning_micros_per_mtok: p.reasoning_micros_per_mtok,
             sound_minute_micros: p.sound_minute_micros,
+            search_thousand_micros: p.search_thousand_micros,
             long: p.long,
         };
         // A price the file does not date took effect when first recorded,

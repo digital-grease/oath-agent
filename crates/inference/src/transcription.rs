@@ -662,6 +662,7 @@ fn answered(request: &InferenceRequest, text: String, usage: Usage) -> Inference
         reasoning_unkept: None,
         learned: None,
         unfinished: None,
+        found: None,
     }
 }
 

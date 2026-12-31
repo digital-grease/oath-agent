@@ -1470,6 +1470,7 @@ mod tests {
                 unfinished: None,
                 allowances: Vec::new(),
                 reached: None,
+                found: None,
             };
         let text = |text: &str| InferenceOutputItem::AssistantText {
             text: text.to_owned(),

@@ -161,6 +161,7 @@ pub(crate) fn describe_resource(resource: &ResourceScope) -> String {
         ResourceScope::WorkspacePath { workspace_id, path } => {
             format!("{path} in workspace {workspace_id}")
         }
+        ResourceScope::Search { by } => format!("the web, by {by}"),
         ResourceScope::Nothing => "nothing".to_owned(),
         other => format!("{other:?}"),
     }

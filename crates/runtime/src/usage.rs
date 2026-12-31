@@ -129,6 +129,7 @@ mod tests {
             cost_micros: cost,
             cost_source: source,
             provider_reported: true,
+            searches: None,
         }
     }
 

@@ -91,6 +91,14 @@ call that needs your approval waits for you and shows exactly what it will
 send. The constraints you give a task stand above anything a repository's
 instruction files say.
 
+**Searches the web when you let it.** By the model's own provider, a smaller
+model, a search service you have a key for, or a server of your own. You are
+shown the words before they go, nothing else of the session goes with them, and
+what the agent tells you from a page links to it.
+
+**Listens while it works.** What you type while a turn runs reaches the agent
+at its next step, or at once with `:now`, and it answers you and goes on.
+
 **Survives a crash, and never does a thing twice.** Every step is an event
 in a local SQLite ledger. A host stopped at any point settles what it left
 when it starts again: it never resends an effect whose outcome it cannot
@@ -212,6 +220,8 @@ exactly what `oath uninstall` removes.
 - [The shell](guide/shell.md): the full-screen client, its keys, commands
   and themes.
 - [Your editor](guide/editor.md): Neovim through ACP, and Fresh.
+- [Searching the web](guide/web-search.md): who searches for your agents, what
+  you are asked, and what each costs.
 - [Agent programs as workers](guide/agent-programs.md): giving tasks to
   Antigravity, on the plan you have, or to any other agent you run.
 - [The sandbox](guide/sandbox.md): what an agent's commands can see, your
@@ -233,9 +243,10 @@ change between versions. What it does not do yet:
 
 - It runs on Linux alone, with release binaries for x86_64, on the machine
   it is installed on; there is no container or remote-host mode.
-- It speaks three provider formats. Anthropic is reached with an API key;
-  signing in with a Claude subscription is not supported, and signing in to
+- Signing in with a Claude subscription is not supported, and signing in to
   ChatGPT is done from a terminal.
+- It opens no web page of its own: what a search finds is read with a command
+  that you let reach the site.
 - Undo puts back the folder alone, not what went beyond it: a network
   call, an MCP call or a remote agent's task. It does not restore a file
   over 64 MiB or a credential file's content, and it undoes the latest

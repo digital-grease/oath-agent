@@ -25,6 +25,8 @@
 //!   its provider's listing says is being taken out of service, and when.
 //! - `model_takes_more`, information: a declared model whose provider says it reads
 //!   what its entry does not say it does ([`undeclared`]);
+//! - `search_unanswered`, information: nobody can search the web for the person's
+//!   agents, or whoever they named cannot be asked ([`searching`]);
 //! - `socket_path_too_long`, a defect;
 //! - `deployment_unreachable`, information, with `--deployments`
 //!   ([`deployments`]): each declared deployment's provider asked for its
@@ -416,6 +418,79 @@ pub fn undeclared(directories: &oath_extensions::ExtensionDirectories) -> Vec<En
         ));
     }
     found
+}
+
+/// Why nobody would answer a search of the web by `settings`, `[search]`'s, and what
+/// `directories`' files declare, `search_unanswered`, information: nothing where somebody
+/// would, or where the person turned it off. No key is read and nobody is asked.
+#[must_use]
+pub fn searching(
+    directories: &oath_extensions::ExtensionDirectories,
+    settings: &crate::settings::SearchSettings,
+) -> Option<EnvironmentFinding> {
+    use crate::settings::{SearchBy, SearchService};
+    use oath_core::inference::WorkloadClass;
+    use oath_extensions::credentials::BindingTarget;
+    use oath_inference::search::Searches;
+    let why = match settings.by {
+        SearchBy::Off => return None,
+        SearchBy::Service(SearchService::Searxng) => {
+            if settings.address.is_some() {
+                return None;
+            }
+            "`[search] by` is searxng, and `address` does not say where it is".to_owned()
+        }
+        SearchBy::Service(service) => {
+            let name = service.name();
+            let bindings = oath_extensions::discover_credentials(directories)
+                .credentials
+                .bindings;
+            let theirs = |target: &BindingTarget| *target == BindingTarget::Search(name.into());
+            let found = match &settings.credential {
+                Some(named) => bindings.iter().find(|binding| binding.name == *named),
+                None => bindings.iter().find(|binding| theirs(&binding.target)),
+            };
+            match (found, &settings.credential) {
+                (Some(binding), _) if theirs(&binding.target) => return None,
+                (Some(binding), _) => format!(
+                    "`[search] credential` is {}, which is for {} and not for {name}",
+                    binding.name,
+                    crate::first_run::target_words(&binding.target)
+                ),
+                (None, Some(named)) => {
+                    format!("`[search] credential` is {named}, and credentials.toml has none")
+                }
+                (None, None) => format!("`[search] by` is {name}, and no key of it is declared"),
+            }
+        }
+        SearchBy::Model => {
+            // One that cannot be read is another check's.
+            let declared = crate::models::read_declarations(directories).ok()?;
+            if declared.deployments.is_empty() {
+                return None;
+            }
+            let plans = crate::models::plan_deployments(&declared, directories);
+            let answers = declared.deployments.iter().any(|deployment| {
+                let named = deployment.workloads.contains(&WorkloadClass::WebSearch);
+                let on_a_plan = plans.contains(&deployment.name);
+                match Searches::at(deployment.provider, &deployment.endpoint, on_a_plan) {
+                    Searches::Itself => true,
+                    Searches::WhereNamed => named,
+                    Searches::Never => false,
+                }
+            });
+            if answers {
+                return None;
+            }
+            "no model declared has a search of its provider's, and no service is named".to_owned()
+        }
+    };
+    Some(EnvironmentFinding::new(
+        FindingKind::SearchUnanswered,
+        "web search",
+        format!("{why}, so your agents are given no search of the web"),
+        Some("`oath setup --search` chooses who searches, or nobody".to_owned()),
+    ))
 }
 
 /// What the build cache at `dir` holds, `build_cache_size`, information,
@@ -1130,6 +1205,60 @@ mod tests {
         );
         assert!(write("\"TEXT\", \"IMAGE\", \"DOCUMENT\"", "claude-opus-5-5").is_empty());
         assert!(write("\"TEXT\"", "a-model-of-theirs").is_empty());
+    }
+
+    // Whoever is named to search and cannot be asked is said, and what puts it right; and so is
+    // nobody at all, unless the person wants nobody.
+    #[test]
+    fn a_search_nobody_would_answer_is_said() {
+        use crate::settings::{SearchBy, SearchService, SearchSettings};
+        let dir = tempfile::tempdir().unwrap();
+        let model = |provider: &str, more: &str| {
+            format!(
+                "schema_version = 1\n[models.m]\nfamily = \"m\"\nversion = \"5\"\n\
+                 context_limit = 1000000\noutput_limit = 128000\n\
+                 [deployments.work]\nmodel = \"m\"\nprovider = \"{provider}\"\n\
+                 provider_model = \"m\"\n{more}"
+            )
+        };
+        let says = |models: &str, credentials: &str, settings: SearchSettings| {
+            std::fs::write(dir.path().join("models.toml"), models).unwrap();
+            let text = format!("schema_version = 1\n{credentials}");
+            std::fs::write(dir.path().join("credentials.toml"), text).unwrap();
+            let directories = oath_extensions::ExtensionDirectories {
+                system: None,
+                user: Some(dir.path().to_owned()),
+                project: false,
+            };
+            searching(&directories, &settings).map(|found| found.detail)
+        };
+        let by = |by: SearchBy| SearchSettings {
+            by,
+            ..SearchSettings::default()
+        };
+        let claude = model("anthropic", "credential = \"key\"\n");
+        let own = model(
+            "openai_compatible",
+            "endpoint = \"http://127.0.0.1:1/v1/chat/completions\"\n",
+        );
+        assert_eq!(says(&claude, "", by(SearchBy::Model)), None);
+        let nobody = says(&own, "", by(SearchBy::Model)).unwrap();
+        assert!(nobody.contains("no model declared"), "{nobody}");
+        assert_eq!(says(&own, "", by(SearchBy::Off)), None);
+        let tavily = || by(SearchBy::Service(SearchService::Tavily));
+        let no_key = says(&own, "", tavily()).unwrap();
+        assert!(no_key.contains("no key of it"), "{no_key}");
+        let key = "[credentials.t]\nsearch = \"tavily\"\nenvironment = \"T\"\n";
+        assert_eq!(says(&own, key, tavily()), None);
+        let exa = "[credentials.t]\nsearch = \"exa\"\nenvironment = \"T\"\n";
+        let named = SearchSettings {
+            credential: Some("t".into()),
+            ..tavily()
+        };
+        let anothers = says(&own, exa, named).unwrap();
+        assert!(anothers.contains("searching with exa"), "{anothers}");
+        let nowhere = says(&own, "", by(SearchBy::Service(SearchService::Searxng)));
+        assert!(nowhere.unwrap().contains("`address`"));
     }
 
     // A runtime directory whose socket path is past what a Unix socket's path

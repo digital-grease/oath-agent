@@ -157,6 +157,8 @@ impl SupportedCapabilities {
             "integration.program.delegate",
             // Such a program searching the web itself, asked about first.
             "integration.program.search",
+            // An agent's own search of the web, asked about first.
+            "web.search",
             // A process's own `secrets.reveal`, the value of a binding declared
             // for revealing put in its environment, asked of the person for
             // each process.
@@ -365,7 +367,8 @@ impl PolicyBroker {
         // and only an answer given once answers it. A tainted task's open-world
         // send is asked likewise: only an answer to the taint's own question,
         // once or for the task, answers it.
-        let tainted = crate::taint::constraining(&self.db, request)?.is_some();
+        let constraint = crate::taint::constraining(&self.db, &self.events, request)?;
+        let tainted = constraint.is_some();
         let mut verdict = if is_reveal(&request.capability) {
             reveal_verdict(evaluation.verdict)
         } else if tainted {
@@ -400,9 +403,9 @@ impl PolicyBroker {
                 stored: true,
             }))
             .filter(|c| {
-                eligible(c.grant, &evaluation.verdict)
+                (eligible(c.grant, &evaluation.verdict) || self.answered_above(c.grant, request))
                     && answers_reveal(c, request)
-                    && (!tainted || self.answers_taint(c, request))
+                    && self.answers_constraint(c, request, constraint.as_ref())
                     // The rule's question is open only while nobody answered
                     // it for this publish ([`crate::publication::unevidenced`]),
                     // so no grant held answers it: a standing one, a task's or
@@ -928,7 +931,15 @@ impl PolicyBroker {
     /// before the task was tainted or to another task do not, so no answer
     /// outlives the task it was given in. A store that cannot be read answers
     /// nothing.
-    fn answers_taint(&self, candidate: &Candidate<'_>, request: &CapabilityRequest) -> bool {
+    fn answers_constraint(
+        &self,
+        candidate: &Candidate<'_>,
+        request: &CapabilityRequest,
+        constraint: Option<&crate::taint::Constraint>,
+    ) -> bool {
+        let Some(constraint) = constraint else {
+            return true;
+        };
         let GrantIssuer::Approval { approval_id } = candidate.grant.issued_by else {
             return false;
         };
@@ -945,6 +956,37 @@ impl PolicyBroker {
             .ok()
             .and_then(|reader| approval::get(&reader, approval_id).ok().flatten())
             .is_some_and(|asked| asked.taint.is_some() && asked.task_id == request.task_id)
+            // One given before a secret was read was given to a task that held none.
+            && match constraint {
+                crate::taint::Constraint::Secret { since } => {
+                    crate::taint::asked_since(&self.events, request.task_id, approval_id, *since)
+                        .unwrap_or(false)
+                }
+                _ => true,
+            }
+    }
+
+    /// Whether `grant`, a delegated agent's of a search of the web, came down from a person's
+    /// answer to the agent that gave it its task: that answer covers the work it is part of.
+    /// One from a grant nobody answered for does not waive the question.
+    fn answered_above(&self, grant: &CapabilityGrant, request: &CapabilityRequest) -> bool {
+        if request.capability.to_string() != "web.search" {
+            return false;
+        }
+        let Ok(reader) = self.db.reader() else {
+            return false;
+        };
+        let mut above = grant.parent_grant_id;
+        while let Some(id) = above {
+            let Ok(Some(parent)) = grant_repo::get(&reader, id) else {
+                return false;
+            };
+            if matches!(parent.issued_by, GrantIssuer::Approval { .. }) {
+                return true;
+            }
+            above = parent.parent_grant_id;
+        }
+        false
     }
 }
 
@@ -1195,8 +1237,8 @@ impl PolicyBroker {
             return Ok(false);
         }
         let mut evaluation = self.policy_for(request)?;
-        let tainted = crate::taint::constraining(&self.db, request)?.is_some();
-        if tainted {
+        let constraint = crate::taint::constraining(&self.db, &self.events, request)?;
+        if constraint.is_some() {
             evaluation.verdict = taint_verdict(evaluation.verdict);
         }
         let unevidenced =
@@ -1216,8 +1258,8 @@ impl PolicyBroker {
                 grant,
                 stored: is_stored,
             };
-            if !eligible(grant, &evaluation.verdict)
-                || (tainted && !self.answers_taint(&candidate, request))
+            if !(eligible(grant, &evaluation.verdict) || self.answered_above(grant, request))
+                || !self.answers_constraint(&candidate, request, constraint.as_ref())
                 || unevidenced
                 || mismatch(
                     &under(grant, &evaluation.verdict),
@@ -1265,10 +1307,10 @@ impl PolicyBroker {
             return Ok(false);
         }
         let mut evaluation = self.policy_for(request)?;
-        let tainted = crate::taint::constraining(&self.db, request)?.is_some();
+        let constraint = crate::taint::constraining(&self.db, &self.events, request)?;
         if is_reveal(&request.capability) {
             evaluation.verdict = reveal_verdict(evaluation.verdict);
-        } else if tainted {
+        } else if constraint.is_some() {
             evaluation.verdict = taint_verdict(evaluation.verdict);
         }
         let unevidenced =
@@ -1288,9 +1330,9 @@ impl PolicyBroker {
                 grant,
                 stored: is_stored,
             };
-            if !eligible(grant, &evaluation.verdict)
+            if !(eligible(grant, &evaluation.verdict) || self.answered_above(grant, request))
                 || !answers_reveal(&candidate, request)
-                || (tainted && !self.answers_taint(&candidate, request))
+                || !self.answers_constraint(&candidate, request, constraint.as_ref())
                 || unevidenced
                 || mismatch(
                     &under(grant, &evaluation.verdict),

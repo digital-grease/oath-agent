@@ -118,6 +118,7 @@ pub const SDK_METHODS: &[SdkMethod] = &[
     SdkMethod::tool("proc", "wait", "process.wait"),
     SdkMethod::tool("artifacts", "read", "artifact.read"),
     SdkMethod::tool("artifacts", "search", "artifact.search"),
+    SdkMethod::tool("web", "search", "web.search"),
     SdkMethod::export("skills", "invoke"),
     SdkMethod::tool("memory", "search", "memory.search"),
     SdkMethod::tool("memory", "get", "memory.get"),
@@ -412,6 +413,15 @@ pub fn result_authority(
         return EvidenceAuthority::ToolDirectObservation;
     }
     match tool {
+        // A model's account of pages is its inference, and a service's passages
+        // are others' words.
+        crate::searching::TOOL
+            if value
+                .and_then(|value| value["by"].as_str())
+                .is_some_and(|by| by.starts_with("deployment:")) =>
+        {
+            EvidenceAuthority::AgentInference
+        }
         mcp if crate::resources::answers_from_a_server(mcp) => EvidenceAuthority::ExternalSource,
         crate::remote_tasks::TOOL => EvidenceAuthority::ExternalAgentAssertion,
         "agents.message"

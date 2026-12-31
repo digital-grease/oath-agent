@@ -439,6 +439,8 @@ struct TurnProgress {
     /// The files with words of their own the session's model was shown, the newest last:
     /// what an answer may say it took something from.
     looked: Vec<crate::citing::Looked>,
+    /// The pages the session's searches of the web found, which it may cite.
+    pages: Vec<crate::searching::Seen>,
     /// How many of its results are a worker's that says where in a file something stands.
     said_on: usize,
     /// The files the person gave with the message the turn answers, not looked at yet: read
@@ -935,6 +937,7 @@ impl<'a> TurnRunner<'a> {
             earlier_looks: None,
             looks_room: crate::looks::Room::default(),
             looked: Vec::new(),
+            pages: Vec::new(),
             said_on: 0,
             given: None,
             given_seen: true,
@@ -2010,6 +2013,7 @@ impl<'a> TurnRunner<'a> {
             earlier_looks: None,
             looks_room: crate::looks::Room::default(),
             looked: Vec::new(),
+            pages: Vec::new(),
             said_on: 0,
             given: Some(given),
             given_seen: true,
@@ -3713,6 +3717,7 @@ impl<'a> TurnRunner<'a> {
         let read = |id| self.words_kept(id);
         let (text, citations) = crate::citing::Cites {
             looked: &progress.looked,
+            pages: &progress.pages,
             read: &read,
         }
         .settled(text);
@@ -4858,6 +4863,7 @@ impl<'a> TurnRunner<'a> {
         let mut prepared = prepared;
         prepared.on_route(crate::tools::ViewRoute {
             may_spend_micros: budget.cost_left_micros(),
+            may_write: budget.output_left(),
             ..progress.view_route.unwrap_or_default()
         });
         // A send to a remote agent counts against the turn's external-call
@@ -5089,6 +5095,7 @@ impl<'a> TurnRunner<'a> {
         if self.catalog.offers_agents() {
             tools.extend(ToolCatalog::agent_descriptors_for(others));
         }
+        tools.extend(self.catalog.web_descriptor());
         tools.extend(self.catalog.remote_descriptor());
         tools.extend(self.catalog.program_descriptor());
         // A session's root may ask its person, since its turn waits durably
@@ -6118,6 +6125,11 @@ impl<'a> TurnRunner<'a> {
                 .looked
                 .extend(crate::files::looked_at(&outcome.observation));
         }
+        if call.name == crate::searching::TOOL && outcome.status == OperationStatus::Completed {
+            progress
+                .pages
+                .extend(crate::searching::seen(&outcome.observation));
+        }
         progress.results.push(crate::observation::Observation {
             tool: call.name.clone(),
             operation_id: outcome.operation_id,
@@ -6576,6 +6588,7 @@ impl<'a> TurnRunner<'a> {
                     .filter(|result| result.is_a_look())
                     .filter_map(|result| crate::files::looked_at(&result.text));
                 progress.looked = looked.into_iter().chain(since).collect();
+                progress.pages = crate::searching::seen_by_any(&self.session_events(handle));
                 earlier
             }
         };
@@ -6589,8 +6602,10 @@ impl<'a> TurnRunner<'a> {
             .count();
         if said_on > progress.said_on {
             progress.said_on = said_on;
-            let theirs = crate::citing::looked_at_by_any(&self.session_events(handle));
+            let events = self.session_events(handle);
+            let theirs = crate::citing::looked_at_by_any(&events);
             progress.looked.splice(0..0, theirs);
+            progress.pages = crate::searching::seen_by_any(&events);
         }
         crate::looks::make_room(
             &mut earlier,
@@ -6669,6 +6684,7 @@ impl<'a> TurnRunner<'a> {
             room: None,
             page_tokens: crate::files::page_tokens(|page| adapter.estimate_attachment_tokens(page)),
             may_spend_micros: None,
+            may_write: None,
         }
     }
 
@@ -7980,6 +7996,7 @@ impl InvocationCompletion {
                 cost_micros: None,
                 provider_reported: false,
                 cost_source: None,
+                searches: None,
             },
             finish_reason: None,
             structured_output_mechanism: None,
@@ -8036,6 +8053,7 @@ impl InvocationCompletion {
                 cost_micros: None,
                 provider_reported: false,
                 cost_source: None,
+                searches: None,
             },
             finish_reason: None,
             structured_output_mechanism: None,
@@ -8391,6 +8409,7 @@ fn refusal_result(
         unfinished: None,
         allowances: Vec::new(),
         reached: error.reached,
+        found: None,
     }
 }
 

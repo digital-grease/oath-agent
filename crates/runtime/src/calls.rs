@@ -505,13 +505,31 @@ impl CallLedger<'_> {
                 .map(|binding| binding.name),
             _ => None,
         };
-        let mut reason = question_reason(
-            &call.name,
-            asker,
-            capability,
-            resource_scope,
-            binding_name.as_deref(),
-        );
+        let context = oath_execution::capability::CapabilityContext {
+            principal_id: self.of.principal_id,
+            agent_id: self.of.agent_id,
+            task_id: self.of.task_id,
+            session_id: self.of.session_id,
+            workspace_id,
+            operation: None,
+        };
+        let mut reason = match self.catalog.search_question(&context, call) {
+            Some(question) => match asker {
+                Asker::Model => question,
+                Asker::Code => format!("from Python, {question}"),
+                Asker::Program(name) => format!(
+                    "the agent program {} asks: {question}",
+                    oath_core::text::reveal(name)
+                ),
+            },
+            None => question_reason(
+                &call.name,
+                asker,
+                capability,
+                resource_scope,
+                binding_name.as_deref(),
+            ),
+        };
         // A question about an integration whose last sign-in was as another
         // account says what that withdrew, so the person at the shell and
         // the editor learns why they are asked again

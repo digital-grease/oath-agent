@@ -226,6 +226,7 @@ pub mod routing;
 pub mod scale;
 pub mod script;
 pub mod scripted;
+pub mod search;
 pub mod serving;
 pub mod socket;
 pub mod sse;

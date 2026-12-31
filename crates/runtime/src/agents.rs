@@ -53,12 +53,13 @@ use crate::budget::{ROOT_MAX_CHILDREN, ROOT_MAX_RUNNING_CHILDREN, TurnSpend};
 
 /// The built-in explorer's name.
 pub const EXPLORER: &str = "explorer";
-/// Its version: 2, whose `explorer@2` may be handed read items. A version is
-/// never changed once recorded, so the wider ceiling is a new one.
-pub const EXPLORER_VERSION: u32 = 2;
+/// Its version: 3, whose `explorer@3` may search the web, asked about as its
+/// parent's searches are. A version is never changed once recorded, so the
+/// wider ceiling is a new one.
+pub const EXPLORER_VERSION: u32 = 3;
 
-/// The capabilities `explorer@2` may hold: the delegable read capabilities,
-/// proposing memory and noting its own working memory, messaging its parent,
+/// The capabilities `explorer@3` may hold: the delegable read capabilities,
+/// searching the web, proposing memory and noting its own working memory, messaging its parent,
 /// and the read items a delegation hands it: declarative skills and MCP tools
 /// classified read, each over that item alone.
 pub const EXPLORER_CEILING: &[&str] = &[
@@ -66,6 +67,7 @@ pub const EXPLORER_CEILING: &[&str] = &[
     "artifact.read",
     "memory.read",
     "history.read",
+    "web.search",
     "memory.propose",
     "memory.note",
     "agents.message",
@@ -75,12 +77,12 @@ pub const EXPLORER_CEILING: &[&str] = &[
 
 /// The built-in implementer's name.
 pub const IMPLEMENTER: &str = "implementer";
-/// Its version: 3, whose `implementer@3` may ask its person for a site a
-/// command of its needs, or for a credential through a stand-in, as
-/// `implementer@2` could not.
-pub const IMPLEMENTER_VERSION: u32 = 3;
+/// Its version: 4, whose `implementer@4` may search the web, as
+/// `implementer@3`, which may ask its person for a site a command of its
+/// needs, or for a credential through a stand-in, could not.
+pub const IMPLEMENTER_VERSION: u32 = 4;
 
-/// The capabilities `implementer@3` may hold: the explorer's, and every
+/// The capabilities `implementer@4` may hold: the explorer's, and every
 /// filesystem mutation and `exec`, each delegated only over its own
 /// `OVERLAY_RW` view. A site and a stand-in are asked about for each process,
 /// and a credential's value and a secret path are never among them. No background process and no signal; Python is refused to
@@ -92,6 +94,7 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
     "artifact.read",
     "memory.read",
     "history.read",
+    "web.search",
     "memory.propose",
     "memory.note",
     "filesystem.create",
@@ -110,13 +113,13 @@ pub const IMPLEMENTER_CEILING: &[&str] = &[
 
 /// The built-in verifier's name.
 pub const VERIFIER: &str = "verifier";
-/// Its version: 4, whose `verifier@4` prefers a model family other than its
-/// implementer's and may be handed read items, as `verifier@3` did, and may ask
-/// its person for a site or a stand-in a check needs. A version is never
-/// changed once recorded, so each is a new one.
-pub const VERIFIER_VERSION: u32 = 4;
+/// Its version: 5, whose `verifier@5` may search the web, as `verifier@4`,
+/// which prefers a model family other than its implementer's, may be handed
+/// read items and may ask its person for a site or a stand-in a check needs,
+/// could not. A version is never changed once recorded, so each is a new one.
+pub const VERIFIER_VERSION: u32 = 5;
 
-/// The capabilities `verifier@4` may hold: the explorer's, and `exec` over its
+/// The capabilities `verifier@5` may hold: the explorer's, and `exec` over its
 /// own `EPHEMERAL` view, which is mounted read-write so it can build and test
 /// what it judges without being able to change it with its tools, with what the
 /// implementer's processes may ask for; and, as the explorer, the read items a
@@ -126,6 +129,7 @@ pub const VERIFIER_CEILING: &[&str] = &[
     "artifact.read",
     "memory.read",
     "history.read",
+    "web.search",
     "memory.propose",
     "memory.note",
     "process.exec",
@@ -1470,11 +1474,18 @@ impl AgentHost {
                 .iter()
                 .filter(|g| &g.capability == capability)
                 .collect();
-            let Some(parent) = parents
-                .iter()
-                .find(|g| g.delegation_policy.allowed)
-                .or_else(|| parents.first())
-            else {
+            // Each it was answered about a search by, since each is another's.
+            let (each, alone): (Vec<&CapabilityGrant>, _) =
+                if capability.to_string() == crate::searching::CAPABILITY {
+                    (parents.clone(), None)
+                } else {
+                    let one = parents
+                        .iter()
+                        .find(|g| g.delegation_policy.allowed)
+                        .or_else(|| parents.first());
+                    (Vec::new(), one.copied())
+                };
+            if each.is_empty() && alone.is_none() {
                 // Not held at all: a child asking for its whole ceiling gets
                 // what its parent can give, and a named request that the
                 // parent cannot cover is refused.
@@ -1484,47 +1495,49 @@ impl AgentHost {
                 return Err(refused(format!(
                     "`{capability}` is not held, so it cannot be delegated"
                 )));
-            };
+            }
             let in_view = scoped_to_view(capability);
-            let child_request = ChildGrantRequest {
-                delegate: oath_execution::delegation::Delegate::Child(child_id),
-                capability: capability.clone(),
-                resource_scope: if in_view {
-                    oath_core::capability::ResourceScope::Workspace {
-                        workspace_id: view.id,
+            for parent in each.into_iter().chain(alone) {
+                let child_request = ChildGrantRequest {
+                    delegate: oath_execution::delegation::Delegate::Child(child_id),
+                    capability: capability.clone(),
+                    resource_scope: if in_view {
+                        oath_core::capability::ResourceScope::Workspace {
+                            workspace_id: view.id,
+                        }
+                    } else {
+                        parent.resource_scope.clone()
+                    },
+                    view: in_view.then(|| view.clone()),
+                    lifetime: GrantLifetime::Task,
+                    constraints: GrantConstraints {
+                        // Observation only where that means something (`grant.rs`'s
+                        // read-only allowlist).
+                        read_only: matches!(
+                            capability.to_string().as_str(),
+                            "filesystem.read" | "artifact.read"
+                        ),
+                        ..GrantConstraints::default()
+                    },
+                    expires_at: None,
+                    delegation: DelegationPolicy::default(),
+                    reason: format!("delegated to child {child_id}"),
+                };
+                match derive_child_grant(
+                    parent,
+                    &child_request,
+                    &profile.capability_ceiling,
+                    self.writer.ids().next(),
+                    now,
+                ) {
+                    Ok(grant) => grants.push(grant),
+                    // The ceiling is an upper bound, not a demand.
+                    Err(_) if request.capabilities.is_empty() => {}
+                    Err(reason) => {
+                        return Err(refused(format!(
+                            "`{capability}` cannot be delegated: {reason}"
+                        )));
                     }
-                } else {
-                    parent.resource_scope.clone()
-                },
-                view: in_view.then(|| view.clone()),
-                lifetime: GrantLifetime::Task,
-                constraints: GrantConstraints {
-                    // Observation only where that means something (`grant.rs`'s
-                    // read-only allowlist).
-                    read_only: matches!(
-                        capability.to_string().as_str(),
-                        "filesystem.read" | "artifact.read"
-                    ),
-                    ..GrantConstraints::default()
-                },
-                expires_at: None,
-                delegation: DelegationPolicy::default(),
-                reason: format!("delegated to child {child_id}"),
-            };
-            match derive_child_grant(
-                parent,
-                &child_request,
-                &profile.capability_ceiling,
-                self.writer.ids().next(),
-                now,
-            ) {
-                Ok(grant) => grants.push(grant),
-                // The ceiling is an upper bound, not a demand.
-                Err(_) if request.capabilities.is_empty() => {}
-                Err(reason) => {
-                    return Err(refused(format!(
-                        "`{capability}` cannot be delegated: {reason}"
-                    )));
                 }
             }
         }
@@ -1628,11 +1641,7 @@ impl AgentHost {
         let all = self
             .events
             .read(&EventQuery::for_session(context.session_id))?;
-        let this_turn: Vec<&EventEnvelope> = all
-            .iter()
-            .filter(|e| turn.is_some() && e.turn_id == turn)
-            .collect();
-        let mut spent = spend_of(this_turn.iter().copied());
+        let mut spent = spent_by(&all, |e| turn.is_some() && e.turn_id == turn);
         let held = children_charge(&self.db, &all, caller.id, turn, None, false)?;
         spent.model_calls = spent.model_calls.saturating_add(held.model_calls);
         spent.tool_calls = spent.tool_calls.saturating_add(held.tool_calls);
@@ -1709,7 +1718,7 @@ fn children_charge(
                 no_progress_iterations: 0,
                 external_calls: 0,
             },
-            None => spend_of(all.iter().filter(|e| e.agent_id == Some(child.id))),
+            None => spent_by(all, |e| e.agent_id == Some(child.id)),
         };
         // Reserving, a sibling that has started and not ended holds what it
         // was allocated, however little of it it has spent yet, so siblings
@@ -1742,7 +1751,55 @@ fn children_charge(
         held.output_tokens = held.output_tokens.saturating_add(spent.output_tokens);
         held.cost_micros = held.cost_micros.saturating_add(spent.cost_micros);
     }
+    // What this host asked other models for an agent program at work for this
+    // turn: a search of the web. What the program's own model costs is its plan's.
+    let session = all.iter().find_map(|e| e.session_id);
+    let programs = match session {
+        Some(session) => oath_store::repository::program_task::for_session(reader, session)?,
+        None => Vec::new(),
+    };
+    for program in programs {
+        let given = all.iter().any(|e| {
+            e.turn_id == Some(turn)
+                && matches!(&e.payload, DomainEvent::ToolCallRequested(requested)
+                    if requested.operation_id == program.operation_id)
+        });
+        if program.requested_by_agent_id != caller || !given {
+            continue;
+        }
+        add_host_calls(&mut held, all, |e| e.task_id == Some(program.task_id));
+    }
     Ok(held)
+}
+
+/// What those of a session's events, `all`, that are `theirs` spent, with what
+/// the models the host asked for their calls were charged.
+fn spent_by(all: &[EventEnvelope], theirs: impl Fn(&EventEnvelope) -> bool) -> TurnSpend {
+    let mut spent = spend_of(all.iter().filter(|e| theirs(e)));
+    add_host_calls(&mut spent, all, theirs);
+    spent
+}
+
+/// Add to `spent` what the models the host asked for `theirs`, some of a
+/// session's events, `all`, were charged: each such call is recorded for no
+/// turn, caused by the call it was made for.
+fn add_host_calls(
+    spent: &mut TurnSpend,
+    all: &[EventEnvelope],
+    theirs: impl Fn(&EventEnvelope) -> bool,
+) {
+    let requested: std::collections::HashSet<_> = all
+        .iter()
+        .filter(|e| theirs(e) && matches!(e.payload, DomainEvent::ToolCallRequested(_)))
+        .map(|e| e.id)
+        .collect();
+    for usage in crate::asking::charged_for(all, &requested) {
+        spent.input_tokens = spent.input_tokens.saturating_add(usage.sent_input_tokens());
+        spent.output_tokens = spent.output_tokens.saturating_add(usage.output_tokens);
+        spent.cost_micros = spent
+            .cost_micros
+            .saturating_add(usage.cost_micros.unwrap_or(0));
+    }
 }
 
 /// How long the turns in `events` ran, in milliseconds: from each
@@ -1848,7 +1905,7 @@ pub fn turn_spend(
     root: AgentId,
     turn: oath_core::ids::TurnId,
 ) -> oath_store::StoreResult<TurnSpend> {
-    let mut spent = spend_of(all.iter().filter(|e| e.turn_id == Some(turn)));
+    let mut spent = spent_by(all, |e| e.turn_id == Some(turn));
     let held = children_charge(db, all, root, Some(turn), None, false)?;
     spent.model_calls = spent.model_calls.saturating_add(held.model_calls);
     spent.tool_calls = spent.tool_calls.saturating_add(held.tool_calls);
@@ -3983,6 +4040,7 @@ mod tests {
             input_tokens: 1_000,
             output_tokens: 500,
             cost_micros: Some(9_000),
+            searches: None,
         };
         let told = Usage {
             input_tokens: 300,
@@ -4036,6 +4094,29 @@ mod tests {
         assert_eq!(spent.input_tokens, 1_000 + 3 * 300);
         assert_eq!(spent.output_tokens, 500 + 3 * 20);
         assert_eq!(spent.cost_micros, 9_000 + 3 * 1_200);
+
+        // A model the host asked for a worker's call, its search of the web, is recorded for
+        // no agent: it is that worker's all the same, by the call that caused it.
+        let worker: AgentId = world.next_id();
+        let mut call = envelope(
+            20,
+            DomainEvent::ToolCallRequested(oath_core::event::ToolCallRequested {
+                operation_id: world.next_id(),
+                tool_name: crate::searching::TOOL.to_owned(),
+                arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                place: None,
+            }),
+        );
+        call.agent_id = Some(worker);
+        for asked in [0, 2] {
+            events[asked].causation_id = Some(call.id);
+            events[asked + 1].causation_id = Some(events[asked].id);
+        }
+        events.push(call);
+        let spent = spent_by(&events, |event| event.agent_id == Some(worker));
+        assert_eq!((spent.model_calls, spent.tool_calls), (0, 1));
+        assert_eq!(spent.cost_micros, 9_000 + 1_200);
+        assert_eq!(spent.output_tokens, 500 + 20);
     }
 
     // The schema a verifier delivers against and the domain's record of its
@@ -4102,12 +4183,13 @@ mod tests {
             assert!(has(IMPLEMENTER_CEILING, item), "{item}");
         }
         for ceiling in [EXPLORER_CEILING, VERIFIER_CEILING, IMPLEMENTER_CEILING] {
+            assert!(has(ceiling, crate::searching::CAPABILITY));
             assert!(!has(ceiling, "integration.catalog.read"));
             assert!(!has(ceiling, "integration.a2a.delegate"));
         }
         assert_eq!(
             (EXPLORER_VERSION, IMPLEMENTER_VERSION, VERIFIER_VERSION),
-            (2, 3, 4)
+            (3, 4, 5)
         );
     }
 

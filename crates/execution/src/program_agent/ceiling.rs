@@ -21,6 +21,7 @@ const READING: &[&str] = &[
     "artifact.read",
     "memory.read",
     "history.read",
+    "web.search",
     "integration.skill.read",
     "integration.mcp.read",
     "integration.program.search",

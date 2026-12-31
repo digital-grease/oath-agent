@@ -161,9 +161,26 @@ impl HostAuthority {
         via: Option<String>,
     ) -> RuntimeResult<ApprovalOutcome> {
         self.persons_approval(by, approval_id)?;
-        self.desk()
-            .resolve_via(approval_id, resolution, by, via)
-            .map_err(approval_refusal)
+        let desk = self.desk();
+        let outcome = desk
+            .resolve_via(approval_id, resolution, by, via.clone())
+            .map_err(approval_refusal)?;
+        // What it covers of the task's other questions, asked about side by side, is
+        // answered with it: each call it was asked for is let through once.
+        let asked = oath_store::repository::approval::get(&self.db.reader()?, approval_id)?;
+        if let Some(asked) = asked {
+            for other in desk
+                .covered_by(&asked, resolution)
+                .map_err(approval_refusal)?
+            {
+                // One another client answered meanwhile stays as it was answered.
+                let once = ApprovalResolution::AllowedOnce;
+                if let Err(error) = desk.resolve_via(other, once, by, via.clone()) {
+                    tracing::debug!(%error, "a question beside the one answered was not pending");
+                }
+            }
+        }
+        Ok(outcome)
     }
 
     /// Record that `via`, a client of `by`'s, put `by`'s pending approval

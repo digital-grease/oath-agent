@@ -1202,6 +1202,7 @@ mod tests {
             cost_micros: None,
             provider_reported: true,
             cost_source: None,
+            searches: None,
         }
     }
 

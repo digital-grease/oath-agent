@@ -1147,6 +1147,8 @@ pub struct InProcessSessionRuntime {
     /// What reads a file from outside, in a sandbox of its own, where the host names
     /// the program that does.
     files: Option<Arc<crate::files::Files>>,
+    /// Who searches the web for its agents.
+    searcher: crate::searching::Searcher,
     /// What writes down what is said in a recording, where a deployment is named for it.
     transcriber: Option<crate::hearing::Transcriber>,
     /// The files given to each session, for its person's next message.
@@ -2210,6 +2212,12 @@ impl InProcessSessionRuntime {
         )
         .with_output_store(Arc::clone(&self.artifacts))
         .with_files(self.files.clone())
+        .with_web(
+            Arc::new(oath_execution::capability::web::BrokeredWeb::new(
+                broker.clone(),
+            )),
+            self.searcher.clone(),
+        )
         .with_history(
             Arc::new(oath_execution::capability::history::BrokeredHistory::new(
                 broker.clone(),
@@ -2495,8 +2503,7 @@ impl InProcessSessionRuntime {
         drop(reader);
         let gate = crate::pause::PauseGate::new();
         let gate = &gate;
-        let mut sent = self.messages_sent.subscribe();
-        sent.mark_unchanged();
+        let mut sent = listening(&self.messages_sent);
         // Told of every pause, so a loop following only remote tasks hears
         // that its session was paused.
         let mut pauses = self.pauses.subscribe();
@@ -2733,7 +2740,9 @@ impl InProcessSessionRuntime {
                     self.stop_children(identity, &active)?;
                 }
             }
-            sent.mark_unchanged();
+            // And again: what was sent as the turn stopped to wait was sent to
+            // nobody who listened.
+            sent.mark_changed();
             gate.resume();
         }
         first_failure.map_or(Ok((moved, root_outcome)), Err)
@@ -4309,6 +4318,32 @@ impl InProcessSessionRuntime {
             })
         });
         let events = SqliteEventStore::from_writer(&writer);
+        let searcher = crate::searching::Searcher::new(crate::searching::Parts {
+            settings: config.search.clone(),
+            model: crate::asking::HostModel {
+                router: Arc::clone(&router),
+                estimator: Arc::new(ConservativeEstimator::serving(
+                    &router,
+                    &[WorkloadClass::WebSearch, WorkloadClass::AgentForeground],
+                )),
+                writer: Arc::clone(&writer),
+                clock: Arc::clone(&clock),
+                slots: Arc::clone(&model_slots),
+                retry_timing: config.retry_timing,
+            },
+            db: Arc::clone(&db),
+            events: Arc::new(SqliteEventStore::from_writer(&writer)),
+            clock: Arc::clone(&clock),
+            resolver: Arc::clone(&resolver),
+            transport: match oath_inference::http::HyperTransport::new() {
+                Ok(transport) => Some(Arc::new(transport)),
+                Err(error) => {
+                    tracing::warn!(%error, "no service can be asked to search the web");
+                    None
+                }
+            },
+            artifacts: Arc::clone(&artifacts) as Arc<dyn oath_store::artifact::ArtifactStore>,
+        });
         // Bubblewrap, found in a system directory. A host without it still
         // builds a runtime; every process it is asked to run is then refused
         // as `sandbox.denied` rather than run unconfined.
@@ -4393,6 +4428,7 @@ impl InProcessSessionRuntime {
             router,
             roots,
             files: reader_over(&supervisor, &config, transcriber.clone()),
+            searcher,
             transcriber,
             given: Arc::default(),
             supervisor,
@@ -7152,7 +7188,7 @@ impl InProcessSessionRuntime {
             .iter()
             .filter(|event| {
                 matches!(&event.payload, E::ToolCallRequested(requested)
-                    if requested.tool_name == "artifact.view")
+                    if matches!(requested.tool_name.as_str(), "artifact.view" | crate::searching::TOOL))
             })
             .map(|event| event.id)
             .collect();
@@ -7821,6 +7857,15 @@ fn makes_calls(tool: &str) -> bool {
     tool == "python.execute" || tool.starts_with("skill.")
 }
 
+/// One that hears of what `told` tells, and is told at once: whatever was told before it
+/// listened is looked for first. An agent program works beside the turn that gave it its task,
+/// and may have asked its question after that turn stopped to wait and before anybody listened.
+fn listening<T>(told: &tokio::sync::watch::Sender<T>) -> tokio::sync::watch::Receiver<T> {
+    let mut hears = told.subscribe();
+    hears.mark_changed();
+    hears
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7923,6 +7968,20 @@ mod tests {
 
     // Before a route exists a demand is planned with the estimator that counts
     // the most, and a route compiles with its own.
+    // Nothing told before anybody listened is waited for as though it had not been: the first
+    // wait ends at once, and only the next is for what comes.
+    #[tokio::test]
+    async fn one_that_begins_to_listen_looks_at_once_for_what_it_missed() {
+        let told = tokio::sync::watch::Sender::new(0);
+        told.send_modify(|told| *told += 1);
+        let mut hears = super::listening(&told);
+        let soon = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, hears.changed()).await.is_ok());
+        assert!(tokio::time::timeout(soon, hears.changed()).await.is_err());
+        told.send_modify(|told| *told += 1);
+        assert!(tokio::time::timeout(soon, hears.changed()).await.is_ok());
+    }
+
     #[test]
     fn a_demand_estimates_with_the_most_conservative_deployment() {
         let coarse: Arc<dyn ProviderAdapter> =

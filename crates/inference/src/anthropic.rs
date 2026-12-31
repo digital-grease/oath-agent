@@ -638,7 +638,9 @@ impl Sending {
 struct Cut {
     sending: Arc<Sending>,
     blocks: Vec<Value>,
-    token: String,
+    /// Nothing for one it only paused, its searches taking long, which goes on
+    /// from its blocks alone.
+    token: Option<String>,
 }
 
 impl Cut {
@@ -646,6 +648,13 @@ impl Cut {
     /// `blocks` are those of the whole answer so far that are finished;
     /// nothing where its provider gave no token.
     fn of(sending: &Arc<Sending>, message: &Value, blocks: Vec<Value>) -> Option<Unfinished> {
+        if message["stop_reason"] == "pause_turn" {
+            return Some(Unfinished::new(Self {
+                sending: Arc::clone(sending),
+                blocks,
+                token: None,
+            }));
+        }
         let resumption = &message["stop_details"]["resumption"];
         (message["stop_reason"] == "max_tokens" && resumption["type"] == "available")
             .then(|| resumption["token"].as_str())
@@ -654,7 +663,7 @@ impl Cut {
                 Unfinished::new(Self {
                     sending: Arc::clone(sending),
                     blocks,
-                    token: token.to_owned(),
+                    token: Some(token.to_owned()),
                 })
             })
     }
@@ -667,7 +676,10 @@ impl Cut {
         {
             messages.push(json!({ "role": "assistant", "content": self.blocks }));
         }
-        body["resumption"]["token"] = json!(self.token);
+        match &self.token {
+            Some(token) => body["resumption"]["token"] = json!(token),
+            None => crate::search::Searching::less(&mut body, &self.blocks),
+        }
         body["max_tokens"] = json!(max_tokens);
         body
     }
@@ -1445,9 +1457,13 @@ impl AnthropicAdapter {
         if !output_config.is_empty() {
             body["output_config"] = Value::Object(output_config);
         }
+        if let Some(searching) = &request.searching {
+            searching.anthropic(&mut body);
+        }
         // An answer whose form is constrained is not gone on with: no token
-        // comes with one.
-        let resumes = takes.resumes && request.output_schema.is_none();
+        // comes with one. One that searched goes on by itself.
+        let resumes =
+            takes.resumes && request.output_schema.is_none() && request.searching.is_none();
         if resumes {
             body["resumption"] = json!({ "type": "enabled" });
         }
@@ -1943,6 +1959,10 @@ fn usage_of(usage: &Value) -> Usage {
         cost_micros: None,
         provider_reported: true,
         cost_source: None,
+        searches: usage["server_tool_use"]["web_search_requests"]
+            .as_u64()
+            .filter(|made| *made > 0)
+            .map(|made| u32::try_from(made).unwrap_or(u32::MAX)),
     }
 }
 
@@ -2421,12 +2441,15 @@ fn normalize_answer(
                  discarded the answer",
             ));
         }
-        // A server-tool loop paused. No server tool is ever offered, so this
-        // is a response the request could not have asked for.
+        // Its searches took long, and it goes on when asked: cut off, as at a
+        // limit.
+        "pause_turn" if request.searching.is_some() => FinishReason::Length,
+        // Without a search offered, this is a response the request could not
+        // have asked for.
         "pause_turn" => {
             return Err(ProviderError::new(
                 ErrorClass::Unknown,
-                "the provider paused a server-tool loop, and none was offered",
+                "the provider paused its own tools' work, and none was offered",
             ));
         }
         _ => FinishReason::Unknown,
@@ -2523,6 +2546,8 @@ fn normalize_answer(
                     pending.push(block.clone());
                 }
             }
+            // Read together, below.
+            "server_tool_use" | "web_search_tool_result" if request.searching.is_some() => {}
             other => {
                 return Err(ProviderError::new(
                     ErrorClass::Unknown,
@@ -2610,6 +2635,10 @@ fn normalize_answer(
         unfinished: None,
         allowances: Vec::new(),
         reached: None,
+        found: request
+            .searching
+            .as_ref()
+            .map(|_| Box::new(crate::search::Found::of_messages(&body["content"]))),
     })
 }
 
@@ -2853,6 +2882,10 @@ impl ProviderAdapter for AnthropicAdapter {
             .costs_at_most(speed, crate::serving::Wire::Anthropic)
     }
 
+    fn searches(&self) -> crate::search::Searches {
+        self.at.searches()
+    }
+
     fn files_taken(&self) -> crate::files::FilesTaken {
         let constraints = &self.deployment.constraints;
         let taken = crate::files::FilesTaken {
@@ -3009,6 +3042,13 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
+        if request.searching.is_some() {
+            return Err(ProviderError::new(
+                ErrorClass::InvalidRequest,
+                "a search of the web is answered whole, and not as a stream",
+            )
+            .not_sent());
+        }
         // Refused before it streams anything, so sent again whole.
         self.answered(&request, true).await.map(Answered::streamed)
     }

@@ -1235,6 +1235,7 @@ fn an_invocation_its_host_stopped_is_unknown_and_billed_at_most_what_it_was_admi
         input_tokens: 2_000,
         output_tokens: 1_000,
         cost_micros: Some(21_000),
+        searches: None,
     };
     assert_eq!(
         stopped_in_flight(Some(admitted)),

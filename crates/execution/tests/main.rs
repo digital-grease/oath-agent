@@ -41,6 +41,7 @@ mod sandbox_adversarial;
 mod sandbox_cgroups;
 #[cfg(target_os = "linux")]
 mod sandbox_compatibility;
+mod searching_the_web;
 #[cfg(target_os = "linux")]
 mod secret_paths;
 mod stored_credentials;

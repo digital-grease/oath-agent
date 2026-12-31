@@ -4331,7 +4331,7 @@ mod tests {
                 parent_agent_id: Some(oath_core::ids::AgentId::generate()),
                 depth: 1,
             },
-            profile: "explorer@2".into(),
+            profile: "explorer@3".into(),
             task: TaskSummary {
                 task_id: task,
                 parent_task_id: None,

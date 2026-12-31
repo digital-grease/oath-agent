@@ -249,6 +249,10 @@ struct Takes {
     /// A picture looked at closely, as it is, which a model before some takes no
     /// such word for.
     closely: bool,
+    /// How many searches of the web a call may make.
+    bounded: bool,
+    /// What stood on each page a search found, which not every model is asked for.
+    passages: bool,
 }
 
 impl Takes {
@@ -260,6 +264,8 @@ impl Takes {
         summary: true,
         held: true,
         closely: true,
+        bounded: true,
+        passages: true,
     };
 
     /// What to send instead of this to a server that refused a request saying
@@ -267,6 +273,18 @@ impl Takes {
     /// nothing where it names nothing of it.
     fn without(self, said: &str, showed: bool) -> Option<Self> {
         let names = |word: &str| said.contains(word);
+        if self.bounded && names("max_tool_calls") {
+            return Some(Self {
+                bounded: false,
+                ..self
+            });
+        }
+        if self.passages && names("web_search_call.results") {
+            return Some(Self {
+                passages: false,
+                ..self
+            });
+        }
         // Before a picture's place is judged: it may be named by its place.
         if self.closely && showed && (names(".detail") || names("'original'")) {
             return Some(Self {
@@ -1171,6 +1189,9 @@ impl OpenaiAdapter {
                 }
             });
         }
+        if let Some(searching) = &request.searching {
+            searching.openai(&mut body, takes.bounded, takes.passages);
+        }
         if let (Some(server), Some(own)) = (&self.server, body.as_object_mut()) {
             own.extend(server.request.clone());
         }
@@ -1517,7 +1538,24 @@ fn usage_of(response: &Value, paid: Paid) -> Usage {
         cost_micros: plan.then_some(0),
         provider_reported: true,
         cost_source: plan.then_some(oath_core::inference::CostSource::Plan),
+        searches: searches_of(response),
     }
+}
+
+/// How many searches of the web `response` is billed for, as it says, or else as many as it
+/// shows it made: opening a page it found, or looking for words in one, is none.
+fn searches_of(response: &Value) -> Option<u32> {
+    response["tool_usage"]["web_search"]["num_requests"]
+        .as_u64()
+        .or_else(|| {
+            let output = response["output"].as_array()?;
+            let made = output.iter().filter(|item| {
+                item["type"] == "web_search_call" && item["action"]["type"] == "search"
+            });
+            Some(made.count() as u64)
+        })
+        .filter(|made| *made > 0)
+        .map(|made| u32::try_from(made).unwrap_or(u32::MAX))
 }
 
 /// The answer of a 200 response, once its usage has been read.
@@ -1665,6 +1703,8 @@ fn normalize_answer(
                     pending.push(item.clone());
                 }
             }
+            // Read together, below.
+            "web_search_call" if request.searching.is_some() => {}
             other => {
                 return Err(ProviderError::new(
                     ErrorClass::Unknown,
@@ -1812,6 +1852,10 @@ fn normalize_answer(
         unfinished: None,
         allowances: Vec::new(),
         reached: None,
+        found: request
+            .searching
+            .as_ref()
+            .map(|_| Box::new(crate::search::Found::of_responses(&body["output"]))),
     })
 }
 
@@ -2247,6 +2291,19 @@ impl ProviderAdapter for OpenaiAdapter {
             return 100;
         }
         self.asks.costs_at_most(speed, crate::serving::Wire::Openai)
+    }
+
+    fn searches(&self) -> crate::search::Searches {
+        use crate::search::Searches;
+        if self.server.is_some() {
+            Searches::Never
+        } else {
+            Searches::at(
+                oath_core::inference::ProviderKind::Openai,
+                &self.deployment.endpoint,
+                self.on_a_plan(),
+            )
+        }
     }
 
     fn files_taken(&self) -> crate::files::FilesTaken {

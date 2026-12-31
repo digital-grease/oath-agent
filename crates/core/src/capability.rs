@@ -54,6 +54,8 @@ pub enum CapabilityNamespace {
     Device,
     /// Resource ceilings expressed as authority.
     Resource,
+    /// The web, as a host asks others about it: searching it.
+    Web,
 }
 
 impl CapabilityNamespace {
@@ -74,6 +76,7 @@ impl CapabilityNamespace {
             Self::Host => "host",
             Self::Device => "device",
             Self::Resource => "resource",
+            Self::Web => "web",
         }
     }
 
@@ -94,6 +97,7 @@ impl CapabilityNamespace {
             Self::Host,
             Self::Device,
             Self::Resource,
+            Self::Web,
         ]
     }
 }
@@ -292,6 +296,13 @@ pub enum ResourceScope {
         /// The path, relative to the workspace's root, `/`-separated, with
         /// no empty, `.` or `..` component.
         path: String,
+    },
+    /// Whoever answers a search of the web, for `web.search`: a service the
+    /// person named or a deployment, by the name each has in configuration.
+    /// Each is asked about by itself, since each is given the words.
+    Search {
+        /// Its name: `tavily`, `deployment:sonnet`.
+        by: String,
     },
 }
 
@@ -539,9 +550,18 @@ impl ResourceScope {
                             .strip_prefix(granted_path.as_str())
                             .is_some_and(|rest| rest.starts_with('/')))
             }
+            (Self::Search { by: granted }, Self::Search { by: asked }) => granted == asked,
             _ => false,
         }
     }
+}
+
+/// What a credential binding for the service `service`, which searches the
+/// web, records as what it is for, so that nothing else, whose names hold no
+/// colon, can be handed it.
+#[must_use]
+pub fn search_binding_target(service: &str) -> String {
+    format!("search:{service}")
 }
 
 /// How long a grant remains usable.
@@ -653,6 +673,15 @@ pub const BUILT_IN_PROGRAM_SEARCH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(
     uuid::Uuid::from_u128(0x6f61_7468_0000_4000_8000_7072_6700_0002),
 );
 
+/// The host's built-in rule that an agent's search of the web is asked about:
+/// `REQUIRE_APPROVAL` for `web.search` at the profile layer, as
+/// [`BUILT_IN_PROGRAM_SEARCH_RULE`] is for a program's own, since its words go
+/// to whoever answers it. A person's standing answer for one that answers
+/// waives it and a policy file's `DENY` still denies.
+pub const BUILT_IN_WEB_SEARCH_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uuid::from_u128(
+    0x6f61_7468_0000_4000_8000_7765_6200_0001,
+));
+
 /// The host's built-in issuance of `secrets.use` to a remote integration's
 /// `IntegrationSession`, for the credential binding its configuration names:
 /// what a grant the gateway holds names as its issuer. Not a rule the broker
@@ -707,7 +736,8 @@ pub const BUILT_IN_REVEAL_RULE: PolicyRuleId = PolicyRuleId::from_uuid(uuid::Uui
 /// delegation and an answer to its task alike, an
 /// `integration.program.delegate` to an agent program not marked private,
 /// which sends what it reads to its vendor, an `integration.program.search` by
-/// one, whose words go further still, and a process's own `network.connect`.
+/// one, whose words go further still, a `web.search`, whose words go to whoever
+/// answers it, and a process's own `network.connect`.
 ///
 /// Held at the profile layer, as [`BUILT_IN_INTEGRATION_RULE`] is, and not
 /// a stored rule: the broker evaluates it where the request's task is
@@ -803,6 +833,7 @@ pub fn answer_offered_for(
 /// [`BUILT_IN_REMOTE_DELEGATION_RULE`] for `integration.a2a.delegate`,
 /// [`BUILT_IN_PROGRAM_DELEGATION_RULE`] for `integration.program.delegate`,
 /// [`BUILT_IN_PROGRAM_SEARCH_RULE`] for `integration.program.search`,
+/// [`BUILT_IN_WEB_SEARCH_RULE`] for `web.search`,
 /// [`BUILT_IN_PROTECTED_PATH_RULE`] for `workspace.protected_path_write`,
 /// [`BUILT_IN_SECRET_PATH_RULE`] for `workspace.secret_path_read`,
 /// [`BUILT_IN_PROCESS_ELEVATION_RULE`] for `network.connect` and
@@ -820,6 +851,7 @@ pub fn built_in_rules(capability: &Capability) -> Vec<PolicyRule> {
         "integration.a2a.delegate" => (BUILT_IN_REMOTE_DELEGATION_RULE, PolicyLayer::Profile),
         "integration.program.delegate" => (BUILT_IN_PROGRAM_DELEGATION_RULE, PolicyLayer::Profile),
         "integration.program.search" => (BUILT_IN_PROGRAM_SEARCH_RULE, PolicyLayer::Profile),
+        "web.search" => (BUILT_IN_WEB_SEARCH_RULE, PolicyLayer::Profile),
         "network.connect" | "secrets.use" => {
             (BUILT_IN_PROCESS_ELEVATION_RULE, PolicyLayer::Profile)
         }

@@ -403,7 +403,7 @@ async fn an_implementer_holds_its_write_authority_over_its_own_view_only() {
     let profile = agent::get_profile(&reader, child.profile_id)
         .unwrap()
         .unwrap();
-    assert_eq!(profile.qualified_name(), "implementer@3");
+    assert_eq!(profile.qualified_name(), "implementer@4");
     let contract = task::get(&reader, child.task_id).unwrap().unwrap();
     assert_eq!(contract.workspace_spec.mode, WorkspaceMode::OverlayRw);
     let view = workspace::get(&reader, child.workspace_id.unwrap())
@@ -2723,7 +2723,7 @@ async fn an_implementer_asked_before_writing_runs_in_a_read_only_view() {
 }
 
 // Sweep: a verifier's turn is routed as the `VERIFICATION` workload, by
-// `verifier@4`, which prefers a model family other than its implementer's. With
+// `verifier@5`, which prefers a model family other than its implementer's. With
 // one deployment, of the implementer's family, the verifier is still routed to
 // it: the preference is scored and never excludes, and its decision records the
 // score it kept.

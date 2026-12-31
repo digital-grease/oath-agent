@@ -312,6 +312,7 @@ pub fn target_words(target: &BindingTarget) -> String {
         BindingTarget::Integration(name) => format!("integration {name}"),
         BindingTarget::Plugin(name) => format!("plugin {name}"),
         BindingTarget::Process(_) => "processes".to_owned(),
+        BindingTarget::Search(service) => format!("searching with {service}"),
     }
 }
 

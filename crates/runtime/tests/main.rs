@@ -129,6 +129,7 @@ mod undo_acceptance;
 mod unfinished_answers;
 mod usage_readiness_acceptance;
 mod user_constraints;
+mod web_search;
 mod working_memory;
 mod workspace_channels;
 mod write_isolated_children;

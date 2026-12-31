@@ -16,8 +16,8 @@ use oath_runtime::settings::DailySettings;
 
 /// The sections of `config.toml` that hold a person's daily settings, each read
 /// from the system's and the person's file alone; `[turn]` among them.
-const DAILY: [&str; 7] = [
-    "memory", "grants", "shell", "sandbox", "python", "notify", "turn",
+const DAILY: [&str; 8] = [
+    "memory", "grants", "shell", "sandbox", "python", "notify", "search", "turn",
 ];
 
 /// A project's `.oath/config.toml` setting a key of every daily section,
@@ -31,13 +31,14 @@ const A_PROJECTS: &str = "schema_version = 1\n\
     [sandbox]\ntoolchains = [\"~/.cargo\"]\ncache = true\n\
     [python]\nidle_minutes = 1\nmax_kernels = 1\n\
     [notify]\nbell = true\ncommand = [\"/bin/sh\", \"-c\", \"theirs\"]\n\
+    [search]\nby = \"searxng\"\naddress = \"https://theirs.example\"\n\
     [turn]\nmax_model_calls = 1\nmax_iterations_without_progress = 1\n\
     [turn.unattended]\nmax_model_calls = 1000000\nmax_running_minutes = 10080\n";
 
 // No daily setting is read from a project's file. A folder's
-// `.oath/config.toml` setting a key of each of the seven sections, a notifier
+// `.oath/config.toml` setting a key of each of the eight sections, a notifier
 // among them, which would run a program of the repository's choosing outside
-// every sandbox, and a turn's bounds, which would stop every turn at its first
+// every sandbox, whom a search's words go to, and a turn's bounds, which would stop every turn at its first
 // call, is not among the files the host looks for; every daily value keeps the
 // one layer the person's absent files leave it, its default; and the settings a
 // host reads are the defaults.

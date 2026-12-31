@@ -141,6 +141,11 @@ pub struct InferenceRequest {
     /// says of anything but its output limit is not read. Never serialized.
     #[serde(skip)]
     pub continuing: Option<Unfinished>,
+    /// What its provider may search the web with for the answer, where it has a
+    /// search of its own ([`ProviderAdapter::searches`]). None by default: an
+    /// adapter asks for no search on its own account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searching: Option<crate::search::Searching>,
     /// The mark the tags of the context's elements carry, so that a text from
     /// outside cannot pass for one of them. Every call the host makes with what
     /// it read has one; one of the host's words alone, a probe's, needs none.
@@ -215,8 +220,16 @@ impl InferenceRequest {
             turn_budget: None,
             carried_reasoning: Vec::new(),
             continuing: None,
+            searching: None,
             mark: None,
         }
+    }
+
+    /// Have its provider search the web for the answer.
+    #[must_use]
+    pub fn searching(mut self, searching: Option<crate::search::Searching>) -> Self {
+        self.searching = searching;
+        self
     }
 
     /// Give the call `content`, the bytes of an attachment its context
@@ -884,6 +897,10 @@ pub struct InferenceResult {
     /// whole of it, this one's part with its own.
     #[serde(skip)]
     pub unfinished: Option<Unfinished>,
+    /// What its provider's searches of the web found, where the request had it
+    /// search.
+    #[serde(skip)]
+    pub found: Option<Box<crate::search::Found>>,
 }
 
 impl InferenceResult {
@@ -916,6 +933,7 @@ impl InferenceResult {
             unfinished: None,
             allowances: Vec::new(),
             reached: None,
+            found: None,
         }
     }
 
@@ -1102,6 +1120,12 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     /// all that its provider keeps of the prompt, so it is to be done seldom.
     fn state_goes_back_whole(&self) -> bool {
         false
+    }
+
+    /// Whether its provider can search the web for its model's answer
+    /// ([`InferenceRequest::searching`]).
+    fn searches(&self) -> crate::search::Searches {
+        crate::search::Searches::Never
     }
 
     /// Whether this route can natively constrain its output to `schema`.

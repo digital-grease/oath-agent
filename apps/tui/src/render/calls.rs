@@ -133,6 +133,20 @@ fn summary(tool: &str, arguments: Option<&Value>, changed: Option<(String, u32)>
             }
             said
         }
+        "web.search" => {
+            let queries: Vec<String> = field("queries")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|query| format!("\"{}\"", cut(query, SUMMARY_VALUE)))
+                .collect();
+            if queries.is_empty() {
+                "searched the web".to_owned()
+            } else {
+                format!("searched the web for {}", queries.join(" and "))
+            }
+        }
         "python.execute" => {
             let code = field("code").and_then(Value::as_str).unwrap_or("");
             let mut lines = code.lines().map(str::trim).filter(|line| !line.is_empty());
@@ -567,6 +581,13 @@ mod tests {
                 serde_json::json!({ "query": "add", "root": "src", "glob": "*.rs" })
             ),
             "searched for \"add\" in src (*.rs)"
+        );
+        assert_eq!(
+            said(
+                "web.search",
+                serde_json::json!({ "queries": ["rust 2.0", "tokio news"] })
+            ),
+            "searched the web for \"rust 2.0\" and \"tokio news\""
         );
         assert_eq!(
             said(

@@ -167,5 +167,7 @@ fn asked(recording: Recording, most_cost_micros: Option<u64>) -> Ask {
         }],
         within: WITHIN,
         most_cost_micros,
+        to: None,
+        stop: None,
     }
 }

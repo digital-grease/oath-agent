@@ -70,6 +70,7 @@ mod access;
 mod clouds;
 mod options;
 pub(crate) mod programs;
+mod searching;
 
 /// What a person sets up: the five kinds, equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -445,6 +446,14 @@ pub(crate) struct SetupArgs {
                                       "access_token_command"])]
     pub(crate) settings: bool,
 
+    /// Set up no provider: only choose who searches the web for your agents,
+    /// a model, a service with a key of yours, a server of your own or
+    /// nobody. With no question: `--set search.by=tavily --key-stdin`.
+    #[arg(long, conflicts_with_all = ["provider", "model", "deployment", "endpoint",
+                                      "no_key", "account", "organization", "settings",
+                                      "access_token_command"])]
+    pub(crate) search: bool,
+
     #[command(flatten)]
     pub(crate) answers: Answers,
 }
@@ -771,6 +780,9 @@ impl Flow<'_> {
 
 /// `oath setup`.
 pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> {
+    if args.search {
+        return searching::run(cli, args);
+    }
     // Where it would write, and what is there, are judged before anything is
     // asked.
     let mut files = Files::read(person_directory()?)?;
@@ -798,6 +810,7 @@ pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> 
     let verified = verify(cli, &plan);
     if asker.closed.is_none() && verified.is_ok() {
         offer_transcriber(&plan, &asker)?;
+        searching::offer_after_setup(cli, &plan, &asker)?;
         programs::offer_after_setup(cli, &asker)?;
     }
     verified

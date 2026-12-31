@@ -9,7 +9,7 @@ The Python side is thin. Convenience lives in Python; authority lives in Rust.
 | `skill-sdk/`   | the invocation-scoped SDK for executable skills |
 
 `oath`'s modules are `fs`, `proc`, `artifacts` and `skills` and `memory`,
-`history`, `agents`, `integrations`, `workspace` and `task`: each method is the
+`history`, `agents`, `integrations`, `web`, `workspace` and `task`: each method is the
 direct tool it names, taking that tool's argument names, and answers what the
 tool's value says, naming the operation it was in `operation_id`: a typed
 record (`_records.py`), a `RunResult` or `ProcessHandle` from `proc`, or the

@@ -86,6 +86,7 @@ fn each_methods_parameters_are_its_tools_argument_names() {
         &oath_core::harness::HarnessPolicy::BUILTIN.tools,
     ));
     tools.extend(ToolCatalog::descriptors());
+    tools.push(ToolCatalog::search_descriptor());
     let properties = |tool: &str| -> Vec<String> {
         let schema = match tool {
             "agents.delegate_remote" => {
@@ -126,6 +127,7 @@ fn each_methods_parameters_are_its_tools_argument_names() {
             "integrations",
             "workspace",
             "task",
+            "web",
         ]
         .contains(&row.service)
             && !process_function
@@ -176,8 +178,8 @@ fn each_methods_parameters_are_its_tools_argument_names() {
     // Adds `integrations.read_resource`.
     assert_eq!(
         expected.len(),
-        29,
-        "the six modules' rows, and oath.proc's run and start"
+        30,
+        "the seven modules' rows, and oath.proc's run and start"
     );
     let expected = serde_json::to_string(&serde_json::to_string(&expected).unwrap()).unwrap();
     let lab = Lab::new();

@@ -160,6 +160,9 @@ pub enum BindingTarget {
     /// Processes, by a secret reference naming the binding, whose own name
     /// this carries.
     Process(String),
+    /// A service that searches the web, by its name in `[search] by`: its
+    /// credential goes to that service's own address and nowhere else.
+    Search(String),
 }
 
 impl BindingTarget {
@@ -171,6 +174,7 @@ impl BindingTarget {
             Self::Deployment(name) => deployment_binding_target(name),
             Self::Plugin(name) => oath_core::plugin::plugin_binding_target(name),
             Self::Process(name) => oath_core::process::process_binding_target(name),
+            Self::Search(service) => oath_core::capability::search_binding_target(service),
         }
     }
 }
@@ -265,6 +269,7 @@ pub const BINDING_KEYS: &[(&str, &str)] = &[
     ("deployment", "text"),
     ("plugin", "text"),
     ("process", "true or false"),
+    ("search", "text"),
     ("destinations", "a list"),
     ("reveal", "true or false"),
     ("inject", "text"),
@@ -421,28 +426,38 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         entry.get("deployment"),
         entry.get("plugin"),
         entry.get("process"),
+        entry.get("search"),
     ) {
-        (None, None, None, Some(process)) => {
+        (None, None, None, None, Some(service)) => BindingTarget::Search(
+            service
+                .as_str()
+                .filter(|s| oath_core::extension::valid_skill_name(s))
+                .ok_or_else(|| {
+                    refuse("a binding names the service that searches, `search = \"tavily\"`")
+                })?
+                .to_owned(),
+        ),
+        (None, None, None, Some(process), None) => {
             if process.as_bool() != Some(true) {
                 return Err(refuse("a binding for processes says `process = true`"));
             }
             BindingTarget::Process(name.to_owned())
         }
-        (None, None, Some(plugin), None) => BindingTarget::Plugin(
+        (None, None, Some(plugin), None, None) => BindingTarget::Plugin(
             plugin
                 .as_str()
                 .filter(|p| oath_core::extension::valid_skill_name(p))
                 .ok_or_else(|| refuse("a binding names the `plugin` it is for"))?
                 .to_owned(),
         ),
-        (Some(integration), None, None, None) => BindingTarget::Integration(
+        (Some(integration), None, None, None, None) => BindingTarget::Integration(
             integration
                 .as_str()
                 .filter(|i| crate::integration::valid_name(i))
                 .ok_or_else(|| refuse("a binding names the `integration` it is for"))?
                 .to_owned(),
         ),
-        (None, Some(deployment), None, None) => BindingTarget::Deployment(
+        (None, Some(deployment), None, None, None) => BindingTarget::Deployment(
             deployment
                 .as_str()
                 .filter(|d| oath_core::inference::valid_catalog_name(d))
@@ -451,8 +466,8 @@ fn binding(name: &str, entry: &toml::Value) -> Result<Declared, Refusal> {
         ),
         _ => {
             return Err(refuse(
-                "a binding names the one `integration`, `deployment`, `plugin` or `process` it \
-                 is for",
+                "a binding names the one `integration`, `deployment`, `plugin`, `process` or \
+                 `search` it is for",
             ));
         }
     };
@@ -1097,6 +1112,18 @@ mod tests {
         assert_eq!(binding.target.recorded(), "plugin:otel");
         let both = "schema_version = 1\n[credentials.otel]\nplugin = \"otel\"\nintegration = \"otel\"\nenvironment = \"OTEL_TOKEN\"\n";
         assert_eq!(read(both).unwrap().refused.len(), 1);
+    }
+
+    // A search service's binding names the service, and is recorded in a form nothing
+    // else's takes.
+    #[test]
+    fn a_binding_for_a_search_service_is_recorded_apart() {
+        let text =
+            "schema_version = 1\n[credentials.t]\nsearch = \"tavily\"\nenvironment = \"T\"\n";
+        let binding = &read(text).unwrap().bindings[0];
+        assert_eq!(binding.target, BindingTarget::Search("tavily".into()));
+        assert_eq!(binding.target.recorded(), "search:tavily");
+        assert_eq!(binding.credential_type, CredentialType::ApiKey);
     }
 
     // A provider's binding names its deployment, and is recorded in a form no

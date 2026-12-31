@@ -843,6 +843,7 @@ fn admitted_from_row(row: &rusqlite::Row<'_>, at: usize) -> StoreResult<Option<A
             cost_micros: cost
                 .map(|cost| count("admitted_cost_micros", cost))
                 .transpose()?,
+            searches: None,
         })),
         _ => Err(StoreError::corrupt(
             INVOCATION_TABLE,

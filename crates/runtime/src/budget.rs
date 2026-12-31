@@ -750,6 +750,20 @@ impl TurnBudget {
             .map(|limit| limit.saturating_sub(spent))
     }
 
+    /// How many more tokens the turn's models may write, what its children hold of it
+    /// counted: `None` with no limit.
+    #[must_use]
+    pub fn output_left(&self) -> Option<u64> {
+        let written = self
+            .spend
+            .output_tokens
+            .saturating_add(self.delegated.output_tokens);
+        self.limits
+            .resources
+            .max_output_tokens
+            .map(|limit| limit.saturating_sub(written))
+    }
+
     /// How many more tool calls the turn's limit admits, what its children
     /// hold of it counted: `None` with no limit.
     #[must_use]
@@ -942,6 +956,7 @@ mod tests {
             reasoning_micros_per_mtok: None,
             sound_minute_micros: None,
             long: None,
+            search_thousand_micros: None,
         }
     }
 

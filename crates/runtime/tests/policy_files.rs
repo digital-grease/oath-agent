@@ -870,6 +870,35 @@ fn a_rule_naming_an_integration_is_scoped_to_it() {
     );
 }
 
+// A rule about searching the web may name who answers, a service or a deployment, and nothing
+// else may.
+#[test]
+fn a_rule_about_searching_names_who_answers() {
+    use oath_core::capability::{PolicyMatcher, ResourceMatch, ResourceScope};
+    let lab = Lab::new();
+    let rule = |capability: &str, by: &str| {
+        format!(
+            "schema_version = 1\n[[rule]]\neffect = \"allow\"\ncapability = \"{capability}\"\n\
+             search = \"{by}\"\n"
+        )
+    };
+    for by in ["tavily", "deployment:haiku"] {
+        lab.write("user/web.toml", &rule("web.search", by));
+        let root = lab.root("project");
+        lab.load(&root).unwrap();
+        let scoped = lab.in_force().into_iter().any(|rule| {
+            matches!(rule.matcher, PolicyMatcher::Capability {
+                resource: ResourceMatch::Scope { resource_scope: ResourceScope::Search { by: named } },
+                ..
+            } if named == by)
+        });
+        assert!(scoped, "{by}");
+    }
+    for (capability, by) in [("web.search", "bing"), ("network.connect", "tavily")] {
+        assert!(!refusal(&lab, &rule(capability, by)).is_empty());
+    }
+}
+
 // A name may be held by more than one record, and a rule means the integration
 // the host found, even when a stale record of the name was recorded after it.
 #[test]

@@ -49,6 +49,7 @@ fn declines_in_response(message: &str) -> ScriptedResponse {
         provider_request_id: None,
         provider_response_id: None,
         goes_on: false,
+        found: None,
     }
 }
 

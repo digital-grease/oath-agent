@@ -82,7 +82,12 @@ pub fn sources(
         let called = format!("{}{place}", one.path.as_deref().unwrap_or(&one.name));
         // A bracket would end the link's own.
         let called = called.replace(['[', ']'], "");
-        let called = link(one).map_or_else(
+        // A page's is its own; no letter of it may end the link.
+        let page = one
+            .address
+            .as_ref()
+            .map(|address| address.replace('(', "%28").replace(')', "%29"));
+        let called = page.or_else(|| link(one)).map_or_else(
             || called.clone(),
             |address| format!("[{called}]({address})"),
         );
@@ -94,6 +99,7 @@ pub fn sources(
         });
         let standing = match one.found {
             Some(true) => "",
+            Some(false) if one.address.is_some() => " (found by no search)",
             Some(false) => " (not found there)",
             None => " (not checked)",
         };

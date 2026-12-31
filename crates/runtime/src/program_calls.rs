@@ -172,6 +172,9 @@ pub(crate) struct Parts {
     pub(crate) commands: bool,
     /// Whether this host's memory is there to read.
     pub(crate) memory: bool,
+    /// Whether its vendor has a search it could be given, so that this host's
+    /// is not offered beside it.
+    pub(crate) searches_itself: bool,
     /// Whether it could be given a search of its own and has not been.
     pub(crate) could_search: AtomicBool,
     /// Its view, on the host.
@@ -179,7 +182,13 @@ pub(crate) struct Parts {
     /// The shape its result is to have, where its delegation gave one.
     pub(crate) details: Option<Value>,
     pub(crate) heard: Arc<dyn Heard>,
+    /// What is left, in micro-units, of what the turn it was delegated in may
+    /// cost, where that is bounded.
+    pub(crate) cost_left: CostLeft,
 }
+
+/// Says what is left of what a turn may cost.
+pub(crate) type CostLeft = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// The calls of one program's task, for as long as it works.
 #[derive(Clone)]
@@ -279,6 +288,7 @@ fn as_they_are(name: &str) -> bool {
             | "memory.history"
             | "memory.as_of"
             | "memory.why"
+            | crate::searching::TOOL
     )
 }
 
@@ -573,6 +583,11 @@ impl Parts {
                     .then(ToolCatalog::memory_descriptors)
                     .into_iter()
                     .flatten(),
+            )
+            .chain(
+                self.catalog
+                    .web_descriptor()
+                    .filter(|_| !self.searches_itself),
             )
             .filter(|tool| as_they_are(&tool.name))
             .collect();
@@ -1116,7 +1131,8 @@ impl Inner {
             on_host: false,
             room: None,
             page_tokens: (0, 0),
-            may_spend_micros: None,
+            may_spend_micros: (parts.cost_left)(),
+            may_write: None,
         });
         // As a turn does: no process of a tainted task goes on with network
         // its taint did not answer while a call runs.

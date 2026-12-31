@@ -224,6 +224,22 @@ pub(crate) fn describe(tool: &str, arguments: Option<&Value>, cwd: &Path) -> Des
         "process.read" | "process.status" | "process.wait" | "artifact.read" | "history.read"
         | "history.event" | "memory.get" | "memory.history" | "memory.as_of" | "memory.why"
         | "memory.related" => (tool.to_owned(), ToolKind::Read, Vec::new()),
+        "web.search" => {
+            let queries: Vec<String> = arguments
+                .and_then(|a| a.get("queries"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|query| format!("`{}`", quote(query)))
+                .collect();
+            let title = if queries.is_empty() {
+                "Search the web".to_owned()
+            } else {
+                format!("Search the web for {}", queries.join(" and "))
+            };
+            (title, ToolKind::Search, Vec::new())
+        }
         "artifact.search" | "history.search" | "memory.search" | "integrations.search_tools" => {
             match text("query") {
                 Some(query) => (
@@ -767,6 +783,10 @@ mod tests {
         );
         assert_eq!(edit.title, "Create b.rs");
         assert_eq!(edit.kind, ToolKind::Edit);
+        let arguments = serde_json::json!({ "queries": ["rust 2.0", "tokio"] });
+        let searched = describe("web.search", Some(&arguments), Path::new("/p"));
+        assert_eq!(searched.title, "Search the web for `rust 2.0` and `tokio`");
+        assert_eq!(searched.kind, ToolKind::Search);
         assert_eq!(
             describe("mcp.issues.create", None, Path::new("/p")).kind,
             ToolKind::Other

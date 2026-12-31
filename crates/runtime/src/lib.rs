@@ -603,6 +603,7 @@ pub mod restore_points;
 pub mod restores;
 pub mod roots;
 pub mod sdk;
+mod searching;
 pub mod session;
 pub mod settings;
 pub mod sign_in;

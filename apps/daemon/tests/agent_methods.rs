@@ -175,7 +175,7 @@ async fn an_agent_is_inspected_and_an_ended_child_or_the_root_is_not_cancelled()
         Response::AgentInspect(result) => result,
         other => panic!("{other:?}"),
     };
-    assert_eq!(inspected.profile, "explorer@2");
+    assert_eq!(inspected.profile, "explorer@3");
     assert_eq!(inspected.task.objective, "find add");
     assert_eq!(inspected.budget.as_ref().unwrap().max_calls, Some(4));
     assert_eq!(inspected.spent.model_calls, 1);

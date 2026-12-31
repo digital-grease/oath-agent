@@ -47,8 +47,12 @@ oath-extensions = { workspace = true }
 oath-telemetry = { workspace = true }
 
 async-trait = { workspace = true }
+# A name and a password as a server of the person's own asks for them.
+base64 = { workspace = true }
 zeroize = { workspace = true }
 futures-util = { workspace = true }
+# The header types a transport is given, for a service that searches the web.
+http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -63,10 +67,6 @@ tempfile = { workspace = true }
 oath-look = { workspace = true }
 # Pictures to look at: a test of what part of one a model is shown reads it back.
 image = { workspace = true }
-base64 = { workspace = true }
-# The header types a transport is given, for one that stands in for a token
-# endpoint.
-http = { workspace = true }
 # The fake ChatGPT issuer the account tests sign in against.
 oath-inference = { workspace = true, features = ["test-issuer"] }
 # Only to stand in for a purge in the harness-experiment tests: lets a user

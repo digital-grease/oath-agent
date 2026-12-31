@@ -850,6 +850,7 @@ fn usage_of(usage: &Value) -> Usage {
         cost_micros: None,
         provider_reported: true,
         cost_source: None,
+        searches: None,
     }
 }
 
@@ -1000,6 +1001,7 @@ fn normalize_answer(
         unfinished: None,
         allowances: Vec::new(),
         reached: None,
+        found: None,
     })
 }
 

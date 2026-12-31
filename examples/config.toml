@@ -87,6 +87,22 @@ bell = false
 # `finished`, the session's short id and one line. Without it, nothing runs.
 # command = ["notify-send", "--app-name=oath"]
 
+[search]
+# Who searches the web for your agents: "model", the one that answers, where
+# its provider has a search, or one named for WEB_SEARCH in models.toml;
+# "tavily" or "exa", with a key of yours; "searxng", a server of yours; or
+# "off". `oath setup --search` asks, and keeps the key.
+by = "model"
+# Where your SearXNG is, and whether that may be another machine of your
+# network, reached by plain HTTP.
+# address = "http://127.0.0.1:8080"
+# local_network = false
+# How many searches a model may make for one question, each paid for.
+searches = 3
+# Where you are, for what is found near you: told to whoever searches.
+# country = "DE"
+# timezone = "Europe/Berlin"
+
 [turn]
 # How much one turn may do before it stops. A turn has no limit on its model
 # calls or its tool calls unless you set one here. When one is reached the

@@ -294,6 +294,7 @@ pub fn load(files: &ConfigFiles) -> Loaded {
                     .with_sandbox(&values.sandbox)
                     .with_python(&values.python)
                     .with_notify(&values.notify)
+                    .with_search(&values.search)
                     .with_turn(&values.turn)
                     .with_verify(&values.verify);
             }
@@ -416,6 +417,8 @@ pub struct ConfigValues {
     pub python: crate::settings::PythonKeys,
     /// `[notify]`'s keys.
     pub notify: crate::settings::NotifyKeys,
+    /// `[search]`'s keys.
+    pub search: crate::settings::SearchKeys,
     /// `[turn]`'s keys.
     pub turn: crate::settings::TurnKeys,
     /// `[verify]`'s entries.
@@ -458,6 +461,7 @@ impl ConfigValues {
         out.extend(crate::settings::sandbox_entries(&self.sandbox));
         out.extend(crate::settings::python_entries(&self.python));
         out.extend(crate::settings::notify_entries(&self.notify));
+        out.extend(crate::settings::search_entries(&self.search));
         out.extend(crate::settings::turn_entries(&self.turn));
         out.extend(crate::required_checks::verify_entries(&self.verify));
         out
@@ -497,6 +501,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "sandbox",
     "python",
     "notify",
+    "search",
     "turn",
     // The checks a pass must have run before a standing answer publishes
     // it.
@@ -665,6 +670,9 @@ pub fn parse_config_values(text: &str) -> Result<(ConfigValues, Vec<ConfigFault>
     }
     if let Some(notify) = table.get("notify") {
         values.notify = crate::settings::parse_notify(notify, &mut notices)?;
+    }
+    if let Some(search) = table.get("search") {
+        values.search = crate::settings::parse_search(search, &mut notices)?;
     }
     if let Some(turn) = table.get("turn") {
         values.turn = crate::settings::parse_turn(turn, &mut notices)?;

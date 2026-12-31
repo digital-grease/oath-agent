@@ -85,6 +85,11 @@ struct AtWork {
 impl Lab {
     /// A session whose agent has taken one turn.
     async fn new() -> Self {
+        Self::shaped(|config| config).await
+    }
+
+    /// As [`Self::new`], its host configured as `shape` makes it.
+    async fn shaped(shape: impl FnOnce(RuntimeConfig) -> RuntimeConfig) -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         let folder = dir.path().join("workspace");
         std::fs::create_dir_all(folder.join("src")).unwrap();
@@ -118,6 +123,7 @@ impl Lab {
         .granting(tool_capabilities())
         .unwrap()
         .with_state_dir(dir.path().join("state"));
+        let config = shape(config);
         let host = InProcessSessionRuntime::new(
             Arc::clone(&db),
             Arc::clone(&writer),
@@ -217,6 +223,7 @@ impl Lab {
             data: None,
         };
         configure(&mut config);
+        let could_search = config.program == ProgramKind::Antigravity;
         let program = crate::program_calls::records::extension(ids.next(), now);
         self.commit(
             StreamRef::extension(program.id),
@@ -308,7 +315,7 @@ impl Lab {
                 delegated_in: self.turn(),
                 started: self.events().last().unwrap().id,
                 shared,
-                could_search: true,
+                could_search,
                 details,
                 heard: ear.clone(),
                 task: task.clone(),
@@ -1129,4 +1136,53 @@ async fn a_program_may_search_the_web_only_once_its_person_says_so() {
         assert_eq!(failed, !may, "{told}");
         assert_eq!(*at_work.ear.searches.lock().unwrap(), usize::from(may));
     }
+}
+
+// One whose vendor gives it no search is offered this host's, asked about by its name with the
+// words it would send, and told what was found; one that has its own is not offered both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_with_no_search_of_its_own_is_given_this_hosts() {
+    use crate::web_search::{own_server, pages, serve};
+    let (url, searched) = serve(pages).await;
+    let lab = Lab::shaped(|config| own_server(config, &url)).await;
+    let offered = async |at_work: &AtWork| {
+        let tools = at_work.open().await.list_tools().await.unwrap();
+        let named = |name: &str| tools.iter().any(|tool| tool.name == name);
+        (named("web_search"), named("ask_to_search"))
+    };
+    let has_one = lab.given(EpistemicRole::Explorer, |_| {}).await;
+    assert_eq!(offered(&has_one).await, (false, true));
+    let has_none = lab
+        .given(EpistemicRole::Explorer, |config| {
+            config.program = ProgramKind::Acp;
+            config.command = vec!["/usr/bin/someone".into()];
+        })
+        .await;
+    assert_eq!(offered(&has_none).await, (true, false));
+    let program = has_none.open().await;
+    let asking = tokio::spawn(async move {
+        use_tool(
+            &program,
+            "web_search",
+            json!({ "queries": ["rust news"], "most": 2 }),
+        )
+        .await
+    });
+    let question = lab.asked().await;
+    assert_eq!(question.capability.to_string(), "web.search");
+    assert_eq!(question.task_id, has_none.task.task_id);
+    for part in [
+        "the agent program antigravity asks",
+        "\"rust news\"",
+        "SearXNG",
+    ] {
+        assert!(question.reason.contains(part), "{}", question.reason);
+    }
+    lab.answer(&question, ApprovalResolution::AllowedTask);
+    let (told, failed) = asking.await.unwrap();
+    assert!(
+        !failed && told.contains("[2] https://p1.example/"),
+        "{told}"
+    );
+    assert_eq!(searched.lock().unwrap().len(), 1);
 }

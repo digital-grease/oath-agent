@@ -291,6 +291,7 @@ fn samples() -> Vec<DomainEvent> {
                 cost_micros: None,
                 provider_reported: true,
                 cost_source: None,
+                searches: None,
             },
             structured_output_mechanism: None,
             error_class: None,
@@ -1131,6 +1132,7 @@ fn what_an_answer_took_from_files_crosses_with_its_places() {
         place,
         words: Some(format!("the {} lamp", "very ".repeat(60))),
         standing,
+        address: None,
     };
     let event = DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
         cut_off: false,

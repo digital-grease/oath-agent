@@ -816,6 +816,7 @@ pub const RULE_KEYS: &[&str] = &[
     "constraints",
     "integration",
     "tool",
+    "search",
 ];
 
 /// The keys a rule's `constraints` holds, every one known, since one
@@ -926,7 +927,11 @@ fn parse_file(
                     resource,
                 }
             }
-            (None, Some(_)) if rule.contains_key("integration") || rule.contains_key("tool") => {
+            (None, Some(_))
+                if ["integration", "tool", "search"]
+                    .iter()
+                    .any(|key| rule.contains_key(*key)) =>
+            {
                 return Err(fail(Some("setting"), "a setting has no integration"));
             }
             (None, Some(setting)) => {
@@ -1095,6 +1100,28 @@ fn integration_scope(
 ) -> Result<Scoped, Failure> {
     let fail =
         |key: &str, reason: &str| file.refuse(ConfigFault::invalid(at.clone().key(key), reason));
+    if let Some(by) = rule.get("search") {
+        let by = by
+            .as_str()
+            .filter(|by| {
+                crate::settings::SearchService::named(by).is_some()
+                    || by
+                        .strip_prefix("deployment:")
+                        .is_some_and(oath_core::inference::valid_catalog_name)
+            })
+            .ok_or_else(|| {
+                fail(
+                    "search",
+                    "`search` is who answers: tavily, exa, searxng or deployment:<its name>",
+                )
+            })?;
+        if capability.to_string() != crate::searching::CAPABILITY {
+            return Err(fail("search", "only web.search names who answers a search"));
+        }
+        return Ok(Scoped::To(oath_core::capability::ResourceScope::Search {
+            by: by.to_owned(),
+        }));
+    }
     let name = match rule.get("integration") {
         None if rule.contains_key("tool") => {
             return Err(fail("tool", "a `tool` needs its `integration`"));

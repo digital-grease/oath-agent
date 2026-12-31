@@ -91,6 +91,9 @@ pub struct ScriptedResponse {
     /// call that goes on with it is answered by the script's next turn, whose
     /// items follow this one's.
     pub goes_on: bool,
+    /// What its searches of the web found, for a call that may search. A model whose
+    /// script holds one searches.
+    pub found: Option<Box<crate::search::Found>>,
 }
 
 impl ScriptedResponse {
@@ -106,6 +109,7 @@ impl ScriptedResponse {
             provider_request_id: None,
             provider_response_id: None,
             goes_on: false,
+            found: None,
         }
     }
 
@@ -129,6 +133,7 @@ impl ScriptedResponse {
             provider_request_id: None,
             provider_response_id: None,
             goes_on: false,
+            found: None,
         }
     }
 
@@ -144,6 +149,7 @@ impl ScriptedResponse {
             provider_request_id: None,
             provider_response_id: None,
             goes_on: false,
+            found: None,
         }
     }
 
@@ -269,13 +275,19 @@ pub struct ScriptedModel {
     /// A fixed divisor rather than a real tokenizer: the point is a *stable*
     /// number a budgeting test can assert on, not a realistic one.
     chars_per_token: u64,
+    /// Whether it searches the web: where its script says what was found.
+    searches: bool,
 }
 
 impl ScriptedModel {
     /// A model that will answer with `script`, in order.
     #[must_use]
     pub fn new(script: Vec<ScriptedTurn>) -> Self {
+        let searches = script
+            .iter()
+            .any(|turn| matches!(turn, ScriptedTurn::Respond(answer) if answer.found.is_some()));
         Self {
+            searches,
             name: "scripted".to_owned(),
             constraints: ModelConstraints {
                 context_limit: 128_000,
@@ -560,6 +572,7 @@ impl ScriptedModel {
             allowances: Vec::new(),
             // The scripted model connects nowhere.
             reached: None,
+            found: scripted.found.filter(|_| request.searching.is_some()),
         })
     }
 
@@ -588,6 +601,14 @@ impl ProviderAdapter for ScriptedModel {
 
     fn constraints(&self) -> ModelConstraints {
         self.constraints.clone()
+    }
+
+    fn searches(&self) -> crate::search::Searches {
+        if self.searches {
+            crate::search::Searches::Itself
+        } else {
+            crate::search::Searches::Never
+        }
     }
 
     /// A PDF, and a minute of sound, where it is declared to take one.

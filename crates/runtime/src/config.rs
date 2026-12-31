@@ -275,6 +275,9 @@ pub struct RuntimeConfig {
     /// The person's bell and notifier, `[notify]`'s: a daemon runs the notifier
     /// ([`crate::notify`]). None by default.
     pub notify: crate::settings::NotifySettings,
+    /// Who searches the web for an agent, `[search]`'s: by default a model
+    /// whose provider does.
+    pub search: crate::settings::SearchSettings,
     /// The checks a pass must have run, by folder, before a person's
     /// standing answer publishes it, `[verify]`'s: given to every broker,
     /// workspace service and publish question the runtime builds, and named in
@@ -459,6 +462,7 @@ impl RuntimeConfig {
             python_data_dir: None,
             kernels: crate::kernels::KernelBounds::default(),
             notify: crate::settings::NotifySettings::default(),
+            search: crate::settings::SearchSettings::default(),
             required_checks: crate::required_checks::VerifySettings::none(),
             state_dir: None,
             reserved_paths: Vec::new(),
@@ -823,6 +827,13 @@ impl RuntimeConfig {
     #[must_use]
     pub fn with_notify(mut self, notify: crate::settings::NotifySettings) -> Self {
         self.notify = notify;
+        self
+    }
+
+    /// Have the web searched as `search`, `[search]`'s, says.
+    #[must_use]
+    pub fn with_search(mut self, search: crate::settings::SearchSettings) -> Self {
+        self.search = search;
         self
     }
 

@@ -74,7 +74,9 @@ While the program works:
   told that you did.
 - **A command that needs a website** asks you, for that command.
 - **Searching the web** is yours to allow, once for the task or always: a
-  program's own search does not pass through oath.
+  program's own search does not pass through oath. One with no search of its
+  own is given oath's, and you are shown the words it would send
+  ([Searching the web](web-search.md)).
 - **A page it asks you to open** comes to you the same way, with its whole
   address. oath opens none for it.
 - **What your project would run beside it**, its hooks, servers and plugins for
