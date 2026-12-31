@@ -526,7 +526,8 @@ const INVOCATION_COLUMNS: &str = "id, route_decision_id, context_manifest_id, st
                                   attempt_index, retry_of_invocation_id, retry_reason, \
                                   error_class, reasoning_items_carried, \
                                   reasoning_items_withheld, admitted_input_tokens, \
-                                  admitted_output_tokens, admitted_cost_micros, billing";
+                                  admitted_output_tokens, admitted_cost_micros, billing, \
+                                  continues_invocation_id";
 
 /// Insert an invocation as it starts.
 ///
@@ -563,9 +564,9 @@ pub(crate) fn insert_invocation(
                                             error_class, reasoning_items_carried,
                                             reasoning_items_withheld, admitted_input_tokens,
                                             admitted_output_tokens, admitted_cost_micros,
-                                            billing)
+                                            billing, continues_invocation_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             invocation.id.to_string(),
             invocation.route_decision_id.to_string(),
@@ -621,6 +622,7 @@ pub(crate) fn insert_invocation(
                 .map(|cost| u64_to_sql(INVOCATION_TABLE, "admitted_cost_micros", cost))
                 .transpose()?,
             invocation.billing.map(|b| enum_to_sql(&b)).transpose()?,
+            invocation.continues_invocation_id.map(|id| id.to_string()),
         ],
     );
     match result {
@@ -753,7 +755,7 @@ pub fn list_invocations_for_turn(
     let mut rows = statement.query([turn_id.to_string()])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let limit = u64_from_sql(MANIFEST_TABLE, "context_limit", column::<i64>(row, 24)?)?;
+        let limit = u64_from_sql(MANIFEST_TABLE, "context_limit", column::<i64>(row, 25)?)?;
         out.push((invocation_from_row(row)?, limit));
     }
     Ok(out)
@@ -815,6 +817,11 @@ fn invocation_from_row(row: &rusqlite::Row<'_>) -> StoreResult<InferenceInvocati
         admitted: admitted_from_row(row, 20)?,
         billing: opt_text(row, 23)?
             .map(|raw| enum_from_sql(INVOCATION_TABLE, "billing", &raw))
+            .transpose()?,
+        continues_invocation_id: opt_text(row, 24)?
+            .map(|raw| {
+                id_from_sql::<InvocationId>(INVOCATION_TABLE, "continues_invocation_id", &raw)
+            })
             .transpose()?,
     })
 }

@@ -1276,6 +1276,67 @@ pub struct DeploymentHealthChanged {
     pub error_class: Option<crate::inference::RetryReason>,
 }
 
+/// A turn waits for a provider's limit to pass, no other route able to take
+/// its next call. On the invocation's stream, the call that met the limit, or
+/// the turn's where it met it before calling. Its wait's end is not recorded:
+/// what follows is the call it waited to make.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceWaiting {
+    /// The deployment waited for.
+    pub deployment_id: crate::ids::DeploymentId,
+    /// Its configured name, which the person's words name.
+    pub deployment: String,
+    /// The limit: its rate, or its provider's load.
+    pub error_class: crate::inference::RetryReason,
+    /// When it is tried again.
+    pub until: Timestamp,
+}
+
+/// A model declined to answer, or its provider's policy blocked the request.
+/// On the invocation's stream.
+///
+/// What it had written, and any call it had asked for, is not its answer and is
+/// neither kept nor run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceRefused {
+    /// The call it was declined in.
+    pub invocation_id: InvocationId,
+    /// The model, by its configured name.
+    pub model: String,
+    /// Whether its provider's policy blocked it, which is never sent again,
+    /// rather than the model or its safeguards declining.
+    pub blocked: bool,
+    /// The provider's name for what it was declined for, where it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// What the provider or the model said of it, redacted and kept to
+    /// [`InferenceRefused::MESSAGE_CHARS`].
+    pub message: String,
+    /// The model asked in its place, which the person named beforehand for
+    /// that; absent where none was, and the turn ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
+}
+
+impl InferenceRefused {
+    /// The most characters of [`Self::message`] kept. **Provisional**: a
+    /// provider's explanation is a sentence or two.
+    pub const MESSAGE_CHARS: usize = 600;
+}
+
+/// Something about how a deployment serves that its person should know and no
+/// failure says: on the invocation's stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct InferenceNoted {
+    /// The deployment, by its configured name.
+    pub deployment: String,
+    /// What it is.
+    pub note: crate::inference::ServingNote,
+}
+
 /// A route lease began. On the session's stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -1570,6 +1631,11 @@ pub struct InferenceInvocationStarted {
     /// Additive, and absent on every start written before 2026-12-20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted: Option<crate::inference::AdmittedSpend>,
+    /// The invocation whose answer this one goes on with, its provider having
+    /// cut that off: the two answers are one, which this one gives whole.
+    /// Additive, and absent on every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_invocation_id: Option<InvocationId>,
 }
 
 /// A model invocation finished.
@@ -1610,6 +1676,11 @@ pub struct InferenceInvocationCompleted {
     /// before 2026-12-20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<crate::inference::Billing>,
+    /// Whether another invocation goes on with its answer, which its provider
+    /// cut off, so that what it had written is no message yet. Additive, and
+    /// absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
 }
 
 /// The model asked for a tool.
@@ -1884,6 +1955,51 @@ pub struct AssistantMessageCompleted {
     /// before this field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_off: bool,
+    /// What cut it off. Additive: a message cut off before it was recorded was
+    /// cut off at its output limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_by: Option<CutBy>,
+}
+
+impl AssistantMessageCompleted {
+    /// What cut the message off, where anything did.
+    #[must_use]
+    pub fn cut(&self) -> Option<CutBy> {
+        self.cut_off
+            .then(|| self.cut_by.unwrap_or(CutBy::OutputLimit))
+    }
+}
+
+/// What cut a model's answer off before its end. A closed vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CutBy {
+    /// It reached the most one answer may write.
+    OutputLimit,
+    /// It filled its model's window.
+    ContextWindow,
+    /// The connection to its provider was lost, or went quiet.
+    CallFailed,
+}
+
+impl CutBy {
+    /// Every value, in order.
+    pub const ALL: [Self; 3] = [Self::OutputLimit, Self::ContextWindow, Self::CallFailed];
+}
+
+/// What the model wrote for the person as it worked, apart from its answer:
+/// what it is about to do, or has found.
+///
+/// Shown with the conversation and no part of it: it takes no place among the
+/// messages a later turn is shown, and nothing is learned from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct AssistantProgressRecorded {
+    /// The call it was written in.
+    pub invocation_id: InvocationId,
+    /// What it wrote.
+    pub content: ContentRef,
 }
 
 /// A continuation cycle ended.
@@ -4239,6 +4355,9 @@ pub enum DomainEvent {
     /// See [`AssistantMessageCompleted`].
     #[serde(rename = "session.assistant_message.completed")]
     AssistantMessageCompleted(AssistantMessageCompleted),
+    /// See [`AssistantProgressRecorded`].
+    #[serde(rename = "session.assistant_progress.recorded")]
+    AssistantProgressRecorded(AssistantProgressRecorded),
     /// See [`TurnCompleted`].
     #[serde(rename = "turn.completed")]
     TurnCompleted(TurnCompleted),
@@ -4635,6 +4754,15 @@ pub enum DomainEvent {
     /// See [`DeploymentHealthChanged`].
     #[serde(rename = "inference.deployment.health.changed")]
     DeploymentHealthChanged(DeploymentHealthChanged),
+    /// See [`InferenceWaiting`].
+    #[serde(rename = "inference.waiting")]
+    InferenceWaiting(InferenceWaiting),
+    /// See [`InferenceRefused`].
+    #[serde(rename = "inference.refused")]
+    InferenceRefused(InferenceRefused),
+    /// See [`InferenceNoted`].
+    #[serde(rename = "inference.noted")]
+    InferenceNoted(InferenceNoted),
     /// See [`RouteLeaseStarted`].
     #[serde(rename = "inference.route.lease.started")]
     RouteLeaseStarted(RouteLeaseStarted),
@@ -4750,6 +4878,7 @@ impl DomainEvent {
             Self::RecoveryCompleted(_) => "recovery.completed",
             Self::TaskStateUpdated(_) => "task.state.updated",
             Self::AssistantMessageCompleted(_) => "session.assistant_message.completed",
+            Self::AssistantProgressRecorded(_) => "session.assistant_progress.recorded",
             Self::TurnCompleted(_) => "turn.completed",
             Self::CapabilityGrantIssued(_) => "capability.grant.issued",
             Self::CapabilityGrantConsumed(_) => "capability.grant.consumed",
@@ -4882,6 +5011,9 @@ impl DomainEvent {
             Self::InferenceCapabilityRecorded(_) => "inference.capability.recorded",
             Self::InferenceCapabilityWithdrawn(_) => "inference.capability.withdrawn",
             Self::DeploymentHealthChanged(_) => "inference.deployment.health.changed",
+            Self::InferenceWaiting(_) => "inference.waiting",
+            Self::InferenceRefused(_) => "inference.refused",
+            Self::InferenceNoted(_) => "inference.noted",
             Self::RouteLeaseStarted(_) => "inference.route.lease.started",
             Self::RouteLeaseEnded(_) => "inference.route.lease.ended",
             Self::SessionRoutePinned(_) => "session.route.pinned",
@@ -4934,6 +5066,7 @@ impl DomainEvent {
                     .collect();
             }
             Self::AssistantMessageCompleted(e) => Some(&e.content),
+            Self::AssistantProgressRecorded(e) => Some(&e.content),
             Self::ToolCallRequested(e) => Some(&e.arguments),
             Self::OperationCompleted(e) => Some(&e.observation),
             // Not content, but artifacts all the same: the event that names
@@ -5077,6 +5210,7 @@ mod tests {
                 context_manifest_id: ContextManifestId::generate(),
                 attempt_index: 1,
                 retry_of_invocation_id: None,
+                continues_invocation_id: None,
                 retry_reason: None,
                 admitted: None,
             }),
@@ -5088,6 +5222,7 @@ mod tests {
                 error_class: None,
                 reasoning_carried: None,
                 billing: None,
+                goes_on: false,
             }),
             DomainEvent::ToolCallRequested(ToolCallRequested {
                 operation_id: OperationId::generate(),
@@ -5119,6 +5254,7 @@ mod tests {
             DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
                 content: ContentRef::inline("done").unwrap(),
                 cut_off: true,
+                cut_by: None,
             }),
             DomainEvent::TurnCompleted(TurnCompleted {
                 turn_id: TurnId::generate(),
@@ -5139,6 +5275,7 @@ mod tests {
                     input_tokens: 12_300,
                     output_tokens: 1_100,
                     reasoning_tokens: None,
+                    thinking_tokens: None,
                     cached_input_tokens: Some(8_000),
                     cache_write_tokens: None,
                     cost_micros: None,
@@ -5991,6 +6128,30 @@ mod tests {
                 to: crate::inference::HealthState::Cooldown,
                 error_class: Some(crate::inference::RetryReason::RateLimit),
             }),
+            DomainEvent::InferenceWaiting(InferenceWaiting {
+                deployment_id: crate::ids::DeploymentId::generate(),
+                deployment: "opus".into(),
+                error_class: crate::inference::RetryReason::RateLimit,
+                until: Timestamp::UNIX_EPOCH,
+            }),
+            DomainEvent::InferenceRefused(InferenceRefused {
+                invocation_id: InvocationId::generate(),
+                model: "opus".into(),
+                blocked: false,
+                category: Some("cyber".into()),
+                message: "it may help an attack".into(),
+                answered_by: Some("sonnet".into()),
+            }),
+            DomainEvent::AssistantProgressRecorded(AssistantProgressRecorded {
+                invocation_id: InvocationId::generate(),
+                content: ContentRef::inline("looking in the parser first").unwrap(),
+            }),
+            DomainEvent::InferenceNoted(InferenceNoted {
+                deployment: "opus".into(),
+                note: crate::inference::ServingNote::LongPrompt {
+                    over_input_tokens: 272_000,
+                },
+            }),
             DomainEvent::RouteLeaseStarted(RouteLeaseStarted {
                 lease: crate::inference::RouteLease {
                     id: crate::ids::RouteLeaseId::generate(),
@@ -6699,11 +6860,15 @@ mod tests {
                 DomainEvent::ProgramPersonMessageRead(_) => 169,
                 DomainEvent::ProgramStepBegan(_) => 170,
                 DomainEvent::ProgramQuestionSettled(_) => 171,
+                DomainEvent::InferenceWaiting(_) => 172,
+                DomainEvent::InferenceRefused(_) => 173,
+                DomainEvent::InferenceNoted(_) => 174,
+                DomainEvent::AssistantProgressRecorded(_) => 175,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 172);
+        assert_eq!(listed.len(), 176);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -6715,6 +6880,7 @@ mod tests {
         let message = AssistantMessageCompleted {
             content: ContentRef::inline("done").unwrap(),
             cut_off: false,
+            cut_by: None,
         };
         let older = serde_json::to_string(&message).unwrap();
         assert!(!older.contains("cut_off"), "{older}");
@@ -6723,6 +6889,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&read).unwrap(), older);
         let cut = AssistantMessageCompleted {
             cut_off: true,
+            cut_by: None,
             ..message
         };
         assert_eq!(serde_json::to_value(&cut).unwrap()["cut_off"], true);
@@ -6930,7 +7097,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 172);
+        assert_eq!(all_variants().len(), 176);
     }
 
     #[test]
@@ -7071,10 +7238,13 @@ mod tests {
                 "inference.invocation.completed",
                 "inference.invocation.started",
                 "inference.model.recorded",
+                "inference.noted",
                 "inference.output.rejected",
+                "inference.refused",
                 "inference.route.lease.ended",
                 "inference.route.lease.started",
                 "inference.route.selected",
+                "inference.waiting",
                 "integration.account_changed",
                 "integration.card.recorded",
                 "integration.catalog.updated",
@@ -7150,6 +7320,7 @@ mod tests {
                 "secret.reveal.requested",
                 "session.archived",
                 "session.assistant_message.completed",
+                "session.assistant_progress.recorded",
                 "session.closed",
                 "session.created",
                 "session.deleted",
@@ -7829,6 +8000,7 @@ mod tests {
                 input_tokens: 1,
                 output_tokens: 1,
                 reasoning_tokens: None,
+                thinking_tokens: None,
                 cached_input_tokens: None,
                 cache_write_tokens: None,
                 cost_micros: Some(0),

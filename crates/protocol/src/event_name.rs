@@ -98,6 +98,12 @@ pub enum PublicEvent {
     TaskStateUpdated,
     /// A model invocation finished.
     InferenceInvocationCompleted,
+    /// A turn waits for a provider's limit to pass.
+    InferenceWaiting,
+    /// A model declined, or its provider's policy blocked the request.
+    InferenceRefused,
+    /// Something about how a deployment serves that its person should know.
+    InferenceNoted,
     /// Part of an answer, as it is produced.
     ///
     /// Transient: token and output deltas are droppable, and a delta is marked
@@ -106,6 +112,16 @@ pub enum PublicEvent {
     /// the protocol describes would push the first client that streams back to
     /// free strings. Emitted as a model's text arrives.
     AgentOutputDelta,
+    /// Part of what a model says beside its answer as it works, as it is
+    /// produced: what it writes for the person, or its reasoning.
+    ///
+    /// Transient, as `agent.output.delta` is. What it wrote for the person is
+    /// said again when its call completes, by
+    /// `session.assistant_progress.recorded`; its reasoning is said once and
+    /// kept nowhere.
+    AgentThinkingDelta,
+    /// What a model wrote for the person as it worked, apart from its answer.
+    AssistantProgressRecorded,
     /// A session was closed by a person.
     SessionClosed,
     /// The person is asked where a memory applies.
@@ -284,7 +300,12 @@ impl PublicEvent {
             Self::OperationResolved => "operation.resolved",
             Self::TaskStateUpdated => "task.state.updated",
             Self::InferenceInvocationCompleted => "inference.invocation.completed",
+            Self::InferenceWaiting => "inference.waiting",
+            Self::InferenceRefused => "inference.refused",
+            Self::InferenceNoted => "inference.noted",
             Self::AgentOutputDelta => "agent.output.delta",
+            Self::AgentThinkingDelta => "agent.thinking.delta",
+            Self::AssistantProgressRecorded => "session.assistant_progress.recorded",
             Self::SessionClosed => "session.closed",
             Self::MemoryScopeQuestionRaised => "memory.scope_question.raised",
             Self::MemoryScopeQuestionAnswered => "memory.scope_question.answered",
@@ -369,7 +390,12 @@ impl PublicEvent {
         Self::OperationResolved,
         Self::TaskStateUpdated,
         Self::InferenceInvocationCompleted,
+        Self::InferenceWaiting,
+        Self::InferenceRefused,
+        Self::InferenceNoted,
         Self::AgentOutputDelta,
+        Self::AgentThinkingDelta,
+        Self::AssistantProgressRecorded,
         Self::ProgramTaskCreated,
         Self::ProgramTaskStarted,
         Self::ProgramConversationOpened,
@@ -778,6 +804,7 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::SessionCreated(_) => Some(PublicEvent::SessionCreated),
         DomainEvent::UserMessageReceived(_) => Some(PublicEvent::UserMessageReceived),
         DomainEvent::AssistantMessageCompleted(_) => Some(PublicEvent::AssistantMessageCompleted),
+        DomainEvent::AssistantProgressRecorded(_) => Some(PublicEvent::AssistantProgressRecorded),
         // ── Turn lifecycle ──────────────────────────────────────────────────
         DomainEvent::TurnStarted(_) => Some(PublicEvent::TurnStarted),
         DomainEvent::TurnCompleted(_) => Some(PublicEvent::TurnCompleted),
@@ -803,6 +830,13 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         DomainEvent::InferenceInvocationCompleted(_) => {
             Some(PublicEvent::InferenceInvocationCompleted)
         }
+        // Exposed: a person watching sees that the turn waits, for what and
+        // until when, that a model declined and why, and what a deployment does
+        // less of than it might. Each names a deployment or a model by the name
+        // its person gave it, never an identity.
+        DomainEvent::InferenceWaiting(_) => Some(PublicEvent::InferenceWaiting),
+        DomainEvent::InferenceRefused(_) => Some(PublicEvent::InferenceRefused),
+        DomainEvent::InferenceNoted(_) => Some(PublicEvent::InferenceNoted),
         // ── A session's end, and the questions a person answers ─────────────
         // Exposed: a client shows a session's end, and must put a scope
         // question in front of the person who answers it. What the question

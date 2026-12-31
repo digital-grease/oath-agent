@@ -868,8 +868,11 @@ impl HostRecovery {
                 input_tokens: 0,
                 output_tokens: 0,
                 reasoning_tokens: None,
+                thinking_tokens: None,
                 cached_input_tokens: None,
                 cache_write_tokens: None,
+                lasting_cache_write_tokens: None,
+                price_percent: None,
                 cost_micros: None,
                 cost_source: None,
                 provider_reported: false,
@@ -889,6 +892,7 @@ impl HostRecovery {
                     // No answer, so nothing says what it carried.
                     reasoning_carried: None,
                     billing,
+                    goes_on: false,
                 }),
             );
             if let Some(started) = &started {

@@ -102,6 +102,15 @@ pub(crate) struct Session {
     streamed: HashMap<InvocationId, String>,
     /// The root's calls that completed, whose late text is dropped.
     finished: VecDeque<InvocationId>,
+    /// The call whose answer the root's next one goes on with, its provider
+    /// having cut it off.
+    cut: Option<InvocationId>,
+    /// Each call that goes on with an answer, and the one that began it, which
+    /// its text is shown as part of.
+    goes_on: HashMap<InvocationId, InvocationId>,
+    /// The calls whose writing for the person as they worked was shown as it
+    /// came, so that its record is not shown again.
+    progressed: VecDeque<InvocationId>,
     /// The root's latest call to complete.
     last_invocation: Option<InvocationId>,
     /// The root's recent messages, and the turn each started once it did.
@@ -580,6 +589,9 @@ impl Session {
             calls: HashSet::new(),
             streamed: HashMap::new(),
             finished: VecDeque::new(),
+            cut: None,
+            goes_on: HashMap::new(),
+            progressed: VecDeque::new(),
             last_invocation: None,
             message_turns: VecDeque::new(),
             awaiting_turn: None,
@@ -845,6 +857,21 @@ impl Session {
             .collect();
         questions.sort_by_key(|q| q.approval_id.to_string());
         questions
+    }
+
+    /// The call that began the answer `call` writes: itself, or the one it goes
+    /// on with.
+    fn began(&mut self, call: InvocationId) -> InvocationId {
+        if let Some(began) = self.goes_on.get(&call) {
+            return *began;
+        }
+        match self.cut.take() {
+            Some(began) if began != call => {
+                self.goes_on.insert(call, began);
+                began
+            }
+            _ => call,
+        }
     }
 
     /// Whether `agent` is a root of this session's history: its own root,
@@ -1158,20 +1185,55 @@ impl Session {
                     && self.is_root(Some(body.agent_id))
                     && !self.finished.contains(&body.invocation_id)
                 {
-                    self.streamed
-                        .entry(body.invocation_id)
-                        .or_default()
-                        .push_str(&body.text);
+                    let call = self.began(body.invocation_id);
+                    self.streamed.entry(call).or_default().push_str(&body.text);
                     effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
                         content: ContentBlock::text(body.text),
-                        message_id: Some(body.invocation_id.to_string()),
+                        message_id: Some(call.to_string()),
                     }));
+                }
+            }
+            // What the agent says beside its answer is a thought of its own.
+            PublicEvent::AgentThinkingDelta => {
+                if let (true, Some(body)) = (show, body::<bodies::Delta>(frame))
+                    && self.is_root(Some(body.agent_id))
+                    && !self.finished.contains(&body.invocation_id)
+                {
+                    let call = self.began(body.invocation_id);
+                    if body.said == Some(oath_protocol::dto::Thinking::Progress)
+                        && !self.progressed.contains(&call)
+                    {
+                        remember(&mut self.progressed, call);
+                    }
+                    effects.push(thought(body.text, call.to_string()));
+                }
+            }
+            PublicEvent::AssistantProgressRecorded => {
+                if let (true, true, Some(body)) = (show, from_root, body::<bodies::Progress>(frame))
+                    && let Some(text) = body.content.text.or(body.content.preview)
+                {
+                    let call = self.began(body.invocation_id);
+                    if self.progressed.contains(&call) {
+                        return effects;
+                    }
+                    let cursor = frame.cursor.map(|cursor| cursor.to_string());
+                    effects.push(thought(text, cursor.unwrap_or_default()));
                 }
             }
             PublicEvent::InferenceInvocationCompleted => {
                 if let (true, Some(body)) = (from_root, body::<bodies::Invocation>(frame)) {
-                    self.last_invocation = Some(body.invocation_id);
+                    let began = self.began(body.invocation_id);
                     remember(&mut self.finished, body.invocation_id);
+                    if body.goes_on == Some(true) {
+                        self.cut = Some(began);
+                    } else if self.goes_on.remove(&body.invocation_id).is_some()
+                        && body.finish_reason == Some(oath_protocol::dto::FinishReason::Error)
+                    {
+                        // The next goes on from where this one was to.
+                        self.cut = Some(began);
+                    } else {
+                        self.last_invocation = Some(began);
+                    }
                 }
             }
             PublicEvent::AssistantMessageCompleted => {
@@ -1187,6 +1249,7 @@ impl Session {
                     } else {
                         String::new()
                     };
+                    self.cut = None;
                     // Text from a call no completion confirms was shown as
                     // it came and stays as it was shown; what the editor is
                     // owed now is this message.
@@ -1196,7 +1259,8 @@ impl Session {
                         _ => cursor.to_string(),
                     };
                     if show {
-                        let cut_off = body.cut_off.then(|| message_id.clone());
+                        let cut_off = oath_protocol::inference_words::cut_off(frame)
+                            .map(|said| (said, message_id.clone()));
                         match body.content {
                             bodies::Content {
                                 artifact_id: Some(artifact),
@@ -1219,13 +1283,31 @@ impl Session {
                         }
                         // An answer the provider cut off is marked after its
                         // text, in the same message.
-                        if let Some(message_id) = cut_off {
+                        if let Some((said, message_id)) = cut_off {
                             effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
-                                content: ContentBlock::text(CUT_OFF_MARK),
+                                content: ContentBlock::text(format!("\n\n({said})")),
                                 message_id: Some(message_id),
                             }));
                         }
                     }
+                }
+            }
+            // What the host says of a call of the root's: a wait for a
+            // provider's limit, a refusal another model answers for, what a
+            // deployment does less of. A message of its own, so a turn that
+            // waits does not look like one that hangs.
+            PublicEvent::InferenceWaiting
+            | PublicEvent::InferenceRefused
+            | PublicEvent::InferenceNoted => {
+                if let (true, true, Some(said)) = (
+                    show,
+                    from_root,
+                    oath_protocol::inference_words::words(frame),
+                ) {
+                    effects.push(Effect::Update(SessionUpdate::AgentMessageChunk {
+                        content: ContentBlock::text(format!("[{said}]")),
+                        message_id: frame.cursor.map(|cursor| cursor.to_string()),
+                    }));
                 }
             }
             // The root's question to the person, shown as what the agent says,
@@ -1482,14 +1564,17 @@ impl Session {
     }
 }
 
+/// `text`, part of what the agent says beside its answer, of the thought `of`.
+fn thought(text: String, of: String) -> Effect {
+    Effect::Update(SessionUpdate::AgentThoughtChunk {
+        content: ContentBlock::text(text),
+        message_id: Some(format!("{of}-thought")),
+    })
+}
+
 /// What remains of `text` to send after `streamed` was, as one message:
 /// the rest when the stream was its beginning, the whole of it as a
 /// message of its own when not.
-/// What follows an answer the provider cut off at its output limit, in the
-/// editor.
-pub(crate) const CUT_OFF_MARK: &str =
-    "\n\n(cut off at the output limit: none of its tool calls ran)";
-
 pub(crate) fn rest_of(text: &str, streamed: &str, message_id: String) -> Option<SessionUpdate> {
     let rest = text.strip_prefix(streamed).unwrap_or(text);
     (!rest.is_empty()).then(|| SessionUpdate::AgentMessageChunk {
@@ -1602,10 +1687,13 @@ mod bodies {
     #[derive(Debug, Deserialize)]
     pub(super) struct AssistantMessage {
         pub(super) content: Content,
-        /// Whether the provider cut it off at its output limit; absent when it
-        /// did not.
-        #[serde(default)]
-        pub(super) cut_off: bool,
+    }
+
+    /// What the agent wrote for the person as it worked, in one call.
+    #[derive(Debug, Deserialize)]
+    pub(super) struct Progress {
+        pub(super) invocation_id: InvocationId,
+        pub(super) content: Content,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1674,11 +1762,20 @@ mod bodies {
         pub(super) agent_id: AgentId,
         pub(super) invocation_id: InvocationId,
         pub(super) text: String,
+        /// Which of what is said beside an answer it is a part of; none for an
+        /// answer's.
+        #[serde(default)]
+        pub(super) said: Option<oath_protocol::dto::Thinking>,
     }
 
     #[derive(Debug, Deserialize)]
     pub(super) struct Invocation {
         pub(super) invocation_id: InvocationId,
+        #[serde(default)]
+        pub(super) finish_reason: Option<oath_protocol::dto::FinishReason>,
+        /// Whether the next call goes on with its answer.
+        #[serde(default)]
+        pub(super) goes_on: Option<bool>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1959,7 +2056,10 @@ mod tests {
         let (said, first) = text_of(&cut[0]);
         let (mark, second) = text_of(&cut[1]);
         assert_eq!(said, "the first half");
-        assert_eq!(mark, CUT_OFF_MARK);
+        assert_eq!(
+            mark,
+            "\n\n(cut off at the output limit: none of its tool calls ran)"
+        );
         assert_eq!(first, second, "one message");
         let whole = session.observe(&frame(
             PublicEvent::AssistantMessageCompleted,
@@ -2152,6 +2252,72 @@ mod tests {
         );
     }
 
+    // An answer its provider cut off and goes on with is one message to the
+    // editor, over both calls; and what the agent says beside it is a thought,
+    // shown once, whether as it came or from its record.
+    #[test]
+    fn an_answer_gone_on_with_is_one_message_and_what_is_said_beside_it_a_thought() {
+        let (mut session, root) = session();
+        let calls = [InvocationId::generate(), InvocationId::generate()];
+        let ids = |effects: &[Effect]| -> Vec<String> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Update(SessionUpdate::AgentMessageChunk { message_id, .. }) => {
+                        message_id.clone()
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut shown = Vec::new();
+        for (call, text, goes_on) in [(calls[0], "one ", true), (calls[1], "two", false)] {
+            shown.extend(session.observe(&frame(
+                PublicEvent::AgentOutputDelta,
+                None,
+                Some(root),
+                json!({ "agent_id": root, "invocation_id": call, "text": text }),
+            )));
+            shown.extend(session.observe(&frame(
+                PublicEvent::InferenceInvocationCompleted,
+                Some(1),
+                Some(root),
+                json!({ "invocation_id": call, "finish_reason": "STOP",
+                        "goes_on": goes_on.then_some(true) }),
+            )));
+        }
+        shown.extend(session.observe(&frame(
+            PublicEvent::AssistantMessageCompleted,
+            Some(2),
+            Some(root),
+            json!({ "content": { "text": "one two!" } }),
+        )));
+        assert_eq!(ids(&shown), vec![calls[0].to_string(); 3], "{shown:?}");
+
+        let call = InvocationId::generate();
+        let beside = session.observe(&frame(
+            PublicEvent::AgentThinkingDelta,
+            None,
+            Some(root),
+            json!({ "agent_id": root, "invocation_id": call, "said": "PROGRESS",
+                    "text": "Reading it." }),
+        ));
+        assert!(matches!(
+            beside.as_slice(),
+            [Effect::Update(SessionUpdate::AgentThoughtChunk { .. })]
+        ));
+        let mut recorded = |call: InvocationId| {
+            session.observe(&frame(
+                PublicEvent::AssistantProgressRecorded,
+                Some(3),
+                Some(root),
+                json!({ "invocation_id": call, "content": { "text": "Reading it." } }),
+            ))
+        };
+        assert!(recorded(call).is_empty(), "shown as it came");
+        assert_eq!(recorded(InvocationId::generate()).len(), 1);
+    }
+
     // Text streams as it arrives, and the completed message sends only what the
     // stream did not, so the editor shows it once.
     #[test]
@@ -2207,6 +2373,42 @@ mod tests {
             json!({ "agent_id": child, "invocation_id": InvocationId::generate(), "text": "x" }),
         ));
         assert!(theirs.is_empty());
+    }
+
+    // A wait for a provider's limit, and a model that answers for one that
+    // declined, are each a message of their own in the editor; a child's are not
+    // the person's turn.
+    #[test]
+    fn a_wait_and_a_declined_answer_are_said_in_the_editor() {
+        let (mut session, root) = session();
+        let until = "1970-01-01T00:01:00Z";
+        let wait = json!({ "deployment": "opus", "error_class": "OVERLOADED", "until": until });
+        let refused = json!({
+            "model": "opus", "blocked": false, "category": "bio",
+            "message": "I can't help with that", "answered_by": "sonnet",
+        });
+        for (event, data, says) in [
+            (
+                PublicEvent::InferenceWaiting,
+                &wait,
+                "room at the provider of opus",
+            ),
+            (
+                PublicEvent::InferenceRefused,
+                &refused,
+                "sonnet, which you named for that, answers instead",
+            ),
+        ] {
+            let effects = session.observe(&frame(event.clone(), Some(1), Some(root), data.clone()));
+            let [Effect::Update(SessionUpdate::AgentMessageChunk { content, .. })] =
+                effects.as_slice()
+            else {
+                panic!("{effects:?}")
+            };
+            assert!(format!("{content:?}").contains(says), "{content:?}");
+            let theirs = frame(event, Some(2), Some(AgentId::generate()), data.clone());
+            assert!(session.observe(&theirs).is_empty());
+        }
     }
 
     // An instruction file a snapshot shows an agent may have changed is put to

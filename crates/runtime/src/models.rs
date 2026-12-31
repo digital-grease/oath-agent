@@ -416,18 +416,26 @@ pub(crate) fn load(
     config: &RuntimeConfig,
     resolver: &Arc<dyn CredentialResolver>,
 ) -> RuntimeResult<Registries> {
-    let (agent, from_files, preferences, minimums) = match &config.model {
+    let (agent, from_files, preferences, minimums, after_refusal) = match &config.model {
         ModelSource::Configured | ModelSource::Declared(_) => {
             let declarations = configured_declarations(config)?;
             let preferences = declarations.preferences();
             let minimums = declarations.minimum_quality();
-            (plan_declarations(declarations), true, preferences, minimums)
+            let after_refusal = declarations.after_refusal();
+            (
+                plan_declarations(declarations),
+                true,
+                preferences,
+                minimums,
+                after_refusal,
+            )
         }
         shorthand => (
             vec![plan_shorthand(shorthand, Role::Agent)?],
             false,
             RoutingPreferences::default(),
             Vec::new(),
+            std::collections::BTreeMap::new(),
         ),
     };
     let curator = match &config.curator {
@@ -557,7 +565,13 @@ pub(crate) fn load(
         )
         .with_preferences(preferences)
         .with_minimum_quality(minimums.clone())
-        .with_digest(catalog_digest(built, preferences, &minimums))
+        .with_after_refusal(after_refusal.clone())
+        .with_digest(catalog_digest(
+            built,
+            preferences,
+            &minimums,
+            &after_refusal,
+        ))
     };
     // One registry for every workload: the curator's flags' deployment serves
     // the memory workloads alone, so no agent's turn reaches it, and a file's
@@ -579,6 +593,7 @@ fn catalog_digest(
     built: &[&Built],
     preferences: RoutingPreferences,
     minimums: &[oath_core::inference::WorkloadScore],
+    after_refusal: &std::collections::BTreeMap<String, String>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     for b in built {
@@ -587,7 +602,7 @@ fn catalog_digest(
         hasher.update(&records);
         hasher.update(b"\n");
     }
-    hasher.update(format!("{preferences:?}\n{minimums:?}").as_bytes());
+    hasher.update(format!("{preferences:?}\n{minimums:?}\n{after_refusal:?}").as_bytes());
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
@@ -720,6 +735,7 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
             lifecycle: ModelLifecycle::Active,
             capabilities: Capabilities::default(),
             quality: Vec::new(),
+            after_refusal: None,
             digest: String::new(),
         },
         deployment: DeploymentDeclaration {
@@ -747,6 +763,8 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
             timeout: None,
             first_event: None,
             stall: None,
+            prompt_cache: configuration::PromptCache::default(),
+            thinking_shown: configuration::ThinkingShown::default(),
             digest: String::new(),
         },
         from_file: false,
@@ -756,11 +774,24 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
 
 /// A deployment's stream bounds: what it declares, the adapters' defaults
 /// otherwise.
+///
+/// A compatible server may be one's own: it reads a long prompt before it says
+/// anything, for as long as it would be quiet later, and it answers at its own
+/// pace, so only its going quiet ends its answer. A `timeout_seconds` its person
+/// set ends any.
 fn stream_bounds(declared: &DeploymentDeclaration) -> oath_inference::sse::StreamBounds {
     let default = oath_inference::sse::StreamBounds::default();
+    let own = declared.provider == ProviderKind::OpenaiCompatible;
+    let stall = declared.stall.unwrap_or(default.stall);
     oath_inference::sse::StreamBounds {
-        first_event: declared.first_event.unwrap_or(default.first_event),
-        stall: declared.stall.unwrap_or(default.stall),
+        first_event: declared
+            .first_event
+            .unwrap_or(if own { stall } else { default.first_event }),
+        stall,
+        stall_set: declared.stall.is_some(),
+        longest: declared
+            .timeout
+            .or(if own { None } else { default.longest }),
     }
 }
 
@@ -1130,7 +1161,9 @@ fn record_deployment(
             output_micros_per_mtok: p.output_micros_per_mtok,
             cached_input_micros_per_mtok: p.cached_input_micros_per_mtok,
             cache_write_micros_per_mtok: p.cache_write_micros_per_mtok,
+            lasting_cache_write_micros_per_mtok: p.lasting_cache_write_micros_per_mtok,
             reasoning_micros_per_mtok: p.reasoning_micros_per_mtok,
+            long: p.long,
         };
         // A price the file does not date took effect when first recorded,
         // and stays dated so while it is unchanged.
@@ -1198,11 +1231,10 @@ fn record_deployment(
 }
 
 fn same_prices(a: &Pricing, b: &Pricing) -> bool {
-    a.input_micros_per_mtok == b.input_micros_per_mtok
-        && a.output_micros_per_mtok == b.output_micros_per_mtok
-        && a.cached_input_micros_per_mtok == b.cached_input_micros_per_mtok
-        && a.cache_write_micros_per_mtok == b.cache_write_micros_per_mtok
-        && a.reasoning_micros_per_mtok == b.reasoning_micros_per_mtok
+    Pricing {
+        effective_from: b.effective_from,
+        ..a.clone()
+    } == *b
 }
 
 fn declared_of(claims: &[CapabilityClaim]) -> Vec<CapabilityClaim> {
@@ -1381,7 +1413,10 @@ fn adapter(
                     None => AnthropicAdapter::new(declared, Arc::clone(resolver), https()?),
                 };
                 Ok(Arc::new(
-                    adapter.with_stream_bounds(stream_bounds(&planned.deployment)),
+                    adapter
+                        .with_stream_bounds(stream_bounds(&planned.deployment))
+                        .with_prompt_cache(planned.deployment.prompt_cache)
+                        .with_thinking_shown(planned.deployment.thinking_shown),
                 ))
             }
             ProviderKind::Openai => {
@@ -1439,7 +1474,9 @@ fn adapter(
                             )),
                             https()?,
                         )
-                        .with_stream_bounds(stream_bounds(&planned.deployment)),
+                        .with_stream_bounds(stream_bounds(&planned.deployment))
+                        .with_prompt_cache(planned.deployment.prompt_cache)
+                        .with_thinking_shown(planned.deployment.thinking_shown),
                     ));
                 }
                 Ok(Arc::new(
@@ -1463,7 +1500,9 @@ fn adapter(
                         Arc::clone(resolver),
                         https()?,
                     )
-                    .with_stream_bounds(stream_bounds(&planned.deployment)),
+                    .with_stream_bounds(stream_bounds(&planned.deployment))
+                    .with_prompt_cache(planned.deployment.prompt_cache)
+                    .with_thinking_shown(planned.deployment.thinking_shown),
                 ))
             }
             ProviderKind::OpenaiCompatible => Ok(Arc::new(

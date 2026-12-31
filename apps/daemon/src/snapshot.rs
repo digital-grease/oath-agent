@@ -607,6 +607,7 @@ fn add_completed(
     usage.cache_write_tokens += completed.usage.cache_write_tokens.unwrap_or(0);
     usage.output_tokens += completed.usage.output_tokens;
     usage.reasoning_tokens += completed.usage.reasoning_tokens.unwrap_or(0);
+    usage.thinking_tokens += completed.usage.thinking_tokens.unwrap_or(0);
     // An optional figure means *not reported*, not zero, and
     // `provider_reported` is what keeps a provider that reports nothing
     // distinguishable from one that reports zero. Summing `unwrap_or(0)` into a
@@ -681,6 +682,7 @@ mod tests {
             error_class: None,
             reasoning_carried: None,
             billing: None,
+            goes_on: false,
         }
     }
 

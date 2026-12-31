@@ -808,20 +808,48 @@ pub fn name_segment(part: &str) -> String {
         .collect()
 }
 
-/// An MCP tool's local name, `mcp.<integration>.<tool>`, or `None` when it
-/// would be longer than [`MAX_LOCAL_NAME`].
+/// An MCP tool's local name, `mcp.<integration>.<tool>`, the end of one longer
+/// than [`MAX_LOCAL_NAME`] cut and told apart by its last eight digits.
 #[must_use]
-pub fn mcp_tool_name(integration: &str, tool: &str) -> Option<String> {
-    let name = format!("mcp.{}.{}", name_segment(integration), name_segment(tool));
-    (name.len() <= MAX_LOCAL_NAME).then_some(name)
+pub fn mcp_tool_name(integration: &str, tool: &str) -> String {
+    local_name("mcp", integration, tool)
 }
 
-/// An executable skill export's local name, `skill.<skill>.<export>`, or
-/// `None` when it would be longer than [`MAX_LOCAL_NAME`].
+/// An executable skill export's local name, `skill.<skill>.<export>`, the end of
+/// one longer than [`MAX_LOCAL_NAME`] cut and told apart by its last eight digits.
 #[must_use]
-pub fn skill_tool_name(skill: &str, export: &str) -> Option<String> {
-    let name = format!("skill.{}.{}", name_segment(skill), name_segment(export));
-    (name.len() <= MAX_LOCAL_NAME).then_some(name)
+pub fn skill_tool_name(skill: &str, export: &str) -> String {
+    local_name("skill", skill, export)
+}
+
+/// How much of `owner` a name that is cut keeps, so that enough of the tool's own
+/// is left to be told by.
+const OWNER_IN_A_CUT_NAME: usize = 24;
+
+/// `<family>.<owner>.<tool>`, at most [`MAX_LOCAL_NAME`] characters: one that
+/// would be longer keeps the beginnings of both and ends in eight digits made
+/// from the whole of them, so that two that begin alike are two names, and each
+/// is the same name at every listing.
+fn local_name(family: &str, owner: &str, tool: &str) -> String {
+    let (owned, named) = (name_segment(owner), name_segment(tool));
+    let whole = format!("{family}.{owned}.{named}");
+    if whole.len() <= MAX_LOCAL_NAME {
+        return whole;
+    }
+    // FNV-1a. Nothing rests on nobody finding two that agree: two tools of one
+    // name are both refused, and one server's is never another's.
+    let digits = [owner, "\0", tool]
+        .iter()
+        .flat_map(|part| part.bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let digits = (digits >> 32) ^ (digits & 0xffff_ffff);
+    // Segments are ASCII, so any place is a character's edge.
+    let owned = &owned[..owned.len().min(OWNER_IN_A_CUT_NAME)];
+    let left = MAX_LOCAL_NAME - family.len() - owned.len() - 2 - 9;
+    let named = &named[..named.len().min(left)];
+    format!("{family}.{owned}.{named}_{digits:08x}")
 }
 
 /// Whether `name` is a declarative skill's name as the Agent Skills format
@@ -1013,13 +1041,27 @@ mod tests {
     #[test]
     fn local_names_are_sanitized_and_bounded_and_unclassified_tools_are_write() {
         assert_eq!(
-            mcp_tool_name("GitHub-Pro", "search.issues").as_deref(),
-            Some("mcp.github_pro.search_issues")
+            mcp_tool_name("GitHub-Pro", "search.issues"),
+            "mcp.github_pro.search_issues"
         );
-        assert_eq!(mcp_tool_name("a", &"t".repeat(80)), None);
+        // One too long for a provider keeps what it begins with and is told
+        // from another by what it ends with, the same at every listing.
+        let long = |tool: &str| {
+            mcp_tool_name(
+                "an-integration-of-a-very-long-name-indeed",
+                &format!("create_a_pull_request_review_comment_reply_on_{tool}"),
+            )
+        };
         assert_eq!(
-            skill_tool_name("release-audit", "audit").as_deref(),
-            Some("skill.release_audit.audit")
+            long("a"),
+            "mcp.an_integration_of_a_very.create_a_pull_request_revi_d4958c3b"
+        );
+        assert_ne!(long("a"), long("b"));
+        assert!(long("a").len() == MAX_LOCAL_NAME && long("a").matches('.').count() == 2);
+        assert_eq!(mcp_tool_name("a", &"t".repeat(80)).len(), MAX_LOCAL_NAME);
+        assert_eq!(
+            skill_tool_name("release-audit", "audit"),
+            "skill.release_audit.audit"
         );
         let config = IntegrationConfig {
             transport: IntegrationTransport::Stdio,

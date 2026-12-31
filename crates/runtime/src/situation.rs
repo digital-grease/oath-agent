@@ -14,7 +14,7 @@
 
 use oath_cognition::context::FragmentSource;
 use oath_core::context::{ContextAuthority, ContextPriority, Fidelity, FragmentKind, SemanticRole};
-use oath_core::event::{ContentRef, DomainEvent, EventType};
+use oath_core::event::{ContentRef, CutBy, DomainEvent, EventType};
 use oath_core::ids::{EventId, SessionId};
 use oath_core::task::{Task, TaskConstraint, TaskState};
 use oath_store::{EventQuery, EventStore, StoreResult};
@@ -108,7 +108,7 @@ pub fn transcript_tail_kept(
     undone: &[oath_store::repository::memory::UndoneSpan],
 ) -> StoreResult<Vec<TranscriptEntry>> {
     let mut entries = Vec::new();
-    for envelope in events.read(&EventQuery::for_session(session_id))? {
+    for envelope in without_declined(events.read(&EventQuery::for_session(session_id))?) {
         if undone.iter().any(|span| span.covers(envelope.global_seq)) {
             continue;
         }
@@ -131,16 +131,17 @@ pub fn transcript_tail_kept(
     Ok(entries)
 }
 
-/// What the transcript says of an assistant message: its text, marked where
-/// the provider cut it off at its output limit, so the model reads it as
-/// the clients show it.
+/// What the transcript says of an assistant message: its text, marked where it
+/// was cut off, so the model reads it as the clients show it.
 fn assistant_text(message: &oath_core::event::AssistantMessageCompleted) -> String {
     let text = render_content(&message.content);
-    if message.cut_off {
-        format!("{text}\n[this answer was cut off at the output limit; none of its tool calls ran]")
-    } else {
-        text
-    }
+    let by = match message.cut() {
+        None => return text,
+        Some(CutBy::OutputLimit) => "at the output limit",
+        Some(CutBy::ContextWindow) => "where it filled the window",
+        Some(CutBy::CallFailed) => "where its call failed",
+    };
+    format!("{text}\n[this answer was cut off {by}; none of its tool calls ran]")
 }
 
 /// What the recent past holds for a compilation: the transcript tail, and the
@@ -178,27 +179,64 @@ pub fn recent(
     let all = events.read_history(session_id, None, None)?;
     Ok(recent_from(
         &all,
-        exclude,
+        exclude.as_slice(),
         current,
         TRANSCRIPT_TAIL_MESSAGES,
     ))
 }
 
+/// What the model wrote beside its calls in `turn`, whose own calls it was
+/// written with stand in the turn, not in the transcript: each message, with
+/// which of the turn's model calls wrote it, counted from 0 as they started. Of
+/// the answers `answered` names alone, those whose calls the turn still holds a
+/// result of; and never one cut off, whose calls none ran.
+#[must_use]
+pub fn words_beside<'e>(
+    all: &'e [oath_core::event::EventEnvelope],
+    turn: oath_core::ids::TurnId,
+    answered: &std::collections::BTreeSet<u32>,
+) -> Vec<(u32, EventId, &'e ContentRef)> {
+    let mut started = 0_u32;
+    let mut found = Vec::new();
+    for envelope in all.iter().filter(|event| event.turn_id == Some(turn)) {
+        match &envelope.payload {
+            DomainEvent::InferenceInvocationStarted(_) => started = started.saturating_add(1),
+            DomainEvent::AssistantMessageCompleted(message) if !message.cut_off => {
+                if let Some(response) = started.checked_sub(1).filter(|at| answered.contains(at)) {
+                    found.push((response, envelope.id, &message.content));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// As [`recent`], over a session's events already read, oldest first, with a
-/// tail of at most `tail_messages`.
+/// tail of at most `tail_messages`, without the messages `exclude` names.
 #[must_use]
 pub fn recent_from(
     all: &[oath_core::event::EventEnvelope],
-    exclude: Option<EventId>,
+    exclude: &[EventId],
     current: Option<oath_core::ids::TurnId>,
     tail_messages: usize,
 ) -> Recent {
     let mut messages: Vec<(usize, TranscriptEntry)> = Vec::new();
     for (index, envelope) in all.iter().enumerate() {
-        if Some(envelope.id) == exclude {
+        if exclude.contains(&envelope.id) {
             continue;
         }
         let entry = match &envelope.payload {
+            // Where a model declined, in place of what was asked and what came
+            // of it ([`without_declined`]).
+            DomainEvent::TurnCompleted(completed)
+                if completed.outcome == oath_core::session::LoopOutcome::Refused =>
+            {
+                TranscriptEntry {
+                    speaker: "host",
+                    text: DECLINED_NOTE.to_owned(),
+                }
+            }
             DomainEvent::UserMessageReceived(message) => TranscriptEntry {
                 speaker: "user",
                 text: render_message(message),
@@ -327,7 +365,7 @@ fn render_message(message: &oath_core::event::UserMessageReceived) -> String {
     text
 }
 
-fn render_content(content: &ContentRef) -> String {
+pub(crate) fn render_content(content: &ContentRef) -> String {
     match content {
         ContentRef::Inline { text, .. } => text.clone(),
         // What reaches context is the bounded observation, not the artifact.
@@ -596,6 +634,111 @@ pub fn own_events(
             })
             .cloned()
             .collect()
+    }
+}
+
+/// What stands in a transcript for a turn whose model declined.
+pub const DECLINED_NOTE: &str = "[a model declined what the person asked here; what they asked and \
+     what that turn read are left out, and what it had changed stays changed]";
+
+/// The turns of `all` that ended with a model declining, and the messages that
+/// began them.
+fn declined_in(
+    all: &[oath_core::event::EventEnvelope],
+) -> (
+    std::collections::HashSet<oath_core::ids::TurnId>,
+    std::collections::HashSet<EventId>,
+) {
+    let turns: std::collections::HashSet<_> = all
+        .iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::TurnCompleted(completed)
+                if completed.outcome == oath_core::session::LoopOutcome::Refused =>
+            {
+                Some(completed.turn_id)
+            }
+            _ => None,
+        })
+        .collect();
+    let began = all
+        .iter()
+        .filter_map(|event| match &event.payload {
+            DomainEvent::TurnStarted(started) if turns.contains(&started.turn_id) => {
+                Some(started.trigger_event_id)
+            }
+            _ => None,
+        })
+        .collect();
+    (turns, began)
+}
+
+/// `all` without what a model declined: of each turn that ended refused, what
+/// its person asked, what was said in it and what its calls returned. A
+/// conversation that still holds what was declined is declined again, as the
+/// providers say, so every later turn would be; the turn's end stays, which the
+/// transcript shows as [`DECLINED_NOTE`] in their place. The ledger keeps all
+/// of it, and so do its person's screen and the history an agent may search.
+#[must_use]
+pub fn without_declined(
+    all: Vec<oath_core::event::EventEnvelope>,
+) -> Vec<oath_core::event::EventEnvelope> {
+    let (turns, began) = declined_in(&all);
+    if turns.is_empty() {
+        return all;
+    }
+    all.into_iter()
+        .filter(|event| {
+            !(began.contains(&event.id)
+                || event.turn_id.is_some_and(|turn| turns.contains(&turn))
+                    && matches!(
+                        event.payload,
+                        DomainEvent::UserMessageReceived(_)
+                            | DomainEvent::AssistantMessageCompleted(_)
+                            | DomainEvent::PersonQuestionAsked(_)
+                            | DomainEvent::PersonQuestionAnswered(_)
+                            | DomainEvent::ToolCallRequested(_)
+                            | DomainEvent::OperationCompleted(_)
+                            | DomainEvent::OperationFailed(_)
+                            | DomainEvent::OperationCancelled(_)
+                            | DomainEvent::OperationUnknown(_)
+                    ))
+        })
+        .collect()
+}
+
+/// `task`'s record as a turn is shown it, its objective left out where it is
+/// the words of a request a model declined: a session's first prompt, cut
+/// short, is its task's objective.
+#[must_use]
+pub fn undeclined_task<'t>(
+    task: &'t Task,
+    all: &[oath_core::event::EventEnvelope],
+) -> std::borrow::Cow<'t, Task> {
+    let (_, began) = declined_in(all);
+    let objective = task.objective.trim();
+    let declined = !objective.is_empty()
+        && all
+            .iter()
+            .filter(|event| began.contains(&event.id))
+            .any(|event| match &event.payload {
+                DomainEvent::UserMessageReceived(message) => {
+                    let (ContentRef::Inline { text, .. }
+                    | ContentRef::Artifact {
+                        digest_text: text, ..
+                    }) = &message.content;
+                    text.trim().starts_with(objective)
+                }
+                _ => false,
+            });
+    if declined {
+        std::borrow::Cow::Owned(Task {
+            objective: "(left out: a model declined the request it came from; the person's latest \
+                        message says what they want)"
+                .to_owned(),
+            ..task.clone()
+        })
+    } else {
+        std::borrow::Cow::Borrowed(task)
     }
 }
 

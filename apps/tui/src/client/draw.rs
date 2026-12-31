@@ -187,6 +187,8 @@ fn kind_style(state: &ClientState, kind: Kind) -> Style {
         Kind::Prompt => Element::Prompt,
         Kind::Answer => Element::Answer,
         Kind::Streaming => Element::Streaming,
+        Kind::Progress => Element::Progress,
+        Kind::Thinking => Element::Thinking,
         Kind::Tool => Element::Tool,
         Kind::Turn => Element::Turn,
         Kind::Failure => Element::Failure,

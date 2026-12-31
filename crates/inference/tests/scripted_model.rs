@@ -40,6 +40,7 @@ fn declines_in_response(message: &str) -> ScriptedResponse {
     ScriptedResponse {
         items: vec![InferenceOutputItem::Refusal {
             message: message.to_owned(),
+            category: None,
         }],
         finish_reason: FinishReason::Refusal,
         usage: Usage::default(),
@@ -47,6 +48,7 @@ fn declines_in_response(message: &str) -> ScriptedResponse {
         reasoning_state: None,
         provider_request_id: None,
         provider_response_id: None,
+        goes_on: false,
     }
 }
 
@@ -287,6 +289,7 @@ async fn an_unsupported_modality_is_refused() {
             modality: Modality::Audio,
             mime_type: "audio/wav".into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            pixels: None,
         });
     let err = model.invoke(req).await.unwrap_err();
     assert_eq!(err.class, ErrorClass::UnsupportedParameter);

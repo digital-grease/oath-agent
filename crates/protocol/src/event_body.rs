@@ -60,6 +60,15 @@ pub fn transient_body(
                 "text": delta.text,
             }),
         )),
+        oath_core::event::TransientEvent::ModelThinkingDelta(delta) => Some((
+            crate::event_name::PublicEvent::AgentThinkingDelta,
+            json!({
+                "agent_id": delta.agent_id,
+                "invocation_id": delta.invocation_id,
+                "said": crate::dto::Thinking::from(delta.said),
+                "text": delta.text,
+            }),
+        )),
         _ => None,
     }
 }
@@ -218,6 +227,7 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 "input_tokens": completed.usage.input_tokens,
                 "output_tokens": completed.usage.output_tokens,
                 "reasoning_tokens": completed.usage.reasoning_tokens,
+                "thinking_tokens": completed.usage.thinking_tokens,
                 // What a provider's cache read and wrote, apart from the
                 // fresh input, so a client sums every input token sent as a
                 // turn's usage says it; null where not reported.
@@ -252,7 +262,42 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             // may have cost more than its usage says. Absent on a call
             // recorded before billing was.
             "billing": completed.billing.map(crate::dto::Billing::from),
+            // Whether the next call goes on with its answer, so that what was
+            // shown of it stays and the next call's text follows it.
+            "goes_on": completed.goes_on.then_some(true),
         })),
+        DomainEvent::InferenceWaiting(waiting) => Some(json!({
+            "deployment": waiting.deployment,
+            "error_class": crate::dto::ProviderErrorClass::from(waiting.error_class),
+            "until": waiting.until,
+        })),
+        DomainEvent::InferenceRefused(refused) => Some(json!({
+            "invocation_id": refused.invocation_id,
+            "model": refused.model,
+            "blocked": refused.blocked,
+            "category": refused.category,
+            "message": refused.message,
+            "answered_by": refused.answered_by,
+        })),
+        DomainEvent::InferenceNoted(noted) => {
+            let (kind, over) = match noted.note {
+                oath_core::inference::ServingNote::ReasoningNotCarried => {
+                    (crate::dto::ServingNoteKind::ReasoningNotCarried, None)
+                }
+                oath_core::inference::ServingNote::CallsAsText => {
+                    (crate::dto::ServingNoteKind::CallsAsText, None)
+                }
+                oath_core::inference::ServingNote::LongPrompt { over_input_tokens } => (
+                    crate::dto::ServingNoteKind::LongPrompt,
+                    Some(over_input_tokens),
+                ),
+            };
+            Some(json!({
+                "deployment": noted.deployment,
+                "note": kind,
+                "over_input_tokens": over,
+            }))
+        }
         DomainEvent::ToolCallRequested(requested) => Some(json!({
             "operation_id": requested.operation_id,
             "tool_name": requested.tool_name,
@@ -335,17 +380,24 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "status": crate::dto::TaskState::from(updated.status),
             "changed": updated.changed.iter().copied().map(crate::dto::TaskField::from).collect::<Vec<_>>(),
         })),
-        // The message, and that it was cut off at the output limit when it
-        // was, so every client shows it as cut off; absent when it was not.
+        // The message, and that it was cut off and by what when it was, so
+        // every client shows it as cut off; absent when it was not.
         DomainEvent::AssistantMessageCompleted(completed) => {
             let mut body = json!({
                 "content": content(&completed.content),
             });
             if completed.cut_off {
                 body["cut_off"] = json!(true);
+                if let Some(by) = completed.cut_by {
+                    body["cut_by"] = json!(crate::dto::CutBy::from(by));
+                }
             }
             Some(body)
         }
+        DomainEvent::AssistantProgressRecorded(recorded) => Some(json!({
+            "invocation_id": recorded.invocation_id,
+            "content": content(&recorded.content),
+        })),
         DomainEvent::TurnCompleted(completed) => {
             let mut body = json!({
                 "turn_id": completed.turn_id,
@@ -941,6 +993,7 @@ mod tests {
                     error_class: class,
                     reasoning_carried: None,
                     billing: None,
+                    goes_on: false,
                 },
             )
         };
@@ -994,6 +1047,7 @@ mod tests {
                     error_class: None,
                     reasoning_carried: None,
                     billing: None,
+                    goes_on: false,
                 },
             )
         };
@@ -1021,6 +1075,7 @@ mod tests {
                     error_class: None,
                     reasoning_carried: carried,
                     billing: None,
+                    goes_on: false,
                 },
             )
         };
@@ -1050,6 +1105,7 @@ mod tests {
                     error_class: None,
                     reasoning_carried: None,
                     billing,
+                    goes_on: false,
                 },
             )
         };
@@ -1081,6 +1137,7 @@ mod tests {
                     error_class: None,
                     reasoning_carried: None,
                     billing: None,
+                    goes_on: false,
                 },
             )
         };

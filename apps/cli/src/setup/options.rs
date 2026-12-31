@@ -50,7 +50,11 @@ fn located(setting: &Offered, subject: Option<Subject<'_>>) -> Option<(Which, Ve
         |section: &str, name: &str| vec![section.to_owned(), name.to_owned(), key.to_owned()];
     Some(match place {
         Place::Deployment => {
-            let subject = subject.filter(|s| s.server || key != "local_network")?;
+            let subject = subject.filter(|s| match key {
+                "local_network" => s.server,
+                "prompt_cache" | "thinking_shown" => !s.server,
+                _ => true,
+            })?;
             (Which::Models, entry("deployments", subject.deployment))
         }
         Place::Model => (Which::Models, entry("models", subject?.model)),
@@ -122,6 +126,10 @@ fn set(
         return Err(match setting.place().0 {
             Place::Credential if subject.is_some() => {
                 "is an API key's, and this deployment has none".to_owned()
+            }
+            _ if subject.is_some_and(|subject| subject.server) => {
+                "is Anthropic's and OpenAI's alone: a compatible server keeps what it keeps"
+                    .to_owned()
             }
             _ if subject.is_some() => "is a compatible server's alone".to_owned(),
             _ => "is a deployment's: set it as you set one up".to_owned(),
@@ -669,6 +677,7 @@ mod tests {
 
     const MODELS: &str = "schema_version = 1\n\
         [models.m]\nfamily = \"f\"\nversion = \"1\"\ncontext_limit = 1000000\noutput_limit = 90000\n\n\
+        [models.sonnet]\nfamily = \"f\"\nversion = \"2\"\ncontext_limit = 1000000\noutput_limit = 90000\n\n\
         [deployments.compatible]\nmodel = \"m\"\nprovider = \"openai_compatible\"\n\
         provider_model = \"m\"\nendpoint = \"http://127.0.0.1:1/v1/chat/completions\"\n\
         credential = \"compatible\"\nworkloads = [\"AGENT_FOREGROUND\", \"MEMORY_EXTRACTION\"]\n";
@@ -683,9 +692,13 @@ mod tests {
     });
 
     fn files(config: Option<&str>) -> Files {
+        serving(MODELS, config)
+    }
+
+    fn serving(models: &str, config: Option<&str>) -> Files {
         Files::of(
             std::path::Path::new("/home/someone/.config/oath"),
-            Some(MODELS),
+            Some(models),
             Some(CREDENTIALS),
             config,
         )
@@ -698,12 +711,23 @@ mod tests {
     #[test]
     fn every_setting_takes_its_example_is_shown_and_goes_back() {
         for setting in GROUPS.iter().flat_map(|group| group.settings) {
-            // A `PATH` entry is one inside a toolchain folder.
-            let mut files = files(
+            // A `PATH` entry is one inside a toolchain folder; and what a
+            // provider is asked to keep, a provider's own deployment's.
+            let own = matches!(
+                setting.key,
+                "deployment.prompt_cache" | "deployment.thinking_shown"
+            );
+            let theirs = MODELS.replace("openai_compatible", "anthropic").replace(
+                "endpoint = \"http://127.0.0.1:1/v1/chat/completions\"\n",
+                "",
+            );
+            let mut files = serving(
+                if own { &theirs } else { MODELS },
                 (setting.key == "sandbox.path")
                     .then_some("schema_version = 1\n[sandbox]\ntoolchains = [\"~/.cargo\"]\n"),
             );
-            let was = now(&files, SUBJECT, setting);
+            let subject = SUBJECT.map(|s| Subject { server: !own, ..s });
+            let was = now(&files, subject, setting);
             let texts = |files: &Files| {
                 [Which::Models, Which::Credentials, Which::Config]
                     .map(|which| files.file(which).unwrap().text())
@@ -711,12 +735,12 @@ mod tests {
             let before = texts(&files);
             set_by_flags(
                 &mut files,
-                SUBJECT,
+                subject,
                 &[format!("{}={}", setting.key, setting.example)],
             )
             .unwrap_or_else(|why| panic!("{}: {why}", setting.key));
             assert_ne!(texts(&files), before, "{} wrote nothing", setting.key);
-            let then = now(&files, SUBJECT, setting);
+            let then = now(&files, subject, setting);
             // A table's entries are shown by name, and a number's thousands
             // grouped.
             let words = |text: &str| {
@@ -737,10 +761,10 @@ mod tests {
                 );
             }
             let required = matches!(setting.unset, "required");
-            let back = set_by_flags(&mut files, SUBJECT, &[format!("{}=-", setting.key)]);
+            let back = set_by_flags(&mut files, subject, &[format!("{}=-", setting.key)]);
             assert_eq!(back.is_err(), required, "{}: {back:?}", setting.key);
             if !required && setting.key != "deployment.workloads" {
-                assert_eq!(now(&files, SUBJECT, setting), was, "{}", setting.key);
+                assert_eq!(now(&files, subject, setting), was, "{}", setting.key);
             }
         }
     }
@@ -787,6 +811,11 @@ mod tests {
                 SUBJECT.map(|s| Subject { server: false, ..s }),
                 "deployment.local_network=yes",
                 "a compatible server's",
+            ),
+            (
+                SUBJECT,
+                "deployment.prompt_cache=long",
+                "Anthropic's and OpenAI's",
             ),
         ] {
             let error = set_by_flags(&mut files(None), subject, &[given.to_owned()])

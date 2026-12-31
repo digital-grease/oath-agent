@@ -89,6 +89,11 @@ pub fn constraints_of(
     }
 }
 
+/// What a token written to be kept longer costs where a deployment's price does
+/// not say, in halves of its input price: the most either provider asks, two and
+/// a half times.
+const LASTING_WRITE: u64 = 5;
+
 /// `usage` with its cost, from the deployment's configured prices where its
 /// provider reported none.
 ///
@@ -96,9 +101,10 @@ pub fn constraints_of(
 /// the provider reported are priced: an estimate charges nothing. Cached
 /// input and cache writes take their own price where configured and the
 /// input price where not; reasoning tokens, which `Usage` holds only where
-/// billed apart from output, are charged only where priced apart. A part of
-/// a micro-unit is charged as a whole one, so a ceiling is never passed by
-/// rounding.
+/// billed apart from output, are charged only where priced apart. A call with a
+/// long prompt takes its provider's prices for one, and one served another way
+/// than the price is for, its part of it. A part of a micro-unit is charged as a
+/// whole one, so a ceiling is never passed by rounding.
 #[must_use]
 pub fn priced(mut usage: Usage, pricing: Option<&Pricing>) -> Usage {
     if usage.cost_micros.is_some() {
@@ -108,9 +114,11 @@ pub fn priced(mut usage: Usage, pricing: Option<&Pricing>) -> Usage {
     let Some(pricing) = pricing.filter(|_| usage.provider_reported) else {
         return usage;
     };
+    let pricing = pricing.of_prompt(usage.sent_input_tokens());
     let tokens = |count: Option<u64>, price: Option<u64>, otherwise: u64| {
         u128::from(count.unwrap_or(0)) * u128::from(price.unwrap_or(otherwise))
     };
+    let lasting = usage.lasting_cache_write_tokens.unwrap_or(0);
     let total = u128::from(usage.input_tokens) * u128::from(pricing.input_micros_per_mtok)
         + u128::from(usage.output_tokens) * u128::from(pricing.output_micros_per_mtok)
         + tokens(
@@ -119,12 +127,20 @@ pub fn priced(mut usage: Usage, pricing: Option<&Pricing>) -> Usage {
             pricing.input_micros_per_mtok,
         )
         + tokens(
-            usage.cache_write_tokens,
+            usage
+                .cache_write_tokens
+                .map(|all| all.saturating_sub(lasting)),
             pricing.cache_write_micros_per_mtok,
             pricing.input_micros_per_mtok,
         )
+        + tokens(
+            Some(lasting),
+            pricing.lasting_cache_write_micros_per_mtok,
+            LASTING_WRITE.saturating_mul(pricing.input_micros_per_mtok) / 2,
+        )
         + tokens(usage.reasoning_tokens, pricing.reasoning_micros_per_mtok, 0);
-    usage.cost_micros = Some(u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX));
+    let total = total * u128::from(usage.price_percent.unwrap_or(100));
+    usage.cost_micros = Some(u64::try_from(total.div_ceil(100_000_000)).unwrap_or(u64::MAX));
     usage.cost_source = Some(CostSource::Price);
     usage
 }
@@ -285,6 +301,7 @@ pub struct ModelRegistry {
     deployments: Vec<RegisteredDeployment>,
     preferences: crate::routing::RoutingPreferences,
     minimum_quality: Vec<oath_core::inference::WorkloadScore>,
+    after_refusal: std::collections::BTreeMap<String, String>,
     digest: String,
 }
 
@@ -299,6 +316,7 @@ impl ModelRegistry {
             deployments,
             preferences: crate::routing::RoutingPreferences::default(),
             minimum_quality: Vec::new(),
+            after_refusal: std::collections::BTreeMap::new(),
             digest: String::new(),
         }
     }
@@ -321,6 +339,21 @@ impl ModelRegistry {
     ) -> Self {
         self.minimum_quality = minimums;
         self
+    }
+
+    /// Let each model of `named`, by its configured name, have the other
+    /// answer in its place where it declines.
+    #[must_use]
+    pub fn with_after_refusal(mut self, named: std::collections::BTreeMap<String, String>) -> Self {
+        self.after_refusal = named;
+        self
+    }
+
+    /// The model its person named to answer where `model` declines, if they
+    /// named one.
+    #[must_use]
+    pub fn after_refusal(&self, model: &str) -> Option<&str> {
+        self.after_refusal.get(model).map(String::as_str)
     }
 
     /// The configured minimum quality for `workload`, if one is configured.
@@ -678,8 +711,58 @@ mod tests {
             output_micros_per_mtok: 15_000_000,
             cached_input_micros_per_mtok: Some(300_000),
             cache_write_micros_per_mtok: None,
+            lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            long: None,
         }
+    }
+
+    // A call past its deployment's long-prompt length costs those prices, every
+    // token of it, its cached input counted in the length; and one served
+    // another way than the price is for costs its part of it.
+    #[test]
+    fn a_long_prompt_and_another_tier_are_priced_as_they_are_charged() {
+        let mut pricing = price();
+        pricing.long = Some(oath_core::inference::LongPricing {
+            over_input_tokens: 1_000,
+            input_micros_per_mtok: 6_000_000,
+            output_micros_per_mtok: 30_000_000,
+            cached_input_micros_per_mtok: Some(600_000),
+            cache_write_micros_per_mtok: None,
+            lasting_cache_write_micros_per_mtok: None,
+        });
+        let usage = |input, cached, percent| Usage {
+            input_tokens: input,
+            output_tokens: 10,
+            cached_input_tokens: Some(cached),
+            price_percent: percent,
+            provider_reported: true,
+            ..Usage::default()
+        };
+        let short = priced_with(usage(100, 900, None), &pricing);
+        assert_eq!(short, priced_with(usage(100, 900, None), &price()));
+        // 101 at 6, 900 at 0.6 and 10 at 30.
+        assert_eq!(priced_with(usage(101, 900, None), &pricing), Some(1_446));
+        assert_eq!(
+            priced_with(usage(101, 900, Some(200)), &pricing),
+            Some(2_892)
+        );
+        assert_eq!(priced_with(usage(101, 900, Some(50)), &pricing), Some(723));
+        // A write kept longer is dearer, at its own price or the most any asks.
+        let writes = |lasting| Usage {
+            cache_write_tokens: Some(100),
+            lasting_cache_write_tokens: lasting,
+            ..usage(0, 0, None)
+        };
+        assert_eq!(priced_with(writes(None), &price()), Some(450));
+        assert_eq!(priced_with(writes(Some(100)), &price()), Some(900));
+        let mut declared = price();
+        declared.lasting_cache_write_micros_per_mtok = Some(6_000_000);
+        assert_eq!(priced_with(writes(Some(40)), &declared), Some(570));
+        // Admitted the same way, before the call.
+        let admitted =
+            |input| oath_core::inference::AdmittedSpend::at(input, 10, Some(&pricing)).cost_micros;
+        assert!(admitted(1_001).unwrap() > admitted(1_000).unwrap() * 3 / 2);
     }
 
     // A reported usage is charged at the configured price, each token class at

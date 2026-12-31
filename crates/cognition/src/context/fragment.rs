@@ -87,6 +87,10 @@ pub struct FragmentSource {
     /// counted with every one, so the call and its result are kept or left out
     /// together.
     pub call: Option<oath_core::context::AnsweredCall>,
+    /// On what the model wrote beside its calls in the turn compiled for, which
+    /// of the turn's model calls wrote it: carried onto its message, as
+    /// [`Self::call`] is.
+    pub beside: Option<u32>,
 }
 
 impl FragmentSource {
@@ -112,7 +116,16 @@ impl FragmentSource {
             note: None,
             stable: false,
             call: None,
+            beside: None,
         }
+    }
+
+    /// The same fragment, written beside the calls of the turn's model call
+    /// `response`.
+    #[must_use]
+    pub const fn beside(mut self, response: u32) -> Self {
+        self.beside = Some(response);
+        self
     }
 
     /// The same fragment, answering `call`: a tool's result in the turn

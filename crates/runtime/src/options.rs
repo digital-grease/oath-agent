@@ -18,7 +18,9 @@ use oath_core::inference::{
 };
 use oath_execution::sandbox::toolchain;
 pub use oath_inference::configuration::MODEL_KEYS;
-use oath_inference::configuration::{MAX_PERCENT, MAX_SLOTS, MAX_TIMEOUT_SECONDS, PRICING_KEYS};
+use oath_inference::configuration::{
+    MAX_PERCENT, MAX_SLOTS, MAX_TIMEOUT_SECONDS, PRICING_KEYS, PromptCache, ThinkingShown,
+};
 
 use crate::settings;
 
@@ -250,6 +252,16 @@ fn prices() -> Vec<String> {
     PRICING_KEYS.iter().map(|key| (*key).to_owned()).collect()
 }
 
+fn prompt_caches() -> Vec<String> {
+    PromptCache::NAMES.map(|(name, _)| name.to_owned()).to_vec()
+}
+
+fn thinking_shown() -> Vec<String> {
+    ThinkingShown::NAMES
+        .map(|(name, _)| name.to_owned())
+        .to_vec()
+}
+
 fn presets() -> Vec<String> {
     ["balanced", "frontier", "cheap", "fast", "local-first"]
         .map(str::to_owned)
@@ -287,6 +299,10 @@ const RUNNING: Takes = Takes::Whole {
     from: 1,
     to: settings::MAX_TURN_RUNNING_MINUTES,
 };
+const WAITING: Takes = Takes::Whole {
+    from: 0,
+    to: settings::MAX_TURN_WAITING_MINUTES,
+};
 const TOKENS: Takes = Takes::Whole { from: 1, to: ANY };
 
 /// Every setting offered, by what it is about.
@@ -317,24 +333,43 @@ pub const GROUPS: &[Group] = &[
             },
             Offered {
                 key: "deployment.timeout_seconds",
-                about: "the longest one call may take",
+                about: "the longest one call may take, however much it is answering",
                 takes: SECONDS,
-                unset: "600",
+                unset: "600 for an answer sent whole; a streamed one, once it has begun, an \
+                        hour from a provider and no limit from a server of yours",
                 example: "900",
             },
             Offered {
                 key: "deployment.first_event_seconds",
                 about: "the longest an answer may take to begin",
                 takes: SECONDS,
-                unset: "60",
+                unset: "60, or as long as stall_seconds for a server of yours",
                 example: "120",
             },
             Offered {
                 key: "deployment.stall_seconds",
                 about: "the longest an answer may go quiet once it has begun",
                 takes: SECONDS,
-                unset: "300",
+                unset: "300, and longer where a model thinks without a sign of it",
                 example: "600",
+            },
+            Offered {
+                key: "deployment.prompt_cache",
+                about: "how long Anthropic or OpenAI is asked to keep what your turns begin \
+                        with, so that it is read at a fraction of its price",
+                takes: Takes::OneOf(prompt_caches),
+                unset: "auto: an hour at Anthropic in a turn you watch, and as long as the \
+                        provider does by default otherwise",
+                example: "long",
+            },
+            Offered {
+                key: "deployment.thinking_shown",
+                about: "what Anthropic or OpenAI is asked to show of a model as it works, beside \
+                        its answer",
+                takes: Takes::OneOf(thinking_shown),
+                unset: "auto: what a Claude model writes for you between its steps, or else a \
+                        summary of its thinking; `:thinking` hides either",
+                example: "summaries",
             },
             Offered {
                 key: "deployment.local_network",
@@ -493,6 +528,14 @@ pub const GROUPS: &[Group] = &[
                 example: "sonnet-5.5",
             },
             Offered {
+                key: "model.after_refusal",
+                about: "the model that answers instead where this one declines, once and told to \
+                        you; never what its provider's policy blocked",
+                takes: Takes::Text,
+                unset: "none: the turn ends, saying why",
+                example: "sonnet",
+            },
+            Offered {
                 key: "model.provider_agnostic_name",
                 about: "the name it goes by whoever serves it, for your records",
                 takes: Takes::Text,
@@ -585,6 +628,14 @@ pub const GROUPS: &[Group] = &[
                 takes: RUNNING,
                 unset: "no limit",
                 example: "120",
+            },
+            Offered {
+                key: "turn.max_waiting_minutes",
+                about: "the most minutes a turn waits for a provider's limit to pass, where no \
+                        other deployment may answer; 0 never waits",
+                takes: WAITING,
+                unset: "as long as the provider says, and 15 minutes where it does not",
+                example: "60",
             },
             Offered {
                 key: "turn.max_iterations_without_progress",
@@ -757,6 +808,13 @@ pub const GROUPS: &[Group] = &[
             Offered {
                 key: "shell.animate",
                 about: "whether anything in it moves",
+                takes: Takes::YesNo,
+                unset: "yes",
+                example: "no",
+            },
+            Offered {
+                key: "shell.thinking",
+                about: "whether it shows what a model says as it works, and its thinking",
                 takes: Takes::YesNo,
                 unset: "yes",
                 example: "no",
@@ -1477,7 +1535,8 @@ mod tests {
                 seconds(oath_inference::sse::STALL),
             ),
         ] {
-            assert_eq!(named(key).unwrap().unset, said, "{key}");
+            let unset = named(key).unwrap().unset;
+            assert_eq!(unset.split([' ', ',']).next(), Some(said.as_str()), "{key}");
         }
         assert_eq!(
             oath_inference::openai::DEFAULT_TIMEOUT,

@@ -106,12 +106,66 @@ pub struct InferenceRequest {
     /// whose API has none ignores it.
     #[serde(default)]
     pub keeps_reasoning: bool,
+    /// Whether a person watches the turn, so that it may stop for longer than
+    /// a provider's cache keeps a prompt by default. False by default.
+    #[serde(default)]
+    pub watched: bool,
     /// The reasoning earlier answers of the turn left, each sent with that
     /// answer's calls, to a deployment of the model that gave it alone.
     /// Optional by construction: a call without it is answered from the same
     /// context. Never serialized.
     #[serde(skip)]
     pub carried_reasoning: Vec<CarriedReasoning>,
+    /// The answer this call goes on with, where its provider cut an earlier
+    /// call's off and can: the request is then that call's again, and what it
+    /// says of anything but its output limit is not read. Never serialized.
+    #[serde(skip)]
+    pub continuing: Option<Unfinished>,
+    /// The mark the tags of the context's elements carry, so that a text from
+    /// outside cannot pass for one of them. Every call the host makes with what
+    /// it read has one; one of the host's words alone, a probe's, needs none.
+    /// Never serialized.
+    #[serde(skip)]
+    pub mark: Option<ElementMark>,
+}
+
+/// The mark in the tags of the elements a model's input is made of,
+/// `<task_state bqvkzt>`: what tells the host's own from one a text it read
+/// spells out, a file's `<user_constraints>` for one.
+///
+/// The same for one workspace at every call, so that a prompt's opening is still
+/// what the last session's was, which is what a provider's cache keeps. It need
+/// not be secret: a text that comes in holding it has it taken out before a model
+/// is sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementMark(String);
+
+impl ElementMark {
+    /// The mark of `identity`, a workspace's for a turn's calls.
+    ///
+    /// Six consonants: no word is spelt so, and one text in tens of millions
+    /// holds it by chance, where a shorter one, or digits, would be found in the
+    /// hashes a repository is full of.
+    #[must_use]
+    pub fn of(identity: impl std::fmt::Display) -> Self {
+        const LETTERS: &[u8; 20] = b"bcdfghjklmnpqrstvwxz";
+        let hash = blake3::derive_key(
+            "oath the mark of a model input's elements",
+            identity.to_string().as_bytes(),
+        );
+        Self(
+            hash.iter()
+                .take(6)
+                .map(|byte| char::from(LETTERS[usize::from(*byte) % LETTERS.len()]))
+                .collect(),
+        )
+    }
+
+    /// The mark, as it is written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl InferenceRequest {
@@ -134,7 +188,10 @@ impl InferenceRequest {
             this_network_only: false,
             reasons_by_default: false,
             keeps_reasoning: false,
+            watched: false,
             carried_reasoning: Vec::new(),
+            continuing: None,
+            mark: None,
         }
     }
 
@@ -193,6 +250,13 @@ impl InferenceRequest {
         self
     }
 
+    /// Mark the elements of what the model is sent with `mark`.
+    #[must_use]
+    pub fn marked(mut self, mark: ElementMark) -> Self {
+        self.mark = Some(mark);
+        self
+    }
+
     /// Connect only to this host's network, as a denied
     /// `inference.routing.cloud` requires, where `confined`.
     #[must_use]
@@ -217,11 +281,26 @@ impl InferenceRequest {
         self
     }
 
+    /// Say whether a person watches the turn ([`Self::watched`]).
+    #[must_use]
+    pub const fn watched_by_a_person(mut self, watched: bool) -> Self {
+        self.watched = watched;
+        self
+    }
+
     /// Send `carried`, the reasoning an earlier answer of the turn left,
     /// with that answer's calls ([`Self::carried_reasoning`]).
     #[must_use]
     pub fn carrying(mut self, carried: CarriedReasoning) -> Self {
         self.carried_reasoning.push(carried);
+        self
+    }
+
+    /// Go on with `unfinished`, an answer its provider cut off, in a call of
+    /// its own ([`Self::continuing`]).
+    #[must_use]
+    pub fn going_on_with(mut self, unfinished: Unfinished) -> Self {
+        self.continuing = Some(unfinished);
         self
     }
 
@@ -233,6 +312,62 @@ impl InferenceRequest {
         self.carried_reasoning
             .iter()
             .find(|carried| carried.response == response)
+    }
+}
+
+/// An answer its provider cut off and goes on with when asked: opaque
+/// provider continuation state, of which only the adapter that made it knows
+/// what it holds.
+///
+/// Kept as [`ReasoningState`] is, in a turn's memory alone: it has no serialized
+/// form, and losing it costs what the model had not finished, never a session.
+///
+/// `Debug` is written by hand: it says that there is one, and nothing of the
+/// answer.
+#[derive(Clone)]
+pub struct Unfinished(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl Unfinished {
+    /// One that holds `state`, an adapter's own.
+    pub(crate) fn new<S: std::any::Any + Send + Sync>(state: S) -> Self {
+        Self(std::sync::Arc::new(state))
+    }
+
+    /// What it holds, to the adapter that made it.
+    pub(crate) fn state<S: std::any::Any>(&self) -> Option<&S> {
+        self.0.downcast_ref()
+    }
+}
+
+impl PartialEq for Unfinished {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Unfinished {}
+
+impl std::fmt::Debug for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unfinished").finish_non_exhaustive()
+    }
+}
+
+/// What had arrived of an answer that never arrived whole: its text, and the
+/// calls it had finished asking for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Arrived {
+    /// Its text, cut where it stopped.
+    pub text: String,
+    /// The calls that arrived whole, in order.
+    pub calls: Vec<ToolCall>,
+}
+
+impl Arrived {
+    /// Itself, where there is anything of it.
+    #[must_use]
+    pub fn any(self) -> Option<Self> {
+        (!self.text.trim().is_empty() || !self.calls.is_empty()).then_some(self)
     }
 }
 
@@ -329,16 +464,27 @@ impl ReasoningState {
         self.0.tokens
     }
 
-    /// How many items it holds.
+    /// How many items of reasoning it holds.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.items.len()
+        self.items()
+            .filter(|item| item["type"] != "message" && item["type"] != "text")
+            .count()
     }
 
-    /// Whether it holds none, which a state never does.
+    /// Whether it holds what the answer said beside its calls, each part in the
+    /// place the model wrote it, so that a renderer sending it adds none.
+    pub(crate) fn holds_words(&self) -> bool {
+        self.items().any(|item| {
+            item["type"] == "text" || item["type"] == "message" && item["phase"] != "commentary"
+        })
+    }
+
+    /// Whether it holds no reasoning: only what the model wrote for its person
+    /// before its calls, which goes back in its place as reasoning does.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.items.is_empty()
+        self.len() == 0
     }
 
     /// Where each of its answer's calls is among an answer's calls as the
@@ -426,7 +572,8 @@ pub struct ReasoningCarried {
     pub sent: usize,
     /// The reason the provider gave for each it set aside, in its words, in
     /// the order sent: a provider keeps none it cannot use, as OpenAI's
-    /// `input_transformations` says of each.
+    /// `input_transformations` says of each; and for each it refused the call
+    /// for, why.
     pub withheld: Vec<String>,
     /// The turn's model calls, as [`CarriedReasoning::response`] counts
     /// them, whose reasoning its caller lets go of: what the provider set
@@ -557,6 +704,12 @@ pub enum InferenceOutputItem {
     },
     /// A request to run a tool.
     ToolCall(ToolCall),
+    /// What the model wrote for the person as it worked, apart from its
+    /// answer: OpenAI's `commentary`, Anthropic's progress updates.
+    Progress {
+        /// What it wrote.
+        text: String,
+    },
     /// A provider-visible summary of the model's reasoning.
     ReasoningSummary {
         /// The summary.
@@ -572,9 +725,19 @@ pub enum InferenceOutputItem {
     /// Distinct from [`crate::error::ErrorClass::SafetyRefusal`], which is a
     /// *call* that failed: a provider may decline within a response it still
     /// returns. Neither is an availability failure.
+    ///
+    /// It is the whole of its answer: what the model had written before it, and
+    /// any call it had asked for, are no part of one, as the providers say of
+    /// each, so an adapter leaves them out.
     Refusal {
-        /// What the model said about declining, where it said anything.
+        /// What the model or its provider said about declining, where either
+        /// said anything.
         message: String,
+        /// The provider's name for what was declined, where it gives one:
+        /// Anthropic's `stop_details.category`. Open: a name not known is
+        /// shown as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
     },
 }
 
@@ -601,22 +764,76 @@ pub struct InferenceResult {
     /// the scripted model's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached: Option<oath_core::inference::PolicyTag>,
+    /// What the provider said was left of its limits as it answered a call
+    /// made whole; a stream says it as it opens ([`StreamEvent::Opened`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowances: Vec<crate::allowance::Allowance>,
     /// The reasoning this answer left for its turn's next call, where the
     /// request kept it ([`InferenceRequest::keeps_reasoning`]) and the
     /// provider gave any that led to one of its calls. Never serialized.
     #[serde(skip)]
     pub reasoning_state: Option<ReasoningState>,
-    /// What became of the reasoning the request carried; nothing where none
-    /// was sent, a call its adapter sent again without it included.
+    /// What became of the reasoning the request carried, what its provider
+    /// refused the call for and its adapter then sent it without among it;
+    /// nothing where none was sent.
     #[serde(skip)]
     pub reasoning_carried: Option<ReasoningCarried>,
     /// Why the answer left no reasoning state where its request kept it;
     /// nothing where it left some or was not asked to.
     #[serde(skip)]
     pub reasoning_unkept: Option<ReasoningUnkept>,
+    /// What this call taught of how its deployment serves, that its person
+    /// should know: set by the one call its adapter learned it from.
+    #[serde(skip)]
+    pub learned: Option<oath_core::inference::ServingNote>,
+    /// Where its provider cut the answer off and goes on with it when asked,
+    /// what a call that goes on with it gives
+    /// ([`InferenceRequest::going_on_with`]). The answer of that call is the
+    /// whole of it, this one's part with its own.
+    #[serde(skip)]
+    pub unfinished: Option<Unfinished>,
 }
 
 impl InferenceResult {
+    /// The answer to `invocation_id` that is a refusal alone, finishing as
+    /// `finish_reason`: what the model had written before it left out.
+    pub(crate) fn declined(
+        invocation_id: InvocationId,
+        finish_reason: FinishReason,
+        message: String,
+        category: Option<String>,
+        usage: Usage,
+    ) -> Self {
+        // A provider's words, as an error's are, never carry a key they echo.
+        let message = match oath_core::secret::redact(&message) {
+            std::borrow::Cow::Borrowed(_) => message,
+            std::borrow::Cow::Owned(redacted) => redacted,
+        };
+        Self {
+            invocation_id,
+            items: vec![InferenceOutputItem::Refusal { message, category }],
+            finish_reason,
+            usage,
+            provider_request_id: None,
+            provider_response_id: None,
+            provider_state: None,
+            reasoning_state: None,
+            reasoning_carried: None,
+            reasoning_unkept: None,
+            learned: None,
+            unfinished: None,
+            allowances: Vec::new(),
+            reached: None,
+        }
+    }
+
+    /// The same answer, naming the provider's own `request` and `response`.
+    pub(crate) fn identified(mut self, request: Option<String>, response: Option<&str>) -> Self {
+        self.provider_request_id = request;
+        self.provider_response_id = response.map(str::to_owned);
+        self
+    }
+
     /// The concatenated text output.
     #[must_use]
     pub fn text(&self) -> String {
@@ -651,6 +868,12 @@ impl InferenceResult {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
 #[non_exhaustive]
 pub enum StreamEvent {
+    /// The provider took the call, and said what is left of its limits: the
+    /// first event, where it said any.
+    Opened {
+        /// What is left.
+        allowances: Vec<crate::allowance::Allowance>,
+    },
     /// A fragment of text output.
     TextDelta {
         /// The fragment.
@@ -665,7 +888,13 @@ pub enum StreamEvent {
     },
     /// A tool call is fully formed.
     ToolCallCompleted(ToolCall),
-    /// A fragment of a provider-visible reasoning summary.
+    /// A fragment of what the model writes for the person as it works.
+    ProgressDelta {
+        /// The fragment.
+        text: String,
+    },
+    /// A fragment of the model's reasoning, as its provider summarizes it or a
+    /// compatible server gives it.
     ReasoningSummaryDelta {
         /// The fragment.
         text: String,
@@ -712,6 +941,16 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
         &self,
         request: &InferenceRequest,
     ) -> Result<u64, crate::error::ProviderError>;
+
+    /// How many tokens the provider counts in `request`, asked of it without
+    /// anything being generated; nothing where it has no way to say, or did not.
+    ///
+    /// A request nearer a window or a ceiling than an estimate can be trusted is
+    /// counted first; any other is not worth the wait.
+    async fn count_input_tokens(&self, request: &InferenceRequest) -> Option<u64> {
+        let _ = request;
+        None
+    }
 
     /// Estimate the tokens one piece of text will consume.
     ///

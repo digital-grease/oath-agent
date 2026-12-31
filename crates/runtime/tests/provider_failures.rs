@@ -176,6 +176,8 @@ impl Lab {
             .with_retry_timing(oath_runtime::live::RetryTiming {
                 backoff: [Duration::ZERO; 2],
                 longest_wait: Duration::from_secs(30),
+                // A test waits for no limit to pass.
+                patience: Some(std::time::Duration::ZERO),
             })
     }
 
@@ -376,9 +378,9 @@ async fn each_provider_failure_names_its_deployment_host_class_and_next_step() {
         ),
         (
             stub(402, error("payment required")).await.0,
-            RetryReason::Authorization,
+            RetryReason::Billing,
             "payment required",
-            "the account cannot use this model or has no credit",
+            "the account is out of credit or at a limit on its spending",
         ),
         (
             stub(404, error("model 'box' not found")).await.0,
@@ -532,11 +534,11 @@ async fn a_missing_model_falls_back_and_its_deployment_is_tried_again_after_its_
 }
 
 // ("mark that one unhealthy"): an account the provider says cannot pay, a
-// `402`, falls back at once, and its deployment is marked: the next turn's
-// route excludes it as `CREDENTIAL_FAILED` and it is never sent to again, as a
-// rejected key's is.
+// `402`, falls back at once, and its deployment is held out: the next turn's
+// route excludes it, saying why, and once the hold has passed it is tried once,
+// since a person adds credit without telling the host.
 #[tokio::test]
-async fn a_refused_payment_falls_back_and_its_deployment_is_not_routed_to_again() {
+async fn a_refused_payment_falls_back_and_its_deployment_is_tried_again_after_its_hold() {
     let lab = Lab::new();
     let (unpaid, asked) = stub(402, json!({ "error": { "message": "payment required" } })).await;
     let (serving, _) = stub(200, answer("ready")).await;
@@ -553,7 +555,7 @@ async fn a_refused_payment_falls_back_and_its_deployment_is_not_routed_to_again(
         );
         assert_eq!(outcome.assistant_message.as_deref(), Some("ready"));
     }
-    assert_eq!(*asked.lock().unwrap(), 1, "sent to once, never again");
+    assert_eq!(*asked.lock().unwrap(), 1, "held out within its hold");
     let unpaid_id =
         oath_store::repository::catalog::find_deployment(&lab.db.reader().unwrap(), "a-unpaid")
             .unwrap()
@@ -576,10 +578,14 @@ async fn a_refused_payment_falls_back_and_its_deployment_is_not_routed_to_again(
     assert!(
         last.exclusions
             .iter()
-            .any(|e| e.deployment_id == unpaid_id && e.reason.starts_with("CREDENTIAL_FAILED")),
+            .any(|e| e.deployment_id == unpaid_id && e.reason.contains("out of credit")),
         "{:?}",
         last.exclusions
     );
+    lab.clock
+        .advance(oath_inference::health::BILLING_HOLD + Duration::from_secs(1));
+    turn(&rt).await;
+    assert_eq!(*asked.lock().unwrap(), 2, "one trial once it had passed");
 }
 
 // Finding: a provider's words echoing the key it was sent, one of no shape a

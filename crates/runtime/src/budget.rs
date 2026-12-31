@@ -398,6 +398,19 @@ impl TurnBudget {
         Ok(())
     }
 
+    /// How much of its running time a root turn has left at `now`; nothing for
+    /// one with no such limit, and for a child, whose timer holds its own.
+    #[must_use]
+    pub fn running_left(&self, now: oath_core::time::Timestamp) -> Option<std::time::Duration> {
+        let (Some(limit), Some(running)) = (self.limits.resources.max_wall_time_ms, self.running)
+        else {
+            return None;
+        };
+        let ran = std::time::Duration::from_millis(running.before_ms)
+            + now.saturating_duration_since(running.since);
+        Some(std::time::Duration::from_millis(limit).saturating_sub(ran))
+    }
+
     /// Account for what this turn's children hold of it, replacing what was
     /// accounted before.
     pub const fn set_delegated(&mut self, delegated: TurnSpend) {
@@ -875,7 +888,9 @@ mod tests {
             output_micros_per_mtok: output,
             cached_input_micros_per_mtok: None,
             cache_write_micros_per_mtok: None,
+            lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            long: None,
         }
     }
 
@@ -924,6 +939,7 @@ mod tests {
         let writes = oath_core::inference::Pricing {
             cached_input_micros_per_mtok: Some(100_000),
             cache_write_micros_per_mtok: Some(1_250_000),
+            lasting_cache_write_micros_per_mtok: None,
             ..fresh.clone()
         };
         // A million in at a cache write's $1.25 leaves $1.75: 875,000 out.

@@ -192,7 +192,13 @@ pub fn usage_lines(usage: &oath_protocol::dto::UsageSummary) -> Vec<String> {
     vec![
         format!("calls      {}", usage.invocations),
         format!("input      {} tokens{cache}", usage.sent_tokens()),
-        format!("output     {} tokens", usage.output_tokens),
+        match usage.thinking_tokens {
+            0 => format!("output     {} tokens", usage.output_tokens),
+            thought => format!(
+                "output     {} tokens, {thought} of them thinking",
+                usage.output_tokens
+            ),
+        },
         format!("reasoning  {} tokens", usage.reasoning_tokens),
         match usage.cost_micros {
             Some(micros) => format!("cost       {micros} micro-units"),

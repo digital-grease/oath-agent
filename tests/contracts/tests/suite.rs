@@ -563,12 +563,12 @@ async fn reasoning_set_aside_or_refused_fails_its_check_alone_and_says_why() {
             "left no reasoning to carry: its server refused reasoning state",
         ),
         // There: the Messages API drops a block whose prefix changed, saying
-        // so; a server without the beta refuses the call carrying thinking,
-        // which is answered again without it.
+        // so; a server that knows neither the beta nor a thinking block
+        // refuses the call for each, and answers it without either.
         (
             Wire::Messages,
             "set aside 1 of 1 reasoning items: prefix_binding_mismatch",
-            "answered from the result without its reasoning, refused or not sent",
+            "set aside 1 of 1 reasoning items: messages.1.content.0: Input tag 'thinking'",
         ),
     ] {
         for (behaviour, said) in [
@@ -1117,7 +1117,7 @@ fn fixtures() -> Vec<Fixture> {
                 "message": "payment required: the account has no credit"
             }}),
             wires: ALL,
-            class: ErrorClass::Authorization,
+            class: ErrorClass::Billing,
             says: "no credit",
         },
         Fixture {
@@ -1179,8 +1179,8 @@ fn fixtures() -> Vec<Fixture> {
 
 // Every fixture of the error table is classed as the table says by each adapter
 // that reads its wire, out of memory before any overflow, an output cap as the
-// request's parameter, a `429` as a rate whatever it says, and a `402` and a
-// `404` as the deployment's.
+// request's parameter, a `429` as a rate whatever it says, a `402` as an account
+// that cannot pay, and a `404` as the deployment's.
 #[tokio::test]
 async fn every_error_fixture_is_classed_as_the_table_says_on_its_wires() {
     let ask = || {
@@ -1256,7 +1256,10 @@ async fn a_context_is_handed_whole_from_one_wire_to_another() {
         }
         let system = match wire {
             Wire::Messages => sent["system"].to_string(),
-            Wire::Responses | Wire::ResponsesPlan => sent["instructions"].to_string(),
+            Wire::Responses | Wire::ResponsesPlan => {
+                assert_eq!(sent["input"][0]["role"], "developer", "{wire:?}");
+                sent["input"][0].to_string()
+            }
             Wire::ChatCompletions => sent["messages"]
                 .as_array()
                 .unwrap()
@@ -1316,7 +1319,9 @@ async fn the_persons_constraints_reach_the_user_input_on_every_adapter_and_never
         let (system, user) = match wire {
             Wire::Messages => (sent["system"].to_string(), sent["messages"].to_string()),
             Wire::Responses | Wire::ResponsesPlan => {
-                (sent["instructions"].to_string(), sent["input"].to_string())
+                let input = sent["input"].as_array().unwrap();
+                assert_eq!(input[0]["role"], "developer", "{wire:?}");
+                (input[0].to_string(), json!(input[1..]).to_string())
             }
             Wire::ChatCompletions => {
                 let messages = sent["messages"].as_array().unwrap();
@@ -1630,6 +1635,7 @@ fn with_image(media_type: &str, bytes: Option<&[u8]>) -> InferenceRequest {
             modality: oath_core::inference::Modality::Image,
             mime_type: media_type.to_owned(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            pixels: None,
         });
     let mut request = request(vec![
         observation,
@@ -1896,13 +1902,34 @@ async fn an_image_is_measured_as_an_image_and_never_by_its_bytes() {
             .estimate_input_tokens(&with_image("image/png", Some(&large)))
             .unwrap();
         assert_eq!(small, big, "{wire:?}");
+        let mut attachment = with_image("image/png", Some(probe::CHECK_IMAGE))
+            .context
+            .messages
+            .into_iter()
+            .find_map(|message| message.attachments.into_iter().next())
+            .unwrap();
+        let unsized_one = adapted.estimate_attachment_tokens(&attachment);
         assert!(
-            small >= oath_core::image::ESTIMATED_IMAGE_TOKENS,
+            (unsized_one..unsized_one + 1_000).contains(&small),
             "{wire:?}: {small}"
         );
-        assert!(
-            small < oath_core::image::ESTIMATED_IMAGE_TOKENS + 1_000,
-            "{wire:?}: {small}"
-        );
+        // By its provider's own count, of what is sent: a square of a megapixel,
+        // and one past what each reads or takes.
+        let mut costs = |side| {
+            attachment.pixels = Some(oath_core::image::Pixels {
+                width: side,
+                height: side,
+            });
+            adapted.estimate_attachment_tokens(&attachment)
+        };
+        let (plain, largest) = (costs(1_000), costs(8_000));
+        let unknown = oath_core::image::ESTIMATED_IMAGE_TOKENS;
+        let (one, most) = match wire {
+            Wire::Messages => (36 * 36, 4_784..=4_784),
+            Wire::Responses | Wire::ResponsesPlan => (1_229, 35_000..=36_000),
+            Wire::ChatCompletions => (unknown, unknown..=unknown),
+        };
+        assert_eq!(plain, one, "{wire:?}");
+        assert!(most.contains(&largest), "{wire:?}: {largest}");
     }
 }

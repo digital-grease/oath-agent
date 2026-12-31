@@ -1832,7 +1832,7 @@ fn setup_shows_every_setting_and_writes_those_changed_with_the_rest() {
         // This deployment, its fourth setting: a timeout, first past its bound.
         "1",
         "4",
-        "9000",
+        "90000",
         "900",
         "",
         // Turns: how hard a model thinks.
@@ -1867,8 +1867,8 @@ fn setup_shows_every_setting_and_writes_those_changed_with_the_rest() {
         &text,
         &[
             "deployment.timeout_seconds: 600",
-            "takes: a whole number from 1 to 3,600; for example, 900",
-            "a whole number from 1 to 3,600 is needed",
+            "takes: a whole number from 1 to 86,400; for example, 900",
+            "a whole number from 1 to 86,400 is needed",
             "deployment.timeout_seconds is now: 900",
             "This deployment: its price, timeouts and what it is used for  (1 changed)",
             "turn.reasoning: medium",

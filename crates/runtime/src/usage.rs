@@ -68,6 +68,7 @@ pub fn summed(
         input_tokens: 0,
         output_tokens: 0,
         reasoning_tokens: None,
+        thinking_tokens: None,
         cached_input_tokens: None,
         cache_write_tokens: None,
         cost_micros: None,
@@ -90,6 +91,7 @@ pub fn summed(
         usage.input_tokens = usage.input_tokens.saturating_add(one.input_tokens);
         usage.output_tokens = usage.output_tokens.saturating_add(one.output_tokens);
         add(&mut usage.reasoning_tokens, one.reasoning_tokens);
+        add(&mut usage.thinking_tokens, one.thinking_tokens);
         add(&mut usage.cached_input_tokens, one.cached_input_tokens);
         add(&mut usage.cache_write_tokens, one.cache_write_tokens);
         cost = cost.saturating_add(one.cost_micros.unwrap_or(0));
@@ -118,8 +120,11 @@ mod tests {
             input_tokens: input,
             output_tokens: output,
             reasoning_tokens: None,
+            thinking_tokens: None,
             cached_input_tokens: None,
             cache_write_tokens: None,
+            lasting_cache_write_tokens: None,
+            price_percent: None,
             cost_micros: cost,
             cost_source: source,
             provider_reported: true,

@@ -151,9 +151,9 @@ pub(crate) fn server() -> ServerInfo {
 }
 
 // The filters decide what is offered, a person's `read` list decides the
-// classification whatever the annotations say, and local names are sanitized; a
-// name too long, two sharing a local name, and a schema too large are each
-// refused, the rest offered.
+// classification whatever the annotations say, and local names are sanitized, one
+// too long cut and still offered; two sharing a local name, and a schema too
+// large, are each refused, the rest offered.
 #[test]
 fn a_catalog_offers_what_its_configuration_passes_and_refuses_the_rest() {
     let lab = lab();
@@ -163,12 +163,13 @@ fn a_catalog_offers_what_its_configuration_passes_and_refuses_the_rest() {
         .unwrap();
     let mut huge = listed("huge");
     huge.input_schema = json!({"type": "object", "description": "x".repeat(17 * 1024)});
+    let long = "t".repeat(80);
     let tools = [
         listed("get_issue"),
         listed("create-issue"),
         listed("create_issue"),
         listed("delete_repo"),
-        listed(&"t".repeat(80)),
+        listed(&long),
         huge,
     ];
     let built = catalog::build(&integration, &tools, 1);
@@ -185,19 +186,26 @@ fn a_catalog_offers_what_its_configuration_passes_and_refuses_the_rest() {
         .collect();
     assert_eq!(
         offered,
-        [(
-            "get_issue",
-            "mcp.git_hub.get_issue",
-            ToolClassification::Read
-        )]
+        [
+            (
+                "get_issue",
+                "mcp.git_hub.get_issue",
+                ToolClassification::Read
+            ),
+            (
+                long.as_str(),
+                oath_core::extension::mcp_tool_name("git-hub", &long).as_str(),
+                ToolClassification::Write
+            )
+        ]
     );
+    assert!(built.tools[1].local_name.starts_with("mcp.git_hub.tttt"));
     let refused: Vec<(&str, &ToolRefusal)> =
         built.refused.iter().map(|(n, r)| (n.as_str(), r)).collect();
-    assert_eq!(refused.len(), 4, "{refused:?}");
+    assert_eq!(refused.len(), 3, "{refused:?}");
     assert!(refused.contains(&("create-issue", &ToolRefusal::NameShared)));
     assert!(refused.contains(&("create_issue", &ToolRefusal::NameShared)));
     assert!(refused.contains(&("huge", &ToolRefusal::SchemaTooLarge)));
-    assert!(refused.iter().any(|(_, r)| **r == ToolRefusal::NameTooLong));
     assert_eq!(built.listed, 6);
 }
 

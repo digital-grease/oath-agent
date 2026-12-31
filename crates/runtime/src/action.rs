@@ -136,6 +136,18 @@ pub fn interpret_call(call: &ToolCall) -> HarnessAction {
     }
 }
 
+/// A model's declining, or its provider's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Declined {
+    /// What was said of it, in the model's words or its provider's.
+    pub message: String,
+    /// The provider's name for what was declined, where it gave one.
+    pub category: Option<String>,
+    /// Whether the provider's policy or filter stopped it, rather than the
+    /// model declining: never sent again, to any model.
+    pub blocked: bool,
+}
+
 /// Everything the loop takes from one model result.
 ///
 /// Not everything the loop acts on arrives through the tool-name table: a
@@ -150,14 +162,18 @@ pub struct InterpretedOutput {
     pub assistant_text: String,
     /// Schema-constrained output, when the model produced any.
     pub structured_output: Option<serde_json::Value>,
-    /// The model's own account of declining, when it declined.
-    pub refusal: Option<String>,
+    /// That it declined, and what was said of it: the whole of the answer,
+    /// since nothing else a refused answer holds is one.
+    pub refusal: Option<Declined>,
     /// Provider-visible reasoning summaries.
     ///
     /// Private chain-of-thought is not part of the durable contract. A summary
     /// the provider chose to expose is ordinary output, and the runtime never
     /// requires one.
     pub reasoning_summaries: Vec<String>,
+    /// What the model wrote for the person as it worked, in order: shown and
+    /// recorded, and no part of its answer.
+    pub progress: Vec<String>,
 }
 
 impl InterpretedOutput {
@@ -173,8 +189,9 @@ impl InterpretedOutput {
         !self.assistant_text.trim().is_empty()
     }
 
-    /// Whether the model gave nothing at all: no text, whitespace alone
-    /// being none, no refusal, no call and no structured value.
+    /// Whether the model gave nothing to take: no text, whitespace alone
+    /// being none, no refusal, no call and no structured value. What it wrote
+    /// of its progress is none of them.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.has_answer()
@@ -237,20 +254,6 @@ pub enum NormalizationError {
         /// How many arrived.
         count: usize,
     },
-    /// A refusal beside work the refusal contradicts.
-    ///
-    /// A refusal to sit beside `AssistantText` and a `ReasoningSummary`, which
-    /// explain a declining rather than contradict it. It does not allow one
-    /// beside a `ToolCall` or a `StructuredOutput`: the model has both declined
-    /// and produced the thing it declined to produce, and acting on either half
-    /// is a guess about which it meant. Dispatching the tool call would be the
-    /// worse guess, because a refusal is the one signal that should stop an
-    /// effect.
-    #[error("the result carried a refusal beside {beside}; the two are never permitted together")]
-    RefusalBesideWork {
-        /// What the refusal arrived with.
-        beside: &'static str,
-    },
 }
 
 /// Interpret a whole model result.
@@ -272,25 +275,24 @@ pub fn interpret(result: &InferenceResult) -> Result<InterpretedOutput, Normaliz
         .iter()
         .filter(|item| matches!(item, InferenceOutputItem::Refusal { .. }))
         .count();
-    let tool_calls = result
-        .items
-        .iter()
-        .filter(|item| matches!(item, InferenceOutputItem::ToolCall(_)))
-        .count();
     if refusals > 1 {
         return Err(NormalizationError::MultipleRefusals { count: refusals });
     }
-    // Checked before the structured-output cardinality, so a refusal arriving
-    // beside two structured outputs is reported as the contradiction it is
-    // rather than as a counting problem.
-    if refusals > 0 && tool_calls > 0 {
-        return Err(NormalizationError::RefusalBesideWork {
-            beside: "a tool call",
-        });
-    }
-    if refusals > 0 && structured > 0 {
-        return Err(NormalizationError::RefusalBesideWork {
-            beside: "a structured output",
+    // A refusal is the whole of its answer. What came with it, text, a value or
+    // a call, was written before the model stopped, and the providers say of
+    // each that it is not to be used: a refusal may come after a complete call,
+    // and is the one signal that should stop an effect.
+    if let Some((message, category)) = result.items.iter().find_map(|item| match item {
+        InferenceOutputItem::Refusal { message, category } => Some((message, category)),
+        _ => None,
+    }) {
+        return Ok(InterpretedOutput {
+            refusal: Some(Declined {
+                message: message.clone(),
+                category: category.clone(),
+                blocked: result.finish_reason == oath_core::inference::FinishReason::ContentFilter,
+            }),
+            ..InterpretedOutput::default()
         });
     }
     if structured > 1 {
@@ -305,13 +307,11 @@ pub fn interpret(result: &InferenceResult) -> Result<InterpretedOutput, Normaliz
             InferenceOutputItem::ReasoningSummary { text } => {
                 output.reasoning_summaries.push(text.clone());
             }
+            InferenceOutputItem::Progress { text } => output.progress.push(text.clone()),
             // At most one, checked above, so `Option` is the shape rather than a
             // narrowing: this assignment cannot overwrite an earlier value.
             InferenceOutputItem::StructuredOutput { value } => {
                 output.structured_output = Some(value.clone());
-            }
-            InferenceOutputItem::Refusal { message } => {
-                output.refusal = Some(message.clone());
             }
             // `InferenceOutputItem` is `#[non_exhaustive]`. A variant this build
             // does not know is not silently dropped as text: it is ignored here
@@ -347,6 +347,9 @@ mod tests {
             reasoning_state: None,
             reasoning_carried: None,
             reasoning_unkept: None,
+            learned: None,
+            unfinished: None,
+            allowances: Vec::new(),
             reached: None,
         }
     }
@@ -506,10 +509,45 @@ mod tests {
         // either. Folding it into assistant text would lose both facts.
         let interpreted = interpret(&result(vec![InferenceOutputItem::Refusal {
             message: "I will not do that".into(),
+            category: Some("cyber".into()),
         }]))
         .expect("a well-formed result");
-        assert_eq!(interpreted.refusal.as_deref(), Some("I will not do that"));
+        assert_eq!(
+            interpreted.refusal,
+            Some(Declined {
+                message: "I will not do that".into(),
+                category: Some("cyber".into()),
+                blocked: false,
+            })
+        );
         assert!(!interpreted.has_answer());
+    }
+
+    // What a refused answer holds beside its refusal, text, a value or a
+    // complete call, is no part of an answer: none is shown as one and no call
+    // is run. A provider's filter stopping it is told from a model declining.
+    #[test]
+    fn a_refusal_is_the_whole_of_its_answer() {
+        let mut refused = result(vec![
+            InferenceOutputItem::AssistantText {
+                text: "First, open the".into(),
+            },
+            InferenceOutputItem::ToolCall(call("exec")),
+            InferenceOutputItem::StructuredOutput {
+                value: serde_json::json!({ "a": 1 }),
+            },
+            InferenceOutputItem::Refusal {
+                message: "no".into(),
+                category: None,
+            },
+        ]);
+        let read = interpret(&refused).expect("a well-formed result");
+        assert!(!read.has_actions() && !read.has_answer());
+        assert_eq!(read.structured_output, None);
+        assert!(read.refusal.is_some_and(|declined| !declined.blocked));
+        refused.finish_reason = FinishReason::ContentFilter;
+        let read = interpret(&refused).expect("a well-formed result");
+        assert!(read.refusal.is_some_and(|declined| declined.blocked));
     }
 
     #[test]
@@ -581,6 +619,7 @@ mod tests {
             InferenceOutputItem::ToolCall(call("inspect.file")),
             InferenceOutputItem::Refusal {
                 message: String::new(),
+                category: None,
             },
             InferenceOutputItem::StructuredOutput {
                 value: serde_json::json!({}),

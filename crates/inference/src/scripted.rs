@@ -87,6 +87,10 @@ pub struct ScriptedResponse {
     pub provider_request_id: Option<String>,
     /// A provider response identifier to report, likewise.
     pub provider_response_id: Option<String>,
+    /// Whether its provider goes on with it when asked, cut off as it is: the
+    /// call that goes on with it is answered by the script's next turn, whose
+    /// items follow this one's.
+    pub goes_on: bool,
 }
 
 impl ScriptedResponse {
@@ -101,6 +105,7 @@ impl ScriptedResponse {
             reasoning_state: None,
             provider_request_id: None,
             provider_response_id: None,
+            goes_on: false,
         }
     }
 
@@ -123,6 +128,7 @@ impl ScriptedResponse {
             reasoning_state: None,
             provider_request_id: None,
             provider_response_id: None,
+            goes_on: false,
         }
     }
 
@@ -137,6 +143,7 @@ impl ScriptedResponse {
             reasoning_state: None,
             provider_request_id: None,
             provider_response_id: None,
+            goes_on: false,
         }
     }
 
@@ -189,6 +196,15 @@ impl ScriptedResponse {
         self
     }
 
+    /// Cut off at the output limit, by a provider that goes on with it when
+    /// asked.
+    #[must_use]
+    pub const fn that_goes_on(mut self) -> Self {
+        self.finish_reason = FinishReason::Length;
+        self.goes_on = true;
+        self
+    }
+
     /// Turn this into a scripted turn.
     #[must_use]
     pub fn into_turn(self) -> ScriptedTurn {
@@ -225,6 +241,10 @@ pub struct RecordedInvocation {
     pub had_provider_state: bool,
     /// Whether the caller keeps the reasoning an answer leaves.
     pub kept_reasoning: bool,
+    /// Whether it goes on with an answer cut off.
+    pub went_on: bool,
+    /// The most it might write.
+    pub max_output_tokens: Option<u64>,
     /// Which of the turn's earlier answers' reasoning it carried, by their
     /// [`crate::contract::CarriedReasoning::response`], in order.
     pub carried_reasoning: Vec<u32>,
@@ -347,6 +367,8 @@ impl ScriptedModel {
                 tool_names: request.tools.iter().map(|t| t.name.clone()).collect(),
                 had_provider_state: request.provider_state.is_some(),
                 kept_reasoning: request.keeps_reasoning,
+                went_on: request.continuing.is_some(),
+                max_output_tokens: request.max_output_tokens,
                 carried_reasoning: request
                     .carried_reasoning
                     .iter()
@@ -463,8 +485,9 @@ impl ScriptedModel {
                 .iter()
                 .map(|item| match item {
                     InferenceOutputItem::AssistantText { text }
+                    | InferenceOutputItem::Progress { text }
                     | InferenceOutputItem::ReasoningSummary { text }
-                    | InferenceOutputItem::Refusal { message: text } => text.len(),
+                    | InferenceOutputItem::Refusal { message: text, .. } => text.len(),
                     InferenceOutputItem::ToolCall(call) => call.arguments.len(),
                     InferenceOutputItem::StructuredOutput { value } => value.to_string().len(),
                 })
@@ -481,9 +504,29 @@ impl ScriptedModel {
             .then_some(crate::contract::ReasoningUnkept::Absent {
                 counted: usage.reasoning_tokens,
             });
+        // What it goes on with, and then its own: text cut inside a block is
+        // that block's again.
+        let mut items: Vec<InferenceOutputItem> = request
+            .continuing
+            .as_ref()
+            .and_then(|unfinished| unfinished.state::<Vec<InferenceOutputItem>>())
+            .cloned()
+            .unwrap_or_default();
+        for item in scripted.items {
+            match (items.last_mut(), item) {
+                (
+                    Some(InferenceOutputItem::AssistantText { text: before }),
+                    InferenceOutputItem::AssistantText { text },
+                ) => before.push_str(&text),
+                (_, item) => items.push(item),
+            }
+        }
+        let unfinished = scripted
+            .goes_on
+            .then(|| crate::contract::Unfinished::new(items.clone()));
         Ok(InferenceResult {
             invocation_id: request.invocation_id,
-            items: scripted.items,
+            items,
             finish_reason: scripted.finish_reason,
             usage,
             provider_request_id: scripted.provider_request_id,
@@ -506,6 +549,9 @@ impl ScriptedModel {
                     let_go: Vec::new(),
                 }),
             reasoning_unkept,
+            learned: None,
+            unfinished,
+            allowances: Vec::new(),
             // The scripted model connects nowhere.
             reached: None,
         })
@@ -576,16 +622,17 @@ impl ProviderAdapter for ScriptedModel {
 
         // Streaming and non-streaming must agree on the same script, so a test
         // can switch between them freely.
-        let (response, trailing_error) = match self.next_turn()? {
+        let (scripted, trailing_error) = match self.next_turn()? {
             ScriptedTurn::Fail(error) => return Err(error),
-            ScriptedTurn::Respond(scripted) => (self.finish(&request, *scripted)?, None),
-            ScriptedTurn::PartialThenFail { partial, error } => {
-                (self.finish(&request, *partial)?, Some(error))
-            }
+            ScriptedTurn::Respond(scripted) => (scripted, None),
+            ScriptedTurn::PartialThenFail { partial, error } => (partial, Some(error)),
         };
+        // What this call writes, and not what it goes on with.
+        let written = scripted.items.clone();
+        let response = self.finish(&request, *scripted)?;
 
         let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
-        for item in &response.items {
+        for item in &written {
             match item {
                 InferenceOutputItem::AssistantText { text } => {
                     // Split on a fixed boundary so the delta sequence is stable
@@ -593,6 +640,9 @@ impl ProviderAdapter for ScriptedModel {
                     for chunk in chunk_text(text, 8) {
                         events.push(Ok(StreamEvent::TextDelta { text: chunk }));
                     }
+                }
+                InferenceOutputItem::Progress { text } => {
+                    events.push(Ok(StreamEvent::ProgressDelta { text: text.clone() }));
                 }
                 InferenceOutputItem::ReasoningSummary { text } => {
                     events.push(Ok(StreamEvent::ReasoningSummaryDelta {
@@ -616,7 +666,13 @@ impl ProviderAdapter for ScriptedModel {
         match trailing_error {
             // A stream that ends in an error rather than a completion is the
             // case provider abstraction turns on: partial output is not final.
-            Some(error) => events.push(Err(error)),
+            Some(error) => {
+                let arrived = crate::contract::Arrived {
+                    text: response.text(),
+                    calls: response.tool_calls().into_iter().cloned().collect(),
+                };
+                events.push(Err(error.with_arrived(arrived.any())));
+            }
             None => {
                 events.push(Ok(StreamEvent::UsageUpdate(response.usage)));
                 events.push(Ok(StreamEvent::Completed(Box::new(response))));

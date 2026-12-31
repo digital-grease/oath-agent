@@ -167,6 +167,48 @@ fn ended(outcome: &str, usage: Option<serde_json::Value>) -> serde_json::Value {
     body
 }
 
+// A turn that waits for a provider's limit says what for and how much longer,
+// counting down, and is running again once it has passed; and the transcript
+// says it as it begins, and what a deployment does without.
+#[test]
+fn a_wait_for_a_providers_limit_counts_down_in_the_status_bar() {
+    let mut state = client((100, 24), false);
+    said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
+    let began = oath_core::time::Timestamp::UNIX_EPOCH;
+    let mut waiting = frame_at(
+        PublicEvent::InferenceWaiting,
+        serde_json::json!({
+            "deployment": "opus", "error_class": "RATE_LIMIT",
+            "until": began.saturating_add(std::time::Duration::from_secs(40)),
+        }),
+        None,
+    );
+    waiting.recorded_at = Some(began);
+    state.update(Input::Shown(Shown::Frame(Box::new(waiting))));
+    assert_eq!(
+        status_line(&state),
+        " …4f2a1c9b · waiting 40s for the rate limit of opus"
+    );
+    ticks(&mut state, 40);
+    assert_eq!(
+        status_line(&state),
+        " …4f2a1c9b · waiting 30s for the rate limit of opus"
+    );
+    ticks(&mut state, 120);
+    assert_eq!(status_line(&state), " …4f2a1c9b · running 40s on box");
+    said(
+        &mut state,
+        PublicEvent::InferenceNoted,
+        serde_json::json!({ "deployment": "opus", "note": "REASONING_NOT_CARRIED" }),
+    );
+    let shown = screen(&state).join("\n");
+    assert!(
+        shown.contains("waiting 40s for the rate limit of opus"),
+        "{shown}"
+    );
+    assert!(shown.contains("oath model probe opus"), "{shown}");
+}
+
 // The status bar says the turn's state in each of its states, as screens at 100
 // by 24.
 #[test]

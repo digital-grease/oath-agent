@@ -81,6 +81,7 @@ Yours and the system's, never a project's. Every key is optional.
 | `[shell] theme` | `"default"` | the full-screen client's theme, a built-in or one in `themes/` ([Themes](shell.md#themes)) |
 | `[shell] color_depth` | `"auto"` | the colours the terminal takes, `16`, `256` or `truecolor`; `OATH_COLOR_DEPTH` says over it |
 | `[shell] banner`, `animate` | `true` | a theme's welcome banner, and its spinner |
+| `[shell] thinking` | `true` | whether both shells show what a model says as it works, and its thinking, to begin with; `:thinking` turns it ([The shell](shell.md#reading-the-transcript)) |
 | `[shell.folder_themes]` | none | a theme for each folder and the folders in it, a folder absolute or under `~`, at most 256 |
 | `[theme]` | none | a theme file's sections, applied over whichever theme is chosen |
 | `[sandbox] toolchains` | none | folders shown read-only in every sandbox, `~/` or absolute, at most 16, an evaluation's runs among them ([Sandbox](sandbox.md)) |
@@ -94,6 +95,7 @@ Yours and the system's, never a project's. Every key is optional.
 | `[turn] max_model_calls`, `max_tool_calls` | none | the most model calls, and tool calls, one turn makes before it stops, 1 to 1,000,000; without them a turn has no limit on either. A child agent's share is carved from what is left |
 | `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000. Halfway there, oath tells the model so, once, so it can change course before it is stopped |
 | `[turn] max_running_minutes` | none | the most minutes one turn runs before it stops, 1 to 10,080: time it works, never time it waits on you, a sign-in, a process or a pause. Checked before each call, so a turn ends the call it is in |
+| `[turn] max_waiting_minutes` | none | the most minutes a turn waits for a provider's limit to pass where no other deployment may answer, 0 to 43,200; 0 never waits. Unset, it waits as long as the provider says, and 15 minutes where it does not say; never past the turn's running time, which a wait counts against |
 | `[turn.unattended] max_running_minutes` | `60` | as `[turn]`'s, for a turn nobody is known to watch; a lower `[turn]` value bounds it too |
 | `[turn.unattended] max_model_calls`, `max_tool_calls` | `16`, `64` | the most model calls, and tool calls, a turn nobody is known to watch makes before it stops: one `oath session prompt` or `oath session resume` starts. A lower `[turn]` limit bounds it too |
 | `[turn.unattended] max_iterations_without_progress` | `8` | as `[turn]`'s, for a turn nobody is known to watch; a value `[turn]` names bounds it too |
@@ -217,8 +219,13 @@ A `[models.<name>]` entry says what a model can do: `family`, `version`,
 `context_limit` and `output_limit` (tokens, required), and as the provider
 documents them `modalities` (`TEXT`, `IMAGE`), `tools`,
 `structured_output`, `reasoning`, `lifecycle`, `quality`,
-`provider_agnostic_name` and `image_long_edge`. Nothing is assumed: a
-capability not declared is not used.
+`provider_agnostic_name`, `image_long_edge` and `after_refusal`. Nothing is
+assumed: a capability not declared is not used.
+
+`after_refusal` names another `[models.<name>]` entry, which answers instead
+where this model declines: once, for the rest of the task, and told to you.
+Without it a refusal ends the turn. What a provider's policy blocked is
+never sent to another model, whatever this says.
 
 `image_long_edge` is the longest side, in pixels, the model reads an image
 at, a whole number from 1 to 8000. An image larger than that is scaled down
@@ -245,12 +252,54 @@ model entry's name), `provider` (`anthropic`, `openai` or
 and as needed `endpoint` (HTTPS, or plain HTTP to this machine), `credential`
 (a binding in `credentials.toml`), `local_network` (plain HTTP to a server
 on this host's network), `context_limit` (narrower than the model's),
-`pricing` (a table of `input` and `output`, and where they are priced
-apart `cached_input`, `cache_write` and `reasoning`, each the price of a
-million tokens, and `effective_from`, a date; without it a turn is "not
-priced"), `slots`, `region`,
-`service_tier`, `policy_tags`, `workloads`, `tools`, `structured_output`,
-`reasoning`, `timeout_seconds`, `first_event_seconds` and `stall_seconds`.
+`pricing` (below), `slots`, `region`, `service_tier`, `policy_tags`,
+`workloads`, `tools`, `structured_output`, `reasoning`, `timeout_seconds`,
+`first_event_seconds`, `stall_seconds`, `prompt_cache` and `thinking_shown`.
+
+`prompt_cache` is how long Anthropic or OpenAI is asked to keep what your
+turns begin with, the policy, the tools and the project's instructions, so
+that it is read at a fraction of its price rather than sent again. `auto`, the
+default, keeps it an hour at Anthropic in a turn you watch, since you may take
+longer than five minutes to answer, and as long as the provider does by
+default otherwise; `long` always asks for the longest (an hour at Anthropic,
+twelve at OpenAI), which costs more to write; `short` never does; and `off`
+marks nothing to be kept.
+
+`thinking_shown` is what Anthropic or OpenAI is asked to show of a model as it
+works, beside its answer. `auto`, the default, asks Anthropic for what a
+Claude model writes for you between its steps, and, for a model that does not
+tell that apart, for a summary of its thinking; and OpenAI for a summary, with
+what its model writes for you as it works, which comes unasked. `summaries`
+asks for a summary of the thinking, `titles`, Anthropic's alone, for a line as
+each part of it begins, and `off` for nothing. `updates` is `auto` without the
+summary, and is for an `endpoint` that passes your calls on to Anthropic: what
+another server sends is otherwise taken for thinking, and never kept. Anthropic gives one of them at
+a time: with `auto` you do not see what a Claude model thinks, and with the
+others what it writes between its steps comes shortened or mixed in with its
+thinking, and is not kept. A summary is asked for only in a turn you watch.
+OpenAI gives summaries only to an organization it has verified; oath asks
+once, and goes on without them where it is refused. A server of your own sends
+what it sends.
+
+`pricing` is what a million tokens cost: `input` and `output`, and where they
+are priced apart `cached_input`, `cache_write`, `lasting_cache_write` (a write
+kept for longer, above) and `reasoning`; and `effective_from`, a date. Some models cost more once a prompt is long, every
+token of it: `long_over` is that length in tokens, and `long_input`,
+`long_output`, `long_cached_input`, `long_cache_write` and
+`long_lasting_cache_write` the prices past it.
+You are told before a call passes it. `oath setup` fills in what the provider
+listed on the day it says, for a deployment on a key at the provider's own
+address; change it if you pay another price. Without `pricing` a turn is "not
+priced", and a ceiling on cost cannot hold it. A call its provider says it
+served faster, slower or in one region is priced as that.
+
+An answer that is still coming is not cut off for being long. It ends if it
+does not begin within `first_event_seconds` (60, and for a server of yours as
+long as the next), or says nothing for `stall_seconds` (300, and longer for an
+OpenAI model asked to think hard, which says nothing while it does);
+`timeout_seconds` is the longest a call may take however much it is answering:
+unset, ten minutes for an answer sent whole, an hour for one that streams from
+a provider, and no limit for one that streams from a server of yours.
 
 `oath model probe <deployment>` checks what a deployment does against what
 it declares; `oath model discover <deployment>` lists what its endpoint

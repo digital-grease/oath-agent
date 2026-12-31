@@ -25,6 +25,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// The media types `artifact.view` shows, a closed list: the still raster
 /// images the Anthropic Messages API, OpenAI's Responses API and the Chat
 /// Completions wire format each document as an image input.
@@ -62,16 +64,32 @@ pub const MAX_CALL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 /// provider before the model sees it, so nothing is lost below it.
 pub const MAX_VIEW_SIDE: u32 = 8_000;
 
-/// The tokens one image is estimated to cost in a model's context.
+/// The tokens an image is estimated to cost in the context of a model whose
+/// provider documents no way to count one, or one whose size is not known.
 ///
-/// **Provisional.** The host does not measure an image the way a provider
-/// does, so it charges each the most either documented method gives an image
-/// a provider takes without scaling: Anthropic's width × height / 750, at
-/// most about 1,600 for an image scaled to 1.15 megapixels, and OpenAI's
-/// high-detail tiles, at most 1,445. Charging the most never lets an image
-/// overflow the budget its context was compiled for; a measured cost would
-/// need each provider's own scaling rules.
+/// **Provisional**: about what a picture of a megapixel costs where a method is
+/// documented. An adapter whose provider documents one counts an image by its
+/// size instead.
 pub const ESTIMATED_IMAGE_TOKENS: u64 = 1_600;
+
+/// An image's size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Pixels {
+    /// Its width.
+    pub width: u32,
+    /// Its height.
+    pub height: u32,
+}
+
+impl Pixels {
+    /// How many squares of `side` pixels cover it, a part of one counted
+    /// whole: what a provider counts an image's tokens by.
+    #[must_use]
+    pub fn patches(self, side: u32) -> u64 {
+        u64::from(self.width.div_ceil(side)) * u64::from(self.height.div_ceil(side))
+    }
+}
 
 /// What an image's bytes say it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +100,21 @@ pub struct ImageFacts {
     pub width: u32,
     /// Its height in pixels.
     pub height: u32,
+}
+
+impl From<Pixels> for (u32, u32) {
+    fn from(pixels: Pixels) -> Self {
+        (pixels.width, pixels.height)
+    }
+}
+
+impl From<ImageFacts> for Pixels {
+    fn from(facts: ImageFacts) -> Self {
+        Self {
+            width: facts.width,
+            height: facts.height,
+        }
+    }
 }
 
 /// Why an image cannot be shown to a model.

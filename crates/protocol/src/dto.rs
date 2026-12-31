@@ -1299,6 +1299,10 @@ pub struct UsageSummary {
     /// additive.
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// Of the output tokens, those the models thought in, where reported:
+    /// counted within them; additive.
+    #[serde(default)]
+    pub thinking_tokens: u64,
 }
 
 impl UsageSummary {
@@ -3589,7 +3593,7 @@ mod tests {
         same::<_, ProviderErrorClass>(oath_core::inference::RetryReason::all());
         same::<_, Priced>(oath_core::session::Priced::all());
         same::<_, ContinuationHeldReason>(oath_core::session::ContinuationHeldReason::all());
-        assert_eq!(oath_core::inference::RetryReason::all().len(), 17);
+        assert_eq!(oath_core::inference::RetryReason::all().len(), 18);
         // A grant's lifetime, every member.
         use oath_core::capability::GrantLifetime as L;
         for lifetime in [
@@ -4740,6 +4744,10 @@ pub struct TurnUsageSummary {
     /// Reasoning tokens billed apart; absent when none was reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// Of the tokens generated, those the models thought in, counted within
+    /// them; absent when none was reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_tokens: Option<u64>,
     /// Input tokens served from the provider's cache; absent when none was
     /// reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4766,6 +4774,7 @@ impl From<&oath_core::session::TurnUsage> for TurnUsageSummary {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             reasoning_tokens: usage.reasoning_tokens,
+            thinking_tokens: usage.thinking_tokens,
             cached_input_tokens: usage.cached_input_tokens,
             cache_write_tokens: usage.cache_write_tokens,
             cost_micros: usage.cost_micros,
@@ -4860,8 +4869,10 @@ pub enum ProviderErrorClass {
     Overloaded,
     /// The credential was refused.
     Authentication,
-    /// The credential may not do this, or the account cannot pay.
+    /// The credential may not do this.
     Authorization,
+    /// The account cannot pay: out of credit, or at a limit on its spending.
+    Billing,
     /// The request exceeded the model's window.
     ContextOverflow,
     /// A parameter was not supported.
@@ -4898,6 +4909,7 @@ impl From<oath_core::inference::RetryReason> for ProviderErrorClass {
             R::Overloaded => Self::Overloaded,
             R::Authentication => Self::Authentication,
             R::Authorization => Self::Authorization,
+            R::Billing => Self::Billing,
             R::ContextOverflow => Self::ContextOverflow,
             R::UnsupportedParameter => Self::UnsupportedParameter,
             R::InvalidRequest => Self::InvalidRequest,
@@ -4910,6 +4922,83 @@ impl From<oath_core::inference::RetryReason> for ProviderErrorClass {
             R::SafetyRefusal => Self::SafetyRefusal,
             R::ContentPolicy => Self::ContentPolicy,
             R::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// What `inference.noted` tells of how a deployment serves. A deliberate copy,
+/// for the reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ServingNoteKind {
+    /// A turn on it goes on without the reasoning it had, its server having
+    /// refused it.
+    ReasoningNotCarried,
+    /// A turn's calls are written out as text on it, its server having refused
+    /// them as calls.
+    CallsAsText,
+    /// The call's prompt passed the length its higher price begins at.
+    LongPrompt,
+}
+
+/// What cut a model's answer off before its end, as
+/// `session.assistant_message.completed` says it. A deliberate copy, for the
+/// reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CutBy {
+    /// It reached the most one answer may write.
+    OutputLimit,
+    /// It filled its model's window.
+    ContextWindow,
+    /// The connection to its provider was lost, or went quiet.
+    CallFailed,
+}
+
+impl CutBy {
+    /// What a client says after a message so cut off.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::OutputLimit => "cut off at the output limit: none of its tool calls ran",
+            Self::ContextWindow => {
+                "cut off where it filled the model's window: none of its tool calls ran"
+            }
+            Self::CallFailed => {
+                "cut off where the connection to its provider was lost: none of its tool calls ran"
+            }
+        }
+    }
+}
+
+impl From<oath_core::event::CutBy> for CutBy {
+    fn from(by: oath_core::event::CutBy) -> Self {
+        use oath_core::event::CutBy as C;
+        match by {
+            C::OutputLimit => Self::OutputLimit,
+            C::ContextWindow => Self::ContextWindow,
+            C::CallFailed => Self::CallFailed,
+        }
+    }
+}
+
+/// What `agent.thinking.delta` carries a part of. A deliberate copy, for the
+/// reason given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Thinking {
+    /// What the model writes for the person as it works.
+    Progress,
+    /// Its reasoning, summarized by its provider or as its server gives it.
+    Reasoning,
+}
+
+impl From<oath_core::event::Thinking> for Thinking {
+    fn from(said: oath_core::event::Thinking) -> Self {
+        use oath_core::event::Thinking as T;
+        match said {
+            T::Progress => Self::Progress,
+            T::Reasoning => Self::Reasoning,
         }
     }
 }

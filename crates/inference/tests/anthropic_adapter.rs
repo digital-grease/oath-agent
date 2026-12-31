@@ -15,7 +15,7 @@ use std::time::Duration;
 use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, SemanticRole};
 use oath_core::ids::{ContextManifestId, CredentialBindingId, InvocationId};
 use oath_core::inference::{
-    FinishReason, Modality, ModelConstraints, PolicyTag, ReasoningIntensity,
+    FinishReason, Modality, ModelConstraints, PolicyTag, ReasoningIntensity, ServingNote,
 };
 use oath_inference::anthropic::{AnthropicAdapter, AnthropicDeployment};
 use oath_inference::contract::{
@@ -177,6 +177,14 @@ fn with_calls(mut request: InferenceRequest) -> InferenceRequest {
     request
 }
 
+/// Whether `sent` goes under the beta that lets it say what becomes of a
+/// thinking block whose prefix changed.
+fn says_what_becomes_of_a_block(sent: &support::Received) -> bool {
+    sent.headers
+        .get("anthropic-beta")
+        .is_some_and(|betas| betas.contains(oath_inference::anthropic::THINKING_BINDING_BETA))
+}
+
 fn answer(content: Value, stop: &str) -> Value {
     json!({
         "id": "msg_0001",
@@ -212,7 +220,7 @@ async fn the_request_carries_the_key_in_its_header_and_system_standing_only_for_
 
     let sent = &server.requests()[0];
     assert_eq!(sent.headers["x-api-key"], KEY);
-    assert_eq!(sent.headers["anthropic-version"], "2023-06-01");
+    assert_eq!(sent.headers["anthropic-version"], "2026-10-21");
     assert_eq!(sent.headers["content-type"], "application/json");
     assert!(
         !sent.body.to_string().contains(KEY),
@@ -249,7 +257,10 @@ async fn the_request_carries_the_key_in_its_header_and_system_standing_only_for_
     assert_eq!(sent.body["max_tokens"], 4_096);
     assert_eq!(sent.body["tools"][0]["name"], "inspect_file");
     assert_eq!(sent.body["output_config"]["effort"], "medium");
-    assert_eq!(sent.body["thinking"], json!({ "type": "adaptive" }));
+    assert_eq!(
+        sent.body["thinking"],
+        json!({ "type": "adaptive", "display": "updates" })
+    );
 }
 
 // With thinking off, each answer's calls are an assistant message of `tool_use`
@@ -324,7 +335,7 @@ async fn each_level_is_its_effort_with_adaptive_thinking_and_minimal_is_refused(
         let sent = &server.requests()[0];
         assert_eq!(
             sent.body["thinking"],
-            json!({ "type": "adaptive" }),
+            json!({ "type": "adaptive", "display": "updates" }),
             "{level:?}"
         );
         assert_eq!(sent.body["output_config"]["effort"], effort, "{level:?}");
@@ -427,14 +438,14 @@ async fn off_refused_as_disabled_naming_between_tools_is_sent_so_and_so_after() 
     );
     for sent in server.requests() {
         assert!(sent.body.get("output_config").is_none(), "{}", sent.body);
-        assert!(!sent.headers.contains_key("anthropic-beta"));
+        assert!(!says_what_becomes_of_a_block(&sent));
     }
     let mut high = request();
     high.reasoning = ReasoningIntensity::High;
     adapter.invoke(high).await.unwrap();
     assert_eq!(
         server.requests()[3].body["thinking"],
-        json!({ "type": "adaptive" })
+        json!({ "type": "adaptive", "display": "updates" })
     );
 }
 
@@ -564,14 +575,15 @@ async fn no_credential_means_no_request() {
 async fn a_schema_the_provider_cannot_constrain_to_is_never_sent() {
     let server = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
     let adapter = adapter_at(&server.url, Some(KEY));
-    let bounded = json!({
+    // Any keys at all: a provider holds its model to the ones named.
+    let open = json!({
         "type": "object",
-        "properties": { "count": { "type": "integer", "minimum": 0 } },
-        "additionalProperties": false
+        "properties": { "count": { "type": "integer" } },
+        "additionalProperties": true
     });
-    assert!(!adapter.natively_represents(&bounded));
+    assert!(!adapter.natively_represents(&open));
     let error = adapter
-        .invoke(request().with_output_schema(bounded))
+        .invoke(request().with_output_schema(open))
         .await
         .unwrap_err();
     assert_eq!(error.class, ErrorClass::UnsupportedParameter);
@@ -607,13 +619,9 @@ async fn a_request_the_deployment_cannot_carry_never_reads_the_credential() {
         resolver.clone(),
         Arc::new(HyperTransport::new().unwrap()),
     );
-    let bounded = json!({
-        "type": "object",
-        "properties": { "n": { "type": "integer", "maximum": 9 } },
-        "additionalProperties": false
-    });
+    let open = json!({ "type": "object" });
     let error = adapter
-        .invoke(request().with_output_schema(bounded))
+        .invoke(request().with_output_schema(open))
         .await
         .unwrap_err();
     assert_eq!(error.class, ErrorClass::UnsupportedParameter);
@@ -761,7 +769,7 @@ async fn renewed_access_is_sent_as_a_bearer_and_never_as_a_key() {
     let sent = server.requests();
     assert_eq!(sent[0].headers["authorization"], format!("Bearer {ACCESS}"));
     assert!(!sent[0].headers.contains_key("x-api-key"));
-    assert_eq!(sent[0].headers["anthropic-version"], "2023-06-01");
+    assert_eq!(sent[0].headers["anthropic-version"], "2026-10-21");
     assert_eq!(sent[1].headers["x-api-key"], KEY);
     assert!(!sent[1].headers.contains_key("authorization"));
     assert!(!sent[0].body.to_string().contains(ACCESS));
@@ -986,6 +994,87 @@ async fn a_refusal_is_a_refusal_item_and_not_an_error() {
     ));
 }
 
+// A refusal says why in Anthropic's words and by its category, whole or
+// streamed; what came before it, a complete call among it, is no part of an
+// answer; and one before any output that Anthropic does not bill counts
+// nothing, where one it bills, or one part way through, counts what it cost.
+#[tokio::test]
+async fn a_refusal_says_why_and_counts_only_what_is_billed() {
+    let refused = |content: Value, category: Value| {
+        let mut body = answer(content, "refusal");
+        body["stop_details"] = json!({
+            "type": "refusal",
+            "category": category,
+            "explanation": "This looks like an attack.",
+        });
+        body
+    };
+    let called = json!([
+        { "type": "text", "text": "First, " },
+        { "type": "tool_use", "id": "toolu_1", "name": "inspect_file", "input": {} }
+    ]);
+    for (content, category, billed) in [
+        (json!([]), json!("cyber"), false),
+        (json!([]), json!("general_harms"), false),
+        (json!([]), json!(null), false),
+        (json!([]), json!("bio"), true),
+        (json!([]), json!("a_new_one"), true),
+        (called.clone(), json!("cyber"), true),
+    ] {
+        let server = Server::start(Reply::ok(refused(content, category.clone()))).await;
+        let result = adapter_at(&server.url, Some(KEY))
+            .invoke(request())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.items,
+            vec![InferenceOutputItem::Refusal {
+                message: "This looks like an attack.".into(),
+                category: category.as_str().map(str::to_owned),
+            }]
+        );
+        assert_eq!(
+            result.usage.sent_input_tokens() > 0,
+            billed,
+            "{category} {:?}",
+            result.usage
+        );
+        assert!(result.usage.provider_reported);
+    }
+
+    let server = Server::start(support::Reply::events(&[
+        json!({ "type": "message_start", "message": { "id": "msg_1", "usage": { "input_tokens": 9 } } }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Fir" } }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "refusal", "stop_details": {
+            "type": "refusal", "category": "bio", "explanation": "It names a pathogen." } },
+            "usage": { "output_tokens": 2 } }),
+        json!({ "type": "message_stop" }),
+    ]))
+    .await;
+    let streamed = adapter_at(&server.url, Some(KEY))
+        .stream(request())
+        .await
+        .unwrap();
+    let last = futures_util::StreamExt::collect::<Vec<_>>(streamed)
+        .await
+        .pop()
+        .unwrap()
+        .unwrap();
+    let oath_inference::contract::StreamEvent::Completed(result) = last else {
+        panic!("{last:?}");
+    };
+    assert_eq!(
+        result.items,
+        vec![InferenceOutputItem::Refusal {
+            message: "It names a pathogen.".into(),
+            category: Some("bio".into()),
+        }]
+    );
+    assert_eq!(result.usage.input_tokens, 9, "part way through is billed");
+}
+
 #[tokio::test]
 async fn provider_errors_are_normalized_to_their_classes() {
     // The classes mean different things and drive different behaviour.
@@ -1022,6 +1111,31 @@ async fn provider_errors_are_normalized_to_their_classes() {
             Reply::error(504, "timeout_error", "slow"),
             ErrorClass::Timeout,
         ),
+        (
+            Reply::error(500, "timeout_error", "slow"),
+            ErrorClass::Timeout,
+        ),
+        (
+            Reply::error(402, "billing_error", "pay"),
+            ErrorClass::Billing,
+        ),
+        (
+            Reply::error(
+                400,
+                "invalid_request_error",
+                "You have reached your specified API usage limits. You will regain access on \
+                 2026-09-01 at 00:00 UTC.",
+            ),
+            ErrorClass::Billing,
+        ),
+        (
+            Reply::error(
+                400,
+                "invalid_request_error",
+                "Output blocked by content filtering policy",
+            ),
+            ErrorClass::ContentPolicy,
+        ),
     ];
     for (reply, class) in cases {
         let server = Server::start(reply).await;
@@ -1037,7 +1151,7 @@ async fn provider_errors_are_normalized_to_their_classes() {
         // An overflow says what the provider counted, which corrects the host's
         // estimate.
         assert_eq!(
-            error.reported_input_tokens,
+            error.reported_input_tokens(),
             (class == ErrorClass::ContextOverflow).then_some(250_000),
             "{class:?}"
         );
@@ -1058,6 +1172,35 @@ async fn a_rate_limit_carries_the_providers_retry_hint() {
     assert_eq!(error.provider_code.as_deref(), Some("rate_limit_error"));
 }
 
+// The monthly cap of an account comes as a `429`, as a rate does: its code
+// tells them apart, and it says when access returns.
+#[tokio::test]
+async fn a_spend_cap_is_the_accounts_and_says_when_access_returns() {
+    let mut reply = Reply::error(
+        429,
+        "rate_limit_error",
+        "You have reached your API usage limits: ... You will regain access on \
+         2026-09-01 at 00:00 UTC.",
+    );
+    reply.body["error"]["details"] = json!({ "error_code": "enforced_spend_limit_reached" });
+    reply.headers.push(("x-should-retry", "false".into()));
+    let server = Server::start(reply).await;
+    let error = adapter_at(&server.url, Some(KEY))
+        .invoke(request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, ErrorClass::Billing);
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("enforced_spend_limit_reached")
+    );
+    assert_eq!(
+        error.resumes_at().map(|at| at.to_rfc3339()),
+        Some("2026-09-01T00:00:00.000000000Z".to_owned())
+    );
+    assert_eq!(error.should_retry, Some(false));
+}
+
 #[tokio::test]
 async fn stopping_at_the_context_window_is_an_overflow_not_an_answer() {
     // The loop compacts and tries again rather than accept a cut-off answer.
@@ -1074,7 +1217,7 @@ async fn stopping_at_the_context_window_is_an_overflow_not_an_answer() {
     // What it spent is billed: what it counted of the prompt, cached or not,
     // corrects the estimate.
     assert_eq!(error.usage.as_deref().map(|u| u.output_tokens), Some(7));
-    assert_eq!(error.reported_input_tokens, Some(120 + 100 + 20));
+    assert_eq!(error.reported_input_tokens(), Some(120 + 100 + 20));
 }
 
 #[tokio::test]
@@ -1147,6 +1290,7 @@ fn with_images(sides: &[u32]) -> InferenceRequest {
                 modality: Modality::Image,
                 mime_type: "image/png".into(),
                 sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+                pixels: None,
             });
         contents.push(oath_inference::contract::AttachmentContent {
             artifact_id,
@@ -1182,20 +1326,23 @@ fn breakpoints(body: &Value) -> Vec<Value> {
     let mut marked = Vec::new();
     let mut walk = |blocks: &Value| {
         for block in blocks.as_array().into_iter().flatten() {
-            if block["cache_control"] == json!({ "type": "ephemeral" }) {
+            if block.get("cache_control").is_some() {
                 marked.push(block.clone());
             }
         }
     };
     walk(&body["system"]);
     walk(&body["tools"]);
-    walk(&body["messages"][0]["content"]);
+    for message in body["messages"].as_array().into_iter().flatten() {
+        walk(&message["content"]);
+    }
     marked
 }
 
-// Two breakpoints, the system prompt's last block and the block the stable
-// fragments end in, which lead the user message whatever order they were
-// compiled in; the system content gains nothing by it.
+// Marked are the system prompt's last block, the block the stable fragments end
+// in, which lead the user message whatever order they were compiled in, and the
+// user message's end, which the next call reads up to; the system content gains
+// nothing by it.
 #[tokio::test]
 async fn a_request_marks_the_system_and_the_stable_fragments_for_the_cache() {
     let mut marked_request = request();
@@ -1207,7 +1354,7 @@ async fn a_request_marks_the_system_and_the_stable_fragments_for_the_cache() {
         .render(&marked_request)
         .unwrap();
     let marked = breakpoints(&body);
-    assert_eq!(marked.len(), 2, "{marked:?}");
+    assert_eq!(marked.len(), 3, "{marked:?}");
     assert_eq!(
         marked[0], body["system"][0],
         "the system prompt's last block"
@@ -1226,7 +1373,7 @@ async fn a_request_marks_the_system_and_the_stable_fragments_for_the_cache() {
     let rest = content[1]["text"].as_str().unwrap();
     assert!(rest.starts_with("\n\n<memory_evidence>"), "{rest}");
     assert!(rest.contains("USER: count the files"));
-    assert!(content[1].get("cache_control").is_none());
+    assert_eq!(marked[2], content[1], "the newest message's end");
     let system = body["system"][0]["text"].as_str().unwrap();
     assert!(!system.contains("PROJECT") && !system.contains("NOTE"));
 
@@ -1237,8 +1384,12 @@ async fn a_request_marks_the_system_and_the_stable_fragments_for_the_cache() {
     let (body, _) = adapter_at("http://127.0.0.1:1/v1/messages", Some(KEY))
         .render(&plain)
         .unwrap();
-    assert_eq!(breakpoints(&body), [body["system"][0].clone()]);
-    assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1);
+    let whole = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(whole.len(), 1);
+    assert_eq!(
+        breakpoints(&body),
+        [body["system"][0].clone(), whole[0].clone()]
+    );
     let mut toolsome = plain;
     toolsome.context.messages.retain(|m| {
         !matches!(
@@ -1250,7 +1401,65 @@ async fn a_request_marks_the_system_and_the_stable_fragments_for_the_cache() {
         .render(&toolsome)
         .unwrap();
     assert!(body.get("system").is_none());
-    assert_eq!(breakpoints(&body), [body["tools"][0].clone()]);
+    assert_eq!(
+        breakpoints(&body),
+        [
+            body["tools"][0].clone(),
+            body["messages"][0]["content"][0].clone()
+        ]
+    );
+}
+
+// Past the first call the two newest messages' ends are marked, never more
+// than the four the API allows; what stays the same is kept an hour where a
+// person watches, or as the deployment's person says; a call that offers no
+// tools, which none follows, marks no end; and nothing is marked where they
+// want nothing kept.
+#[tokio::test]
+async fn the_newest_two_messages_end_what_is_kept_and_what_is_the_same_lasts() {
+    use oath_inference::configuration::PromptCache;
+    let hour = json!({ "type": "ephemeral", "ttl": "1h" });
+    let minutes = json!({ "type": "ephemeral" });
+    let rendered = |cache, watched, tools: bool| {
+        let mut asked = with_calls(request()).watched_by_a_person(watched);
+        asked.context.messages[2] = asked.context.messages[2].clone().stable();
+        if !tools {
+            asked.tools.clear();
+        }
+        adapter_at("http://127.0.0.1:1/v1/messages", Some(KEY))
+            .with_prompt_cache(cache)
+            .render(&asked)
+            .unwrap()
+            .0
+    };
+    let kept = |body: &Value| -> Vec<Value> {
+        breakpoints(body)
+            .into_iter()
+            .map(|block| block["cache_control"].clone())
+            .collect()
+    };
+    for (cache, watched, lasting) in [
+        (PromptCache::Auto, true, &hour),
+        (PromptCache::Auto, false, &minutes),
+        (PromptCache::Long, false, &hour),
+        (PromptCache::Short, true, &minutes),
+    ] {
+        let body = rendered(cache, watched, true);
+        assert_eq!(
+            kept(&body),
+            [lasting, lasting, &minutes, &minutes].map(Clone::clone),
+            "{cache:?} {watched}"
+        );
+        let messages = body["messages"].as_array().unwrap();
+        for newest in messages.iter().rev().step_by(2).take(2) {
+            let last = newest["content"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["type"], "tool_result");
+            assert_eq!(last["cache_control"], minutes);
+        }
+    }
+    let last_call = rendered(PromptCache::Auto, true, false);
+    assert_eq!(kept(&last_call), [hour.clone(), hour]);
+    assert!(kept(&rendered(PromptCache::Off, true, true)).is_empty());
 }
 
 // A user input whose every fragment is stable is one block, marked; the stable
@@ -1315,11 +1524,7 @@ async fn what_a_failed_call_was_billed_is_known_by_how_far_it_got() {
         .unwrap_err();
     assert_eq!(error.billed, Billed::NotSent);
     let error = adapter_at(&unsent.url, Some(KEY))
-        .stream(request().with_output_schema(json!({
-            "type": "object",
-            "properties": { "count": { "type": "integer", "minimum": 0 } },
-            "additionalProperties": false
-        })))
+        .stream(request().with_output_schema(json!({ "type": "object" })))
         .await
         .err()
         .unwrap();
@@ -1642,10 +1847,11 @@ async fn an_answers_thinking_is_kept_only_where_asked_and_only_what_came_before_
         .await
         .unwrap();
     let state = kept.reasoning_state.expect("kept");
-    // Text between a block and its call does not part them; a block after
-    // the last call led to none and is not kept.
+    // Text between a block and its call goes with them, in its place; a block
+    // after the last call led to none and is not kept.
     assert_eq!(state.len(), 2);
     let bytes = thought("which file first", "SIG-A").to_string().len()
+        + said("reading a.py").to_string().len()
         + json!({ "type": "redacted_thinking", "data": "RED-B" })
             .to_string()
             .len();
@@ -1665,7 +1871,7 @@ async fn an_answers_thinking_is_kept_only_where_asked_and_only_what_came_before_
         "never an output item"
     );
     assert!(
-        !server.requests()[0].headers.contains_key("anthropic-beta"),
+        !says_what_becomes_of_a_block(&server.requests()[0]),
         "nothing carried, no beta"
     );
 
@@ -1699,8 +1905,11 @@ async fn with_thinking_on_a_turns_calls_go_as_pairs_where_none_of_its_thinking_i
     assert_eq!(shape(&sent.body), BARE);
     let first = sent.body["messages"][0].to_string();
     assert!(!first.contains("RESULT") && !first.contains("the result of your call"));
-    assert_eq!(sent.body["thinking"], json!({ "type": "adaptive" }));
-    assert!(!sent.headers.contains_key("anthropic-beta"));
+    assert_eq!(
+        sent.body["thinking"],
+        json!({ "type": "adaptive", "display": "updates" })
+    );
+    assert!(!says_what_becomes_of_a_block(sent));
 }
 
 #[tokio::test]
@@ -1734,13 +1943,11 @@ async fn kept_thinking_goes_back_verbatim_right_before_the_call_it_led_to() {
         sent.body["thinking"],
         json!({
             "type": "adaptive",
+            "display": "updates",
             "block_binding": { "prefix_mismatch_behavior": "drop_block" },
         })
     );
-    assert_eq!(
-        sent.headers["anthropic-beta"],
-        oath_inference::anthropic::THINKING_BINDING_BETA
-    );
+    assert!(says_what_becomes_of_a_block(sent));
     assert_eq!(
         result.reasoning_carried,
         Some(ReasoningCarried {
@@ -1852,8 +2059,11 @@ async fn thinking_given_before_a_change_is_left_out_and_what_followed_the_change
         .unwrap();
     let sent = &server.requests()[1];
     assert_eq!(shape(&sent.body), BARE);
-    assert!(!sent.headers.contains_key("anthropic-beta"));
-    assert_eq!(sent.body["thinking"], json!({ "type": "adaptive" }));
+    assert!(!says_what_becomes_of_a_block(sent));
+    assert_eq!(
+        sent.body["thinking"],
+        json!({ "type": "adaptive", "display": "updates" })
+    );
 }
 
 // The compiler may order an answer's results otherwise than the model made its
@@ -2051,7 +2261,7 @@ async fn thinking_goes_only_with_the_calls_its_answer_made_and_only_with_thinkin
     let off = adapter.invoke(off).await.unwrap();
     let sent = &server.requests()[2];
     assert_eq!(shape(&sent.body), BARE);
-    assert!(!sent.headers.contains_key("anthropic-beta"));
+    assert!(!says_what_becomes_of_a_block(sent));
     assert_eq!(off.reasoning_carried, None);
 }
 
@@ -2086,66 +2296,101 @@ async fn thinking_the_provider_dropped_is_reported_with_its_reason() {
     );
 }
 
-/// A server that refuses any request `refuses` says it refuses, and answers
+/// A server that refuses any request `refuses` gives words for, and answers
 /// the rest.
-async fn refusing(refuses: fn(&Value) -> bool) -> support::Server {
+async fn refusing(refuses: fn(&Value) -> Option<&'static str>) -> support::Server {
     support::Server::answering(
-        move |body| {
-            if refuses(body) {
-                Reply::error(
-                    400,
-                    "invalid_request_error",
-                    "thinking.block_binding: Extra inputs are not permitted",
-                )
-            } else {
-                Reply::ok(answer(json!([said("done")]), "end_turn"))
-            }
+        move |body| match refuses(body) {
+            Some(said) => Reply::error(400, "invalid_request_error", said),
+            None => Reply::ok(answer(json!([said("done")]), "end_turn")),
         },
         "/v1/messages",
     )
     .await
 }
 
-// A server that refuses a call for the thinking it carried, as one without the
-// beta does, is sent it again without, its results then headed in the user
-// message; once that is answered the adapter carries none and sends no pair
-// with thinking on again.
+/// What a server that knows no thinking block says of one it is sent.
+fn no_thinking(body: &Value) -> Option<&'static str> {
+    body["messages"]
+        .to_string()
+        .contains("SIG-")
+        .then_some("messages.1.content.0: Input tag 'thinking' does not match any expected tag")
+}
+
+// A server that does not know what becomes of a block whose prefix changed is
+// sent the call again without asking, its thinking still carried, and never
+// asked again: a field it does not know costs the turn none of its thinking.
+#[tokio::test]
+async fn a_field_a_server_does_not_know_is_left_out_and_the_thinking_still_carried() {
+    let first = first_answers().await;
+    let second = second_answers(&first).await;
+    let server = refusing(|body| {
+        body.pointer("/thinking/block_binding")
+            .is_some()
+            .then_some("thinking.block_binding: Extra inputs are not permitted")
+    })
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    for sent in [2, 3] {
+        let result = adapter
+            .invoke(carrying(vec![(1, second.clone())]))
+            .await
+            .unwrap();
+        assert_eq!(result.text(), "done");
+        assert_eq!(
+            result.reasoning_carried.unwrap().withheld,
+            Vec::<String>::new()
+        );
+        assert_eq!(result.learned, None, "it lost nothing");
+        assert_eq!(server.requests().len(), sent);
+        let last = &server.requests()[sent - 1];
+        assert!(last.body.to_string().contains("SIG-C"));
+        assert!(!says_what_becomes_of_a_block(last));
+    }
+}
+
+// A server that refuses a call for the thinking it carried is sent it again
+// without, its calls still calls; the turn lets that thinking go, its person is
+// told once, and once it is answered the adapter carries none again.
 #[tokio::test]
 async fn a_call_refused_for_its_thinking_is_sent_again_without_it_and_none_after() {
     let first = first_answers().await;
     let second = second_answers(&first).await;
-    let server = refusing(|body| body.pointer("/thinking/block_binding").is_some()).await;
+    let server = refusing(no_thinking).await;
     let adapter = adapter_at(&server.url, Some(KEY));
     let result = adapter
         .invoke(carrying(vec![(1, second.clone())]))
         .await
         .unwrap();
     assert_eq!(result.text(), "done");
-    assert_eq!(result.reasoning_carried, None, "sent without it");
+    let carried = result.reasoning_carried.unwrap();
+    assert_eq!(carried.withheld.len(), carried.sent);
+    assert!(carried.withheld[0].contains("Input tag 'thinking'"));
+    assert_eq!(carried.let_go, [1]);
     assert_eq!(result.reasoning_unkept, Some(ReasoningUnkept::Refused));
+    assert_eq!(result.learned, Some(ServingNote::ReasoningNotCarried));
     let sent = server.requests();
     assert_eq!(sent.len(), 2, "once with the thinking, once without");
     assert!(sent[0].body.to_string().contains("SIG-C"));
-    assert!(sent[0].headers.contains_key("anthropic-beta"));
+    assert!(says_what_becomes_of_a_block(&sent[0]));
     assert!(!sent[1].body.to_string().contains("SIG-"));
-    assert!(!sent[1].headers.contains_key("anthropic-beta"));
-    assert_eq!(sent[1].body["messages"].as_array().unwrap().len(), 1);
-    assert!(sent[1].body.to_string().contains("(call operation_c)"));
+    assert!(!says_what_becomes_of_a_block(&sent[1]));
+    assert!(
+        sent[1].body["messages"].to_string().contains("tool_use"),
+        "its calls are still calls"
+    );
 
-    // Its server refused it: the adapter carries none again.
+    // Its server knows none: the adapter carries none again, and says so to
+    // nobody twice.
     let after = adapter
         .invoke(carrying(vec![(1, second.clone())]))
         .await
         .unwrap();
     assert_eq!(after.reasoning_unkept, Some(ReasoningUnkept::Refused));
+    assert_eq!(after.reasoning_carried, None);
+    assert_eq!(after.learned, None);
     assert_eq!(server.requests().len(), 3);
-    assert_eq!(
-        server.requests()[2].body["messages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert!(!server.requests()[2].body.to_string().contains("SIG-"));
 }
 
 // A server that refuses a turn's calls as pairs with thinking on, whatever
@@ -2154,18 +2399,21 @@ async fn a_call_refused_for_its_thinking_is_sent_again_without_it_and_none_after
 #[tokio::test]
 async fn a_server_refusing_pairs_with_thinking_on_is_sent_them_headed_and_after() {
     let server = refusing(|body| {
-        body.pointer("/thinking/type") == Some(&json!("adaptive"))
-            && body["messages"].as_array().is_some_and(|m| m.len() > 1)
+        (body.pointer("/thinking/type") == Some(&json!("adaptive"))
+            && body["messages"].as_array().is_some_and(|m| m.len() > 1))
+        .then_some("messages.1.content.0: expected a thinking block before tool_use")
     })
     .await;
     let adapter = adapter_at(&server.url, Some(KEY));
     let result = adapter.invoke(with_calls(request())).await.unwrap();
     assert_eq!(result.text(), "done");
+    assert_eq!(result.learned, Some(ServingNote::CallsAsText));
     let sent = server.requests();
     assert_eq!(sent.len(), 2);
     assert_eq!(shape(&sent[0].body), BARE);
     assert_eq!(sent[1].body["messages"].as_array().unwrap().len(), 1);
-    adapter.invoke(with_calls(request())).await.unwrap();
+    let after = adapter.invoke(with_calls(request())).await.unwrap();
+    assert_eq!(after.learned, None, "told once");
     assert_eq!(server.requests().len(), 3, "headed at once");
     // With thinking off its pairs go as before.
     let mut off = with_calls(request());
@@ -2190,16 +2438,47 @@ async fn a_refusal_the_thinking_did_not_cause_is_the_calls_and_thinking_still_ca
         .await
         .unwrap_err();
     assert_eq!(error.class, ErrorClass::InvalidRequest);
-    assert_eq!(
-        server.requests().len(),
-        2,
-        "sent again without the thinking"
-    );
+    let sent = server.requests().len();
+    assert_eq!(sent, 3, "without the thinking, then with its calls as text");
     let _ = adapter.invoke(carrying(vec![(1, second)])).await;
     assert!(
-        server.requests()[2].body.to_string().contains("SIG-C"),
+        server.requests()[sent].body.to_string().contains("SIG-C"),
         "the thinking was not the cause, so it is still carried"
     );
+}
+
+// A streamed call's tools are asked to give their arguments as they are
+// written, one answered whole is not, and a server that does not know to is
+// not asked again.
+#[tokio::test]
+async fn a_streamed_calls_arguments_are_asked_for_as_they_are_written() {
+    let streamed = async |adapter: &AnthropicAdapter| {
+        use futures_util::StreamExt as _;
+        let mut stream = adapter.stream(request()).await.unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    };
+    let eager = |sent: &support::Received| sent.body["tools"][0]["eager_input_streaming"].clone();
+
+    let server = refusing(|_| None).await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    streamed(&adapter).await;
+    adapter.invoke(request()).await.unwrap();
+    assert_eq!(eager(&server.requests()[0]), json!(true));
+    assert_eq!(eager(&server.requests()[1]), Value::Null);
+
+    let server = refusing(|body| {
+        body.to_string()
+            .contains("eager_input_streaming")
+            .then_some("tools.0.custom.eager_input_streaming: Extra inputs are not permitted")
+    })
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    streamed(&adapter).await;
+    streamed(&adapter).await;
+    let asked: Vec<Value> = server.requests().iter().map(eager).collect();
+    assert_eq!(asked, [json!(true), Value::Null, Value::Null]);
 }
 
 #[tokio::test]
@@ -2288,8 +2567,8 @@ async fn streamed_thinking_is_rebuilt_whole_and_kept_as_the_model_wrote_it() {
             answered = Some(*result);
         } else {
             assert!(
-                !format!("{event:?}").contains("which file"),
-                "thinking is never streamed as text: {event:?}"
+                !matches!(&event, StreamEvent::TextDelta { text } if text.contains("which file")),
+                "thinking is never streamed as the answer's text: {event:?}"
             );
         }
     }
@@ -2332,7 +2611,7 @@ async fn streamed_thinking_is_rebuilt_whole_and_kept_as_the_model_wrote_it() {
         ])
     );
     assert_eq!(sent.body["stream"], true);
-    assert!(sent.headers.contains_key("anthropic-beta"));
+    assert!(says_what_becomes_of_a_block(sent));
     assert_eq!(
         carried,
         Some(ReasoningCarried {

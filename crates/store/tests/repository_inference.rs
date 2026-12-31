@@ -202,6 +202,7 @@ fn an_invocation(
         output_schema_digest: None,
         attempt_index: 1,
         retry_of_invocation_id: None,
+        continues_invocation_id: None,
         retry_reason: None,
         error_class: None,
         reasoning_carried: None,
@@ -302,6 +303,7 @@ fn commit_invocation(
                 context_manifest_id: invocation.context_manifest_id,
                 attempt_index: 1,
                 retry_of_invocation_id: None,
+                continues_invocation_id: None,
                 retry_reason: None,
                 admitted: None,
             }),
@@ -339,6 +341,7 @@ fn commit_completion(
                 error_class: None,
                 reasoning_carried: None,
                 billing: None,
+                goes_on: false,
             }),
         )
         .id(h.world.next_id())
@@ -881,8 +884,11 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
         input_tokens: 12_345,
         output_tokens: 678,
         reasoning_tokens: Some(910),
+        thinking_tokens: None,
         cached_input_tokens: Some(8_192),
         cache_write_tokens: None,
+        lasting_cache_write_tokens: None,
+        price_percent: None,
         cost_micros: Some(4_200),
         provider_reported: true,
         cost_source: None,
@@ -900,6 +906,7 @@ fn completing_an_invocation_records_its_status_usage_and_finish_reason() {
                     error_class: None,
                     reasoning_carried: None,
                     billing: None,
+                    goes_on: false,
                 }),
             )
             .id(h.world.next_id())
@@ -1008,6 +1015,7 @@ fn an_invocations_admission_and_billing_round_trip() {
                         error_class: None,
                         reasoning_carried: None,
                         billing: Some(billing),
+                        goes_on: false,
                     }),
                 )
                 .id(h.world.next_id())
@@ -1097,6 +1105,7 @@ fn the_structured_output_contract_survives_a_round_trip() {
                         context_manifest_id: recorded.context_manifest_id,
                         attempt_index: 1,
                         retry_of_invocation_id: None,
+                        continues_invocation_id: None,
                         retry_reason: None,
                         admitted: None,
                     },
@@ -1166,6 +1175,7 @@ fn every_structured_output_mechanism_survives_a_round_trip() {
                             context_manifest_id: recorded.context_manifest_id,
                             attempt_index: 1,
                             retry_of_invocation_id: None,
+                            continues_invocation_id: None,
                             retry_reason: None,
                             admitted: None,
                         },
@@ -1189,6 +1199,61 @@ fn every_structured_output_mechanism_survives_a_round_trip() {
             "{mechanism:?} survives storage as itself"
         );
     }
+}
+
+// A call that goes on with another's answer names it, read back alone and among
+// its turn's, each with the window its context was compiled for.
+#[test]
+fn an_invocation_names_the_one_whose_answer_it_goes_on_with() {
+    let h = Harness::new();
+    let b = h.bootstrap();
+    let turn_id = common::turn_id(&h.world);
+    let pass = commit_pass(&h, &b, turn_id, None);
+    let reader = h.db.reader().expect("open a reader");
+    let first = inference::get_invocation(&reader, pass.invocation.id)
+        .expect("read")
+        .expect("there");
+    assert_eq!(first.continues_invocation_id, None);
+    let recorded = InferenceInvocation {
+        id: h.world.next_id(),
+        continues_invocation_id: Some(first.id),
+        ..first.clone()
+    };
+    h.writer
+        .commit(
+            NewEvent::builder(
+                StreamRef::inference(recorded.id),
+                h.now(),
+                DomainEvent::InferenceInvocationStarted(
+                    oath_core::event::InferenceInvocationStarted {
+                        invocation_id: recorded.id,
+                        route_decision_id: recorded.route_decision_id,
+                        context_manifest_id: recorded.context_manifest_id,
+                        attempt_index: 1,
+                        retry_of_invocation_id: None,
+                        continues_invocation_id: Some(first.id),
+                        retry_reason: None,
+                        admitted: None,
+                    },
+                ),
+            )
+            .id(h.world.next_id())
+            .session(b.session_id)
+            .agent(b.agent_id)
+            .build(),
+            vec![StateMutation::InsertInferenceInvocation(Box::new(
+                recorded.clone(),
+            ))],
+        )
+        .expect("recorded");
+    let turn = inference::list_invocations_for_turn(&reader, turn_id).expect("read");
+    let read: Vec<_> = turn
+        .iter()
+        .map(|(invocation, _)| (invocation.id, invocation.continues_invocation_id))
+        .collect();
+    assert!(read.contains(&(first.id, None)), "{read:?}");
+    assert!(read.contains(&(recorded.id, Some(first.id))), "{read:?}");
+    assert!(turn.iter().all(|(_, window)| *window > 0));
 }
 
 #[test]
@@ -1382,6 +1447,7 @@ fn completing_an_invocation_that_was_never_started_is_not_found() {
                     error_class: None,
                     reasoning_carried: None,
                     billing: None,
+                    goes_on: false,
                 }),
             )
             .id(h.world.next_id())
@@ -1668,6 +1734,7 @@ fn record_invocation_with_schema(
                         context_manifest_id: validated.context_manifest_id,
                         attempt_index: 1,
                         retry_of_invocation_id: None,
+                        continues_invocation_id: None,
                         retry_reason: None,
                         admitted: None,
                     },
@@ -1817,6 +1884,7 @@ fn commit_closing(
                 error_class: None,
                 reasoning_carried: None,
                 billing: None,
+                goes_on: false,
             }),
         )
         .id(h.world.next_id())
@@ -1886,8 +1954,11 @@ fn a_computed_cost_keeps_its_source_beside_reported_tokens() {
         input_tokens: 1_000,
         output_tokens: 200,
         reasoning_tokens: None,
+        thinking_tokens: None,
         cached_input_tokens: None,
         cache_write_tokens: None,
+        lasting_cache_write_tokens: None,
+        price_percent: None,
         cost_micros: Some(6_000),
         cost_source: Some(oath_core::inference::CostSource::Price),
         provider_reported: true,
@@ -1943,6 +2014,7 @@ fn commit_carrying(
                 error_class: None,
                 reasoning_carried: counts,
                 billing: None,
+                goes_on: false,
             }),
         )
         .id(h.world.next_id())

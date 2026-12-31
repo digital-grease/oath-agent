@@ -62,15 +62,15 @@ use oath_cognition::context::{Compiler, FragmentSource, Situation, TokenEstimato
 use oath_cognition::task::TaskStateProposal;
 use oath_core::checkpoint::{CheckpointBody, ContextCheckpoint};
 use oath_core::context::ContextUnsatisfied;
-use oath_core::event::{ContentRef, DomainEvent, EventEnvelope, NewEvent, StreamRef};
+use oath_core::event::{ContentRef, CutBy, DomainEvent, EventEnvelope, NewEvent, StreamRef};
 use oath_core::ids::{
     ContextDemandId, ContextManifestId, DeploymentId, EventId, InvocationId, OperationId,
     RouteDecisionId, TurnId,
 };
 use oath_core::inference::{
-    Billing, FallbackStep, InferenceIntent, InferenceInvocation, InferenceRequirements,
-    InvocationStatus, OutputRejectionReason, RetryReason, StructuredOutputMechanism, Usage,
-    WorkloadClass, first_attempt,
+    Billing, FallbackStep, InferenceIntent, InferenceRequirements, InvocationStatus,
+    OutputRejectionReason, RetryReason, StructuredOutputMechanism, Usage, WorkloadClass,
+    first_attempt,
 };
 use oath_core::operation::OperationStatus;
 use oath_core::session::{LoopOutcome, Turn, TurnStatus};
@@ -79,8 +79,7 @@ use oath_core::time::Clock;
 use oath_execution::python::kernel::{Execution, HostCallHandler, Interrupted};
 use oath_execution::python::protocol::HostCallError;
 use oath_execution::{CapabilityContext, OperationBinding, SettingContext};
-use oath_inference::catalog::priced;
-use oath_inference::contract::{InferenceRequest, InferenceResult, ProviderAdapter, StreamEvent};
+use oath_inference::contract::{ElementMark, InferenceRequest, InferenceResult};
 use oath_inference::health::Observed;
 use oath_inference::validation::{JsonSchemaValidator, SchemaValidator, ValidationError};
 use oath_inference::{Router, RoutingPermissions, output_mechanism};
@@ -408,6 +407,12 @@ const CARRIED_REASONING_SHARE: u64 = 8;
 struct TurnProgress {
     task: Task,
     state: TaskState,
+    /// What the provider of the turn's last answer holds of its prompt in a
+    /// cache, in tokens, and which deployment's it was.
+    cached: Option<(DeploymentId, u64)>,
+    /// Whether the turn's last call had a prompt its deployment charges more
+    /// for.
+    long_prompt: bool,
     /// The turn's own notes for the next compilation: an overflow, a refused
     /// proposal, a tool that is not available.
     observations: Vec<FragmentSource>,
@@ -431,6 +436,11 @@ struct TurnProgress {
     last_event: EventId,
     consecutive_refused: u32,
     assistant_message: Option<String>,
+    /// The model that answers for this task in place of one that declined, by
+    /// its configured name: every call is routed to it.
+    instead: Option<String>,
+    /// This turn's last refusal, for the words it ends with if it ends so.
+    refusal: Option<declined::Refusal>,
     /// The runtime constraints currently binding, rendered into every
     /// compilation. Resolved from `state.active_constraint_ids`.
     constraints: Vec<TaskConstraint>,
@@ -541,6 +551,19 @@ pub const CUT_OFF_OBSERVATION: &str = "Your last answer was cut off at the outpu
 pub const EMPTY_OBSERVATION: &str = "Your last answer was empty: no text and no tool calls. \
      Answer the person, or say why you cannot.";
 
+/// How many answers in a row may say what the model is doing and do nothing
+/// before the next fails the turn.
+///
+/// **Provisional**: more than an empty answer is given, since a model that says
+/// what it is about to do has begun.
+pub const MAX_PROGRESS_ALONE: u32 = 3;
+
+/// The host's words to a model whose last answer said what it was doing and did
+/// nothing.
+pub const PROGRESS_ONLY_OBSERVATION: &str = "Your last answer said what you are doing and held \
+     nothing else: no tool call and no answer. Go on: make the call it speaks of, or answer the \
+     person.";
+
 /// The host's words to a model whose turn has gone `stalled` iterations
 /// without progress, half its bound of `limit`: what progress is here, where
 /// the turn stops, and the ways on. Never "try harder" or "a different model":
@@ -606,6 +629,9 @@ struct Answers {
     cut_off: u32,
     /// Empty answers in a row, the latest included.
     empty: u32,
+    /// Answers in a row that said what the model was doing and did nothing, the
+    /// latest included.
+    only_progress: u32,
     /// The host's note for the next call, after the last of its answers:
     /// appended at the end of the compiled input, so the cached prefix is
     /// kept. Boxed: a turn's progress is moved through the deepest frames a
@@ -840,6 +866,10 @@ impl TurnRunner<'_> {
             last_event: started.id,
             consecutive_refused: 0,
             assistant_message: None,
+            instead: None,
+            refusal: None,
+            cached: None,
+            long_prompt: false,
             constraints: Vec::new(),
             output_contract: None,
             delivered: false,
@@ -865,6 +895,7 @@ impl TurnRunner<'_> {
             count_limits: CountLimits::default(),
             span,
         };
+        progress.instead = self.answers_instead(handle, &progress.task);
         progress.output_contract = self.output_contract(handle, &progress.task)?;
         progress.notice = self.notices(handle, turn_id, &progress.task)?;
         // The folder's instruction files, read once as the root turn begins
@@ -1045,7 +1076,14 @@ impl TurnRunner<'_> {
         // The ending's words: the loop's, or for a cancel and a refusal,
         // which gave none, their own. The outcome's `failure` is not given
         // them: a refusal is no failure.
-        let ending_words = failure.clone().or_else(|| unexplained(outcome));
+        let ending_words = failure.clone().or_else(|| {
+            progress
+                .refusal
+                .as_ref()
+                .filter(|_| outcome == LoopOutcome::Refused)
+                .map(declined::Refusal::detail)
+                .or_else(|| unexplained(outcome))
+        });
         let status = outcome.turn_status();
         let mut progress = progress;
         let waiting_on: Vec<_> = progress
@@ -1816,6 +1854,10 @@ impl TurnRunner<'_> {
             last_event: resumed.id,
             consecutive_refused: 0,
             assistant_message: None,
+            instead: None,
+            refusal: None,
+            cached: None,
+            long_prompt: false,
             constraints: Vec::new(),
             output_contract: None,
             delivered: history.delivered,
@@ -1853,6 +1895,7 @@ impl TurnRunner<'_> {
         // bring them back, and each is computed again as the turn began
         // with it.
         progress.notice = self.notices(handle, turn_id, &progress.task)?;
+        progress.instead = self.answers_instead(handle, &progress.task);
         for result in &history.observations {
             progress
                 .seen_observations
@@ -2212,6 +2255,8 @@ impl TurnRunner<'_> {
         // Each failed invocation since the last answer, which a turn ended by
         // its provider names, every attempt and not only its last.
         let mut tried = Tried::default();
+        // How long it has waited for limits to pass since the last answer.
+        let mut waited = waiting::Waited::default();
         // Overflows met by compacting before any chain began: attempts all
         // the same, which the chain counts when it begins.
         let mut compacted_attempts: u32 = 0;
@@ -2335,12 +2380,7 @@ impl TurnRunner<'_> {
             // limit reached, for the call it leaves the model; else one tool
             // call left, until a call that carried it is answered; else the
             // turn's last model call, which only one charged call can be.
-            if let Some(host) = self.catalog.agent_host() {
-                budget.set_delegated(
-                    host.children_charge(handle.agent_id, turn_id)
-                        .map_err(StopReason::Host)?,
-                );
-            }
+            self.count_children(handle, turn_id, budget)?;
             let mut told_one_left = false;
             if let Some(reached) = &progress.count_limits.reached {
                 observations.push(situation::answer_note(
@@ -2476,7 +2516,10 @@ impl TurnRunner<'_> {
                 let request = oath_inference::routing::RouteRequest {
                     schema: progress.output_contract.as_ref().map(|c| &c.schema),
                     permissions,
-                    pin: pin.as_ref(),
+                    pin: pin
+                        .as_ref()
+                        .filter(|pin| declined::pin_stands(Some(pin), progress.instead.as_deref())),
+                    only_model: progress.instead.as_deref(),
                     cost_ceiling: budget.limits().resources.max_cost_micros.is_some(),
                     already_tried: &excluded,
                     called: &overflowed_on,
@@ -2489,6 +2532,33 @@ impl TurnRunner<'_> {
                     ..oath_inference::routing::RouteRequest::new(&intent, &demand)
                 };
                 let selected = self.router.route(route_id, &request, self.clock.now());
+                // With no route but one a passing limit holds out, the turn
+                // waits for it rather than failing, and begins its attempts
+                // again: what gave each route up was the limit.
+                let mut not_waited = None;
+                if selected.is_err() && steps.len() <= 1 {
+                    match self.worth_waiting(&request, budget, &waited) {
+                        Some(Ok((wait, returning))) => {
+                            if !self
+                                .wait_for_limit(
+                                    handle,
+                                    turn_id,
+                                    progress,
+                                    wait,
+                                    &returning,
+                                    &mut waited,
+                                )
+                                .await?
+                            {
+                                return Ok(LoopOutcome::Cancelled);
+                            }
+                            attempting = None;
+                            continue 'attempt;
+                        }
+                        Some(Err(too_long)) => not_waited = Some(too_long),
+                        None => {}
+                    }
+                }
                 let (mut route, verdict) = match selected {
                     Ok(routed) => (routed.decision, routed.lease),
                     // A step that finds nothing gives way to the next; a
@@ -2504,6 +2574,16 @@ impl TurnRunner<'_> {
                         steps.pop_front();
                         continue;
                     }
+                    // The model named to answer in another's place cannot be
+                    // asked: this turn's refusal stands, and an earlier turn's
+                    // is no reason to ask no one.
+                    Err(routing) if progress.instead.is_some() => {
+                        let why = self.routing_detail(&routing);
+                        if Self::could_not_answer_instead(progress, &why) {
+                            return Ok(LoopOutcome::Refused);
+                        }
+                        continue 'attempt;
+                    }
                     // An image asks for a route that takes one, a hard filter
                     // never softened; when no such route can be had, the image
                     // is withheld, its result's line kept and saying why, and
@@ -2515,10 +2595,14 @@ impl TurnRunner<'_> {
                     // After a failure, a turn with nowhere left to go failed,
                     // naming what was excluded and why, whatever excluded it.
                     Err(routing) if attempting.is_some() => {
-                        return Err(tried.stop(Some(&format!(
+                        let mut tail = format!(
                             "and the fallback found no route: {}",
                             self.routing_detail(&routing)
-                        ))));
+                        );
+                        if let Some(too_long) = not_waited {
+                            tail.push_str(&format!("; it was not waited for, since {too_long}"));
+                        }
+                        return Err(tried.stop(Some(&tail)));
                     }
                     // A pin, or policy, that leaves no route blocks the turn
                     // rather than failing it.
@@ -2704,12 +2788,7 @@ impl TurnRunner<'_> {
 
             // What its children hold of this turn comes out of it too: a
             // child's allocation while it runs, its spend once it ended.
-            if let Some(host) = self.catalog.agent_host() {
-                budget.set_delegated(
-                    host.children_charge(handle.agent_id, turn_id)
-                        .map_err(StopReason::Host)?,
-                );
-            }
+            self.count_children(handle, turn_id, budget)?;
             // Past its tool-call limit, the call this would be is the turn's
             // last, and a limit that will not admit it leaves the tool-call
             // limit what stopped the turn.
@@ -2721,8 +2800,6 @@ impl TurnRunner<'_> {
             let invocation_id: InvocationId = self.writer.ids().next();
             let retry = retrying.take();
             attempt_index = retry.map_or(first_attempt(), |(_, _, index)| index);
-            let retry_of_invocation_id = retry.map(|(id, _, _)| id);
-            let retry_reason = retry.map(|(_, reason, _)| reason);
             // A route that can constrain natively is asked to; one admitted by
             // fallback parsing is not, because it cannot honour the constraint,
             // and is parsed instead. Either way the model was told the schema
@@ -2744,12 +2821,18 @@ impl TurnRunner<'_> {
             } else {
                 self.offered_tools(handle.session_id, handle.agent_id, progress.task.id)
             })
+            // Its elements carry this workspace's mark, which nothing it reads
+            // can.
+            .marked(ElementMark::of(handle.workspace_id))
             // With the cloud denied, the call connects only on this host's
             // network, wherever its deployment's name resolves now.
             .within_this_network(!permissions.cloud)
             // A model that reasons is told none at `OFF`, not left to its
             // default.
-            .reasoning_by_default(adapter.constraints().reasons());
+            .reasoning_by_default(adapter.constraints().reasons())
+            // A person who watches it may take longer to answer it than a
+            // provider keeps a prompt.
+            .watched_by_a_person(self.intent == Some(oath_core::session::TurnIntent::Interactive));
             // The bytes of each image the context carries, as read when it
             // was viewed: the adapter puts them beside the result that showed
             // them.
@@ -2798,23 +2881,37 @@ impl TurnRunner<'_> {
                 }
             }
 
-            // What the host estimates it sends, against which a provider's
-            // count of an overflow corrects the route.
-            let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
             // What may still be spent decides the call before it is made: its
             // output held to what is left of the turn's output and, at its
             // deployment's price, of its cost once its input is paid for, and
             // a call with no room left refused, so a turn's ceilings bound
             // what it spends rather than stopping only the call after the one
             // that crossed them.
-            let pricing_now = self
+            let pricing_now = self.charged_now(route.selected_deployment_id);
+            // What it is expected to send, counted by its provider where that
+            // decides anything; and what the host estimated, against which a
+            // provider's count corrects the route.
+            let context_limit = self
                 .router
                 .registry()
                 .get(route.selected_deployment_id)
-                .and_then(|entry| entry.deployment.pricing.clone());
+                .map_or(u64::MAX, |entry| {
+                    self.router.constraints_of(entry).context_limit
+                });
+            let expected = self
+                .expected(
+                    &adapter,
+                    route.selected_deployment_id,
+                    &request,
+                    context_limit,
+                    budget,
+                    pricing_now.as_ref(),
+                )
+                .await;
+            let estimated_input = expected.estimated;
             if let Some(most) = budget
                 .admit_call(
-                    estimated_input,
+                    expected.input,
                     adapter.constraints().output_limit,
                     pricing_now.as_ref(),
                 )
@@ -2823,78 +2920,77 @@ impl TurnRunner<'_> {
                 request.max_output_tokens =
                     Some(request.max_output_tokens.map_or(most, |m| m.min(most)));
             }
+            // Its place among the calls about to go to its deployment, where
+            // its provider said how much of its limits is left.
+            let Some(place) = self
+                .pace(
+                    handle,
+                    turn_id,
+                    progress,
+                    budget,
+                    route.selected_deployment_id,
+                    expected.input,
+                )
+                .await?
+            else {
+                self.router
+                    .health()
+                    .release_trial(route.selected_deployment_id);
+                return Ok(LoopOutcome::Cancelled);
+            };
             // The most the call may cost, recorded as it starts: what the
             // turn charges for it where what it was billed is not known.
             let admitted = oath_core::inference::AdmittedSpend::at(
-                estimated_input,
+                expected.input,
                 request
                     .max_output_tokens
                     .unwrap_or(adapter.constraints().output_limit),
                 pricing_now.as_ref(),
             );
-            progress.last_event = self
-                .commit(
-                    NewEvent::builder(
-                        StreamRef::inference(invocation_id),
-                        self.clock.now(),
-                        DomainEvent::InferenceInvocationStarted(
-                            oath_core::event::InferenceInvocationStarted {
-                                invocation_id,
-                                route_decision_id: route.id,
-                                context_manifest_id: compiled.manifest.id,
-                                attempt_index,
-                                retry_of_invocation_id,
-                                retry_reason,
-                                admitted: Some(admitted),
-                            },
-                        ),
-                    )
-                    .principal(handle.principal_id)
-                    .session(handle.session_id)
-                    .turn(turn_id)
-                    .task(progress.task.id)
-                    .agent(handle.agent_id)
-                    .caused_by(progress.last_event),
-                    vec![StateMutation::InsertInferenceInvocation(Box::new(
-                        InferenceInvocation {
-                            id: invocation_id,
-                            route_decision_id: route.id,
-                            context_manifest_id: compiled.manifest.id,
-                            status: InvocationStatus::Started,
-                            started_at: self.clock.now(),
-                            completed_at: None,
-                            usage: Usage::default(),
-                            finish_reason: None,
-                            provider_request_id: None,
-                            provider_response_id: None,
-                            provider_state_ref: None,
-                            // Known only once the answer is in: set by
-                            // `close_invocation`, and only if a value was
-                            // produced.
-                            structured_output_mechanism: None,
-                            // The exact schema requested, so an old invocation
-                            // can be re-validated.
-                            output_schema_artifact_ref: progress
-                                .output_contract
-                                .as_ref()
-                                .map(|c| c.artifact_id),
-                            output_schema_digest: progress
-                                .output_contract
-                                .as_ref()
-                                .map(|c| c.digest.clone()),
-                            attempt_index,
-                            retry_of_invocation_id,
-                            retry_reason,
-                            error_class: None,
-                            // Known only once the answer is in: set by
-                            // `close_invocation`.
-                            reasoning_carried: None,
-                            admitted: Some(admitted),
-                            billing: None,
+            self.start_invocation(
+                handle,
+                turn_id,
+                progress,
+                &calling::Starting {
+                    invocation_id,
+                    route_decision_id: route.id,
+                    context_manifest_id: compiled.manifest.id,
+                    attempt_index,
+                    retry: retry.map(|(id, reason, _)| (id, reason)),
+                    continues: None,
+                    admitted,
+                },
+            )?;
+
+            // Its person is told before a call costs what a long prompt does.
+            let long = pricing_now
+                .as_ref()
+                .and_then(|pricing| pricing.long)
+                .map(|long| long.over_input_tokens)
+                .filter(|over| expected.input > *over);
+            if let Some(over) = long
+                && !progress.long_prompt
+            {
+                let name = self
+                    .router
+                    .registry()
+                    .get(route.selected_deployment_id)
+                    .map(|entry| entry.deployment.name.clone())
+                    .unwrap_or_default();
+                if self.newly_long(handle, &name, over) {
+                    self.noted(
+                        handle,
+                        turn_id,
+                        progress,
+                        invocation_id,
+                        route.selected_deployment_id,
+                        oath_core::inference::ServingNote::LongPrompt {
+                            over_input_tokens: over,
                         },
-                    ))],
-                )?
-                .id;
+                    )?;
+                }
+            }
+            progress.long_prompt = long.is_some();
 
             // A message is read once a context that holds it whole has been
             // sent to its recipient's model: one the compiler left out, or cut
@@ -2933,144 +3029,40 @@ impl TurnRunner<'_> {
                 return Ok(LoopOutcome::Cancelled);
             }
 
-            // A cancellation that arrives while the call is in flight abandons
-            // it, asks the provider to stop, and records the invocation as
-            // cancelled. Partial output is never final. One of the host's model
-            // slots is held for the call and no longer: a turn waiting on
-            // anything else holds none. How long it took is timed from the
-            // slot's grant, so a wait for one is not counted against the
-            // deployment. A deployment with slots of its own is waited for
-            // first, so a busy local server holds none of the host's.
-            let mut began = None;
-            let entry = self.router.registry().get(route.selected_deployment_id);
-            let answered = tokio::select! {
-                answered = async {
-                    let _deployment_slot = match entry {
-                        Some(entry) => entry.slot().await,
-                        None => None,
-                    };
-                    let _slot = self.model_slots.acquire().await.ok();
-                    began = Some(self.clock.now());
-                    // The invocation is recorded started and no answer is.
-                    oath_core::failpoint!("inference.calling");
-                    // Streamed, its text published as it arrives, transient:
-                    // the answer is what the completion carries, as an invoked
-                    // call's is.
-                    let writer = self.writer;
-                    streamed(adapter.as_ref(), request, |text| {
-                        writer.publish_transient(oath_core::event::TransientEvent::ModelTextDelta(
-                            oath_core::event::ModelTextDelta {
-                                session_id: handle.session_id,
-                                turn_id,
-                                agent_id: handle.agent_id,
-                                invocation_id,
-                                text,
-                            },
-                        ));
-                    })
-                    .await
-                } => Some(answered),
-                () = self.cancellation.cancelled() => None,
-            };
-            let latency = began.map_or_else(Default::default, |began| {
-                self.clock.now().saturating_duration_since(began)
+            // Counted past its window, it is an overflow already: sent, it
+            // would only be refused.
+            let refused = (expected.counted && expected.input > context_limit).then(|| {
+                oath_inference::ProviderError::new(
+                    oath_inference::ErrorClass::ContextOverflow,
+                    format!(
+                        "the provider counts {} tokens in this prompt, and the window holds \
+                         {context_limit}",
+                        expected.input
+                    ),
+                )
+                .with_reported_input_tokens(expected.input)
+                .not_sent()
             });
-            // A usage its provider did not cost is costed at the deployment's
-            // configured price, before anything records or charges it.
-            let pricing = self
-                .router
-                .registry()
-                .get(route.selected_deployment_id)
-                .and_then(|entry| entry.deployment.pricing.clone());
-            let answered = answered.map(|answered| {
-                answered
-                    .map(|mut result| {
-                        result.usage = priced(result.usage, pricing.as_ref());
-                        result
-                    })
-                    .map_err(|mut error| {
-                        if let Some(usage) = error.usage.as_deref_mut() {
-                            *usage = priced(*usage, pricing.as_ref());
-                        }
-                        error
-                    })
-            });
-            let Some(answered) = answered else {
-                let _ = adapter.cancel(invocation_id).await;
-                // A cancelled call says nothing of its deployment: an open
-                // circuit's trial it was is given back.
-                self.router
-                    .health()
-                    .release_trial(route.selected_deployment_id);
-                // Cancelled in flight, once its slots were granted and the call
-                // made: its request may have been sent, and billed, up to what
-                // it was admitted. Cancelled while it waited for a slot, it was
-                // never made. The turn ends here, so the record says which, for
-                // whatever counts the turn's spend.
-                self.close_invocation(
+            let sent = request.clone();
+            let Some((answered, latency)) = self
+                .called(
                     handle,
                     turn_id,
                     progress,
-                    invocation_id,
-                    InvocationCompletion::cancelled(if began.is_some() {
-                        Billing::AtMost
-                    } else {
-                        Billing::NotSent
-                    }),
-                )?;
+                    budget,
+                    calling::Calling {
+                        deployment_id: route.selected_deployment_id,
+                        adapter: &adapter,
+                        request,
+                        place,
+                        refused,
+                        estimated_input,
+                    },
+                )
+                .await?
+            else {
                 return Ok(LoopOutcome::Cancelled);
             };
-            // Where the call's connection went is where its deployment is, and
-            // a change is recorded before anything routes again.
-            crate::models::record_place(
-                self.writer,
-                self.clock.now(),
-                self.router,
-                route.selected_deployment_id,
-                match &answered {
-                    Ok(result) => result.reached,
-                    Err(error) => error.reached,
-                },
-                Some(progress.last_event),
-            )?;
-            // A Chat Completions deployment that reports far fewer input tokens
-            // than were sent cut the prompt short without saying so, the policy
-            // and the task's state at its front lost. The answer is not acted
-            // on: the attempt fails as the overflow it was, the window it
-            // served kept for routing and compiling.
-            let answered =
-                self.silent_overflow(route.selected_deployment_id, estimated_input, answered);
-            // A cancellation raised as the answer arrived wins over it: the
-            // answer is not acted on, and its usage is still accounted for.
-            if self.cancellation.is_cancelled() {
-                self.router
-                    .health()
-                    .release_trial(route.selected_deployment_id);
-                // Closed before anything is charged, so a charge that stops
-                // the turn never leaves the call open for recovery to end.
-                self.close_invocation(
-                    handle,
-                    turn_id,
-                    progress,
-                    invocation_id,
-                    InvocationCompletion::cancelled_after(
-                        answered.as_ref().map_or_else(
-                            |error| error.usage.as_deref().copied().unwrap_or_default(),
-                            |r| r.usage,
-                        ),
-                        answered
-                            .as_ref()
-                            .map_or_else(|error| error.billed.into(), |_| Billing::Reported),
-                    )
-                    .carrying(answered.as_ref().ok().and_then(carried_counts)),
-                )?;
-                if let Ok(result) = &answered {
-                    budget
-                        .record_usage(&result.usage)
-                        .map_err(StopReason::Budget)?;
-                }
-                return Ok(LoopOutcome::Cancelled);
-            }
             let result = match answered {
                 Ok(result) => {
                     self.observe(
@@ -3078,6 +3070,11 @@ impl TurnRunner<'_> {
                         Observed::Answered { latency },
                         progress,
                     )?;
+                    self.learn_from(route.selected_deployment_id, &expected, &result);
+                    // What its provider now holds in its cache, which the next
+                    // call's prompt begins with.
+                    progress.cached =
+                        Some((route.selected_deployment_id, going_on::now_cached(&result)));
                     // Once: the call an image went to is answered, so every
                     // later one carries its result's line alone. One the call's
                     // context left out, or withheld, is spent too: the model
@@ -3087,6 +3084,7 @@ impl TurnRunner<'_> {
                     }
                     attempting = None;
                     tried = Tried::default();
+                    waited = waiting::Waited::default();
                     compacted_attempts = 0;
                     overflowed_on.clear();
                     result
@@ -3103,10 +3101,7 @@ impl TurnRunner<'_> {
                 Err(error) => {
                     self.observe(
                         route.selected_deployment_id,
-                        Observed::Failed {
-                            class: error.class,
-                            retry_after_ms: error.retry_after_ms,
-                        },
+                        Observed::failed(&error),
                         progress,
                     )?;
                     tried.push(
@@ -3115,31 +3110,18 @@ impl TurnRunner<'_> {
                         &error,
                     );
                     // A refused answer the provider billed is still accounted
-                    // for, on the record and against the budget; and a call
-                    // that may have been billed more than it reported, its
-                    // answer lost, is charged the most it was admitted.
-                    let spent = error.usage.as_deref().cloned();
-                    let billing = Billing::from(error.billed);
-                    self.close_invocation(
+                    // for, on the record and against the budget. What had
+                    // arrived of one is kept first, whatever stops the turn.
+                    let within = self.end_failed(
                         handle,
                         turn_id,
                         progress,
-                        invocation_id,
-                        InvocationCompletion::failed_after(
-                            spent,
-                            RetryReason::from(error.class),
-                            billing,
-                        ),
+                        budget,
+                        (invocation_id, &admitted),
+                        &error,
                     )?;
-                    if spent.is_some() || billing == Billing::AtMost {
-                        budget
-                            .record_usage(&oath_core::inference::charged(
-                                &spent.unwrap_or_default(),
-                                Some(billing),
-                                Some(&admitted),
-                            ))
-                            .map_err(stopped)?;
-                    }
+                    self.keep_arrived(handle, turn_id, progress, &error)?;
+                    within.map_err(stopped)?;
                     // A provider that reports an overflow the estimate did not
                     // predict corrects the route's estimate by what it counted,
                     // and the context is compacted and compiled for the same
@@ -3149,11 +3131,11 @@ impl TurnRunner<'_> {
                         // The window held less than was sent: the reasoning
                         // the turn carries is let go before the context is.
                         progress.reasoning.clear();
-                        if let Some(counted) = error.reported_input_tokens {
+                        if let Some(counted) = error.reported_input_tokens() {
                             self.router.health().correct_estimate(
                                 route.selected_deployment_id,
-                                counted,
-                                estimated_input,
+                                counted.saturating_sub(expected.images),
+                                estimated_input - expected.images,
                             );
                         }
                         if self.compacts(handle, progress) {
@@ -3222,19 +3204,34 @@ impl TurnRunner<'_> {
                     let chain = attempting.get_or_insert_with(|| {
                         oath_inference::chain::Chain::after_compactions(compacted_attempts)
                     });
+                    // A limit that named no wait is waited for as long as the
+                    // deployment is held out for it.
+                    let mut error = error;
+                    let passing = self.held_out(route.selected_deployment_id, &mut error);
                     // A stalled stream is retried on its route once.
                     match chain.after_error(failed, &error, self.retry_timing) {
                         oath_inference::chain::Next::Retry { wait } => {
-                            if !wait.is_zero() {
-                                tokio::select! {
-                                    () = tokio::time::sleep(wait) => {}
-                                    () = self.cancellation.cancelled() => {
-                                        return Ok(LoopOutcome::Cancelled);
-                                    }
-                                }
+                            if !self
+                                .wait_to_retry(
+                                    handle,
+                                    turn_id,
+                                    progress,
+                                    route.selected_deployment_id,
+                                    invocation_id,
+                                    wait,
+                                    passing,
+                                )
+                                .await?
+                            {
+                                return Ok(LoopOutcome::Cancelled);
                             }
                         }
                         oath_inference::chain::Next::Fallback => {}
+                        // Its attempts spent on a limit that passes: routing says
+                        // whether anything is worth waiting for.
+                        oath_inference::chain::Next::Stop(
+                            oath_inference::chain::Stopped::Spent,
+                        ) if passing.is_some() => attempting = None,
                         oath_inference::chain::Next::Stop(stopped) => {
                             let spent = format!(
                                 "the attempt chain made its {} invocations",
@@ -3255,6 +3252,26 @@ impl TurnRunner<'_> {
                 }
             };
 
+            // An answer its provider cut off and goes on with is gone on with,
+            // and is then what it is as a whole.
+            let (invocation_id, result, settled) = if result.unfinished.is_some() {
+                let cut = going_on::CutAnswer {
+                    route: &route,
+                    context_manifest_id: compiled.manifest.id,
+                    adapter: &adapter,
+                    request: sent,
+                    invocation_id,
+                    result,
+                    last: final_call.is_some(),
+                };
+                match self.go_on(handle, turn_id, progress, budget, cut).await? {
+                    going_on::WentOn::Answered(id, result) => (id, *result, true),
+                    going_on::WentOn::Cancelled => return Ok(LoopOutcome::Cancelled),
+                }
+            } else {
+                (invocation_id, result, false)
+            };
+
             // Interpreted before the invocation is closed, because the
             // mechanism it records is known only from the answer: it is set
             // when a value was produced, and absent otherwise. An answer cut
@@ -3266,6 +3283,16 @@ impl TurnRunner<'_> {
                 progress
                     .reasoning
                     .retain(|kept| !carried.let_go.contains(&kept.response));
+            }
+            if let Some(note) = result.learned {
+                self.noted(
+                    handle,
+                    turn_id,
+                    progress,
+                    invocation_id,
+                    route.selected_deployment_id,
+                    note,
+                )?;
             }
             // The reasoning the answer left, held for the turn's later calls
             // to its deployment.
@@ -3296,21 +3323,26 @@ impl TurnRunner<'_> {
                 Checked::Valid(_) => mechanism,
                 Checked::Nothing | Checked::Rejected { .. } => None,
             };
-            self.close_invocation(
-                handle,
-                turn_id,
-                progress,
-                invocation_id,
-                InvocationCompletion::completed(result.usage, result.finish_reason)
-                    .with_mechanism(recorded_mechanism)
-                    .carrying(carried_counts(&result)),
-            )?;
-            // The turn's last call past its tool-call limit ends it whatever
-            // it spent, so what its usage crosses does not lose its answer.
-            if let Err(exhausted) = budget.record_usage(&result.usage)
-                && final_call.is_none()
-            {
-                return Err(StopReason::Budget(exhausted));
+            // One gone on with was ended and charged for as each of its calls
+            // was.
+            if !settled {
+                self.close_invocation(
+                    handle,
+                    turn_id,
+                    progress,
+                    invocation_id,
+                    InvocationCompletion::completed(result.usage, result.finish_reason)
+                        .with_mechanism(recorded_mechanism)
+                        .carrying(carried_counts(&result)),
+                )?;
+                // The turn's last call past its tool-call limit ends it
+                // whatever it spent, so what its usage crosses does not lose its
+                // answer.
+                if let Err(exhausted) = budget.record_usage(&result.usage)
+                    && final_call.is_none()
+                {
+                    return Err(StopReason::Budget(exhausted));
+                }
             }
 
             // A result that is not a shape permits ends the turn. Not a host
@@ -3320,12 +3352,42 @@ impl TurnRunner<'_> {
             let interpreted =
                 interpretation.map_err(|error| StopReason::Failed(error.to_string()))?;
 
+            // A refusal is the whole of its answer, and no harness action: it
+            // ends the turn, unless its person named the model that then
+            // answers in its place.
+            //
+            // `REFUSED`, not `TURN_COMPLETE`: the loop stopped because the model
+            // declined, and a reader who cannot tell that apart from a turn that
+            // answered has lost the distinction turns on. It is not `FAILED`
+            // either. Nothing malfunctioned, the provider answered, the
+            // invocation is `COMPLETED`, and `LoopOutcome::Refused` maps to
+            // `TurnStatus::Completed` for exactly that reason. The task is not
+            // touched: a refusal leaves it as it was, unsatisfied.
+            if let Some(declined) = &interpreted.refusal {
+                let model = self
+                    .router
+                    .registry()
+                    .get(route.selected_deployment_id)
+                    .map_or_else(
+                        || route.selected_model_id.to_string(),
+                        |entry| entry.model.name.clone(),
+                    );
+                if self.declined(handle, turn_id, progress, invocation_id, model, declined)? {
+                    continue;
+                }
+                progress.assistant_message = Some(declined.message.clone());
+                return Ok(LoopOutcome::Refused);
+            }
+
             // An answer cut off is never acted on and never the turn's answer.
             // Its text is recorded as said and marked, its calls stay on its
             // invocation, none of them run or made an operation, and the model
             // is called once more with the host's note; a second in a row fails
             // the turn. The note was this call's, and is given again only if
             // this answer earns it.
+            for text in &interpreted.progress {
+                self.record_said_working(handle, turn_id, progress, invocation_id, text)?;
+            }
             if self.answer_untaken(handle, turn_id, progress, &interpreted, cut_off)? {
                 continue;
             }
@@ -3343,13 +3405,7 @@ impl TurnRunner<'_> {
 
             if interpreted.has_answer() {
                 progress.assistant_message = Some(interpreted.assistant_text.clone());
-                self.record_message(
-                    handle,
-                    turn_id,
-                    progress,
-                    &interpreted.assistant_text,
-                    false,
-                )?;
+                self.record_message(handle, turn_id, progress, &interpreted.assistant_text, None)?;
             }
 
             // The call that followed the tool-call limit was the turn's last:
@@ -3363,36 +3419,6 @@ impl TurnRunner<'_> {
                 .filter(|_| progress.output_contract.is_some()))
             {
                 return Err(StopReason::Budget(reached));
-            }
-
-            // A refusal is provider output, not a harness action. It ends the
-            // turn because there is nothing to continue from.
-            //
-            // `REFUSED`, not `TURN_COMPLETE`: the loop stopped because the model
-            // declined, and a reader who cannot tell that apart from a turn that
-            // answered has lost the distinction turns on. It is not `FAILED`
-            // either. Nothing malfunctioned, the provider answered, the
-            // invocation is `COMPLETED`, and `LoopOutcome::Refused` maps to
-            // `TurnStatus::Completed` for exactly that reason.
-            //
-            // `interpret` has already refused a refusal beside a tool call, so
-            // reaching here with actions outstanding is impossible; the guard
-            // stays because this function must not depend on the order of
-            // checks in another.
-            if let Some(message) = &interpreted.refusal
-                && !interpreted.has_actions()
-            {
-                // The refusal becomes the answer only when the model gave no
-                // other one. A response may carry both, and overwriting the
-                // text with the decline would discard the part the user
-                // actually asked for.
-                if !interpreted.has_answer() {
-                    progress.assistant_message = Some(message.clone());
-                }
-                // The task is deliberately not touched. A refusal leaves it
-                // exactly as it was, unsatisfied, and what happens next is task
-                // policy rather than this loop's guess.
-                return Ok(LoopOutcome::Refused);
             }
 
             // A call waits on a principal's answer. The turn stops here holding
@@ -3508,7 +3534,13 @@ impl TurnRunner<'_> {
             progress.answers.empty = 0;
             progress.answers.cut_off += 1;
             if interpreted.has_answer() {
-                self.record_message(handle, turn_id, progress, &interpreted.assistant_text, true)?;
+                self.record_message(
+                    handle,
+                    turn_id,
+                    progress,
+                    &interpreted.assistant_text,
+                    Some(CutBy::OutputLimit),
+                )?;
             }
             if progress.answers.cut_off > MAX_ANSWER_RETRIES {
                 progress.answers.failure = Some(oath_core::session::AnswerFailure::CutOff);
@@ -3520,11 +3552,31 @@ impl TurnRunner<'_> {
             }
             progress.answers.note = Some(Box::new(situation::answer_note(
                 "host.answer_cut_off",
-                CUT_OFF_OBSERVATION,
+                &going_on::with_calls(
+                    CUT_OFF_OBSERVATION,
+                    interpreted.actions.iter().map(HarnessAction::call),
+                ),
             )));
             return Ok(true);
         }
         progress.answers.cut_off = 0;
+        // One that only says what the model is doing has another call follow it.
+        if interpreted.is_empty() && !interpreted.progress.is_empty() {
+            progress.answers.only_progress += 1;
+            if progress.answers.only_progress > MAX_PROGRESS_ALONE {
+                progress.answers.failure = Some(oath_core::session::AnswerFailure::Empty);
+                return Err(StopReason::Failed(format!(
+                    "the model said what it was doing and did nothing, {} times in a row",
+                    progress.answers.only_progress
+                )));
+            }
+            progress.answers.note = Some(Box::new(situation::answer_note(
+                "host.answer_only_progress",
+                PROGRESS_ONLY_OBSERVATION,
+            )));
+            return Ok(true);
+        }
+        progress.answers.only_progress = 0;
         // An empty answer, whitespace alone included, is nudged once, and a
         // second in a row fails the turn.
         if interpreted.is_empty() {
@@ -3545,15 +3597,15 @@ impl TurnRunner<'_> {
         Ok(false)
     }
 
-    /// Record the model's `text` as its assistant message, `cut_off` where
-    /// the provider cut the answer off, so every client shows it so.
+    /// Record the model's `text` as its assistant message, and what cut it off
+    /// where anything did, so every client shows it so.
     fn record_message(
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
         text: &str,
-        cut_off: bool,
+        cut_by: Option<CutBy>,
     ) -> Result<(), StopReason> {
         progress.last_event = self
             .commit(
@@ -3568,7 +3620,47 @@ impl TurnRunner<'_> {
                                 oath_core::artifact::ArtifactKind::Report,
                             )
                             .map_err(StopReason::Host)?,
-                            cut_off,
+                            cut_off: cut_by.is_some(),
+                            cut_by,
+                        },
+                    ),
+                )
+                .principal(handle.principal_id)
+                .session(handle.session_id)
+                .turn(turn_id)
+                .task(progress.task.id)
+                .agent(handle.agent_id)
+                .caused_by(progress.last_event),
+                Vec::new(),
+            )?
+            .id;
+        Ok(())
+    }
+
+    /// Record what the model wrote for its person as it worked, in the call
+    /// `invocation_id`.
+    fn record_said_working(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        invocation_id: InvocationId,
+        text: &str,
+    ) -> Result<(), StopReason> {
+        progress.last_event = self
+            .commit(
+                NewEvent::builder(
+                    StreamRef::session(handle.session_id),
+                    self.clock.now(),
+                    DomainEvent::AssistantProgressRecorded(
+                        oath_core::event::AssistantProgressRecorded {
+                            invocation_id,
+                            content: externalize(
+                                self.artifacts,
+                                text,
+                                oath_core::artifact::ArtifactKind::Report,
+                            )
+                            .map_err(StopReason::Host)?,
                         },
                     ),
                 )
@@ -4411,6 +4503,7 @@ impl TurnRunner<'_> {
         if !self.catalog.is_childs() {
             tools.push(crate::questions::descriptor());
         }
+        crate::examples::give(&mut tools);
         if let Some(extensions) = self.catalog.extensions() {
             if !self.catalog.is_childs() {
                 tools.extend(crate::extensions::descriptors(extensions.tool_policy()));
@@ -5798,6 +5891,7 @@ impl TurnRunner<'_> {
             error_class,
             reasoning_carried,
             billing,
+            goes_on,
         } = completion;
         progress.last_event = self
             .commit(
@@ -5819,6 +5913,7 @@ impl TurnRunner<'_> {
                             error_class,
                             reasoning_carried,
                             billing: Some(billing),
+                            goes_on,
                         },
                     ),
                 )
@@ -7244,6 +7339,8 @@ struct InvocationCompletion {
     reasoning_carried: Option<oath_core::inference::ReasoningCarriedCounts>,
     /// What is known of what the call was billed.
     billing: Billing,
+    /// Whether another call goes on with its answer.
+    goes_on: bool,
 }
 
 impl InvocationCompletion {
@@ -7256,12 +7353,20 @@ impl InvocationCompletion {
             error_class: None,
             reasoning_carried: None,
             billing: Billing::Reported,
+            goes_on: false,
         }
     }
 
     /// The same completion, recording how a structured value was produced.
     const fn with_mechanism(mut self, mechanism: Option<StructuredOutputMechanism>) -> Self {
         self.structured_output_mechanism = mechanism;
+        self
+    }
+
+    /// The same completion, saying whether another call goes on with its
+    /// answer.
+    const fn going_on(mut self, goes_on: bool) -> Self {
+        self.goes_on = goes_on;
         self
     }
 
@@ -7301,8 +7406,11 @@ impl InvocationCompletion {
                 input_tokens: 0,
                 output_tokens: 0,
                 reasoning_tokens: None,
+                thinking_tokens: None,
                 cached_input_tokens: None,
                 cache_write_tokens: None,
+                lasting_cache_write_tokens: None,
+                price_percent: None,
                 cost_micros: None,
                 provider_reported: false,
                 cost_source: None,
@@ -7312,6 +7420,7 @@ impl InvocationCompletion {
             error_class: None,
             reasoning_carried: None,
             billing,
+            goes_on: false,
         }
     }
 
@@ -7326,6 +7435,7 @@ impl InvocationCompletion {
             error_class: None,
             reasoning_carried: None,
             billing,
+            goes_on: false,
         }
     }
 
@@ -7351,8 +7461,11 @@ impl InvocationCompletion {
                 input_tokens: 0,
                 output_tokens: 0,
                 reasoning_tokens: None,
+                thinking_tokens: None,
                 cached_input_tokens: None,
                 cache_write_tokens: None,
+                lasting_cache_write_tokens: None,
+                price_percent: None,
                 cost_micros: None,
                 provider_reported: false,
                 cost_source: None,
@@ -7362,6 +7475,7 @@ impl InvocationCompletion {
             error_class: None,
             reasoning_carried: None,
             billing: Billing::Reported,
+            goes_on: false,
         }
     }
 }
@@ -7691,6 +7805,7 @@ fn refusal_result(
         usage: error.usage.as_deref().copied().unwrap_or_default(),
         items: vec![oath_inference::contract::InferenceOutputItem::Refusal {
             message: error.message,
+            category: error.provider_code,
         }],
         provider_request_id: None,
         provider_response_id: None,
@@ -7698,6 +7813,9 @@ fn refusal_result(
         reasoning_state: None,
         reasoning_carried: None,
         reasoning_unkept: None,
+        learned: None,
+        unfinished: None,
+        allowances: Vec::new(),
         reached: error.reached,
     }
 }
@@ -7787,34 +7905,6 @@ pub(crate) fn provider_words(
     error
 }
 
-/// Run `request` as a stream, handing each piece of text to `on_text` as it
-/// arrives, and return the answer its completion carries: the same result an
-/// invoked call returns, since the adapters build both from one reading. Text
-/// from a call that then fails was never an answer. A failure's words are the
-/// provider's, so each is [`provider_words`].
-async fn streamed(
-    adapter: &dyn ProviderAdapter,
-    request: InferenceRequest,
-    mut on_text: impl FnMut(String),
-) -> Result<InferenceResult, oath_inference::ProviderError> {
-    use futures_util::StreamExt as _;
-    let mut stream = adapter.stream(request).await.map_err(provider_words)?;
-    let mut answer = None;
-    while let Some(event) = stream.next().await {
-        match event.map_err(provider_words)? {
-            StreamEvent::TextDelta { text } if !text.is_empty() => on_text(text),
-            StreamEvent::Completed(result) => answer = Some(*result),
-            _ => {}
-        }
-    }
-    answer.ok_or_else(|| {
-        oath_inference::ProviderError::new(
-            oath_inference::ErrorClass::Unknown,
-            "the model's stream ended without an answer",
-        )
-    })
-}
-
 /// A call that was never run, for `why`: `CANCELLED` where whoever made it gave
 /// it up, and otherwise a definite failure.
 pub(crate) fn not_run(
@@ -7858,8 +7948,15 @@ pub(crate) fn ended_for_taint(ended: &[oath_core::ids::ProcessId]) -> String {
     )
 }
 
+mod calling;
 mod context;
+mod declined;
+mod expected;
+mod going_on;
+mod noted;
 mod python_result;
+mod waiting;
+pub use going_on::{LOST_OBSERVATION, WINDOW_OBSERVATION};
 use python_result::{
     failed_and_late, joined_room, joined_section, lines_of, next_kernel, output_lines, produced,
     python_outcome, restart_note, where_it_stopped,

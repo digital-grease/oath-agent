@@ -35,6 +35,7 @@ use oath_protocol::event_name::{PublicEvent, WITHHELD, public_name};
 /// is the distinction that makes the check worth having.
 const TRANSIENT: &[PublicEvent] = &[
     PublicEvent::AgentOutputDelta,
+    PublicEvent::AgentThinkingDelta,
     PublicEvent::DaemonStopping,
     PublicEvent::SessionCaughtUp,
     PublicEvent::EvalDraftsWaiting,
@@ -77,6 +78,7 @@ fn samples() -> Vec<DomainEvent> {
         }),
         DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
             cut_off: false,
+            cut_by: None,
             content: ContentRef::inline("an answer").expect("short enough to inline"),
         }),
         DomainEvent::TurnStarted(TurnStarted {
@@ -229,6 +231,30 @@ fn samples() -> Vec<DomainEvent> {
             version: 3,
             changed: vec![TaskStateField::Status],
         }),
+        DomainEvent::InferenceWaiting(oath_core::event::InferenceWaiting {
+            deployment_id: oath_core::ids::DeploymentId::generate(),
+            deployment: "sonnet".to_owned(),
+            error_class: oath_core::inference::RetryReason::RateLimit,
+            until: oath_core::time::Timestamp::UNIX_EPOCH,
+        }),
+        DomainEvent::InferenceRefused(oath_core::event::InferenceRefused {
+            invocation_id: InvocationId::generate(),
+            model: "opus".to_owned(),
+            blocked: false,
+            category: Some("bio".to_owned()),
+            message: "I can't help with that".to_owned(),
+            answered_by: Some("sonnet".to_owned()),
+        }),
+        DomainEvent::AssistantProgressRecorded(oath_core::event::AssistantProgressRecorded {
+            invocation_id: InvocationId::generate(),
+            content: ContentRef::inline("looking in the parser first").expect("short"),
+        }),
+        DomainEvent::InferenceNoted(oath_core::event::InferenceNoted {
+            deployment: "sonnet".to_owned(),
+            note: oath_core::inference::ServingNote::LongPrompt {
+                over_input_tokens: 100_000,
+            },
+        }),
         DomainEvent::InferenceInvocationCompleted(InferenceInvocationCompleted {
             invocation_id: InvocationId::generate(),
             finish_reason: FinishReason::Stop,
@@ -236,8 +262,11 @@ fn samples() -> Vec<DomainEvent> {
                 input_tokens: 10,
                 output_tokens: 2,
                 reasoning_tokens: None,
+                thinking_tokens: None,
                 cached_input_tokens: None,
                 cache_write_tokens: None,
+                lasting_cache_write_tokens: None,
+                price_percent: None,
                 cost_micros: None,
                 provider_reported: true,
                 cost_source: None,
@@ -246,6 +275,7 @@ fn samples() -> Vec<DomainEvent> {
             error_class: None,
             reasoning_carried: None,
             billing: None,
+            goes_on: false,
         }),
         // The design approvals.
         DomainEvent::ApprovalRequested(oath_core::event::ApprovalRequested {
@@ -1043,6 +1073,7 @@ fn an_answer_cut_off_says_so_on_its_frame_and_one_that_was_not_is_as_before() {
     // the field.
     let mut completed = AssistantMessageCompleted {
         cut_off: false,
+        cut_by: None,
         content: ContentRef::inline("an answer").expect("short enough to inline"),
     };
     let event = DomainEvent::AssistantMessageCompleted(completed.clone());
@@ -1051,10 +1082,18 @@ fn an_answer_cut_off_says_so_on_its_frame_and_one_that_was_not_is_as_before() {
         serde_json::json!({ "content": { "text": "an answer" } })
     );
     completed.cut_off = true;
-    let event = DomainEvent::AssistantMessageCompleted(completed);
+    let event = DomainEvent::AssistantMessageCompleted(completed.clone());
     assert_eq!(
         oath_protocol::event_body(&event).expect("exposed"),
         serde_json::json!({ "content": { "text": "an answer" }, "cut_off": true })
+    );
+    completed.cut_by = Some(oath_core::event::CutBy::CallFailed);
+    let event = DomainEvent::AssistantMessageCompleted(completed);
+    assert_eq!(
+        oath_protocol::event_body(&event).expect("exposed"),
+        serde_json::json!({
+            "content": { "text": "an answer" }, "cut_off": true, "cut_by": "CALL_FAILED"
+        })
     );
 }
 
@@ -1300,6 +1339,7 @@ fn a_turns_ending_and_usage_and_a_held_task_cross_naming_no_deployment_identity(
             input_tokens: 12_300,
             output_tokens: 1_100,
             reasoning_tokens: None,
+            thinking_tokens: None,
             cached_input_tokens: Some(8_000),
             cache_write_tokens: None,
             cost_micros: None,

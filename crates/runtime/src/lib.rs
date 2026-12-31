@@ -545,6 +545,7 @@ pub mod editor;
 pub mod effective;
 pub mod error;
 pub mod eval;
+mod examples;
 pub mod extensions;
 pub mod first_run;
 pub mod gateway;

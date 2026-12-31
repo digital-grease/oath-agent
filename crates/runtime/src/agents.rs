@@ -3905,6 +3905,7 @@ mod tests {
                     context_manifest_id: world.next_id(),
                     attempt_index: 1,
                     retry_of_invocation_id: None,
+                    continues_invocation_id: None,
                     retry_reason: None,
                     admitted: Some(admitted),
                 }),
@@ -3919,6 +3920,7 @@ mod tests {
                     error_class: None,
                     reasoning_carried: None,
                     billing,
+                    goes_on: false,
                 }),
             ));
         }

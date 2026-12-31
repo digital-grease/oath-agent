@@ -93,6 +93,8 @@ impl Lab {
                 .with_retry_timing(oath_runtime::live::RetryTiming {
                     backoff: [std::time::Duration::ZERO; 2],
                     longest_wait: std::time::Duration::from_secs(30),
+                    // A test waits for no limit to pass.
+                    patience: Some(std::time::Duration::ZERO),
                 }),
         )
         .unwrap()

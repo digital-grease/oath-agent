@@ -548,6 +548,13 @@ pub struct SemanticMessage {
     /// was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<AnsweredCall>,
+    /// On what the model wrote beside its tool calls in the turn compiled for,
+    /// which of the turn's model calls wrote it, counted as
+    /// [`AnsweredCall::response`] counts them: a renderer puts it before that
+    /// answer's calls, where the model did. A placement, never a standing.
+    /// Omitted when absent, as [`Self::call`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<u32>,
 }
 
 impl SemanticMessage {
@@ -565,6 +572,7 @@ impl SemanticMessage {
             attachments: Vec::new(),
             stable: false,
             call: None,
+            beside: None,
         }
     }
 
@@ -572,6 +580,14 @@ impl SemanticMessage {
     #[must_use]
     pub fn stable(mut self) -> Self {
         self.stable = true;
+        self
+    }
+
+    /// The same message, written beside the calls of the turn's model call
+    /// `response`.
+    #[must_use]
+    pub const fn beside(mut self, response: u32) -> Self {
+        self.beside = Some(response);
         self
     }
 
@@ -625,6 +641,9 @@ pub struct Attachment {
     /// before this field existed reads back as it was.
     #[serde(default, skip_serializing_if = "is_normal")]
     pub sensitivity: crate::sensitivity::Sensitivity,
+    /// An image's size, where it is known: what its cost is counted by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<crate::image::Pixels>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference.
@@ -1062,6 +1081,7 @@ mod tests {
             modality: Modality::Image,
             mime_type: "image/png".into(),
             sensitivity,
+            pixels: None,
         };
         assert!(!attachment(Sensitivity::PublicMetadata).stays_on_host());
         assert!(!attachment(Sensitivity::Normal).stays_on_host());

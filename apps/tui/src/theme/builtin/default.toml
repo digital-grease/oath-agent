@@ -24,6 +24,8 @@ prompt = { bold = true }
 prompt_mark = { fg = "accent", bold = true }
 answer_label = { dim = true }
 streaming = { italic = true }
+progress = { dim = true }
+thinking = { italic = true }
 
 # An answer's Markdown, drawn rather than shown.
 heading = { bold = true }

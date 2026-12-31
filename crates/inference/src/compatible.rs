@@ -16,8 +16,14 @@
 //! it makes is to an address there and nowhere else.
 //!
 //! Rendering is the harness's: the system policy and the agent contract as a
-//! `system` message, everything else as one `user` message. Nothing is kept at
-//! the server between calls. An image `artifact.view` shows the model makes
+//! `system` message, everything else as one `user` message, and the turn's calls
+//! after it as `tool_calls` and `tool` messages, at every level its model
+//! reasons at. The reasoning an answer's calls came with goes back with them
+//! for the rest of the turn, in the field its server gave it in: some servers
+//! refuse a call without it, and one whose model has no use for it drops it in
+//! its template. A server that refuses either is sent the call again without
+//! it, and neither again (`without`). Nothing is kept at the server between
+//! calls. An image `artifact.view` shows the model makes
 //! that message's content a list of parts, the image an `image_url` data URL
 //! right after the text of the result that showed it, to a deployment that
 //! declares `IMAGE`: the format's tool messages carry text alone, and the
@@ -43,22 +49,26 @@ use std::time::Duration;
 use async_trait::async_trait;
 use http::header::{HeaderName, HeaderValue};
 use oath_core::ids::InvocationId;
-use oath_core::inference::{FinishReason, ModelConstraints, ReasoningIntensity, Usage};
+use oath_core::inference::{
+    FinishReason, ModelConstraints, ReasoningIntensity, ServingNote, Usage,
+};
 use serde_json::{Value, json};
 
 use crate::contract::{
-    InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
-    StreamEvent, ToolCall,
+    Arrived, InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream,
+    ProviderAdapter, ReasoningCarried, ReasoningState, StreamEvent, ToolCall,
 };
 use crate::credential::{CredentialBinding, CredentialResolver};
 use crate::error::{ErrorClass, ProviderError};
+use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through, split,
-    tool_names, transport_error,
+    Answered, Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through,
+    refused_as_asked, split, tool_names, transport_error,
 };
 
-/// How long one call may take, when the deployment names no limit.
+/// How long one call answered whole may take, and a streamed one to begin,
+/// when the deployment names no limit.
 ///
 /// **Provisional.** A local model on modest hardware answers slowly, and its
 /// first call may load it; ten minutes bounds a hung server without cutting
@@ -93,6 +103,10 @@ pub struct CompatibleAdapter {
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
     bounds: crate::sse::StreamBounds,
+    /// What its server takes, as far as it has refused anything.
+    takes: Mutex<Takes>,
+    /// The schemas its server refused.
+    refused: fitting::Refused,
 }
 
 impl std::fmt::Debug for CompatibleAdapter {
@@ -118,6 +132,8 @@ impl CompatibleAdapter {
             transport,
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
+            takes: Mutex::new(Takes::ALL),
+            refused: fitting::Refused::default(),
         }
     }
 
@@ -152,7 +168,21 @@ impl CompatibleAdapter {
         // Prepared on the calling thread: a caller of this is not on the
         // async executor, where the adapter's own calls prepare off it.
         let prepared = crate::scale::prepare_here(request, self.image_target());
-        self.render_with(request, Images::Sent(&prepared))
+        self.render_with(request, Images::Sent(&prepared), self.takes())
+            .map(|rendering| (rendering.body, rendering.names))
+    }
+
+    /// Whether an answer's reasoning is kept for the turn's next call.
+    fn keeps(&self, request: &InferenceRequest) -> bool {
+        request.keeps_reasoning && self.takes().carries
+    }
+
+    /// What its server takes, as far as it has refused anything.
+    fn takes(&self) -> Takes {
+        *self
+            .takes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// What a call's images are scaled to: the native edge its model
@@ -162,14 +192,15 @@ impl CompatibleAdapter {
     }
 
     /// As [`Self::render`], its images written as their call prepared them
-    /// or, to be measured, left empty. A request it cannot render is never
-    /// sent.
+    /// or, to be measured, left empty, sending what `takes` says its server
+    /// takes. A request it cannot render is never sent.
     fn render_with(
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
-    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
-        self.rendered_with(request, images)
+        takes: Takes,
+    ) -> Result<Rendering, ProviderError> {
+        self.rendered_with(request, images, takes)
             .map_err(ProviderError::not_sent)
     }
 
@@ -178,16 +209,17 @@ impl CompatibleAdapter {
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
-    ) -> Result<(Value, HashMap<String, String>), ProviderError> {
+        takes: Takes,
+    ) -> Result<Rendering, ProviderError> {
         // A turn's calls go as the wire's own `tool_calls` and `tool`
-        // messages where the request asks for no reasoning: a server that
-        // reasons may want the reasoning the model wrote sent back with the
-        // calls it made, which the host does not keep, so with a reasoning
-        // level each result is headed by its call in the user message instead.
-        let pairing = if request.reasoning == ReasoningIntensity::Off {
-            Pairing::Native
-        } else {
+        // messages, at every level its model reasons at; to a server that
+        // refused them so while its model reasons, each result is headed by
+        // its call in the user message instead.
+        let reasons = request.reasoning != ReasoningIntensity::Off;
+        let pairing = if reasons && !takes.pairs {
             Pairing::Text
+        } else {
+            Pairing::Native
         };
         let rendered = split(request, &self.deployment.constraints, images, pairing)?;
         let constraints = &self.deployment.constraints;
@@ -225,16 +257,36 @@ impl CompatibleAdapter {
                     .collect(),
             ),
         };
-        let Rendered { system, pairs, .. } = rendered;
+        let Rendered {
+            system,
+            pairs,
+            words,
+            ..
+        } = rendered;
         let mut messages = Vec::new();
         if !system.is_empty() {
             messages.push(json!({ "role": "system", "content": system.join("\n\n") }));
         }
         messages.push(json!({ "role": "user", "content": content }));
         // Each answer's calls as an assistant message of its `tool_calls`,
-        // then a `tool` message for what each returned.
+        // then a `tool` message for what each returned. With them goes the
+        // reasoning that led to them, in the field it came in, where the turn
+        // kept that answer's: some servers refuse a call without it, and a
+        // server's template drops what its model has no use for.
+        let paired = !pairs.is_empty();
+        let mut carried = Vec::new();
         for answer in answers(&pairs) {
-            let calls: Vec<Value> = answer
+            let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
+            let kept = answer
+                .first()
+                .filter(|_| takes.carries && request.keeps_reasoning)
+                .and_then(|first| request.carried_for(first.response))
+                .and_then(|kept| kept.state.order(&names).map(|order| (kept, order)));
+            let ordered: Vec<_> = match &kept {
+                Some((_, order)) => order.iter().map(|&at| &answer[at]).collect(),
+                None => answer.iter().collect(),
+            };
+            let calls: Vec<Value> = ordered
                 .iter()
                 .map(|pair| {
                     json!({
@@ -244,11 +296,24 @@ impl CompatibleAdapter {
                     })
                 })
                 .collect();
-            // An empty content rather than none: some servers require the
-            // key, and every one takes it empty beside `tool_calls`.
-            messages.push(json!({ "role": "assistant", "content": "", "tool_calls": calls }));
+            // What the model wrote beside them, and an empty content rather than
+            // none: some servers require the key, and every one takes it empty
+            // beside `tool_calls`.
+            let written = answer
+                .first()
+                .and_then(|pair| words.get(&pair.response))
+                .map_or("", String::as_str);
+            let mut said = json!({ "role": "assistant", "content": written, "tool_calls": calls });
+            if let Some((kept, _)) = kept.filter(|(kept, _)| kept.fits) {
+                for (field, reasoning) in kept.state.items().filter_map(Value::as_object).flatten()
+                {
+                    said[field] = reasoning.clone();
+                }
+                carried.push(kept.response);
+            }
+            messages.push(said);
             let mut shown: Vec<Value> = Vec::new();
-            for pair in answer {
+            for pair in ordered {
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": pair.call_id,
@@ -278,19 +343,33 @@ impl CompatibleAdapter {
             "max_tokens": max_tokens,
             "stream": false,
         });
+        let mut strict = false;
         if !tools.is_empty() {
             body["tools"] = Value::Array(
                 tools
                     .into_iter()
                     .map(|(rendered, tool)| {
-                        json!({
-                            "type": "function",
-                            "function": {
-                                "name": rendered,
-                                "description": tool.description,
-                                "parameters": tool.input_schema,
+                        // Held to its schema where a server can hold a call to
+                        // one, which vLLM does only where it is asked to: without
+                        // it, a call its model writes wrong is text to it.
+                        let (description, parameters) = fitting::told(&tool);
+                        let fitted = takes
+                            .strict
+                            .then(|| fitting::fitted(&parameters, &fitting::OPENAI))
+                            .flatten();
+                        let mut function = json!({
+                            "name": rendered,
+                            "description": description,
+                        });
+                        match fitted {
+                            Some(fitted) => {
+                                strict = true;
+                                function["parameters"] = fitted;
+                                function["strict"] = Value::Bool(true);
                             }
-                        })
+                            None => function["parameters"] = parameters.into_owned(),
+                        }
+                        json!({ "type": "function", "function": function })
                     })
                     .collect(),
             );
@@ -323,18 +402,29 @@ impl CompatibleAdapter {
             body["reasoning_effort"] = Value::String(effort.to_owned());
         }
         if let Some(schema) = &request.output_schema {
-            if !self.natively_represents(schema) {
+            let fitted = self
+                .natively_represents(schema)
+                .then(|| fitting::fitted(schema, &fitting::OPENAI))
+                .flatten();
+            let Some(schema) = fitted else {
                 return Err(ProviderError::new(
                     ErrorClass::UnsupportedParameter,
                     "this deployment does not declare structured output for this schema",
                 ));
-            }
+            };
             body["response_format"] = json!({
                 "type": "json_schema",
                 "json_schema": { "name": "result", "schema": schema, "strict": true },
             });
         }
-        Ok((body, names))
+        Ok(Rendering {
+            body,
+            names,
+            paired: paired && reasons,
+            strict,
+            carried,
+            lost: Lost::default(),
+        })
     }
 
     fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
@@ -364,9 +454,81 @@ impl CompatibleAdapter {
         Ok(headers)
     }
 
-    async fn send(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
+    /// `request` answered, whole or `streamed`, sent again without each thing
+    /// its server refuses it for that it may be sent without. Each time it is
+    /// sent with less, so it ends.
+    async fn answered(
+        &self,
+        request: &InferenceRequest,
+        streamed: bool,
+    ) -> Result<Answered, ProviderError> {
         let prepared = crate::scale::prepare_off_executor(request, self.image_target()).await?;
-        let (body, names) = self.render_with(request, Images::Sent(&prepared))?;
+        let mut takes = self.takes();
+        let mut learned = takes;
+        // What was sent before holding calls to their schemas was given up, and
+        // whether that was tried on a server that named nothing.
+        let (mut before, mut guessed) = (None, false);
+        let mut lost = Lost::default();
+        loop {
+            let mut rendering = self.render_with(request, Images::Sent(&prepared), takes)?;
+            rendering.lost = lost.clone();
+            let carried = rendering.carried.clone();
+            let used = (rendering.paired, !carried.is_empty(), rendering.strict);
+            let sent = if streamed {
+                self.open(request.clone(), rendering)
+                    .await
+                    .map(Answered::Streamed)
+            } else {
+                self.post(request, rendering)
+                    .await
+                    .map(|result| Answered::Whole(Box::new(result)))
+            };
+            let error = match sent {
+                Ok(answered) => {
+                    *self
+                        .takes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = learned;
+                    return Ok(answered);
+                }
+                Err(error) => error,
+            };
+            // What was left out on a guess is put back where that was not it.
+            if let Some(sent) = before.take() {
+                (takes, learned) = sent;
+            }
+            let guess = !guessed;
+            let Some((less, for_life)) = without(takes, used, guess, &error) else {
+                return Err(self.refused.noting(request.output_schema.as_ref(), error));
+            };
+            if less.strict != takes.strict && !names_strict(&error) {
+                before = Some((takes, learned));
+                guessed = true;
+            }
+            if for_life {
+                learned = less;
+                if less.pairs != takes.pairs {
+                    lost.learned = Some(ServingNote::CallsAsText);
+                } else if less.carries != takes.carries {
+                    lost.learned = Some(ServingNote::ReasoningNotCarried);
+                }
+            }
+            if takes.carries && !less.carries {
+                lost.responses = carried;
+                lost.why.clone_from(&error.message);
+            }
+            takes = less;
+        }
+    }
+
+    /// Send `rendering`, `request`'s body, unstreamed.
+    async fn post(
+        &self,
+        request: &InferenceRequest,
+        rendering: Rendering,
+    ) -> Result<InferenceResult, ProviderError> {
+        let kept = Kept::of(&rendering, self.keeps(request));
+        let Rendering { body, names, .. } = rendering;
         // Resolved after rendering, so a request this deployment cannot carry
         // never reads the credential at all.
         let headers = self.headers()?;
@@ -384,10 +546,192 @@ impl CompatibleAdapter {
             )
             .await
             .map_err(transport_error)?;
-        reached_through(
-            &response,
-            normalize(request, &response, &names, request.output_schema.is_some()),
+        reached_through(&response, normalize(request, &response, &names, &kept))
+    }
+}
+
+/// The fields servers give a model's reasoning in, as text.
+const REASONING_TEXT: [&str; 2] = ["reasoning_content", "reasoning"];
+
+/// The field a server that keeps its reasoning in parts gives them in.
+const REASONING_PARTS: &str = "reasoning_details";
+
+/// The reasoning `message` holds, each field its server gave it in; nothing
+/// where it holds none.
+fn reasoning_of(message: &Value) -> Option<Value> {
+    let given: serde_json::Map<String, Value> = REASONING_TEXT
+        .into_iter()
+        .filter(|field| {
+            message[*field]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        })
+        .chain(
+            message[REASONING_PARTS]
+                .as_array()
+                .filter(|parts| !parts.is_empty())
+                .map(|_| REASONING_PARTS),
         )
+        .map(|field| (field.to_owned(), message[field].clone()))
+        .collect();
+    (!given.is_empty()).then_some(Value::Object(given))
+}
+
+/// How long `reasoning` is, its fields' names left out.
+fn length_of(reasoning: &Value) -> usize {
+    reasoning
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(_, given)| {
+            given
+                .as_str()
+                .map_or_else(|| given.to_string().len(), str::len)
+        })
+        .sum()
+}
+
+/// What this adapter sends that a server may not take: all of it, until the
+/// server refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Takes {
+    /// The reasoning that led to a turn's calls, back with them.
+    carries: bool,
+    /// A turn's calls as calls while its model reasons.
+    pairs: bool,
+    /// That a call be held to its tool's schema.
+    strict: bool,
+}
+
+impl Takes {
+    const ALL: Self = Self {
+        carries: true,
+        pairs: true,
+        strict: true,
+    };
+}
+
+/// Whether `error` is a server that cannot hold a call to its tool's schema,
+/// saying so: a refusal, or its own failure to write the schema as a grammar.
+fn names_strict(error: &ProviderError) -> bool {
+    let said = error.message.to_lowercase();
+    if error.class == ErrorClass::InvalidToolSchema {
+        return true;
+    }
+    (refused_as_asked(error) || matches!(error.class, ErrorClass::ProviderInternal))
+        && ["strict", "grammar", "structural", "guided", "tools["]
+            .iter()
+            .any(|word| said.contains(word))
+}
+
+/// What to send of a request its server refused as `error` says, having sent
+/// calls while its model reasons where `paired` and their reasoning where
+/// `carried`; and whether that holds for the adapter's life once the call is
+/// answered. Nothing where neither could be the cause. `strict` says that it
+/// asked for calls to be held to their tools' schemas, and `guess` that a server
+/// that names nothing may never have heard of it.
+///
+/// A server renders these through its model's own template, and one that cannot
+/// may answer with a failure of its own rather than a refusal.
+fn without(
+    takes: Takes,
+    (paired, carried, strict): (bool, bool, bool),
+    guess: bool,
+    error: &ProviderError,
+) -> Option<(Takes, bool)> {
+    let said = error.message.to_lowercase();
+    let unheld = Takes {
+        strict: false,
+        ..takes
+    };
+    if strict && names_strict(error) {
+        return Some((unheld, true));
+    }
+    let template = error.class == ErrorClass::ProviderInternal
+        && ["template", "jinja"].iter().any(|word| said.contains(word));
+    if !refused_as_asked(error) && !template {
+        return None;
+    }
+    // One that speaks of the conversation, or of thinking, speaks of what follows.
+    let of_these = ["role", "message", "reasoning", "think", "assistant"]
+        .iter()
+        .any(|word| said.contains(word));
+    if guess && strict && !template && !of_these {
+        return Some((unheld, true));
+    }
+    if carried {
+        return Some((
+            Takes {
+                carries: false,
+                ..takes
+            },
+            true,
+        ));
+    }
+    // One that wants the reasoning a call was made with, which this turn has
+    // not kept, refuses this call and not every one.
+    let wants_reasoning = said.contains("reasoning") && !said.contains("reasoning_effort");
+    paired.then_some((
+        Takes {
+            pairs: false,
+            ..takes
+        },
+        !wants_reasoning,
+    ))
+}
+
+/// A call's body, rendered, and what it says of the turn's calls.
+struct Rendering {
+    body: Value,
+    /// The rendered tool names, back to the catalogue's.
+    names: HashMap<String, String>,
+    /// Whether it sends calls as calls while its model reasons.
+    paired: bool,
+    /// Whether it asks for any call to be held to its tool's schema.
+    strict: bool,
+    /// The model calls whose reasoning it carries.
+    carried: Vec<u32>,
+    /// What the call was refused for before it was sent so.
+    lost: Lost,
+}
+
+/// What a call was refused for and then sent without.
+#[derive(Debug, Clone, Default)]
+struct Lost {
+    /// The model calls whose reasoning it was, which the turn lets go of.
+    responses: Vec<u32>,
+    /// Why, in the server's words.
+    why: String,
+    /// What its person should know of the deployment for it.
+    learned: Option<ServingNote>,
+}
+
+/// What the reading of an answer keeps of its reasoning, and what became of the
+/// reasoning the call carried.
+#[derive(Debug, Clone)]
+struct Kept {
+    keep: bool,
+    carried: usize,
+    lost: Lost,
+}
+
+impl Kept {
+    fn of(rendering: &Rendering, keep: bool) -> Self {
+        Self {
+            keep,
+            carried: rendering.carried.len(),
+            lost: rendering.lost.clone(),
+        }
+    }
+
+    /// What became of what the call carried; nothing where it carried none.
+    fn carried(&self) -> Option<ReasoningCarried> {
+        let lost = &self.lost.responses;
+        (self.carried + lost.len() > 0).then(|| ReasoningCarried {
+            sent: self.carried + lost.len(),
+            withheld: lost.iter().map(|_| self.lost.why.clone()).collect(),
+            let_go: lost.clone(),
+        })
     }
 }
 
@@ -396,7 +740,7 @@ fn normalize(
     request: &InferenceRequest,
     response: &HttpResponse,
     names: &HashMap<String, String>,
-    schema_requested: bool,
+    kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     let request_id = response.header("x-request-id").map(str::to_owned);
     if !(200..300).contains(&response.status) {
@@ -405,18 +749,10 @@ fn normalize(
     let body: Value = serde_json::from_slice(&response.body)
         .map_err(|e| crate::error::not_json(response, request_id.as_deref(), &e))?;
     let usage = usage_of(&body["usage"]);
-    normalize_answer(
-        request,
-        &body,
-        names,
-        schema_requested,
-        request_id,
-        usage,
-        Ended::Whole,
-    )
-    // The answer arrived whole, and its usage, where the server gives one,
-    // is the whole.
-    .map_err(|error| error.with_usage(usage).reported())
+    normalize_answer(request, &body, names, request_id, usage, Ended::Whole, kept)
+        // The answer arrived whole, and its usage, where the server gives one,
+        // is the whole.
+        .map_err(|error| error.with_usage(usage).reported())
 }
 
 /// How an answer's message came to be read whole.
@@ -443,8 +779,11 @@ fn usage_of(usage: &Value) -> Usage {
         input_tokens: prompt.saturating_sub(cached.unwrap_or(0)),
         output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
         reasoning_tokens: None,
+        thinking_tokens: usage["completion_tokens_details"]["reasoning_tokens"].as_u64(),
         cached_input_tokens: cached,
         cache_write_tokens: None,
+        lasting_cache_write_tokens: None,
+        price_percent: None,
         cost_micros: None,
         provider_reported: true,
         cost_source: None,
@@ -456,10 +795,10 @@ fn normalize_answer(
     request: &InferenceRequest,
     body: &Value,
     names: &HashMap<String, String>,
-    schema_requested: bool,
     request_id: Option<String>,
     usage: Usage,
     ended: Ended,
+    kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     let Some(choice) = body["choices"].as_array().and_then(|c| c.first()) else {
         return Err(ProviderError::new(
@@ -492,6 +831,25 @@ fn normalize_answer(
         (Some("tool_calls" | "function_call"), None) => FinishReason::ToolCall,
         (Some(_), None) => FinishReason::Unknown,
     };
+    // A refusal, or an answer the server's filter stopped, is the whole of its
+    // answer.
+    let declined = match finish_reason {
+        FinishReason::Refusal => Some(refusal.unwrap_or_default()),
+        FinishReason::ContentFilter => {
+            Some("the server's content filter stopped the answer".to_owned())
+        }
+        _ => None,
+    };
+    if let Some(message) = declined {
+        return Ok(InferenceResult::declined(
+            request.invocation_id,
+            finish_reason,
+            message,
+            None,
+            usage,
+        )
+        .identified(request_id, body["id"].as_str()));
+    }
     let finished = matches!(finish_reason, FinishReason::Stop | FinishReason::ToolCall);
 
     let mut calls = Vec::new();
@@ -516,6 +874,11 @@ fn normalize_answer(
             Value::Null => String::new(),
             other => other.to_string(),
         };
+        // A field left out may have come as null.
+        let arguments = match request.tools.iter().find(|tool| tool.name == *name) {
+            Some(tool) => fitting::arguments_given(arguments, &tool.input_schema),
+            None => arguments,
+        };
         calls.push(ToolCall {
             call_id: call["id"].as_str().unwrap_or_default().to_owned(),
             name: name.clone(),
@@ -523,27 +886,41 @@ fn normalize_answer(
         });
     }
 
+    // What led to its calls, in the fields its server gave it in, for the
+    // turn's next call to give back.
+    let reasoning_state = kept
+        .keep
+        .then(|| reasoning_of(message))
+        .flatten()
+        .filter(|_| !calls.is_empty())
+        .and_then(|reasoning| {
+            let tokens = usage
+                .thinking_tokens
+                .unwrap_or_else(|| (length_of(&reasoning) as u64).div_ceil(3));
+            let names = calls
+                .iter()
+                .filter_map(|call| crate::wire::wire_name(&call.name))
+                .collect();
+            ReasoningState::new(vec![(0, reasoning)], names, tokens)
+        });
     let mut items = Vec::new();
-    if schema_requested && finish_reason == FinishReason::Stop {
+    if request.output_schema.is_some() && finish_reason == FinishReason::Stop {
         // A value that does not parse stays text, and the loop records the
         // missing value (no silent downgrade).
         match serde_json::from_str::<Value>(text.trim()) {
-            Ok(value) => items.push(InferenceOutputItem::StructuredOutput { value }),
+            Ok(value) => {
+                let value = match &request.output_schema {
+                    Some(schema) => fitting::without_absent(value, schema),
+                    None => value,
+                };
+                items.push(InferenceOutputItem::StructuredOutput { value });
+            }
             Err(_) => items.push(InferenceOutputItem::AssistantText { text }),
         }
     } else if !text.is_empty() {
         items.push(InferenceOutputItem::AssistantText { text });
     }
     items.extend(calls.into_iter().map(InferenceOutputItem::ToolCall));
-    match finish_reason {
-        FinishReason::Refusal => items.push(InferenceOutputItem::Refusal {
-            message: refusal.unwrap_or_default(),
-        }),
-        FinishReason::ContentFilter => items.push(InferenceOutputItem::Refusal {
-            message: "the server's content filter stopped the answer".to_owned(),
-        }),
-        _ => {}
-    }
 
     Ok(InferenceResult {
         invocation_id: request.invocation_id,
@@ -553,9 +930,12 @@ fn normalize_answer(
         provider_request_id: request_id,
         provider_response_id: body["id"].as_str().map(str::to_owned),
         provider_state: None,
-        reasoning_state: None,
-        reasoning_carried: None,
+        reasoning_state,
+        reasoning_carried: kept.carried(),
         reasoning_unkept: None,
+        learned: kept.lost.learned,
+        unfinished: None,
+        allowances: Vec::new(),
         reached: None,
     })
 }
@@ -584,15 +964,17 @@ fn malformed(detail: &str) -> ProviderError {
 struct ChatStream {
     request: InferenceRequest,
     names: HashMap<String, String>,
-    schema_requested: bool,
     request_id: Option<String>,
     id: Option<String>,
     content: String,
+    /// Its reasoning, by the field its server streams it in.
+    reasoning: serde_json::Map<String, Value>,
     refusal: Option<String>,
     /// The calls, in the order the stream began them.
     calls: Vec<Call>,
     finish_reason: Option<String>,
     usage: Value,
+    kept: Kept,
 }
 
 impl ChatStream {
@@ -609,6 +991,9 @@ impl ChatStream {
             })
             .collect();
         let mut message = json!({ "role": "assistant", "content": self.content });
+        for (field, reasoning) in &self.reasoning {
+            message[field] = reasoning.clone();
+        }
         if let Some(refusal) = &self.refusal {
             message["refusal"] = Value::String(refusal.clone());
         }
@@ -625,10 +1010,10 @@ impl ChatStream {
             &self.request,
             &body,
             &self.names,
-            self.schema_requested,
             self.request_id.clone(),
             usage,
             ended,
+            &self.kept,
         )
         // The answer ended as its server ended it, and its usage, where the
         // server gives one, is the whole.
@@ -662,8 +1047,8 @@ impl ChatStream {
     }
 }
 
-/// An error a frame with no `choices` says, read from its status where it
-/// gives one: the format's `error`, a bare `message` with an `object` of
+/// An error a frame with no `choices` says, read by its code where that is one
+/// OpenAI's own API gives, or from its status where it gives one: the format's `error`, a bare `message` with an `object` of
 /// `error`, a `code` or a `status`, or a `detail`. Nothing for a frame that
 /// says no error, a usage alone among them.
 fn frame_error(data: &Value) -> Option<ProviderError> {
@@ -693,12 +1078,14 @@ fn frame_error(data: &Value) -> Option<ProviderError> {
     }
     let message = bounded(said.unwrap_or_default());
     let overflow = says_overflow(&message);
-    let class = match status {
+    let by_status = match status {
         Some(status) if status >= 400 => status_class(status, overflow),
         _ if overflow => ErrorClass::ContextOverflow,
         _ => ErrorClass::ProviderInternal,
     };
-    let mut normalized = ProviderError::new(class, message.clone());
+    let (class, words) = crate::codes::openai(error).unwrap_or((by_status, ""));
+    let mut normalized = ProviderError::new(class, crate::codes::before(words, &message))
+        .with_resumes_at(crate::codes::access_resumes(&message));
     if class == ErrorClass::ContextOverflow
         && let Some(counted) = counted_prompt(&message, error)
     {
@@ -712,6 +1099,15 @@ impl crate::sse::Assembler for ChatStream {
         self.usage["prompt_tokens"]
             .is_u64()
             .then(|| usage_of(&self.usage))
+    }
+
+    // A call is whole only where the answer finished.
+    fn so_far(&self) -> Option<Arrived> {
+        Arrived {
+            text: self.content.clone(),
+            calls: Vec::new(),
+        }
+        .any()
     }
 
     fn event(
@@ -752,6 +1148,42 @@ impl crate::sse::Assembler for ChatStream {
             out.events.push(StreamEvent::TextDelta {
                 text: text.to_owned(),
             });
+        }
+        // Shown as its server gives it, from the first field that holds any: a
+        // server may give the same in two.
+        let shown = REASONING_TEXT
+            .into_iter()
+            .find_map(|field| delta[field].as_str().filter(|piece| !piece.is_empty()))
+            .map(str::to_owned)
+            .or_else(|| {
+                let said: String = delta[REASONING_PARTS]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|part| part["text"].as_str().or_else(|| part["summary"].as_str()))
+                    .collect();
+                (!said.is_empty()).then_some(said)
+            });
+        if let Some(text) = shown {
+            out.events.push(StreamEvent::ReasoningSummaryDelta { text });
+        }
+        for field in REASONING_TEXT {
+            if let Some(piece) = delta[field].as_str().filter(|piece| !piece.is_empty()) {
+                match self.reasoning.get_mut(field) {
+                    Some(Value::String(so_far)) => so_far.push_str(piece),
+                    _ => {
+                        self.reasoning.insert(field.to_owned(), json!(piece));
+                    }
+                }
+            }
+        }
+        if let Some(pieces) = delta[REASONING_PARTS].as_array() {
+            match self.reasoning.get_mut(REASONING_PARTS) {
+                Some(Value::Array(so_far)) => so_far.extend(pieces.iter().cloned()),
+                _ => {
+                    self.reasoning
+                        .insert(REASONING_PARTS.to_owned(), Value::Array(pieces.clone()));
+                }
+            }
         }
         if let Some(refusal) = delta["refusal"].as_str() {
             self.refusal
@@ -859,9 +1291,8 @@ const fn status_class(status: u16, overflow: bool) -> ErrorClass {
         // TGI answers its validation errors, an overflow among them, `422`.
         400 | 413 | 422 if overflow => ErrorClass::ContextOverflow,
         401 => ErrorClass::Authentication,
-        // An account that cannot pay is refused as one without permission, as
-        // the Messages API's is.
-        402 | 403 => ErrorClass::Authorization,
+        402 => ErrorClass::Billing,
+        403 => ErrorClass::Authorization,
         // A model or an endpoint the server does not have is the deployment's,
         // a local server's that has not loaded it among them.
         404 => ErrorClass::NotFound,
@@ -903,11 +1334,12 @@ fn error_said(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
         .or_else(|| error["type"].as_str())
         .unwrap_or_default()
         .to_owned();
-    // Out of memory and an output cap are read in the words before an overflow
-    // is, and before the status says anything.
-    let by_words = crate::error::class_by_words(response.status, &message);
-    if let Some((_, said)) = by_words {
-        message = format!("{said}: {message}");
+    // A code OpenAI's own API gives, which a gateway to it passes on, names one
+    // cause; then out of memory and an output cap are read in the words before
+    // an overflow is, and before the status says anything.
+    let known = crate::codes::known(response.status, crate::codes::openai(error), &message);
+    if let Some((_, said)) = known {
+        message = crate::codes::before(said, &message);
     }
     // A `401` with no error of the server's was likelier refused on the way
     // than by the server.
@@ -916,7 +1348,7 @@ fn error_said(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
     }
     let overflow =
         says_overflow(&message) || code.contains("context") || code == "exceed_context_size_error";
-    let class = by_words.map_or_else(
+    let class = known.map_or_else(
         || status_class(response.status, overflow),
         |(class, _)| class,
     );
@@ -943,13 +1375,8 @@ fn error_said(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
     {
         normalized = normalized.with_reported_input_tokens(counted);
     }
-    if let Some(seconds) = response
-        .header("retry-after")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-    {
-        normalized = normalized.with_retry_after_ms(seconds.saturating_mul(1_000));
-    }
-    normalized
+    crate::codes::Hints::of(response)
+        .on(normalized.with_resumes_at(crate::codes::access_resumes(&message)))
 }
 
 #[async_trait]
@@ -967,10 +1394,10 @@ impl ProviderAdapter for CompatibleAdapter {
     }
 
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
-        let (body, _) = self.render_with(request, Images::Measured)?;
+        let rendering = self.render_with(request, Images::Measured, self.takes())?;
         Ok(measured(
             request,
-            &body,
+            &rendering.body,
             |text| self.estimate_text_tokens(text),
             |attachment| self.estimate_attachment_tokens(attachment),
         ))
@@ -984,11 +1411,12 @@ impl ProviderAdapter for CompatibleAdapter {
     }
 
     fn natively_represents(&self, schema: &Value) -> bool {
-        // What a server's constrained decoding accepts varies; the narrow
-        // rules of strict mode are the ones a server speaking this format
+        // What a server's constrained decoding accepts varies; the rules of
+        // OpenAI's own strict mode are the ones a server speaking its format
         // most surely holds to.
         self.deployment.constraints.supports_structured_output
-            && crate::openai::constrainable(schema)
+            && !self.refused.holds(schema)
+            && fitting::fitted(schema, &fitting::OPENAI).is_some()
     }
 
     async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResult, ProviderError> {
@@ -999,7 +1427,7 @@ impl ProviderAdapter for CompatibleAdapter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(invocation_id, stop);
         let outcome = tokio::select! {
-            result = self.send(&request) => result,
+            result = self.answered(&request, false) => result.map(Answered::whole),
             _ = stopped => Err(ProviderError::new(ErrorClass::Cancelled, "cancelled by the runtime")),
         };
         self.inflight
@@ -1010,8 +1438,34 @@ impl ProviderAdapter for CompatibleAdapter {
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
-        let prepared = crate::scale::prepare_off_executor(&request, self.image_target()).await?;
-        let (mut body, names) = self.render_with(&request, Images::Sent(&prepared))?;
+        // Refused before it streams anything, so sent again whole.
+        self.answered(&request, true).await.map(Answered::streamed)
+    }
+
+    async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {
+        if let Some(stop) = self
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&invocation_id)
+        {
+            let _ = stop.send(());
+        }
+        Ok(())
+    }
+}
+
+impl CompatibleAdapter {
+    /// Open `rendering`, `request`'s body, as a stream.
+    async fn open(
+        &self,
+        request: InferenceRequest,
+        rendering: Rendering,
+    ) -> Result<InferenceStream, ProviderError> {
+        let kept = Kept::of(&rendering, self.keeps(&request));
+        let Rendering {
+            mut body, names, ..
+        } = rendering;
         body["stream"] = Value::Bool(true);
         body["stream_options"] = json!({ "include_usage": true });
         let headers = self.headers()?;
@@ -1042,12 +1496,8 @@ impl ProviderAdapter for CompatibleAdapter {
         }
         if !crate::sse::is_event_stream(&mut response).await {
             let whole = response.collect().await.map_err(transport_error)?;
-            let schema_requested = request.output_schema.is_some();
-            return reached_through(
-                &whole,
-                normalize(&request, &whole, &names, schema_requested),
-            )
-            .map(crate::sse::answered);
+            return reached_through(&whole, normalize(&request, &whole, &names, &kept))
+                .map(crate::sse::answered);
         }
         let invocation_id = request.invocation_id;
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -1056,22 +1506,21 @@ impl ProviderAdapter for CompatibleAdapter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(invocation_id, stop);
         let inflight = Arc::clone(&self.inflight);
-        let schema_requested = request.output_schema.is_some();
         Ok(crate::sse::drive(
             response,
             ChatStream {
                 request,
                 names,
-                schema_requested,
                 request_id,
                 id: None,
                 content: String::new(),
+                reasoning: serde_json::Map::new(),
                 refusal: None,
                 calls: Vec::new(),
                 finish_reason: None,
                 usage: Value::Null,
+                kept,
             },
-            self.deployment.timeout,
             self.bounds,
             stopped,
             Box::new(move || {
@@ -1082,18 +1531,6 @@ impl ProviderAdapter for CompatibleAdapter {
             }),
             reached,
         ))
-    }
-
-    async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {
-        if let Some(stop) = self
-            .inflight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&invocation_id)
-        {
-            let _ = stop.send(());
-        }
-        Ok(())
     }
 }
 

@@ -345,6 +345,15 @@ pub(crate) enum SessionUpdate {
         #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
     },
+    /// Part of what the agent says beside its answer: what it writes for the
+    /// person as it works, or its reasoning.
+    AgentThoughtChunk {
+        /// The part.
+        content: ContentBlock,
+        /// The thought it belongs to.
+        #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
     /// A tool call, new.
     ToolCall(ToolCall),
     /// A tool call, changed.

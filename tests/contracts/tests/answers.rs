@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 const BOUNDS: StreamBounds = StreamBounds {
     first_event: Duration::from_millis(300),
     stall: Duration::from_millis(600),
+    stall_set: true,
+    longest: None,
 };
 
 /// The three live wire formats, a plan's being the Responses API's.

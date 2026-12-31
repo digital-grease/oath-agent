@@ -181,6 +181,8 @@ pub struct Measures {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
@@ -477,6 +479,7 @@ fn measures_of(payload: &DomainEvent) -> Measures {
             m.input_tokens = Some(e.usage.input_tokens);
             m.output_tokens = Some(e.usage.output_tokens);
             m.reasoning_tokens = e.usage.reasoning_tokens;
+            m.thinking_tokens = e.usage.thinking_tokens;
             m.cached_input_tokens = e.usage.cached_input_tokens;
             m.cache_write_tokens = e.usage.cache_write_tokens;
             m.cost_micros = e.usage.cost_micros;
@@ -670,6 +673,7 @@ mod tests {
                         error_class: None,
                         reasoning_carried: carried,
                         billing: None,
+                        goes_on: false,
                     },
                 ),
                 Sensitivity::Normal,

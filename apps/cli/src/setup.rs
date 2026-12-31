@@ -1870,6 +1870,8 @@ const OF_THE_DEPLOYMENT: &[&str] = &[
     "timeout_seconds",
     "first_event_seconds",
     "stall_seconds",
+    "prompt_cache",
+    "thinking_shown",
     "slots",
     "region",
     "service_tier",
@@ -1960,6 +1962,30 @@ fn draft_deployment(plan: &Plan, file: &mut File) {
             && said("endpoint") == plan.endpoint
         {
             kept.extend(OF_WHAT_IT_SERVES);
+        }
+    }
+    // What its provider lists it at, on a key at the provider's own address: a
+    // plan is not paid by the token, and another address may ask its own price.
+    // A price its person gave stays.
+    let priced = kept.contains(&"pricing")
+        && file
+            .doc
+            .get("deployments")
+            .and_then(|d| d.get(&plan.deployment))
+            .and_then(|d| d.get("pricing"))
+            .is_some();
+    if !priced
+        && plan.account.is_none()
+        && plan.endpoint.is_none()
+        && let (Some(pricing), Some(note)) = (&draft.pricing, &draft.catalog)
+        && let Ok(value) = discovery::pricing_toml(pricing).parse::<toml_edit::Value>()
+    {
+        deployment["pricing"] = toml_edit::value(value);
+        if let Some(mut key) = deployment.key_mut("pricing") {
+            key.leaf_decor_mut().set_prefix(format!(
+                "# as its provider listed it on {}; change it where you pay another price\n",
+                note.checked
+            ));
         }
     }
     set_entry(file, "deployments", &plan.deployment, deployment, &kept);
@@ -2390,6 +2416,55 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             offered
         );
+    }
+
+    // A deployment on a key at its provider's own address is drafted with the
+    // price that provider lists, dated; one elsewhere, or on a plan, is not,
+    // and a price its person gave is never written over.
+    #[test]
+    fn a_draft_is_priced_as_its_provider_lists_it_and_never_over_a_persons_own() {
+        let now = oath_core::time::Timestamp::parse_rfc3339("2026-12-29T00:00:00Z").unwrap();
+        let known = discovery::draft(ProviderKind::Anthropic, "claude-haiku-5-5", None, now);
+        let plan = |endpoint: Option<&str>, account: Option<&str>| Plan {
+            kind: Kind::Anthropic,
+            deployment: "main".to_owned(),
+            endpoint: endpoint.map(str::to_owned),
+            key: None,
+            workload: Vec::new(),
+            shared: None,
+            account: account.map(str::to_owned),
+            local_network: false,
+            draft: known.clone(),
+        };
+        let drafted = |plan: &Plan, before: Option<&str>| {
+            let folder = std::path::Path::new("/home/someone/.config/oath");
+            let mut files = Files::of(folder, before, None, None);
+            files.draft(plan);
+            files.models.text()
+        };
+        let text = drafted(&plan(None, None), None);
+        assert!(
+            text.contains("# as its provider listed it on ")
+                && text.contains("input = 0.1, output = 0.5")
+                && text.contains("long_over = 100000"),
+            "{text}"
+        );
+        // As the host reads it, once its key's binding is named.
+        let bound = text.replace(
+            "[deployments.main]\n",
+            "[deployments.main]\ncredential = \"main\"\n",
+        );
+        assert_eq!(first_run::models_refusal(None, &bound), None, "{bound}");
+        for elsewhere in [
+            plan(Some("https://gateway.example/v1/messages"), None),
+            plan(None, Some("me")),
+        ] {
+            let text = drafted(&elsewhere, None);
+            assert!(!text.contains("\npricing"), "{text}");
+        }
+        let theirs = text.replace("input = 0.1,", "input = 0.09,");
+        assert_ne!(theirs, text);
+        assert!(drafted(&plan(None, None), Some(&theirs)).contains("input = 0.09,"));
     }
 
     fn kept_key(binding: &str, account: &str) -> KeptKey {

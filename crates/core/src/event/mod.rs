@@ -26,17 +26,18 @@ pub use payload::{AcceptedTool, IntegrationAccountChanged, IntegrationToolsAccep
 pub use payload::{
     AgentAdmitted, AgentEnded, AgentMessageRead, AgentMessageSent, AgentResultRecorded,
     AgentStarted, ApprovalCancelled, ApprovalDenied, ApprovalExpired, ApprovalGranted,
-    ApprovalRequested, AssistantMessageCompleted, BudgetAllocated, BudgetReleased,
-    CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed, CapabilityGrantIssued,
-    CapabilityGrantRevoked, ChangeSetConflicted, ChangeSetCreated, ChangeSetPublishStarted,
-    ChangeSetPublished, ChangeSetRejected, ChangeSetVerified, ContentRef, ContextCheckpointCreated,
-    ContextCompilationStarted, ContextCompiled, ContextDemandPlanned, DomainEvent,
-    InferenceInvocationCompleted, InferenceInvocationStarted, InferenceOutputRejected, KernelEnded,
-    KernelRestored, KernelSnapshotCreated, KernelStarted, MAX_INLINE_CONTENT_BYTES,
-    OperationAuthorized, OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated,
-    PolicyRuleRevoked, ProcessEnded, ProcessStarted, RouteSelected, SandboxDenied, SessionCreated,
-    TaskCreated, TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested, TurnCompleted,
-    TurnResumed, TurnStarted, TurnWaiting, UserMessageReceived, WorkingMemoryItemCreated,
+    ApprovalRequested, AssistantMessageCompleted, AssistantProgressRecorded, BudgetAllocated,
+    BudgetReleased, CapabilityApprovalRequired, CapabilityDenied, CapabilityGrantConsumed,
+    CapabilityGrantIssued, CapabilityGrantRevoked, ChangeSetConflicted, ChangeSetCreated,
+    ChangeSetPublishStarted, ChangeSetPublished, ChangeSetRejected, ChangeSetVerified, ContentRef,
+    ContextCheckpointCreated, ContextCompilationStarted, ContextCompiled, ContextDemandPlanned,
+    CutBy, DomainEvent, InferenceInvocationCompleted, InferenceInvocationStarted, InferenceNoted,
+    InferenceOutputRejected, InferenceRefused, InferenceWaiting, KernelEnded, KernelRestored,
+    KernelSnapshotCreated, KernelStarted, MAX_INLINE_CONTENT_BYTES, OperationAuthorized,
+    OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated, PolicyRuleRevoked,
+    ProcessEnded, ProcessStarted, RouteSelected, SandboxDenied, SessionCreated, TaskCreated,
+    TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnResumed,
+    TurnStarted, TurnWaiting, UserMessageReceived, WorkingMemoryItemCreated,
     WorkingMemoryItemExpired, WorkspaceCreated, WorkspaceEnded, WorkspaceTrustGranted,
     WorkspaceTrustRevoked,
 };
@@ -94,5 +95,5 @@ pub use payload::{
 };
 pub use payload::{StoreRestored, TaskContinuationHeld};
 pub use stream::{StreamId, StreamKind, StreamRef};
-pub use transient::{ModelTextDelta, TransientEvent};
+pub use transient::{ModelTextDelta, ModelThinkingDelta, Thinking, TransientEvent};
 pub use upcast::{EventDecodeError, Upcaster, UpcasterRegistry};

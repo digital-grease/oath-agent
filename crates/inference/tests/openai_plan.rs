@@ -194,7 +194,8 @@ async fn the_plan_route_is_streamed_unlimited_and_offers_its_tools_in_a_namespac
     ] {
         assert!(body.get(absent).is_none(), "{absent} is not sent: {body}");
     }
-    assert_eq!(body["instructions"], "POLICY");
+    assert_eq!(body["input"][0]["role"], "developer");
+    assert_eq!(body["input"][0]["content"][0]["text"], "POLICY");
     assert!(
         body["input"]
             .as_array()
@@ -324,13 +325,15 @@ async fn a_plans_streamed_reasoning_is_kept_and_carried_and_a_refusal_of_it_sent
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(input[1], reasoning, "verbatim, right before its call");
-    assert_eq!(input[2]["type"], "function_call");
-    assert_eq!(input[2]["namespace"], PLAN_NAMESPACE);
+    assert_eq!(input[2], reasoning, "verbatim, right before its call");
+    assert_eq!(input[3]["type"], "function_call");
+    assert_eq!(input[3]["namespace"], PLAN_NAMESPACE);
 
     let answered = adapter(&refusing.url, plan).invoke(carrying).await.unwrap();
     assert_eq!(answered.text(), "three");
-    assert_eq!(answered.reasoning_carried, None);
+    let lost = answered.reasoning_carried.unwrap();
+    assert_eq!((lost.sent, lost.withheld.len()), (1, 1));
+    assert_eq!(lost.let_go, [0]);
     let sent = refusing.requests();
     assert_eq!(sent.len(), 2);
     assert!(sent[1].body.get("include").is_none());

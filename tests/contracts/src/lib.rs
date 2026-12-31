@@ -465,6 +465,18 @@ impl Server {
                                 ),
                             )
                         }
+                        Behaviour::RefusesReasoningState
+                            if wire.format() == Wire::Messages
+                                && body["messages"].to_string().contains("\"thinking\"") =>
+                        {
+                            (
+                                400,
+                                messages_error(
+                                    "messages.1.content.0: Input tag 'thinking' found using \
+                                     'type' does not match any of the expected tags",
+                                ),
+                            )
+                        }
                         Behaviour::RefusesReasoningState => (200, answer(wire, &body)),
                         _ if thinking.is_some() => {
                             (400, messages_error(thinking.as_deref().unwrap_or_default()))
@@ -1042,9 +1054,11 @@ pub fn result_of_a_call<'b>(
                         && call["call_id"] == id
                         && (wire != Wire::ResponsesPlan || call["namespace"] == PLAN_NAMESPACE)
                 });
-                (item["type"] == "function_call_output"
-                    && item["output"].as_str()?.contains(needle)
-                    && called)
+                // Its text, alone or before the picture it shows.
+                let output = item["output"]
+                    .as_str()
+                    .or_else(|| item["output"][0]["text"].as_str())?;
+                (item["type"] == "function_call_output" && output.contains(needle) && called)
                     .then(|| (at, id.to_owned(), item))
             })
         }
@@ -1185,7 +1199,13 @@ pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
     else {
         let (parts, text_kind) = match wire.format() {
             Wire::Messages => (&body["messages"][0]["content"], "text"),
-            Wire::Responses | Wire::ResponsesPlan => (&body["input"][0]["content"], "input_text"),
+            Wire::Responses | Wire::ResponsesPlan => (
+                body["input"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|item| item["role"] == "user"))
+                    .map_or(&Value::Null, |item| &item["content"]),
+                "input_text",
+            ),
             Wire::ChatCompletions => (
                 body["messages"]
                     .as_array()
@@ -1217,7 +1237,12 @@ pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
                 })
             });
         }
-        Wire::Responses | Wire::ResponsesPlan => (&body["input"], "input_text"),
+        // Inside the result that shows it, after its text.
+        Wire::Responses | Wire::ResponsesPlan => {
+            return result["output"].as_array().is_some_and(|parts| {
+                parts.len() == 2 && parts[0]["type"] == "input_text" && is_image(&parts[1])
+            });
+        }
         Wire::ChatCompletions => (&body["messages"], "text"),
     };
     list.as_array()

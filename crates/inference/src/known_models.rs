@@ -5,8 +5,8 @@
 //! The file is `crates/inference/catalog/models.toml`, embedded in the
 //! binary: per entry the provider, the identifier its API knows, a family
 //! and version, `context_limit` and `output_limit`, the capabilities the
-//! provider's documentation states, the page it was checked against and
-//! `checked`, the date someone read it. `oath setup`, `oath model add` and
+//! provider's documentation states, the price it lists, the page it was checked
+//! against and `checked`, the date someone read it. `oath setup`, `oath model add` and
 //! `oath model discover` draft a `[models.<name>]` entry from one; the
 //! person accepting the draft makes it their `DECLARED` claim, and the probe
 //! records what it finds. Routing never reads the catalog, and it names no
@@ -19,6 +19,8 @@
 
 use oath_core::inference::{Modality, ProviderKind};
 use oath_core::time::Timestamp;
+
+use crate::configuration::{DeclaredPricing, read_pricing};
 
 /// The catalog, as shipped.
 pub const CATALOG: &str = include_str!("../catalog/models.toml");
@@ -43,6 +45,7 @@ pub const ENTRY_KEYS: &[&str] = &[
     "tools",
     "structured_output",
     "image_long_edge",
+    "pricing",
     "documentation",
     "checked",
 ];
@@ -71,6 +74,9 @@ pub struct KnownModel {
     /// The longest side, in pixels, its documentation says it reads an
     /// image at, where it says one.
     pub image_long_edge: Option<u32>,
+    /// What its provider listed it at when it was checked, by the token on a
+    /// key at the provider's own address.
+    pub pricing: Option<DeclaredPricing>,
     /// The page it was checked against.
     pub documentation: String,
     /// When it was checked, `YYYY-MM-DD`.
@@ -205,6 +211,21 @@ pub fn parse(text: &str) -> Result<Vec<KnownModel>, CatalogError> {
                     })?,
             ),
         };
+        let pricing = match entry.get("pricing") {
+            None => None,
+            Some(toml::Value::Table(table)) if !table.contains_key("effective_from") => {
+                let mut pricing = read_pricing(table).map_err(|why| at(&why))?;
+                // As of the day it was read.
+                pricing.effective_from =
+                    Timestamp::parse_rfc3339(&format!("{checked}T00:00:00Z")).ok();
+                Some(pricing)
+            }
+            Some(_) => {
+                return Err(at(
+                    "`pricing` is a table of prices, its date the entry's own",
+                ));
+            }
+        };
         let model = KnownModel {
             provider,
             model: text("model")?,
@@ -216,6 +237,7 @@ pub fn parse(text: &str) -> Result<Vec<KnownModel>, CatalogError> {
             tools: flag("tools")?,
             structured_output: flag("structured_output")?,
             image_long_edge,
+            pricing,
             documentation,
             checked,
         };

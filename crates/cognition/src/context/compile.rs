@@ -412,6 +412,7 @@ impl<'a> Compiler<'a> {
                 // the order compiled is kept here.
                 stable: fragment.stable,
                 call: fragment.call.clone(),
+                beside: fragment.beside,
             });
         }
 
@@ -529,6 +530,7 @@ impl<'a> Compiler<'a> {
                 attachments: rendering.attachments.clone(),
                 stable: fragment.stable,
                 call: fragment.call.clone(),
+                beside: fragment.beside,
             });
         }
         out
@@ -1000,6 +1002,7 @@ mod tests {
                     modality: Modality::Image,
                     mime_type: "image/png".into(),
                     sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+                    pixels: None,
                 },
             ),
         )

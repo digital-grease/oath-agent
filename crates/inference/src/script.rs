@@ -57,6 +57,10 @@ pub enum ScriptedTurnFile {
         /// Why generation stopped.
         #[serde(default = "default_finish_reason")]
         finish_reason: FinishReason,
+        /// Whether its provider goes on with it when asked, where it was cut
+        /// off: the next turn is then what follows it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        goes_on: bool,
     },
     /// Fail with a normalized error class.
     Fail {
@@ -129,6 +133,7 @@ impl ScriptFile {
                 ScriptedTurnFile::Respond {
                     items,
                     finish_reason,
+                    goes_on,
                 } => ScriptedResponse {
                     items,
                     finish_reason,
@@ -137,6 +142,7 @@ impl ScriptFile {
                     reasoning_state: None,
                     provider_request_id: None,
                     provider_response_id: None,
+                    goes_on,
                 }
                 .into_turn(),
                 ScriptedTurnFile::Fail {
@@ -169,6 +175,7 @@ impl ScriptFile {
                         reasoning_state: None,
                         provider_request_id: None,
                         provider_response_id: None,
+                        goes_on: false,
                     }),
                     error: ProviderError::new(class, message).with_billed(billed),
                 },
@@ -285,6 +292,7 @@ mod tests {
                     text: "done".into(),
                 }],
                 finish_reason: FinishReason::Stop,
+                goes_on: false,
             }],
             context_limit: None,
             structured_output: None,

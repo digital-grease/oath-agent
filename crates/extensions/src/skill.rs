@@ -333,9 +333,7 @@ fn read_manifest(
                 "an export's name is lowercase letters, digits and underscores",
             ));
         }
-        let local_name = skill_tool_name(name, &raw.name).ok_or(Refusal::Manifest(
-            "an export's local name is longer than 64 characters",
-        ))?;
+        let local_name = skill_tool_name(name, &raw.name);
         let (module, function) = raw
             .entrypoint
             .split_once(':')

@@ -674,8 +674,9 @@ async fn a_programs_question_is_answered_by_the_agent_that_gave_it_its_task() {
     assert!(joins[0].1.contains("green"), "its choices: {joins:?}");
     assert_eq!(lab.conversation(task)["answered"], "green");
     let thread = lab.thread(task);
+    // One that ended before it was waited for again says so as well.
     assert_eq!(
-        thread.iter().map(|m| m.r#type).collect::<Vec<_>>(),
+        thread[..2].iter().map(|m| m.r#type).collect::<Vec<_>>(),
         [MessageType::Question, MessageType::Answer]
     );
     assert_eq!(thread[1].in_reply_to, Some(thread[0].id));

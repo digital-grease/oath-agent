@@ -45,15 +45,16 @@
 //! deployment declares become its claims, and a deployment's are read before its
 //! model's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use oath_core::artifact::{ContentDigest, DigestAlgorithm};
 use oath_core::config_error::{ConfigErrorKind, ConfigFault, KeyPath};
 use oath_core::inference::{
-    CapabilityClaim, CapabilityClaimSource, ClaimSubject, Modality, ModelLifecycle, PolicyTag,
-    ProviderKind, ReasoningIntensity, WorkloadClass, WorkloadScore, capability, valid_catalog_name,
+    CapabilityClaim, CapabilityClaimSource, ClaimSubject, LongPricing, Modality, ModelLifecycle,
+    PolicyTag, ProviderKind, ReasoningIntensity, WorkloadClass, WorkloadScore, capability,
+    valid_catalog_name,
 };
 use oath_core::time::Timestamp;
 
@@ -67,9 +68,9 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// imagines.
 pub const MAX_MODELS_BYTES: u64 = 256 * 1024;
 
-/// The longest a configured timeout may be. **Provisional**: an hour is
-/// longer than any one call this harness makes should take.
-pub const MAX_TIMEOUT_SECONDS: u64 = 3600;
+/// The longest a configured timeout may be. **Provisional**: a day, since a
+/// long answer from a small machine takes hours, and no call takes more.
+pub const MAX_TIMEOUT_SECONDS: u64 = 86_400;
 
 /// The most calls a deployment may declare it takes at once.
 /// **Provisional**: the host has four model slots, and a deployment's own bound
@@ -152,6 +153,9 @@ pub struct ModelDeclaration {
     pub capabilities: Capabilities,
     /// Its configured quality per workload class.
     pub quality: Vec<WorkloadScore>,
+    /// The model that answers in its place where it declines, by its
+    /// configured name; nothing, and nothing does, unless its person said.
+    pub after_refusal: Option<String>,
     /// The digest of its entry.
     pub digest: String,
 }
@@ -170,30 +174,165 @@ pub struct DeclaredPricing {
     pub cached_input_micros_per_mtok: Option<u64>,
     /// Per million tokens written to cache, where priced apart.
     pub cache_write_micros_per_mtok: Option<u64>,
+    /// Per million tokens written to be kept longer, where priced apart.
+    pub lasting_cache_write_micros_per_mtok: Option<u64>,
     /// Per million reasoning tokens, where priced apart.
     pub reasoning_micros_per_mtok: Option<u64>,
+    /// What a call costs instead once its prompt is long, where priced apart.
+    pub long: Option<LongPricing>,
 }
 
 impl DeclaredPricing {
-    /// The most one input token can cost, as
+    /// Its keys and prices as a file gives them, in units per million tokens,
+    /// its date apart.
+    #[must_use]
+    pub fn prices(&self) -> Vec<(&'static str, String)> {
+        // `0.05` of 50,000 micro-units, `4` of 4,000,000.
+        let units = |micros: u64| {
+            let (whole, part) = (micros / 1_000_000, micros % 1_000_000);
+            let part = format!("{part:06}");
+            match part.trim_end_matches('0') {
+                "" => whole.to_string(),
+                part => format!("{whole}.{part}"),
+            }
+        };
+        let long = self.long;
+        [
+            ("input", Some(self.input_micros_per_mtok)),
+            ("output", Some(self.output_micros_per_mtok)),
+            ("cached_input", self.cached_input_micros_per_mtok),
+            ("cache_write", self.cache_write_micros_per_mtok),
+            (
+                "lasting_cache_write",
+                self.lasting_cache_write_micros_per_mtok,
+            ),
+            ("reasoning", self.reasoning_micros_per_mtok),
+            ("long_input", long.map(|l| l.input_micros_per_mtok)),
+            ("long_output", long.map(|l| l.output_micros_per_mtok)),
+            (
+                "long_cached_input",
+                long.and_then(|l| l.cached_input_micros_per_mtok),
+            ),
+            (
+                "long_cache_write",
+                long.and_then(|l| l.cache_write_micros_per_mtok),
+            ),
+            (
+                "long_lasting_cache_write",
+                long.and_then(|l| l.lasting_cache_write_micros_per_mtok),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, price)| Some((key, units(price?))))
+        .collect()
+    }
+
+    /// The most one input token can cost in any call, as
     /// [`oath_core::inference::Pricing::dearest_input_micros_per_mtok`]
-    /// reckons it.
+    /// reckons it for one, a call with a long prompt among them.
     #[must_use]
     pub fn dearest_input_micros_per_mtok(&self) -> u64 {
+        let long = self.long.map_or(0, |long| {
+            oath_core::inference::dearest_input(
+                long.input_micros_per_mtok,
+                long.cached_input_micros_per_mtok,
+                long.cache_write_micros_per_mtok,
+                long.lasting_cache_write_micros_per_mtok,
+            )
+        });
         oath_core::inference::dearest_input(
             self.input_micros_per_mtok,
             self.cached_input_micros_per_mtok,
             self.cache_write_micros_per_mtok,
+            self.lasting_cache_write_micros_per_mtok,
         )
+        .max(long)
     }
 
-    /// The most one output token can cost: the dearer of the output and
-    /// reasoning prices.
+    /// The most one output token can cost in any call: the dearest of the
+    /// output and reasoning prices, a long prompt's among them.
     #[must_use]
     pub fn dearest_output_micros_per_mtok(&self) -> u64 {
         self.output_micros_per_mtok
             .max(self.reasoning_micros_per_mtok.unwrap_or(0))
+            .max(self.long.map_or(0, |long| long.output_micros_per_mtok))
     }
+}
+
+/// How a deployment's prompts are kept in its provider's cache:
+/// `prompt_cache`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptCache {
+    /// What stays the same from turn to turn for longer while a person watches,
+    /// where that costs no more than twice the price of sending it, and the
+    /// rest for as long as the provider keeps by default.
+    #[default]
+    Auto,
+    /// What stays the same for the longest its provider offers, always.
+    Long,
+    /// Everything for as long as the provider keeps by default.
+    Short,
+    /// Nothing marked: only what a provider keeps unasked.
+    Off,
+}
+
+impl PromptCache {
+    /// Every value, as a file gives it.
+    pub const NAMES: [(&'static str, Self); 4] = [
+        ("auto", Self::Auto),
+        ("long", Self::Long),
+        ("short", Self::Short),
+        ("off", Self::Off),
+    ];
+
+    /// Whether anything is marked to be kept.
+    #[must_use]
+    pub const fn marks(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether what stays the same is kept for longer in a turn `watched` by a
+    /// person, `cheap` saying that doing so costs no more than twice the price
+    /// of sending it.
+    #[must_use]
+    pub const fn lasts(self, watched: bool, cheap: bool) -> bool {
+        match self {
+            Self::Auto => watched && cheap,
+            Self::Long => true,
+            Self::Short | Self::Off => false,
+        }
+    }
+}
+
+/// What a deployment's provider is asked to show of a model as it works, beside
+/// its answer: `thinking_shown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThinkingShown {
+    /// What the model writes for its person, where its provider tells it from
+    /// its reasoning, and a summary of its reasoning where not.
+    #[default]
+    Auto,
+    /// What the model writes for its person, and nothing of its reasoning, on its
+    /// person's word that the server tells the two apart: Anthropic's, and a
+    /// gateway's to it.
+    Updates,
+    /// A line as each part of its reasoning begins: Anthropic's.
+    Titles,
+    /// A summary of its reasoning.
+    Summaries,
+    /// Nothing asked for.
+    Off,
+}
+
+impl ThinkingShown {
+    /// Every value, as a file gives it.
+    pub const NAMES: [(&'static str, Self); 5] = [
+        ("auto", Self::Auto),
+        ("updates", Self::Updates),
+        ("titles", Self::Titles),
+        ("summaries", Self::Summaries),
+        ("off", Self::Off),
+    ];
 }
 
 /// A deployment as declared.
@@ -242,6 +381,10 @@ pub struct DeploymentDeclaration {
     /// How long a streamed answer may wait between the events that carry
     /// it, if not [`crate::sse::STALL`]: `stall_seconds`.
     pub stall: Option<Duration>,
+    /// How its prompts are kept in its provider's cache: `prompt_cache`.
+    pub prompt_cache: PromptCache,
+    /// What it shows of its model as it works: `thinking_shown`.
+    pub thinking_shown: ThinkingShown,
     /// The digest of its entry.
     pub digest: String,
 }
@@ -292,6 +435,16 @@ impl Declarations {
         self.routing
             .as_ref()
             .map_or_else(Vec::new, |r| r.minimum_quality.clone())
+    }
+
+    /// Each model that names another to answer where it declines, with that
+    /// other.
+    #[must_use]
+    pub fn after_refusal(&self) -> BTreeMap<String, String> {
+        self.models
+            .iter()
+            .filter_map(|m| Some((m.name.clone(), m.after_refusal.clone()?)))
+            .collect()
     }
 
     /// The model named `name`.
@@ -427,6 +580,22 @@ pub fn merge(system: Declarations, user: Declarations) -> Result<Declarations> {
 ///
 /// Returns a [`ConfigurationError`] naming the first that does not.
 pub fn check(declarations: &Declarations) -> Result<()> {
+    for model in &declarations.models {
+        if let Some(other) = &model.after_refusal
+            && declarations.model(other).is_none()
+        {
+            return Err(ConfigurationError::at(ConfigFault::new(
+                ConfigErrorKind::Conflict,
+                KeyPath::of(&["models", &model.name]).key("after_refusal"),
+                format!(
+                    "model `{}` names `{}` to answer after a refusal, which no models.toml \
+                     declares",
+                    model.name,
+                    shown_name(other)
+                ),
+            )));
+        }
+    }
     for deployment in &declarations.deployments {
         let at = KeyPath::of(&["deployments", &deployment.name]);
         let Some(model) = declarations.model(&deployment.model) else {
@@ -490,6 +659,7 @@ pub const MODEL_KEYS: &[&str] = &[
     "reasoning",
     "quality",
     "image_long_edge",
+    "after_refusal",
 ];
 
 /// The keys a `[deployments.<name>]` entry holds.
@@ -514,6 +684,8 @@ pub const DEPLOYMENT_KEYS: &[&str] = &[
     "timeout_seconds",
     "first_event_seconds",
     "stall_seconds",
+    "prompt_cache",
+    "thinking_shown",
 ];
 
 /// The fields of one entry, each read once, with what it is called in a
@@ -717,7 +889,14 @@ pub const PRICING_KEYS: &[&str] = &[
     "output",
     "cached_input",
     "cache_write",
+    "lasting_cache_write",
     "reasoning",
+    "long_over",
+    "long_input",
+    "long_output",
+    "long_cached_input",
+    "long_cache_write",
+    "long_lasting_cache_write",
     "effective_from",
 ];
 
@@ -860,6 +1039,12 @@ fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
         lifecycle,
         capabilities: entry.capabilities()?,
         quality,
+        after_refusal: match entry.text("after_refusal", 64)? {
+            Some(other) if other == name => {
+                return entry.fail("`after_refusal` names another model than itself");
+            }
+            other => other,
+        },
         digest: digest(table),
     })
 }
@@ -959,6 +1144,54 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
         stall: entry
             .positive("stall_seconds", MAX_TIMEOUT_SECONDS)?
             .map(Duration::from_secs),
+        prompt_cache: match entry.text("prompt_cache", 16)? {
+            None => PromptCache::Auto,
+            Some(_) if provider == ProviderKind::OpenaiCompatible => {
+                return entry.fail(
+                    "`prompt_cache` is Anthropic's and OpenAI's: a compatible server keeps what \
+                     it keeps",
+                );
+            }
+            Some(named) => {
+                let known = PromptCache::NAMES.iter().find(|(name, _)| *name == named);
+                match known {
+                    Some((_, cache)) => *cache,
+                    None => {
+                        return entry.fail(
+                            "`prompt_cache` is one of \"auto\", \"long\", \"short\" and \"off\"",
+                        );
+                    }
+                }
+            }
+        },
+        thinking_shown: match entry.text("thinking_shown", 16)?.as_deref() {
+            None => ThinkingShown::Auto,
+            Some(_) if provider == ProviderKind::OpenaiCompatible => {
+                return entry.fail(
+                    "`thinking_shown` is Anthropic's and OpenAI's: a compatible server sends what \
+                     it sends, which `:thinking` hides",
+                );
+            }
+            Some("titles" | "updates") if provider == ProviderKind::Openai => {
+                return entry.fail(
+                    "OpenAI gives summaries of a model's thinking alone, and what a model writes \
+                     for you as it works unasked: `thinking_shown` is \"auto\", \"summaries\" or \
+                     \"off\" for it",
+                );
+            }
+            Some(named) => {
+                let known = ThinkingShown::NAMES.iter().find(|(name, _)| *name == named);
+                match known {
+                    Some((_, shown)) => *shown,
+                    None => {
+                        return entry.fail(
+                            "`thinking_shown` is one of \"auto\", \"updates\", \"titles\", \
+                             \"summaries\" and \"off\"",
+                        );
+                    }
+                }
+            }
+        },
         digest: digest(table),
     })
 }
@@ -1003,13 +1236,33 @@ fn pricing(entry: &Entry<'_>) -> Result<Option<DeclaredPricing>> {
     let Some(table) = value.as_table() else {
         return entry.fail("`pricing` is a table of prices per million tokens");
     };
+    match read_pricing(table) {
+        Ok(pricing) => Ok(Some(pricing)),
+        Err(why) => entry.fail(why),
+    }
+}
+
+/// What a price's date that is none is refused as.
+const DATED: &str = "`pricing.effective_from` is a date";
+
+/// A `pricing` table read, in a deployment's entry or in the catalog of
+/// well-known models.
+///
+/// # Errors
+///
+/// Returns why it is none: a key that is not a price's, a price out of range,
+/// one required and not given, or a date that is not one.
+pub fn read_pricing(table: &toml::Table) -> std::result::Result<DeclaredPricing, String> {
     if table.keys().any(|k| !PRICING_KEYS.contains(&k.as_str())) {
-        return entry.fail(
-            "`pricing` names `input`, `output`, `cached_input`, `cache_write`, `reasoning` \
-             and `effective_from` only",
+        return Err(
+            "`pricing` names `input`, `output`, `cached_input`, `cache_write`, \
+             `lasting_cache_write`, `reasoning`, `effective_from`, and for a long prompt \
+             `long_over`, `long_input`, `long_output`, `long_cached_input`, `long_cache_write` \
+             and `long_lasting_cache_write` only"
+                .to_owned(),
         );
     }
-    let price = |key: &str| -> Result<Option<u64>> {
+    let price = |key: &str| -> std::result::Result<Option<u64>, String> {
         let Some(value) = table.get(key) else {
             return Ok(None);
         };
@@ -1022,28 +1275,59 @@ fn pricing(entry: &Entry<'_>) -> Result<Option<DeclaredPricing>> {
         // reaches, and keeps the micro-units well inside a u64. Provisional:
         // the bound only refuses a mistyped price, so any as generous serves.
         if !(0.0..=1_000_000.0).contains(&units) {
-            return entry.fail(format!(
+            return Err(format!(
                 "`pricing.{key}` is a price per million tokens, from 0 to 1000000"
             ));
         }
         Ok(Some(micros(units)))
     };
-    let required = |key: &str| -> Result<u64> {
-        price(key)?.map_or_else(|| entry.fail(format!("`pricing.{key}` is required")), Ok)
+    let required = |key: &str| -> std::result::Result<u64, String> {
+        price(key)?.ok_or_else(|| format!("`pricing.{key}` is required"))
+    };
+    // The length a long prompt begins past, in tokens, its own prices beside it.
+    let long = match table.get("long_over") {
+        None => {
+            if let Some(key) = table.keys().find(|key| key.starts_with("long_")) {
+                return Err(format!(
+                    "`pricing.{key}` is the price of a prompt longer than `pricing.long_over` \
+                     tokens, which is not given"
+                ));
+            }
+            None
+        }
+        Some(over) => {
+            let Some(over_input_tokens) = over
+                .as_integer()
+                .and_then(|over| u64::try_from(over).ok())
+                .filter(|over| *over > 0)
+            else {
+                return Err("`pricing.long_over` is a whole number of tokens above 0".to_owned());
+            };
+            Some(LongPricing {
+                over_input_tokens,
+                input_micros_per_mtok: required("long_input")?,
+                output_micros_per_mtok: required("long_output")?,
+                cached_input_micros_per_mtok: price("long_cached_input")?,
+                cache_write_micros_per_mtok: price("long_cache_write")?,
+                lasting_cache_write_micros_per_mtok: price("long_lasting_cache_write")?,
+            })
+        }
     };
     let effective_from = match table.get("effective_from") {
         None => None,
-        Some(toml::Value::Datetime(when)) => Some(timestamp(entry, when)?),
-        Some(_) => return entry.fail("`pricing.effective_from` is a date"),
+        Some(toml::Value::Datetime(when)) => Some(timestamp(when).ok_or(DATED)?),
+        Some(_) => return Err(DATED.to_owned()),
     };
-    Ok(Some(DeclaredPricing {
+    Ok(DeclaredPricing {
         effective_from,
         input_micros_per_mtok: required("input")?,
         output_micros_per_mtok: required("output")?,
         cached_input_micros_per_mtok: price("cached_input")?,
         cache_write_micros_per_mtok: price("cache_write")?,
+        lasting_cache_write_micros_per_mtok: price("lasting_cache_write")?,
         reasoning_micros_per_mtok: price("reasoning")?,
-    }))
+        long,
+    })
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1060,10 +1344,8 @@ fn micros(units: f64) -> u64 {
 
 /// A TOML date, or date and time, as a timestamp: a date alone is its
 /// midnight in UTC, and a time without an offset is UTC.
-fn timestamp(entry: &Entry<'_>, when: &toml::value::Datetime) -> Result<Timestamp> {
-    let Some(date) = when.date else {
-        return entry.fail("`pricing.effective_from` is a date");
-    };
+fn timestamp(when: &toml::value::Datetime) -> Option<Timestamp> {
+    let date = when.date?;
     let time = when.time.unwrap_or(toml::value::Time {
         hour: 0,
         minute: 0,
@@ -1082,7 +1364,7 @@ fn timestamp(entry: &Entry<'_>, when: &toml::value::Datetime) -> Result<Timestam
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{offset}",
         date.year, date.month, date.day, time.hour, time.minute, time.second
     );
-    Timestamp::parse_rfc3339(&text).or_else(|_| entry.fail("`pricing.effective_from` is a date"))
+    Timestamp::parse_rfc3339(&text).ok()
 }
 
 /// A closed vocabulary's member by its durable name.
@@ -1147,6 +1429,94 @@ timeout_seconds = 120
         )
     }
 
+    // How long a provider is asked to keep a prompt is one of four words, for the
+    // providers that take one.
+    #[test]
+    fn a_deployments_prompt_cache_is_one_of_its_four_words() {
+        let read_with = |line: &str| read(&with("", line));
+        assert_eq!(
+            read(FILE).unwrap().deployments[0].prompt_cache,
+            PromptCache::Auto
+        );
+        for (name, cache) in PromptCache::NAMES {
+            let declared = read_with(&format!("prompt_cache = \"{name}\"\n")).unwrap();
+            assert_eq!(declared.deployments[0].prompt_cache, cache);
+        }
+        let refused = read_with("prompt_cache = \"hour\"\n").unwrap_err();
+        assert!(refused.to_string().contains("\"off\""), "{refused}");
+        assert!(PromptCache::Auto.lasts(true, true) && !PromptCache::Auto.lasts(true, false));
+        assert!(!PromptCache::Auto.lasts(false, true));
+        assert!(!PromptCache::Off.marks());
+    }
+
+    // What a provider is asked to show of a model as it works is one of five
+    // words, and only what that provider gives.
+    #[test]
+    fn a_deployment_shows_of_its_models_thinking_what_its_provider_gives() {
+        let read_with = |line: &str| read(&with("", line));
+        assert_eq!(
+            read(FILE).unwrap().deployments[0].thinking_shown,
+            ThinkingShown::Auto
+        );
+        for (name, shown) in ThinkingShown::NAMES {
+            let declared = read_with(&format!("thinking_shown = \"{name}\"\n")).unwrap();
+            assert_eq!(declared.deployments[0].thinking_shown, shown);
+        }
+        let refused = read_with("thinking_shown = \"raw\"\n").unwrap_err();
+        assert!(refused.to_string().contains("\"summaries\""), "{refused}");
+    }
+
+    // A long prompt's prices are read beside the others and need the length they
+    // begin past; and what a file gives is written back as it gave it.
+    #[test]
+    fn a_long_prompts_prices_need_the_length_they_begin_past() {
+        let read = |text: &str| {
+            let table: toml::Table = toml::from_str(text).unwrap();
+            super::read_pricing(&table)
+        };
+        let text = "input = 0.1\noutput = 0.5\nlong_over = 100000\nlong_input = 0.5\n\
+                    long_output = 2.5\nlong_cached_input = 0.05";
+        let priced = read(text).unwrap();
+        assert_eq!(
+            priced.long,
+            Some(LongPricing {
+                over_input_tokens: 100_000,
+                input_micros_per_mtok: 500_000,
+                output_micros_per_mtok: 2_500_000,
+                cached_input_micros_per_mtok: Some(50_000),
+                cache_write_micros_per_mtok: None,
+                lasting_cache_write_micros_per_mtok: None,
+            })
+        );
+        assert_eq!(priced.dearest_input_micros_per_mtok(), 500_000);
+        assert_eq!(priced.dearest_output_micros_per_mtok(), 2_500_000);
+        let written = crate::discovery::pricing_toml(&priced);
+        assert_eq!(
+            written,
+            "{ input = 0.1, output = 0.5, long_input = 0.5, long_output = 2.5, \
+             long_cached_input = 0.05, long_over = 100000 }"
+        );
+        let again: toml::Table = toml::from_str(&format!("pricing = {written}")).unwrap();
+        assert_eq!(
+            super::read_pricing(again["pricing"].as_table().unwrap()).unwrap(),
+            priced
+        );
+        for (wrong, says) in [
+            ("input = 1\noutput = 2\nlong_input = 2", "long_over"),
+            (
+                "input = 1\noutput = 2\nlong_over = 5",
+                "`pricing.long_input` is required",
+            ),
+            (
+                "input = 1\noutput = 2\nlong_over = 0\nlong_input = 2\nlong_output = 3",
+                "whole number of tokens",
+            ),
+        ] {
+            let refused = read(wrong).unwrap_err();
+            assert!(refused.contains(says), "{wrong}: {refused}");
+        }
+    }
+
     // A stream's two bounds are a deployment's to set, each bounded as its
     // timeout is, and absent where it sets none.
     #[test]
@@ -1161,15 +1531,15 @@ timeout_seconds = 120
         for (key, value) in [
             ("first_event_seconds", "0"),
             ("stall_seconds", "0"),
-            ("first_event_seconds", "3601"),
-            ("stall_seconds", "3601"),
+            ("first_event_seconds", "86401"),
+            ("stall_seconds", "86401"),
             ("stall_seconds", "\"60\""),
         ] {
             let refused = read(&with("", &format!("{key} = {value}\n"))).unwrap_err();
             assert!(
                 refused
                     .to_string()
-                    .contains(&format!("`{key}` is a whole number from 1 to 3600")),
+                    .contains(&format!("`{key}` is a whole number from 1 to 86400")),
                 "{key} = {value}: {refused}"
             );
         }
@@ -1424,6 +1794,33 @@ credential = "work"
             "replaced whole, not merged by field"
         );
         assert_eq!(merged.models.len(), 1);
+    }
+
+    // The model that answers after another's refusal is one a file declares, and
+    // another than the one that declined.
+    #[test]
+    fn a_model_named_to_answer_after_a_refusal_is_a_declared_other() {
+        let with = |named: &str| {
+            let other = "\n[models.other]\nfamily = \"o\"\nversion = \"1\"\n\
+                         context_limit = 1000\noutput_limit = 100\n";
+            FILE.replace(
+                "output_limit = 64000\n",
+                &format!("output_limit = 64000\nafter_refusal = \"{named}\"\n"),
+            ) + other
+        };
+        let declared = read(&with("other")).unwrap();
+        check(&declared).unwrap();
+        assert_eq!(
+            declared.after_refusal().get("sonnet").map(String::as_str),
+            Some("other")
+        );
+        let itself = read(&with("sonnet")).unwrap_err().to_string();
+        assert!(itself.contains("another model than itself"), "{itself}");
+        let nobody = check(&read(&with("opus")).unwrap()).unwrap_err();
+        assert!(
+            nobody.to_string().contains("no models.toml declares"),
+            "{nobody}"
+        );
     }
 
     // A deployment of a model no file declares refuses the host.

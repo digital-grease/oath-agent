@@ -78,9 +78,11 @@ class Talk:
 
     def save(self):
         os.makedirs(TALKS, exist_ok=True)
-        with open(self.file + ".new", "w") as out:
+        # Its answer and what it is told save at once: each writes a file of its own first.
+        new = f"{self.file}.{threading.get_ident()}.new"
+        with open(new, "w") as out:
             json.dump(self.held, out)
-        os.replace(self.file + ".new", self.file)
+        os.replace(new, self.file)
 
 
 talk = None

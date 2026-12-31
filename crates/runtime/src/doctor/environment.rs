@@ -646,7 +646,8 @@ fn listing_failure(
         DiscoveryError::Refused { status, .. } => {
             let class = match status {
                 401 => ErrorClass::Authentication,
-                402 | 403 => ErrorClass::Authorization,
+                402 => ErrorClass::Billing,
+                403 => ErrorClass::Authorization,
                 404 => ErrorClass::NotFound,
                 429 => ErrorClass::RateLimit,
                 500..=599 => ErrorClass::ProviderInternal,
@@ -951,7 +952,7 @@ mod tests {
         };
         for (status, class) in [
             (401, ErrorClass::Authentication),
-            (402, ErrorClass::Authorization),
+            (402, ErrorClass::Billing),
             (403, ErrorClass::Authorization),
             (404, ErrorClass::NotFound),
             (429, ErrorClass::RateLimit),

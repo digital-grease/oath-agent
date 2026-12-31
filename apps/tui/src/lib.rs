@@ -65,8 +65,7 @@
 //! characters named and its difference from the version last accepted
 //! ([`render::instruction_review`]), and `:accept <path>` accepts it at the
 //! digest `:show` printed, and a file this shell has not shown not at all. A
-//! message the provider cut off at its output limit is shown as said, followed
-//! by [`render::CUT_OFF_MARK`]. A restore's plan, a session's history as undo
+//! message cut off part way is shown as said, followed by what cut it off ([`oath_protocol::inference_words::cut_off`]). A restore's plan, a session's history as undo
 //! sees it and what a restore came to, every path and line revealed
 //! ([`render::plan_lines`], [`render::listing_lines`],
 //! [`render::outcome_lines`]), which `oath session undo`, `redo` and

@@ -504,6 +504,10 @@ pub struct InvocationTrace {
     /// written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_carried: Option<ReasoningCarriedCounts>,
+    /// The invocation whose answer it goes on with, where its provider cut
+    /// that off. Absent from a bundle written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_invocation_id: Option<InvocationId>,
 }
 
 /// Demands and manifests.

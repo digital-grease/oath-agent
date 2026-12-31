@@ -34,6 +34,11 @@ pub enum ErrorClass {
     Authentication,
     /// The credential is valid but not permitted to do this.
     Authorization,
+    /// The account behind the credential cannot pay: it is out of credit, or
+    /// at a limit on what it may spend. Neither a rate to wait out, though a
+    /// provider answers it as one, nor a credential refused: it is put right
+    /// at the provider, or by the month's end, with nothing said to the host.
+    Billing,
     /// The request exceeded the model's context window.
     ContextOverflow,
     /// The provider does not support a parameter that was sent.
@@ -84,6 +89,7 @@ impl From<ErrorClass> for oath_core::inference::RetryReason {
             ErrorClass::Overloaded => Self::Overloaded,
             ErrorClass::Authentication => Self::Authentication,
             ErrorClass::Authorization => Self::Authorization,
+            ErrorClass::Billing => Self::Billing,
             ErrorClass::ContextOverflow => Self::ContextOverflow,
             ErrorClass::UnsupportedParameter => Self::UnsupportedParameter,
             ErrorClass::InvalidRequest => Self::InvalidRequest,
@@ -140,10 +146,14 @@ impl ErrorClass {
             //
             // A model or endpoint its provider says does not exist is the
             // deployment's, as a credential is: another deployment may serve
-            // the model, and the same one would answer the same.
-            Self::Authentication | Self::Authorization | Self::UsageLimit | Self::NotFound => {
-                Retryability::TryAnotherDeployment
-            }
+            // the model, and the same one would answer the same. An account
+            // that cannot pay is the deployment's too, and another
+            // deployment may be on another account.
+            Self::Authentication
+            | Self::Authorization
+            | Self::Billing
+            | Self::UsageLimit
+            | Self::NotFound => Retryability::TryAnotherDeployment,
             Self::ContextOverflow
             | Self::UnsupportedParameter
             | Self::InvalidRequest
@@ -184,6 +194,7 @@ impl ErrorClass {
             Self::Overloaded => "OVERLOADED",
             Self::Authentication => "AUTHENTICATION",
             Self::Authorization => "AUTHORIZATION",
+            Self::Billing => "BILLING",
             Self::ContextOverflow => "CONTEXT_OVERFLOW",
             Self::UnsupportedParameter => "UNSUPPORTED_PARAMETER",
             Self::InvalidRequest => "INVALID_REQUEST",
@@ -219,8 +230,11 @@ pub fn next_step(class: ErrorClass, deployment: &str, model: &str, host: Option<
                 .to_owned()
         }
         ErrorClass::Authentication => "check the credential: `oath model key status`".to_owned(),
-        ErrorClass::Authorization => {
-            "the account cannot use this model or has no credit".to_owned()
+        ErrorClass::Authorization => "the account may not use this model".to_owned(),
+        ErrorClass::Billing => {
+            "the account is out of credit or at a limit on its spending: put it \
+                                right with the provider, or add a deployment on another account"
+                .to_owned()
         }
         ErrorClass::ContextOverflow => format!(
             "the context passed the model's window: check {deployment}'s context_limit, or add \
@@ -368,6 +382,13 @@ pub struct ProviderError {
     pub provider_code: Option<String>,
     /// How long the provider asked the caller to wait, in milliseconds.
     pub retry_after_ms: Option<u64>,
+    /// Whether the provider said to try the call again at all, where it did:
+    /// `false` stops the route's retries though a wait came with it, and
+    /// `true` allows one a class of its own would not, never of a refusal.
+    pub should_retry: Option<bool>,
+    /// What the provider said beside, where it said any: boxed because it is
+    /// rare and every fallible inference call returns this error by value.
+    pub said: Option<Box<Said>>,
     /// What the provider billed for the call, when it answered before the
     /// answer was refused.
     ///
@@ -377,11 +398,6 @@ pub struct ProviderError {
     /// Boxed because it is rare and every fallible inference call returns
     /// this error by value.
     pub usage: Option<Box<oath_core::inference::Usage>>,
-    /// For a context overflow, how many input tokens the provider counted,
-    /// where it said: what corrects the host's estimate of the route. Read by
-    /// the adapter as it classifies the failure, so nothing parses
-    /// [`Self::message`].
-    pub reported_input_tokens: Option<u64>,
     /// Where the call's connection went, where it connected before it
     /// failed, as [`crate::contract::InferenceResult::reached`]: a provider
     /// that answered with an error was still reached there.
@@ -397,6 +413,26 @@ pub struct ProviderError {
     /// whoever made the error knew better, so a failure no one placed is
     /// charged rather than free.
     pub billed: Billed,
+}
+
+/// What a provider said beside the failure itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Said {
+    /// The part of the request that was wrong, `input[3].encrypted_content`:
+    /// read by the adapter that sent it.
+    pub param: Option<String>,
+    /// What was left of its limits as it refused the call.
+    pub allowances: Vec<crate::allowance::Allowance>,
+    /// For [`ErrorClass::Billing`], when access returns.
+    pub resumes_at: Option<oath_core::time::Timestamp>,
+    /// For a context overflow, how many input tokens the provider counted,
+    /// where it said: what corrects the host's estimate of the route. Read by
+    /// the adapter as it classifies the failure, so nothing parses
+    /// [`ProviderError::message`].
+    pub counted_input_tokens: Option<u64>,
+    /// What had arrived of the answer, where some had: a stream lost before
+    /// its end, or an answer that filled its model's window.
+    pub arrived: Option<crate::contract::Arrived>,
 }
 
 /// What is known of what a provider billed for a call that failed.
@@ -464,8 +500,9 @@ impl ProviderError {
             message,
             provider_code: None,
             retry_after_ms: None,
+            should_retry: None,
+            said: None,
             usage: None,
-            reported_input_tokens: None,
             reached: None,
             stalled: None,
             billed: Billed::Unknown,
@@ -516,10 +553,65 @@ impl ProviderError {
         self
     }
 
+    /// What it said beside, made where it said nothing yet.
+    pub(crate) fn beside(&mut self) -> &mut Said {
+        self.said.get_or_insert_with(Box::default)
+    }
+
+    /// The part of the request the provider named as wrong.
+    #[must_use]
+    pub fn param(&self) -> Option<&str> {
+        self.said.as_ref()?.param.as_deref()
+    }
+
+    /// What the provider said was left of its limits.
+    #[must_use]
+    pub fn allowances(&self) -> &[crate::allowance::Allowance] {
+        self.said
+            .as_ref()
+            .map_or(&[], |said| said.allowances.as_slice())
+    }
+
+    /// For a context overflow, how many input tokens the provider counted.
+    #[must_use]
+    pub fn reported_input_tokens(&self) -> Option<u64> {
+        self.said.as_ref()?.counted_input_tokens
+    }
+
+    /// When the provider said access returns.
+    #[must_use]
+    pub fn resumes_at(&self) -> Option<oath_core::time::Timestamp> {
+        self.said.as_ref()?.resumes_at
+    }
+
+    /// What had arrived of the answer before it was lost.
+    #[must_use]
+    pub fn arrived(&self) -> Option<&crate::contract::Arrived> {
+        self.said.as_ref()?.arrived.as_ref()
+    }
+
+    /// Attach what had arrived of the answer, where anything had.
+    #[must_use]
+    pub fn with_arrived(mut self, arrived: Option<crate::contract::Arrived>) -> Self {
+        if arrived.is_some() {
+            self.beside().arrived = arrived;
+        }
+        self
+    }
+
+    /// Attach the part of the request the provider named, where it named one.
+    #[must_use]
+    pub fn with_provider_param(mut self, param: &serde_json::Value) -> Self {
+        if let Some(param) = param.as_str().filter(|param| !param.is_empty()) {
+            self.beside().param = Some(crate::wire::bounded(param));
+        }
+        self
+    }
+
     /// Attach the input tokens the provider counted for an overflow.
     #[must_use]
-    pub const fn with_reported_input_tokens(mut self, tokens: u64) -> Self {
-        self.reported_input_tokens = Some(tokens);
+    pub fn with_reported_input_tokens(mut self, tokens: u64) -> Self {
+        self.beside().counted_input_tokens = Some(tokens);
         self
     }
 
@@ -537,10 +629,41 @@ impl ProviderError {
         self
     }
 
-    /// What the router may do about this failure.
+    /// Attach when the provider said access returns.
+    #[must_use]
+    pub fn with_resumes_at(mut self, at: Option<oath_core::time::Timestamp>) -> Self {
+        if at.is_some() {
+            self.beside().resumes_at = at;
+        }
+        self
+    }
+
+    /// Attach whether the provider said to try again.
+    #[must_use]
+    pub const fn with_should_retry(mut self, retry: bool) -> Self {
+        self.should_retry = Some(retry);
+        self
+    }
+
+    /// What the router may do about this failure: its class's, but for what
+    /// the provider said of trying again. A call it said not to retry is the
+    /// route's no more, and one it said to retry is retried where its class
+    /// would have ended the chain for want of knowing better: a refusal, a
+    /// policy block and a cancellation are known, and stay final.
     #[must_use]
     pub const fn retryability(&self) -> Retryability {
-        self.class.retryability()
+        match (self.should_retry, self.class.retryability()) {
+            (Some(false), Retryability::RetrySameRoute) => Retryability::TryAnotherDeployment,
+            (Some(true), Retryability::Terminal) if matches!(self.class, ErrorClass::Unknown) => {
+                Retryability::RetrySameRoute
+            }
+            // Refused for something its adapter now knows of: a schema its
+            // provider would not hold to, routed as such.
+            (Some(true), _) if matches!(self.class, ErrorClass::UnsupportedParameter) => {
+                Retryability::RetrySameRoute
+            }
+            (_, by_class) => by_class,
+        }
     }
 }
 
@@ -738,6 +861,7 @@ mod tests {
             ErrorClass::Overloaded,
             ErrorClass::Authentication,
             ErrorClass::Authorization,
+            ErrorClass::Billing,
             ErrorClass::ContextOverflow,
             ErrorClass::UnsupportedParameter,
             ErrorClass::InvalidRequest,

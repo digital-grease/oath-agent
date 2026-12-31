@@ -179,6 +179,11 @@ pub enum FindingKind {
     /// every environment made from it after. The host makes it again, whole, the
     /// next time it is used; doctor changes nothing.
     EnvironmentLinkedToCache,
+    /// A deployment whose server refused something of how its turns are sent,
+    /// so that they go on with less: the reasoning carried from one call to the
+    /// next, or its calls as calls. Said once as it happens; doctor says it
+    /// after.
+    DeploymentServesLess,
     /// A restore journal a stopped host left unsettled, `OPEN` or
     /// `ROLLING_BACK`: a restore of a person's folder that a host's start
     /// completes or rolls back, or that waits for the person, its folder
@@ -290,6 +295,7 @@ impl FindingKind {
             Self::FilesystemUnsafe => "filesystem_unsafe",
             Self::GrantPublicSuffix => "grant_public_suffix",
             Self::EnvironmentLinkedToCache => "environment_linked_to_cache",
+            Self::DeploymentServesLess => "deployment_serves_less",
             Self::RestoreOpen => "restore_open",
             Self::RestoreContentMissing => "restore_content_missing",
             Self::RestorePointsHeld => "restore_points_held",
@@ -372,6 +378,7 @@ impl FindingKind {
             | Self::DiskSpaceLow
             | Self::GrantPublicSuffix
             | Self::EnvironmentLinkedToCache
+            | Self::DeploymentServesLess
             | Self::RestorePointsHeld
             | Self::UvMissing
             | Self::KeyringUnreachable

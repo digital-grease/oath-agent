@@ -252,7 +252,9 @@ pub fn answered_nothing(result: &crate::contract::InferenceResult) -> bool {
     result.finish_reason == FinishReason::Stop
         && result.items.iter().all(|item| match item {
             InferenceOutputItem::AssistantText { text } => text.trim().is_empty(),
-            InferenceOutputItem::ReasoningSummary { .. } => true,
+            InferenceOutputItem::ReasoningSummary { .. } | InferenceOutputItem::Progress { .. } => {
+                true
+            }
             InferenceOutputItem::ToolCall(_)
             | InferenceOutputItem::StructuredOutput { .. }
             | InferenceOutputItem::Refusal { .. } => false,
@@ -697,6 +699,7 @@ impl Run<'_> {
                 mime_type: "image/png".to_owned(),
                 // The probe's own image, stored nowhere: nothing classes it.
                 sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+                pixels: None,
             });
         messages.insert(1, observation);
         let request = self
@@ -788,7 +791,8 @@ impl Run<'_> {
                 self.record(&name, None, false, described(&first));
                 return Ok(());
             };
-            let Some(state) = first.reasoning_state.clone() else {
+            let kept = first.reasoning_state.clone();
+            let Some(state) = kept.filter(|state| !state.is_empty()) else {
                 let unkept = first.reasoning_unkept;
                 if unkept.is_some_and(|why| why.unreasoned()) && at + 1 < levels.len() {
                     passed_over.push(level_name(level));
@@ -1255,8 +1259,13 @@ mod tests {
     #[test]
     fn the_suites_schema_is_one_every_provider_constrains_to() {
         let schema = structured_schema();
-        assert!(crate::anthropic::constrainable(&schema));
-        assert!(crate::openai::constrainable(&schema));
+        for rules in [crate::fitting::ANTHROPIC, crate::fitting::OPENAI] {
+            assert_eq!(
+                crate::fitting::fitted(&schema, &rules),
+                Some(schema.clone()),
+                "as it stands"
+            );
+        }
         JsonSchemaValidator::new()
             .validate(&schema, &json!({ "word": "oath", "count": 3 }))
             .unwrap();
@@ -1286,6 +1295,9 @@ mod tests {
                 reasoning_state: None,
                 reasoning_carried: None,
                 reasoning_unkept: None,
+                learned: None,
+                unfinished: None,
+                allowances: Vec::new(),
                 reached: None,
             };
         let text = |text: &str| InferenceOutputItem::AssistantText {
@@ -1314,6 +1326,7 @@ mod tests {
             vec![InferenceOutputItem::StructuredOutput { value: json!({}) }],
             vec![InferenceOutputItem::Refusal {
                 message: String::new(),
+                category: None,
             }],
         ] {
             assert!(

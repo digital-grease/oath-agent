@@ -224,6 +224,8 @@ impl Lab {
             .with_retry_timing(oath_runtime::live::RetryTiming {
                 backoff: [Duration::ZERO; 2],
                 longest_wait: Duration::from_secs(30),
+                // A test waits for no limit to pass.
+                patience: Some(std::time::Duration::ZERO),
             });
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),

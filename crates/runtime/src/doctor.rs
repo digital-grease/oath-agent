@@ -36,6 +36,9 @@
 //!   every install copied, which is information: the host makes it again,
 //!   whole, the next time it is used, and doctor changes nothing
 //!   (`environment_linked_to_cache`);
+//! - every deployment whose server refused, in the last [`SERVED_LESS`], part
+//!   of how its turns are sent, which is information: a host asks for it again
+//!   once it restarts (`deployment_serves_less`);
 //! - every restore journal a stopped host left unsettled, a defect, with
 //!   how many of its paths stand written as read from the folder and each
 //!   temporary that waits for the person (`restore_open`).
@@ -82,12 +85,79 @@ pub fn examine(
     kernel_environments(db, artifacts, state_dir, findings)?;
     environments_linked_to_cache(db, artifacts, state_dir, findings)?;
     unreferenced_artifacts(db, now, findings)?;
+    deployments_that_serve_less(db, now, findings)?;
     socket_restriction(oath_execution::sandbox::landlock::probe(), findings);
     host_roots(state_dir, findings);
     if let Ok(state) = oath_execution::account::StateDirectory::host() {
         mcp_sessions(db, &state, findings)?;
     }
     restore_open(db, artifacts, state_dir, required, findings)?;
+    Ok(())
+}
+
+/// How long ago a deployment may have been told to serve less and still be
+/// said to. **Provisional**: a server corrected since is not named for long,
+/// and one used only now and then is not missed.
+pub const SERVED_LESS: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 60 * 60);
+
+/// Every deployment whose server refused part of how its turns are sent, by
+/// what a call last learned of each (`deployment_serves_less`, information).
+///
+/// # Errors
+///
+/// Returns the store's error when what was learned cannot be read.
+pub fn deployments_that_serve_less(
+    db: &Arc<Database>,
+    now: Timestamp,
+    findings: &mut Findings,
+) -> RuntimeResult<()> {
+    use oath_core::event::{DomainEvent, EventType};
+    use oath_core::inference::ServingNote;
+    use oath_store::EventStore as _;
+    let events = oath_store::SqliteEventStore::new(
+        Arc::clone(db),
+        Arc::new(oath_core::event::UpcasterRegistry::builtin()),
+    );
+    let learned = events.read(&oath_store::EventQuery {
+        event_type: Some(
+            EventType::new("inference.noted").expect("a built-in event type name is valid"),
+        ),
+        ..oath_store::EventQuery::default()
+    })?;
+    let mut last = std::collections::BTreeMap::new();
+    for event in learned {
+        let DomainEvent::InferenceNoted(noted) = event.payload else {
+            continue;
+        };
+        let less = match noted.note {
+            ServingNote::ReasoningNotCarried => {
+                "refused the reasoning a turn carries from one call to the next, so its turns \
+                 think again at every call"
+            }
+            ServingNote::CallsAsText => {
+                "refused a turn's calls as calls while its model reasons, so each is written out \
+                 as text with its result"
+            }
+            // What a call costs, not what a deployment does without.
+            ServingNote::LongPrompt { .. } => continue,
+        };
+        if now.saturating_duration_since(event.recorded_at) <= SERVED_LESS {
+            last.insert((noted.deployment, less), event.recorded_at);
+        }
+    }
+    for ((deployment, less), at) in last {
+        let name = oath_core::text::reveal(&deployment).into_owned();
+        findings.push(Finding::new(
+            FindingKind::DeploymentServesLess,
+            format!("deployment {name}"),
+            format!(
+                "its server {less}, last on {}; `oath model probe {name}` checks what it takes, \
+                 and a host asks for it again once it restarts",
+                at.to_rfc3339()
+            ),
+            None,
+        ));
+    }
     Ok(())
 }
 
@@ -816,6 +886,58 @@ fn grants(db: &Database, now: Timestamp, findings: &mut Findings) -> RuntimeResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A deployment whose server refused part of how its turns are sent is said,
+    // once for each part, by what was last learned; what a prompt costs is not
+    // that, and what was learned long ago is not said.
+    #[test]
+    fn a_deployment_that_serves_less_is_named_for_a_fortnight() {
+        use oath_core::event::{DomainEvent, InferenceNoted, NewEvent, StreamRef};
+        use oath_core::inference::ServingNote;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            Database::open(oath_store::DatabaseConfig::new(dir.path().join("state.db"))).unwrap(),
+        );
+        let start = Timestamp::UNIX_EPOCH;
+        let clock = Arc::new(oath_core::time::FixedClock::new(start, 1_000));
+        let writer = oath_store::EventWriter::new(Arc::clone(&db), clock, 8);
+        for (deployment, note) in [
+            ("box", ServingNote::ReasoningNotCarried),
+            ("box", ServingNote::ReasoningNotCarried),
+            (
+                "haiku",
+                ServingNote::LongPrompt {
+                    over_input_tokens: 100_000,
+                },
+            ),
+        ] {
+            writer
+                .commit(
+                    NewEvent::builder(
+                        StreamRef::inference(writer.ids().next()),
+                        start,
+                        DomainEvent::InferenceNoted(InferenceNoted {
+                            deployment: deployment.to_owned(),
+                            note,
+                        }),
+                    )
+                    .build(),
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        let found = |now| {
+            let mut findings = Findings::default();
+            deployments_that_serve_less(&db, now, &mut findings).unwrap();
+            findings.into_vec()
+        };
+        let soon = found(start.saturating_add(std::time::Duration::from_secs(60)));
+        assert_eq!(soon.len(), 1, "{soon:?}");
+        assert_eq!(soon[0].kind, FindingKind::DeploymentServesLess);
+        assert_eq!(soon[0].subject, "deployment box");
+        assert!(soon[0].detail.contains("oath model probe box"));
+        assert!(found(start.saturating_add(SERVED_LESS * 2)).is_empty());
+    }
 
     // This build's managed runtime holding a file that is `uv`'s cache's own
     // inode is one finding, information, naming the runtime, what it serves,

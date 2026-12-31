@@ -6,8 +6,8 @@
 //! result, and the first call of the next turn, render bodies that agree
 //! through the last stable fragment, the system content and the tools
 //! included. It fails when anything volatile, a checkpoint, an observation,
-//! task state or a time, renders before them. The Messages API's two cache
-//! breakpoints are on what agrees.
+//! task state or a time, renders before them. Where a provider is told
+//! that what it keeps ends is on what agrees.
 
 use std::sync::{Arc, Mutex};
 
@@ -154,10 +154,10 @@ impl Wire {
     /// its last stable fragment.
     fn prefix(self, body: &Value) -> (Value, Value, String) {
         let through = |text: &str| {
-            let end = text
+            let at = text
                 .rfind(STABLE_END)
-                .unwrap_or_else(|| panic!("no stable fragment in {text}"))
-                + STABLE_END.len();
+                .unwrap_or_else(|| panic!("no stable fragment in {text}"));
+            let end = at + text[at..].find('>').expect("the element's end") + 1;
             text[..end].to_owned()
         };
         match self {
@@ -167,9 +167,9 @@ impl Wire {
                 body["messages"][0]["content"][0].to_string(),
             ),
             Self::Responses => (
-                body["instructions"].clone(),
+                body["input"][0].clone(),
                 body["tools"].clone(),
-                through(body["input"][0]["content"][0]["text"].as_str().unwrap()),
+                body["input"][1]["content"][0].to_string(),
             ),
             Self::ChatCompletions => (
                 body["messages"][0].clone(),
@@ -183,17 +183,14 @@ impl Wire {
     fn user_input(self, body: &Value) -> String {
         match self {
             Self::Messages => body["messages"][0]["content"].to_string(),
-            Self::Responses => body["input"][0]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
+            Self::Responses => body["input"][1]["content"].to_string(),
             Self::ChatCompletions => body["messages"][1]["content"].as_str().unwrap().to_owned(),
         }
     }
 }
 
 /// How the instruction file's fragment ends, as every renderer wraps it.
-const STABLE_END: &str = "</project_instruction>";
+const STABLE_END: &str = "</project_instruction";
 
 /// A loopback server answering each request with the next of `replies`,
 /// keeping each body it was sent.
@@ -466,19 +463,37 @@ async fn the_rendered_prefix_is_stable_through_the_last_stable_fragment() {
             "{wire:?}"
         );
         assert!(inputs[2].contains("and now?"), "{wire:?}");
-        if wire == Wire::Messages {
-            // The two breakpoints are on what agrees.
-            for body in &bodies {
-                assert_eq!(
-                    body["system"][0]["cache_control"],
-                    json!({ "type": "ephemeral" })
-                );
-                assert_eq!(
-                    body["messages"][0]["content"][0]["cache_control"],
-                    json!({ "type": "ephemeral" })
-                );
-                assert!(body["messages"][0]["content"][1]["cache_control"].is_null());
-            }
+        // Where what is kept ends is marked on what agrees, kept for an hour on
+        // the Messages API while a person watches; and, there, on the newest
+        // message, which the next call reads up to.
+        for body in &bodies {
+            let kept = match wire {
+                Wire::Messages => {
+                    let newest = body["messages"].as_array().unwrap().last().unwrap();
+                    let last = newest["content"].as_array().unwrap().last().unwrap();
+                    assert_eq!(last["cache_control"], json!({ "type": "ephemeral" }));
+                    [
+                        &body["system"][0]["cache_control"],
+                        &body["messages"][0]["content"][0]["cache_control"],
+                    ]
+                }
+                Wire::Responses => {
+                    assert_eq!(
+                        body["prompt_cache_key"], bodies[0]["prompt_cache_key"],
+                        "requests that begin alike are named alike"
+                    );
+                    [
+                        &body["input"][0]["content"][0]["prompt_cache_breakpoint"],
+                        &body["input"][1]["content"][0]["prompt_cache_breakpoint"],
+                    ]
+                }
+                Wire::ChatCompletions => continue,
+            };
+            let expected = match wire {
+                Wire::Messages => json!({ "type": "ephemeral", "ttl": "1h" }),
+                _ => json!({ "mode": "explicit" }),
+            };
+            assert_eq!(kept, [&expected, &expected], "{wire:?}");
         }
     }
 }
@@ -650,7 +665,9 @@ async fn a_resumed_turn_sends_the_calls_it_made_before_its_wait_as_their_pairs()
     let bodies = live.bodies();
     assert_eq!(bodies.len(), 2);
     let input = bodies[1]["input"].as_array().unwrap();
-    let kinds: Vec<&str> = input[1..]
+    assert_eq!(input[0]["role"], "developer");
+    assert_eq!(input[1]["role"], "user");
+    let kinds: Vec<&str> = input[2..]
         .iter()
         .map(|item| item["type"].as_str().unwrap())
         .collect();

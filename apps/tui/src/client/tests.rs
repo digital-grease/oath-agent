@@ -806,6 +806,125 @@ fn a_streamed_answer_is_one_block_until_its_message_arrives() {
     assert!(state.messages.iter().all(|m| m.kind != Kind::Streaming));
 }
 
+/// What `state` shows, each message as its kind and its text as drawn.
+fn shown_as(state: &super::state::ClientState) -> Vec<(Kind, String)> {
+    let mut shown: Vec<(Kind, String)> = Vec::new();
+    for row in state.rows(80) {
+        if row.line > state.messages[row.message].text.lines().count() {
+            continue;
+        }
+        let kind = state.messages[row.message].kind;
+        match shown.last_mut() {
+            Some((last, text)) if *last == kind && row.line > 0 => {
+                text.push('\n');
+                text.push_str(&row.text);
+            }
+            _ => shown.push((kind, row.text)),
+        }
+    }
+    shown
+}
+
+// An answer its provider cut off and goes on with is one block: what the next
+// call writes follows what the first had; and where that call fails, what the
+// first had stays for another to go on with.
+#[test]
+fn an_answer_gone_on_with_streams_on_in_the_same_block() {
+    let mut state = attached((80, 24));
+    let written = |state: &mut super::state::ClientState, call: &str, text: &str| {
+        said(
+            state,
+            PublicEvent::AgentOutputDelta,
+            serde_json::json!({ "invocation_id": call, "text": text }),
+        );
+    };
+    let ended = |state: &mut super::state::ClientState, body: serde_json::Value| {
+        said(state, PublicEvent::InferenceInvocationCompleted, body);
+    };
+    let streaming = |state: &super::state::ClientState| -> Vec<String> {
+        state
+            .messages
+            .iter()
+            .filter(|message| message.kind == Kind::Streaming)
+            .map(|message| message.text.clone())
+            .collect()
+    };
+    written(&mut state, "a", "one ");
+    ended(
+        &mut state,
+        serde_json::json!({ "invocation_id": "a", "finish_reason": "LENGTH", "goes_on": true }),
+    );
+    assert_eq!(streaming(&state).len(), 1, "it stays while more is awaited");
+    written(&mut state, "b", "lost");
+    ended(
+        &mut state,
+        serde_json::json!({ "invocation_id": "b", "finish_reason": "ERROR" }),
+    );
+    written(&mut state, "c", "two");
+    assert_eq!(streaming(&state), ["one two"]);
+    ended(
+        &mut state,
+        serde_json::json!({ "invocation_id": "c", "finish_reason": "STOP" }),
+    );
+    assert!(streaming(&state).is_empty());
+}
+
+// What the agent writes for the person as it works stands as it was written,
+// its record taking its place; its reasoning shows its last lines as it comes
+// and folds to one once its call ends, opened by Ctrl-O; and what the client
+// prints as it leaves holds none of its reasoning.
+#[test]
+fn what_an_agent_says_as_it_works_is_shown_apart_from_its_answer() {
+    let mut state = attached((80, 40));
+    let thinks = |state: &mut super::state::ClientState, said_as: &str, text: &str| {
+        said(
+            state,
+            PublicEvent::AgentThinkingDelta,
+            serde_json::json!({ "invocation_id": "a", "said": said_as, "text": text }),
+        );
+    };
+    for n in 1..=8 {
+        thinks(&mut state, "REASONING", &format!("weighing {n}\n"));
+    }
+    thinks(&mut state, "PROGRESS", "Reading the ");
+    thinks(&mut state, "PROGRESS", "parser first.");
+    let shown = shown_as(&state);
+    let thought = &shown
+        .iter()
+        .find(|(kind, _)| *kind == Kind::Thinking)
+        .unwrap()
+        .1;
+    assert!(!thought.contains("weighing 2") && thought.contains("weighing 8"));
+    assert!(shown.contains(&(Kind::Progress, "Reading the parser first.".to_owned())));
+    said(
+        &mut state,
+        PublicEvent::InferenceInvocationCompleted,
+        serde_json::json!({ "invocation_id": "a", "finish_reason": "TOOL_CALL" }),
+    );
+    said(
+        &mut state,
+        PublicEvent::AssistantProgressRecorded,
+        serde_json::json!({ "invocation_id": "a",
+                            "content": { "text": "Reading the parser first." } }),
+    );
+    let shown = shown_as(&state);
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|(kind, _)| *kind == Kind::Progress)
+            .count(),
+        1,
+        "once: {shown:?}"
+    );
+    assert!(shown.contains(&(Kind::Thinking, "  thought · 8 lines".to_owned())));
+    super::tests_input::ctrl(&mut state, 'o');
+    let opened = shown_as(&state);
+    assert!(opened.iter().any(|(_, text)| text.contains("weighing 1")));
+    let left = super::exit_lines(&state, 80, true).join("\n");
+    assert!(left.contains("Reading the parser first."), "{left}");
+    assert!(!left.contains("weighing"), "{left}");
+}
+
 // Wide characters are measured by their display width, so a line of them wraps
 // where the terminal would.
 #[test]

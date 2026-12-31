@@ -353,6 +353,7 @@ mod tests {
                             modality: Modality::Image,
                             mime_type: "image/png".into(),
                             sensitivity,
+                            pixels: None,
                         }),
                 ),
             }

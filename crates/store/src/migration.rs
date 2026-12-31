@@ -382,6 +382,20 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "program_agents",
         sql: include_str!("migrations/0052_program_agents.sql"),
         rebuilds_tables: true,
+    }, // A call that failed because its account cannot pay:
+    // `inference_invocations` rebuilt for its check.
+    Migration {
+        version: 53,
+        name: "billing_failures",
+        sql: include_str!("migrations/0053_billing_failures.sql"),
+        rebuilds_tables: true,
+    },
+    // A call that goes on with another's answer, which its provider cut off.
+    Migration {
+        version: 54,
+        name: "continued_answers",
+        sql: include_str!("migrations/0054_continued_answers.sql"),
+        rebuilds_tables: false,
     },
 ];
 
@@ -3452,6 +3466,100 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    // 0053 rebuilds `inference_invocations`, keeping its every column and row, one
+    // of each error class with what it carried, was admitted and was billed among
+    // them; afterwards a call may fail `BILLING`, and nothing else new is admitted.
+    #[test]
+    fn migration_0053_keeps_every_invocation_and_admits_an_account_that_cannot_pay() {
+        let connection = store_before(Schema::Operational, 53);
+        connection
+            .pragma_update(None, "ignore_check_constraints", "ON")
+            .unwrap();
+        connection
+            .execute_batch(
+                r#"INSERT INTO principals (id, kind, display_name, tenant_scope, status, created_at)
+                   VALUES ('principal_1', 'USER', 'local', NULL, 'ACTIVE', '2026-01-01T00:00:00Z');
+                   INSERT INTO sessions (id, principal_id, status, created_at, updated_at)
+                   VALUES ('session_a', 'principal_1', 'ACTIVE', '2026-01-01T00:00:00Z',
+                           '2026-01-01T00:00:00Z');
+                   INSERT INTO route_decisions (id, inference_intent_id, selected_model_id,
+                       selected_deployment_id, candidate_scores, exclusions, reasoning_effort,
+                       policy_version, created_at)
+                   VALUES ('route_1', 'intent_1', 'model_1', 'deployment_1', '[]', '[]', 'OFF',
+                           'v1', '2026-01-01T00:00:00Z');
+                   INSERT INTO context_demands (id, session_id, estimated_mandatory_tokens,
+                       estimated_desired_tokens, expected_output_tokens,
+                       structured_output_required, mandatory_semantic_roles,
+                       modality_requirements, tool_requirements, created_at,
+                       local_deployment_required)
+                   VALUES ('demand_1', 'session_a', 1, 1, 1, 0, '[]', '[]', '[]',
+                           '2026-01-01T00:00:00Z', 0);
+                   INSERT INTO context_manifests (id, session_id, context_demand_id,
+                       route_decision_id, model_constraints_fingerprint, context_limit,
+                       input_budget, output_reserve, selected_fragments, excluded_candidates,
+                       created_at, excluded_candidates_coverage)
+                   VALUES ('manifest_1', 'session_a', 'demand_1', 'route_1', 'f', 1000, 900, 100,
+                           '[]', '[]', '2026-01-01T00:00:00Z', 'COMPLETE');"#,
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "ignore_check_constraints", "OFF")
+            .unwrap();
+        let invocation = |id: &str, class: Option<&str>, retries: Option<&str>| {
+            connection.execute(
+                "INSERT INTO inference_invocations (id, route_decision_id, context_manifest_id,
+                     status, started_at, completed_at, usage, finish_reason,
+                     provider_request_id, provider_response_id, attempt_index,
+                     retry_of_invocation_id, retry_reason, error_class,
+                     reasoning_items_carried, reasoning_items_withheld, admitted_input_tokens,
+                     admitted_output_tokens, admitted_cost_micros, billing)
+                 VALUES (?1, 'route_1', 'manifest_1',
+                         CASE WHEN ?2 IS NULL THEN 'COMPLETED' ELSE 'FAILED' END,
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', '{\"input_tokens\":1}',
+                         'STOP', 'req', 'resp', 2, ?3, ?2, ?2, 3, 1, 10, 20, 30, 'AT_MOST')",
+                rusqlite::params![id, class, retries],
+            )
+        };
+        invocation("ok", None, None).unwrap();
+        for class in [
+            "RATE_LIMIT",
+            "USAGE_LIMIT",
+            "OVERLOADED",
+            "AUTHENTICATION",
+            "AUTHORIZATION",
+            "CONTEXT_OVERFLOW",
+            "UNSUPPORTED_PARAMETER",
+            "INVALID_REQUEST",
+            "NOT_FOUND",
+            "INVALID_TOOL_SCHEMA",
+            "PROVIDER_INTERNAL",
+            "NETWORK",
+            "TIMEOUT",
+            "CANCELLED",
+            "SAFETY_REFUSAL",
+            "CONTENT_POLICY",
+            "UNKNOWN",
+        ] {
+            invocation(class, Some(class), Some("ok")).unwrap();
+        }
+        assert!(invocation("early", Some("BILLING"), None).is_err());
+        let before = every_row(&connection);
+        migrate_between(&connection, Schema::Operational, 53, 54);
+        assert_eq!(
+            every_row(&connection),
+            before,
+            "every table's every column and row"
+        );
+        let broken: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+        invocation("unpaid", Some("BILLING"), Some("ok")).unwrap();
+        assert!(invocation("other", Some("NOT_A_CLASS"), None).is_err());
     }
 
     // Migration 0044 adds its eight tables and keeps every other table's every

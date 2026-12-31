@@ -39,7 +39,7 @@ use oath_core::memory::{CurationAction, MemoryProposal};
 use oath_core::time::Clock;
 use oath_inference::catalog::priced;
 use oath_inference::chain::{Chain, FailedRoute, Next, RetryTiming, Stopped};
-use oath_inference::contract::{InferenceOutputItem, InferenceRequest};
+use oath_inference::contract::{ElementMark, InferenceOutputItem, InferenceRequest};
 use oath_inference::health::Observed;
 use oath_inference::routing::{RouteRequest, Router};
 use oath_inference::{ErrorClass, ProviderError};
@@ -529,17 +529,26 @@ impl ModelCurator {
             // the `OFF` a curator asks for.
             let request =
                 InferenceRequest::new(invocation_id, compiled.context, route.reasoning_effort)
+                    // What it reads is a conversation, others' words among them.
+                    .marked(ElementMark::of(session_id))
                     .within_this_network(!permissions.cloud)
                     .reasoning_by_default(adapter.constraints().reasons());
             let estimated_input = adapter.estimate_input_tokens(&request).unwrap_or(0);
             // The most the call may cost, recorded as it starts, as an
             // agent's call's is.
+            let health = self.router.health();
+            let scale = health.estimate_scale(route.selected_deployment_id);
+            let expected_input = oath_inference::health::scaled(estimated_input, scale);
+            let pricing_now =
+                entry.deployment.pricing.as_ref().map(|pricing| {
+                    pricing.charged_at(health.charges(route.selected_deployment_id))
+                });
             let admitted = oath_core::inference::AdmittedSpend::at(
-                estimated_input,
+                expected_input,
                 request
                     .max_output_tokens
                     .unwrap_or(adapter.constraints().output_limit),
-                entry.deployment.pricing.as_ref(),
+                pricing_now.as_ref(),
             );
             last = Some(
                 self.record(
@@ -552,6 +561,7 @@ impl ModelCurator {
                             context_manifest_id: compiled.manifest.id,
                             attempt_index,
                             retry_of_invocation_id,
+                            continues_invocation_id: None,
                             retry_reason,
                             admitted: Some(admitted),
                         },
@@ -575,6 +585,7 @@ impl ModelCurator {
                             output_schema_digest: None,
                             attempt_index,
                             retry_of_invocation_id,
+                            continues_invocation_id: None,
                             retry_reason,
                             error_class: None,
                             reasoning_carried: None,
@@ -589,7 +600,21 @@ impl ModelCurator {
             // How long it took is timed from the slot's grant, as an agent's
             // call is.
             let mut began = None;
+            let deployment_id = route.selected_deployment_id;
+            // Its place among the calls about to go to its deployment, as an
+            // agent's has one; its wait counts against the timeout too.
+            let place = self.router.health().pace(
+                deployment_id,
+                oath_inference::allowance::Needs {
+                    input_tokens: expected_input,
+                    cached_tokens: 0,
+                },
+                self.clock.now(),
+            );
             let answered = tokio::time::timeout(CURATOR_TIMEOUT, async {
+                if self.retry_timing.patience != Some(std::time::Duration::ZERO) {
+                    tokio::time::sleep(place.wait).await;
+                }
                 // A host workload's call takes one of the host's model slots,
                 // and one of its deployment's where it has any, as an agent's
                 // does; the waits count against the timeout.
@@ -605,6 +630,23 @@ impl ModelCurator {
                     "the curator's model did not answer in time",
                 ))
             });
+            drop(place);
+            self.router.health().allowed(
+                deployment_id,
+                match &answered {
+                    Ok(result) => &result.allowances,
+                    Err(error) => error.allowances(),
+                },
+                self.clock.now(),
+            );
+            if let Ok(result) = &answered
+                && result.usage.provider_reported
+            {
+                let health = self.router.health();
+                let counted = result.usage.sent_input_tokens();
+                health.measure_estimate(deployment_id, counted, estimated_input);
+                health.charged(deployment_id, result.usage.price_percent);
+            }
             let latency = began.map_or_else(Default::default, |began| {
                 self.clock.now().saturating_duration_since(began)
             });
@@ -631,10 +673,7 @@ impl ModelCurator {
                 Ok(_) => Some(Observed::Answered { latency }),
                 Err(error) if error.class.is_refusal() => None,
                 Err(_) if began.is_none() => None,
-                Err(error) => Some(Observed::Failed {
-                    class: error.class,
-                    retry_after_ms: error.retry_after_ms,
-                }),
+                Err(error) => Some(Observed::failed(error)),
             };
             match observed {
                 Some(observed) => {
@@ -709,7 +748,7 @@ impl ModelCurator {
             // as an agent's does. The curator's context is a proposal and its
             // evidence, nothing a checkpoint compacts, so the chain moves to a
             // larger route.
-            if let Some(counted) = error.reported_input_tokens {
+            if let Some(counted) = error.reported_input_tokens() {
                 self.router.health().correct_estimate(
                     route.selected_deployment_id,
                     counted,
@@ -804,6 +843,7 @@ impl ModelCurator {
                     // The curator's calls keep no reasoning, so carry none.
                     reasoning_carried: None,
                     billing: Some(billing),
+                    goes_on: false,
                 },
             ),
             caused_by,

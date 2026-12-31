@@ -184,7 +184,7 @@ fn tool(extension_id: ExtensionId, integration: &str, remote: &str) -> Integrati
     IntegrationTool {
         extension_id,
         remote_name: remote.into(),
-        local_name: oath_core::extension::mcp_tool_name(integration, remote).unwrap(),
+        local_name: oath_core::extension::mcp_tool_name(integration, remote),
         description: format!("{remote} does a thing"),
         input_schema: serde_json::json!({"type": "object"}),
         annotations: serde_json::json!({"readOnlyHint": true}),

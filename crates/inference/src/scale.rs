@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits, metadata};
 use oath_core::ids::ArtifactId;
-use oath_core::image::{MAX_CALL_IMAGE_BYTES, MAX_VIEW_BYTES, MAX_VIEW_SIDE};
+use oath_core::image::{MAX_CALL_IMAGE_BYTES, MAX_VIEW_BYTES, MAX_VIEW_SIDE, Pixels};
 use sha2::{Digest as _, Sha256};
 
 use crate::contract::{AttachmentContent, InferenceRequest};
@@ -127,6 +127,18 @@ pub struct Target {
     /// is past its threshold: a side the provider refuses past, where the
     /// native edge is only what the model reads at.
     pub bound: Option<u32>,
+    /// The most squares, of so many pixels a side, an image may cover, past
+    /// which the provider refuses it.
+    pub squares: Option<Squares>,
+}
+
+/// A bound a provider sets on an image by the squares it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Squares {
+    /// A square's side, in pixels.
+    pub side: u32,
+    /// The most of them.
+    pub most: u64,
 }
 
 impl Target {
@@ -137,6 +149,50 @@ impl Target {
             (Some(native), Some(bound)) => Some(native.min(bound)),
             (one, None) | (None, one) => one,
         }
+    }
+
+    /// The longer side an image of `pixels` is sent at, where it is past what
+    /// the call may carry: its own side bounds, and the largest at which it
+    /// covers no more squares than the provider takes.
+    #[must_use]
+    pub fn side_for(self, pixels: Pixels) -> Option<u32> {
+        let long = pixels.width.max(pixels.height);
+        let mut side = self.side().unwrap_or(long).min(long);
+        if let Some(squares) = self.squares {
+            loop {
+                let (width, height) =
+                    scaled_size(pixels.width, pixels.height, side).unwrap_or(pixels.into());
+                let covered = Pixels { width, height }.patches(squares.side);
+                if covered <= squares.most || side <= 1 {
+                    break;
+                }
+                // About where it would fit, and always smaller: its area is what
+                // the squares count.
+                let fits = u64::from(side).pow(2) * squares.most / covered;
+                side = u32::try_from(fits.isqrt())
+                    .unwrap_or(side)
+                    .clamp(1, side - 1);
+            }
+        }
+        (side < long).then_some(side)
+    }
+
+    /// Whether the provider refuses an image of `pixels` as it is, rather than
+    /// only reading it smaller.
+    fn refuses(self, pixels: Pixels) -> bool {
+        self.bound
+            .is_some_and(|bound| pixels.width.max(pixels.height) > bound)
+            || self
+                .squares
+                .is_some_and(|squares| pixels.patches(squares.side) > squares.most)
+    }
+
+    /// An image of `pixels` as the call carries it.
+    #[must_use]
+    pub fn sent(self, pixels: Pixels) -> Pixels {
+        self.side_for(pixels)
+            .and_then(|side| scaled_size(pixels.width, pixels.height, side))
+            .map_or(pixels, |(width, height)| Pixels { width, height })
     }
 }
 
@@ -1116,6 +1172,7 @@ pub(crate) fn target_for(
     Target {
         native: constraints.image_long_edge,
         bound,
+        squares: None,
     }
 }
 
@@ -1204,11 +1261,11 @@ fn decide(content: &AttachmentContent, target: Target, store: &ScaledImages) -> 
         return Outcome::Original;
     };
     let long = facts.width.max(facts.height);
-    let Some(side) = target.side().filter(|side| long > *side) else {
+    let Some(side) = target.side_for(facts.into()) else {
         return Outcome::Original;
     };
     // The provider refuses the source itself, not only reads it smaller.
-    let required = target.bound.is_some_and(|bound| long > bound);
+    let required = target.refuses(facts.into());
     // An image whose copy cannot serve: withheld where the provider
     // refuses its source, and the source sent where it does not, which the
     // provider scales itself.
@@ -1255,11 +1312,9 @@ pub(crate) async fn prepare_off_executor(
     target: Target,
 ) -> Result<Prepared, ProviderError> {
     let images = occurrences(request);
-    let any_past = target.side().is_some_and(|side| {
-        images.iter().any(|content| {
-            oath_core::image::inspect(&content.media_type, &content.bytes)
-                .is_ok_and(|facts| facts.width.max(facts.height) > side)
-        })
+    let any_past = images.iter().any(|content| {
+        oath_core::image::inspect(&content.media_type, &content.bytes)
+            .is_ok_and(|facts| target.side_for(facts.into()).is_some())
     });
     if !any_past {
         return Ok(prepare(&images, target, ScaledImages::shared()));
@@ -1278,6 +1333,50 @@ pub(crate) async fn prepare_off_executor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An image is held to what its provider takes of its area as well as of its
+    // sides, never smaller than it need be; one within both is left as it is.
+    #[test]
+    fn an_image_is_scaled_to_the_most_squares_its_provider_takes() {
+        let target = Target {
+            squares: Some(Squares {
+                side: 32,
+                most: 30_000,
+            }),
+            ..Target::default()
+        };
+        let of = |width, height| target.side_for(Pixels { width, height });
+        assert_eq!(of(3_840, 2_160), None);
+        assert_eq!(of(8_000, 3_000), None, "250 by 94 squares");
+        let side = of(8_000, 8_000).unwrap();
+        for (side, fits) in [(side, true), (side + 64, false)] {
+            let square = Pixels {
+                width: side,
+                height: side,
+            };
+            assert_eq!(square.patches(32) <= 30_000, fits, "{side}");
+        }
+        assert!(target.refuses(Pixels {
+            width: 8_000,
+            height: 8_000
+        }));
+        assert!(!target.refuses(Pixels {
+            width: 3_840,
+            height: 2_160
+        }));
+        // A side bound still holds beside it.
+        let both = Target {
+            native: Some(2_576),
+            ..target
+        };
+        assert_eq!(
+            both.side_for(Pixels {
+                width: 8_000,
+                height: 8_000
+            }),
+            Some(2_576)
+        );
+    }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
         let image = image::RgbImage::from_fn(width, height, |x, y| {
@@ -1342,6 +1441,7 @@ mod tests {
             modality: oath_core::inference::Modality::Image,
             mime_type: "image/png".into(),
             sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            pixels: None,
         });
         let request = InferenceRequest::new(
             oath_core::ids::InvocationId::generate(),
@@ -1362,6 +1462,7 @@ mod tests {
             Target {
                 native: Some(500),
                 bound: None,
+                squares: None,
             },
         )
         .await
@@ -1466,11 +1567,13 @@ mod tests {
         let both = Target {
             native: Some(2_576),
             bound: Some(3_000),
+            squares: None,
         };
         assert_eq!(both.side(), Some(2_576));
         let lower = Target {
             native: Some(2_576),
             bound: Some(2_000),
+            squares: None,
         };
         assert_eq!(lower.side(), Some(2_000));
         assert_eq!(Target::default().side(), None);
@@ -1492,6 +1595,7 @@ mod tests {
             Target {
                 native: Some(1_568),
                 bound: Some(3_000),
+                squares: None,
             }
         );
     }
@@ -1590,6 +1694,7 @@ mod tests {
             Target {
                 native: Some(300),
                 bound: None,
+                squares: None,
             },
             &store,
         );
@@ -1606,6 +1711,7 @@ mod tests {
         let native = Target {
             native: Some(1_000),
             bound: None,
+            squares: None,
         };
         let image = content(header_png(4_000, 4_000, 8, 2, false));
         kept(&store, &image.bytes, 1_000, image.bytes.len());
@@ -1640,6 +1746,7 @@ mod tests {
         let bound = Target {
             native: None,
             bound: Some(3_000),
+            squares: None,
         };
         let image = content(header_png(4_000, 4_000, 8, 2, false));
         kept(&store, &image.bytes, 3_000, image.bytes.len() + 100);
@@ -1674,6 +1781,7 @@ mod tests {
         let bound = Target {
             native: None,
             bound: Some(3_000),
+            squares: None,
         };
         let each = usize::try_from(MAX_VIEW_BYTES).unwrap() - 1024;
         let images: Vec<AttachmentContent> = (0..6)
@@ -1714,6 +1822,7 @@ mod tests {
                     modality: oath_core::inference::Modality::Image,
                     mime_type: image.media_type.clone(),
                     sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+                    pixels: None,
                 });
                 message
             })
@@ -2013,6 +2122,7 @@ mod tests {
         let native = Target {
             native: Some(16),
             bound: None,
+            squares: None,
         };
         let before = decodes();
         let images: Vec<AttachmentContent> =
@@ -2062,6 +2172,7 @@ mod tests {
         let bound = Target {
             native: None,
             bound: Some(16),
+            squares: None,
         };
         let before = decodes();
         let images: Vec<AttachmentContent> =
@@ -2094,6 +2205,7 @@ mod tests {
         let native = Target {
             native: Some(2_576),
             bound: None,
+            squares: None,
         };
         let prepared = prepare(std::slice::from_ref(&rgba), native, &store);
         assert_eq!(prepared.of(rgba.artifact_id, 0), Some(&Outcome::Original));
@@ -2109,6 +2221,7 @@ mod tests {
         let small = Target {
             native: Some(100),
             bound: None,
+            squares: None,
         };
         let prepared = prepare(std::slice::from_ref(&gif), small, &store);
         assert_eq!(
@@ -2136,6 +2249,7 @@ mod tests {
         let bound = Target {
             native: Some(2_576),
             bound: Some(3_000),
+            squares: None,
         };
         let prepared = prepare(std::slice::from_ref(&rgba), bound, &store);
         let Some(Outcome::Withheld(note)) = prepared.of(rgba.artifact_id, 0) else {
@@ -2333,6 +2447,7 @@ mod tests {
         let bound = Target {
             native: None,
             bound: Some(1_150),
+            squares: None,
         };
         let Some(Outcome::Withheld(note)) = prepare(std::slice::from_ref(&image), bound, &store)
             .of(image.artifact_id, 0)
@@ -2344,6 +2459,7 @@ mod tests {
         let native = Target {
             native: Some(1_150),
             bound: None,
+            squares: None,
         };
         assert_eq!(
             prepare(std::slice::from_ref(&image), native, &store).of(image.artifact_id, 0),
@@ -2361,6 +2477,7 @@ mod tests {
         let bound = Target {
             native: None,
             bound: Some(3_000),
+            squares: None,
         };
         let each = usize::try_from(MAX_VIEW_BYTES).unwrap() - 1024;
         let mut images: Vec<AttachmentContent> = (0..5)
@@ -2402,6 +2519,7 @@ mod tests {
         let bound = Target {
             native: None,
             bound: Some(3_000),
+            squares: None,
         };
         let each = usize::try_from(MAX_VIEW_BYTES).unwrap() - 1024;
         let mut images: Vec<AttachmentContent> = (0..4)

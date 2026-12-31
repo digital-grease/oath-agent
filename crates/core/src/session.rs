@@ -664,6 +664,10 @@ pub struct TurnUsage {
     /// reported them; absent when none did, which is not zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// Of the tokens generated, those its models thought in, as
+    /// `reasoning_tokens`: counted in `output_tokens` and never beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_tokens: Option<u64>,
     /// Input tokens served from the provider's cache, as `reasoning_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
@@ -1112,6 +1116,7 @@ mod tests {
             input_tokens: 12_300,
             output_tokens: 1_100,
             reasoning_tokens: None,
+            thinking_tokens: None,
             cached_input_tokens: Some(8_000),
             cache_write_tokens: None,
             cost_micros: cost,

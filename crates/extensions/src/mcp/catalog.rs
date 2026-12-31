@@ -3,9 +3,10 @@
 //!
 //! A tool is offered only when its configuration's filters pass it. Its
 //! local name is `mcp.<integration>.<tool>`, sanitized and at most 64
-//! characters; a tool whose name would be longer, two of one integration's
-//! tools that would share a local name, and one whose local name another
-//! integration's available tool has, are each refused and recorded so. A
+//! characters, one that would be longer cut and told apart by how it ends; two
+//! of one integration's tools that would share a local name, and one whose local
+//! name another integration's available tool has, are each refused and recorded
+//! so. A
 //! schema larger than 16 KiB is refused. Its classification is the one a
 //! person gave in the configuration: read only when named so, whatever the
 //! server's annotations claim.
@@ -59,8 +60,6 @@ use crate::skill::MAX_SCHEMA_BYTES;
 /// Why a listed tool is not offered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolRefusal {
-    /// Its local name would be longer than 64 characters.
-    NameTooLong,
     /// Another of the server's tools would share its local name.
     NameShared,
     /// Another integration's available tool has its local name.
@@ -75,7 +74,6 @@ pub enum ToolRefusal {
 impl std::fmt::Display for ToolRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NameTooLong => f.write_str("its local name would be longer than 64 characters"),
             Self::NameShared => {
                 f.write_str("another of the server's tools would share its local name")
             }
@@ -163,10 +161,10 @@ pub fn build(integration: &Integration, listed: &[ListedTool], version: u64) -> 
     let mut by_local: BTreeMap<String, Vec<&ListedTool>> = BTreeMap::new();
     let mut refused = Vec::new();
     for tool in listed.iter().filter(|t| config.offers(&t.name)) {
-        match mcp_tool_name(&integration.name, &tool.name) {
-            Some(local) => by_local.entry(local).or_default().push(tool),
-            None => refused.push((tool.name.clone(), ToolRefusal::NameTooLong)),
-        }
+        by_local
+            .entry(mcp_tool_name(&integration.name, &tool.name))
+            .or_default()
+            .push(tool);
     }
     let mut tools = Vec::new();
     for (local, group) in by_local {

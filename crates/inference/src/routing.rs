@@ -271,6 +271,9 @@ pub struct RouteRequest<'a> {
     /// it checks, which its route is preferred away: a soft preference that
     /// never excludes a candidate.
     pub other_family_than: Option<&'a str>,
+    /// The one model that may answer, by its configured name: the one its
+    /// person named to answer where another declined.
+    pub only_model: Option<&'a str>,
 }
 
 /// What a decision after a failure is restricted: the step, and the route that
@@ -312,6 +315,20 @@ pub struct Routed {
     pub lease: LeaseVerdict,
 }
 
+/// A deployment that would serve a request once a limit that passes by itself
+/// has ([`Router::returning`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Returning {
+    /// The deployment.
+    pub deployment_id: DeploymentId,
+    /// The limit: its rate, or its provider's load.
+    pub class: crate::error::ErrorClass,
+    /// When it is worth trying again.
+    pub at: Timestamp,
+    /// Whether its provider said how long, rather than the host guessing.
+    pub said: bool,
+}
+
 /// What a decision did to the lease its request held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseVerdict {
@@ -349,6 +366,7 @@ impl<'a> RouteRequest<'a> {
             lease: None,
             fallback: None,
             other_family_than: None,
+            only_model: None,
         }
     }
 }
@@ -611,6 +629,41 @@ impl Router {
         let mut request = RouteRequest::new(intent, demand);
         request.already_tried = already_tried;
         self.route(id, &request, now).map(|routed| routed.decision)
+    }
+
+    /// The deployment that could serve `request` soonest, once the limit that
+    /// alone holds it out passes: one that meets everything else asked, whether
+    /// or not the attempts so far gave it up, since what it was given up for is
+    /// what passes. Nothing where no deployment would, however long a turn
+    /// waited, and none that a plan's work may not be moved to.
+    #[must_use]
+    pub fn returning(&self, request: &RouteRequest<'_>, now: Timestamp) -> Option<Returning> {
+        let minimum = self.registry.minimum_quality(request.intent.workload_class);
+        let hold_paid = self.holds_paid(request, minimum, now);
+        let afresh = RouteRequest {
+            already_tried: &[],
+            fallback: None,
+            ..request.clone()
+        };
+        self.registry
+            .deployments()
+            .iter()
+            .filter(|entry| {
+                let local = self.is_local(entry);
+                !(hold_paid && entry.billed_per_token(local))
+                    && exclusion(entry, &self.constraints_of(entry), &afresh, minimum, local)
+                        .is_none()
+            })
+            .filter_map(|entry| {
+                let passing = self.health.returns(entry.id(), now)?;
+                Some(Returning {
+                    deployment_id: entry.id(),
+                    class: passing.class,
+                    at: passing.at,
+                    said: passing.said,
+                })
+            })
+            .min_by_key(|returning| returning.at)
     }
 
     /// Choose a route for `request`, keeping the route of the lease it holds
@@ -939,6 +992,13 @@ fn exclusion(
             "already attempted for this invocation, and given up".to_owned(),
         ));
     }
+    if let Some(only) = request.only_model
+        && entry.model.name != only
+    {
+        return Some(Excluded::Unfit(format!(
+            "`{only}` answers here, named for when another model declined"
+        )));
+    }
     if let Some(fallback) = request.fallback
         && let Some(excluded) = outside_step(entry, intent, fallback, minimum, request.permissions)
     {
@@ -1118,6 +1178,7 @@ fn expected_cost(entry: &RegisteredDeployment, demand: &ContextDemand, local: bo
             .estimated_mandatory_tokens
             .saturating_add(demand.estimated_desired_tokens),
     );
+    let pricing = pricing.of_prompt(u64::try_from(input).unwrap_or(u64::MAX));
     let output = u128::from(demand.expected_output_tokens);
     let micros = (input * u128::from(pricing.input_micros_per_mtok)
         + output * u128::from(pricing.output_micros_per_mtok))
@@ -1542,7 +1603,9 @@ mod tests {
             output_micros_per_mtok: output,
             cached_input_micros_per_mtok: None,
             cache_write_micros_per_mtok: None,
+            lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            long: None,
         });
         entry.model.name = model.into();
         entry
@@ -2717,6 +2780,7 @@ mod tests {
         crate::health::Observed::Failed {
             class,
             retry_after_ms: None,
+            resumes_at: None,
         }
     }
 
@@ -3256,7 +3320,9 @@ mod tests {
             output_micros_per_mtok: output,
             cached_input_micros_per_mtok: None,
             cache_write_micros_per_mtok: None,
+            lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            long: None,
         });
         match plan {
             Some(account) => e.on_plan(account),
@@ -3376,6 +3442,7 @@ mod tests {
             crate::health::Observed::Failed {
                 class: crate::error::ErrorClass::UsageLimit,
                 retry_after_ms: None,
+                resumes_at: None,
             },
             now,
         );
@@ -3423,6 +3490,7 @@ mod tests {
             crate::health::Observed::Failed {
                 class: crate::error::ErrorClass::UsageLimit,
                 retry_after_ms: None,
+                resumes_at: None,
             },
             now,
         );
@@ -3443,6 +3511,7 @@ mod tests {
             crate::health::Observed::Failed {
                 class: crate::error::ErrorClass::UsageLimit,
                 retry_after_ms: None,
+                resumes_at: None,
             },
             now,
         );
@@ -3479,6 +3548,7 @@ mod tests {
                 crate::health::Observed::Failed {
                     class: crate::error::ErrorClass::Authentication,
                     retry_after_ms: None,
+                    resumes_at: None,
                 },
                 now,
             );

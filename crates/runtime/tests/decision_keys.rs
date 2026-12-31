@@ -104,6 +104,8 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             // A turn's running time, and the bounds of a turn no person is
             // known to watch.
             ("max_running_minutes", true),
+            // How long it waits for a provider, never what it may do then.
+            ("max_waiting_minutes", false),
             ("unattended", true),
             // How hard a deployment is asked to think, never what a call may
             // do or where content goes.
@@ -139,6 +141,7 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("color_depth", false),
             ("banner", false),
             ("animate", false),
+            ("thinking", false),
             ("folder_themes", false),
         ],
     ),
@@ -373,7 +376,13 @@ fn no_configuration_key_allows_more_empty_or_absent_than_today() {
             "{text:?}"
         );
     }
-    for key in TURN_KEYS {
+    // A wait of no minutes is one a turn never makes, the least there is.
+    let never = config("[turn]\nmax_waiting_minutes = 0\n").turn;
+    assert_eq!(never.max_waiting_minutes, Some(0));
+    for key in TURN_KEYS
+        .iter()
+        .filter(|key| **key != "max_waiting_minutes")
+    {
         assert!(
             parse_config_values(&format!("schema_version = 1\n[turn]\n{key} = 0\n")).is_err(),
             "{key} = 0 is refused"

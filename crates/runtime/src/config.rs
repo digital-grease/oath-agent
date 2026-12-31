@@ -762,6 +762,16 @@ impl RuntimeConfig {
         self
     }
 
+    /// Have a turn wait no longer than `longest` in all for a provider's limit,
+    /// where a person set one: `[turn] max_waiting_minutes`.
+    #[must_use]
+    pub const fn with_longest_wait(mut self, longest: Option<std::time::Duration>) -> Self {
+        if longest.is_some() {
+            self.retry_timing.patience = longest;
+        }
+        self
+    }
+
     /// Embed memory with `source`.
     #[must_use]
     pub fn with_embedding(mut self, source: EmbeddingConfig) -> Self {

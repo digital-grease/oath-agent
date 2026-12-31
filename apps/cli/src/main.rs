@@ -3915,8 +3915,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             {
                 agents::print_task(&oath_daemon::snapshot::program_task_summary(&task));
             }
-            // Its last answer, marked where the provider cut it off at its
-            // output limit.
+            // Its last answer, marked where it was cut off.
             let last_answer = events
                 .read(&EventQuery::for_session(session.id()))
                 .map_err(CliError::Store)?
@@ -3924,12 +3923,15 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 .rev()
                 .find_map(|event| match event.payload {
                     oath_core::event::DomainEvent::AssistantMessageCompleted(message) => {
-                        Some(message.cut_off)
+                        Some(message.cut())
                     }
                     _ => None,
                 });
-            if last_answer == Some(true) {
-                println!("answer    {}", oath_tui::render::CUT_OFF_MARK);
+            if let Some(Some(cut)) = last_answer {
+                println!(
+                    "answer    ({})",
+                    oath_protocol::dto::CutBy::from(cut).words()
+                );
             }
             Ok(())
         }
@@ -3964,10 +3966,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 )
                 .await?;
                 let shell = oath_tui::Shell::new(Arc::new(client), session.id());
-                let mut renderer = oath_tui::LineRenderer::new(std::io::stdout()).with_bell(
-                    config_in_effect().settings.notify.bell
-                        && std::io::IsTerminal::is_terminal(&std::io::stdout()),
-                );
+                let settings = &config_in_effect().settings;
+                let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
+                let mut renderer = oath_tui::LineRenderer::new(std::io::stdout())
+                    .with_bell(settings.notify.bell && terminal)
+                    .with_thinking(settings.shell.thinking);
                 shell
                     .run(events, tokio::io::stdin(), &mut renderer, resume)
                     .await
@@ -4832,6 +4835,7 @@ fn with_config_files(
     config = config
         .with_turn_settings(files.settings.turn.limits())
         .with_unattended_turn_settings(files.settings.turn.unattended_limits())
+        .with_longest_wait(files.settings.turn.longest_wait())
         // The level a session's turns prefer where it sets none.
         .with_reasoning(files.settings.turn.reasoning);
     // The person's notifier, `[notify]`, which a daemon runs.

@@ -1000,7 +1000,7 @@ async fn the_persons_next_prompt_answers_the_pending_question_and_starts_no_turn
         .unwrap();
     assert_ne!(next.turn_id, waited.turn_id);
     let tail =
-        oath_runtime::situation::recent_from(&lab.events(session_id), None, Some(next.turn_id), 20)
+        oath_runtime::situation::recent_from(&lab.events(session_id), &[], Some(next.turn_id), 20)
             .tail;
     assert!(
         tail.iter()

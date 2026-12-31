@@ -694,6 +694,17 @@ impl Shell {
                                 });
                                 continue;
                             }
+                            Some(":thinking") => {
+                                let shown = renderer.turn_thinking();
+                                renderer.line(if shown {
+                                    "(what a model says as it works is shown; `:thinking` again \
+                                     hides what comes after)"
+                                } else {
+                                    "(what a model says as it works is hidden from here on; \
+                                     `:thinking` again shows it)"
+                                });
+                                continue;
+                            }
                             Some(":new") => {
                                 // The session goes on; the opening asks for
                                 // the prompt that starts the new one.

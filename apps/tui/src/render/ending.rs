@@ -138,6 +138,9 @@ pub fn usage_line(usage: &TurnUsageSummary) -> String {
         line.push_str(&format!(" ({} cached)", tokens(cached)));
     }
     line.push_str(&format!(", {} out", tokens(usage.output_tokens)));
+    if let Some(thinking) = usage.thinking_tokens.filter(|n| *n > 0) {
+        line.push_str(&format!(" ({} thinking)", tokens(thinking)));
+    }
     if let Some(reasoning) = usage.reasoning_tokens.filter(|n| *n > 0) {
         line.push_str(&format!(" ({} reasoning)", tokens(reasoning)));
     }
@@ -225,6 +228,7 @@ mod tests {
             input_tokens: 12_300,
             output_tokens: 1_100,
             reasoning_tokens: None,
+            thinking_tokens: None,
             cached_input_tokens: None,
             cache_write_tokens: None,
             cost_micros,
@@ -471,9 +475,10 @@ mod tests {
         let mut cached = usage(Priced::Unpriced, None);
         cached.cached_input_tokens = Some(10_000);
         cached.reasoning_tokens = Some(300);
+        cached.thinking_tokens = Some(700);
         assert_eq!(
             usage_line(&cached),
-            "22.3k in (10k cached), 1.1k out (300 reasoning), not priced, context 34% of 200k"
+            "22.3k in (10k cached), 1.1k out (700 thinking) (300 reasoning), not priced, context 34% of 200k"
         );
         let mut none = usage(Priced::Unpriced, None);
         none.invocations = 0;

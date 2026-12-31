@@ -181,3 +181,49 @@ impl Server {
         self.received.lock().unwrap().clone()
     }
 }
+
+/// A transport that sends what is meant for a provider's own address to a
+/// loopback server instead, so a test can say what an adapter does there alone.
+#[derive(Debug)]
+pub(crate) struct Instead {
+    inner: oath_inference::http::HyperTransport,
+    url: String,
+}
+
+impl Instead {
+    pub(crate) fn at(url: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inner: oath_inference::http::HyperTransport::new().unwrap(),
+            url: url.to_owned(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl oath_inference::http::HttpTransport for Instead {
+    async fn post(
+        &self,
+        _: &str,
+        headers: Vec<(http::HeaderName, http::HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        reach: oath_inference::http::Reach,
+    ) -> Result<oath_inference::http::HttpResponse, oath_inference::http::TransportError> {
+        self.inner
+            .post(&self.url, headers, body, timeout, reach)
+            .await
+    }
+
+    async fn post_streaming(
+        &self,
+        _: &str,
+        headers: Vec<(http::HeaderName, http::HeaderValue)>,
+        body: Vec<u8>,
+        timeout: Duration,
+        reach: oath_inference::http::Reach,
+    ) -> Result<oath_inference::http::StreamingResponse, oath_inference::http::TransportError> {
+        self.inner
+            .post_streaming(&self.url, headers, body, timeout, reach)
+            .await
+    }
+}

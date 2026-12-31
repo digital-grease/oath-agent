@@ -45,7 +45,9 @@
 //! on a public suffix, which the broker no longer honours; and
 //! `environment_linked_to_cache`, information: the managed runtime or an
 //! environment holding files that are `uv`'s cache's own, which the runtime's
-//! half reports and the host makes again at its next use.
+//! half reports and the host makes again at its next use; and
+//! `deployment_serves_less`, information: a deployment whose server refused part
+//! of how its turns are sent.
 //! [`doctor::FindingKind`] names the machine's ten, `sandbox_unavailable` to
 //! `configuration_changed`, each with its weight, which the runtime's machine
 //! checks report, and [`repository::workspace::root_paths`] reads every

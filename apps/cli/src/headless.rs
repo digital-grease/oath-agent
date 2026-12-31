@@ -196,7 +196,9 @@ pub(crate) fn turn_code(outcome: TurnOutcome, ending: Option<&TurnEndingSummary>
             if classes.iter().any(|class| {
                 matches!(
                     class,
-                    ProviderErrorClass::Authentication | ProviderErrorClass::Authorization
+                    ProviderErrorClass::Authentication
+                        | ProviderErrorClass::Authorization
+                        | ProviderErrorClass::Billing
                 )
             }) {
                 AUTHENTICATION

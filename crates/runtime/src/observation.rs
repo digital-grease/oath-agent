@@ -498,6 +498,7 @@ impl Observation {
             mime_type: facts.media_type.to_owned(),
             // What the demand and the transport hold it.
             sensitivity,
+            pixels: Some(facts.into()),
         };
         fragment = fragment.with_full_rendering(
             Rendering::new(

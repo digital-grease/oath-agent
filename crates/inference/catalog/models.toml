@@ -11,6 +11,12 @@
 # public suffix list is; `scripts/check_model_catalog.py` checks its shape.
 # A draft from an entry checked more than 180 days before says so.
 #
+# `pricing` is what its provider lists for a million tokens on a key, the day the
+# page was read: a deployment's own `pricing` once a person accepts the draft,
+# and nothing before. `cache_write` is a write kept for the shorter of the two
+# lengths a provider offers, and `lasting_cache_write` one kept for the longer. A model that costs more past a prompt's length has
+# the length in `long_over` and those prices beside it, `long_input` and so on.
+#
 # Limits are tokens. A page that says "1M" or "128K" is read as 1,000,000
 # and 128,000, the smaller of its two readings.
 #
@@ -34,8 +40,23 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 image_long_edge = 2576
+pricing = { input = 8, output = 40, cached_input = 0.2, cache_write = 10, lasting_cache_write = 16 }
 documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
-checked = 2026-11-10
+checked = 2026-12-28
+
+[[model]]
+provider = "anthropic"
+model = "claude-opus-5-6"
+family = "claude"
+version = "opus-5.6"
+context_limit = 1000000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+image_long_edge = 2576
+pricing = { input = 4, output = 20, cached_input = 0.2, cache_write = 5, lasting_cache_write = 8 }
+documentation = "https://platform.claude.com/docs/en/models/opus-5-6/overview"
+checked = 2026-12-28
 
 [[model]]
 provider = "anthropic"
@@ -47,8 +68,23 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 image_long_edge = 2576
+pricing = { input = 4, output = 20, cached_input = 0.2, cache_write = 5, lasting_cache_write = 8 }
 documentation = "https://platform.claude.com/docs/en/models/opus-5-5/overview"
-checked = 2026-11-10
+checked = 2026-12-28
+
+[[model]]
+provider = "anthropic"
+model = "claude-sonnet-5-6"
+family = "claude"
+version = "sonnet-5.6"
+context_limit = 1000000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+image_long_edge = 2576
+pricing = { input = 2, output = 10, cached_input = 0.1, cache_write = 2.5, lasting_cache_write = 4 }
+documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
+checked = 2026-12-28
 
 [[model]]
 provider = "anthropic"
@@ -60,8 +96,9 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 image_long_edge = 2576
+pricing = { input = 2, output = 10, cached_input = 0.1, cache_write = 2.5, lasting_cache_write = 4 }
 documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
-checked = 2026-11-10
+checked = 2026-12-28
 
 [[model]]
 provider = "anthropic"
@@ -73,8 +110,37 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 image_long_edge = 2576
+pricing = { input = 0.1, output = 0.5, cached_input = 0.01, cache_write = 0.125, lasting_cache_write = 0.2, long_over = 100000, long_input = 0.5, long_output = 2.5, long_cached_input = 0.05, long_cache_write = 0.625, long_lasting_cache_write = 1 }
 documentation = "https://platform.claude.com/docs/en/about-claude/models/overview"
-checked = 2026-11-10
+checked = 2026-12-28
+
+[[model]]
+provider = "openai"
+model = "gpt-6.3-astra"
+family = "gpt"
+version = "6.3-astra"
+context_limit = 1050000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+structured_output = true
+pricing = { input = 8, output = 40, cached_input = 0.4, cache_write = 10, lasting_cache_write = 20, long_over = 272000, long_input = 16, long_output = 60, long_cached_input = 0.8, long_cache_write = 20, long_lasting_cache_write = 40 }
+documentation = "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+checked = 2026-12-28
+
+[[model]]
+provider = "openai"
+model = "gpt-6.2-sol"
+family = "gpt"
+version = "6.2-sol"
+context_limit = 1050000
+output_limit = 128000
+modalities = ["TEXT", "IMAGE"]
+tools = true
+structured_output = true
+pricing = { input = 2, output = 10, cached_input = 0.1, cache_write = 2.5, lasting_cache_write = 5, long_over = 272000, long_input = 4, long_output = 15, long_cached_input = 0.2, long_cache_write = 5, long_lasting_cache_write = 10 }
+documentation = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+checked = 2026-12-28
 
 [[model]]
 provider = "openai"
@@ -86,8 +152,9 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 structured_output = true
+pricing = { input = 10, output = 50, cached_input = 1, cache_write = 12.5, lasting_cache_write = 25, long_over = 272000, long_input = 20, long_output = 75, long_cached_input = 2, long_cache_write = 25, long_lasting_cache_write = 50 }
 documentation = "https://developers.openai.com/api/docs/models/gpt-6-astra"
-checked = 2026-11-10
+checked = 2026-12-28
 
 [[model]]
 provider = "openai"
@@ -99,8 +166,9 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 structured_output = true
+pricing = { input = 2, output = 10, cached_input = 0.1, cache_write = 2.5, lasting_cache_write = 5, long_over = 272000, long_input = 4, long_output = 15, long_cached_input = 0.2, long_cache_write = 5, long_lasting_cache_write = 10 }
 documentation = "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
-checked = 2026-11-10
+checked = 2026-12-28
 
 [[model]]
 provider = "openai"
@@ -112,8 +180,9 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 structured_output = true
+pricing = { input = 1, output = 5, cached_input = 0.05, cache_write = 1.25, lasting_cache_write = 2.5, long_over = 272000, long_input = 2, long_output = 7.5, long_cached_input = 0.1, long_cache_write = 2.5, long_lasting_cache_write = 5 }
 documentation = "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
-checked = 2026-11-10
+checked = 2026-12-28
 
 [[model]]
 provider = "openai"
@@ -125,5 +194,6 @@ output_limit = 128000
 modalities = ["TEXT", "IMAGE"]
 tools = true
 structured_output = true
+pricing = { input = 0.1, output = 0.5, cached_input = 0.01, cache_write = 0.125, lasting_cache_write = 0.25, long_over = 272000, long_input = 0.2, long_output = 0.75, long_cached_input = 0.02, long_cache_write = 0.25, long_lasting_cache_write = 0.5 }
 documentation = "https://developers.openai.com/api/docs/models/gpt-6-luna"
-checked = 2026-11-10
+checked = 2026-12-28

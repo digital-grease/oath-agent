@@ -498,6 +498,18 @@ pub fn place_of(ip: std::net::IpAddr) -> oath_core::inference::PolicyTag {
     }
 }
 
+/// How long a connection says nothing before its other end is asked whether it
+/// is still there. **Provisional**: well inside the time a middlebox forgets an
+/// idle connection in.
+const ASK_AFTER: Duration = Duration::from_secs(30);
+
+/// How long between asking again, where nothing answered. **Provisional**.
+const ASK_EVERY: Duration = Duration::from_secs(10);
+
+/// How many times it is asked before the connection is given up.
+/// **Provisional**.
+const ASK_TIMES: u32 = 3;
+
 /// A client over `resolver`, trusting the operating system's certificate
 /// store.
 fn client<R>(resolver: R) -> Result<Client<R>, TransportError>
@@ -507,6 +519,12 @@ where
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(resolver);
     // The TLS layer above decides the scheme; this one only connects.
     http.enforce_http(false);
+    // A connection whose other end is gone is found out while nothing is said
+    // on it, so an answer long in coming can be waited for without a dead one
+    // being waited for too.
+    http.set_keepalive(Some(ASK_AFTER));
+    http.set_keepalive_interval(Some(ASK_EVERY));
+    http.set_keepalive_retries(Some(ASK_TIMES));
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
         .map_err(|e| TransportError::Refused(format!("no certificate store: {e}")))?
@@ -519,6 +537,9 @@ where
         .wrap_connector(http);
     Ok(
         hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .timer(hyper_util::rt::TokioTimer::new())
+            .http2_keep_alive_interval(Some(ASK_AFTER))
+            .http2_keep_alive_timeout(ASK_EVERY * ASK_TIMES)
             .build(connector),
     )
 }

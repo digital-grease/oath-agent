@@ -118,6 +118,8 @@ impl Harness {
         .with_retry_timing(oath_runtime::live::RetryTiming {
             backoff: [std::time::Duration::ZERO; 2],
             longest_wait: std::time::Duration::from_secs(30),
+            // A test waits for no limit to pass.
+            patience: Some(std::time::Duration::ZERO),
         });
 
         let runtime = InProcessSessionRuntime::new(
@@ -164,6 +166,8 @@ impl Harness {
         .with_retry_timing(oath_runtime::live::RetryTiming {
             backoff: [std::time::Duration::ZERO; 2],
             longest_wait: std::time::Duration::from_secs(30),
+            // A test waits for no limit to pass.
+            patience: Some(std::time::Duration::ZERO),
         });
         InProcessSessionRuntime::new(
             Arc::clone(&self.db),
@@ -2187,40 +2191,34 @@ fn a_model_refusal_ends_the_turn_and_is_not_a_failure() {
 }
 
 #[test]
-fn a_refusal_beside_a_tool_call_fails_normalization_rather_than_dispatching_it() {
-    // A refusal may sit beside text or a reasoning summary, which explain a
-    // declining. Beside a tool call it contradicts one, and the loop must not
-    // pick a half. Dispatching would be the worse guess of the two, because a
-    // refusal is the one signal that should stop an effect.
-    let contradictory = serde_json::json!({
+fn a_refusal_after_a_tool_call_ends_the_turn_refused_and_the_call_is_not_run() {
+    // A provider may stop a model after it asked for a tool, and says of such a
+    // call that it is not to be run: a refusal is the one signal that should
+    // stop an effect. The turn is refused, as any other, and not failed.
+    let stopped = serde_json::json!({
         "turns": [{
             "kind": "RESPOND",
             "finish_reason": "REFUSAL",
             "items": [
-                { "kind": "REFUSAL", "message": "I will not do that" },
+                { "kind": "ASSISTANT_TEXT", "text": "First, " },
                 { "kind": "TOOL_CALL", "call_id": "call_1", "name": "inspect.file",
-                  "arguments": "{\"path\":\"README.md\"}" }
+                  "arguments": "{\"path\":\"README.md\"}" },
+                { "kind": "REFUSAL", "message": "I will not do that" }
             ]
         }]
     })
     .to_string();
-    let h = Harness::with(&contradictory);
-    let session = open(&h, "ask for something contradictory");
+    let h = Harness::with(&stopped);
+    let session = open(&h, "ask for something declined part way");
     let outcome = run(&h, session, "do the thing");
 
-    assert_eq!(outcome.status, TurnStatus::Failed);
-    assert_eq!(outcome.outcome, LoopOutcome::Failed);
+    assert_eq!(outcome.status, TurnStatus::Completed);
+    assert_eq!(outcome.outcome, LoopOutcome::Refused);
+    assert_eq!(outcome.tool_calls, 0, "the call it asked for is not run");
     assert_eq!(
-        outcome.tool_calls, 0,
-        "nothing was dispatched from a result the loop could not read"
-    );
-    assert!(
-        outcome
-            .failure
-            .as_deref()
-            .is_some_and(|why| why.contains("refusal") && why.contains("tool call")),
-        "and it says what it refused to guess about: {:?}",
-        outcome.failure
+        outcome.assistant_message.as_deref(),
+        Some("I will not do that"),
+        "and what it had written is no answer"
     );
 }
 

@@ -6,9 +6,12 @@ mod support;
 
 mod anthropic_adapter;
 mod compatible_adapter;
+mod held_to_schemas;
 mod image_scaling;
 mod openai_adapter;
 mod openai_plan;
 mod schema_validation;
 mod scripted_model;
 mod transport_failures;
+mod unfinished_answers;
+mod what_is_shown;

@@ -33,7 +33,10 @@ REQUIRED = {
     "provider", "model", "family", "version", "context_limit", "output_limit",
     "documentation", "checked",
 }
-OPTIONAL = {"modalities", "tools", "structured_output", "image_long_edge"}
+OPTIONAL = {"modalities", "tools", "structured_output", "image_long_edge", "pricing"}
+# A price per million tokens; a long prompt's need the length they begin past.
+PRICES = {"input", "output", "cached_input", "cache_write", "lasting_cache_write"}
+LONG_PRICES = {f"long_{key}" for key in PRICES}
 PROVIDERS = {"anthropic", "openai"}
 MODALITIES = {"TEXT", "IMAGE", "AUDIO", "DOCUMENT"}
 STALE_DAYS = 180
@@ -102,6 +105,7 @@ def problems_in(text: str, today: datetime.date) -> tuple[list[str], list[str]]:
                 problems.append(f"{at}: image_long_edge is not a whole number from 1 to {MAX_VIEW_SIDE}")
             elif "IMAGE" not in modalities:
                 problems.append(f"{at}: image_long_edge given for a model that takes no IMAGE")
+        problems += [f"{at}: {why}" for why in pricing_problems(entry.get("pricing"))]
         page = entry.get("documentation")
         if not isinstance(page, str) or not page.startswith("https://"):
             problems.append(f"{at}: documentation is not an https:// page")
@@ -117,6 +121,34 @@ def problems_in(text: str, today: datetime.date) -> tuple[list[str], list[str]]:
             problems.append(f"{at}: {key[0]} {key[1]} twice")
         seen.add(key)
     return problems, stale
+
+
+def pricing_problems(pricing: object) -> list[str]:
+    """What is wrong with an entry's `pricing`, where it gives one."""
+    if pricing is None:
+        return []
+    if not isinstance(pricing, dict):
+        return ["pricing is not a table"]
+    problems = []
+    unknown = set(pricing) - PRICES - LONG_PRICES - {"long_over"}
+    if unknown:
+        problems.append(f"pricing has unknown keys {sorted(unknown)}")
+    if missing := {"input", "output"} - set(pricing):
+        problems.append(f"pricing lacks {sorted(missing)}")
+    for key in (PRICES | LONG_PRICES) & set(pricing):
+        value = pricing[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            problems.append(f"pricing.{key} is not a price")
+    over = pricing.get("long_over")
+    if over is None:
+        if LONG_PRICES & set(pricing):
+            problems.append("pricing gives a long prompt's prices and not its long_over")
+        return problems
+    if isinstance(over, bool) or not isinstance(over, int) or over <= 0:
+        problems.append("pricing.long_over is not a positive whole number")
+    if missing := {"long_input", "long_output"} - set(pricing):
+        problems.append(f"pricing lacks {sorted(missing)}")
+    return problems
 
 
 def reader_keys() -> set[str]:
@@ -155,12 +187,22 @@ def self_test() -> int:
         good.replace("output_limit = 10\n", 'output_limit = 10\nmodalities = ["TEXT", "IMAGE"]\nimage_long_edge = 9000\n'),
         good.replace("output_limit = 10\n", 'output_limit = 10\nmodalities = ["TEXT", "IMAGE"]\nimage_long_edge = "big"\n'),
         good.replace("output_limit = 10\n", "output_limit = 10\nimage_long_edge = 2576\n"),
+        good.replace("output_limit = 10\n", "output_limit = 10\npricing = { input = 1 }\n"),
+        good.replace("output_limit = 10\n", 'output_limit = 10\npricing = { input = 1, output = "2" }\n'),
+        good.replace("output_limit = 10\n", "output_limit = 10\npricing = { input = 1, output = 2, long_input = 2 }\n"),
+        good.replace("output_limit = 10\n", "output_limit = 10\npricing = { input = 1, output = 2, long_over = 5 }\n"),
+        good.replace("output_limit = 10\n", "output_limit = 10\npricing = { input = 1, output = 2, tax = 5 }\n"),
     ):
         assert problems_in(broken, today)[0], broken
     seeing = good.replace(
         "output_limit = 10\n", 'output_limit = 10\nmodalities = ["TEXT", "IMAGE"]\nimage_long_edge = 2576\n'
     )
     assert problems_in(seeing, today) == ([], []), problems_in(seeing, today)
+    priced = good.replace(
+        "output_limit = 10\n",
+        "output_limit = 10\npricing = { input = 1, output = 2.5, long_over = 5, long_input = 2, long_output = 5 }\n",
+    )
+    assert problems_in(priced, today) == ([], []), problems_in(priced, today)
     old = good.replace("2026-11-01", "2026-01-01")
     assert problems_in(old, today) == ([], ["openai m (checked 2026-01-01)"])
     print("ok  check_model_catalog self-test")

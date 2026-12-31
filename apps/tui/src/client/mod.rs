@@ -71,6 +71,7 @@ mod tests_status;
 #[cfg(test)]
 mod tests_theme;
 pub mod themed;
+pub mod thinking;
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -140,6 +141,9 @@ pub struct ClientSettings {
     pub visual: Option<OsString>,
     /// `$EDITOR`, as the command line read it.
     pub editor: Option<OsString>,
+    /// `[shell] thinking`: whether what a model says beside its answer is
+    /// shown when the client opens, which `:thinking` turns.
+    pub thinking: bool,
     /// `[notify] bell`: whether the client rings the terminal's bell when
     /// a question arrives and when a turn ends.
     pub bell: bool,
@@ -200,11 +204,17 @@ pub fn exit_lines(state: &ClientState, width: usize, print: bool) -> Vec<String>
     if !print {
         return state.ended.iter().cloned().chain(closing).collect();
     }
-    // The banner is a welcome, never printed.
+    // The banner is a welcome, never printed; nor is a model's reasoning, which
+    // is kept nowhere once the client has closed.
     let rows: Vec<String> = state
         .rows(width.max(1))
         .into_iter()
-        .filter(|row| state.messages[row.message].kind != state::Kind::Banner)
+        .filter(|row| {
+            !matches!(
+                state.messages[row.message].kind,
+                state::Kind::Banner | state::Kind::Thinking
+            )
+        })
         .map(|row| format!("{}{}", row.pad, row.text).trim_end().to_owned())
         .collect();
     let kept = rows.len().min(EXIT_LINES);
@@ -302,6 +312,7 @@ pub fn start(settings: ClientSettings) -> std::io::Result<(Running, ClientRender
         state.update(Input::Said(refused));
     }
     let (shown_tx, shown_rx) = mpsc::unbounded_channel();
+    let renderer = ClientRenderer::new(shown_tx, settings.thinking);
     let (sent_tx, sent_rx) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = oneshot::channel();
     let ui = tokio::spawn(screen_loop(
@@ -322,7 +333,7 @@ pub fn start(settings: ClientSettings) -> std::io::Result<(Running, ClientRender
             ui,
             done: Some(done_tx),
         },
-        ClientRenderer::new(shown_tx),
+        renderer,
         ClientInput::new(sent_rx),
     ))
 }

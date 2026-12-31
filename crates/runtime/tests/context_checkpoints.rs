@@ -1132,7 +1132,7 @@ async fn a_forced_checkpoint_never_leaves_the_compiled_context_larger_and_the_ta
     events.truncate(events.iter().position(|e| e.id == trigger).unwrap() + 1);
     let recent = oath_runtime::situation::recent_from(
         &events,
-        Some(trigger),
+        &[trigger],
         None,
         oath_runtime::situation::TRANSCRIPT_TAIL_MESSAGES,
     );

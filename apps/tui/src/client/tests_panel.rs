@@ -826,7 +826,7 @@ async fn client_shows(
     let (sent_tx, sent_rx) = tokio::sync::mpsc::unbounded_channel();
     let session = crate::Shell::new(client, crate::test_host::SESSION.parse().unwrap());
     let running = tokio::spawn(async move {
-        let mut renderer = super::output::ClientRenderer::new(shown_tx);
+        let mut renderer = super::output::ClientRenderer::new(shown_tx, true);
         session
             .run_from(
                 events,

@@ -659,6 +659,7 @@ impl<'a> Projection<'a> {
                     provider_reported: None,
                     attempt_index: started.attempt_index,
                     retry_of_invocation_id: started.retry_of_invocation_id,
+                    continues_invocation_id: started.continues_invocation_id,
                     retry_reason: started.retry_reason,
                     reasoning_carried: None,
                 });
@@ -1172,6 +1173,7 @@ mod tests {
                         context_manifest_id: world.next_id(),
                         attempt_index: 1,
                         retry_of_invocation_id: None,
+                        continues_invocation_id: None,
                         retry_reason: None,
                         admitted: None,
                     }),
@@ -1189,6 +1191,7 @@ mod tests {
                         error_class: None,
                         reasoning_carried: carried,
                         billing: None,
+                        goes_on: false,
                     }),
                 ),
             ]

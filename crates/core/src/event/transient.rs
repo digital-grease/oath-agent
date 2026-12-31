@@ -16,6 +16,8 @@ use crate::ids::{AgentId, InvocationId, SessionId, TurnId};
 pub enum TransientEvent {
     /// Text a model call produced, as it arrives.
     ModelTextDelta(ModelTextDelta),
+    /// What a model said beside its answer as it worked, as it arrives.
+    ModelThinkingDelta(ModelThinkingDelta),
 }
 
 impl TransientEvent {
@@ -24,6 +26,7 @@ impl TransientEvent {
     pub const fn session_id(&self) -> SessionId {
         match self {
             Self::ModelTextDelta(delta) => delta.session_id,
+            Self::ModelThinkingDelta(delta) => delta.session_id,
         }
     }
 
@@ -32,6 +35,7 @@ impl TransientEvent {
     pub const fn turn_id(&self) -> TurnId {
         match self {
             Self::ModelTextDelta(delta) => delta.turn_id,
+            Self::ModelThinkingDelta(delta) => delta.turn_id,
         }
     }
 
@@ -40,6 +44,7 @@ impl TransientEvent {
     pub const fn agent_id(&self) -> AgentId {
         match self {
             Self::ModelTextDelta(delta) => delta.agent_id,
+            Self::ModelThinkingDelta(delta) => delta.agent_id,
         }
     }
 }
@@ -61,4 +66,37 @@ pub struct ModelTextDelta {
     pub invocation_id: InvocationId,
     /// The text, as the provider sent it.
     pub text: String,
+}
+
+/// What a model said beside its answer as it worked, as it arrives
+/// (`ModelThinkingDelta`).
+///
+/// Partial, as [`ModelTextDelta`] is. What it wrote for the person is recorded
+/// once its call completes; its reasoning, a provider's summary of it or a
+/// server's own words of it, is shown and kept nowhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelThinkingDelta {
+    /// The session.
+    pub session_id: SessionId,
+    /// The turn.
+    pub turn_id: TurnId,
+    /// The agent whose call it is.
+    pub agent_id: AgentId,
+    /// The call, so a reader can tell one attempt's from another's.
+    pub invocation_id: InvocationId,
+    /// Which of the two it is.
+    pub said: Thinking,
+    /// The text, as the provider sent it.
+    pub text: String,
+}
+
+/// What a model says beside its answer. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Thinking {
+    /// What it writes for the person as it works: what it is about to do, or
+    /// has found.
+    Progress,
+    /// Its reasoning, summarized by its provider or as its server gives it.
+    Reasoning,
 }

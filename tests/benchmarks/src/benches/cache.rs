@@ -19,7 +19,9 @@
 //! reads a request, the tools, then the system content, then the
 //! conversation (the order Anthropic documents), each part as its
 //! JSON is sent; a call shares with the call before it the longest run of
-//! bytes from the start that the two agree on. **Provisional**: OpenAI
+//! bytes from the start that the two agree on. Where a body says a cache may end
+//! is left out: the mark is on the newest message, so it moves at every call,
+//! and a provider reads what is marked without it. **Provisional**: OpenAI
 //! documents no order for its tools, and the same order is used for its two
 //! wires, which puts the tools, the part that changes least, first. The
 //! closed `BenchmarkUnit` has no ratio, so each wire's share is reported as
@@ -206,8 +208,9 @@ impl Wire {
     /// Returns [`BenchError`] for a body that is no JSON object, or one
     /// without its conversation, the part every call carries.
     pub fn rendered(self, body: &[u8]) -> BenchResult<Vec<u8>> {
-        let value: Value = serde_json::from_slice(body)
+        let mut value: Value = serde_json::from_slice(body)
             .map_err(|e| BenchError::from_cause("a request's body", e))?;
+        unmark(&mut value);
         let parts = self.parts();
         if !value.is_object() || value.get(parts[parts.len() - 1]).is_none() {
             return Err(BenchError(format!(
@@ -225,6 +228,19 @@ impl Wire {
             }
         }
         Ok(out)
+    }
+}
+
+/// `value` without its marks of where a provider's cache may end.
+fn unmark(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.remove("cache_control");
+            fields.remove("prompt_cache_breakpoint");
+            fields.values_mut().for_each(unmark);
+        }
+        Value::Array(items) => items.iter_mut().for_each(unmark),
+        _ => {}
     }
 }
 

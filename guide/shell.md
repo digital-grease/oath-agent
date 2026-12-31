@@ -32,7 +32,8 @@ From the top:
 - **The input box**, where you type a prompt or a `:` command.
 - **The status bar**: the session's short id; the turn's
   state, one of idle, running (for how long, and on what model), retrying
-  (with why and the attempt), waiting on you (with how many questions),
+  (with why and the attempt), waiting for a provider's limit (which, and
+  for how long), waiting on you (with how many questions),
   paused, cancelling, or held (and why); the session's tokens so far and
   its cost, `not priced` for a model whose prices you did not declare
   (never a cost of zero) or `plan` for a ChatGPT plan; and the context's
@@ -283,6 +284,7 @@ few it can as its `/` commands.
 | `:sessions` | both shells | list this folder's sessions |
 | `:new` | both shells | leave this session, going on, for a new one in this folder that your next prompt starts |
 | `:verbose` | both shells | show each frame raw as well, on and off |
+| `:thinking` | both shells | show what a model says as it works, and its thinking, on and off |
 | `:signin [<integration>]` | both shells | sign in to the MCP server a call waits on, printing the address to open |
 | `:decline [<integration>]` | both shells | decline the sign-in a call waits on, for this session |
 | `:show <path>` | both shells | show an instruction file an agent may have changed, as the host read it |
@@ -332,6 +334,25 @@ call failed: rate limit`), so a retry is never mistaken for an answer. The
 transcript shows only what it can say in words; `:verbose` shows every
 event raw as well. The line shell prints each turn's end on two lines,
 the second with the context's fill.
+
+What the agent says as it works, before its answer, is drawn dimmed and
+apart from it: "Reading the parser first." It is kept with the session and
+shown again when you open it, but it is no part of the conversation a later
+turn is given, and nothing is remembered from it. Where the model's provider
+or your own server gives its thinking, or a summary of it, that is drawn too:
+the last few lines as they come, then one line, `thought · 14 lines`, which
+Ctrl-O or a click opens. Thinking is kept nowhere: it is gone when you close
+the client, which never prints it as it leaves. The line shell prints both
+behind `~`. `:thinking` stops showing them, and starts again; `thinking = false`
+under `[shell]` starts with them hidden. What a provider is asked for is the
+deployment's `thinking_shown` ([Configuration](configuration.md)).
+
+An answer that reaches the most a model may write at once goes on where the
+provider can go on with it, as Anthropic can: the same answer, in another
+call, inside a tool call too. Where it cannot, the text is kept, marked `(cut
+off at the output limit: none of its tool calls ran)`, and the model is asked
+to go on. An answer whose call failed part way is kept and marked the same way
+where much of it had arrived, and written again where little had.
 
 Each tool call is one line, folded: a mark saying how it ended, `✓` or
 `✗`, and `…` while it runs; what it did, what it acted on drawn apart;
@@ -401,6 +422,7 @@ theme = "default"     # the theme the client draws in: see Themes below
 color_depth = "auto"  # "16", "256" or "truecolor"; OATH_COLOR_DEPTH says over it
 banner = true         # false hides a theme's welcome banner
 animate = true        # false stops a theme's spinner
+thinking = true       # false hides what a model says as it works, until :thinking
 print_on_exit = false # true prints the conversation to your scrollback when the client leaves
 open = ["nvim", "+{line}", "{path}"]  # absent: $VISUAL or $EDITOR with +{line} {path}
 open_wait = true      # false starts a graphical editor and does not wait for it

@@ -307,6 +307,16 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":verbose",
     },
     ClientCommand {
+        name: ":thinking",
+        aliases: &[],
+        arguments: "",
+        help: "show what a model says as it works, and its thinking, on and off",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: Offered::No("the editor shows an agent's thoughts its own way"),
+        example: ":thinking",
+    },
+    ClientCommand {
         name: ":signin",
         aliases: &[],
         arguments: "[<integration>]",

@@ -840,7 +840,8 @@ fn plan(tx: &Connection, session_id: SessionId) -> StoreResult<Plan> {
             &[&json(&plan.manifests)],
         )?,
         "SELECT id FROM inference_invocations
-         WHERE retry_of_invocation_id IN (SELECT value FROM json_each(?1))",
+         WHERE retry_of_invocation_id IN (SELECT value FROM json_each(?1))
+            OR continues_invocation_id IN (SELECT value FROM json_each(?1))",
     )?;
     let g = json(&plan.grants);
     let u = json(&plan.turns);

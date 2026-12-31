@@ -25,6 +25,10 @@ pub enum Element {
     AnswerLabel,
     /// An answer while it arrives.
     Streaming,
+    /// What the agent writes for you as it works, apart from its answer.
+    Progress,
+    /// The agent's reasoning, as its provider or its server gives it.
+    Thinking,
     /// A heading in an answer.
     Heading,
     /// Strong words in an answer: `**so**`.
@@ -122,7 +126,7 @@ pub enum Element {
 
 impl Element {
     /// Every element, parents before children.
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 56] = [
         Self::Base,
         Self::Header,
         Self::HeaderName,
@@ -131,6 +135,8 @@ impl Element {
         Self::Answer,
         Self::AnswerLabel,
         Self::Streaming,
+        Self::Progress,
+        Self::Thinking,
         Self::Heading,
         Self::Strong,
         Self::Emphasis,
@@ -191,6 +197,8 @@ impl Element {
             Self::Answer => "answer",
             Self::AnswerLabel => "answer_label",
             Self::Streaming => "streaming",
+            Self::Progress => "progress",
+            Self::Thinking => "thinking",
             Self::Heading => "heading",
             Self::Strong => "strong",
             Self::Emphasis => "emphasis",
@@ -253,6 +261,7 @@ impl Element {
         Some(match self {
             Self::Base | Self::Selection => return None,
             Self::PromptMark => Self::Prompt,
+            Self::Thinking => Self::Progress,
             Self::HeaderName => Self::Header,
             Self::AnswerLabel
             | Self::Streaming
@@ -289,6 +298,7 @@ impl Element {
             | Self::Failure
             | Self::Event
             | Self::Note
+            | Self::Progress
             | Self::Match
             | Self::Border
             | Self::Input
@@ -328,6 +338,8 @@ impl Element {
                 | Self::ToolTarget
                 | Self::ToolDone
                 | Self::ToolFailed
+                | Self::Progress
+                | Self::Thinking
                 | Self::Event
                 | Self::Note
                 | Self::Questions

@@ -105,6 +105,9 @@ pub struct Status {
     /// The running turn's latest failed call's class, in words, and how
     /// many of its calls failed since one answered: the turn retrying.
     pub retry: Option<(String, u32)>,
+    /// What the running turn waits for before its next call, a provider's
+    /// limit, and the tick it is tried again at.
+    pub limit: Option<(String, u64)>,
     /// Whether the session is paused.
     pub paused: bool,
     /// Why a daemon held the session's task for its person, shortened.
@@ -130,6 +133,7 @@ impl Status {
             finished: false,
             started_at: None,
             retry: None,
+            limit: None,
             paused: false,
             held: None,
             route: None,
@@ -177,6 +181,7 @@ impl Status {
         if snapshot.current_turn_id.is_none() {
             self.started_at = None;
             self.retry = None;
+            self.limit = None;
         }
     }
 
@@ -187,9 +192,19 @@ impl Status {
             "turn.started" => {
                 self.started_at = Some(ticks);
                 self.retry = None;
+                self.limit = None;
                 self.held = None;
             }
+            "inference.waiting" => {
+                self.limit = oath_protocol::inference_words::waiting(frame).map(|waiting| {
+                    let ticks_long = u64::try_from(waiting.length.as_millis())
+                        .unwrap_or(u64::MAX)
+                        .div_ceil(super::TICK_MILLIS);
+                    (waiting.on, ticks.saturating_add(ticks_long))
+                });
+            }
             "inference.invocation.completed" => {
+                self.limit = None;
                 let failed = body.get("finish_reason").and_then(|v| v.as_str()) == Some("ERROR");
                 if failed {
                     let class = body
@@ -208,6 +223,7 @@ impl Status {
             "turn.completed" => {
                 self.started_at = None;
                 self.retry = None;
+                self.limit = None;
                 if let Some(context) = body.get("usage").and_then(|usage| usage.get("context")) {
                     let field = |name: &str| context.get(name).and_then(serde_json::Value::as_u64);
                     if let (Some(input), Some(limit)) =
@@ -297,8 +313,9 @@ impl Status {
     }
 
     /// The turn's state in words: idle, running for how long and on what,
-    /// retrying with its class and attempt, waiting on the person, paused,
-    /// cancelling, or held and why.
+    /// waiting for a provider's limit and how much longer, retrying with its
+    /// class and attempt, waiting on the person, paused, cancelling, or held
+    /// and why.
     #[must_use]
     pub fn state_words(
         &self,
@@ -321,6 +338,10 @@ impl Status {
         }
         if cancelling {
             return "cancelling".to_owned();
+        }
+        // Until it has passed: the call it waited to make is then under way.
+        if let Some((on, until)) = self.limit.as_ref().filter(|(_, until)| ticks < *until) {
+            return format!("waiting {} for {on}", elapsed(until.saturating_sub(ticks)));
         }
         if let Some((class, failed)) = &self.retry {
             return format!("retrying ({class}, attempt {})", failed + 1);

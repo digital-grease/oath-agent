@@ -456,7 +456,9 @@ mod tests {
             output_micros_per_mtok: 10_000_000,
             cached_input_micros_per_mtok: cached,
             cache_write_micros_per_mtok: write,
+            lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: reasoning,
+            long: None,
         };
         let list = declared(Some(100_000), Some(2_500_000), None);
         assert_eq!(list.dearest_input_micros_per_mtok(), 2_500_000);

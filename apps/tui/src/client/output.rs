@@ -19,11 +19,13 @@ use crate::shell::LineSource;
 #[derive(Debug)]
 pub struct ClientRenderer {
     shown: mpsc::UnboundedSender<Shown>,
+    /// Whether what a model says beside its answer is shown.
+    thinking: bool,
 }
 
 impl ClientRenderer {
-    pub(crate) const fn new(shown: mpsc::UnboundedSender<Shown>) -> Self {
-        Self { shown }
+    pub(crate) const fn new(shown: mpsc::UnboundedSender<Shown>, thinking: bool) -> Self {
+        Self { shown, thinking }
     }
 }
 
@@ -56,7 +58,15 @@ impl Renderer for ClientRenderer {
         });
     }
 
+    fn turn_thinking(&mut self) -> bool {
+        self.thinking = !self.thinking;
+        self.thinking
+    }
+
     fn event(&mut self, frame: &EventFrame) {
+        if !self.thinking && crate::render::said_beside(frame) {
+            return;
+        }
         let _ = self.shown.send(Shown::Frame(Box::new(frame.clone())));
         panic_if_asked(frame);
     }

@@ -61,7 +61,7 @@
 //!
 //! # What is not here yet
 //!
-//! Documents. Prompt-cache keys.
+//! Documents.
 //!
 //! # Streaming
 //!
@@ -83,18 +83,23 @@ use std::time::Duration;
 use async_trait::async_trait;
 use http::header::{HeaderName, HeaderValue};
 use oath_core::ids::InvocationId;
-use oath_core::inference::{FinishReason, ModelConstraints, ReasoningIntensity, Usage};
+use oath_core::inference::{
+    FinishReason, ModelConstraints, ReasoningIntensity, ServingNote, Usage,
+};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
+use crate::configuration::{PromptCache, ThinkingShown};
 use crate::contract::{
-    InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream, ProviderAdapter,
-    ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
+    Arrived, InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream,
+    ProviderAdapter, ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
 };
 use crate::credential::{Access, CredentialBinding, CredentialResolver, Secret, TokenSource};
 use crate::error::{ErrorClass, ProviderError};
+use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through,
+    Answered, Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through,
     refused_as_asked, split, tool_names, transport_error,
 };
 
@@ -116,28 +121,269 @@ fn input_part_ref(part: &Part) -> Value {
     }
 }
 
+/// What the model wrote before its calls, `text`, as the API takes an answer's
+/// words back: of `phase`, where it said one, and with no `id`, since nothing of
+/// an answer is stored there.
+fn assistant_said(text: &str, phase: Option<&str>) -> Value {
+    let mut item = json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": text }],
+    });
+    if let Some(phase) = phase {
+        item["phase"] = json!(phase);
+    }
+    item
+}
+
 /// The Responses API endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 
-/// How long one call may take, when the deployment names no limit.
-///
-/// **Provisional**, as the first adapter's: a long answer at a high effort
-/// can take minutes, and ten bounds a hung connection without cutting off an
-/// ordinary one.
+/// How long one call answered whole may take, and a streamed one to begin,
+/// when the deployment names no limit. **Provisional**, as the first
+/// adapter's.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The name a structured output's schema is sent under. The API asks for
 /// one; nothing reads it back.
 const SCHEMA_NAME: &str = "result";
 
+/// The most of an image the API takes, in the squares it counts one by: it
+/// refuses one past them rather than scaling it.
+const IMAGE_SQUARES: crate::scale::Squares = crate::scale::Squares {
+    side: 32,
+    most: 30_000,
+};
+
 /// The namespace a plan's request offers its tools in, the form OpenAI's
 /// plan route takes them.
 pub const PLAN_NAMESPACE: &str = "host";
+
+/// What a message says it is where a model writes it for its person as it
+/// works, before its answer.
+const COMMENTARY: &str = "commentary";
 
 /// What a request includes so that a reasoning item comes back with its
 /// encrypted reasoning: the default where nothing is stored, and still
 /// accepted, so a server that returns it only when asked returns it.
 pub const REASONING_STATE_INCLUDE: &str = "reasoning.encrypted_content";
+
+/// How a request puts what stays the same first and has it kept: all of it,
+/// until its server refuses a part by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Takes {
+    /// The policy as a developer message at the front of the input, not as
+    /// `instructions`, which newer models read after the input and never keep.
+    developer: bool,
+    /// Where what is kept ends, as `prompt_cache_breakpoint`: a model before
+    /// they were made keeps what it finds unchanged and takes none.
+    marks: bool,
+    /// A name for requests that begin alike, `prompt_cache_key`, by which a
+    /// model that takes no marks finds what it kept.
+    key: bool,
+    /// A picture inside the result that shows it, not in a message after.
+    inside: bool,
+    /// A summary of the model's reasoning as it reasons, which OpenAI gives an
+    /// organization it has verified alone.
+    summary: bool,
+    /// Calls held to their tools' schemas where they can be, by leaving `strict`
+    /// unsaid.
+    held: bool,
+}
+
+impl Takes {
+    const ALL: Self = Self {
+        developer: true,
+        marks: true,
+        key: true,
+        inside: true,
+        summary: true,
+        held: true,
+    };
+
+    /// What to send instead of this to a server that refused a request saying
+    /// `said`, one that showed a picture inside a result where `showed`;
+    /// nothing where it names nothing of it.
+    fn without(self, said: &str, showed: bool) -> Option<Self> {
+        let names = |word: &str| said.contains(word);
+        if showed && self.inside && (names("].output") || names("'output'")) {
+            return Some(Self {
+                inside: false,
+                ..self
+            });
+        }
+        if self.summary && (names("reasoning.summary") || names("reasoning summar")) {
+            return Some(Self {
+                summary: false,
+                ..self
+            });
+        }
+        // A server that wants `strict` said.
+        if self.held && names("strict") && !names("text.format") && !names("response_format") {
+            return Some(Self {
+                held: false,
+                ..self
+            });
+        }
+        if self.marks && names("prompt_cache_breakpoint") {
+            return Some(Self {
+                marks: false,
+                ..self
+            });
+        }
+        if self.key && names("prompt_cache_key") {
+            return Some(Self { key: false, ..self });
+        }
+        // A server that asks for `instructions`, or knows no such role.
+        let unknown_role = [
+            "'developer'",
+            "\"developer\"",
+            "`developer`",
+            "developer role",
+        ];
+        if self.developer
+            && (unknown_role.iter().any(|named| names(named))
+                || names("nstructions") && names("required"))
+        {
+            return Some(Self {
+                developer: false,
+                ..self
+            });
+        }
+        None
+    }
+}
+
+/// What a call sends of reasoning state, and how it is laid out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sending {
+    /// How what stays the same is put first and kept.
+    takes: Takes,
+    /// Whether it asks for its answer's and carries earlier answers'.
+    carry: bool,
+    /// The turn's model calls whose answers' reasoning is left out, the
+    /// server having refused it.
+    leaving: Vec<u32>,
+}
+
+/// What a call was refused for and then sent without.
+#[derive(Debug, Clone, Default)]
+struct Lost {
+    /// How many items of earlier answers' reasoning.
+    items: usize,
+    /// The model calls that left them, which the turn lets go of.
+    responses: Vec<u32>,
+    /// Why, in the provider's words.
+    why: String,
+    /// What its person should know of the deployment for it.
+    learned: Option<ServingNote>,
+}
+
+/// What to send of a request its server refused as `error` says, where it sent
+/// `sending`'s reasoning state, asking for its own where `asked` and carrying
+/// an item at each place of the input `placed` gives, left by the model call
+/// beside it; and whether that holds for the adapter's life once the call is
+/// answered. Nothing where the state could not be the cause. `sent` says what
+/// else of it a server may not take.
+///
+/// `own` says the server is OpenAI's, which knows this state and says which of
+/// it it cannot read: that is one answer's, and the rest is still carried. A
+/// server of another's may not know it at all, and need not say so.
+fn without(
+    sending: &Sending,
+    asked: bool,
+    placed: &[(usize, u32)],
+    Sent { showed, summed }: Sent,
+    error: &ProviderError,
+    own: bool,
+) -> Option<(Sending, bool)> {
+    // A tool's schema it could not write in its own rules: as it is, then.
+    if error.class == ErrorClass::InvalidToolSchema && sending.takes.held {
+        let takes = Takes {
+            held: false,
+            ..sending.takes
+        };
+        return Some((
+            Sending {
+                takes,
+                ..sending.clone()
+            },
+            false,
+        ));
+    }
+    if !refused_as_asked(error) {
+        return None;
+    }
+    let param = error.param().unwrap_or_default();
+    if let Some(takes) = sending
+        .takes
+        .without(param, showed)
+        .or_else(|| sending.takes.without(&error.message, showed))
+        // A server of another's need not say which.
+        .or_else(|| {
+            (!own && (showed && sending.takes.inside || summed)).then_some(Takes {
+                inside: false,
+                summary: false,
+                ..sending.takes
+            })
+        })
+    {
+        return Some((
+            Sending {
+                takes,
+                ..sending.clone()
+            },
+            false,
+        ));
+    }
+    let none = Sending {
+        takes: sending.takes,
+        carry: false,
+        leaving: Vec::new(),
+    };
+    if asked && param.starts_with("include") {
+        return Some((none, true));
+    }
+    let unreadable = error.provider_code.as_deref() == Some("invalid_encrypted_content");
+    let of_state = unreadable
+        || own
+            && !param.starts_with("reasoning")
+            && ["reasoning", "encrypted"]
+                .iter()
+                .any(|word| error.message.contains(word));
+    if of_state && !placed.is_empty() {
+        let named = param
+            .strip_prefix("input[")
+            .and_then(|rest| rest.split_once(']'))
+            .and_then(|(at, _)| at.parse::<usize>().ok())
+            .and_then(|at| placed.iter().find(|(place, _)| *place == at));
+        let mut leaving = sending.leaving.clone();
+        match named {
+            Some((_, response)) => leaving.push(*response),
+            None => leaving.extend(placed.iter().map(|(_, response)| *response)),
+        }
+        leaving.sort_unstable();
+        leaving.dedup();
+        return Some((
+            Sending {
+                takes: sending.takes,
+                carry: true,
+                leaving,
+            },
+            false,
+        ));
+    }
+    (!own && (asked || !placed.is_empty())).then_some((none, true))
+}
+
+/// What a call sent beside reasoning state that a server may not take.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sent {
+    /// A picture inside a result.
+    showed: bool,
+    /// That it be shown a summary of its model's reasoning.
+    summed: bool,
+}
 
 /// A call's body, rendered, and what it says of reasoning state.
 struct Rendering {
@@ -153,19 +399,18 @@ struct Rendering {
     /// The id of each item it carries, with which of the turn's model calls
     /// left it: what a withheld item the provider reports is read against.
     carried_ids: Vec<(String, u32)>,
+    /// Where in the input each item it carries is, with which of the turn's
+    /// model calls left it: what a refusal naming one is read against.
+    placed: Vec<(usize, u32)>,
     /// Whether it asks for the answer's reasoning state.
     asked: bool,
     /// Whether its request keeps reasoning and its server refused the
     /// state, so it asks for none.
     refused: bool,
-}
-
-impl Rendering {
-    /// Whether it carries reasoning state or asks for any: what a server
-    /// that does not know it may refuse it for.
-    const fn uses_state(&self) -> bool {
-        self.asked || self.carried > 0
-    }
+    /// What else of it a server may not take.
+    sent: Sent,
+    /// What the call was refused for before it was sent so.
+    lost: Lost,
 }
 
 /// What the reading of an answer keeps of its reasoning, and what the call
@@ -176,6 +421,7 @@ struct Kept {
     carried: usize,
     carried_ids: Vec<(String, u32)>,
     refused: bool,
+    lost: Lost,
 }
 
 impl From<&Rendering> for Kept {
@@ -185,6 +431,7 @@ impl From<&Rendering> for Kept {
             carried: rendering.carried,
             carried_ids: rendering.carried_ids.clone(),
             refused: rendering.refused,
+            lost: rendering.lost.clone(),
         }
     }
 }
@@ -216,9 +463,18 @@ pub struct OpenaiAdapter {
     transport: Arc<dyn HttpTransport>,
     inflight: Arc<Mutex<HashMap<InvocationId, tokio::sync::oneshot::Sender<()>>>>,
     bounds: crate::sse::StreamBounds,
-    /// Whether its server refused reasoning state, so it asks for none and
-    /// sends none for the rest of its life.
+    /// Whether its server does not know reasoning state, so it asks for none
+    /// and sends none for the rest of its life.
     refuses_state: AtomicBool,
+    cache: PromptCache,
+    shown: ThinkingShown,
+    /// What of a request's layout its server takes, as far as it has refused
+    /// any.
+    takes: Mutex<Takes>,
+    /// The schemas its server refused.
+    refused: fitting::Refused,
+    /// Whether its server counts a prompt it is asked to.
+    counts: AtomicBool,
 }
 
 impl std::fmt::Debug for OpenaiAdapter {
@@ -245,6 +501,11 @@ impl OpenaiAdapter {
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
             refuses_state: AtomicBool::new(false),
+            cache: PromptCache::default(),
+            shown: ThinkingShown::default(),
+            takes: Mutex::new(Takes::ALL),
+            refused: fitting::Refused::default(),
+            counts: AtomicBool::new(true),
         }
     }
 
@@ -264,6 +525,12 @@ impl OpenaiAdapter {
             inflight: Arc::new(Mutex::new(HashMap::new())),
             bounds: crate::sse::StreamBounds::default(),
             refuses_state: AtomicBool::new(false),
+            cache: PromptCache::default(),
+            shown: ThinkingShown::default(),
+            takes: Mutex::new(Takes::ALL),
+            refused: fitting::Refused::default(),
+            // The plan's route documents no way to ask.
+            counts: AtomicBool::new(false),
         }
     }
 
@@ -281,6 +548,35 @@ impl OpenaiAdapter {
     pub const fn with_stream_bounds(mut self, bounds: crate::sse::StreamBounds) -> Self {
         self.bounds = bounds;
         self
+    }
+
+    /// The same adapter, keeping prompts in its provider's cache as `cache`
+    /// says: a deployment's `prompt_cache`.
+    #[must_use]
+    pub const fn with_prompt_cache(mut self, cache: PromptCache) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// The same adapter, asking its provider for a summary of its model's
+    /// reasoning as `shown` says: a deployment's `thinking_shown`.
+    #[must_use]
+    pub const fn with_thinking_shown(mut self, shown: ThinkingShown) -> Self {
+        self.shown = shown;
+        self
+    }
+
+    /// How its calls are paid for.
+    fn paid(&self) -> Paid {
+        if self.on_a_plan() {
+            return Paid::Plan;
+        }
+        let host = self.deployment.endpoint.strip_prefix("https://");
+        Paid::Key {
+            regional: host
+                .and_then(|rest| rest.split('/').next())
+                .is_some_and(|host| host != "api.openai.com" && host.ends_with(".api.openai.com")),
+        }
     }
 
     /// The deployment it serves.
@@ -305,32 +601,50 @@ impl OpenaiAdapter {
         // Prepared on the calling thread: a caller of this is not on the
         // async executor, where the adapter's own calls prepare off it.
         let prepared = crate::scale::prepare_here(request, self.image_target());
-        self.render_with(request, Images::Sent(&prepared), self.carries(request))
+        self.render_with(request, Images::Sent(&prepared), &self.sending(request))
             .map(|rendering| (rendering.body, rendering.names))
     }
 
-    /// Whether `request` keeps and carries reasoning state on this adapter:
-    /// where it asks to, unless the server refused that state once.
-    fn carries(&self, request: &InferenceRequest) -> bool {
-        request.keeps_reasoning && !self.refuses_state.load(Ordering::Relaxed)
+    /// What `request` sends on this adapter: its layout as far as its server
+    /// takes it, and all of its reasoning state where it keeps any, unless the
+    /// server does not know it.
+    fn sending(&self, request: &InferenceRequest) -> Sending {
+        Sending {
+            takes: *self
+                .takes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            carry: request.keeps_reasoning && !self.refuses_state.load(Ordering::Relaxed),
+            leaving: Vec::new(),
+        }
+    }
+
+    /// Whether the server is OpenAI's own, which knows everything this adapter
+    /// sends.
+    fn own(&self) -> bool {
+        self.on_a_plan() || self.deployment.endpoint == DEFAULT_ENDPOINT
     }
 
     /// What a call's images are scaled to: the native edge its model
-    /// declares alone, this API documenting no bound on many images.
+    /// declares, and the most of one this API takes, which documents no bound
+    /// on many.
     fn image_target(&self) -> crate::scale::Target {
-        crate::scale::target_for(&self.deployment.constraints, None)
+        crate::scale::Target {
+            squares: Some(IMAGE_SQUARES),
+            ..crate::scale::target_for(&self.deployment.constraints, None)
+        }
     }
 
     /// As [`Self::render`], its images written as their call prepared them
-    /// or, to be measured, left empty, and reasoning state kept and carried
-    /// where `carry`. A request it cannot render is never sent.
+    /// or, to be measured, left empty, and reasoning state asked for and
+    /// carried as `sending` says. A request it cannot render is never sent.
     fn render_with(
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
-        carry: bool,
+        sending: &Sending,
     ) -> Result<Rendering, ProviderError> {
-        self.rendered_with(request, images, carry)
+        self.rendered_with(request, images, sending)
             .map_err(ProviderError::not_sent)
     }
 
@@ -339,15 +653,15 @@ impl OpenaiAdapter {
         &self,
         request: &InferenceRequest,
         images: Images<'_>,
-        carry: bool,
+        sending: &Sending,
     ) -> Result<Rendering, ProviderError> {
-        // The stable fragments' end is a cache mark this API takes none of:
-        // it caches a byte-identical prefix by itself.
+        let carry = sending.carry;
         let Rendered {
             system,
             user,
+            stable_end,
             pairs,
-            ..
+            words,
         } = split(
             request,
             &self.deployment.constraints,
@@ -365,12 +679,51 @@ impl OpenaiAdapter {
         // An image is an `input_image` part of the user input after the
         // text of the result that showed it, as a data URL, as the
         // Responses API documents one; the plan route takes the same input.
-        let content: Vec<Value> = user.into_iter().map(input_part).collect();
-        let mut input = vec![json!({
+        //
+        // The policy is a developer message before it, and the stable
+        // fragments end a block of their own: each is marked as where what is
+        // kept ends, kept for longer where the deployment's person asked for
+        // it. The API marks the end of the newest message itself.
+        let takes = sending.takes;
+        let marks = takes.marks && self.cache.marks();
+        let lasting = self.cache.lasts(request.watched, false);
+        let mark = |mut part: Value| {
+            if marks {
+                part["prompt_cache_breakpoint"] = if lasting {
+                    json!({ "mode": "explicit", "ttl": "12h" })
+                } else {
+                    json!({ "mode": "explicit" })
+                };
+            }
+            part
+        };
+        let system = system.join("\n\n");
+        let mut content: Vec<Value> = Vec::new();
+        for (index, part) in user.into_iter().enumerate() {
+            let at = stable_end.filter(|end| end.part == index).map(|end| end.at);
+            match (part, at) {
+                (Part::Text(text), Some(Some(cut))) if cut < text.len() => {
+                    let (stable, rest) = text.split_at(cut);
+                    content.push(mark(json!({ "type": "input_text", "text": stable })));
+                    content.push(json!({ "type": "input_text", "text": rest }));
+                }
+                (part @ Part::Text(_), Some(_)) => content.push(mark(input_part(part))),
+                (part, _) => content.push(input_part(part)),
+            }
+        }
+        let mut input = Vec::new();
+        if takes.developer && !system.is_empty() {
+            input.push(json!({
+                "type": "message",
+                "role": "developer",
+                "content": [mark(json!({ "type": "input_text", "text": system }))],
+            }));
+        }
+        input.push(json!({
             "type": "message",
             "role": "user",
             "content": content,
-        })];
+        }));
         // The turn's calls, each answer's in order and then what each
         // returned, as the API's own items. Written by the host from its
         // record, no item's `id`; on the plan route, in the namespace its tools
@@ -387,7 +740,8 @@ impl OpenaiAdapter {
         // room, so what precedes a later answer's items does not turn on it
         // (there).
         let (mut carried, mut carried_tokens) = (0, 0);
-        let mut carried_ids = Vec::new();
+        let (mut carried_ids, mut placed) = (Vec::new(), Vec::new());
+        let mut showed = false;
         for answer in answers(&pairs) {
             let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
             // The answer's calls in the order the model made them, where its
@@ -400,29 +754,44 @@ impl OpenaiAdapter {
             let order: Vec<usize> = ordered
                 .as_ref()
                 .map_or_else(|| (0..answer.len()).collect(), |(_, order)| order.clone());
-            let carrying = ordered.filter(|(kept, _)| kept.fits).map(|(kept, order)| {
-                carried += kept.state.len();
-                carried_tokens += kept.state.tokens();
-                carried_ids.extend(kept.state.items().filter_map(|item| {
-                    item["id"].as_str().map(|id| (id.to_owned(), kept.response))
-                }));
-                (&kept.state, order)
-            });
+            let carrying = ordered
+                .filter(|(kept, _)| kept.fits && !sending.leaving.contains(&kept.response))
+                .map(|(kept, order)| {
+                    carried += kept.state.len();
+                    carried_tokens += kept.state.tokens();
+                    carried_ids.extend(kept.state.items().filter_map(|item| {
+                        item["id"].as_str().map(|id| (id.to_owned(), kept.response))
+                    }));
+                    (kept, order)
+                });
+            // What the model wrote beside its calls, where what is carried does
+            // not hold it in its place.
+            let mut said = answer
+                .first()
+                .and_then(|pair| words.get(&pair.response))
+                .filter(|_| {
+                    carrying
+                        .as_ref()
+                        .is_none_or(|(kept, _)| !kept.state.holds_words())
+                })
+                .map(|text| assistant_said(text, None));
             for (position, &at) in order.iter().enumerate() {
                 let pair = &answer[at];
-                for item in carrying
+                for (item, response) in carrying
                     .iter()
-                    .flat_map(|(state, _)| state.before(position))
+                    .flat_map(|(kept, _)| kept.state.before(position).map(|i| (i, kept.response)))
                 {
+                    placed.push((input.len(), response));
                     input.push(match images {
-                        Images::Measured => json!({
+                        Images::Measured if item["type"] == "reasoning" => json!({
                             "type": "reasoning",
                             "id": item["id"],
                             "summary": [],
                         }),
-                        Images::Sent(_) => item.clone(),
+                        Images::Measured | Images::Sent(_) => item.clone(),
                     });
                 }
+                input.extend(said.take());
                 let mut call = json!({
                     "type": "function_call",
                     "call_id": pair.call_id,
@@ -436,11 +805,23 @@ impl OpenaiAdapter {
             }
             let mut shown: Vec<Value> = Vec::new();
             for pair in order.iter().map(|&at| &answer[at]) {
+                let inside = takes.inside && !pair.images.is_empty();
+                showed |= inside;
+                let output = if inside {
+                    std::iter::once(json!({ "type": "input_text", "text": pair.output }))
+                        .chain(pair.images.iter().map(input_part_ref))
+                        .collect()
+                } else {
+                    Value::String(pair.output.clone())
+                };
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": pair.call_id,
-                    "output": pair.output,
+                    "output": output,
                 }));
+                if inside {
+                    continue;
+                }
                 if !pair.images.is_empty() {
                     shown.push(json!({
                         "type": "input_text",
@@ -468,23 +849,46 @@ impl OpenaiAdapter {
         } else {
             body["max_output_tokens"] = json!(max_output_tokens);
         }
-        if !system.is_empty() {
-            body["instructions"] = Value::String(system.join("\n\n"));
+        if !takes.developer && !system.is_empty() {
+            body["instructions"] = Value::String(system.clone());
+        }
+        // One server of many holds what was kept, and requests named alike are
+        // sent to the same: those that begin alike.
+        if takes.key && self.cache.marks() && !system.is_empty() {
+            let mut hasher = Sha256::new();
+            hasher.update(&system);
+            for (rendered, _) in &tools {
+                hasher.update([0]);
+                hasher.update(rendered);
+            }
+            let named = hasher.finalize();
+            body["prompt_cache_key"] = json!(format!(
+                "oath-{}",
+                named[..12]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            ));
         }
         if !tools.is_empty() {
             let functions: Vec<Value> = tools
                 .into_iter()
                 .map(|(rendered, tool)| {
-                    json!({
+                    let (description, parameters) = fitting::told(&tool);
+                    let mut function = json!({
                         "type": "function",
                         "name": rendered,
-                        "description": tool.description,
-                        "parameters": tool.input_schema,
-                        // A catalogue's tool schemas are not written to
-                        // strict mode's rules, and the host validates a
-                        // call's arguments whichever way they came.
-                        "strict": false,
-                    })
+                        "description": description,
+                        "parameters": parameters,
+                    });
+                    // Left unsaid, OpenAI holds a call to its tool's schema where
+                    // it can write it in strict mode's rules, and goes without
+                    // where it cannot; a field left out may then come as null. The
+                    // host validates a call's arguments whichever way they came.
+                    if !takes.held {
+                        function["strict"] = Value::Bool(false);
+                    }
+                    function
                 })
                 .collect();
             body["tools"] = if plan {
@@ -513,22 +917,33 @@ impl OpenaiAdapter {
             ReasoningIntensity::Xhigh => Some("xhigh"),
             ReasoningIntensity::Max => Some("max"),
         };
+        let reasons = effort.is_some_and(|effort| effort != "none");
+        // Shown to a person who watches, and kept nowhere.
+        let summed =
+            reasons && takes.summary && request.watched && self.shown != ThinkingShown::Off;
         if let Some(effort) = effort {
             body["reasoning"] = json!({ "effort": effort });
+            if summed {
+                body["reasoning"]["summary"] = json!("auto");
+            }
         }
         // The answer's reasoning, asked for where it is kept and the model
         // reasons.
-        let asked = carry && effort.is_some_and(|effort| effort != "none");
+        let asked = carry && reasons;
         if asked {
             body["include"] = json!([REASONING_STATE_INCLUDE]);
         }
         if let Some(schema) = &request.output_schema {
-            if !self.natively_represents(schema) {
+            let fitted = self
+                .natively_represents(schema)
+                .then(|| fitting::fitted(schema, &fitting::OPENAI))
+                .flatten();
+            let Some(schema) = fitted else {
                 return Err(ProviderError::new(
                     ErrorClass::UnsupportedParameter,
                     "the output schema uses a feature this provider cannot constrain to",
                 ));
-            }
+            };
             body["text"] = json!({
                 "format": {
                     "type": "json_schema",
@@ -545,10 +960,13 @@ impl OpenaiAdapter {
             carried,
             carried_tokens,
             carried_ids,
+            placed,
+            sent: Sent { showed, summed },
             asked,
             // A request keeping reasoning is rendered without it only once
             // its server refused it.
             refused: request.keeps_reasoning && !carry,
+            lost: Lost::default(),
         })
     }
 
@@ -590,29 +1008,67 @@ impl OpenaiAdapter {
         ])
     }
 
-    async fn send(&self, request: &InferenceRequest) -> Result<InferenceResult, ProviderError> {
+    /// `request` answered, whole or `streamed`, sent again without the
+    /// reasoning state its server refuses it for. Each time it is sent with
+    /// less, so it ends.
+    async fn answered(
+        &self,
+        request: &InferenceRequest,
+        streamed: bool,
+    ) -> Result<Answered, ProviderError> {
         let prepared = crate::scale::prepare_off_executor(request, self.image_target()).await?;
-        let rendering =
-            self.render_with(request, Images::Sent(&prepared), self.carries(request))?;
-        if !rendering.uses_state() {
-            return self.post(request, rendering).await;
-        }
-        match self.post(request, rendering).await {
-            Err(error) if refused_as_asked(&error) => {
-                let bare = self.render_with(request, Images::Sent(&prepared), false)?;
-                let answered = self.post(request, bare).await;
-                self.refused_state(&answered);
-                answered
+        let mut sending = self.sending(request);
+        let (mut unknown, mut lost) = (false, Lost::default());
+        loop {
+            let mut rendering = self.render_with(request, Images::Sent(&prepared), &sending)?;
+            rendering.lost = lost.clone();
+            let (asked, placed) = (rendering.asked, rendering.placed.clone());
+            let beside = rendering.sent;
+            let sent = if streamed {
+                self.open(request.clone(), rendering)
+                    .await
+                    .map(Answered::Streamed)
+            } else {
+                self.post(request, rendering)
+                    .await
+                    .map(|result| Answered::Whole(Box::new(result)))
+            };
+            let error = match sent {
+                Ok(answered) => {
+                    // What it was answered without is what its server refused.
+                    if unknown {
+                        self.refuses_state.store(true, Ordering::Relaxed);
+                    }
+                    *self
+                        .takes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = sending.takes;
+                    return Ok(answered);
+                }
+                Err(error) => error,
+            };
+            let Some((less, for_life)) =
+                without(&sending, asked, &placed, beside, &error, self.own())
+            else {
+                return Err(self.refused.noting(request.output_schema.as_ref(), error));
+            };
+            if for_life {
+                unknown = true;
+                lost.learned = Some(ServingNote::ReasoningNotCarried);
             }
-            answered => answered,
-        }
-    }
-
-    /// Where a call sent again without reasoning state was answered, the
-    /// state was what its server refused: it is asked for and sent no more.
-    fn refused_state<T>(&self, answered: &Result<T, ProviderError>) {
-        if answered.is_ok() {
-            self.refuses_state.store(true, Ordering::Relaxed);
+            let left: Vec<u32> = placed
+                .iter()
+                .map(|(_, response)| *response)
+                .filter(|response| !less.carry || less.leaving.contains(response))
+                .collect();
+            if !left.is_empty() {
+                lost.items += left.len();
+                lost.responses.extend(left);
+                lost.responses.sort_unstable();
+                lost.responses.dedup();
+                lost.why.clone_from(&error.message);
+            }
+            sending = less;
         }
     }
 
@@ -648,7 +1104,7 @@ impl OpenaiAdapter {
                 &response,
                 &names,
                 request.output_schema.is_some(),
-                false,
+                self.paid(),
                 &kept,
             ),
         )
@@ -692,102 +1148,13 @@ fn plan_error(code: &str) -> Option<(ErrorClass, &'static str)> {
     })
 }
 
-/// Whether `schema` is one strict mode can constrain output to.
-///
-/// From the provider's documentation: the root an object, every object closed
-/// with `additionalProperties: false` and naming each of its properties in
-/// `required`, no reference, and none of the keywords strict mode does not
-/// support. A schema outside that is not refused; it is routed as one this
-/// deployment cannot natively represent.
-///
-/// **Provisional**, as the list of keywords: it is the documented one, kept
-/// narrow, since a schema wrongly taken as constrainable fails at the
-/// provider while one wrongly refused is only parsed instead.
-pub(crate) fn constrainable(schema: &Value) -> bool {
-    let root_is_object = schema.get("type").is_some_and(|t| t == "object");
-    root_is_object && strict(schema)
-}
-
-fn strict(schema: &Value) -> bool {
-    const UNSUPPORTED: &[&str] = &[
-        "$ref",
-        "$dynamicRef",
-        "allOf",
-        "oneOf",
-        "not",
-        "if",
-        "then",
-        "else",
-        "dependentRequired",
-        "dependentSchemas",
-        "patternProperties",
-        "unevaluatedProperties",
-        "unevaluatedItems",
-        "propertyNames",
-        "contains",
-        "minProperties",
-        "maxProperties",
-        "minItems",
-        "maxItems",
-        "uniqueItems",
-        "minLength",
-        "maxLength",
-        "pattern",
-        "format",
-        "minimum",
-        "maximum",
-        "exclusiveMinimum",
-        "exclusiveMaximum",
-        "multipleOf",
-    ];
-    // A boolean schema is not one strict mode takes.
-    let Value::Object(map) = schema else {
-        return false;
-    };
-    if UNSUPPORTED.iter().any(|k| map.contains_key(*k)) {
-        return false;
-    }
-    let is_object = map.get("type").is_some_and(|t| {
-        t == "object"
-            || t.as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "object"))
-    }) || map.contains_key("properties");
-    if is_object {
-        if map.get("additionalProperties") != Some(&Value::Bool(false)) {
-            return false;
-        }
-        let properties = map.get("properties").and_then(Value::as_object);
-        let required: Vec<&str> = map
-            .get("required")
-            .and_then(Value::as_array)
-            .map(|r| r.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if properties.is_some_and(|p| p.keys().any(|k| !required.contains(&k.as_str()))) {
-            return false;
-        }
-    }
-    // Only keywords that hold subschemas are walked: a property's *name* is
-    // not a keyword, and `const`, `enum`, `default` and `examples` hold data.
-    map.iter().all(|(keyword, value)| match keyword.as_str() {
-        "properties" | "$defs" | "definitions" => value
-            .as_object()
-            .is_some_and(|members| members.values().all(strict)),
-        "items" => strict(value),
-        "additionalProperties" => value == &Value::Bool(false),
-        "anyOf" | "prefixItems" => value
-            .as_array()
-            .is_some_and(|members| members.iter().all(strict)),
-        _ => true,
-    })
-}
-
 /// Turn a response into a normalized result or a normalized error.
 fn normalize(
     request: &InferenceRequest,
     response: &HttpResponse,
     names: &HashMap<String, String>,
     schema_requested: bool,
-    plan: bool,
+    paid: Paid,
     kept: &Kept,
 ) -> Result<InferenceResult, ProviderError> {
     let request_id = response.header("x-request-id").map(str::to_owned);
@@ -800,7 +1167,7 @@ fn normalize(
     // Read first: a 200 response this adapter refuses was still billed, and
     // the refusal carries what it cost, the whole of it, since the response
     // arrived whole.
-    let usage = usage_of(&body["usage"], plan);
+    let usage = usage_of(&body, paid);
     normalize_answer(
         request,
         &body,
@@ -813,21 +1180,59 @@ fn normalize(
     .map_err(|error| error.with_usage(usage).reported())
 }
 
-/// The provider's usage, in [`Usage`]'s terms: cached input apart from the
-/// rest of the input, which the provider counts within it, and reasoning
-/// within output, as the provider bills it.
+/// How a call is paid for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paid {
+    /// By the plan its person has.
+    Plan,
+    /// By the token.
+    Key {
+        /// Whether its endpoint keeps the work to one region, at a tenth more.
+        regional: bool,
+    },
+}
+
+/// The usage `response` reports, in [`Usage`]'s terms: input read from a cache
+/// and written to it apart from the rest, which the provider counts within it,
+/// and reasoning within output, as the provider bills it.
+///
+/// The tier it says served the call prices it: `flex` at half, `priority` at
+/// twice, and `ultrafast` at six times, the most that costs of any model, so
+/// that no ceiling counts less than was spent.
 ///
 /// On a plan, the call costs nothing per token and says so: zero, told, its
 /// source the plan.
-fn usage_of(usage: &Value, plan: bool) -> Usage {
+fn usage_of(response: &Value, paid: Paid) -> Usage {
+    let usage = &response["usage"];
     let input = usage["input_tokens"].as_u64().unwrap_or(0);
-    let cached = usage["input_tokens_details"]["cached_tokens"].as_u64();
+    let details = &usage["input_tokens_details"];
+    let cached = details["cached_tokens"].as_u64();
+    let written = details["cache_write_tokens"].as_u64();
+    let lasting = details["cache_write_tokens_details"]["ttl_12h_tokens"].as_u64();
+    let plan = paid == Paid::Plan;
+    let tier = match response["service_tier"].as_str() {
+        Some("flex") => 50,
+        Some("priority" | "fast") => 200,
+        Some("ultrafast") => 600,
+        _ => 100,
+    };
+    let percent =
+        tier * if paid == (Paid::Key { regional: true }) {
+            110
+        } else {
+            100
+        } / 100;
     Usage {
-        input_tokens: input.saturating_sub(cached.unwrap_or(0)),
+        input_tokens: input
+            .saturating_sub(cached.unwrap_or(0))
+            .saturating_sub(written.unwrap_or(0)),
         output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
         reasoning_tokens: None,
+        thinking_tokens: usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
         cached_input_tokens: cached,
-        cache_write_tokens: None,
+        cache_write_tokens: written,
+        lasting_cache_write_tokens: lasting,
+        price_percent: (!plan && percent != 100).then_some(percent),
         cost_micros: plan.then_some(0),
         provider_reported: true,
         cost_source: plan.then_some(oath_core::inference::CostSource::Plan),
@@ -861,6 +1266,7 @@ fn normalize_answer(
     let mut absent: Vec<bool> = Vec::new();
     let mut unfinished = false;
     let mut refusals: Vec<String> = Vec::new();
+    let mut progress: Vec<InferenceOutputItem> = Vec::new();
     // The reasoning items kept, each with the position of the call it came
     // right before, and those not yet followed by one.
     let mut reasoning: Vec<(usize, Value)> = Vec::new();
@@ -874,11 +1280,27 @@ fn normalize_answer(
         .unwrap_or_default()
     {
         match item["type"].as_str().unwrap_or_default() {
+            // What the model writes for its person as it works is no part of
+            // its answer. Where a call follows it, it goes back in its place,
+            // said to be what it is.
+            "message" if item["phase"] == COMMENTARY => {
+                let said: String = item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect();
+                if !said.trim().is_empty() {
+                    if kept.keep {
+                        pending.push(assistant_said(&said, Some(COMMENTARY)));
+                    }
+                    progress.push(InferenceOutputItem::Progress {
+                        text: said.trim().to_owned(),
+                    });
+                }
+            }
             "message" => {
-                // Reasoning that led to text is not kept: the answer's text
-                // is never sent back as an item, and nothing the model did
-                // not write follows an item that is.
-                pending.clear();
+                let before = texts.len();
                 for part in item["content"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -898,6 +1320,11 @@ fn normalize_answer(
                             ));
                         }
                     }
+                }
+                // Before the call that follows it, where one does.
+                let said = texts[before..].concat();
+                if kept.keep && !said.is_empty() {
+                    pending.push(assistant_said(&said, item["phase"].as_str()));
                 }
             }
             "function_call" => {
@@ -974,6 +1401,25 @@ fn normalize_answer(
         Some("content_filter") => FinishReason::ContentFilter,
         Some(_) => FinishReason::Unknown,
     };
+    // A refusal, or an answer the provider's filter stopped, is the whole of its
+    // answer.
+    let declined = match finish_reason {
+        FinishReason::Refusal => Some(refusals.join(" ")),
+        FinishReason::ContentFilter => {
+            Some("the provider's content filter stopped the answer".to_owned())
+        }
+        _ => None,
+    };
+    if let Some(message) = declined {
+        return Ok(InferenceResult::declined(
+            request.invocation_id,
+            finish_reason,
+            message,
+            None,
+            usage,
+        )
+        .identified(request_id, body["id"].as_str()));
+    }
     if matches!(finish_reason, FinishReason::Stop | FinishReason::ToolCall) {
         for (call, absent) in calls.iter_mut().zip(&absent) {
             if !absent && call.arguments.trim().is_empty() {
@@ -982,6 +1428,21 @@ fn normalize_answer(
         }
     }
 
+    // A field left out may have come as null.
+    for call in &mut calls {
+        if let Some(tool) = request.tools.iter().find(|tool| tool.name == call.name) {
+            let given = std::mem::take(&mut call.arguments);
+            call.arguments = fitting::arguments_given(given, &tool.input_schema);
+        }
+    }
+
+    // Words with no reasoning or commentary among them are the host's to send.
+    if !reasoning
+        .iter()
+        .any(|(_, item)| item["type"] != "message" || item["phase"] == COMMENTARY)
+    {
+        reasoning.clear();
+    }
     // Its size is what the provider counted of the answer's reasoning, or,
     // where it said nothing, its encrypted text as text is estimated.
     let counted = body["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64();
@@ -1004,7 +1465,10 @@ fn normalize_answer(
     let reasoning_unkept = if kept.refused {
         Some(ReasoningUnkept::Refused)
     } else {
-        (kept.keep && reasoning_state.is_none()).then_some(if !reasoned {
+        let none = reasoning_state
+            .as_ref()
+            .is_none_or(ReasoningState::is_empty);
+        (kept.keep && none).then_some(if !reasoned {
             ReasoningUnkept::Absent { counted }
         } else if !encrypted {
             ReasoningUnkept::Unencrypted
@@ -1012,37 +1476,38 @@ fn normalize_answer(
             ReasoningUnkept::NotBeforeACall
         })
     };
-    let reasoning_carried = (kept.carried > 0).then(|| ReasoningCarried {
-        sent: kept.carried,
-        withheld: withheld(body),
-        let_go: let_go(body, &kept.carried_ids),
+    let reasoning_carried = (kept.carried + kept.lost.items > 0).then(|| {
+        let mut withheld = withheld(body);
+        withheld.extend((0..kept.lost.items).map(|_| kept.lost.why.clone()));
+        let mut let_go = let_go(body, &kept.carried_ids);
+        let_go.extend(&kept.lost.responses);
+        ReasoningCarried {
+            sent: kept.carried + kept.lost.items,
+            withheld,
+            let_go,
+        }
     });
 
-    let mut items: Vec<InferenceOutputItem> = Vec::new();
+    let mut items = progress;
     let text = texts.join("");
     if schema_requested && finish_reason == FinishReason::Stop {
         // The provider returns a constrained value as text. A value that does
         // not parse is not re-parsed or repaired here: it stays text, and the
         // loop records the missing value (no silent downgrade).
         match serde_json::from_str::<Value>(text.trim()) {
-            Ok(value) => items.push(InferenceOutputItem::StructuredOutput { value }),
+            Ok(value) => {
+                let value = match &request.output_schema {
+                    Some(schema) => fitting::without_absent(value, schema),
+                    None => value,
+                };
+                items.push(InferenceOutputItem::StructuredOutput { value });
+            }
             Err(_) => items.push(InferenceOutputItem::AssistantText { text }),
         }
     } else if !text.is_empty() {
         items.push(InferenceOutputItem::AssistantText { text });
     }
     items.extend(calls.into_iter().map(InferenceOutputItem::ToolCall));
-    // A refusal, or an answer the provider's filter stopped, is the model's
-    // answer and says so as an item.
-    match finish_reason {
-        FinishReason::Refusal => items.push(InferenceOutputItem::Refusal {
-            message: refusals.join(" "),
-        }),
-        FinishReason::ContentFilter => items.push(InferenceOutputItem::Refusal {
-            message: "the provider's content filter stopped the answer".to_owned(),
-        }),
-        _ => {}
-    }
 
     Ok(InferenceResult {
         invocation_id: request.invocation_id,
@@ -1055,6 +1520,9 @@ fn normalize_answer(
         reasoning_state,
         reasoning_carried,
         reasoning_unkept,
+        learned: kept.lost.learned,
+        unfinished: None,
+        allowances: Vec::new(),
         reached: None,
     })
 }
@@ -1107,21 +1575,27 @@ fn let_go(body: &Value, carried: &[(String, u32)]) -> Vec<u32> {
     let_go
 }
 
-/// A response that failed with this `error`, normalized by its code.
+/// A response that failed with this `error`, normalized by its code: one that
+/// ended `failed`, or an error that came in its stream.
 fn failed(error: &Value) -> ProviderError {
     let code = error["code"].as_str().unwrap_or_default().to_owned();
     if let Some((class, said)) = plan_error(&code) {
-        return ProviderError::new(class, with_param(said, error)).with_provider_code(code);
+        return ProviderError::new(class, with_param(said, error))
+            .with_provider_param(&error["param"])
+            .with_provider_code(code);
     }
-    let class = match code.as_str() {
-        "rate_limit_exceeded" => ErrorClass::RateLimit,
-        "server_error" => ErrorClass::ProviderInternal,
-        _ => ErrorClass::Unknown,
-    };
-    let mut normalized = ProviderError::new(
-        class,
-        bounded(error["message"].as_str().unwrap_or("the response failed")),
-    );
+    // The table a response refused before it streamed is read by, so one code
+    // is one class whenever it comes.
+    let (class, said) = crate::codes::openai(error).unwrap_or((ErrorClass::Unknown, ""));
+    let message = bounded(error["message"].as_str().unwrap_or("the response failed"));
+    let mut normalized = ProviderError::new(class, crate::codes::before(said, &message))
+        .with_provider_param(&error["param"])
+        .with_resumes_at(crate::codes::access_resumes(&message));
+    if class == ErrorClass::ContextOverflow
+        && let Some(counted) = counted_prompt(&message)
+    {
+        normalized = normalized.with_reported_input_tokens(counted);
+    }
     if !code.is_empty() {
         normalized = normalized.with_provider_code(code);
     }
@@ -1148,18 +1622,49 @@ struct ResponsesStream {
     /// deltas name it by.
     calls: HashMap<u64, String>,
     usage: Usage,
-    /// Whether the call is on a plan, so its usage costs nothing per token.
-    plan: bool,
+    paid: Paid,
     /// What it keeps of the answer's reasoning, and carried of earlier
     /// answers'.
     kept: Kept,
     /// Each item the stream delivered whole, by its index in the answer.
     delivered: BTreeMap<u64, Value>,
+    /// Which of its items are what the model writes as it works, and the last
+    /// any of was shown.
+    commentary: HashSet<u64>,
+    progressed: Option<u64>,
+    /// The answer's text so far.
+    text: String,
+    /// Whether any of its reasoning was shown, so that what follows begins a
+    /// paragraph of its own.
+    summarized: bool,
 }
 
 impl crate::sse::Assembler for ResponsesStream {
     fn usage_so_far(&self) -> Option<Usage> {
         self.usage.provider_reported.then_some(self.usage)
+    }
+
+    fn so_far(&self) -> Option<Arrived> {
+        let calls = self
+            .delivered
+            .values()
+            .filter(|item| item["type"] == "function_call" && item["status"] != "incomplete")
+            .filter_map(|item| {
+                let name = self.names.get(item["name"].as_str()?)?;
+                let arguments = item["arguments"].as_str()?;
+                serde_json::from_str::<serde_json::Map<String, Value>>(arguments).ok()?;
+                Some(ToolCall {
+                    call_id: item["call_id"].as_str()?.to_owned(),
+                    name: name.clone(),
+                    arguments: arguments.to_owned(),
+                })
+            })
+            .collect();
+        Arrived {
+            text: self.text.clone(),
+            calls,
+        }
+        .any()
     }
 
     fn event(
@@ -1186,8 +1691,36 @@ impl crate::sse::Assembler for ResponsesStream {
                         .to_owned(),
                 );
             }
+            "response.output_item.added" if data["item"]["phase"] == COMMENTARY => {
+                self.commentary.insert(index);
+            }
             "response.output_text.delta" => {
-                out.events.push(StreamEvent::TextDelta {
+                let text = data["delta"].as_str().unwrap_or_default().to_owned();
+                out.events.push(if self.commentary.contains(&index) {
+                    // One message's from another's.
+                    let last = self.progressed.replace(index);
+                    StreamEvent::ProgressDelta {
+                        text: if last.is_some_and(|last| last != index) {
+                            format!("\n\n{text}")
+                        } else {
+                            text
+                        },
+                    }
+                } else {
+                    self.text.push_str(&text);
+                    StreamEvent::TextDelta { text }
+                });
+            }
+            // Its reasoning, as OpenAI summarizes it or as a server of open
+            // models gives it: shown, and kept nowhere.
+            "response.reasoning_summary_part.added" if self.summarized => {
+                out.events.push(StreamEvent::ReasoningSummaryDelta {
+                    text: "\n\n".to_owned(),
+                });
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                self.summarized = true;
+                out.events.push(StreamEvent::ReasoningSummaryDelta {
                     text: data["delta"].as_str().unwrap_or_default().to_owned(),
                 });
             }
@@ -1227,7 +1760,7 @@ impl crate::sse::Assembler for ResponsesStream {
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let mut response = data["response"].take();
                 with_delivered(&mut response, std::mem::take(&mut self.delivered));
-                let usage = usage_of(&response["usage"], self.plan);
+                let usage = usage_of(&response, self.paid);
                 self.usage = usage;
                 out.events.push(StreamEvent::UsageUpdate(usage));
                 out.done = Some(
@@ -1332,41 +1865,21 @@ fn error_said(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
                     .unwrap_or_default()
             ),
         )
+        .with_provider_param(&error["param"])
         .with_provider_code(code);
     }
-    // Out of memory and an output cap are read in the words, before the status
-    // says anything.
-    let by_words = crate::error::class_by_words(response.status, &message);
-    if let Some((_, said)) = by_words {
-        message = format!("{said}: {message}");
+    // A code names one cause where a status covers many; then out of memory and
+    // an output cap are read in the words, before the status says anything.
+    let known = crate::codes::known(response.status, crate::codes::openai(error), &message);
+    if let Some((_, said)) = known {
+        message = crate::codes::before(said, &message);
     }
     // A `401` with no error of the provider's was likelier refused on the way
     // than by the provider.
     if response.status == 401 && !error.is_object() && message.is_empty() {
         message = crate::error::REFUSED_WITHOUT_ANSWER.to_owned();
     }
-    let class = match (response.status, code.as_str()) {
-        _ if by_words.is_some() => by_words.map_or(ErrorClass::Unknown, |(class, _)| class),
-        // The window is said by the error's code, not its words.
-        (400, "context_length_exceeded") => ErrorClass::ContextOverflow,
-        (400, _) => ErrorClass::InvalidRequest,
-        (401, _) => ErrorClass::Authentication,
-        // An account that cannot pay is refused as one without permission, as
-        // the Messages API's is: no retry or change to the request fixes it,
-        // and another deployment may not share it.
-        (402 | 403, _) => ErrorClass::Authorization,
-        // An account out of credit is not a rate to wait out: its deployment
-        // is no good until a person acts, as with a rejected credential.
-        (429, "insufficient_quota") => ErrorClass::Authorization,
-        (429, _) => ErrorClass::RateLimit,
-        // A model or an endpoint that does not exist is the deployment's.
-        (404, _) => ErrorClass::NotFound,
-        (413 | 422, _) => ErrorClass::InvalidRequest,
-        (502 | 503, _) => ErrorClass::Overloaded,
-        (504, _) => ErrorClass::Timeout,
-        (500..=599, _) => ErrorClass::ProviderInternal,
-        _ => ErrorClass::Unknown,
-    };
+    let class = known.map_or_else(|| status_class(response.status), |(class, _)| class);
     let mut normalized = ProviderError::new(
         class,
         format!(
@@ -1382,6 +1895,7 @@ fn error_said(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
                 .unwrap_or_default()
         ),
     );
+    normalized = normalized.with_provider_param(&error["param"]);
     let provider_code = if code.is_empty() { kind } else { &code };
     if !provider_code.is_empty() {
         normalized = normalized.with_provider_code(provider_code);
@@ -1391,19 +1905,26 @@ fn error_said(response: &HttpResponse, request_id: Option<String>) -> ProviderEr
     {
         normalized = normalized.with_reported_input_tokens(counted);
     }
-    let hint = response
-        .header("retry-after-ms")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| {
-            response
-                .header("retry-after")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map(|seconds| seconds.saturating_mul(1_000))
-        });
-    if let Some(ms) = hint {
-        normalized = normalized.with_retry_after_ms(ms);
+    crate::codes::Hints::of(response)
+        .on(normalized.with_resumes_at(crate::codes::access_resumes(&message)))
+}
+
+/// The class of a failure with HTTP `status` that neither a code nor the
+/// words said more of.
+const fn status_class(status: u16) -> ErrorClass {
+    match status {
+        400 | 413 | 422 => ErrorClass::InvalidRequest,
+        401 => ErrorClass::Authentication,
+        402 => ErrorClass::Billing,
+        403 => ErrorClass::Authorization,
+        // A model or an endpoint that does not exist is the deployment's.
+        404 => ErrorClass::NotFound,
+        408 | 504 => ErrorClass::Timeout,
+        429 => ErrorClass::RateLimit,
+        502 | 503 => ErrorClass::Overloaded,
+        500..=599 => ErrorClass::ProviderInternal,
+        _ => ErrorClass::Unknown,
     }
-    normalized
 }
 
 #[async_trait]
@@ -1421,7 +1942,7 @@ impl ProviderAdapter for OpenaiAdapter {
     }
 
     fn estimate_input_tokens(&self, request: &InferenceRequest) -> Result<u64, ProviderError> {
-        let rendering = self.render_with(request, Images::Measured, self.carries(request))?;
+        let rendering = self.render_with(request, Images::Measured, &self.sending(request))?;
         // Carried reasoning by what it holds, never by its encrypted text.
         Ok(measured(
             request,
@@ -1435,12 +1956,57 @@ impl ProviderAdapter for OpenaiAdapter {
     /// **Provisional**, as the first adapter's: the provider's tokenizer is
     /// not available offline, and one token per three bytes overestimates
     /// ordinary prose and code, which is the safe direction.
+    async fn count_input_tokens(&self, request: &InferenceRequest) -> Option<u64> {
+        const KEYS: [&str; 6] = [
+            "model",
+            "input",
+            "instructions",
+            "tools",
+            "reasoning",
+            "text",
+        ];
+        if !self.counts.load(Ordering::Relaxed) {
+            return None;
+        }
+        let prepared = crate::scale::prepare_off_executor(request, self.image_target())
+            .await
+            .ok()?;
+        let rendering = self
+            .render_with(request, Images::Sent(&prepared), &self.sending(request))
+            .ok()?;
+        let headers = self.headers().await.ok()?;
+        let endpoint = format!("{}/input_tokens", self.deployment.endpoint);
+        crate::wire::count(
+            self.transport.as_ref(),
+            &endpoint,
+            headers,
+            rendering.body,
+            &KEYS,
+            request,
+            &self.counts,
+        )
+        .await
+    }
+
+    /// By the provider's formula: six tokens for every five squares of 32
+    /// pixels an image covers as it is sent, its models reading one whole. One
+    /// whose size is not known costs what a picture of a megapixel does.
+    fn estimate_attachment_tokens(&self, attachment: &oath_core::context::Attachment) -> u64 {
+        let pixels = attachment.pixels.unwrap_or(oath_core::image::Pixels {
+            width: 1_000,
+            height: 1_000,
+        });
+        (self.image_target().sent(pixels).patches(IMAGE_SQUARES.side) * 6).div_ceil(5)
+    }
+
     fn estimate_text_tokens(&self, text: &str) -> u64 {
         (text.len() as u64).div_ceil(3)
     }
 
     fn natively_represents(&self, schema: &Value) -> bool {
-        self.deployment.constraints.supports_structured_output && constrainable(schema)
+        self.deployment.constraints.supports_structured_output
+            && !self.refused.holds(schema)
+            && fitting::fitted(schema, &fitting::OPENAI).is_some()
     }
 
     async fn invoke(&self, request: InferenceRequest) -> Result<InferenceResult, ProviderError> {
@@ -1464,7 +2030,7 @@ impl ProviderAdapter for OpenaiAdapter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(invocation_id, stop);
         let outcome = tokio::select! {
-            result = self.send(&request) => result,
+            result = self.answered(&request, false) => result.map(Answered::whole),
             _ = stopped => Err(ProviderError::new(ErrorClass::Cancelled, "cancelled by the runtime")),
         };
         self.inflight
@@ -1475,23 +2041,8 @@ impl ProviderAdapter for OpenaiAdapter {
     }
 
     async fn stream(&self, request: InferenceRequest) -> Result<InferenceStream, ProviderError> {
-        let prepared = crate::scale::prepare_off_executor(&request, self.image_target()).await?;
-        let rendering =
-            self.render_with(&request, Images::Sent(&prepared), self.carries(&request))?;
-        if !rendering.uses_state() {
-            return self.open(request, rendering).await;
-        }
         // Refused before it streams anything, so sent again whole.
-        let again = request.clone();
-        match self.open(request, rendering).await {
-            Err(error) if refused_as_asked(&error) => {
-                let bare = self.render_with(&again, Images::Sent(&prepared), false)?;
-                let answered = self.open(again, bare).await;
-                self.refused_state(&answered);
-                answered
-            }
-            answered => answered,
-        }
+        self.answered(&request, true).await.map(Answered::streamed)
     }
 
     async fn cancel(&self, invocation_id: InvocationId) -> Result<(), ProviderError> {
@@ -1520,7 +2071,6 @@ impl OpenaiAdapter {
         } = rendering;
         body["stream"] = Value::Bool(true);
         let mut secret = self.credential().await?;
-        let plan = self.on_a_plan();
         let mut body = serde_json::to_vec(&body).map_err(|e| {
             ProviderError::new(ErrorClass::InvalidRequest, e.to_string()).not_sent()
         })?;
@@ -1569,7 +2119,14 @@ impl OpenaiAdapter {
             let schema_requested = request.output_schema.is_some();
             return reached_through(
                 &whole,
-                normalize(&request, &whole, &names, schema_requested, plan, &kept),
+                normalize(
+                    &request,
+                    &whole,
+                    &names,
+                    schema_requested,
+                    self.paid(),
+                    &kept,
+                ),
             )
             .map(crate::sse::answered);
         }
@@ -1581,6 +2138,7 @@ impl OpenaiAdapter {
             .insert(invocation_id, stop);
         let inflight = Arc::clone(&self.inflight);
         let schema_requested = request.output_schema.is_some();
+        let reasoning = request.reasoning;
         Ok(crate::sse::drive(
             response,
             ResponsesStream {
@@ -1590,12 +2148,17 @@ impl OpenaiAdapter {
                 request_id,
                 calls: HashMap::new(),
                 usage: Usage::default(),
-                plan,
+                paid: self.paid(),
                 kept,
                 delivered: BTreeMap::new(),
+                commentary: HashSet::new(),
+                progressed: None,
+                text: String::new(),
+                summarized: false,
             },
-            self.deployment.timeout,
-            self.bounds,
+            // It gives no sign of its reasoning, which its model may do for
+            // longer than any quiet one should last.
+            self.bounds.silent_at(reasoning),
             stopped,
             Box::new(move || {
                 inflight
@@ -1612,67 +2175,137 @@ impl OpenaiAdapter {
 mod tests {
     use super::*;
 
-    // Strict mode's rules, which are not the first provider's.
+    // What a refusal costs is as narrow as it says: the item OpenAI names is
+    // its own answer's, or every answer's where it names none; a server that
+    // does not know the state is asked for none again; and at OpenAI a refusal
+    // that says nothing of reasoning is the call's.
     #[test]
-    fn a_closed_schema_requiring_every_property_is_constrainable() {
-        assert!(constrainable(&json!({
-            "type": "object",
-            "properties": {
-                "count": { "type": "integer" },
-                "tags": { "type": "array", "items": { "type": "string" } },
-                "kind": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+    fn a_refusal_costs_no_more_than_it_says() {
+        let sending = Sending {
+            takes: Takes::ALL,
+            carry: true,
+            leaving: Vec::new(),
+        };
+        let placed = [(1, 0), (4, 2), (5, 2)];
+        let said = |code: &str, param: &str, message: &str| {
+            ProviderError::new(ErrorClass::InvalidRequest, message)
+                .with_provider_code(code)
+                .with_provider_param(&json!(param))
+        };
+        let leaving = |answers: &[u32]| {
+            Some((
+                Sending {
+                    takes: Takes::ALL,
+                    carry: true,
+                    leaving: answers.to_vec(),
+                },
+                false,
+            ))
+        };
+        let none = Some((
+            Sending {
+                takes: Takes::ALL,
+                carry: false,
+                leaving: Vec::new(),
             },
-            "required": ["count", "tags", "kind"],
-            "additionalProperties": false
-        })));
-    }
-
-    #[test]
-    fn what_strict_mode_cannot_hold_routes_the_schema_as_not_native() {
-        for schema in [
-            // A property not required, which the first provider accepts.
-            json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": [], "additionalProperties": false }),
-            json!({ "type": "object", "properties": {}, "additionalProperties": true }),
-            json!({ "type": "object", "properties": {} }),
-            json!({ "type": "object", "properties": { "s": { "type": "string", "maxLength": 3 } }, "required": ["s"], "additionalProperties": false }),
-            json!({ "type": "object", "properties": { "s": { "type": "string", "format": "email" } }, "required": ["s"], "additionalProperties": false }),
-            json!({ "type": "object", "properties": { "x": { "$ref": "#/$defs/x" } }, "required": ["x"], "additionalProperties": false, "$defs": { "x": { "type": "string" } } }),
-            // A root that is not an object.
-            json!({ "type": "array", "items": { "type": "string" } }),
-            json!({ "anyOf": [{ "type": "object", "properties": {}, "additionalProperties": false }] }),
-            // A nested object left open.
-            json!({ "type": "object", "properties": { "o": { "type": "object", "properties": {} } }, "required": ["o"], "additionalProperties": false }),
-        ] {
-            assert!(!constrainable(&schema), "{schema}");
+            true,
+        ));
+        for own in [true, false] {
+            let without = |error| without(&sending, true, &placed, Sent::default(), &error, own);
+            let unread = "invalid_encrypted_content";
+            assert_eq!(
+                without(said(unread, "input[4].encrypted_content", "unverified")),
+                leaving(&[2])
+            );
+            assert_eq!(
+                without(said(unread, "input", "unverified")),
+                leaving(&[0, 2])
+            );
+            assert_eq!(
+                without(said("unknown_parameter", "include", "Unknown parameter")),
+                none
+            );
+            assert_eq!(
+                without(said("", "input", "Invalid value for input")),
+                if own { None } else { none.clone() }
+            );
+            assert_eq!(
+                without(ProviderError::new(
+                    ErrorClass::ProviderInternal,
+                    "reasoning failed"
+                )),
+                None,
+                "an outage refuses nothing"
+            );
         }
-    }
-
-    #[test]
-    fn property_names_and_data_are_not_mistaken_for_keywords() {
-        for schema in [
-            json!({ "type": "object", "properties": { "minimum": { "type": "integer" } }, "required": ["minimum"], "additionalProperties": false }),
-            json!({ "type": "object", "properties": { "k": { "type": "string", "enum": ["$ref", "pattern"] } }, "required": ["k"], "additionalProperties": false }),
-        ] {
-            assert!(constrainable(&schema), "{schema}");
-        }
+        assert_eq!(
+            without(
+                &sending,
+                true,
+                &placed,
+                Sent::default(),
+                &said(
+                    "",
+                    "input",
+                    "Item 'rs_1' of type 'reasoning' lacks what followed it"
+                ),
+                true
+            ),
+            leaving(&[0, 2])
+        );
+        assert_eq!(
+            without(
+                &sending,
+                true,
+                &placed,
+                Sent::default(),
+                &said("unsupported_value", "reasoning.effort", "no such reasoning"),
+                true
+            ),
+            None,
+            "a level the model lacks is not the state's"
+        );
     }
 
     #[test]
     fn usage_keeps_cached_input_apart_and_reasoning_within_output() {
         let usage = usage_of(
-            &json!({
+            &json!({ "usage": {
                 "input_tokens": 1_000,
-                "input_tokens_details": { "cached_tokens": 600 },
+                "input_tokens_details": { "cached_tokens": 600, "cache_write_tokens": 100 },
                 "output_tokens": 300,
                 "output_tokens_details": { "reasoning_tokens": 200 }
-            }),
-            false,
+            }}),
+            Paid::Key { regional: false },
         );
-        assert_eq!(usage.input_tokens, 400);
+        assert_eq!(usage.input_tokens, 300);
         assert_eq!(usage.cached_input_tokens, Some(600));
+        assert_eq!(usage.cache_write_tokens, Some(100));
+        assert_eq!(usage.sent_input_tokens(), 1_000);
         assert_eq!(usage.output_tokens, 300);
-        assert_eq!(usage.reasoning_tokens, None);
+        assert_eq!(usage.reasoning_tokens, None, "billed as the output it is");
+        assert_eq!(usage.thinking_tokens, Some(200));
+        assert_eq!(usage.price_percent, None);
         assert!(usage.provider_reported);
+    }
+
+    // A call is priced as it was served, whatever was asked for; a plan's costs
+    // nothing however it was.
+    #[test]
+    fn a_call_is_priced_by_the_tier_that_served_it() {
+        for (tier, regional, percent) in [
+            ("default", false, None),
+            ("flex", false, Some(50)),
+            ("priority", false, Some(200)),
+            ("ultrafast", false, Some(600)),
+            ("default", true, Some(110)),
+            ("priority", true, Some(220)),
+        ] {
+            let served = json!({ "service_tier": tier, "usage": { "input_tokens": 1 } });
+            let usage = usage_of(&served, Paid::Key { regional });
+            assert_eq!(usage.price_percent, percent, "{tier} {regional}");
+            assert_eq!(usage_of(&served, Paid::Plan).price_percent, None);
+        }
     }
 
     #[test]

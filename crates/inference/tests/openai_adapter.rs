@@ -17,6 +17,7 @@ use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, Sem
 use oath_core::ids::{ContextManifestId, CredentialBindingId, InvocationId};
 use oath_core::inference::{
     FinishReason, Modality, ModelConstraints, PolicyTag, ProviderKind, ReasoningIntensity,
+    ServingNote,
 };
 use oath_inference::contract::{
     InferenceOutputItem, InferenceRequest, ProviderAdapter, ReasoningUnkept, ToolDescriptor,
@@ -237,7 +238,12 @@ async fn the_request_carries_the_key_in_its_header_and_instructions_only_for_pol
     );
     assert_eq!(sent.body["store"], false);
 
-    let instructions = sent.body["instructions"].as_str().unwrap();
+    // The policy leads the input as the developer's message, where the API keeps
+    // it, and nothing goes as `instructions`, which newer models read last.
+    assert!(sent.body.get("instructions").is_none());
+    let input = sent.body["input"].as_array().unwrap();
+    assert_eq!(input[0]["role"], "developer");
+    let instructions = input[0]["content"][0]["text"].as_str().unwrap();
     assert!(instructions.contains("POLICY") && instructions.contains("CONTRACT"));
     for not_instructions in ["PROJECT", "MEMORY", "OBSERVATION", "USER"] {
         assert!(
@@ -245,11 +251,10 @@ async fn the_request_carries_the_key_in_its_header_and_instructions_only_for_pol
             "{not_instructions} reached the instructions"
         );
     }
-    let input = sent.body["input"].as_array().unwrap();
-    assert_eq!(input.len(), 1);
-    assert_eq!(input[0]["role"], "user");
-    let user = input[0]["content"][0]["text"].as_str().unwrap();
-    assert_eq!(input[0]["content"][0]["type"], "input_text");
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[1]["role"], "user");
+    let user = input[1]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(input[1]["content"][0]["type"], "input_text");
     assert!(user.contains("<memory_evidence>\nMEMORY: the build uses make\n</memory_evidence>"));
     let order: Vec<usize> = ["PROJECT", "MEMORY", "OBSERVATION", "USER"]
         .iter()
@@ -264,7 +269,10 @@ async fn the_request_carries_the_key_in_its_header_and_instructions_only_for_pol
     assert_eq!(sent.body["max_output_tokens"], 8_192);
     assert_eq!(sent.body["tools"][0]["type"], "function");
     assert_eq!(sent.body["tools"][0]["name"], "inspect_file");
-    assert_eq!(sent.body["tools"][0]["strict"], false);
+    assert!(
+        sent.body["tools"][0].get("strict").is_none(),
+        "left for OpenAI to try"
+    );
     assert_eq!(
         sent.body["tools"][0]["parameters"],
         json!({ "type": "object", "properties": { "path": { "type": "string" } } })
@@ -285,7 +293,7 @@ async fn a_turns_calls_go_as_function_calls_and_their_outputs_after_the_user_inp
         .await
         .unwrap();
     let sent = &server.requests()[0].body;
-    let input = sent["input"].as_array().unwrap();
+    let input = &sent["input"].as_array().unwrap()[1..];
     let user = input[0]["content"][0]["text"].as_str().unwrap();
     assert_eq!(input[0]["role"], "user");
     assert!(
@@ -293,7 +301,7 @@ async fn a_turns_calls_go_as_function_calls_and_their_outputs_after_the_user_inp
         "an earlier turn's result stays"
     );
     assert!(!user.contains("RESULT"), "{user}");
-    assert!(!sent["instructions"].as_str().unwrap().contains("RESULT"));
+    assert!(!sent["input"][0].to_string().contains("RESULT"));
     let shape: Vec<(String, String)> = input[1..]
         .iter()
         .map(|item| {
@@ -444,15 +452,10 @@ async fn a_schema_strict_mode_cannot_hold_is_never_sent_and_reads_no_credential(
         resolver.clone(),
         Arc::new(HyperTransport::new().unwrap()),
     );
-    let optional = json!({
-        "type": "object",
-        "properties": { "n": { "type": "integer" }, "note": { "type": "string" } },
-        "required": ["n"],
-        "additionalProperties": false
-    });
-    assert!(!adapter.natively_represents(&optional));
+    let list = json!({ "type": "array", "items": { "type": "string" } });
+    assert!(!adapter.natively_represents(&list));
     let error = adapter
-        .invoke(request().with_output_schema(optional))
+        .invoke(request().with_output_schema(list))
         .await
         .unwrap_err();
     assert_eq!(error.class, ErrorClass::UnsupportedParameter);
@@ -605,7 +608,8 @@ async fn a_refusal_is_a_refusal_item_and_not_an_error() {
     assert_eq!(
         result.items,
         vec![InferenceOutputItem::Refusal {
-            message: "I can't help with that.".into()
+            message: "I can't help with that.".into(),
+            category: None,
         }]
     );
 }
@@ -684,7 +688,51 @@ async fn provider_errors_are_normalized_to_their_classes() {
                 Some("insufficient_quota"),
                 "no credit",
             ),
-            ErrorClass::Authorization,
+            ErrorClass::Billing,
+        ),
+        (
+            Reply::error(
+                429,
+                "insufficient_quota",
+                Some("project_spend_limit_exceeded"),
+                "the project's limit",
+            ),
+            ErrorClass::Billing,
+        ),
+        (
+            Reply::error(402, "invalid_request_error", None, "pay"),
+            ErrorClass::Billing,
+        ),
+        (
+            Reply::error(408, "invalid_request_error", None, "slow"),
+            ErrorClass::Timeout,
+        ),
+        (
+            Reply::error(
+                429,
+                "rate_limit_error",
+                Some("slow_down"),
+                "you grew too fast",
+            ),
+            ErrorClass::RateLimit,
+        ),
+        (
+            Reply::error(
+                400,
+                "invalid_request_error",
+                Some("unsupported_parameter"),
+                "Unsupported parameter: 'reasoning.effort'",
+            ),
+            ErrorClass::UnsupportedParameter,
+        ),
+        (
+            Reply::error(
+                403,
+                "invalid_request_error",
+                Some("misalignment_policy_violation"),
+                "stopped",
+            ),
+            ErrorClass::ContentPolicy,
         ),
         (
             Reply::error(500, "server_error", None, "oops"),
@@ -713,6 +761,77 @@ async fn provider_errors_are_normalized_to_their_classes() {
     }
 }
 
+// A failure that comes once the answer has begun is classed by the code it
+// carries, as one that came before it is: not every one but a rate is unknown.
+#[tokio::test]
+async fn a_failure_part_way_is_classed_by_its_code_as_one_before_is() {
+    use futures_util::StreamExt as _;
+    for (code, class) in [
+        ("server_is_overloaded", ErrorClass::Overloaded),
+        ("slow_down", ErrorClass::RateLimit),
+        ("credit_balance_exhausted", ErrorClass::Billing),
+        ("context_length_exceeded", ErrorClass::ContextOverflow),
+        ("cyber_policy", ErrorClass::ContentPolicy),
+        ("something_new", ErrorClass::Unknown),
+    ] {
+        for event in [
+            json!({ "type": "error", "code": code, "message": "m", "param": null }),
+            json!({ "type": "response.failed", "response": {
+                "status": "failed", "error": { "code": code, "message": "m" }, "output": [] } }),
+        ] {
+            let server = Server::start(support::Reply::events(&[
+                json!({ "type": "response.output_text.delta", "output_index": 0, "delta": "Fir" }),
+                event,
+            ]))
+            .await;
+            let mut stream = adapter_at(&server.url, Some(KEY))
+                .stream(request())
+                .await
+                .unwrap();
+            let mut failed = None;
+            while let Some(event) = stream.next().await {
+                failed = event.err();
+            }
+            let error = failed.expect("it failed");
+            assert_eq!(error.class, class, "{code}");
+            assert_eq!(error.provider_code.as_deref(), Some(code));
+        }
+    }
+}
+
+// OpenAI says of a request its policy blocked: do not send it again. One is
+// sent once, though it answers `400` to a call carrying reasoning, which is
+// otherwise sent again without it.
+#[tokio::test]
+async fn a_policy_block_is_never_sent_again() {
+    for (status, code, message) in [
+        (400, "cyber_policy", "blocked"),
+        (
+            400,
+            "invalid_prompt",
+            "Invalid prompt: flagged as potentially violating our usage policy",
+        ),
+        (403, "misalignment_policy_violation", "blocked"),
+    ] {
+        let server = Server::start(Reply::error(
+            status,
+            "invalid_request_error",
+            Some(code),
+            message,
+        ))
+        .await;
+        let mut asked = request();
+        asked.reasoning = ReasoningIntensity::Medium;
+        let error = adapter_at(&server.url, Some(KEY))
+            .invoke(asked.keeping_reasoning(true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.class, ErrorClass::ContentPolicy, "{code}");
+        assert!(error.message.contains("sent again"), "{error}");
+        assert_eq!(server.requests().len(), 1, "{code}");
+    }
+}
+
 #[tokio::test]
 async fn an_overflow_reports_the_providers_count_where_it_gives_one() {
     // What the provider counted corrects the host's estimate.
@@ -729,7 +848,7 @@ async fn an_overflow_reports_the_providers_count_where_it_gives_one() {
         .await
         .unwrap_err();
     assert_eq!(error.class, ErrorClass::ContextOverflow);
-    assert_eq!(error.reported_input_tokens, Some(130_512));
+    assert_eq!(error.reported_input_tokens(), Some(130_512));
 }
 
 #[tokio::test]
@@ -896,8 +1015,8 @@ fn called(call_id: &str, path: &str) -> Value {
     })
 }
 
-/// An answer that reasoned before each of its two calls, and before a
-/// message between them, which led to no call.
+/// An answer that reasoned before each of its two calls, and before what it
+/// wrote between them.
 fn reasoned_twice() -> Value {
     answer(json!([
         encrypted("rs_a", "ENC-A"),
@@ -937,8 +1056,9 @@ async fn an_answers_reasoning_is_kept_only_where_asked_and_only_what_led_to_a_ca
         .await
         .unwrap();
     let state = kept.reasoning_state.expect("kept");
-    // The item before the message led to no call and is not kept.
-    assert_eq!(state.len(), 2);
+    // What it wrote between its calls goes back with them, and parts no
+    // reasoning from the call it led to.
+    assert_eq!(state.len(), 3);
     assert_eq!(state.tokens(), 23, "the provider's count of the reasoning");
     assert_eq!(kept.reasoning_carried, None, "nothing was carried");
     assert_eq!(kept.reasoning_unkept, None, "it kept some");
@@ -981,13 +1101,17 @@ async fn kept_reasoning_goes_back_verbatim_right_before_the_call_it_led_to() {
         .as_array()
         .unwrap()
         .clone();
-    let shape: Vec<String> = input[1..]
+    let shape: Vec<String> = input[2..]
         .iter()
         .map(|item| {
             format!(
                 "{} {}",
                 item["type"].as_str().unwrap(),
-                item["call_id"].as_str().or(item["id"].as_str()).unwrap()
+                item["call_id"]
+                    .as_str()
+                    .or(item["id"].as_str())
+                    .or(item["content"][0]["text"].as_str())
+                    .unwrap()
             )
         })
         .collect();
@@ -996,6 +1120,8 @@ async fn kept_reasoning_goes_back_verbatim_right_before_the_call_it_led_to() {
         [
             "reasoning rs_a",
             "function_call operation_a",
+            "reasoning rs_b",
+            "message checking the next one",
             "reasoning rs_c",
             "function_call operation_b",
             "function_call_output operation_a",
@@ -1005,15 +1131,15 @@ async fn kept_reasoning_goes_back_verbatim_right_before_the_call_it_led_to() {
         ]
     );
     assert_eq!(
-        input[1],
+        input[2],
         encrypted("rs_a", "ENC-A"),
         "as the provider gave it"
     );
-    assert_eq!(input[3], encrypted("rs_c", "ENC-C"));
+    assert_eq!(input[6], encrypted("rs_c", "ENC-C"));
     assert_eq!(
         result.reasoning_carried,
         Some(oath_inference::contract::ReasoningCarried {
-            sent: 2,
+            sent: 3,
             withheld: Vec::new(),
             let_go: Vec::new(),
         })
@@ -1088,7 +1214,7 @@ async fn an_answers_calls_go_back_in_the_models_order_with_each_reasoning_before
         .as_array()
         .unwrap()
         .clone();
-    let shape: Vec<String> = input[1..]
+    let shape: Vec<String> = input[2..]
         .iter()
         .map(|item| {
             format!(
@@ -1153,12 +1279,184 @@ async fn reasoning_the_provider_set_aside_is_reported_with_its_reason() {
     assert_eq!(
         result.reasoning_carried,
         Some(oath_inference::contract::ReasoningCarried {
-            sent: 2,
+            sent: 3,
             withheld: vec!["prefix_mismatch".to_owned()],
             // The answer whose item it set aside, which it would again.
             let_go: vec![0],
         })
     );
+}
+
+// Where what is kept ends is marked at the end of the policy and of the stable
+// fragments, a block of their own; a model that takes no mark, or no name for
+// requests that begin alike, is sent the call again without that alone and
+// never again with it, its reasoning state still asked for.
+#[tokio::test]
+async fn what_a_server_keeps_is_marked_until_it_refuses_the_mark() {
+    let stable = || {
+        let mut request = request().keeping_reasoning(true);
+        for message in &mut request.context.messages {
+            if message.role == SemanticRole::ProjectInstruction {
+                *message = message.clone().stable();
+            }
+        }
+        request
+    };
+    let marked = json!({ "mode": "explicit" });
+    let server = Server::start(Reply::ok(answer(json!([said("done")])))).await;
+    adapter_at(&server.url, Some(KEY))
+        .invoke(stable())
+        .await
+        .unwrap();
+    let sent = &server.requests()[0].body;
+    let (policy, user) = (&sent["input"][0]["content"], &sent["input"][1]["content"]);
+    assert_eq!(policy[0]["prompt_cache_breakpoint"], marked);
+    assert_eq!(user.as_array().unwrap().len(), 2);
+    assert_eq!(user[0]["prompt_cache_breakpoint"], marked);
+    assert!(user[0]["text"].as_str().unwrap().contains("PROJECT"));
+    assert!(user[1].get("prompt_cache_breakpoint").is_none());
+    let key = sent["prompt_cache_key"].as_str().unwrap();
+    assert!(key.starts_with("oath-") && key.len() <= 64, "{key}");
+
+    for refused in ["prompt_cache_breakpoint", "prompt_cache_key"] {
+        let server = support::Server::answering(
+            move |body| {
+                if body.to_string().contains(refused) {
+                    Reply::error(
+                        400,
+                        "invalid_request_error",
+                        Some("unknown_parameter"),
+                        &format!("Unknown parameter: '{refused}'."),
+                    )
+                } else {
+                    Reply::ok(answer(json!([said("done")])))
+                }
+            },
+            "/v1/responses",
+        )
+        .await;
+        let adapter = adapter_at(&server.url, Some(KEY));
+        for _ in 0..2 {
+            let result = adapter.invoke(stable()).await.unwrap();
+            assert_eq!(result.learned, None, "{refused}: it does without nothing");
+        }
+        let sent = server.requests();
+        assert_eq!(sent.len(), 3, "{refused}: refused once");
+        for sent in &sent[1..] {
+            let sent = &sent.body;
+            assert!(!sent.to_string().contains(refused));
+            assert!(sent.get("include").is_some(), "{refused}");
+            assert_eq!(sent["input"][0]["role"], "developer", "{refused}");
+        }
+    }
+}
+
+// A server that wants its policy as `instructions` is given it so.
+#[tokio::test]
+async fn a_server_that_knows_no_developer_is_given_instructions() {
+    let server = support::Server::answering(
+        |body| {
+            if body.get("instructions").is_none() {
+                Reply::error(
+                    400,
+                    "invalid_request_error",
+                    None,
+                    "Instructions are required",
+                )
+            } else {
+                Reply::ok(answer(json!([said("done")])))
+            }
+        },
+        "/v1/responses",
+    )
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    for _ in 0..2 {
+        adapter.invoke(request()).await.unwrap();
+    }
+    let sent = server.requests();
+    assert_eq!(sent.len(), 3);
+    let instructions = sent[2].body["instructions"].as_str().unwrap();
+    assert!(instructions.contains("POLICY"));
+    assert_eq!(sent[2].body["input"][0]["role"], "user");
+}
+
+// A picture goes inside the result that shows it, after its text; to a server
+// that takes a result's text alone it goes in a message after the answer's
+// results, naming its call, and from then on always.
+#[tokio::test]
+async fn a_picture_goes_inside_its_result_until_a_server_refuses_it_there() {
+    use oath_inference::probe::CHECK_IMAGE;
+    let shown = || {
+        let artifact_id = oath_core::ids::ArtifactId::generate();
+        let mut asked =
+            with_calls(request()).with_attachment(oath_inference::contract::AttachmentContent {
+                artifact_id,
+                media_type: "image/png".to_owned(),
+                bytes: CHECK_IMAGE.into(),
+            });
+        let result = asked.context.messages.last_mut().unwrap();
+        result.attachments.push(oath_core::context::Attachment {
+            artifact_id,
+            modality: Modality::Image,
+            mime_type: "image/png".to_owned(),
+            sensitivity: oath_core::sensitivity::Sensitivity::Normal,
+            pixels: None,
+        });
+        asked
+    };
+    let seeing = |url: &str| {
+        let mut declared = deployment(url);
+        declared.constraints.supported_modalities = vec![Modality::Text, Modality::Image];
+        OpenaiAdapter::new(
+            declared,
+            Arc::new(Env(Some(KEY))),
+            Arc::new(HyperTransport::new().unwrap()),
+        )
+    };
+    let refused = |body: &Value| {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["output"].is_array())
+    };
+    let server = support::Server::answering(
+        move |body| {
+            if refused(body) {
+                Reply::error(400, "invalid_request_error", None, "expected a string")
+            } else {
+                Reply::ok(answer(json!([said("done")])))
+            }
+        },
+        "/v1/responses",
+    )
+    .await;
+    let adapter = seeing(&server.url);
+    for _ in 0..2 {
+        assert_eq!(adapter.invoke(shown()).await.unwrap().text(), "done");
+    }
+    let sent = server.requests();
+    assert_eq!(sent.len(), 3, "refused once");
+    let inside = sent[0].body["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(inside["type"], "function_call_output");
+    assert_eq!(inside["output"][0]["type"], "input_text");
+    assert!(
+        inside["output"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("RESULT")
+    );
+    assert_eq!(inside["output"][1]["type"], "input_image");
+    let after = sent[2].body["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(after["role"], "user");
+    assert!(
+        after["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("operation_c")
+    );
+    assert_eq!(after["content"][1]["type"], "input_image");
 }
 
 /// A server that refuses any request carrying or asking for reasoning
@@ -1193,25 +1491,78 @@ async fn a_call_refused_for_its_reasoning_state_is_sent_again_without_it_and_non
     let adapter = adapter_at(&server.url, Some(KEY));
     let result = adapter.invoke(carrying(state.clone())).await.unwrap();
     assert_eq!(result.text(), "done");
-    assert_eq!(result.reasoning_carried, None, "sent without it");
+    let lost = result.reasoning_carried.unwrap();
+    assert_eq!(lost.withheld.len(), lost.sent, "every item, sent without");
+    assert!(lost.withheld[0].contains("Unknown parameter"));
     assert_eq!(result.reasoning_unkept, Some(ReasoningUnkept::Refused));
+    assert_eq!(result.learned, Some(ServingNote::ReasoningNotCarried));
     let sent = server.requests();
     assert_eq!(sent.len(), 2, "once with the state, once without");
     assert!(sent[0].body.get("include").is_some());
     assert!(sent[1].body.get("include").is_none());
     assert!(!sent[1].body.to_string().contains("ENC-"));
     assert_eq!(
-        sent[0].body["input"][2], sent[1].body["input"][1],
+        sent[0].body["input"][3], sent[1].body["input"][2],
         "the same call"
     );
 
     // Its server refused the state: the adapter asks for none again.
     let after = adapter.invoke(carrying(state)).await.unwrap();
     assert_eq!(after.reasoning_unkept, Some(ReasoningUnkept::Refused));
+    assert_eq!(after.learned, None, "told once");
     let sent = server.requests();
     assert_eq!(sent.len(), 3);
     assert!(sent[2].body.get("include").is_none());
     assert!(!sent[2].body.to_string().contains("ENC-"));
+}
+
+// One item of reasoning its server cannot read costs the turn that answer's
+// alone: the call goes again without it, the turn lets it go, and what comes
+// after is asked for and carried as before.
+#[tokio::test]
+async fn one_unreadable_item_is_left_out_and_the_rest_still_asked_for() {
+    let state = state_of(reasoned_twice()).await;
+    let server = support::Server::answering(
+        |body| {
+            let at = body["input"].as_array().and_then(|input| {
+                input
+                    .iter()
+                    .position(|item| item["encrypted_content"] == "ENC-C")
+            });
+            match at {
+                Some(at) => support::Reply::new(
+                    400,
+                    json!({ "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_encrypted_content",
+                        "message": "The encrypted content could not be verified.",
+                        "param": format!("input[{at}].encrypted_content"),
+                    }}),
+                    "x-request-id",
+                    "req_unread",
+                ),
+                None => Reply::ok(answer(json!([said("done")]))),
+            }
+        },
+        "/v1/responses",
+    )
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let result = adapter.invoke(carrying(state.clone())).await.unwrap();
+    let lost = result.reasoning_carried.unwrap();
+    assert_eq!(lost.withheld.len(), lost.sent);
+    assert!(lost.withheld[0].contains("could not be verified"));
+    assert_eq!(lost.let_go, [0]);
+    assert_eq!(result.learned, None, "it is not the deployment's way");
+    let sent = server.requests();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].body.get("include").is_some(), "still asked for");
+    assert!(!sent[1].body.to_string().contains("ENC-"));
+    adapter.invoke(carrying(state)).await.unwrap();
+    assert!(
+        server.requests()[2].body.to_string().contains("ENC-A"),
+        "another call's is still carried"
+    );
 }
 
 // The live check of 2026-11-21: the plan's carried check failed with no
@@ -1246,14 +1597,6 @@ async fn an_answer_that_kept_no_reasoning_says_why() {
         ),
         (
             answer(json!([encrypted("rs_a", "ENC-A"), said("all done")])),
-            ReasoningUnkept::NotBeforeACall,
-        ),
-        (
-            answer(json!([
-                encrypted("rs_a", "ENC-A"),
-                said("calling it"),
-                called("call_1", "a.py")
-            ])),
             ReasoningUnkept::NotBeforeACall,
         ),
     ] {

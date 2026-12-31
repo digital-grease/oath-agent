@@ -54,6 +54,11 @@ every folder's path a short digest, the home `~`, and no credential.
 | `build_cache_size` | nothing: how much the build cache holds | `oath sandbox cache clear` |
 | `toolchain_folder_unbound` | a build that needs a toolchain folder you declared: no sandbox binds it, for the reason given | change it in `[sandbox] toolchains` as the reason says, or declare the folders within it a build needs |
 
+`deployment_serves_less` names a deployment whose server refused part of how
+a turn is sent, so that its turns go on with less, and says what: the
+reasoning a model carries from one call to the next, or its calls as calls.
+`oath model probe <deployment>` checks what the server takes.
+
 The store's findings (a turn left running, an operation whose outcome is
 unknown, an artifact missing or corrupt, a gap in the history, and the
 rest) are each printed with what they mean and what to do, most of them
@@ -71,30 +76,46 @@ editor.
 | Class | Next step |
 | --- | --- |
 | `AUTHENTICATION` | check the credential: `oath model key status` |
-| `AUTHORIZATION` | the account cannot use this model or has no credit |
+| `AUTHORIZATION` | the account may not use this model |
+| `BILLING` | the account is out of credit or at a limit on its spending: put it right with the provider, or add a deployment on another account |
 | `NOT_FOUND` | the provider does not serve the model at that host: `oath model discover <deployment>` |
 | `NETWORK` | is the server running? `oath model probe <deployment>` |
 | `TIMEOUT` | the provider did not answer in time: `oath model probe <deployment>` |
-| `RATE_LIMIT` | wait, or add a deployment to fall back to |
+| `RATE_LIMIT` | the limit outlasted the turn's wait for it: try later, or add a deployment to fall back to |
 | `USAGE_LIMIT` | the plan's usage limit was reached: wait for it to reset, or add a deployment to fall back to |
-| `OVERLOADED` | the provider is busy: try again shortly, or add a deployment to fall back to |
+| `OVERLOADED` | the provider stayed busy for as long as the turn could wait: try again shortly, or add a deployment to fall back to |
 | `CONTEXT_OVERFLOW` | the context passed the model's window: check the deployment's `context_limit`, or add one with a larger window |
 | `UNSUPPORTED_PARAMETER` | the deployment does not take part of the request: check what `models.toml` declares it can do, its `output_limit` among them |
 | `INVALID_REQUEST` | the provider refused the request as malformed: `oath model probe <deployment>` checks what it takes |
 | `INVALID_TOOL_SCHEMA` | the provider refused a tool's schema: `oath model probe <deployment>` |
 | `PROVIDER_INTERNAL` | the provider failed on its side: try again |
 | `CANCELLED` | the call was cancelled, and nothing is left to do |
-| `SAFETY_REFUSAL` | the model declined, and no other model is asked in its place |
+| `SAFETY_REFUSAL` | the model declined: ask it another way, or name a model to answer instead (below) |
 | `CONTENT_POLICY` | the provider's content policy blocked the request |
 | `UNKNOWN` | the provider's answer was not understood: `oath model probe <deployment>` |
 
 A `401` with no answer from the provider itself usually means a proxy
 between here and the endpoint removed the credential, not that you must
-sign in again. A `402` falls back to the next deployment and holds the
-failing one out until the daemon restarts (on a ChatGPT plan, for ten
-minutes and then one try). A missing model falls back and holds the failing
-one out for ten minutes, then tries it once. A server that ran out of memory
-says so: a smaller context or batch may help.
+sign in again. A deployment whose account cannot pay, or whose model the
+provider does not serve, gives way to the next and is held out for ten
+minutes, then tried once: put right, it is used again with nothing restarted.
+A server that ran out of memory says so: a smaller context or batch may help.
+
+**A limit that passes** is waited out. Where another deployment may answer,
+a limited one gives way to it at once. Where none may, the turn waits as long
+as its provider says, within its own time limit; a provider that names no
+wait is asked again after longer and longer pauses, for a quarter of an hour
+at most. `[turn] max_waiting_minutes` sets another bound. The status bar, your editor and
+`oath run` say what is waited for and for how long, and you can cancel. Told
+how much of a limit is left, several agents at work together take turns
+rather than all meet it.
+
+**A model that declines** ends the turn, with its provider's words and what
+kind of refusal it was. The declined message is left out of what the model is
+shown next, so asking another way is not judged by the first. Naming another
+model in `after_refusal`, in the declining model's entry of `models.toml`,
+has that model answer instead, once, for the rest of the task, and you are
+told. Nothing its provider's policy blocked is ever sent to another.
 
 ## A task that waits for you
 

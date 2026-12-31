@@ -200,6 +200,7 @@ pub const TURN_KEYS: &[&str] = &[
     "max_tool_calls",
     "max_iterations_without_progress",
     "max_running_minutes",
+    "max_waiting_minutes",
     "reasoning",
     "unattended",
 ];
@@ -219,6 +220,10 @@ pub const TURN_UNATTENDED_KEYS: &[&str] = &[
 /// **Provisional**: a week, far past any turn, so it refuses only a number
 /// no turn could mean.
 pub const MAX_TURN_RUNNING_MINUTES: u64 = 10_080;
+
+/// The most minutes `[turn] max_waiting_minutes` may be. **Provisional**: a
+/// month, past any limit that passes by itself.
+pub const MAX_TURN_WAITING_MINUTES: u64 = 43_200;
 
 /// The minutes of running time an unattended turn has unless
 /// `[turn.unattended] max_running_minutes` says otherwise: time it runs, not
@@ -262,6 +267,8 @@ pub struct TurnKeys {
     pub reasoning: Option<oath_core::inference::ReasoningIntensity>,
     /// `max_running_minutes`.
     pub max_running_minutes: Option<u64>,
+    /// `max_waiting_minutes`.
+    pub max_waiting_minutes: Option<u64>,
     /// `[turn.unattended]`'s.
     pub unattended: UnattendedTurnKeys,
 }
@@ -333,6 +340,9 @@ pub struct TurnSettings {
     /// The minutes of running time one turn has; `None`, by default, for no
     /// limit.
     pub max_running_minutes: Option<u64>,
+    /// The most minutes a turn waits for a provider's limit where nothing else
+    /// may answer; `None`, by default, for as long as the provider says.
+    pub max_waiting_minutes: Option<u64>,
     /// `[turn.unattended]`: the bounds of a turn no person is known to
     /// watch, within these as well.
     pub unattended: UnattendedTurnSettings,
@@ -350,6 +360,7 @@ impl Default for TurnSettings {
             max_iterations_without_progress_named: false,
             reasoning: DEFAULT_REASONING,
             max_running_minutes: None,
+            max_waiting_minutes: None,
             unattended: UnattendedTurnSettings::default(),
         }
     }
@@ -361,6 +372,13 @@ const fn running_ms(minutes: u64) -> u64 {
 }
 
 impl TurnSettings {
+    /// The most a turn waits for a provider's limit, where it is set.
+    #[must_use]
+    pub fn longest_wait(&self) -> Option<std::time::Duration> {
+        self.max_waiting_minutes
+            .map(|minutes| std::time::Duration::from_secs(minutes.saturating_mul(60)))
+    }
+
     /// The limits a host holds each interactive turn to
     /// ([`crate::budget::TurnLimits`]).
     #[must_use]
@@ -450,6 +468,7 @@ pub const SHELL_KEYS: &[&str] = &[
     "banner",
     "animate",
     "folder_themes",
+    "thinking",
 ];
 
 /// Where memory's vectors come from, as `memory.embedding` names it.
@@ -523,6 +542,8 @@ pub struct ShellKeys {
     pub animate: Option<bool>,
     /// `folder_themes`, each folder as written and its theme.
     pub folder_themes: Option<std::collections::BTreeMap<String, String>>,
+    /// `thinking`.
+    pub thinking: Option<bool>,
 }
 
 /// `[sandbox]`'s keys, each absent where a file gives none.
@@ -716,6 +737,8 @@ pub struct ShellSettings {
     pub animate: bool,
     /// The theme of each folder, as written, `~` for the home.
     pub folder_themes: std::collections::BTreeMap<String, String>,
+    /// Whether what a model says beside its answer is shown as it works.
+    pub thinking: bool,
 }
 
 impl Default for ShellSettings {
@@ -733,6 +756,7 @@ impl Default for ShellSettings {
             banner: true,
             animate: true,
             folder_themes: std::collections::BTreeMap::new(),
+            thinking: true,
         }
     }
 }
@@ -787,6 +811,9 @@ impl DailySettings {
         }
         if let Some(animate) = shell.animate {
             s.animate = animate;
+        }
+        if let Some(thinking) = shell.thinking {
+            s.thinking = thinking;
         }
         // Folder by folder, the person's over the system's.
         if let Some(folders) = &shell.folder_themes {
@@ -869,6 +896,9 @@ impl DailySettings {
         }
         if let Some(minutes) = turn.max_running_minutes {
             self.turn.max_running_minutes = Some(minutes);
+        }
+        if let Some(minutes) = turn.max_waiting_minutes {
+            self.turn.max_waiting_minutes = Some(minutes);
         }
         let (keys, unattended) = (&turn.unattended, &mut self.turn.unattended);
         if let Some(calls) = keys.max_model_calls {
@@ -1114,6 +1144,7 @@ pub fn parse_shell(
             "open_wait" => keys.open_wait = Some(flag(value, here)?),
             "banner" => keys.banner = Some(flag(value, here)?),
             "animate" => keys.animate = Some(flag(value, here)?),
+            "thinking" => keys.thinking = Some(flag(value, here)?),
             "theme" => {
                 let name = text(value, here.clone(), 64)?;
                 if !theme_name(&name) {
@@ -1401,6 +1432,14 @@ pub fn parse_turn(
         )?
         .map(|n| u32::try_from(n).expect("bounded by MAX_TURN_NO_PROGRESS")),
         max_running_minutes: from_one("max_running_minutes", MAX_TURN_RUNNING_MINUTES)?,
+        // From none: a turn that never waits ends at the limit.
+        max_waiting_minutes: section
+            .get("max_waiting_minutes")
+            .map(|value| {
+                let here = at.clone().key("max_waiting_minutes");
+                whole(value, here, MAX_TURN_WAITING_MINUTES)
+            })
+            .transpose()?,
         unattended,
         reasoning: section
             .get("reasoning")
@@ -1527,6 +1566,9 @@ pub fn turn_entries(turn: &TurnKeys) -> Vec<(&'static str, serde_json::Value)> {
     if let Some(minutes) = turn.max_running_minutes {
         out.push(("turn.max_running_minutes", minutes.into()));
     }
+    if let Some(minutes) = turn.max_waiting_minutes {
+        out.push(("turn.max_waiting_minutes", minutes.into()));
+    }
     if let Some(level) = turn.reasoning {
         out.push(("turn.reasoning", level.word().into()));
     }
@@ -1630,6 +1672,7 @@ pub fn entries(
     );
     put("shell.banner", shell.banner.map(Into::into));
     put("shell.animate", shell.animate.map(Into::into));
+    put("shell.thinking", shell.thinking.map(Into::into));
     put(
         "shell.folder_themes",
         shell.folder_themes.as_ref().map(|folders| {
@@ -1672,6 +1715,7 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
         ("shell.color_depth", shell.color_depth.as_str().into()),
         ("shell.banner", shell.banner.into()),
         ("shell.animate", shell.animate.into()),
+        ("shell.thinking", shell.thinking.into()),
         ("sandbox.toolchains", serde_json::Value::Array(Vec::new())),
         ("sandbox.path", serde_json::Value::Array(Vec::new())),
         ("sandbox.cache", false.into()),

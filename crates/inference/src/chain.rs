@@ -15,6 +15,8 @@
 //!   not found            deployment held out by its health
 //! a parameter or a tool  never the same route, which would repeat it; the
 //!   schema rejected      deployment is out of the chain; the next step
+//! an account that        never the same route; the next step
+//!   cannot pay
 //! a stalled stream       the same route again once, then the next step
 //! a context overflow     the caller compacts first; one that
 //!                        reaches the chain gives the route up for a larger
@@ -22,6 +24,10 @@
 //!                        request is wrong anywhere, and an unknown failure
 //!                        is not guessed at
 //! ```
+//!
+//! What the provider itself says of trying again comes before its class: a call
+//! it said not to retry gives the route up, and one it said to retry is retried
+//! where nothing better was known ([`crate::error::ProviderError::retryability`]).
 //!
 //! The steps after a route is given up are: the failed route's model on another
 //! deployment of its provider, then through another provider, then any model
@@ -65,6 +71,10 @@ pub struct RetryTiming {
     /// The longest a provider's hint is waited for. A longer hint sends the
     /// chain to its next step instead.
     pub longest_wait: Duration,
+    /// The longest a turn with no other route waits for a limit to pass,
+    /// altogether, where its person set one, nothing for one that never waits
+    /// so; none for as long as its provider says.
+    pub patience: Option<Duration>,
 }
 
 impl Default for RetryTiming {
@@ -75,6 +85,7 @@ impl Default for RetryTiming {
         Self {
             backoff: [Duration::from_secs(1), Duration::from_secs(4)],
             longest_wait: Duration::from_secs(30),
+            patience: None,
         }
     }
 }
@@ -213,7 +224,13 @@ impl Chain {
         retry_after_ms: Option<u64>,
         timing: RetryTiming,
     ) -> Next {
-        self.after_with(route, class, retry_after_ms, false, timing)
+        self.after_with(
+            route,
+            (class, class.retryability()),
+            retry_after_ms,
+            false,
+            timing,
+        )
     }
 
     /// Record that `route` failed with `error`, and say what follows: as
@@ -227,7 +244,7 @@ impl Chain {
     ) -> Next {
         self.after_with(
             route,
-            error.class,
+            (error.class, error.retryability()),
             error.retry_after_ms,
             error.stalled.is_some(),
             timing,
@@ -237,14 +254,14 @@ impl Chain {
     fn after_with(
         &mut self,
         route: FailedRoute,
-        class: ErrorClass,
+        failure: (ErrorClass, Retryability),
         retry_after_ms: Option<u64>,
         stalled: bool,
         timing: RetryTiming,
     ) -> Next {
         self.attempts = self.attempts.saturating_add(1);
         self.failed = Some(route);
-        let next = match (class, class.retryability()) {
+        let next = match failure {
             (_, Retryability::RetrySameRoute) => {
                 let retries = self.retries.entry(route.deployment_id).or_default();
                 let hint = retry_after_ms.map(Duration::from_millis);
@@ -411,6 +428,7 @@ mod tests {
         for class in [
             ErrorClass::Authentication,
             ErrorClass::Authorization,
+            ErrorClass::Billing,
             ErrorClass::NotFound,
             ErrorClass::UnsupportedParameter,
             ErrorClass::InvalidToolSchema,
@@ -419,6 +437,40 @@ mod tests {
             assert_eq!(
                 Chain::new().after(route(), class, None, timing),
                 Next::Fallback,
+                "{class:?}"
+            );
+        }
+    }
+
+    // What the provider says of trying again: a rate it said not to retry gives
+    // the route up at once, though a wait came with it; an unknown failure it
+    // said to retry is retried; and a refusal is final whatever it said.
+    #[test]
+    fn a_provider_saying_whether_to_retry_is_obeyed_but_never_over_a_refusal() {
+        use crate::error::ProviderError;
+        let timing = RetryTiming::default();
+        let after = |error: ProviderError| Chain::new().after_error(route(), &error, timing);
+        assert_eq!(
+            after(
+                ProviderError::new(ErrorClass::RateLimit, "no")
+                    .with_retry_after_ms(1_000)
+                    .with_should_retry(false)
+            ),
+            Next::Fallback
+        );
+        assert!(matches!(
+            after(ProviderError::new(ErrorClass::Unknown, "a conflict").with_should_retry(true)),
+            Next::Retry { .. }
+        ));
+        for class in [
+            ErrorClass::SafetyRefusal,
+            ErrorClass::ContentPolicy,
+            ErrorClass::Cancelled,
+            ErrorClass::InvalidRequest,
+        ] {
+            assert_eq!(
+                after(ProviderError::new(class, "no").with_should_retry(true)),
+                Next::Stop(Stopped::Terminal),
                 "{class:?}"
             );
         }

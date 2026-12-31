@@ -266,6 +266,10 @@ impl ClientState {
                 message.label.clone_from(&theme.labels.answer);
             }
             Kind::Tool => message.refold(&theme.marks),
+            // As far as it has come, or as it was folded.
+            Kind::Progress | Kind::Thinking if message.source.is_some() => {
+                message.redraw_arriving();
+            }
             Kind::Banner => {
                 message.text = theme
                     .banner
@@ -274,7 +278,13 @@ impl ClientState {
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            Kind::Turn | Kind::Failure | Kind::Event | Kind::Note | Kind::Snapshot => {}
+            Kind::Turn
+            | Kind::Failure
+            | Kind::Event
+            | Kind::Note
+            | Kind::Progress
+            | Kind::Thinking
+            | Kind::Snapshot => {}
         }
         message.unwrap_rows();
     }

@@ -122,6 +122,7 @@ pub mod envelope;
 pub mod error;
 pub mod event_body;
 pub mod event_name;
+pub mod inference_words;
 pub mod program_words;
 pub mod prompt_command;
 pub mod schema;

@@ -7298,8 +7298,8 @@ impl AdapterEstimator {
         }
     }
 
-    /// The same, its every estimate scaled up by what an overflow showed: a
-    /// count over an estimate, nothing where none corrected it.
+    /// The same, its every estimate of text scaled by what its deployment's
+    /// calls showed: a count over an estimate, nothing where none showed any.
     pub(crate) const fn scaled(mut self, scale: Option<(u64, u64)>) -> Self {
         self.scale = scale;
         self
@@ -7312,7 +7312,8 @@ impl AdapterEstimator {
 /// routing it is uncertain which estimator applies.
 #[derive(Debug)]
 pub(crate) struct ConservativeEstimator {
-    adapters: Vec<Arc<dyn ProviderAdapter>>,
+    /// Each corrected by what its deployment's calls showed.
+    each: Vec<AdapterEstimator>,
 }
 
 impl ConservativeEstimator {
@@ -7320,12 +7321,15 @@ impl ConservativeEstimator {
     /// a route for one of them is never another's.
     pub(crate) fn serving(router: &Router, workloads: &[WorkloadClass]) -> Self {
         Self {
-            adapters: router
+            each: router
                 .registry()
                 .deployments()
                 .iter()
                 .filter(|entry| workloads.iter().any(|w| entry.deployment.serves(*w)))
-                .map(|entry| Arc::clone(&entry.adapter))
+                .map(|entry| {
+                    AdapterEstimator::new(Arc::clone(&entry.adapter))
+                        .scaled(router.health().estimate_scale(entry.id()))
+                })
                 .collect(),
         }
     }
@@ -7333,44 +7337,32 @@ impl ConservativeEstimator {
 
 impl oath_cognition::context::TokenEstimator for ConservativeEstimator {
     fn estimate(&self, text: &str) -> u64 {
-        self.adapters
+        self.each
             .iter()
-            .map(|adapter| adapter.estimate_text_tokens(text))
+            .map(|one| one.estimate(text))
             .max()
             .unwrap_or(text.len() as u64)
     }
 
     /// The most any of them prices an image at.
     fn estimate_attachment(&self, attachment: &oath_core::context::Attachment) -> u64 {
-        self.adapters
+        self.each
             .iter()
-            .map(|adapter| adapter.estimate_attachment_tokens(attachment))
+            .map(|one| one.estimate_attachment(attachment))
             .max()
             .unwrap_or(oath_core::image::ESTIMATED_IMAGE_TOKENS)
     }
 }
 
-impl AdapterEstimator {
-    /// `estimate`, scaled up by what an overflow showed.
-    fn scale(&self, estimate: u64) -> u64 {
-        match self.scale {
-            Some((count, of)) if of > 0 => {
-                u64::try_from((u128::from(estimate) * u128::from(count)).div_ceil(u128::from(of)))
-                    .unwrap_or(u64::MAX)
-            }
-            _ => estimate,
-        }
-    }
-}
-
 impl oath_cognition::context::TokenEstimator for AdapterEstimator {
     fn estimate(&self, text: &str) -> u64 {
-        self.scale(self.adapter.estimate_text_tokens(text))
+        oath_inference::health::scaled(self.adapter.estimate_text_tokens(text), self.scale)
     }
 
-    /// As the route's adapter prices an image, scaled as its text is.
+    /// As the route's adapter counts an image, by its own rule, which nothing
+    /// its text's count shows corrects.
     fn estimate_attachment(&self, attachment: &oath_core::context::Attachment) -> u64 {
-        self.scale(self.adapter.estimate_attachment_tokens(attachment))
+        self.adapter.estimate_attachment_tokens(attachment)
     }
 }
 
@@ -7538,10 +7530,21 @@ mod tests {
         let fine: Arc<dyn ProviderAdapter> =
             Arc::new(ScriptedModel::new(Vec::new()).with_chars_per_token(2));
         let conservative = ConservativeEstimator {
-            adapters: vec![Arc::clone(&coarse), Arc::clone(&fine)],
+            each: vec![
+                AdapterEstimator::new(Arc::clone(&coarse)),
+                AdapterEstimator::new(Arc::clone(&fine)),
+            ],
         };
         let text = "x".repeat(80);
         assert_eq!(conservative.estimate(&text), 40);
+        // Each by what its own calls showed.
+        let shown = ConservativeEstimator {
+            each: vec![
+                AdapterEstimator::new(Arc::clone(&coarse)).scaled(Some((3, 1))),
+                AdapterEstimator::new(Arc::clone(&fine)).scaled(Some((1, 2))),
+            ],
+        };
+        assert_eq!(shown.estimate(&text), 30);
         assert_eq!(AdapterEstimator::new(coarse).estimate(&text), 10);
         assert_eq!(AdapterEstimator::new(fine).estimate(&text), 40);
     }

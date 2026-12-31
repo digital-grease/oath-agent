@@ -7,6 +7,12 @@
 
 use super::*;
 
+/// The most of what a model wrote beside its calls that goes back with them.
+///
+/// **Provisional**: more than a model writes between two steps, and a bound on
+/// one that writes its whole answer there.
+const WORDS_BESIDE_BYTES: u64 = 32 * 1024;
+
 impl TurnRunner<'_> {
     /// What reads the folder's instruction files for this turn.
     fn instruction_reader(&self) -> crate::instructions::Reader<'_> {
@@ -277,6 +283,25 @@ impl TurnRunner<'_> {
     /// is P4 and P5 material the compiler drops first under pressure. Nor is a
     /// checkpoint that cannot be made: compaction is navigation, and the
     /// events it would cover stay where they are.
+    /// `task` as this turn is shown it ([`situation::undeclined_task`]). A
+    /// history that cannot be read costs the turn nothing but that.
+    fn shown_task<'t>(&self, handle: &SessionHandle, task: &'t Task) -> std::borrow::Cow<'t, Task> {
+        match self.events.read_history(handle.session_id, None, None) {
+            Ok(all) => situation::undeclined_task(task, &all),
+            Err(_) => std::borrow::Cow::Borrowed(task),
+        }
+    }
+
+    /// The model that answers for `task` in place of one that declined earlier
+    /// in it, where its person named one.
+    pub(super) fn answers_instead(&self, handle: &SessionHandle, task: &Task) -> Option<String> {
+        let all = self
+            .events
+            .read_history(handle.session_id, None, None)
+            .ok()?;
+        super::declined::answers_instead(&all, task.id)
+    }
+
     pub(super) fn recent_fragments(
         &self,
         handle: &SessionHandle,
@@ -288,15 +313,48 @@ impl TurnRunner<'_> {
         let Ok(all) = self.events.read_history(handle.session_id, None, None) else {
             return Vec::new();
         };
-        let all = situation::own_events(&all, handle.agent_id);
+        let all = situation::without_declined(situation::own_events(&all, handle.agent_id));
         let tail = self.harness.context.transcript_tail_messages as usize;
         let tail = if progress.compacted {
             situation::compacted_tail(tail)
         } else {
             tail
         };
-        let recent = situation::recent_from(&all, Some(handle.trigger_event), Some(turn_id), tail);
-        let mut fragments = Vec::new();
+        // What the model wrote beside its calls in this turn stands with those
+        // calls, in the place it wrote it, so that saying something as it works
+        // changes nothing before them.
+        let answered = progress
+            .results
+            .iter()
+            .filter_map(|result| result.asked.as_ref())
+            .map(|asked| asked.response)
+            .chain(
+                progress
+                    .observations
+                    .iter()
+                    .filter_map(|fragment| fragment.call.as_ref())
+                    .map(|call| call.response),
+            )
+            .collect();
+        let beside = situation::words_beside(&all, turn_id, &answered);
+        let mut fragments: Vec<FragmentSource> = beside
+            .iter()
+            .map(|&(response, event, content)| {
+                FragmentSource::full(
+                    oath_core::context::FragmentKind::Transcript,
+                    oath_core::context::SemanticRole::Transcript,
+                    oath_core::context::ContextAuthority::ExternalEvidence,
+                    oath_core::context::ContextPriority::WorkingSet,
+                    format!("session:said/{event}"),
+                    self.words_of(content),
+                )
+                .beside(response)
+            })
+            .collect();
+        let apart: Vec<oath_core::ids::EventId> = std::iter::once(handle.trigger_event)
+            .chain(beside.iter().map(|(_, event, _)| *event))
+            .collect();
+        let recent = situation::recent_from(&all, &apart, Some(turn_id), tail);
         if let Some(fragment) = situation::transcript_fragment(&recent.tail) {
             fragments.push(fragment);
         }
@@ -332,6 +390,18 @@ impl TurnRunner<'_> {
             }
         }
         fragments
+    }
+
+    /// What a message holds, whole up to [`WORDS_BESIDE_BYTES`] where it is
+    /// stored, and what its reference says of it where it cannot be read.
+    fn words_of(&self, content: &oath_core::event::ContentRef) -> String {
+        content
+            .artifact_id()
+            .and_then(|artifact| {
+                let bytes = self.artifacts.range(artifact, 0, WORDS_BESIDE_BYTES).ok()?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            })
+            .unwrap_or_else(|| situation::render_content(content))
     }
 
     /// The session's latest checkpoint and its body, after making a new one
@@ -686,7 +756,7 @@ impl TurnRunner<'_> {
             } else {
                 situation::contract_intent_fragment(instruction)
             },
-            situation::contract_fragment(task),
+            situation::contract_fragment(&self.shown_task(handle, task)),
             situation::state_fragment(state),
         ];
         // What the person's editor attached to the message this turn

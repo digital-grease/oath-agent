@@ -13,6 +13,7 @@ use oath_protocol::envelope::EventFrame;
 mod answers;
 mod calls;
 mod ending;
+mod thinking;
 mod undo;
 pub use answers::{
     answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
@@ -26,6 +27,7 @@ pub use ending::{
     class_words, cost, outcome_line, percent, price_words, tokens, turn_end_brief,
     turn_end_frame_lines, turn_end_lines, usage_line,
 };
+pub use thinking::{THINKING_MARK, thinking_lines};
 pub use undo::{
     PUBLISH_WAITED, left_out_line, listing_lines, outcome_lines, plan_lines, published_lines,
     span_closed_line, span_taken_lines, target_text,
@@ -314,12 +316,22 @@ pub trait Renderer: Send {
         // A line-based shell shows an answer whole, when its message
         // completes; each part streamed as it arrived would be a line of its
         // own.
-        if frame.event == oath_protocol::event_name::PublicEvent::AgentOutputDelta {
+        if matches!(
+            frame.event,
+            oath_protocol::event_name::PublicEvent::AgentOutputDelta
+                | oath_protocol::event_name::PublicEvent::AgentThinkingDelta
+        ) {
             return;
         }
         if let Some(text) = words(frame) {
             self.line(&text);
         }
+    }
+
+    /// Show what a model says beside its answer from now on, where it is not,
+    /// and not where it is: `:thinking`. Says which it is now.
+    fn turn_thinking(&mut self) -> bool {
+        false
     }
 
     /// Say that the session wants its person: a question arrived, or a turn of
@@ -432,6 +444,12 @@ pub fn words(frame: &EventFrame) -> Option<String> {
     // A command a program had run, and what came of it, is under its name.
     let whose = oath_protocol::program_words::whose(frame);
     match frame.event.as_str() {
+        // What the host says of a model call: a wait, a refusal another model
+        // answers for, what a deployment does less of.
+        "inference.waiting" | "inference.refused" | "inference.noted" => {
+            oath_protocol::inference_words::words(frame)
+                .map(|said| format!("  {}", said.replace('\n', "\n  ")))
+        }
         "session.user_message.received" => {
             let said = text_of(frame, "content").map(|text| format!("> {text}"));
             // The MCP prompt the person invoked with it: its name and where its
@@ -459,20 +477,17 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                 None => said,
             }
         }
-        // An answer the provider cut off at its output limit is marked, its
-        // text kept as said.
+        // An answer cut off is marked, its text kept as said.
         "session.assistant_message.completed" => text_of(frame, "content").map(|text| {
-            if frame
-                .data
-                .get("cut_off")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                format!("< {text}\n  {CUT_OFF_MARK}")
-            } else {
-                format!("< {text}")
+            match oath_protocol::inference_words::cut_off(frame) {
+                Some(cut) => format!("< {text}\n  ({cut})"),
+                None => format!("< {text}"),
             }
         }),
+        // What the agent wrote for the person as it worked, marked as no answer.
+        "session.assistant_progress.recorded" => {
+            text_of(frame, "content").map(|text| thinking_lines(&text).join("\n"))
+        }
         // What the call does, in a few words: a file a patch changes named with
         // its first changed line, so the full-screen client opens it there.
         "tool.call.requested" => calls::call_summary(frame).map(|said| format!("  {said}")),
@@ -854,10 +869,6 @@ pub const SENDS_LINES: usize = 40;
 /// **Provisional**, for [`SENDS_LINES`]'s reason.
 pub const SENDS_CHARS: usize = 4_000;
 
-/// What follows an answer the provider cut off at its output limit, in the
-/// shell and in `oath session show`.
-pub const CUT_OFF_MARK: &str = "(cut off at the output limit: none of its tool calls ran)";
-
 /// What leads every line of a call's arguments, so that no line of the
 /// call's can read as the host's own.
 pub const GUTTER: &str = "  │ ";
@@ -1062,7 +1073,7 @@ fn pretty_json(json: &str) -> String {
 /// Shown with every character no person can see written as its escape but
 /// its line breaks and tabs, so a model's or a tool's text cannot drive the
 /// terminal or hide from the person.
-fn text_of(frame: &EventFrame, field: &str) -> Option<String> {
+pub(crate) fn text_of(frame: &EventFrame, field: &str) -> Option<String> {
     let content = frame.data.get(field)?;
     content
         .get("text")
@@ -1076,17 +1087,45 @@ fn text_of(frame: &EventFrame, field: &str) -> Option<String> {
         })
 }
 
+/// Whether `frame` is what a model says beside its answer: what it writes for
+/// its person as it works, or its reasoning.
+#[must_use]
+pub fn said_beside(frame: &EventFrame) -> bool {
+    matches!(
+        frame.event,
+        oath_protocol::event_name::PublicEvent::AgentThinkingDelta
+            | oath_protocol::event_name::PublicEvent::AssistantProgressRecorded
+    )
+}
+
 /// A renderer that writes lines to a sink.
 #[derive(Debug)]
 pub struct LineRenderer<W> {
     out: W,
     bell: bool,
+    /// Whether what a model says beside its answer is shown, and its reasoning
+    /// as it arrives.
+    thinking: bool,
+    arriving: thinking::Arriving,
 }
 
 impl<W: std::io::Write + Send> LineRenderer<W> {
     /// Write to `out`.
     pub const fn new(out: W) -> Self {
-        Self { out, bell: false }
+        Self {
+            out,
+            bell: false,
+            thinking: true,
+            arriving: thinking::Arriving::new(),
+        }
+    }
+
+    /// Whether what a model says beside its answer is shown to begin with:
+    /// `[shell] thinking`.
+    #[must_use]
+    pub const fn with_thinking(mut self, thinking: bool) -> Self {
+        self.thinking = thinking;
+        self
     }
 
     /// Ring the terminal's bell when the session wants its person:
@@ -1105,6 +1144,25 @@ impl<W: std::io::Write + Send> Renderer for LineRenderer<W> {
         // do about it, and must not take the session down over it.
         let _ = writeln!(self.out, "{text}");
         let _ = self.out.flush();
+    }
+
+    fn turn_thinking(&mut self) -> bool {
+        self.thinking = !self.thinking;
+        self.thinking
+    }
+
+    fn event(&mut self, frame: &EventFrame) {
+        let lines = self.arriving.lines(frame);
+        if self.thinking {
+            for line in lines {
+                self.line(&line);
+            }
+        } else if said_beside(frame) {
+            return;
+        }
+        if let Some(text) = words(frame) {
+            self.line(&text);
+        }
     }
 
     fn wants_person(&mut self, why: Wanted) {
@@ -1376,7 +1434,10 @@ mod tests {
             PublicEvent::AssistantMessageCompleted,
             serde_json::json!({ "content": {"text": "the first half"}, "cut_off": true }),
         ));
-        assert_eq!(cut, format!("< the first half\n  {CUT_OFF_MARK}"));
+        assert_eq!(
+            cut,
+            "< the first half\n  (cut off at the output limit: none of its tool calls ran)"
+        );
         let whole = describe(&frame(
             PublicEvent::AssistantMessageCompleted,
             serde_json::json!({ "content": {"text": "the whole"} }),

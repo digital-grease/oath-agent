@@ -26,6 +26,7 @@ use oath_core::inference::{Modality, ProviderKind, valid_catalog_name};
 use oath_core::time::Timestamp;
 use serde_json::Value;
 
+use crate::configuration::DeclaredPricing;
 use crate::credential::Secret;
 use crate::http::{HttpTransport, Reach};
 use crate::known_models::{self, KnownModel};
@@ -414,6 +415,9 @@ pub struct Draft {
     pub structured_output: Option<bool>,
     /// The longest side it reads an image at, where catalogued.
     pub image_long_edge: Option<u32>,
+    /// What its provider lists it at, where catalogued: its deployment's, on a
+    /// key at the provider's own address.
+    pub pricing: Option<DeclaredPricing>,
     /// The catalog's entry it was drafted from, if any.
     pub catalog: Option<CatalogNote>,
     /// The values the endpoint reported, by key.
@@ -505,6 +509,7 @@ pub fn draft(
         tools: known.and_then(|k| k.tools),
         structured_output: known.and_then(|k| k.structured_output),
         image_long_edge: known.and_then(|k| k.image_long_edge),
+        pricing: known.and_then(|k| k.pricing.clone()),
         catalog: known.map(|k| CatalogNote {
             checked: k.checked.clone(),
             documentation: k.documentation.clone(),
@@ -594,8 +599,35 @@ impl Draft {
         if let Some(edge) = self.image_long_edge {
             out.push_str(&format!("image_long_edge = {edge}\n"));
         }
+        if let Some(pricing) = &self.pricing {
+            out.push_str(&format!(
+                "# its deployment's price on a key, as its provider listed it:\n# pricing = {}\n",
+                pricing_toml(pricing)
+            ));
+        }
         out
     }
+}
+
+/// `pricing` as a file gives it, `{ input = 4, output = 20 }`, dated.
+#[must_use]
+pub fn pricing_toml(pricing: &DeclaredPricing) -> String {
+    let mut given: Vec<String> = pricing
+        .prices()
+        .into_iter()
+        .map(|(key, price)| format!("{key} = {price}"))
+        .collect();
+    if let Some(long) = &pricing.long {
+        given.push(format!("long_over = {}", long.over_input_tokens));
+    }
+    if let Some(from) = pricing.effective_from {
+        let from = from.to_string();
+        given.push(format!(
+            "effective_from = {}",
+            from.split('T').next().unwrap_or(&from)
+        ));
+    }
+    format!("{{ {} }}", given.join(", "))
 }
 
 /// `text` as a TOML basic string: JSON's escapes are TOML's.
@@ -763,6 +795,15 @@ mod tests {
                 known.model
             );
         }
+        // Its price is its deployment's to declare, so a model's draft gives it as
+        // a line to take there.
+        let known = known_models::find(ProviderKind::Anthropic, "claude-opus-5-6").unwrap();
+        let text = draft(known.provider, &known.model, None, now()).to_toml();
+        assert!(
+            text.contains("\n# pricing = { input = 4, output = 20, cached_input = 0.2, "),
+            "{text}"
+        );
+        assert!(text.contains("effective_from = 2026-"), "{text}");
         let known = &known_models::of(ProviderKind::Anthropic)[0];
         let listed = Listed {
             id: known.model.clone(),

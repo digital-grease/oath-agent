@@ -71,6 +71,8 @@ const OPERATIONAL: &[(i64, &str, &str)] = &[
     (50, "invocation_billing", "1a4dbbd9c8e014ca95dd55103c350cf2096678f1f13ab55a29904e193550b83d"),
     (51, "cloud_identity", "f1d5766a43878fb20ac42d37ec49269e26dde9017a14e9dfc54b7de570d9b95b"),
     (52, "program_agents", "9d98bb28172d4cba8b94b8e4dbce29e44bd3125b8a2d6222a3b1604bf95bd782"),
+    (53, "billing_failures", "c84c8f6a21c282f3d13b102826a36c12443d7708eba8381df667baff4766ec03"),
+    (54, "continued_answers", "05d1ed1e9da8919bb15ad2ca7f677468cd178f955e172bbd47a1d59928815bca"),
 ];
 
 /// The evaluation store's migrations: version, name, checksum.

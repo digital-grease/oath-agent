@@ -14,6 +14,7 @@
 //!    │      a rate limit ────────────────────▶ COOLDOWN, until its hint
 //!    └──── three availability failures ──────▶ OPEN_CIRCUIT, held, then
 //!          a model or endpoint not found ─────▶ one trial call decides
+//!          an account that cannot pay ────────▶
 //! ```
 //!
 //! Only an availability failure counts against a deployment: a refusal, a
@@ -22,16 +23,27 @@
 //! the host's life. A model or endpoint the provider says does not exist opens
 //! the circuit at once, for [`NOT_FOUND_HOLD`], and is recorded as every change
 //! is: the deployment's own fault, unlike a credential's, and often a passing
-//! one.
+//! one. An account that cannot pay opens it the same way, for [`BILLING_HOLD`]:
+//! its owner puts it right at the provider, and nothing tells the host.
+//!
+//! A deployment refused only for a limit that passes, its rate or its
+//! provider's load, says when it is worth trying again ([`Health::returns`]),
+//! which is what a turn with nowhere else to go waits for. A rate limit that
+//! named no wait cools it for longer each time it comes again.
+//!
+//! What a provider says is left of its limits is kept as it says it, and a call
+//! takes its place among those about to go ([`Health::pace`]): several agents
+//! calling at once are spread over the limit rather than refused at it.
 //!
 //! The window also holds how long each answered call took, and
 //! [`Health::latency`] is their median: what a latency weight weighs
 //! (`p50_latency`). A failure's duration is not an answer's and is not counted.
 //!
-//! An overflow the provider counted corrects the host's estimate of that
-//! deployment for the host's life, by the ratio of its count to the host's
-//! estimate: an observation, as health is, never a claim recorded of the
-//! deployment.
+//! Every answer corrects the host's estimate of what its deployment counts, by
+//! the ratio of its count to the host's estimate over its latest calls, up or
+//! down; an overflow the provider counted corrects it for the host's life, and
+//! no answer lowers it below that. An observation, as health is, never a claim
+//! recorded of the deployment.
 //!
 //! A Chat Completions deployment that reports far fewer input tokens than
 //! the host estimated it sent has cut the prompt short without saying so
@@ -54,6 +66,7 @@ use oath_core::ids::{DeploymentId, RouteLeaseId};
 use oath_core::inference::{HealthState, PolicyTag};
 use oath_core::time::Timestamp;
 
+use crate::allowance::{Allowance, Left, Needs};
 use crate::error::ErrorClass;
 
 /// How many of its latest calls a deployment is judged on.
@@ -76,22 +89,74 @@ pub const OPEN_AFTER: u32 = 3;
 /// **Provisional**.
 pub const OPEN_HOLD: Duration = Duration::from_secs(60);
 
-/// How long a rate limit cools a deployment that gave no hint.
-/// **Provisional**.
-pub const COOLDOWN_DEFAULT: Duration = Duration::from_secs(60);
+/// How long the first rate limit that gave no hint cools its deployment. Each
+/// one after it, with no answer between, doubles it, to [`COOLDOWN_LONGEST`].
+///
+/// **Provisional**: a provider that names no wait commonly refills by the
+/// second, so a first wait is short, and one still limited is asked less and
+/// less often.
+pub const COOLDOWN_FIRST: Duration = Duration::from_secs(2);
+
+/// The longest a rate limit that gave no hint cools a deployment for.
+/// **Provisional**: the providers count their limits by the minute.
+pub const COOLDOWN_LONGEST: Duration = Duration::from_secs(60);
 
 /// How long an open circuit's claimed trial keeps others out before it is
 /// claimable again, should the call that claimed it end without saying
 /// anything of the deployment: a decision whose context then did not fit, a
-/// budget that stopped the turn. **Provisional**: longer than any adapter's
-/// call may take, so that a trial in flight is never doubled, and short
-/// enough that a deployment is not lost for the host's life.
+/// budget that stopped the turn. **Provisional**: longer than most calls take,
+/// so that a trial in flight is seldom doubled, and short enough that a
+/// deployment is not lost for the host's life.
 pub const TRIAL_HOLD: Duration = Duration::from_secs(600);
 
 /// The longest a hint may cool a deployment for, so that a provider's
 /// mistaken or hostile hint cannot remove a route for the host's life.
+///
+/// **Provisional**: an hour, since a limit counted by the day may ask for one,
+/// and a call made sooner than its provider asked is refused and counts
+/// against the limit too.
+pub const COOLDOWN_MAX: Duration = Duration::from_secs(3_600);
+
+/// How long a deployment whose account cannot pay is held out, its circuit
+/// open, before one trial call; less where its provider said access returns
+/// sooner.
+///
+/// **Provisional**: a person who adds credit or raises a limit is served
+/// within it with nothing said to the host, and a trial that finds nothing
+/// changed is refused unbilled.
+pub const BILLING_HOLD: Duration = Duration::from_secs(600);
+
+/// How many of its latest calls an estimate is corrected by. **Provisional**:
+/// enough that one turn of prose does not undo what code showed before it, and
+/// few enough that a changed session is followed.
+const MEASURED: usize = 8;
+
+/// The least estimate a ratio is read from. **Provisional**: under it what a
+/// provider adds to every call, its own framing of tools, weighs more than the
+/// text does.
+const MEASURED_FROM: u64 = 2_000;
+
+/// `estimate` scaled by `scale`, a count over an estimate, a part of a token
+/// counted whole.
+#[must_use]
+pub fn scaled(estimate: u64, scale: Option<(u64, u64)>) -> u64 {
+    match scale {
+        Some((count, of)) if of > 0 => {
+            u64::try_from((u128::from(estimate) * u128::from(count)).div_ceil(u128::from(of)))
+                .unwrap_or(u64::MAX)
+        }
+        _ => estimate,
+    }
+}
+
+/// The longest a call waits for its place in a deployment's limits before it
+/// goes. **Provisional**: the providers count their limits by the minute, so
+/// what one has spent is back within it.
+pub const LONGEST_PACE: Duration = Duration::from_secs(60);
+
+/// How long a call waits on another's trial of a circuit before it looks again.
 /// **Provisional**.
-pub const COOLDOWN_MAX: Duration = Duration::from_secs(600);
+const TRIAL_LOOK: Duration = Duration::from_secs(2);
 
 /// How long a ChatGPT plan that reached its usage limit is paused, every
 /// deployment on its account with it. **Provisional**: OpenAI gives no reset
@@ -172,7 +237,22 @@ pub enum Observed {
         class: ErrorClass,
         /// The provider's hint, in milliseconds.
         retry_after_ms: Option<u64>,
+        /// When the provider said the account's access returns, for one that
+        /// cannot pay.
+        resumes_at: Option<Timestamp>,
     },
+}
+
+impl Observed {
+    /// What `error` told the host about its deployment.
+    #[must_use]
+    pub fn failed(error: &crate::error::ProviderError) -> Self {
+        Self::Failed {
+            class: error.class,
+            retry_after_ms: error.retry_after_ms,
+            resumes_at: error.resumes_at(),
+        }
+    }
 }
 
 /// A change of a deployment's state, to be recorded.
@@ -188,6 +268,25 @@ pub struct Transition {
     pub error_class: Option<ErrorClass>,
 }
 
+/// How long the `limited`th rate limit in a row cools a deployment where it
+/// named no wait: [`COOLDOWN_FIRST`] for the first, twice that for the next,
+/// to [`COOLDOWN_LONGEST`].
+fn unhinted(limited: u32) -> Duration {
+    COOLDOWN_FIRST
+        .saturating_mul(
+            1_u32
+                .checked_shl(limited.saturating_sub(1))
+                .unwrap_or(u32::MAX),
+        )
+        .min(COOLDOWN_LONGEST)
+}
+
+/// `at` as a person is told it, to the minute: `2026-09-01 00:00 UTC`.
+fn minute(at: Timestamp) -> String {
+    let written = at.to_rfc3339();
+    format!("{} {} UTC", &written[..10], &written[11..16])
+}
+
 /// Whether a deployment may be routed to now, and why not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
@@ -195,6 +294,17 @@ pub enum Admission {
     Admitted(HealthState),
     /// It may not, for this reason.
     Refused(String),
+}
+
+/// A limit that passes by itself, holding a deployment out until it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Passing {
+    /// The limit: [`ErrorClass::RateLimit`], or [`ErrorClass::Overloaded`].
+    pub class: ErrorClass,
+    /// When the deployment is worth trying again.
+    pub at: Timestamp,
+    /// Whether its provider said how long, rather than the host guessing.
+    pub said: bool,
 }
 
 /// The availability classes: what a deployment's own trouble looks like, as
@@ -237,6 +347,12 @@ struct Track {
     /// The latest calls.
     window: VecDeque<Call>,
     consecutive_failures: u32,
+    /// How many rate limits came with no answer between, for how long the
+    /// next that names no wait cools it.
+    limited: u32,
+    /// The limit that holds it out, where one that passes does, and whether
+    /// its provider said for how long.
+    passing: Option<(ErrorClass, bool)>,
     /// When a `COOLDOWN` passes, or an `OPEN_CIRCUIT`'s hold ends.
     until: Option<Timestamp>,
     /// When an open circuit's one trial call was admitted, while it is
@@ -254,6 +370,8 @@ enum OpenedBy {
     NotFound,
     /// Its credential, one that is renewed, was refused or could not be had.
     Credential,
+    /// Its account cannot pay, until when where the provider said.
+    Billing(Option<Timestamp>),
 }
 
 impl Default for Track {
@@ -262,6 +380,8 @@ impl Default for Track {
             state: HealthState::Unknown,
             window: VecDeque::with_capacity(WINDOW),
             consecutive_failures: 0,
+            limited: 0,
+            passing: None,
             until: None,
             trial: None,
             opened_by: None,
@@ -308,6 +428,12 @@ struct Book {
     /// The largest ratio of a provider's count to the host's estimate an
     /// overflow showed, per deployment, as the count over the estimate.
     estimate_scale: BTreeMap<DeploymentId, (u64, u64)>,
+    /// What each deployment counted of its latest calls' text, beside what the
+    /// host estimated of each.
+    measured: BTreeMap<DeploymentId, VecDeque<(u64, u64)>>,
+    /// What each deployment last charged of its price, in hundredths, where it
+    /// served a call another way than the price is for.
+    charged: BTreeMap<DeploymentId, u32>,
     /// The window each deployment was seen to serve where it cut a prompt
     /// short without saying so, beside the limit declared when it did.
     served: BTreeMap<DeploymentId, (u64, u64)>,
@@ -319,6 +445,37 @@ struct Book {
     paused: BTreeMap<String, Timestamp>,
 }
 
+/// What is left of one deployment's limits, and who is about to take of it.
+#[derive(Debug, Default)]
+struct Limits {
+    left: Vec<Left>,
+    /// The calls paced and not yet taken by the provider, by a number of
+    /// their own: what it said was left does not count them.
+    going: BTreeMap<u64, Needs>,
+    next: u64,
+}
+
+/// A call's place among those about to go to its deployment, given up as it is
+/// dropped: once the provider has taken the call, whose own count then holds
+/// it, or once it will not be made.
+#[derive(Debug)]
+#[must_use = "a place is held only as long as it is kept"]
+pub struct Place<'a> {
+    health: &'a Health,
+    deployment: DeploymentId,
+    number: u64,
+    /// How long the call waits before it goes.
+    pub wait: Duration,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if let Some(limits) = self.health.limits().get_mut(&self.deployment) {
+            limits.going.remove(&self.number);
+        }
+    }
+}
+
 /// One host's observations of its deployments. Shared by every router the
 /// host runs.
 #[derive(Debug, Default)]
@@ -327,6 +484,8 @@ pub struct Health {
     /// Where each deployment's last connection went, for those this host
     /// saw one of.
     places: Mutex<BTreeMap<DeploymentId, PolicyTag>>,
+    /// What each deployment's provider last said was left of its limits.
+    limits: Mutex<BTreeMap<DeploymentId, Limits>>,
 }
 
 impl Health {
@@ -342,6 +501,60 @@ impl Health {
         self.book
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn limits(&self) -> std::sync::MutexGuard<'_, BTreeMap<DeploymentId, Limits>> {
+        self.limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keep what `deployment`'s provider said at `now` was left of its limits.
+    /// Nothing said leaves what was known.
+    pub fn allowed(&self, deployment: DeploymentId, said: &[Allowance], now: Timestamp) {
+        if said.is_empty() {
+            return;
+        }
+        self.limits().entry(deployment).or_default().left = said
+            .iter()
+            .map(|allowance| Left {
+                allowance: *allowance,
+                read_at: now,
+            })
+            .collect();
+    }
+
+    /// A place for a call needing `needs` of `deployment`'s limits at `now`,
+    /// after those already about to go, and how long it is to wait for it:
+    /// none where nothing is known of the limits, or where the wait would pass
+    /// [`LONGEST_PACE`], since a limit that long in coming is one its provider
+    /// refuses a call for, saying when to come back.
+    pub fn pace(&self, deployment: DeploymentId, needs: Needs, now: Timestamp) -> Place<'_> {
+        let mut limits = self.limits();
+        let limits = limits.entry(deployment).or_default();
+        let wait = limits
+            .left
+            .iter()
+            .map(|left| {
+                let counted = left.allowance.counted;
+                let reserved = limits
+                    .going
+                    .values()
+                    .fold(0_u64, |sum, going| sum.saturating_add(going.of(counted)));
+                left.free_in(needs.of(counted), reserved, now)
+            })
+            .max()
+            .filter(|wait| *wait <= LONGEST_PACE)
+            .unwrap_or_default();
+        let number = limits.next;
+        limits.next += 1;
+        limits.going.insert(number, needs);
+        Place {
+            health: self,
+            deployment,
+            number,
+            wait,
+        }
     }
 
     /// A deployment's recorded state.
@@ -402,7 +615,14 @@ impl Health {
         let passed = track.until.is_none_or(|until| now >= until);
         match track.state {
             HealthState::Cooldown if !passed => Admission::Refused(
-                "COOLDOWN: its provider limited its rate, and the limit has not passed".to_owned(),
+                match track.passing {
+                    Some((ErrorClass::Overloaded, _)) => {
+                        "COOLDOWN: its provider had no room and said when to come back, which has \
+                         not come"
+                    }
+                    _ => "COOLDOWN: its provider limited its rate, and the limit has not passed",
+                }
+                .to_owned(),
             ),
             HealthState::OpenCircuit if !passed && track.opened_by == Some(OpenedBy::NotFound) => Admission::Refused(
                 "OPEN_CIRCUIT: its provider said its model or endpoint does not exist, and it is \
@@ -414,6 +634,27 @@ impl Health {
                  again within minutes; `oath model key status` says what is held"
                     .to_owned(),
             ),
+            HealthState::OpenCircuit
+                if !passed && matches!(track.opened_by, Some(OpenedBy::Billing(_))) =>
+            {
+                let until = match track.opened_by {
+                    Some(OpenedBy::Billing(Some(until))) => {
+                        format!(", which its provider says lasts until {}", minute(until))
+                    }
+                    _ => String::new(),
+                };
+                Admission::Refused(format!(
+                    "OPEN_CIRCUIT: its account is out of credit or at a limit on its spending\
+                     {until}; it is tried again within minutes"
+                ))
+            }
+            HealthState::OpenCircuit if !passed && track.passing.is_some() => {
+                Admission::Refused(
+                    "OPEN_CIRCUIT: its provider has had no room for it several times running, and \
+                     it is tried again within the minute"
+                        .to_owned(),
+                )
+            }
             HealthState::OpenCircuit if !passed => Admission::Refused(
                 "OPEN_CIRCUIT: it failed repeatedly, and its circuit is held open".to_owned(),
             ),
@@ -433,6 +674,51 @@ impl Health {
             // A cooldown past its time routes as its window says.
             HealthState::Cooldown => Admission::Admitted(track.by_window()),
             state => Admission::Admitted(state),
+        }
+    }
+
+    /// The limit that passes by itself, its rate or its provider's load, that
+    /// `deployment` is refused for at `now`; nothing for one that is admitted,
+    /// or refused for anything a wait does not put right: a credential, an
+    /// account that cannot pay, a plan's limit, a model that does not exist, or
+    /// a server that does not answer.
+    #[must_use]
+    pub fn returns(&self, deployment: DeploymentId, now: Timestamp) -> Option<Passing> {
+        let book = self.book();
+        if book.credential_failed.contains(&deployment)
+            || book
+                .plans
+                .get(&deployment)
+                .and_then(|account| book.paused.get(account))
+                .is_some_and(|until| now < *until)
+        {
+            return None;
+        }
+        let track = book.tracks.get(&deployment)?;
+        let (class, said) = track.passing?;
+        let until = track.until.filter(|until| now < *until);
+        let at = match track.state {
+            HealthState::Cooldown => until,
+            HealthState::OpenCircuit => until.or_else(|| {
+                // Its hold passed, and another call is trying it.
+                track
+                    .trial
+                    .filter(|claimed| now < claimed.saturating_add(TRIAL_HOLD))
+                    .map(|_| now.saturating_add(TRIAL_LOOK))
+            }),
+            _ => None,
+        }?;
+        Some(Passing { class, at, said })
+    }
+
+    /// Note that the hold on `deployment` that lasts until `at` was waited
+    /// through, as long as it was to last: it is over whatever the clock says,
+    /// which may have been set back meanwhile. A hold made since stands.
+    pub fn waited_out(&self, deployment: DeploymentId, at: Timestamp) {
+        if let Some(track) = self.book().tracks.get_mut(&deployment)
+            && track.until == Some(at)
+        {
+            track.until = None;
         }
     }
 
@@ -535,6 +821,7 @@ impl Health {
                 let track = book.tracks.entry(deployment).or_default();
                 let from = track.state;
                 track.trial = None;
+                track.passing = None;
                 track.until = Some(now.saturating_add(PLAN_PAUSE));
                 track.state = HealthState::Cooldown;
                 return (from != HealthState::Cooldown).then_some(Transition {
@@ -555,6 +842,7 @@ impl Health {
                 let track = book.tracks.entry(deployment).or_default();
                 let from = track.state;
                 track.trial = None;
+                track.passing = None;
                 track.opened_by = Some(OpenedBy::Credential);
                 track.until = lifts_after.map(|hold| now.saturating_add(hold));
                 track.state = HealthState::OpenCircuit;
@@ -572,6 +860,33 @@ impl Health {
                 book.credential_failed.insert(deployment);
                 return None;
             }
+            // An account that cannot pay holds its deployment out at once, for a
+            // while or until its provider said access returns where that is
+            // sooner, then one trial.
+            Observed::Failed {
+                class: ErrorClass::Billing,
+                resumes_at,
+                ..
+            } => {
+                let track = book.tracks.entry(deployment).or_default();
+                let from = track.state;
+                let hold = now.saturating_add(BILLING_HOLD);
+                track.trial = None;
+                track.passing = None;
+                track.opened_by = Some(OpenedBy::Billing(resumes_at.filter(|at| *at > now)));
+                track.until = Some(
+                    resumes_at
+                        .filter(|at| *at > now)
+                        .map_or(hold, |at| at.min(hold)),
+                );
+                track.state = HealthState::OpenCircuit;
+                return (from != HealthState::OpenCircuit).then_some(Transition {
+                    deployment_id: deployment,
+                    from,
+                    to: HealthState::OpenCircuit,
+                    error_class: Some(ErrorClass::Billing),
+                });
+            }
             // A model or endpoint its provider says does not exist holds the
             // deployment out at once, for a while, then one trial: a failed
             // trial holds it again.
@@ -586,6 +901,7 @@ impl Health {
                     latency: None,
                 });
                 track.trial = None;
+                track.passing = None;
                 track.opened_by = Some(OpenedBy::NotFound);
                 track.until = Some(now.saturating_add(NOT_FOUND_HOLD));
                 track.state = HealthState::OpenCircuit;
@@ -616,6 +932,8 @@ impl Health {
                 };
                 track.push(call);
                 track.consecutive_failures = 0;
+                track.limited = 0;
+                track.passing = None;
                 track.until = None;
                 track.trial = None;
                 track.opened_by = None;
@@ -629,6 +947,7 @@ impl Health {
             Observed::Failed {
                 class,
                 retry_after_ms,
+                ..
             } => {
                 track.push(Call {
                     answered: false,
@@ -637,15 +956,28 @@ impl Health {
                 track.consecutive_failures = track.consecutive_failures.saturating_add(1);
                 track.trial = None;
                 track.opened_by = None;
-                let to = if class == ErrorClass::RateLimit {
-                    let hint = retry_after_ms.map_or(COOLDOWN_DEFAULT, Duration::from_millis);
-                    track.until = Some(now.saturating_add(hint.min(COOLDOWN_MAX)));
+                track.passing = None;
+                // A provider with no room that says when to come back is
+                // waited for as a rate is.
+                let to = if class == ErrorClass::RateLimit
+                    || (class == ErrorClass::Overloaded && retry_after_ms.is_some())
+                {
+                    track.limited = track.limited.saturating_add(1);
+                    track.passing = Some((class, retry_after_ms.is_some()));
+                    let wait = retry_after_ms.map_or_else(
+                        || unhinted(track.limited),
+                        |hint| Duration::from_millis(hint).min(COOLDOWN_MAX),
+                    );
+                    track.until = Some(now.saturating_add(wait));
                     HealthState::Cooldown
                 } else if from == HealthState::OpenCircuit
                     || track.consecutive_failures >= OPEN_AFTER
                 {
                     // A failed trial opens it again, for another hold.
                     track.until = Some(now.saturating_add(OPEN_HOLD));
+                    if class == ErrorClass::Overloaded {
+                        track.passing = Some((class, false));
+                    }
                     HealthState::OpenCircuit
                 } else {
                     track.until = None;
@@ -719,11 +1051,56 @@ impl Health {
         }
     }
 
-    /// What `deployment`'s estimates are to be scaled by, as a count over an
-    /// estimate; nothing where no overflow corrected it.
+    /// Note that `deployment` counted `counted` tokens in text the host
+    /// estimated at `estimated`, as it answered or was asked: the images beside
+    /// it are counted by their own rule and left out of both. A short prompt
+    /// says little of a ratio and is not taken; nor is one counted under half,
+    /// which is a prompt cut short or one its provider did not count whole.
+    pub fn measure_estimate(&self, deployment: DeploymentId, counted: u64, estimated: u64) {
+        if estimated < MEASURED_FROM || counted < estimated / 2 {
+            return;
+        }
+        let mut book = self.book();
+        let latest = book.measured.entry(deployment).or_default();
+        if latest.len() == MEASURED {
+            latest.pop_front();
+        }
+        latest.push_back((counted, estimated));
+    }
+
+    /// What `deployment`'s estimates of text are to be scaled by, as a count
+    /// over an estimate: the largest of what its latest calls and any overflow
+    /// showed, so that text denser than the last is allowed for; nothing where
+    /// neither showed any.
     #[must_use]
     pub fn estimate_scale(&self, deployment: DeploymentId) -> Option<(u64, u64)> {
-        self.book().estimate_scale.get(&deployment).copied()
+        let book = self.book();
+        book.measured
+            .get(&deployment)
+            .into_iter()
+            .flatten()
+            .chain(book.estimate_scale.get(&deployment))
+            .copied()
+            .max_by(|a, b| {
+                (u128::from(a.0) * u128::from(b.1)).cmp(&(u128::from(b.0) * u128::from(a.1)))
+            })
+    }
+
+    /// Note what `deployment` charged of its price for a call, in hundredths:
+    /// nothing where it charged the price itself.
+    pub fn charged(&self, deployment: DeploymentId, percent: Option<u32>) {
+        let mut book = self.book();
+        match percent {
+            Some(percent) => book.charged.insert(deployment, percent),
+            None => book.charged.remove(&deployment),
+        };
+    }
+
+    /// What `deployment` last charged of its price, in hundredths, which its
+    /// next call is admitted at: its price where nothing said otherwise.
+    #[must_use]
+    pub fn charges(&self, deployment: DeploymentId) -> u32 {
+        self.book().charged.get(&deployment).copied().unwrap_or(100)
     }
 
     /// Where `deployment`'s last connection went, as this host saw it;
@@ -807,6 +1184,7 @@ mod tests {
         Observed::Failed {
             class,
             retry_after_ms: None,
+            resumes_at: None,
         }
     }
 
@@ -815,12 +1193,117 @@ mod tests {
             input_tokens: input,
             output_tokens: 4,
             reasoning_tokens: None,
+            thinking_tokens: None,
             cached_input_tokens: cached,
             cache_write_tokens: None,
+            lasting_cache_write_tokens: None,
+            price_percent: None,
             cost_micros: None,
             provider_reported: true,
             cost_source: None,
         }
+    }
+
+    // A hold waited through is over though the clock says otherwise, set back
+    // while a turn slept; one made since is not.
+    #[test]
+    fn a_hold_waited_through_is_over_whatever_the_clock_says() {
+        let health = Health::new();
+        let one: DeploymentId = oath_core::testing::DeterministicWorld::new(1).next_id();
+        let limited = |wait| Observed::Failed {
+            class: ErrorClass::RateLimit,
+            retry_after_ms: Some(wait),
+            resumes_at: None,
+        };
+        health.record(one, limited(8_000), at(100));
+        let held = health.returns(one, at(100)).unwrap();
+        health.record(one, limited(20_000), at(101));
+        health.waited_out(one, held.at);
+        assert!(matches!(health.admit(one, at(100)), Admission::Refused(_)));
+        let held = health.returns(one, at(100)).unwrap();
+        health.waited_out(one, held.at);
+        assert_eq!(health.returns(one, at(100)), None);
+        assert!(matches!(health.admit(one, at(100)), Admission::Admitted(_)));
+    }
+
+    // Every answer corrects the estimate, up or down, by the densest of the
+    // latest; an overflow's correction is never lowered; and what says little
+    // of a ratio is not taken.
+    #[test]
+    fn an_estimate_is_corrected_by_what_each_answer_counted() {
+        let health = Health::new();
+        let one: DeploymentId = oath_core::testing::DeterministicWorld::new(1).next_id();
+        for (counted, estimated) in [(90, 100), (4_000, 10_000)] {
+            health.measure_estimate(one, counted, estimated);
+        }
+        assert_eq!(health.estimate_scale(one), None);
+        health.measure_estimate(one, 7_000, 10_000);
+        health.measure_estimate(one, 8_000, 10_000);
+        assert_eq!(health.estimate_scale(one), Some((8_000, 10_000)));
+        assert_eq!(scaled(1_001, health.estimate_scale(one)), 801);
+        for _ in 0..MEASURED {
+            health.measure_estimate(one, 7_500, 10_000);
+        }
+        assert_eq!(health.estimate_scale(one), Some((7_500, 10_000)));
+        health.correct_estimate(one, 1_300, 1_000);
+        health.measure_estimate(one, 7_500, 10_000);
+        assert_eq!(health.estimate_scale(one), Some((1_300, 1_000)));
+    }
+
+    // Calls about to go together are spread over what is left of a limit, each
+    // after those before it; one given up frees its place; and what is not
+    // known, or would be waited for too long, holds nobody.
+    #[test]
+    fn calls_going_together_are_spread_over_what_is_left() {
+        let health = Health::new();
+        let one: DeploymentId = oath_core::testing::DeterministicWorld::new(1).next_id();
+        let needs = Needs {
+            input_tokens: 30_000,
+            cached_tokens: 0,
+        };
+        assert_eq!(health.pace(one, needs, at(0)).wait, Duration::ZERO);
+        // 60,000 of 100,000 spent, back in a minute: a thousand a second.
+        let said = [Allowance {
+            counted: crate::allowance::Counted::UncachedTokens,
+            limit: 100_000,
+            remaining: 40_000,
+            whole_in_ms: 60_000,
+        }];
+        health.allowed(one, &said, at(0));
+        let first = health.pace(one, needs, at(0));
+        let second = health.pace(one, needs, at(0));
+        let third = health.pace(one, needs, at(0));
+        assert_eq!(first.wait, Duration::ZERO);
+        assert_eq!(second.wait, Duration::from_secs(20));
+        assert_eq!(third.wait, Duration::from_secs(50));
+        assert_eq!(
+            health.pace(one, needs, at(0)).wait,
+            Duration::ZERO,
+            "past a minute its provider is asked"
+        );
+        drop((first, second));
+        // A prompt its provider holds in a cache takes only what is new.
+        let known = Needs {
+            input_tokens: 100_000,
+            cached_tokens: 95_000,
+        };
+        assert_eq!(health.pace(one, known, at(0)).wait, Duration::ZERO);
+        drop(third);
+        // Nothing said since leaves what was known.
+        health.allowed(one, &[], at(5));
+        assert_eq!(
+            health
+                .pace(
+                    one,
+                    Needs {
+                        input_tokens: 50_000,
+                        cached_tokens: 0,
+                    },
+                    at(5)
+                )
+                .wait,
+            Duration::from_secs(5)
+        );
     }
 
     // A Chat Completions server reporting under half the input estimated, above
@@ -985,6 +1468,7 @@ mod tests {
                 Observed::Failed {
                     class: ErrorClass::RateLimit,
                     retry_after_ms: Some(5_000),
+                    resumes_at: None,
                 },
                 at(0),
             )
@@ -1001,16 +1485,156 @@ mod tests {
             Observed::Failed {
                 class: ErrorClass::RateLimit,
                 retry_after_ms: Some(86_400_000),
+                resumes_at: None,
             },
             at(0),
         );
-        assert!(matches!(health.admit(e, at(599)), Admission::Refused(_)));
-        assert!(matches!(health.admit(e, at(600)), Admission::Admitted(_)));
+        assert!(matches!(health.admit(e, at(3_599)), Admission::Refused(_)));
+        assert!(matches!(health.admit(e, at(3_600)), Admission::Admitted(_)));
+    }
 
-        let f = DeploymentId::generate();
-        health.record(f, failed(ErrorClass::RateLimit), at(0));
-        assert!(matches!(health.admit(f, at(59)), Admission::Refused(_)));
-        assert!(matches!(health.admit(f, at(60)), Admission::Admitted(_)));
+    // A rate limit that names no wait cools for longer each time it comes again
+    // with no answer between, to a minute, and an answer begins it again.
+    #[test]
+    fn a_rate_limit_that_names_no_wait_cools_for_longer_each_time() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let mut now = 0;
+        for wait in [2, 4, 8, 16, 32, 60, 60] {
+            health.record(d, failed(ErrorClass::RateLimit), at(now));
+            assert_eq!(
+                health.returns(d, at(now)),
+                Some(Passing {
+                    class: ErrorClass::RateLimit,
+                    at: at(now + wait),
+                    said: false,
+                }),
+                "after {now} s"
+            );
+            assert!(matches!(
+                health.admit(d, at(now + wait - 1)),
+                Admission::Refused(_)
+            ));
+            now += wait;
+            assert!(matches!(health.admit(d, at(now)), Admission::Admitted(_)));
+            assert_eq!(health.returns(d, at(now)), None, "nothing to wait for");
+        }
+        health.record(d, ANSWERED, at(now));
+        health.record(d, failed(ErrorClass::RateLimit), at(now));
+        assert_eq!(
+            health.returns(d, at(now)).map(|passing| passing.at),
+            Some(at(now + 2))
+        );
+        assert_eq!(unhinted(u32::MAX), COOLDOWN_LONGEST);
+    }
+
+    // Only a limit that passes by itself is waited for: a server that does not
+    // answer, a missing model, a refused credential and an account that cannot
+    // pay are not.
+    #[test]
+    fn only_a_rate_or_a_provider_at_capacity_is_worth_waiting_for() {
+        for (class, waits) in [
+            (ErrorClass::RateLimit, true),
+            (ErrorClass::Overloaded, true),
+            (ErrorClass::Network, false),
+            (ErrorClass::Timeout, false),
+            (ErrorClass::ProviderInternal, false),
+            (ErrorClass::NotFound, false),
+            (ErrorClass::Billing, false),
+            (ErrorClass::Authentication, false),
+        ] {
+            let health = Health::new();
+            let d = DeploymentId::generate();
+            for second in 0..u64::from(OPEN_AFTER) {
+                health.record(d, failed(class), at(second));
+            }
+            assert!(
+                matches!(health.admit(d, at(3)), Admission::Refused(_)),
+                "{class:?}"
+            );
+            assert_eq!(health.returns(d, at(3)).is_some(), waits, "{class:?}");
+        }
+        // One whose trial another call has claimed is looked at again shortly.
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        for _ in 0..OPEN_AFTER {
+            health.record(d, failed(ErrorClass::Overloaded), at(0));
+        }
+        let passed = OPEN_HOLD.as_secs();
+        assert!(matches!(
+            health.admit(d, at(passed)),
+            Admission::Admitted(_)
+        ));
+        assert_eq!(
+            health.returns(d, at(passed)).map(|passing| passing.at),
+            Some(at(passed + 2))
+        );
+    }
+
+    // A provider with no room that says when to come back is held out until
+    // then, as one that limits a rate is, and what it said is known for its own.
+    #[test]
+    fn a_provider_with_no_room_is_held_until_it_said_to_come_back() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        health.record(
+            d,
+            Observed::Failed {
+                class: ErrorClass::Overloaded,
+                retry_after_ms: Some(90_000),
+                resumes_at: None,
+            },
+            at(0),
+        );
+        assert_eq!(
+            health.returns(d, at(1)),
+            Some(Passing {
+                class: ErrorClass::Overloaded,
+                at: at(90),
+                said: true,
+            })
+        );
+        assert!(matches!(health.admit(d, at(89)), Admission::Refused(_)));
+        assert!(matches!(health.admit(d, at(90)), Admission::Admitted(_)));
+    }
+
+    // An account that cannot pay is held for a while and not for the host's
+    // life, so a person who adds credit is served with nothing restarted; its
+    // refusal says until when, where the provider did.
+    #[test]
+    fn an_account_that_cannot_pay_is_tried_again_and_says_until_when() {
+        let health = Health::new();
+        let d = DeploymentId::generate();
+        let hold = BILLING_HOLD.as_secs();
+        let unpaid = |resumes_at| Observed::Failed {
+            class: ErrorClass::Billing,
+            retry_after_ms: None,
+            resumes_at,
+        };
+        let opened = health
+            .record(d, unpaid(Some(at(1_000_000))), at(0))
+            .unwrap();
+        assert_eq!(opened.to, HealthState::OpenCircuit);
+        assert_eq!(opened.error_class, Some(ErrorClass::Billing));
+        match health.admit(d, at(hold - 1)) {
+            Admission::Refused(why) => {
+                assert!(why.contains("until 1970-01-12 13:46 UTC"), "{why}");
+            }
+            admitted => panic!("{admitted:?}"),
+        }
+        assert!(matches!(health.admit(d, at(hold)), Admission::Admitted(_)));
+        health.record(d, ANSWERED, at(hold + 1));
+        assert_eq!(health.state(d), HealthState::Healthy);
+
+        health.record(d, unpaid(Some(at(hold + 32))), at(hold + 2));
+        assert!(matches!(
+            health.admit(d, at(hold + 31)),
+            Admission::Refused(_)
+        ));
+        assert!(
+            matches!(health.admit(d, at(hold + 32)), Admission::Admitted(_)),
+            "as soon as the provider said"
+        );
     }
 
     // A quarter of the window failed is `DEGRADED`, and the window recovering
@@ -1116,8 +1740,7 @@ mod tests {
         assert!(
             matches!(health.admit(d, at(10_000)), Admission::Refused(r) if r.starts_with("CREDENTIAL_FAILED"))
         );
-        // An account refused its use, a `402`, is marked as a rejected key
-        // is.
+        // An account refused its use is marked as a rejected key is.
         let unpaid = DeploymentId::generate();
         assert_eq!(
             health.record(unpaid, failed(ErrorClass::Authorization), at(9)),
@@ -1154,7 +1777,7 @@ mod tests {
         health.record(d, failed(ErrorClass::RateLimit), at(1));
         assert_eq!(health.state(d), HealthState::Cooldown);
         let lease = RouteLeaseId::generate();
-        let after = at(1 + COOLDOWN_DEFAULT.as_secs());
+        let after = at(1 + COOLDOWN_FIRST.as_secs());
         assert_eq!(
             health.admit(d, after),
             Admission::Admitted(HealthState::Healthy)

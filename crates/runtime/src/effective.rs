@@ -925,6 +925,7 @@ mod tests {
             "turn.max_model_calls",
             "turn.max_tool_calls",
             "turn.max_running_minutes",
+            "turn.max_waiting_minutes",
         ];
         let before = shown(dir.path());
         for key in &keys {

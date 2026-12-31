@@ -867,6 +867,13 @@
           "format": "uint64",
           "minimum": 0,
           "default": 0
+        },
+        "thinking_tokens": {
+          "description": "Of the output tokens, those the models thought in, where reported:\ncounted within them; additive.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
         }
       },
       "required": [

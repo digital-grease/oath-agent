@@ -16,6 +16,7 @@ use oath_core::context::{ContextAuthority, SemanticContext, SemanticMessage, Sem
 use oath_core::ids::{ContextManifestId, CredentialBindingId, InvocationId};
 use oath_core::inference::{
     FinishReason, Modality, ModelConstraints, PolicyTag, ProviderKind, ReasoningIntensity,
+    ServingNote,
 };
 use oath_inference::compatible::{CompatibleAdapter, CompatibleDeployment};
 use oath_inference::contract::{
@@ -318,39 +319,169 @@ async fn a_turns_calls_go_as_tool_calls_and_tool_messages_after_the_user_message
     assert_eq!(messages[6]["tool_call_id"], "operation_c");
 }
 
-// With a reasoning level, a server that reasons may want its reasoning sent
-// back with the calls, which the host does not keep, so each result is headed
-// by its call in the user message.
-#[tokio::test]
-async fn with_a_reasoning_level_each_result_is_headed_by_its_call_in_the_user_message() {
-    let server = support::Server::start(ok(said("done")), PATH).await;
+/// A deployment that reasons, and an adapter for it at `url`.
+fn reasoner(url: &str) -> CompatibleAdapter {
     adapter(deployment(
-        &server.url,
+        url,
         constraints(
             true,
             false,
             &[ReasoningIntensity::Off, ReasoningIntensity::Low],
         ),
     ))
-    .invoke(with_calls(with_tool(request(ReasoningIntensity::Low))))
-    .await
-    .unwrap();
-    let messages = server.requests()[0].body["messages"]
+}
+
+fn roles(body: &Value) -> Vec<&str> {
+    body["messages"]
         .as_array()
         .unwrap()
-        .clone();
-    let roles: Vec<&str> = messages
         .iter()
         .map(|m| m["role"].as_str().unwrap())
-        .collect();
-    assert_eq!(roles, ["system", "user"]);
-    let user = messages[1]["content"].as_str().unwrap();
-    assert!(
-        user.contains(
-            r#"the result of your call inspect.file {"path":"a.py"} (call operation_a):"#
-        ),
-        "{user}"
-    );
+        .collect()
+}
+
+const PAIRED: [&str; 7] = [
+    "system",
+    "user",
+    "assistant",
+    "tool",
+    "tool",
+    "assistant",
+    "tool",
+];
+
+// A turn's calls go as calls whatever level its model reasons at; a server that
+// refuses them so, or whose template cannot render them, is sent the call again
+// with each result headed by its call in the user message, its person told once,
+// and never again otherwise.
+#[tokio::test]
+async fn a_reasoning_models_calls_go_as_calls_until_its_server_refuses_them() {
+    let server = support::Server::start(ok(said("done")), PATH).await;
+    let asked = || with_calls(with_tool(request(ReasoningIntensity::Low)));
+    reasoner(&server.url).invoke(asked()).await.unwrap();
+    assert_eq!(roles(&server.requests()[0].body), PAIRED);
+
+    for (status, refusal) in [
+        (400, "Conversation roles must alternate user/assistant"),
+        (500, "Jinja Exception: tool calls are not supported here"),
+    ] {
+        let server = support::Server::answering(
+            move |body| {
+                if roles(body).contains(&"tool") {
+                    failing(status, json!({ "error": { "message": refusal } }))
+                } else {
+                    ok(said("done"))
+                }
+            },
+            PATH,
+        )
+        .await;
+        let adapter = reasoner(&server.url);
+        let result = adapter.invoke(asked()).await.unwrap();
+        assert_eq!(result.text(), "done");
+        assert_eq!(result.learned, Some(ServingNote::CallsAsText), "{refusal}");
+        assert_eq!(adapter.invoke(asked()).await.unwrap().learned, None);
+        let sent = server.requests();
+        assert_eq!(sent.len(), 3, "refused once: {refusal}");
+        for sent in &sent[1..] {
+            assert_eq!(roles(&sent.body), ["system", "user"]);
+            let user = sent.body["messages"][1]["content"].as_str().unwrap();
+            assert!(
+                user.contains(
+                    r#"the result of your call inspect.file {"path":"a.py"} (call operation_a):"#
+                ),
+                "{user}"
+            );
+        }
+    }
+}
+
+// The reasoning an answer's calls came with goes back with them, in the field
+// its server gave it in, streamed or whole; a server that takes none is sent the
+// call without it, its calls still calls; and one that refuses a call for want
+// of it is not held never to take one.
+#[tokio::test]
+async fn an_answers_reasoning_goes_back_with_its_calls_in_the_field_it_came_in() {
+    let call = json!([{
+        "id": "call_1", "type": "function",
+        "function": { "name": "inspect_file", "arguments": r#"{"path":"a.py"}"# }
+    }]);
+    for field in ["reasoning_content", "reasoning"] {
+        let mut message = json!({ "role": "assistant", "content": "", "tool_calls": call });
+        message[field] = json!("look in a.py first");
+        let whole = completion(message, "tool_calls", None);
+        let first = support::Server::start(ok(whole), PATH).await;
+        let kept = reasoner(&first.url)
+            .invoke(with_tool(request(ReasoningIntensity::Low)).keeping_reasoning(true))
+            .await
+            .unwrap();
+        let state = kept.reasoning_state.expect("the answer reasoned");
+        assert_eq!(state.tokens(), 6, "estimated, its server counting none");
+
+        // The answer that made one call, `operation_c`, carries it.
+        let carrying = || {
+            with_calls(with_tool(request(ReasoningIntensity::Low)))
+                .keeping_reasoning(true)
+                .carrying(oath_inference::contract::CarriedReasoning::sent(
+                    1,
+                    state.clone(),
+                ))
+        };
+        let server = support::Server::start(ok(said("done")), PATH).await;
+        let result = reasoner(&server.url).invoke(carrying()).await.unwrap();
+        assert_eq!(result.reasoning_carried.unwrap().sent, 1);
+        let body = &server.requests()[0].body;
+        assert_eq!(roles(body), PAIRED);
+        assert_eq!(body["messages"][5][field], "look in a.py first");
+        assert!(body["messages"][2].get(field).is_none(), "its own alone");
+
+        let strict = support::Server::answering(
+            move |body| {
+                if body.to_string().contains("look in a.py first") {
+                    failing(
+                        400,
+                        json!({ "error": { "message": "Extra inputs are not permitted" } }),
+                    )
+                } else {
+                    ok(said("done"))
+                }
+            },
+            PATH,
+        )
+        .await;
+        let adapter = reasoner(&strict.url);
+        let result = adapter.invoke(carrying()).await.unwrap();
+        assert_eq!(result.learned, Some(ServingNote::ReasoningNotCarried));
+        assert_eq!(result.reasoning_carried.unwrap().let_go, [1]);
+        adapter.invoke(carrying()).await.unwrap();
+        // It named nothing, so it was tried first without holding a call to its
+        // schema, which was not it, and is asked for again.
+        let sent = strict.requests();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(roles(&sent[3].body), PAIRED, "its calls are still calls");
+        assert_eq!(sent[3].body["tools"][0]["function"]["strict"], true);
+    }
+
+    let wanting = support::Server::answering(
+        |body| {
+            if roles(body).contains(&"tool") {
+                failing(
+                    400,
+                    json!({ "error": { "message": "Missing `reasoning_content` field" } }),
+                )
+            } else {
+                ok(said("done"))
+            }
+        },
+        PATH,
+    )
+    .await;
+    let adapter = reasoner(&wanting.url);
+    for _ in 0..2 {
+        let asked = with_calls(with_tool(request(ReasoningIntensity::Low)));
+        assert_eq!(adapter.invoke(asked).await.unwrap().learned, None);
+    }
+    assert_eq!(wanting.requests().len(), 4, "asked each time");
 }
 
 #[tokio::test]
@@ -417,9 +548,16 @@ async fn tools_and_a_schema_are_sent_only_where_declared() {
             "function": {
                 "name": "inspect_file",
                 "description": "read a file",
-                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": ["string", "null"] } },
+                    "required": ["path"],
+                    "additionalProperties": false
+                },
+                "strict": true
             }
-        })
+        }),
+        "held to its schema, a field that may be left out allowed to be null"
     );
     assert_eq!(
         sent.body["response_format"],
@@ -618,7 +756,8 @@ async fn a_refusal_is_a_refusal_item_and_not_an_error() {
     assert_eq!(
         result.items,
         vec![InferenceOutputItem::Refusal {
-            message: "No.".into()
+            message: "No.".into(),
+            category: None,
         }]
     );
 }
@@ -692,7 +831,7 @@ async fn each_servers_failures_are_normalized() {
             .await
             .unwrap_err();
         assert_eq!(error.class, class, "{}", error.message);
-        assert_eq!(error.reported_input_tokens, counted, "{}", error.message);
+        assert_eq!(error.reported_input_tokens(), counted, "{}", error.message);
     }
 }
 

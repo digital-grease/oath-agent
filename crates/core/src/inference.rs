@@ -389,11 +389,91 @@ pub struct Pricing {
     pub cached_input_micros_per_mtok: Option<u64>,
     /// Per million tokens written to cache, where priced apart.
     pub cache_write_micros_per_mtok: Option<u64>,
+    /// Per million tokens written to be kept longer than a provider keeps one
+    /// by default, where priced apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasting_cache_write_micros_per_mtok: Option<u64>,
     /// Per million reasoning tokens, where priced apart from output.
     pub reasoning_micros_per_mtok: Option<u64>,
+    /// What a call costs instead once its prompt is long, every token of it,
+    /// where its provider charges more for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long: Option<LongPricing>,
+}
+
+/// What a call with a long prompt costs, in micro-units of the accounting
+/// currency per million tokens of each class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct LongPricing {
+    /// The prompt it begins past, in tokens, those read from a cache counted.
+    pub over_input_tokens: u64,
+    /// Per million input tokens.
+    pub input_micros_per_mtok: u64,
+    /// Per million output tokens.
+    pub output_micros_per_mtok: u64,
+    /// Per million input tokens served from cache, where priced apart.
+    pub cached_input_micros_per_mtok: Option<u64>,
+    /// Per million tokens written to cache, where priced apart.
+    pub cache_write_micros_per_mtok: Option<u64>,
+    /// Per million tokens written to be kept longer than a provider keeps one
+    /// by default, where priced apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasting_cache_write_micros_per_mtok: Option<u64>,
 }
 
 impl Pricing {
+    /// The prices of a call whose prompt is `input` tokens: its long prompt's
+    /// where it is one.
+    #[must_use]
+    pub fn of_prompt(&self, input: u64) -> Self {
+        let Some(long) = self.long.filter(|long| input > long.over_input_tokens) else {
+            return Self {
+                long: None,
+                ..self.clone()
+            };
+        };
+        Self {
+            effective_from: self.effective_from,
+            input_micros_per_mtok: long.input_micros_per_mtok,
+            output_micros_per_mtok: long.output_micros_per_mtok,
+            cached_input_micros_per_mtok: long.cached_input_micros_per_mtok,
+            cache_write_micros_per_mtok: long.cache_write_micros_per_mtok,
+            lasting_cache_write_micros_per_mtok: long.lasting_cache_write_micros_per_mtok,
+            reasoning_micros_per_mtok: self.reasoning_micros_per_mtok,
+            long: None,
+        }
+    }
+
+    /// These prices as `percent` hundredths of them, each part of a micro-unit
+    /// counted whole.
+    #[must_use]
+    pub fn charged_at(&self, percent: u32) -> Self {
+        let at = |price: u64| {
+            let whole = (u128::from(price) * u128::from(percent)).div_ceil(100);
+            u64::try_from(whole).unwrap_or(u64::MAX)
+        };
+        Self {
+            effective_from: self.effective_from,
+            input_micros_per_mtok: at(self.input_micros_per_mtok),
+            output_micros_per_mtok: at(self.output_micros_per_mtok),
+            cached_input_micros_per_mtok: self.cached_input_micros_per_mtok.map(at),
+            cache_write_micros_per_mtok: self.cache_write_micros_per_mtok.map(at),
+            lasting_cache_write_micros_per_mtok: self.lasting_cache_write_micros_per_mtok.map(at),
+            reasoning_micros_per_mtok: self.reasoning_micros_per_mtok.map(at),
+            long: self.long.map(|long| LongPricing {
+                over_input_tokens: long.over_input_tokens,
+                input_micros_per_mtok: at(long.input_micros_per_mtok),
+                output_micros_per_mtok: at(long.output_micros_per_mtok),
+                cached_input_micros_per_mtok: long.cached_input_micros_per_mtok.map(at),
+                cache_write_micros_per_mtok: long.cache_write_micros_per_mtok.map(at),
+                lasting_cache_write_micros_per_mtok: long
+                    .lasting_cache_write_micros_per_mtok
+                    .map(at),
+            }),
+        }
+    }
+
     /// The most one input token can cost: a token sent fresh, read from
     /// cache or written to it, each class priced apart or else at the input
     /// price, as a call's cost is reckoned. A turn's input ceiling counts all
@@ -407,6 +487,7 @@ impl Pricing {
             self.input_micros_per_mtok,
             self.cached_input_micros_per_mtok,
             self.cache_write_micros_per_mtok,
+            self.lasting_cache_write_micros_per_mtok,
         )
     }
 
@@ -419,15 +500,22 @@ impl Pricing {
     }
 }
 
-/// The dearest of a fresh, a cached and a cache-written input token, the two
-/// latter at the input price where not priced apart: what
+/// The dearest of a fresh, a cached and a cache-written input token, each at the
+/// input price where not priced apart: what
 /// [`Pricing::dearest_input_micros_per_mtok`] and a declaration's price alike
-/// bound an input token at.
+/// bound an input token at. A write kept longer counts only where it is priced,
+/// since only a deployment asked to makes one.
 #[must_use]
-pub fn dearest_input(input: u64, cached: Option<u64>, cache_write: Option<u64>) -> u64 {
+pub fn dearest_input(
+    input: u64,
+    cached: Option<u64>,
+    cache_write: Option<u64>,
+    lasting_cache_write: Option<u64>,
+) -> u64 {
     input
         .max(cached.unwrap_or(input))
         .max(cache_write.unwrap_or(input))
+        .max(lasting_cache_write.unwrap_or(input))
 }
 
 /// A deployment's health as one host observes it. Closed: an observation,
@@ -1730,10 +1818,24 @@ pub struct Usage {
     pub output_tokens: u64,
     /// Reasoning tokens, where the provider bills them separately.
     pub reasoning_tokens: Option<u64>,
+    /// Of the tokens generated, those the model thought in, where its provider
+    /// says: counted in [`Self::output_tokens`] and never beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_tokens: Option<u64>,
     /// Input tokens served from provider cache.
     pub cached_input_tokens: Option<u64>,
     /// Tokens written to provider cache.
     pub cache_write_tokens: Option<u64>,
+    /// Of the tokens written to a cache, those written to be kept longer than
+    /// its provider keeps one by default: counted in
+    /// [`Self::cache_write_tokens`], and dearer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasting_cache_write_tokens: Option<u64>,
+    /// What the call is charged of its deployment's price, in hundredths,
+    /// where its provider said it served it another way than the price is for:
+    /// 200 for one put ahead of others at twice the price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_percent: Option<u32>,
     /// Cost in micro-units of the accounting currency.
     pub cost_micros: Option<u64>,
     /// Where `cost_micros` came from; present exactly when it is.
@@ -1955,6 +2057,10 @@ pub struct InferenceInvocation {
     /// runs, and on one ended before this was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<Billing>,
+    /// The invocation whose answer it goes on with, where its provider cut
+    /// that off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_invocation_id: Option<InvocationId>,
 }
 
 /// How much of a turn's reasoning state an invocation carried, counted,
@@ -2055,6 +2161,7 @@ impl AdmittedSpend {
     #[must_use]
     pub fn at(input: u64, output: u64, pricing: Option<&Pricing>) -> Self {
         let cost_micros = pricing.map(|pricing| {
+            let pricing = pricing.of_prompt(input);
             let millionths = u128::from(input)
                 * u128::from(pricing.dearest_input_micros_per_mtok())
                 + u128::from(output) * u128::from(pricing.dearest_output_micros_per_mtok());
@@ -2100,8 +2207,11 @@ pub fn charged(usage: &Usage, billing: Option<Billing>, admitted: Option<&Admitt
             input_tokens: usage.sent_input_tokens().max(admitted.input_tokens),
             output_tokens: usage.output_tokens.max(admitted.output_tokens),
             reasoning_tokens: usage.reasoning_tokens,
+            thinking_tokens: usage.thinking_tokens,
             cached_input_tokens: None,
             cache_write_tokens: None,
+            lasting_cache_write_tokens: None,
+            price_percent: usage.price_percent,
             cost_micros: match (usage.cost_micros, admitted.cost_micros) {
                 (Some(told), Some(most)) => Some(told.max(most)),
                 (told, most) => told.or(most),
@@ -2111,6 +2221,26 @@ pub fn charged(usage: &Usage, billing: Option<Billing>, admitted: Option<&Admitt
         },
         _ => *usage,
     }
+}
+
+/// Something about how a deployment serves that its person should know and no
+/// failure says. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
+pub enum ServingNote {
+    /// Its server refused the reasoning a turn carries from one call to the
+    /// next, so a turn on it goes on without, until the host restarts.
+    ReasoningNotCarried,
+    /// Its server refused a turn's calls as calls while its model reasons, so
+    /// each is written out with its result instead, until the host restarts.
+    CallsAsText,
+    /// A call's prompt is longer than this many tokens, past which every token
+    /// of the call costs its deployment's higher price.
+    LongPrompt {
+        /// Where the higher price begins.
+        over_input_tokens: u64,
+    },
 }
 
 /// The attempt index of an invocation that retries nothing.
@@ -2140,6 +2270,9 @@ pub enum RetryReason {
     Authentication,
     /// The credential lacked permission.
     Authorization,
+    /// The account could not pay: out of credit, or at a limit on what it may
+    /// spend.
+    Billing,
     /// The request exceeded the model's window.
     ContextOverflow,
     /// A parameter was not supported.
@@ -2178,6 +2311,7 @@ impl RetryReason {
             Self::Overloaded,
             Self::Authentication,
             Self::Authorization,
+            Self::Billing,
             Self::ContextOverflow,
             Self::UnsupportedParameter,
             Self::InvalidRequest,
@@ -3072,7 +3206,9 @@ mod tests {
             output_micros_per_mtok: 15_000_000,
             cached_input_micros_per_mtok: Some(300_000),
             cache_write_micros_per_mtok: Some(3_750_000),
+            lasting_cache_write_micros_per_mtok: None,
             reasoning_micros_per_mtok: None,
+            long: None,
         };
         let admitted = super::AdmittedSpend::at(1_000, 101, Some(&pricing));
         // 1,000 at the cache-write price, 3.75, and 101 at 15: 3,750 + 1,515.

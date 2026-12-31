@@ -247,6 +247,13 @@ fn every_colour_drawn_is_an_elements_and_every_element_is_drawn() {
         PublicEvent::AgentOutputDelta,
         serde_json::json!({ "invocation_id": "invocation_1", "text": "streaming words" }),
     );
+    for (what, text) in [("PROGRESS", "reading it"), ("REASONING", "which file")] {
+        said(
+            &mut state,
+            PublicEvent::AgentThinkingDelta,
+            serde_json::json!({ "invocation_id": "invocation_1", "said": what, "text": text }),
+        );
+    }
     ctrl(&mut state, 'o');
     look(&state);
     key(&mut state, KeyCode::Tab);

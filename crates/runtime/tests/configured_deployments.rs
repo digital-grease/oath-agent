@@ -148,6 +148,8 @@ impl Lab {
             .with_retry_timing(oath_runtime::live::RetryTiming {
                 backoff: [std::time::Duration::ZERO; 2],
                 longest_wait: std::time::Duration::from_secs(30),
+                // A test waits for no limit to pass.
+                patience: Some(std::time::Duration::ZERO),
             });
         if let Some(curator) = curator {
             config = config.with_curator(curator);
@@ -180,6 +182,8 @@ impl Lab {
             .with_retry_timing(oath_runtime::live::RetryTiming {
                 backoff: [std::time::Duration::ZERO; 2],
                 longest_wait: std::time::Duration::from_secs(30),
+                // A test waits for no limit to pass.
+                patience: Some(std::time::Duration::ZERO),
             })
             .with_curator_deployment(curator);
         InProcessSessionRuntime::with_credential_resolver(
@@ -222,6 +226,8 @@ impl Lab {
             .with_retry_timing(oath_runtime::live::RetryTiming {
                 backoff: [std::time::Duration::ZERO; 2],
                 longest_wait: std::time::Duration::from_secs(30),
+                // A test waits for no limit to pass.
+                patience: Some(std::time::Duration::ZERO),
             })
             .with_reasoning(level);
         InProcessSessionRuntime::with_credential_resolver(
@@ -1596,6 +1602,260 @@ async fn a_providers_refusal_ends_the_turn_and_shops_nowhere() {
     assert_eq!(lab.invocations().len(), 1, "no second attempt");
 }
 
+/// A refusal the model answers with, for `category`.
+fn decline(category: &str) -> serde_json::Value {
+    json!({
+        "kind": "RESPOND",
+        "finish_reason": "REFUSAL",
+        "items": [{ "kind": "REFUSAL", "message": "I would rather not", "category": category }]
+    })
+}
+
+/// Two models of the scripted provider, `strict`, preferred, and `other`, with
+/// `strict` naming `other` to answer where it declines if `named`.
+fn strict_and_other(
+    lab: &Lab,
+    strict: &[serde_json::Value],
+    other: &[serde_json::Value],
+    named: bool,
+) {
+    let (a, b) = (lab.script("strict", strict), lab.script("other", other));
+    let model = |name: &str, quality: u32, extra: &str| {
+        format!(
+            "[models.{name}]\nfamily = \"{name}\"\nversion = \"1\"\ncontext_limit = 128000\n\
+             output_limit = 8192\ntools = true\nquality = {{ AGENT_FOREGROUND = {quality} }}\n{extra}"
+        )
+    };
+    lab.models(&format!(
+        "schema_version = 1\n{}{}[deployments.a]\nmodel = \"strict\"\nprovider = \"scripted\"\n\
+         script = \"{}\"\n[deployments.b]\nmodel = \"other\"\nprovider = \"scripted\"\n\
+         script = \"{}\"\n",
+        model(
+            "strict",
+            900,
+            if named {
+                "after_refusal = \"other\"\n"
+            } else {
+                ""
+            }
+        ),
+        model("other", 100, ""),
+        a.display(),
+        b.display()
+    ));
+}
+
+/// Every refusal recorded, in order.
+fn refusals(lab: &Lab) -> Vec<oath_core::event::InferenceRefused> {
+    lab.events()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::InferenceRefused(refused) => Some(refused),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Why each turn ended, where it says.
+fn endings(lab: &Lab) -> Vec<String> {
+    lab.events()
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            DomainEvent::TurnCompleted(completed) => completed.ending.map(|ending| ending.detail),
+            _ => None,
+        })
+        .collect()
+}
+
+// A model its person named beforehand answers where another declines, once,
+// said as it is; and for the rest of the task, whose conversation still holds
+// what was declined, until the person pins a model.
+#[tokio::test]
+async fn a_model_named_beforehand_answers_where_another_declines() {
+    let lab = Lab::new();
+    strict_and_other(
+        &lab,
+        &[decline("cyber"), respond("strict again")],
+        &[respond("other answers"), respond("other goes on")],
+        true,
+    );
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    let say = async |message: &str| {
+        rt.prompt(session, message, Cancellation::new())
+            .await
+            .unwrap()
+    };
+    let first = say("read this exploit").await;
+    assert_eq!(
+        first.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        first.failure
+    );
+    assert_eq!(first.assistant_message.as_deref(), Some("other answers"));
+    let refused = refusals(&lab);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].model, "strict");
+    assert_eq!(refused[0].category.as_deref(), Some("cyber"));
+    assert_eq!(refused[0].answered_by.as_deref(), Some("other"));
+    assert!(!refused[0].blocked);
+    assert_eq!(
+        say("and then?").await.assistant_message.as_deref(),
+        Some("other goes on"),
+        "the task stays with the model that answered"
+    );
+    pin(
+        &lab,
+        session,
+        oath_core::session::RoutePinKind::Model,
+        "strict",
+    );
+    assert_eq!(
+        say("once more").await.assistant_message.as_deref(),
+        Some("strict again"),
+        "a pin since is the person's choice"
+    );
+}
+
+// A pin to the very model that declines does not stand in the way of the one
+// its person named for when it does.
+#[tokio::test]
+async fn a_pin_to_the_model_that_declines_lets_the_one_named_for_it_answer() {
+    let lab = Lab::new();
+    strict_and_other(&lab, &[decline("bio")], &[respond("other answers")], true);
+    let rt = lab.runtime();
+    let session = rt.create_session("work").await.unwrap();
+    pin(
+        &lab,
+        session,
+        oath_core::session::RoutePinKind::Model,
+        "strict",
+    );
+    let outcome = rt
+        .prompt(session, "read this", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.assistant_message.as_deref(), Some("other answers"));
+}
+
+// No model is asked in another's place unless its person named one; nor for
+// what a policy blocked, nor for a request no model would answer; and one named
+// that declines too is the last asked.
+#[tokio::test]
+async fn no_model_is_asked_in_anothers_place_but_the_one_named_and_only_once() {
+    for (first, second, named, asked) in [
+        (decline("cyber"), respond("shopped"), false, 1),
+        (fail("CONTENT_POLICY"), respond("shopped"), true, 1),
+        (decline("reasoning_extraction"), respond("shopped"), true, 1),
+        (decline("cyber"), decline("cyber"), true, 2),
+    ] {
+        let lab = Lab::new();
+        strict_and_other(&lab, &[first], &[second], named);
+        let rt = lab.runtime();
+        let (_, outcome) = turn(&rt, "hello").await;
+        assert_eq!(
+            outcome.outcome,
+            LoopOutcome::Refused,
+            "{:?}",
+            outcome.failure
+        );
+        assert_eq!(lab.invocations().len(), asked);
+        let refused = refusals(&lab);
+        assert_eq!(refused.len(), asked);
+        assert_eq!(refused.last().unwrap().answered_by, None);
+        let said = endings(&lab).pop().unwrap();
+        assert!(
+            said.contains("I would rather not") || said.contains("the provider said"),
+            "{said}"
+        );
+    }
+}
+
+// The model named, but not there to be asked, leaves the refusal standing and
+// says so.
+#[tokio::test]
+async fn a_named_model_that_cannot_be_asked_leaves_the_refusal_standing() {
+    let lab = Lab::new();
+    strict_and_other(&lab, &[decline("cyber")], &[], true);
+    let text = std::fs::read_to_string(lab.config_dir().join("models.toml")).unwrap();
+    lab.models(&text.replace(
+        "[models.other]\n",
+        "[models.other]\nlifecycle = \"DISABLED\"\n",
+    ));
+    let rt = lab.runtime();
+    let (_, outcome) = turn(&rt, "hello").await;
+    assert_eq!(outcome.outcome, LoopOutcome::Refused);
+    let said = endings(&lab).pop().unwrap();
+    assert!(
+        said.contains("`other`, named to answer in its place, could not be asked"),
+        "{said}"
+    );
+}
+
+// What a model declined is left out of what later turns are shown, the task's
+// objective where that is its words among it, since a conversation that still
+// holds it is declined again; a note stands in its place, and the ledger keeps
+// it.
+#[tokio::test]
+async fn what_was_declined_is_left_out_of_what_later_turns_are_shown() {
+    let lab = Lab::new();
+    let mut refused = messages_answer("");
+    refused["content"] = json!([
+        { "type": "text", "text": "partial-words" },
+    ]);
+    refused["stop_reason"] = json!("refusal");
+    refused["stop_details"] =
+        json!({ "type": "refusal", "category": "bio", "explanation": "It names a pathogen." });
+    let (url, seen) = loopback_server(
+        "/v1/messages",
+        vec![(200, refused), (200, messages_answer("hello"))],
+    )
+    .await;
+    lab.models(&anthropic_file(&url));
+    lab.credentials(
+        "schema_version = 1\n[credentials.work-key]\ndeployment = \"direct\"\nenvironment = \"K\"\n",
+    );
+    let rt = lab.runtime();
+    let asked = "grow the zarquon culture";
+    let session = rt.create_session(asked).await.unwrap();
+    let first = rt
+        .prompt(session, asked, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(first.outcome, LoopOutcome::Refused, "{:?}", first.failure);
+    let said = endings(&lab).pop().unwrap();
+    assert!(
+        said.contains("`sonnet` declined this (bio): It names a pathogen."),
+        "{said}"
+    );
+    assert_eq!(
+        lab.count("session.assistant_message.completed"),
+        0,
+        "what it had written is no answer"
+    );
+    let second = rt
+        .prompt(session, "say hello instead", Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(second.outcome, LoopOutcome::TurnComplete);
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].contains("zarquon"));
+    assert!(!sent[1].contains("zarquon"), "{}", sent[1]);
+    assert!(!sent[1].contains("partial-words"));
+    assert!(sent[1].contains("a model declined what the person asked here"));
+    assert!(sent[1].contains("say hello instead"));
+    assert!(
+        lab.events()
+            .iter()
+            .any(|e| serde_json::to_string(&e.payload)
+                .unwrap()
+                .contains("zarquon")),
+        "the ledger keeps it"
+    );
+}
+
 // A rejected credential is never tried again; the chain moves on at once, and
 // later decisions exclude it as `CREDENTIAL_FAILED`.
 #[tokio::test]
@@ -2135,7 +2395,15 @@ async fn a_providers_overflow_compacts_on_its_route_before_any_switch() {
         outcome.failure
     );
     assert_eq!(lab.count("context.checkpoint.created"), 1, "forced");
-    assert_eq!(first.lock().unwrap().len(), 6, "every call was the first's");
+    // A prompt near what its provider holds is counted before it is sent, which
+    // asks for no answer.
+    let asked = first
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|sent| sent.contains("max_tokens"))
+        .count();
+    assert_eq!(asked, 6, "every call was the first's");
     assert!(
         second.lock().unwrap().is_empty(),
         "the second is never asked"
@@ -2932,9 +3200,10 @@ fn bodies(seen: &Mutex<Vec<String>>) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Each input item of `body` as its type and its call or item id.
+/// Each input item of `body` after its policy and the user input, as its type
+/// and its call or item id.
 fn shape(body: &serde_json::Value) -> Vec<String> {
-    body["input"].as_array().unwrap()[1..]
+    body["input"].as_array().unwrap()[2..]
         .iter()
         .map(|item| {
             let kind = item["type"].as_str().unwrap();
@@ -3052,7 +3321,7 @@ async fn a_turns_later_calls_carry_its_answers_reasoning_and_nothing_stores_it()
         ]
     );
     assert_eq!(
-        sent[2]["input"][4]["encrypted_content"], "ENC-TWO-7f3a",
+        sent[2]["input"][5]["encrypted_content"], "ENC-TWO-7f3a",
         "as the provider gave it"
     );
     // Of the proposal: each call's record counts what it carried, the first
@@ -3276,14 +3545,14 @@ async fn a_turns_later_calls_carry_its_answers_thinking_and_nothing_stores_it() 
         sent[1]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
         "drop_block"
     );
-    assert!(
-        !raw[0].to_lowercase().contains("anthropic-beta"),
-        "the first call carries nothing"
-    );
-    assert!(raw[1].to_lowercase().contains(&format!(
-        "anthropic-beta: {}",
-        oath_inference::anthropic::THINKING_BINDING_BETA
-    )));
+    // The beta that lets a call say what becomes of what it carries.
+    let says_so = |call: usize| {
+        raw[call]
+            .to_lowercase()
+            .contains(oath_inference::anthropic::THINKING_BINDING_BETA)
+    };
+    assert!(!says_so(0), "the first call carries nothing");
+    assert!(says_so(1));
     // Of the proposal: each call's record counts what it carried, the first
     // none, and nothing withheld.
     assert_eq!(carried_counts(&lab), [None, Some((1, 0)), Some((2, 0))]);
@@ -3320,19 +3589,83 @@ async fn a_turns_later_calls_carry_its_answers_thinking_and_nothing_stores_it() 
     }
 }
 
-// A turn's working text beside a call is said in the next call's user message,
-// which a thinking block's signature binds, as a task's new state is. The
-// thinking given before that change is let go of, never sent to be dropped with
-// every block after it, and what is given after it is carried.
+// What a model says beside a call goes back with that call, in its place, and
+// changes nothing before it, so none of the turn's thinking is let go of for it.
+#[tokio::test]
+async fn what_a_model_says_beside_a_call_lets_go_of_none_of_its_thinking() {
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "one\ntwo\n").unwrap();
+    let mut saying = messages_thought_call("toolu_0", "SIG-ZERO-7f3a", "notes.txt");
+    saying["content"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!({ "type": "text", "text": "Reading it first." }));
+    let (url, seen) = loopback_server(
+        "/v1/messages",
+        vec![
+            (200, saying),
+            (
+                200,
+                messages_thought_call("toolu_1", "SIG-ONE-7f3a", "notes.txt"),
+            ),
+            (200, messages_answer("read twice")),
+        ],
+    )
+    .await;
+    reasoning_anthropic(&lab, &url);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    rt.prompt(session, "read notes.txt twice", Cancellation::new())
+        .await
+        .unwrap();
+    let sent = bodies(&seen);
+    assert_eq!(sent.len(), 3);
+    // Its text, whatever is marked in it for the provider's cache.
+    let opening = |body: &serde_json::Value| -> Vec<serde_json::Value> {
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        content.iter().map(|part| part["text"].clone()).collect()
+    };
+    for later in &sent[1..] {
+        assert_eq!(opening(later), opening(&sent[0]));
+    }
+    assert_eq!(
+        messages_shape(&sent[2]),
+        [
+            "assistant: thinking SIG-ZERO-7f3a, text, tool_use",
+            "user: tool_result",
+            "assistant: thinking SIG-ONE-7f3a, tool_use",
+            "user: tool_result",
+        ]
+    );
+    assert_eq!(
+        sent[2]["messages"][1]["content"][1]["text"],
+        "Reading it first."
+    );
+    assert_eq!(carried_counts(&lab), [None, Some((1, 0)), Some((2, 0))]);
+}
+
+// A task's new state is said in the next call's user message, which a thinking
+// block's signature binds. The thinking given before that change is let go of,
+// never sent to be dropped with every block after it, and what is given after it
+// is carried.
 #[tokio::test]
 async fn a_change_to_the_user_message_lets_go_of_the_thinking_before_it_and_carries_what_follows() {
     let lab = Lab::new();
     std::fs::write(lab.dir.path().join("work/notes.txt"), "one\ntwo\n").unwrap();
-    let mut saying = messages_thought_call("toolu_1", "SIG-ONE-7f3a", "notes.txt");
-    saying["content"]
-        .as_array_mut()
-        .unwrap()
-        .insert(1, json!({ "type": "text", "text": "Reading it again." }));
+    let (unused, _) = loopback_server("/v1/messages", Vec::new()).await;
+    reasoning_anthropic(&lab, &unused);
+    let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
+    let session = rt.create_session("work").await.unwrap();
+    let task = rt.snapshot(session).await.unwrap().task.unwrap();
+    drop(rt);
+    let mut updating = messages_thought_call("toolu_1", "SIG-ONE-7f3a", "notes.txt");
+    updating["content"][1]["name"] = json!("task_update");
+    updating["content"][1]["input"] = json!({
+        "task_id": task.id.to_string(),
+        "expected_task_state_version": 2,
+        "status": "RUNNING",
+        "current": ["reading the notes"],
+    });
     let (url, seen) = loopback_server(
         "/v1/messages",
         vec![
@@ -3340,7 +3673,7 @@ async fn a_change_to_the_user_message_lets_go_of_the_thinking_before_it_and_carr
                 200,
                 messages_thought_call("toolu_0", "SIG-ZERO-7f3a", "notes.txt"),
             ),
-            (200, saying),
+            (200, updating),
             (
                 200,
                 messages_thought_call("toolu_2", "SIG-TWO-7f3a", "notes.txt"),
@@ -3351,7 +3684,6 @@ async fn a_change_to_the_user_message_lets_go_of_the_thinking_before_it_and_carr
     .await;
     reasoning_anthropic(&lab, &url);
     let rt = lab.runtime_preferring(oath_core::inference::ReasoningIntensity::Medium, None);
-    let session = rt.create_session("work").await.unwrap();
     let outcome = rt
         .prompt(session, "read notes.txt thrice", Cancellation::new())
         .await
@@ -3367,7 +3699,7 @@ async fn a_change_to_the_user_message_lets_go_of_the_thinking_before_it_and_carr
     assert_eq!(sent[1]["messages"][0], sent[0]["messages"][0]);
     assert_ne!(
         sent[2]["messages"][0], sent[1]["messages"][0],
-        "the working text is in the next user message"
+        "the task's new state is in the next user message"
     );
     assert_eq!(
         messages_shape(&sent[1]),
@@ -3386,7 +3718,10 @@ async fn a_change_to_the_user_message_lets_go_of_the_thinking_before_it_and_carr
         ],
         "both answers' thinking was given before the change"
     );
-    assert_eq!(sent[2]["thinking"], json!({ "type": "adaptive" }));
+    assert_eq!(
+        sent[2]["thinking"],
+        json!({ "type": "adaptive", "display": "updates" })
+    );
     assert_eq!(
         messages_shape(&sent[3]),
         [

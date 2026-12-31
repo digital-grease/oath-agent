@@ -3,8 +3,8 @@
 //! The three live providers stream as server-sent events: a field a line,
 //! `event:` and `data:`, an event ended by a blank line. [`SseReader`]
 //! reads them from chunks however a connection splits them, bounded.
-//! `drive` runs one streamed answer: it reads the body within the call's
-//! deadline, hands each event to the adapter's `Assembler`, which turns its
+//! `drive` runs one streamed answer: it reads the body within its bounds,
+//! hands each event to the adapter's `Assembler`, which turns its
 //! provider's events into [`StreamEvent`]s and, at its end, the same
 //! [`InferenceResult`] the adapter's whole answer reads as, and stops when
 //! asked to or when nobody is listening.
@@ -14,7 +14,10 @@
 //!
 //! # A stream that goes quiet
 //!
-//! A stream has two bounds beside its deadline, [`StreamBounds`]: the first
+//! A stream still giving its answer is not ended by a clock: a long answer at a
+//! high effort takes longer than any bound that would catch a hung one, and one
+//! ended part way is paid for and begun again. What ends a stream is its going
+//! quiet, by two bounds, [`StreamBounds`]: the first
 //! event, of any kind, a comment or a `ping` included, must arrive within
 //! [`FIRST_EVENT`] of the response's head; and the events that carry the
 //! answer, text, reasoning, a call's arguments, a usage or the event that ends
@@ -27,6 +30,8 @@
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
+
+use oath_core::inference::ReasoningIntensity;
 
 use crate::contract::{InferenceResult, InferenceStream, StreamEvent};
 use crate::error::{ErrorClass, ProviderError, StreamBound};
@@ -54,18 +59,30 @@ pub const FIRST_EVENT: Duration = Duration::from_secs(60);
 /// comment or a `ping` not counting.
 ///
 /// **Provisional**: long enough for a reasoning model that streams its
-/// reasoning, while a provider that does not stream it sends keep-alives,
-/// which this bound does not count; the prior art settled near the same.
+/// reasoning, or an event for it. One that says nothing while it reasons is
+/// given longer ([`StreamBounds::silent_at`]).
 pub const STALL: Duration = Duration::from_secs(300);
 
-/// A stream's two bounds beside its deadline: a deployment's
-/// `first_event_seconds` and `stall_seconds`, or [`FIRST_EVENT`] and [`STALL`].
+/// How long a stream may go on in all, answering or not.
+///
+/// The providers' own: Anthropic works on one request for sixty minutes, and
+/// what is still open after that is no answer. A server of one's own may be
+/// slower than any provider and has none.
+pub const LONGEST: Duration = Duration::from_secs(3_600);
+
+/// What ends a stream: a deployment's `first_event_seconds`, `stall_seconds`
+/// and `timeout_seconds`, or [`FIRST_EVENT`], [`STALL`] and [`LONGEST`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamBounds {
     /// From the response's head to its first event of any kind.
     pub first_event: Duration,
     /// Between events that carry the answer.
     pub stall: Duration,
+    /// Whether its person set [`Self::stall`], which nothing then widens.
+    pub stall_set: bool,
+    /// From the response's head to its end, however much it is answering;
+    /// nothing where only its going quiet ends it.
+    pub longest: Option<Duration>,
 }
 
 impl Default for StreamBounds {
@@ -73,7 +90,34 @@ impl Default for StreamBounds {
         Self {
             first_event: FIRST_EVENT,
             stall: STALL,
+            stall_set: false,
+            longest: Some(LONGEST),
         }
+    }
+}
+
+impl StreamBounds {
+    /// These bounds for a model that reasons at `level` and gives no sign of
+    /// it: it may say nothing for as long as it thinks, which grows with what
+    /// was asked, so quiet is no sign that it hangs. A connection that is gone
+    /// is found by the transport, which asks the other end.
+    ///
+    /// **Provisional**, the lengths: twice as long for each level, to the
+    /// longest a provider works at all.
+    #[must_use]
+    pub const fn silent_at(mut self, level: ReasoningIntensity) -> Self {
+        if self.stall_set {
+            return self;
+        }
+        let times = match level {
+            ReasoningIntensity::Off | ReasoningIntensity::Minimal | ReasoningIntensity::Low => 1,
+            ReasoningIntensity::Medium => 2,
+            ReasoningIntensity::High => 4,
+            ReasoningIntensity::Xhigh => 8,
+            _ => 12,
+        };
+        self.stall = Duration::from_secs(self.stall.as_secs() * times);
+        self
     }
 }
 
@@ -229,11 +273,22 @@ pub(crate) trait Assembler: Send + 'static {
     fn usage_so_far(&self) -> Option<oath_core::inference::Usage> {
         None
     }
+
+    /// What has arrived of the answer so far, which a stream lost before its
+    /// end keeps: what was paid for need not be written again.
+    fn so_far(&self) -> Option<crate::contract::Arrived> {
+        None
+    }
 }
 
 /// `error`, a stream's failure before its end, carrying what `assembler` has
-/// of the call's usage where it carries none of its own.
+/// of the call's usage where it carries none of its own, and of its answer.
 fn lost<A: Assembler>(assembler: &A, error: ProviderError) -> ProviderError {
+    let error = if error.arrived().is_none() {
+        error.with_arrived(assembler.so_far())
+    } else {
+        error
+    };
     match (&error.usage, assembler.usage_so_far()) {
         (None, Some(usage)) => error.with_usage(usage),
         _ => error,
@@ -303,10 +358,15 @@ async fn begins_as_events(response: &mut StreamingResponse) -> bool {
 }
 
 /// An answer read whole, delivered as the events a stream of it would have
-/// made: its text, its tool calls, its usage, and the answer last.
-pub(crate) fn answered(result: InferenceResult) -> InferenceStream {
+/// made: what is left of its provider's limits, its text, its tool calls, its
+/// usage, and the answer last.
+pub(crate) fn answered(mut result: InferenceResult) -> InferenceStream {
     use crate::contract::InferenceOutputItem;
     let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
+    let allowances = std::mem::take(&mut result.allowances);
+    if !allowances.is_empty() {
+        events.push(Ok(StreamEvent::Opened { allowances }));
+    }
     for item in &result.items {
         match item {
             InferenceOutputItem::AssistantText { text } if !text.is_empty() => {
@@ -332,24 +392,25 @@ pub(crate) fn cut_short() -> ProviderError {
     )
 }
 
-/// Run `response`'s body through `assembler` within `deadline` and its
-/// `bounds`, sending each stream event as it is made and the answer last.
+/// Run `response`'s body through `assembler` within `bounds`, sending what is
+/// left of its provider's limits first, each stream event as it is made and the
+/// answer last.
 /// The body is read only as fast as the stream is; dropping the stream
 /// stops the read, and so does `stop`. `finished` runs once the read has
 /// ended, however it ended.
 pub(crate) fn drive<A: Assembler>(
     response: StreamingResponse,
     mut assembler: A,
-    timeout: Duration,
     bounds: StreamBounds,
     mut stop: tokio::sync::oneshot::Receiver<()>,
     finished: Box<dyn FnOnce() + Send>,
     reached: Option<oath_core::inference::PolicyTag>,
 ) -> InferenceStream {
     let (tx, rx) = tokio::sync::mpsc::channel(EVENTS_IN_FLIGHT);
-    // The head has arrived: the deadline and both bounds count from here.
+    // The head has arrived: every bound counts from here.
     let head = tokio::time::Instant::now();
-    let deadline = head + timeout;
+    let deadline = bounds.longest.map(|longest| head + longest);
+    let allowances = crate::allowance::read(|name| response.header(name));
     tokio::spawn(async move {
         let finished = finished;
         let mut body = response.body;
@@ -364,6 +425,10 @@ pub(crate) fn drive<A: Assembler>(
             async move { tx.send(item).await.is_ok() }
         };
         let failed = |error: ProviderError| error.with_reached(reached);
+        // Said as the call is taken: what is left when it ends is another's.
+        if !allowances.is_empty() {
+            send(Ok(StreamEvent::Opened { allowances })).await;
+        }
         let outcome: Result<InferenceResult, ProviderError> = 'read: loop {
             // The nearer of the deadline and the bound now in force.
             let (bound, since, limit) = if heard {
@@ -373,7 +438,10 @@ pub(crate) fn drive<A: Assembler>(
             };
             let quiet_until = since + limit;
             let chunk = tokio::select! {
-                chunk = tokio::time::timeout_at(deadline.min(quiet_until), body.next()) => chunk,
+                chunk = tokio::time::timeout_at(
+                    deadline.map_or(quiet_until, |deadline| deadline.min(quiet_until)),
+                    body.next(),
+                ) => chunk,
                 _ = &mut stop => {
                     break 'read Err(lost(
                         &assembler,
@@ -383,7 +451,7 @@ pub(crate) fn drive<A: Assembler>(
             };
             let comments = reader.comments();
             let events = match chunk {
-                Err(_) if quiet_until < deadline => {
+                Err(_) if deadline.is_none_or(|deadline| quiet_until < deadline) => {
                     let said = match bound {
                         StreamBound::FirstEvent => format!(
                             "the provider's stream sent nothing for {limit:?} after its response \
@@ -404,7 +472,11 @@ pub(crate) fn drive<A: Assembler>(
                         &assembler,
                         ProviderError::new(
                             ErrorClass::Timeout,
-                            format!("the provider's stream did not finish within {timeout:?}"),
+                            format!(
+                                "the provider's stream was still going after {:?}, the longest \
+                                 one may take",
+                                bounds.longest.unwrap_or_default()
+                            ),
                         ),
                     ));
                 }
@@ -631,6 +703,9 @@ mod tests {
                     reasoning_state: None,
                     reasoning_carried: None,
                     reasoning_unkept: None,
+                    learned: None,
+                    unfinished: None,
+                    allowances: Vec::new(),
                     reached: None,
                 });
             } else {
@@ -665,6 +740,14 @@ mod tests {
         )
     }
 
+    /// The default bounds, but a stream's longest.
+    fn within(longest: Duration) -> StreamBounds {
+        StreamBounds {
+            longest: Some(longest),
+            ..StreamBounds::default()
+        }
+    }
+
     // The text arrives as it is read, and the answer last.
     #[tokio::test]
     async fn a_driven_stream_sends_each_event_then_its_answer() {
@@ -677,8 +760,7 @@ mod tests {
         let events: Vec<_> = drive(
             response(Box::pin(body)),
             Echo,
-            Duration::from_secs(5),
-            StreamBounds::default(),
+            within(Duration::from_secs(5)),
             stopped,
             on_finish,
             None,
@@ -701,8 +783,7 @@ mod tests {
         let mut stream = drive(
             response(Box::pin(futures_util::stream::pending())),
             Echo,
-            Duration::from_secs(60),
-            StreamBounds::default(),
+            within(Duration::from_secs(60)),
             stopped,
             on_finish,
             None,
@@ -718,8 +799,7 @@ mod tests {
         let mut stream = drive(
             response(Box::pin(futures_util::stream::pending())),
             Echo,
-            Duration::from_millis(50),
-            StreamBounds::default(),
+            within(Duration::from_millis(50)),
             stopped,
             on_finish,
             None,
@@ -740,8 +820,7 @@ mod tests {
                 b"data: one\n\n".to_vec()
             )]))),
             Echo,
-            Duration::from_secs(5),
-            StreamBounds::default(),
+            within(Duration::from_secs(5)),
             stopped,
             on_finish,
             None,
@@ -764,8 +843,7 @@ mod tests {
         let mut stream = drive(
             response(Box::pin(body)),
             Echo,
-            Duration::from_secs(60),
-            StreamBounds::default(),
+            within(Duration::from_secs(60)),
             stopped,
             on_finish,
             None,
@@ -797,15 +875,7 @@ mod tests {
     ) -> (Vec<String>, ProviderError) {
         let (_stop, stopped) = tokio::sync::oneshot::channel();
         let (_, on_finish) = flag();
-        let mut stream = drive(
-            response(body),
-            Echo,
-            Duration::from_secs(3_600),
-            bounds,
-            stopped,
-            on_finish,
-            None,
-        );
+        let mut stream = drive(response(body), Echo, bounds, stopped, on_finish, None);
         let mut texts = Vec::new();
         while let Some(event) = stream.next().await {
             match event {
@@ -872,6 +942,7 @@ mod tests {
         let bounds = StreamBounds {
             first_event: Duration::from_secs(5),
             stall: Duration::from_secs(20),
+            ..StreamBounds::default()
         };
         let (texts, error) = ended(
             paced(vec![
@@ -905,8 +976,7 @@ mod tests {
         let mut stream = drive(
             response(Box::pin(body)),
             Echo,
-            Duration::from_secs(120),
-            StreamBounds::default(),
+            within(Duration::from_secs(120)),
             stopped,
             on_finish,
             None,
@@ -921,6 +991,52 @@ mod tests {
         assert_eq!(error.class, ErrorClass::Timeout);
         assert_eq!(error.stalled, None, "a deadline is not a stall");
         assert_eq!(began.elapsed(), Duration::from_secs(120));
+    }
+
+    // An answer that keeps coming is not ended for how long it takes: past ten
+    // minutes, and on a server of one's own past any time at all.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_still_coming_is_not_ended_by_a_clock() {
+        for (minutes, longest) in [(50, Some(LONGEST)), (300, None)] {
+            let beats = (0..minutes)
+                .map(|_| (Duration::from_secs(60), "data: more\n\n"))
+                .chain([(Duration::from_secs(60), "data: end\n\n")])
+                .collect();
+            let (_stop, stopped) = tokio::sync::oneshot::channel();
+            let (_, on_finish) = flag();
+            let events: Vec<_> = drive(
+                response(paced(beats)),
+                Echo,
+                StreamBounds {
+                    longest,
+                    ..StreamBounds::default()
+                },
+                stopped,
+                on_finish,
+                None,
+            )
+            .collect()
+            .await;
+            assert_eq!(events.len(), minutes + 1);
+            assert!(matches!(events.last(), Some(Ok(StreamEvent::Completed(_)))));
+        }
+    }
+
+    // A model that says nothing while it reasons is given longer the harder it
+    // was asked to, unless its person said how long quiet may last.
+    #[test]
+    fn quiet_is_borne_longer_the_harder_a_silent_model_was_asked_to_think() {
+        let at = |level| StreamBounds::default().silent_at(level).stall;
+        assert_eq!(at(ReasoningIntensity::Off), STALL);
+        assert_eq!(at(ReasoningIntensity::Medium), 2 * STALL);
+        assert_eq!(at(ReasoningIntensity::High), 4 * STALL);
+        assert_eq!(at(ReasoningIntensity::Max), LONGEST);
+        let set = StreamBounds {
+            stall: Duration::from_secs(90),
+            stall_set: true,
+            ..StreamBounds::default()
+        };
+        assert_eq!(set.silent_at(ReasoningIntensity::Max), set);
     }
 
     #[test]

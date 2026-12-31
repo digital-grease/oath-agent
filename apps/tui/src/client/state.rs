@@ -91,6 +91,12 @@ pub enum Kind {
     Answer,
     /// The agent's answer as it streams, until its call completes.
     Streaming,
+    /// What the agent writes for the person as it works, apart from its
+    /// answer.
+    Progress,
+    /// The agent's reasoning, as its provider or its server gives it: shown by
+    /// this client while it is open, and recorded nowhere.
+    Thinking,
     /// A tool call and what it came to.
     Tool,
     /// A turn's end, or its waiting.
@@ -119,8 +125,17 @@ pub struct Message {
     /// head and all it came to, folded or not, so a search and a copy reach
     /// the whole.
     pub text: String,
-    /// The model call a streaming answer belongs to.
-    invocation: Option<String>,
+    /// The model call an arriving block's text is from.
+    pub(super) invocation: Option<String>,
+    /// Whether more of it may arrive.
+    pub(super) arriving: bool,
+    /// How much of it a call that was cut off had written, where another goes
+    /// on with it: what stays where that one fails.
+    pub(super) held: Option<usize>,
+    /// Whether it is to go: what a call that failed had written.
+    pub(super) settled: bool,
+    /// How a model's reasoning is folded; `None` for any other message.
+    pub(super) thought: Option<super::thinking::Thought>,
     /// The file a tool call changed, and its first changed line, which
     /// `o` opens.
     pub change: Option<Change>,
@@ -163,7 +178,9 @@ pub const GAP_LINE: usize = usize::MAX - 1;
 pub const fn gap(before: Kind, kind: Kind) -> bool {
     match kind {
         Kind::Prompt | Kind::Answer | Kind::Streaming | Kind::Turn | Kind::Failure => true,
-        Kind::Tool => !matches!(before, Kind::Tool),
+        // What the agent says as it works stands with the calls it speaks of.
+        Kind::Progress | Kind::Thinking => !matches!(before, Kind::Progress | Kind::Thinking),
+        Kind::Tool => !matches!(before, Kind::Tool | Kind::Progress | Kind::Thinking),
         Kind::Snapshot => matches!(before, Kind::Banner),
         Kind::Note | Kind::Event | Kind::Banner => false,
     }
@@ -318,6 +335,10 @@ impl Message {
             kind,
             text: drawable(text),
             invocation: None,
+            arriving: false,
+            held: None,
+            settled: false,
+            thought: None,
             change: None,
             fold: None,
             mark: None,
@@ -394,6 +415,15 @@ impl Message {
         self.hangs.iter().find(|hang| hang.line == line)
     }
 
+    /// Whether only its first line is drawn: a call's or a thought's, folded.
+    pub(super) fn folded(&self) -> bool {
+        self.fold.as_ref().is_some_and(|fold| !fold.open)
+            || self
+                .thought
+                .as_ref()
+                .is_some_and(super::thinking::Thought::folded)
+    }
+
     /// Its rows to be wrapped again at the next draw.
     pub(crate) fn unwrap_rows(&self) {
         *self.rows.borrow_mut() = None;
@@ -415,14 +445,14 @@ impl Message {
 
     /// The message's rows at `width`, as wrapped once and kept: a folded
     /// call's head alone.
-    fn rows(&self, index: usize, width: usize) -> Vec<Row> {
+    pub(super) fn rows(&self, index: usize, width: usize) -> Vec<Row> {
         let mut kept = self.rows.borrow_mut();
         if let Some((at, rows)) = kept.as_ref()
             && *at == width
         {
             return rows.clone();
         }
-        let folded = self.fold.as_ref().is_some_and(|fold| !fold.open);
+        let folded = self.folded();
         let mut rows = Vec::new();
         if self.kind == Kind::Banner {
             // Drawn whole or not at all, never cut.
@@ -953,7 +983,7 @@ impl ClientState {
     }
 
     /// The width the transcript wraps to.
-    fn width(&self) -> usize {
+    pub(super) fn width(&self) -> usize {
         usize::from(self.areas().transcript.width).max(1)
     }
 
@@ -1006,14 +1036,14 @@ impl ClientState {
     }
 
     /// The first row the view shows.
-    fn top(&self) -> usize {
+    pub(super) fn top(&self) -> usize {
         self.total_rows()
             .saturating_sub(self.height() + self.offset)
     }
 
     /// The first row of the message at `index`, the blank row before it
     /// among its own.
-    fn row_start(&self, index: usize) -> usize {
+    pub(super) fn row_start(&self, index: usize) -> usize {
         let width = self.width();
         (0..index)
             .map(|at| self.messages[at].rows(at, width).len() + usize::from(self.gap_before(at)))
@@ -1199,42 +1229,20 @@ impl ClientState {
             // An answer as it streams, a block of its own until its call
             // completes and the message it made arrives.
             PublicEvent::AgentOutputDelta => {
-                let invocation = field("invocation_id");
                 let text = field("text").unwrap_or_default();
-                let width = self.width();
-                let streaming = self.messages.iter().rposition(|message| {
-                    message.kind == Kind::Streaming && message.invocation == invocation
-                });
-                if let Some(index) = streaming {
-                    let below_top = self.offset > 0 && self.row_start(index) >= self.top();
-                    let message = &mut self.messages[index];
-                    let before = message.rows(index, width).len();
-                    message
-                        .source
-                        .get_or_insert_with(String::new)
-                        .push_str(&drawable(&text));
-                    message.render("");
-                    let after = message.rows(index, width).len();
-                    // Its rows grew within or beneath a view standing above
-                    // the end, which stays on what it showed.
-                    if below_top {
-                        self.offset += after.saturating_sub(before);
-                    }
-                    self.research();
-                } else {
-                    let mut message = Message::new(Kind::Streaming, &text);
-                    message.invocation = invocation;
-                    self.push(message);
-                }
+                self.arrives(Kind::Streaming, field("invocation_id"), &text);
                 return;
             }
-            PublicEvent::InferenceInvocationCompleted => {
-                let invocation = field("invocation_id");
-                self.remove_streaming(|message| message.invocation == invocation);
+            PublicEvent::AgentThinkingDelta => {
+                self.thinks(frame);
+                return;
             }
-            PublicEvent::AssistantMessageCompleted => {
-                self.remove_streaming(|_| true);
+            PublicEvent::InferenceInvocationCompleted => self.call_ended(frame),
+            PublicEvent::AssistantProgressRecorded => {
+                self.progress_recorded(frame);
+                return;
             }
+            PublicEvent::AssistantMessageCompleted => self.nothing_more_arrives(),
             // A Ctrl-C cancels a running turn; the turn's changed files are its
             // own.
             PublicEvent::TurnStarted => {
@@ -1242,7 +1250,10 @@ impl ClientState {
                 self.changes.clear();
                 self.requested.clear();
             }
-            PublicEvent::TurnCompleted => self.turn_running = false,
+            PublicEvent::TurnCompleted => {
+                self.turn_running = false;
+                self.nothing_more_arrives();
+            }
             _ => {}
         }
         // A change a tool call asked for, and the file it changed once its
@@ -1373,7 +1384,7 @@ impl ClientState {
 
     /// `change` made, the view kept on what it showed: the row at its top
     /// stays there, or where that row is folded away, its message's first.
-    fn keep_view(&mut self, change: impl FnOnce(&mut Self)) {
+    pub(super) fn keep_view(&mut self, change: impl FnOnce(&mut Self)) {
         let width = self.width();
         let anchor = self
             .rows(width)
@@ -1403,6 +1414,11 @@ impl ClientState {
         let Some(message) = self.messages.get_mut(index) else {
             return false;
         };
+        if let Some(thought) = &mut message.thought {
+            thought.open = open;
+            message.redraw_arriving();
+            return true;
+        }
         let Some(fold) = &mut message.fold else {
             return false;
         };
@@ -1416,12 +1432,10 @@ impl ClientState {
     /// The tool call at `index` opened where it is folded, folded where it
     /// is open, its head kept where it stood.
     pub(crate) fn toggle_call(&mut self, index: usize) -> bool {
-        let Some(open) = self
-            .messages
-            .get(index)
-            .and_then(|message| message.fold.as_ref())
-            .map(|fold| !fold.open)
-        else {
+        let Some(open) = self.messages.get(index).and_then(|message| {
+            let thought = message.thought.as_ref().map(|thought| !thought.open);
+            thought.or_else(|| message.fold.as_ref().map(|fold| !fold.open))
+        }) else {
             return false;
         };
         self.keep_view(|state| {
@@ -1447,13 +1461,13 @@ impl ClientState {
         });
     }
 
-    /// Remove the streaming blocks `which` names, keeping the selection
+    /// Remove the blocks still arriving that `which` names, keeping the selection
     /// and the search on the messages they named.
-    fn remove_streaming(&mut self, which: impl Fn(&Message) -> bool) {
+    pub(super) fn remove_arriving(&mut self, which: impl Fn(&Message) -> bool) {
         let mut index = self.messages.len();
         while index > 0 {
             index -= 1;
-            if self.messages[index].kind == Kind::Streaming && which(&self.messages[index]) {
+            if self.messages[index].arriving && which(&self.messages[index]) {
                 let before = self.total_rows();
                 let below_top = self.offset > 0 && self.row_start(index) >= self.top();
                 self.messages.remove(index);
@@ -2448,10 +2462,7 @@ impl ClientState {
             .as_ref()
             .and_then(|search| search.current.and_then(|i| search.matches.get(i).copied()));
         if let Some(found) = found {
-            let folded = self.messages[found.message]
-                .fold
-                .as_ref()
-                .is_some_and(|fold| !fold.open);
+            let folded = self.messages[found.message].folded();
             if folded && found.line > 0 {
                 self.keep_view(|state| {
                     state.set_open(found.message, true);
