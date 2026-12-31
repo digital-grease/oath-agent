@@ -130,6 +130,9 @@ pub struct Target {
     /// The most squares, of so many pixels a side, an image may cover, past
     /// which the provider refuses it.
     pub squares: Option<Squares>,
+    /// Whether the provider takes no GIF, each then sent as a PNG of its first
+    /// frame, at its own size where nothing makes it smaller.
+    pub no_gif: bool,
 }
 
 /// A bound a provider sets on an image by the squares it covers.
@@ -175,6 +178,15 @@ impl Target {
             }
         }
         (side < long).then_some(side)
+    }
+
+    /// The longer side an image of `media_type` is written again at, where it is
+    /// not sent as it is: smaller, or, for one its provider does not take, as it
+    /// is but in another form.
+    fn rewritten(self, media_type: &str, pixels: Pixels) -> Option<u32> {
+        self.side_for(pixels).or_else(|| {
+            (self.no_gif && media_type == "image/gif").then(|| pixels.width.max(pixels.height))
+        })
     }
 
     /// Whether the provider refuses an image of `pixels` as it is, rather than
@@ -830,7 +842,9 @@ fn decode_and_scale(
     };
     let header = Header::read(format, bytes)?;
     let (width, height) = header.size();
-    let Some(scaled) = scaled_size(width, height, side) else {
+    // A GIF may be asked for at its own size, for the form of its copy.
+    let same = (format == ImageFormat::Gif && side == width.max(height)).then_some((width, height));
+    let Some(scaled) = scaled_size(width, height, side).or(same) else {
         return Err(refusal(format!(
             "it is not past {side} pixels as its header gives it"
         )));
@@ -1173,6 +1187,7 @@ pub(crate) fn target_for(
         native: constraints.image_long_edge,
         bound,
         squares: None,
+        no_gif: false,
     }
 }
 
@@ -1261,11 +1276,11 @@ fn decide(content: &AttachmentContent, target: Target, store: &ScaledImages) -> 
         return Outcome::Original;
     };
     let long = facts.width.max(facts.height);
-    let Some(side) = target.side_for(facts.into()) else {
+    let Some(side) = target.rewritten(facts.media_type, facts.into()) else {
         return Outcome::Original;
     };
     // The provider refuses the source itself, not only reads it smaller.
-    let required = target.refuses(facts.into());
+    let required = target.refuses(facts.into()) || target.no_gif && facts.media_type == "image/gif";
     // An image whose copy cannot serve: withheld where the provider
     // refuses its source, and the source sent where it does not, which the
     // provider scales itself.
@@ -1314,7 +1329,7 @@ pub(crate) async fn prepare_off_executor(
     let images = occurrences(request);
     let any_past = images.iter().any(|content| {
         oath_core::image::inspect(&content.media_type, &content.bytes)
-            .is_ok_and(|facts| target.side_for(facts.into()).is_some())
+            .is_ok_and(|facts| target.rewritten(facts.media_type, facts.into()).is_some())
     });
     if !any_past {
         return Ok(prepare(&images, target, ScaledImages::shared()));
@@ -1333,6 +1348,48 @@ pub(crate) async fn prepare_off_executor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A provider that takes no GIF is sent its first frame as a PNG, at its own size
+    // where nothing makes it smaller; every other image of the call is as it was, and
+    // a provider that takes one is sent it as it is.
+    #[test]
+    fn a_gif_goes_as_a_png_to_a_provider_that_takes_none() {
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frame = image::RgbaImage::from_pixel(12, 7, image::Rgba([200, 10, 10, 255]));
+            encoder.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+        let shown = |media_type: &str, bytes: &[u8]| AttachmentContent {
+            artifact_id: ArtifactId::generate(),
+            media_type: media_type.into(),
+            bytes: std::sync::Arc::from(bytes),
+        };
+        let images = [
+            shown("image/gif", &gif),
+            shown("image/png", crate::probe::CHECK_IMAGE),
+        ];
+        let takes_none = Target {
+            no_gif: true,
+            ..Target::default()
+        };
+        let store = ScaledImages::new(CACHE_BYTES);
+        let prepared = prepare(&images, takes_none, &store);
+        let Some(Outcome::Scaled(copy)) = prepared.of(images[0].artifact_id, 0) else {
+            panic!("a copy: {prepared:?}");
+        };
+        assert_eq!(copy.media_type, "image/png");
+        assert_eq!((copy.width, copy.height), (12, 7));
+        assert_eq!(
+            prepared.of(images[1].artifact_id, 0),
+            Some(&Outcome::Original)
+        );
+        let as_it_is = prepare(&images, Target::default(), &store);
+        assert_eq!(
+            as_it_is.of(images[0].artifact_id, 0),
+            Some(&Outcome::Original)
+        );
+    }
 
     // An image is held to what its provider takes of its area as well as of its
     // sides, never smaller than it need be; one within both is left as it is.
@@ -1463,6 +1520,7 @@ mod tests {
                 native: Some(500),
                 bound: None,
                 squares: None,
+                no_gif: false,
             },
         )
         .await
@@ -1568,12 +1626,14 @@ mod tests {
             native: Some(2_576),
             bound: Some(3_000),
             squares: None,
+            no_gif: false,
         };
         assert_eq!(both.side(), Some(2_576));
         let lower = Target {
             native: Some(2_576),
             bound: Some(2_000),
             squares: None,
+            no_gif: false,
         };
         assert_eq!(lower.side(), Some(2_000));
         assert_eq!(Target::default().side(), None);
@@ -1596,6 +1656,7 @@ mod tests {
                 native: Some(1_568),
                 bound: Some(3_000),
                 squares: None,
+                no_gif: false,
             }
         );
     }
@@ -1695,6 +1756,7 @@ mod tests {
                 native: Some(300),
                 bound: None,
                 squares: None,
+                no_gif: false,
             },
             &store,
         );
@@ -1712,6 +1774,7 @@ mod tests {
             native: Some(1_000),
             bound: None,
             squares: None,
+            no_gif: false,
         };
         let image = content(header_png(4_000, 4_000, 8, 2, false));
         kept(&store, &image.bytes, 1_000, image.bytes.len());
@@ -1747,6 +1810,7 @@ mod tests {
             native: None,
             bound: Some(3_000),
             squares: None,
+            no_gif: false,
         };
         let image = content(header_png(4_000, 4_000, 8, 2, false));
         kept(&store, &image.bytes, 3_000, image.bytes.len() + 100);
@@ -1782,6 +1846,7 @@ mod tests {
             native: None,
             bound: Some(3_000),
             squares: None,
+            no_gif: false,
         };
         let each = usize::try_from(MAX_VIEW_BYTES).unwrap() - 1024;
         let images: Vec<AttachmentContent> = (0..6)
@@ -2123,6 +2188,7 @@ mod tests {
             native: Some(16),
             bound: None,
             squares: None,
+            no_gif: false,
         };
         let before = decodes();
         let images: Vec<AttachmentContent> =
@@ -2173,6 +2239,7 @@ mod tests {
             native: None,
             bound: Some(16),
             squares: None,
+            no_gif: false,
         };
         let before = decodes();
         let images: Vec<AttachmentContent> =
@@ -2206,6 +2273,7 @@ mod tests {
             native: Some(2_576),
             bound: None,
             squares: None,
+            no_gif: false,
         };
         let prepared = prepare(std::slice::from_ref(&rgba), native, &store);
         assert_eq!(prepared.of(rgba.artifact_id, 0), Some(&Outcome::Original));
@@ -2222,6 +2290,7 @@ mod tests {
             native: Some(100),
             bound: None,
             squares: None,
+            no_gif: false,
         };
         let prepared = prepare(std::slice::from_ref(&gif), small, &store);
         assert_eq!(
@@ -2250,6 +2319,7 @@ mod tests {
             native: Some(2_576),
             bound: Some(3_000),
             squares: None,
+            no_gif: false,
         };
         let prepared = prepare(std::slice::from_ref(&rgba), bound, &store);
         let Some(Outcome::Withheld(note)) = prepared.of(rgba.artifact_id, 0) else {
@@ -2448,6 +2518,7 @@ mod tests {
             native: None,
             bound: Some(1_150),
             squares: None,
+            no_gif: false,
         };
         let Some(Outcome::Withheld(note)) = prepare(std::slice::from_ref(&image), bound, &store)
             .of(image.artifact_id, 0)
@@ -2460,6 +2531,7 @@ mod tests {
             native: Some(1_150),
             bound: None,
             squares: None,
+            no_gif: false,
         };
         assert_eq!(
             prepare(std::slice::from_ref(&image), native, &store).of(image.artifact_id, 0),
@@ -2478,6 +2550,7 @@ mod tests {
             native: None,
             bound: Some(3_000),
             squares: None,
+            no_gif: false,
         };
         let each = usize::try_from(MAX_VIEW_BYTES).unwrap() - 1024;
         let mut images: Vec<AttachmentContent> = (0..5)
@@ -2520,6 +2593,7 @@ mod tests {
             native: None,
             bound: Some(3_000),
             squares: None,
+            no_gif: false,
         };
         let each = usize::try_from(MAX_VIEW_BYTES).unwrap() - 1024;
         let mut images: Vec<AttachmentContent> = (0..4)

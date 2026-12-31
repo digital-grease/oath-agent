@@ -67,6 +67,9 @@ pub const KEYRING_SERVICE: &str = oath_inference::credential::KEYRING_SERVICE;
 /// The Responses endpoint an OpenAI deployment uses when it names none.
 pub const OPENAI_ENDPOINT: &str = oath_inference::openai::DEFAULT_ENDPOINT;
 
+/// Google's own endpoint, the Interactions API's.
+pub const GOOGLE_ENDPOINT: &str = oath_inference::google::DEFAULT_ENDPOINT;
+
 /// Whether `name` is a binding's name, which a deployment `oath setup`
 /// writes takes too, its binding being named after it: lowercase letters,
 /// digits and single hyphens.

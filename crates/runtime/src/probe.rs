@@ -165,6 +165,7 @@ fn admitted(
     let provider_permitted = match deployment.provider {
         ProviderKind::Anthropic => permissions.anthropic,
         ProviderKind::Openai => permissions.openai,
+        ProviderKind::Google => permissions.google,
         ProviderKind::OpenaiCompatible => permissions.openai_compatible,
         ProviderKind::Scripted => true,
     };

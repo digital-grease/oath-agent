@@ -383,7 +383,7 @@ fn setup_on_a_chatgpt_plan_by_answers_asks_what_every_kind_asks_in_order() {
     for step in [
         "Which provider?",
         "2) ChatGPT plan",
-        "Provider (1 to 4): ",
+        "Provider (1 to 5): ",
         "Deployment name [chatgpt]: ",
         "ChatGPT account, a name of your own for it [chatgpt]: ",
         "Signed in to ChatGPT",

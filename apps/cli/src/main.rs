@@ -687,6 +687,8 @@ enum ProviderArg {
     Anthropic,
     #[value(name = "openai")]
     Openai,
+    #[value(name = "google")]
+    Google,
     #[value(name = "openai_compatible")]
     OpenaiCompatible,
     #[value(name = "scripted")]
@@ -698,6 +700,7 @@ impl From<ProviderArg> for oath_protocol::dto::RouteProvider {
         match provider {
             ProviderArg::Anthropic => Self::Anthropic,
             ProviderArg::Openai => Self::Openai,
+            ProviderArg::Google => Self::Google,
             ProviderArg::OpenaiCompatible => Self::OpenaiCompatible,
             ProviderArg::Scripted => Self::Scripted,
         }

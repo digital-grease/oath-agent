@@ -1057,7 +1057,8 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
     }
     let Some(provider) = ProviderKind::from_config_name(&entry.required_text("provider", 32)?)
     else {
-        return entry.fail("`provider` is anthropic, openai, openai_compatible or scripted");
+        return entry
+            .fail("`provider` is anthropic, openai, google, openai_compatible or scripted");
     };
     let local_network = entry.flag("local_network")?.unwrap_or(false);
     let credential = entry.text("credential", 64)?;
@@ -1090,6 +1091,7 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
             (Some(endpoint), _) => endpoint,
             (None, ProviderKind::Anthropic) => crate::anthropic::DEFAULT_ENDPOINT.to_owned(),
             (None, ProviderKind::Openai) => crate::openai::DEFAULT_ENDPOINT.to_owned(),
+            (None, ProviderKind::Google) => crate::google::DEFAULT_ENDPOINT.to_owned(),
             (None, _) => return entry.fail("`endpoint` is required"),
         };
         check_endpoint(&entry, &endpoint, provider, local_network)?;
@@ -1152,6 +1154,12 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
                      it keeps",
                 );
             }
+            Some(_) if provider == ProviderKind::Google => {
+                return entry.fail(
+                    "`prompt_cache` is Anthropic's and OpenAI's: Google keeps a prompt by itself, \
+                     and nothing asks it to for longer",
+                );
+            }
             Some(named) => {
                 let known = PromptCache::NAMES.iter().find(|(name, _)| *name == named);
                 match known {
@@ -1170,6 +1178,12 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
                 return entry.fail(
                     "`thinking_shown` is Anthropic's and OpenAI's: a compatible server sends what \
                      it sends, which `:thinking` hides",
+                );
+            }
+            Some("titles" | "updates") if provider == ProviderKind::Google => {
+                return entry.fail(
+                    "Google gives summaries of a model's thinking alone: `thinking_shown` is \
+                     \"auto\", \"summaries\" or \"off\" for it",
                 );
             }
             Some("titles" | "updates") if provider == ProviderKind::Openai => {

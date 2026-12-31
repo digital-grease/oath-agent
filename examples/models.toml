@@ -66,6 +66,27 @@ provider = "openai"
 provider_model = "gpt-6.1-terra"
 credential = "chatgpt"
 
+# A Google Gemini API key, here for the workers alone: the conversation goes to
+# the deployments above, and the tasks it hands on go here.
+[models.gemini-4-neon]
+family = "gemini"
+version = "4-neon"
+context_limit = 1048576
+output_limit = 65536
+modalities = ["TEXT", "IMAGE"]
+tools = true
+structured_output = true
+
+[deployments.google]
+model = "gemini-4-neon"
+provider = "google"
+provider_model = "gemini-4-neon"
+credential = "google"
+workloads = ["AGENT_SUBTASK"]
+# Google does not say what a call wrote to its cache, so all it did not read there
+# is counted as written.
+pricing = { input = 3, output = 15, cached_input = 0.15, cache_write = 3.75, effective_from = 2026-12-28 }
+
 # An OpenAI-compatible server on this machine (Ollama, llama.cpp, vLLM):
 # plain HTTP to a loopback address needs no credential and no consent.
 [models.qwen3-coder]

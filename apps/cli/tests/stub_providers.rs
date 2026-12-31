@@ -24,6 +24,8 @@ pub(crate) enum Wire {
     Messages,
     /// OpenAI's Responses API.
     Responses,
+    /// Google's Interactions API.
+    Interactions,
     /// Chat Completions, as a compatible server speaks it.
     ChatCompletions,
 }
@@ -82,6 +84,7 @@ impl Stub {
         let path = match wire {
             Wire::Messages => "/v1/messages",
             Wire::Responses => "/v1/responses",
+            Wire::Interactions => "/v1beta/interactions",
             Wire::ChatCompletions => "/v1/chat/completions",
         };
         format!("{}{path}", self.base)
@@ -150,6 +153,7 @@ fn serve(
         None => true,
         Some(key) => {
             header("x-api-key") == Some(key)
+                || header("x-goog-api-key") == Some(key)
                 || header("authorization") == Some(format!("Bearer {key}").as_str())
         }
     };
@@ -161,11 +165,16 @@ fn serve(
             json!({"error": {"type": "authentication_error", "message": "invalid x-api-key"}})
                 .to_string(),
         )
-    } else if line.starts_with("GET") && path.ends_with("/models") {
+    } else if line.starts_with("GET")
+        && path
+            .split('?')
+            .next()
+            .is_some_and(|p| p.ends_with("/models"))
+    {
         (
             200,
             "application/json",
-            json!({ "data": models, "object": "list" }).to_string(),
+            json!({ "data": models, "models": models, "object": "list" }).to_string(),
         )
     } else if line.starts_with("GET") && path == "/props" && props.is_some() {
         (
@@ -175,7 +184,11 @@ fn serve(
         )
     } else if line.starts_with("POST") {
         let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        if request["stream"] == true {
+        let calls = request.get("tools").is_some_and(|t| !t.is_null())
+            && body.contains("Call the tool contract_echo");
+        // Google's API is always asked for a stream, and one asked for a call may
+        // answer whole.
+        if request["stream"] == true && !(calls && wire == Wire::Interactions) {
             (200, "text/event-stream", streamed(wire))
         } else if request.get("tools").is_some_and(|t| !t.is_null())
             && body.contains("Call the tool contract_echo")
@@ -217,6 +230,12 @@ fn whole(wire: Wire) -> Value {
                        "output_tokens": 4, "output_tokens_details": { "reasoning_tokens": 0 },
                        "total_tokens": 44 }
         }),
+        Wire::Interactions => json!({
+            "id": "v1_stub", "status": "completed", "model": "stub", "service_tier": "standard",
+            "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "READY" }] }],
+            "usage": { "total_input_tokens": 40, "total_cached_tokens": 0, "total_output_tokens": 4,
+                       "total_thought_tokens": 0, "total_tokens": 44 }
+        }),
         Wire::ChatCompletions => json!({
             "id": "chatcmpl-stub", "object": "chat.completion",
             "choices": [{ "index": 0, "message": { "role": "assistant", "content": "READY" }, "finish_reason": "stop" }],
@@ -242,6 +261,13 @@ fn called(wire: Wire) -> Value {
             "usage": { "input_tokens": 40, "input_tokens_details": { "cached_tokens": 0 },
                        "output_tokens": 4, "output_tokens_details": { "reasoning_tokens": 0 },
                        "total_tokens": 44 }
+        }),
+        Wire::Interactions => json!({
+            "id": "v1_stub", "status": "requires_action", "model": "stub", "service_tier": "standard",
+            "steps": [{ "type": "function_call", "id": "call_stub", "name": "contract_echo",
+                        "arguments": arguments }],
+            "usage": { "total_input_tokens": 40, "total_cached_tokens": 0, "total_output_tokens": 4,
+                       "total_thought_tokens": 0, "total_tokens": 44 }
         }),
         Wire::ChatCompletions => json!({
             "id": "chatcmpl-stub", "object": "chat.completion",
@@ -309,6 +335,27 @@ fn streamed(wire: Wire) -> String {
                 Some("response.completed"),
                 json!({ "type": "response.completed", "response": reply }),
             );
+        }
+        Wire::Interactions => {
+            for (name, mut data) in [
+                (
+                    "step.start",
+                    json!({ "index": 0, "step": { "type": "model_output" } }),
+                ),
+                (
+                    "step.delta",
+                    json!({ "index": 0, "delta": { "type": "text", "text": "READY" } }),
+                ),
+                ("step.stop", json!({ "index": 0 })),
+                (
+                    "interaction.completed",
+                    json!({ "interaction": whole(wire) }),
+                ),
+            ] {
+                data["event_type"] = json!(name);
+                event(Some(name), data);
+            }
+            out.push_str("event: done\ndata: [DONE]\n\n");
         }
         Wire::ChatCompletions => {
             event(

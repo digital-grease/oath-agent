@@ -37,7 +37,7 @@ OPTIONAL = {"modalities", "tools", "structured_output", "image_long_edge", "pric
 # A price per million tokens; a long prompt's need the length they begin past.
 PRICES = {"input", "output", "cached_input", "cache_write", "lasting_cache_write"}
 LONG_PRICES = {f"long_{key}" for key in PRICES}
-PROVIDERS = {"anthropic", "openai"}
+PROVIDERS = {"anthropic", "openai", "google"}
 MODALITIES = {"TEXT", "IMAGE", "AUDIO", "DOCUMENT"}
 STALE_DAYS = 180
 # The largest side an image shown to a model may have, `MAX_VIEW_SIDE` in

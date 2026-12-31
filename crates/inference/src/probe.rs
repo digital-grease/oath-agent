@@ -130,7 +130,9 @@ pub const CARRIED_OUTPUT_TOKENS: u64 = 4096;
 ///
 /// The Responses API has an effort for every level, `xhigh` and `max`
 /// among them, though not every model takes every one; the Messages API has
-/// every level but `minimal`, its effort with adaptive thinking (there); a
+/// every level but `minimal`, its effort with adaptive thinking (there); the
+/// Interactions API every one but `max`, and no way to ask a model that thinks for
+/// none, which its adapter refuses unsent; a
 /// compatible server's `reasoning_effort` is its own, and only the levels up to
 /// `high` are common to them.
 #[must_use]
@@ -139,6 +141,7 @@ pub const fn mappable_reasoning(provider: ProviderKind) -> &'static [ReasoningIn
     match provider {
         ProviderKind::Anthropic => &[R::Off, R::Low, R::Medium, R::High, R::Xhigh, R::Max],
         ProviderKind::Openai => &R::ALL,
+        ProviderKind::Google => &[R::Off, R::Minimal, R::Low, R::Medium, R::High, R::Xhigh],
         ProviderKind::OpenaiCompatible => &[R::Off, R::Minimal, R::Low, R::Medium, R::High],
         // The scripted model sends nothing, so nothing is mapped.
         ProviderKind::Scripted => &[R::Off],
@@ -147,12 +150,15 @@ pub const fn mappable_reasoning(provider: ProviderKind) -> &'static [ReasoningIn
 
 /// Whether `provider`'s adapter keeps a reasoning model's state for its
 /// turn's next call, so a probe checks it carried: the Responses API's
-/// encrypted reasoning items, and the Messages API's signed thinking blocks
-/// (there). A compatible server's reasoning is not kept, since how each wants
+/// encrypted reasoning items, the Messages API's signed thinking blocks, and the
+/// Interactions API's thought steps (there). A compatible server's reasoning is not kept, since how each wants
 /// it sent back differs by server.
 #[must_use]
 pub const fn carries_reasoning(provider: ProviderKind) -> bool {
-    matches!(provider, ProviderKind::Openai | ProviderKind::Anthropic)
+    matches!(
+        provider,
+        ProviderKind::Openai | ProviderKind::Anthropic | ProviderKind::Google
+    )
 }
 
 /// `declared`, opened to everything a probe asks of `provider`: tools,

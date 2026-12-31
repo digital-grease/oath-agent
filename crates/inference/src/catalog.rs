@@ -305,6 +305,26 @@ pub struct ModelRegistry {
     digest: String,
 }
 
+/// The score `scores` give `workload`: its own or, for a worker's with none, the
+/// conversation's.
+pub(crate) fn score_for(
+    scores: &[oath_core::inference::WorkloadScore],
+    workload: oath_core::inference::WorkloadClass,
+) -> Option<u32> {
+    use oath_core::inference::WorkloadClass as W;
+    let of = |class: W| {
+        scores
+            .iter()
+            .find(|score| score.workload_class == class)
+            .map(|score| score.score)
+    };
+    of(workload).or_else(|| {
+        (workload == W::AgentSubtask)
+            .then(|| of(W::AgentForeground))
+            .flatten()
+    })
+}
+
 impl ModelRegistry {
     /// A registry holding `deployments`.
     ///
@@ -356,13 +376,11 @@ impl ModelRegistry {
         self.after_refusal.get(model).map(String::as_str)
     }
 
-    /// The configured minimum quality for `workload`, if one is configured.
+    /// The configured minimum quality for `workload`, if one is configured; a
+    /// worker's is the conversation's where it has none of its own.
     #[must_use]
     pub fn minimum_quality(&self, workload: oath_core::inference::WorkloadClass) -> Option<u32> {
-        self.minimum_quality
-            .iter()
-            .find(|m| m.workload_class == workload)
-            .map(|m| m.score)
+        score_for(&self.minimum_quality, workload)
     }
 
     /// Name the configuration it was built from by `digest`, which every

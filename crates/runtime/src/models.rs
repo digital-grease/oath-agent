@@ -44,6 +44,7 @@ use oath_inference::configuration::{
 };
 use oath_inference::contract::ProviderAdapter;
 use oath_inference::credential::{CredentialBinding, CredentialKind, CredentialResolver};
+use oath_inference::google::{GoogleAdapter, GoogleDeployment};
 use oath_inference::openai::{OpenaiAdapter, OpenaiDeployment};
 use oath_inference::routing::{RoutingPermissions, RoutingPreferences};
 use oath_inference::{ScriptFile, ScriptedModel};
@@ -358,6 +359,7 @@ pub(crate) fn permissions(
         cloud: permits(PolicySetting::RoutingCloud),
         anthropic: permits(PolicySetting::ProviderAnthropic),
         openai: permits(PolicySetting::ProviderOpenai),
+        google: permits(PolicySetting::ProviderGoogle),
         openai_compatible: permits(PolicySetting::ProviderOpenaiCompatible),
         degraded_fallback: permits(PolicySetting::RoutingDegradedFallback),
     }
@@ -1502,6 +1504,33 @@ fn adapter(
                     )
                     .with_stream_bounds(stream_bounds(&planned.deployment))
                     .with_prompt_cache(planned.deployment.prompt_cache)
+                    .with_thinking_shown(planned.deployment.thinking_shown),
+                ))
+            }
+            ProviderKind::Google => {
+                let binding = binding.expect("a live deployment of Google names its binding");
+                Ok(Arc::new(
+                    GoogleAdapter::new(
+                        GoogleDeployment {
+                            model: deployment.provider_model.clone(),
+                            endpoint: deployment.endpoint.clone(),
+                            constraints,
+                            binding: CredentialBinding {
+                                id: binding.id,
+                                name: binding.name,
+                                kind: CredentialKind::ApiKey,
+                                provider: ProviderKind::Google.config_name().to_owned(),
+                                sources: binding.storage_ref,
+                            },
+                            timeout: planned
+                                .deployment
+                                .timeout
+                                .unwrap_or(oath_inference::google::DEFAULT_TIMEOUT),
+                        },
+                        Arc::clone(resolver),
+                        https()?,
+                    )
+                    .with_stream_bounds(stream_bounds(&planned.deployment))
                     .with_thinking_shown(planned.deployment.thinking_shown),
                 ))
             }

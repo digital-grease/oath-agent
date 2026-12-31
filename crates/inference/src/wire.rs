@@ -55,6 +55,10 @@ pub(crate) enum Pairing {
     /// As pairs, where the request offers tools and the call's tool can be
     /// named on the wire.
     Native,
+    /// As pairs from the answer of this number on, those before it in the user
+    /// input: where the provider takes back only an answer it is given whole, as
+    /// it wrote it, which the host may not hold.
+    NativeFrom(u32),
     /// In the user input, each result headed by its call: where the
     /// provider cannot take a pair the host can write.
     Text,
@@ -214,7 +218,12 @@ pub(crate) fn split<'r>(
         .collect();
     // The name a call is sent under as a pair, where it can be sent as one.
     let as_pair = |call: &oath_core::context::AnsweredCall| {
-        (pairing == Pairing::Native && !request.tools.is_empty())
+        let native = match pairing {
+            Pairing::Native => true,
+            Pairing::NativeFrom(first) => call.response >= first,
+            Pairing::Text => false,
+        };
+        (native && !request.tools.is_empty())
             .then(|| {
                 offered
                     .get(call.tool.as_str())
@@ -684,11 +693,34 @@ pub(crate) async fn count(
     rendered
         .as_object_mut()?
         .retain(|key, _| keys.contains(&key.as_str()));
+    counted(
+        transport,
+        endpoint,
+        headers,
+        &rendered,
+        "input_tokens",
+        request,
+        counts,
+    )
+    .await
+}
+
+/// What the provider at `endpoint` answers in `field` to `body`, which asks it to
+/// count `request`'s prompt; as [`count`] otherwise.
+pub(crate) async fn counted(
+    transport: &dyn crate::http::HttpTransport,
+    endpoint: &str,
+    headers: Vec<(http::header::HeaderName, http::header::HeaderValue)>,
+    body: &serde_json::Value,
+    field: &str,
+    request: &InferenceRequest,
+    counts: &std::sync::atomic::AtomicBool,
+) -> Option<u64> {
     let response = transport
         .post(
             endpoint,
             headers,
-            serde_json::to_vec(&rendered).ok()?,
+            serde_json::to_vec(body).ok()?,
             COUNTING,
             reach(Reach::Anywhere, request),
         )
@@ -700,7 +732,7 @@ pub(crate) async fn count(
         }
         return None;
     }
-    serde_json::from_slice::<serde_json::Value>(&response.body).ok()?["input_tokens"].as_u64()
+    serde_json::from_slice::<serde_json::Value>(&response.body).ok()?[field].as_u64()
 }
 
 /// The tokens `request` is estimated to consume: `body`, rendered with its

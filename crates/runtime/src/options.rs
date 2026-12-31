@@ -364,8 +364,8 @@ pub const GROUPS: &[Group] = &[
             },
             Offered {
                 key: "deployment.thinking_shown",
-                about: "what Anthropic or OpenAI is asked to show of a model as it works, beside \
-                        its answer",
+                about: "what its provider is asked to show of a model as it works, beside its \
+                        answer",
                 takes: Takes::OneOf(thinking_shown),
                 unset: "auto: what a Claude model writes for you between its steps, or else a \
                         summary of its thinking; `:thinking` hides either",

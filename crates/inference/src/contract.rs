@@ -406,6 +406,9 @@ struct ReasoningItems {
     /// provider binds its reasoning to that: a renderer sends it only where
     /// what precedes its calls now is the same.
     bound: Option<u64>,
+    /// Whether its items are the whole answer, its calls among them, which its
+    /// provider takes back as it wrote it or not at all.
+    whole: bool,
 }
 
 impl ReasoningState {
@@ -420,6 +423,30 @@ impl ReasoningState {
         tokens: u64,
     ) -> Option<Self> {
         Self::made(items, calls, tokens, None)
+    }
+
+    /// The state of an answer its provider takes back whole: every one of its
+    /// `steps`, in order, its calls, named `calls`, among them.
+    #[must_use]
+    pub(crate) fn of_whole(
+        steps: Vec<serde_json::Value>,
+        calls: Vec<String>,
+        tokens: u64,
+    ) -> Option<Self> {
+        (!calls.is_empty()).then(|| {
+            Self(std::sync::Arc::new(ReasoningItems {
+                items: steps.into_iter().map(|step| (0, step)).collect(),
+                calls,
+                tokens,
+                bound: None,
+                whole: true,
+            }))
+        })
+    }
+
+    /// The whole answer, step by step, where it holds that.
+    pub(crate) fn steps(&self) -> Option<impl Iterator<Item = &serde_json::Value>> {
+        self.0.whole.then(|| self.items())
     }
 
     /// As [`Self::new`], bound to `bound`, a digest of what preceded its
@@ -446,6 +473,7 @@ impl ReasoningState {
                 calls,
                 tokens,
                 bound,
+                whole: false,
             }))
         })
     }
@@ -467,6 +495,12 @@ impl ReasoningState {
     /// How many items of reasoning it holds.
     #[must_use]
     pub fn len(&self) -> usize {
+        if self.0.whole {
+            return self
+                .items()
+                .filter(|step| step["type"] == "thought")
+                .count();
+        }
         self.items()
             .filter(|item| item["type"] != "message" && item["type"] != "text")
             .count()
@@ -475,9 +509,10 @@ impl ReasoningState {
     /// Whether it holds what the answer said beside its calls, each part in the
     /// place the model wrote it, so that a renderer sending it adds none.
     pub(crate) fn holds_words(&self) -> bool {
-        self.items().any(|item| {
-            item["type"] == "text" || item["type"] == "message" && item["phase"] != "commentary"
-        })
+        self.0.whole
+            || self.items().any(|item| {
+                item["type"] == "text" || item["type"] == "message" && item["phase"] != "commentary"
+            })
     }
 
     /// Whether it holds no reasoning: only what the model wrote for its person
@@ -973,6 +1008,21 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     fn estimate_attachment_tokens(&self, attachment: &Attachment) -> u64 {
         let _ = attachment;
         oath_core::image::ESTIMATED_IMAGE_TOKENS
+    }
+
+    /// Whether an answer that a deployment of `other`'s left is any use to this one,
+    /// beside this deployment's own: where a provider reads what another of its
+    /// models thought.
+    fn takes_state_of(&self, other: oath_core::inference::ProviderKind) -> bool {
+        let _ = other;
+        false
+    }
+
+    /// Whether an earlier answer of a turn goes back whole or, where its state is
+    /// not sent, as text in the prompt's opening: what leaves one out then changes
+    /// all that its provider keeps of the prompt, so it is to be done seldom.
+    fn state_goes_back_whole(&self) -> bool {
+        false
     }
 
     /// Whether this route can natively constrain its output to `schema`.

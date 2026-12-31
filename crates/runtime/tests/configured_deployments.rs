@@ -241,6 +241,29 @@ impl Lab {
         .unwrap()
     }
 
+    /// A runtime with a place of its own for its children's views.
+    fn runtime_with_children(&self) -> InProcessSessionRuntime {
+        let config = RuntimeConfig::new(self.dir.path().join("work"), ModelSource::Configured)
+            .with_disk_floor(oath_runtime::disk::DiskFloor::ample_for_tests())
+            .granting(tool_capabilities())
+            .unwrap()
+            .with_state_dir(self.dir.path().join("state"))
+            .with_extension_directories(ExtensionDirectories {
+                system: None,
+                user: Some(self.config_dir()),
+                project: false,
+            });
+        InProcessSessionRuntime::with_credential_resolver(
+            Arc::clone(&self.db),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.artifacts),
+            self.clock.clone(),
+            config,
+            Arc::new(Resolver::default()),
+        )
+        .unwrap()
+    }
+
     fn events(&self) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::default())
@@ -609,6 +632,110 @@ fn responses_answer(text: &str) -> serde_json::Value {
 /// A loopback server speaking the Messages API, answering `text`.
 async fn messages_server(text: &str) -> (String, Arc<Mutex<Vec<String>>>) {
     loopback_server("/v1/messages", vec![(200, messages_answer(text))]).await
+}
+
+// The conversation on one provider and its workers on another: a child's calls go to
+// the deployment named for workers, a Gemini model's here, and the conversation's own
+// never do. Its answer goes back to it as it wrote it, step for step, with what its
+// call returned, and none of it is kept at Google.
+#[tokio::test]
+async fn a_worker_runs_on_the_model_named_for_workers() {
+    let call = |name: &str, arguments: serde_json::Value| {
+        json!({ "kind": "RESPOND", "finish_reason": "TOOL_CALL", "items": [{
+            "kind": "TOOL_CALL", "call_id": "1", "name": name,
+            "arguments": arguments.to_string() }] })
+    };
+    let lab = Lab::new();
+    std::fs::write(lab.dir.path().join("work/notes.txt"), "the lamp is lit\n").unwrap();
+    let talks = lab.script(
+        "talks",
+        &[
+            call(
+                "agents.delegate",
+                json!({ "profile": "explorer", "objective": "say what notes.txt holds",
+                        "budget": { "max_calls": 4 } }),
+            ),
+            call("agents.join", json!({})),
+            respond("the lamp is lit"),
+        ],
+    );
+    let report = json!({ "summary": "it says the lamp is lit", "findings": [], "unresolved": [] })
+        .to_string();
+    let steps = json!([
+        { "type": "thought", "signature": "signed-by-google" },
+        { "type": "function_call", "id": "g1", "name": "inspect_file",
+          "arguments": { "path": "notes.txt" } },
+    ]);
+    let usage = json!({ "total_input_tokens": 900, "total_cached_tokens": 0,
+                        "total_output_tokens": 9, "total_thought_tokens": 30 });
+    let (url, seen) = loopback_server(
+        "/v1beta/interactions",
+        vec![
+            (
+                200,
+                json!({ "id": "v1_a", "status": "requires_action", "steps": steps,
+                        "usage": usage, "service_tier": "standard" }),
+            ),
+            (
+                200,
+                json!({ "id": "v1_b", "status": "completed", "service_tier": "standard",
+                        "steps": [{ "type": "model_output",
+                                    "content": [{ "type": "text", "text": report }] }],
+                        "usage": usage }),
+            ),
+        ],
+    )
+    .await;
+    lab.models(&format!(
+        "{}\n[models.gemini]\nfamily = \"gemini\"\nversion = \"4\"\ncontext_limit = 1048576\n\
+         output_limit = 65536\ntools = true\nstructured_output = true\nreasoning = [\"LOW\", \"HIGH\"]\n\
+         [deployments.works]\nmodel = \"gemini\"\nprovider = \"google\"\n\
+         provider_model = \"gemini-4-neon\"\nendpoint = \"{url}\"\ncredential = \"google\"\n\
+         workloads = [\"AGENT_SUBTASK\"]\n",
+        scripted_file(&[("talks", &talks, "")]),
+    ));
+    lab.credentials(
+        "schema_version = 1\n[credentials.google]\ndeployment = \"works\"\n\
+         environment = \"GEMINI_API_KEY\"\n",
+    );
+    let rt = lab.runtime_with_children();
+    let (_, outcome) = turn(&rt, "what do the notes say?").await;
+    assert_eq!(
+        outcome.outcome,
+        LoopOutcome::TurnComplete,
+        "{:?}",
+        outcome.failure
+    );
+    let bodies: Vec<serde_json::Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 2, "the worker's two calls, and no other");
+    for body in &bodies {
+        assert_eq!(body["model"], "gemini-4-neon");
+        assert_eq!(body["store"], false);
+    }
+    let input = bodies[1]["input"].as_array().unwrap();
+    assert_eq!(input[1..3], *steps.as_array().unwrap());
+    assert_eq!(input[3]["type"], "function_result");
+    assert_eq!(input[3]["call_id"], "g1");
+    assert!(
+        input[3]["result"]
+            .as_str()
+            .unwrap()
+            .contains("the lamp is lit"),
+        "{}",
+        input[3]
+    );
+    assert_eq!(input.len(), 4);
+    let workloads: Vec<_> = lab.leases().iter().map(|l| l.workload_class).collect();
+    use oath_core::inference::WorkloadClass as W;
+    assert!(
+        workloads.contains(&W::AgentForeground) && workloads.contains(&W::AgentSubtask),
+        "{workloads:?}"
+    );
 }
 
 fn anthropic_file(endpoint: &str) -> String {

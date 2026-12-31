@@ -2180,8 +2180,7 @@ fn normalize_answer(
         // was not offered: discarded whole, as its provider asks, its calls too,
         // and asked for again.
         "schema_enforcement_failed" => {
-            return Err(ProviderError::new(
-                ErrorClass::ProviderInternal,
+            return Err(ProviderError::written_badly(
                 "the provider could not hold the model to the schema it was asked for, and \
                  discarded the answer",
             ));

@@ -73,6 +73,7 @@ const OPERATIONAL: &[(i64, &str, &str)] = &[
     (52, "program_agents", "9d98bb28172d4cba8b94b8e4dbce29e44bd3125b8a2d6222a3b1604bf95bd782"),
     (53, "billing_failures", "c84c8f6a21c282f3d13b102826a36c12443d7708eba8381df667baff4766ec03"),
     (54, "continued_answers", "05d1ed1e9da8919bb15ad2ca7f677468cd178f955e172bbd47a1d59928815bca"),
+    (55, "google_deployments", "3ebeaf735947c23833b62c805997a1bfdffe0965aea60866196491e4d3f84cf5"),
 ];
 
 /// The evaluation store's migrations: version, name, checksum.

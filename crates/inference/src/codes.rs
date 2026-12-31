@@ -226,6 +226,95 @@ pub(crate) fn anthropic(status: u16, error: &Value) -> Option<Coded> {
     None
 }
 
+/// The class of an error of Google's Interactions API by its `code`, and its words
+/// where a code covers two causes; nothing for a code not known.
+///
+/// A call the model wrote badly is not here: it is no failure of the provider's,
+/// and its adapter tells it apart ([`google_wrote_badly`]).
+pub(crate) fn google(code: &str, message: &str) -> Option<Coded> {
+    let said = message.to_lowercase();
+    Some(match code {
+        "authentication" => (ErrorClass::Authentication, ""),
+        "permission_denied" => (ErrorClass::Authorization, ""),
+        "payment_required" => (ErrorClass::Billing, "the project is out of credit"),
+        "failed_precondition" if said.contains("billing") => (
+            ErrorClass::Billing,
+            "the project's billing is not active, which its owner can put right",
+        ),
+        "not_found" | "model_not_found" => (ErrorClass::NotFound, ""),
+        "rate_limit_exceeded" | "too_many_requests" => (ErrorClass::RateLimit, ""),
+        "quota_exceeded" => (
+            ErrorClass::RateLimit,
+            "the project used what a day allows it; its day begins at midnight in Los Angeles",
+        ),
+        "service_unavailable" => (ErrorClass::Overloaded, ""),
+        "api_error" | "aborted" => (ErrorClass::ProviderInternal, ""),
+        "deadline_exceeded" | "gateway_timeout" => (ErrorClass::Timeout, ""),
+        "parameter_unknown" | "out_of_range" | "unimplemented" => {
+            (ErrorClass::UnsupportedParameter, "")
+        }
+        "safety" | "jailbreak" => (ErrorClass::SafetyRefusal, ""),
+        "recitation" | "prohibited_content" | "blocklist" | "spii" | "language"
+        | "content_blocked" => (ErrorClass::ContentPolicy, BLOCKED),
+        _ => return None,
+    })
+}
+
+/// Whether Google's `code` says the model wrote its answer so that none of it
+/// could be read.
+pub(crate) fn google_wrote_badly(code: &str) -> bool {
+    matches!(
+        code,
+        "malformed_function_call"
+            | "malformed_tool_call"
+            | "unexpected_tool_call"
+            | "too_many_tool_calls"
+            | "missing_thought_signature"
+    )
+}
+
+/// How long it is from `now` until a day of Google's limits ends, at the next
+/// midnight in Los Angeles.
+///
+/// Its clocks go an hour forward on March's second Sunday and back on November's
+/// first, at two in the morning, so a midnight on either day comes before the
+/// change.
+pub(crate) fn until_googles_midnight(now: Timestamp) -> Duration {
+    use time::{Date, Month, UtcOffset, Weekday};
+    // The date of `month`'s `nth` Sunday in `year`.
+    let sunday = |year: i32, month: Month, nth: u8| -> Option<Date> {
+        let first = Date::from_calendar_date(year, month, 1).ok()?;
+        let to_sunday = (7 - first.weekday().number_days_from_sunday()) % 7;
+        debug_assert_eq!(Weekday::Sunday.number_days_from_sunday(), 0);
+        Date::from_calendar_date(year, month, 1 + to_sunday + 7 * (nth - 1)).ok()
+    };
+    // Whether the midnight that begins `day` is in summer time.
+    let summer = |day: Date| {
+        let (Some(from), Some(to)) = (
+            sunday(day.year(), Month::March, 2),
+            sunday(day.year(), Month::November, 1),
+        ) else {
+            return false;
+        };
+        day > from && day <= to
+    };
+    let midnight = |day: Date| {
+        let hours = if summer(day) { -7 } else { -8 };
+        UtcOffset::from_hms(hours, 0, 0)
+            .ok()
+            .map(|offset| day.midnight().assume_offset(offset))
+    };
+    let at = now.as_offset_date_time();
+    // The first of the next midnights there that is still ahead: this moment's
+    // date in UTC is the date there or the day after it.
+    std::iter::successors(at.date().previous_day(), |day| day.next_day())
+        .take(4)
+        .filter_map(midnight)
+        .find(|midnight| *midnight > at)
+        .and_then(|midnight| Duration::try_from(midnight - at).ok())
+        .unwrap_or(Duration::from_secs(24 * 60 * 60))
+}
+
 /// What is known of a failure of HTTP `status` before the status itself is
 /// read: what its code says, `coded`, and what its words do
 /// ([`crate::error::class_by_words`]). The code comes first, since it names one
@@ -577,5 +666,22 @@ mod tests {
             before("out of credit", "add some"),
             "out of credit: add some"
         );
+    }
+
+    // A day of Google's limits ends at midnight in Los Angeles, on summer time
+    // and off it, and on the days its clocks change.
+    #[test]
+    fn a_day_of_googles_limits_ends_at_midnight_in_los_angeles() {
+        let until = |now: &str| until_googles_midnight(http_date(now).unwrap()).as_secs() / 60;
+        // Midnight is 08:00 in winter and 07:00 in summer, in UTC.
+        assert_eq!(until("Mon, 28 Dec 2026 07:30:00 GMT"), 30);
+        assert_eq!(until("Mon, 28 Dec 2026 08:00:00 GMT"), 24 * 60);
+        assert_eq!(until("Mon, 28 Dec 2026 23:00:00 GMT"), 9 * 60);
+        assert_eq!(until("Wed, 01 Jul 2026 06:00:00 GMT"), 60);
+        assert_eq!(until("Wed, 01 Jul 2026 07:30:00 GMT"), 23 * 60 + 30);
+        // The day they go forward is an hour shorter, the day they go back an
+        // hour longer.
+        assert_eq!(until("Sun, 08 Mar 2026 08:00:00 GMT"), 23 * 60);
+        assert_eq!(until("Sun, 01 Nov 2026 07:00:00 GMT"), 25 * 60);
     }
 }

@@ -33,8 +33,10 @@ pub(crate) struct Rules {
     whole_is_an_object: bool,
     /// Whether a definition may refer to itself.
     recursion: bool,
-    /// The bounds on a number and an array's length it holds to.
-    bounds: bool,
+    /// Whether an object may have fields nobody named, each of one kind.
+    maps: bool,
+    /// The bounds on a value it holds to, by name.
+    bounds: &'static [&'static str],
     /// The formats of text it holds to.
     formats: &'static [&'static str],
 }
@@ -47,7 +49,8 @@ pub(crate) const ANTHROPIC: Rules = Rules {
     names_every_field: false,
     whole_is_an_object: false,
     recursion: false,
-    bounds: false,
+    maps: false,
+    bounds: &["minLength", "maxLength", "pattern"],
     formats: &[
         "date-time",
         "time",
@@ -69,7 +72,19 @@ pub(crate) const OPENAI: Rules = Rules {
     names_every_field: true,
     whole_is_an_object: true,
     recursion: true,
-    bounds: true,
+    maps: false,
+    bounds: &[
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "pattern",
+    ],
     formats: &[
         "date-time",
         "time",
@@ -81,6 +96,19 @@ pub(crate) const OPENAI: Rules = Rules {
         "ipv6",
         "uuid",
     ],
+};
+
+/// Google's, which drops what it does not hold to without a word, so that is said
+/// in words here.
+///
+/// **Provisional**: as its page of structured outputs says, read 2026-12-28.
+pub(crate) const GOOGLE: Rules = Rules {
+    names_every_field: false,
+    whole_is_an_object: false,
+    recursion: true,
+    maps: true,
+    bounds: &["minimum", "maximum", "minItems", "maxItems"],
+    formats: &["date-time", "time", "date"],
 };
 
 /// The most of a schema OpenAI takes: how deep it nests, how many fields it
@@ -477,9 +505,14 @@ impl Fitting<'_> {
         };
         // Keys no one named may be asked for: a map from anything, or fields
         // beside those named.
+        let mut others = Value::Bool(false);
         let closed = match map.get("additionalProperties") {
             Some(Value::Bool(false)) => true,
             None => !properties.is_empty(),
+            Some(kind @ Value::Object(_)) if self.rules.maps => {
+                others = self.fit(kind, depth + 1)?;
+                true
+            }
             Some(_) => false,
         };
         if !closed || map.contains_key("patternProperties") {
@@ -512,7 +545,7 @@ impl Fitting<'_> {
             .collect();
         out.insert("properties".into(), Value::Object(fields));
         out.insert("required".into(), Value::Array(named));
-        out.insert("additionalProperties".into(), Value::Bool(false));
+        out.insert("additionalProperties".into(), others);
         for (bound, said) in [("minProperties", "at least"), ("maxProperties", "at most")] {
             if let Some(count) = map.get(bound).and_then(Value::as_u64) {
                 words.push(format!("Has {said} {count} fields."));
@@ -537,7 +570,7 @@ impl Fitting<'_> {
             ("multipleOf", "A multiple of"),
         ] {
             if let Some(value) = map.get(bound).filter(|value| value.is_number()) {
-                if self.rules.bounds {
+                if self.rules.bounds.contains(&bound) {
                     out.insert(bound.into(), value.clone());
                 } else {
                     words.push(format!("{said} {value}."));
@@ -546,20 +579,24 @@ impl Fitting<'_> {
         }
         for (bound, said) in [("minItems", "At least"), ("maxItems", "At most")] {
             if let Some(count) = map.get(bound).and_then(Value::as_u64) {
-                if self.rules.bounds || bound == "minItems" && count < 2 {
+                if self.rules.bounds.contains(&bound) || bound == "minItems" && count < 2 {
                     out.insert(bound.into(), json!(count));
                 } else {
                     words.push(format!("{said} {count} items."));
                 }
             }
         }
-        for bound in ["minLength", "maxLength"] {
+        for (bound, said) in [("minLength", "At least"), ("maxLength", "At most")] {
             if let Some(count) = map.get(bound).filter(|count| count.is_u64()) {
-                out.insert(bound.into(), count.clone());
+                if self.rules.bounds.contains(&bound) {
+                    out.insert(bound.into(), count.clone());
+                } else {
+                    words.push(format!("{said} {count} characters."));
+                }
             }
         }
         if let Some(pattern) = map.get("pattern").and_then(Value::as_str) {
-            if plain(pattern) {
+            if self.rules.bounds.contains(&"pattern") && plain(pattern) {
                 out.insert("pattern".into(), json!(pattern));
             } else {
                 words.push(format!("Matches the regular expression {pattern}"));

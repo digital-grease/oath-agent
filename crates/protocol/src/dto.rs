@@ -1471,6 +1471,8 @@ pub enum RouteProvider {
     Anthropic,
     /// OpenAI's Responses API.
     Openai,
+    /// Google's Interactions API.
+    Google,
     /// A server speaking the Chat Completions wire format.
     OpenaiCompatible,
     /// The deterministic scripted model.
@@ -1483,6 +1485,7 @@ impl From<oath_core::inference::ProviderKind> for RouteProvider {
         match kind {
             K::Anthropic => Self::Anthropic,
             K::Openai => Self::Openai,
+            K::Google => Self::Google,
             K::OpenaiCompatible => Self::OpenaiCompatible,
             K::Scripted => Self::Scripted,
         }
@@ -1494,6 +1497,7 @@ impl From<RouteProvider> for oath_core::inference::ProviderKind {
         match provider {
             RouteProvider::Anthropic => Self::Anthropic,
             RouteProvider::Openai => Self::Openai,
+            RouteProvider::Google => Self::Google,
             RouteProvider::OpenaiCompatible => Self::OpenaiCompatible,
             RouteProvider::Scripted => Self::Scripted,
         }

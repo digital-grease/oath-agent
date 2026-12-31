@@ -326,9 +326,10 @@ fn bare_oath_answers(person: &Person, prompt: &str, until: &str) -> String {
 /// A question setup asks, as it prints it, and the kinds that ask it.
 const QUESTIONS: &[&str] = &[
     "Which provider?",
-    "Provider (1 to 4): ",
+    "Provider (1 to 5): ",
     "Deployment name [",
     "Anthropic API key (not shown): ",
+    "Google Gemini API key (not shown): ",
     "OpenAI API key (not shown): ",
     "Endpoint (for example http://127.0.0.1:11434): ",
     "Does it need a key? [y/N]: ",
@@ -358,7 +359,7 @@ fn asked(printed: &str) -> Vec<&'static str> {
 fn the_flow(credential: &[&'static str], limits: &[&'static str]) -> Vec<&'static str> {
     let mut flow = vec![
         "Which provider?",
-        "Provider (1 to 4): ",
+        "Provider (1 to 5): ",
         "Deployment name [",
     ];
     flow.extend_from_slice(credential);
@@ -401,6 +402,17 @@ fn every_kind_asks_the_same_questions_in_the_same_order_and_oath_answers_in_the_
         },
         Kind {
             number: "3",
+            wire: Wire::Interactions,
+            listed: json!([{ "name": "models/gemini-4-neon", "displayName": "Gemini Neon",
+                             "supportedGenerationMethods": ["generateContent"],
+                             "inputTokenLimit": 1_048_576, "outputTokenLimit": 1_048_576 }]),
+            key: Some(KEY),
+            model: "gemini-4-neon",
+            credential: &["Google Gemini API key (not shown): "],
+            limits: &[],
+        },
+        Kind {
+            number: "4",
             wire: Wire::Responses,
             listed: json!([{ "id": "gpt-6.1-terra" }]),
             key: Some(KEY),
@@ -409,7 +421,7 @@ fn every_kind_asks_the_same_questions_in_the_same_order_and_oath_answers_in_the_
             limits: &[],
         },
         Kind {
-            number: "4",
+            number: "5",
             wire: Wire::ChatCompletions,
             listed: json!([{ "id": "Qwen/Qwen3-8B", "owned_by": "vllm", "max_model_len": 32768 }]),
             key: None,

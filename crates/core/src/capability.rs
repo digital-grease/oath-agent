@@ -1463,6 +1463,9 @@ pub enum PolicySetting {
     /// Whether OpenAI's deployments may be routed to.
     #[serde(rename = "inference.provider.openai")]
     ProviderOpenai,
+    /// Whether Google's deployments may be routed to.
+    #[serde(rename = "inference.provider.google")]
+    ProviderGoogle,
     /// Whether a compatible server's deployments may be routed to.
     #[serde(rename = "inference.provider.openai_compatible")]
     ProviderOpenaiCompatible,
@@ -1483,6 +1486,7 @@ impl PolicySetting {
             Self::RoutingCloud => "inference.routing.cloud",
             Self::ProviderAnthropic => "inference.provider.anthropic",
             Self::ProviderOpenai => "inference.provider.openai",
+            Self::ProviderGoogle => "inference.provider.google",
             Self::ProviderOpenaiCompatible => "inference.provider.openai_compatible",
             Self::RoutingDegradedFallback => "inference.routing.degraded_fallback",
         }
@@ -1503,6 +1507,7 @@ impl PolicySetting {
             | Self::RoutingCloud
             | Self::ProviderAnthropic
             | Self::ProviderOpenai
+            | Self::ProviderGoogle
             | Self::ProviderOpenaiCompatible => true,
         }
     }
@@ -1516,6 +1521,7 @@ impl PolicySetting {
             Self::RoutingCloud,
             Self::ProviderAnthropic,
             Self::ProviderOpenai,
+            Self::ProviderGoogle,
             Self::ProviderOpenaiCompatible,
             Self::RoutingDegradedFallback,
         ]

@@ -2752,7 +2752,7 @@ async fn a_verifier_routes_as_verification_preferring_another_family() {
     assert!(
         implementing
             .iter()
-            .all(|l| l.workload_class == oath_core::inference::WorkloadClass::AgentForeground)
+            .all(|l| l.workload_class == oath_core::inference::WorkloadClass::AgentSubtask)
     );
     assert_eq!(verifying[0].deployment_id, implementing[0].deployment_id);
 

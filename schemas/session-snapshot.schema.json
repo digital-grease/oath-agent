@@ -1964,6 +1964,11 @@
           "const": "OPENAI"
         },
         {
+          "description": "Google's Interactions API.",
+          "type": "string",
+          "const": "GOOGLE"
+        },
+        {
           "description": "A server speaking the Chat Completions wire format.",
           "type": "string",
           "const": "OPENAI_COMPATIBLE"

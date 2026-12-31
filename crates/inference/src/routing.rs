@@ -118,6 +118,8 @@ pub struct RoutingPermissions {
     pub anthropic: bool,
     /// Whether OpenAI's may be (`inference.provider.openai`).
     pub openai: bool,
+    /// Whether Google's may be (`inference.provider.google`).
+    pub google: bool,
     /// Whether a compatible server's may be
     /// (`inference.provider.openai_compatible`).
     pub openai_compatible: bool,
@@ -134,6 +136,7 @@ impl RoutingPermissions {
         cloud: false,
         anthropic: false,
         openai: false,
+        google: false,
         openai_compatible: false,
         degraded_fallback: false,
     };
@@ -145,6 +148,7 @@ impl RoutingPermissions {
         cloud: true,
         anthropic: true,
         openai: true,
+        google: true,
         openai_compatible: true,
         degraded_fallback: false,
     };
@@ -156,6 +160,7 @@ impl RoutingPermissions {
         match provider {
             ProviderKind::Anthropic => self.anthropic,
             ProviderKind::Openai => self.openai,
+            ProviderKind::Google => self.google,
             ProviderKind::OpenaiCompatible => self.openai_compatible,
             ProviderKind::Scripted => true,
         }
@@ -810,6 +815,27 @@ impl Router {
             viable = native;
         }
 
+        // A worker goes to a deployment its person named for workers, where one can
+        // serve it, and otherwise where the conversation does.
+        let named = |v: &Viable<'_>| v.entry.deployment.names(intent.workload_class);
+        if intent.workload_class == oath_core::inference::WorkloadClass::AgentSubtask
+            && viable.iter().any(&named)
+        {
+            let (workers, others): (Vec<_>, Vec<_>) = viable.into_iter().partition(&named);
+            for v in others {
+                if held == Some(v.entry.id()) {
+                    held_ends = Some(LeaseEndReason::RequirementsChanged);
+                }
+                exclusions.push(RouteExclusion {
+                    model_id: v.entry.model_id(),
+                    deployment_id: v.entry.id(),
+                    reason: "a deployment named for AGENT_SUBTASK invocations can serve this one"
+                        .to_owned(),
+                });
+            }
+            viable = workers;
+        }
+
         if viable.is_empty() {
             for trial in trials {
                 self.health.release_trial(trial);
@@ -956,7 +982,7 @@ impl Router {
         let read = format!(
             "catalog={}\ncost_weight={}\nlatency_weight={}\nlocal_first_margin={}\n\
              fallback={}\ncloud={}\n\
-             anthropic={}\nopenai={}\nopenai_compatible={}\npin={pin}\nceiling={}\n\
+             anthropic={}\nopenai={}\ngoogle={}\nopenai_compatible={}\npin={pin}\nceiling={}\n\
              lease={lease}\nbetter_route_margin={BETTER_ROUTE_MARGIN}\n\
              degraded_fallback={}\nminimum_quality={minimum}\nstep={step}\n\
              degraded_keeps={DEGRADED_KEEPS}",
@@ -968,6 +994,7 @@ impl Router {
             p.cloud,
             p.anthropic,
             p.openai,
+            p.google,
             p.openai_compatible,
             request.cost_ceiling,
             p.degraded_fallback,
@@ -1153,12 +1180,8 @@ fn outside_step(
 /// Its model's configured quality for the workload, or the registered
 /// default where none is configured.
 fn quality(entry: &RegisteredDeployment, intent: &InferenceIntent) -> u32 {
-    entry
-        .model
-        .benchmark_scores
-        .iter()
-        .find(|s| s.workload_class == intent.workload_class)
-        .map_or(entry.quality, |s| s.score)
+    crate::catalog::score_for(&entry.model.benchmark_scores, intent.workload_class)
+        .unwrap_or(entry.quality)
 }
 
 /// What one invocation is expected to cost, in micro-units, from the
@@ -1583,6 +1606,45 @@ mod tests {
                 .iter()
                 .any(|e| e.deployment_id == any_id)
         );
+    }
+
+    // A worker goes to a deployment named for workers, though the conversation's own
+    // is better; where none is, or it cannot serve the call, to the conversation's,
+    // one set aside for the conversation among them; and the conversation never goes
+    // to a worker's.
+    #[test]
+    fn a_worker_goes_where_workers_are_named_and_otherwise_where_the_conversation_does() {
+        let mut talks = entry(constraints(128_000, true), 90);
+        talks.deployment.workloads = vec![WorkloadClass::AgentForeground];
+        let mut works = entry(constraints(64_000, true), 10);
+        works.deployment.workloads = vec![WorkloadClass::AgentSubtask];
+        let (talks_id, works_id) = (talks.id(), works.id());
+        let chosen = |entries: Vec<RegisteredDeployment>, class, tokens| {
+            let mut intent = intent(InferenceRequirements::default());
+            intent.workload_class = class;
+            Router::new(ModelRegistry::new(entries)).select(
+                RouteDecisionId::generate(),
+                &intent,
+                &demand(tokens, Vec::new()),
+                Timestamp::UNIX_EPOCH,
+            )
+        };
+        let both = || vec![talks.clone(), works.clone()];
+        let worker = chosen(both(), WorkloadClass::AgentSubtask, 100).unwrap();
+        assert_eq!(worker.selected_deployment_id, works_id);
+        assert!(
+            worker
+                .exclusions
+                .iter()
+                .any(|e| e.deployment_id == talks_id && e.reason.contains("AGENT_SUBTASK"))
+        );
+        let conversation = chosen(both(), WorkloadClass::AgentForeground, 100).unwrap();
+        assert_eq!(conversation.selected_deployment_id, talks_id);
+        let too_long = chosen(both(), WorkloadClass::AgentSubtask, 100_000).unwrap();
+        assert_eq!(too_long.selected_deployment_id, talks_id);
+        let alone = chosen(vec![talks.clone()], WorkloadClass::AgentSubtask, 100).unwrap();
+        assert_eq!(alone.selected_deployment_id, talks_id);
+        assert!(chosen(vec![works.clone()], WorkloadClass::AgentForeground, 100).is_err());
     }
 
     /// A deployment of `provider`, reached `at` and priced per million
@@ -3279,6 +3341,7 @@ mod tests {
         cloud: true,
         anthropic: true,
         openai: true,
+        google: true,
         openai_compatible: true,
         degraded_fallback: false,
     };

@@ -390,8 +390,10 @@ struct KeptReasoning {
     /// Which of the turn's model calls left it, counted from 0, as its calls'
     /// [`oath_core::context::AnsweredCall::response`] counts them.
     response: u32,
-    /// The deployment whose model gave it: meaningless to any other.
+    /// The deployment whose model gave it: meaningless to any other, but where its
+    /// provider says it reads what another of its models left.
     deployment_id: DeploymentId,
+    provider: oath_core::inference::ProviderKind,
     /// What it left.
     state: oath_inference::contract::ReasoningState,
 }
@@ -403,6 +405,13 @@ struct KeptReasoning {
 /// window, without letting state the host cannot read crowd a smaller one. A
 /// benchmark of real turns can move it.
 const CARRIED_REASONING_SHARE: u64 = 8;
+
+/// The same share where a provider takes an earlier answer back whole, or else as
+/// text in the prompt's opening, which all it keeps of the prompt begins with: a half.
+///
+/// **Provisional**: what is let go is written into the prompt all the same, so a
+/// small share saves little and costs the whole of the cache each time.
+const WHOLE_ANSWERS_SHARE: u64 = 2;
 
 struct TurnProgress {
     task: Task,
@@ -2852,15 +2861,39 @@ impl TurnRunner<'_> {
             // the order the model made them, as they went when the later
             // answers' reasoning was given (there).
             request = request.keeping_reasoning(true);
-            progress
-                .reasoning
-                .retain(|kept| kept.deployment_id == route.selected_deployment_id);
+            progress.reasoning.retain(|kept| {
+                kept.deployment_id == route.selected_deployment_id
+                    || adapter.takes_state_of(kept.provider)
+            });
             if !progress.reasoning.is_empty() {
                 let bare = adapter.estimate_input_tokens(&request).unwrap_or(u64::MAX);
                 let input_budget = compiled.manifest.input_budget;
-                let room = input_budget
-                    .saturating_sub(bare)
-                    .min(input_budget / CARRIED_REASONING_SHARE);
+                let whole = adapter.state_goes_back_whole();
+                let room = input_budget.saturating_sub(bare).min(
+                    input_budget
+                        / if whole {
+                            WHOLE_ANSWERS_SHARE
+                        } else {
+                            CARRIED_REASONING_SHARE
+                        },
+                );
+                // Where letting one go changes the prompt's opening, as many go at
+                // once as make room for a good while.
+                let all: u64 = progress
+                    .reasoning
+                    .iter()
+                    .map(|kept| kept.state.tokens())
+                    .sum();
+                if whole && all > room {
+                    let mut kept = all;
+                    progress.reasoning.retain(|one| {
+                        let stays = kept <= room / 2;
+                        if !stays {
+                            kept = kept.saturating_sub(one.state.tokens());
+                        }
+                        stays
+                    });
+                }
                 let mut taken = 0_u64;
                 let fitting = progress
                     .reasoning
@@ -3301,6 +3334,7 @@ impl TurnRunner<'_> {
                     response: u32::try_from(budget.spend().model_calls.saturating_sub(1))
                         .unwrap_or(u32::MAX),
                     deployment_id: route.selected_deployment_id,
+                    provider: adapter.provider_kind(),
                     state,
                 });
             }
@@ -6033,7 +6067,8 @@ impl TurnRunner<'_> {
     }
 
     /// How `handle`'s agent is routed for `task`: as `VERIFICATION` for a
-    /// verifier, `AGENT_FOREGROUND` for any other agent; and for a verifier
+    /// verifier, `AGENT_SUBTASK` for any other child and `AGENT_FOREGROUND` for the
+    /// conversation's own agent; and for a verifier
     /// whose profile prefers it, the model family of the implementer whose
     /// change set it checks, read from the model of the implementer's latest
     /// lease, which every decision it made was made under. None where the
@@ -6043,15 +6078,20 @@ impl TurnRunner<'_> {
         use oath_core::agent::EpistemicRole;
         use oath_store::repository::agent as agent_repo;
         let reader = self.writer.database().reader()?;
+        let role = if handle.agent_id == handle.root_agent_id {
+            RoutingRole::FOREGROUND
+        } else {
+            RoutingRole::WORKER
+        };
         let Some(profile) = agent_repo::get_agent(&reader, handle.agent_id)?
             .map(|agent| agent_repo::get_profile(&reader, agent.profile_id))
             .transpose()?
             .flatten()
         else {
-            return Ok(RoutingRole::FOREGROUND);
+            return Ok(role);
         };
         if profile.epistemic_role != EpistemicRole::Verifier {
-            return Ok(RoutingRole::FOREGROUND);
+            return Ok(role);
         }
         let verifying = RoutingRole {
             workload: WorkloadClass::Verification,
@@ -7874,11 +7914,17 @@ struct RoutingRole {
 }
 
 impl RoutingRole {
-    /// Any agent but a verifier.
+    /// The conversation's own agent.
     const FOREGROUND: Self = Self {
         workload: WorkloadClass::AgentForeground,
         prefers_another_family: false,
         other_family: None,
+    };
+
+    /// A child that is no verifier.
+    const WORKER: Self = Self {
+        workload: WorkloadClass::AgentSubtask,
+        ..Self::FOREGROUND
     };
 }
 

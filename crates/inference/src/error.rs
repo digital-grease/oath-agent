@@ -539,6 +539,16 @@ impl ProviderError {
         self
     }
 
+    /// An answer its model wrote so badly that its provider gave none of it: worth
+    /// asking for again, and no fault of the deployment's, whose health it says
+    /// nothing of.
+    #[must_use]
+    pub fn written_badly(message: impl Into<String>) -> Self {
+        let mut error = Self::new(ErrorClass::Unknown, message);
+        error.should_retry = Some(true);
+        error
+    }
+
     /// Attach the usage the provider reported for the refused answer.
     #[must_use]
     pub fn with_usage(mut self, usage: oath_core::inference::Usage) -> Self {

@@ -184,6 +184,8 @@ pub enum ProviderKind {
     Anthropic,
     /// OpenAI's Responses API.
     Openai,
+    /// Google's Interactions API.
+    Google,
     /// A server speaking the Chat Completions wire format, assumed to support
     /// nothing it is not declared or found.
     OpenaiCompatible,
@@ -198,6 +200,7 @@ impl ProviderKind {
         match self {
             Self::Anthropic => "anthropic",
             Self::Openai => "openai",
+            Self::Google => "google",
             Self::OpenaiCompatible => "openai_compatible",
             Self::Scripted => "scripted",
         }
@@ -209,6 +212,7 @@ impl ProviderKind {
         [
             Self::Anthropic,
             Self::Openai,
+            Self::Google,
             Self::OpenaiCompatible,
             Self::Scripted,
         ]
@@ -729,7 +733,9 @@ pub struct DeploymentDescriptor {
 impl DeploymentDescriptor {
     /// Whether it may serve `workload`: one naming none serves every agent
     /// workload and no memory one, since serving memory is consent to send
-    /// memory content to it.
+    /// memory content to it. One that serves the conversation serves its workers
+    /// too, though routing takes one named for them before it
+    /// ([`Self::names`]).
     #[must_use]
     pub fn serves(&self, workload: WorkloadClass) -> bool {
         if self.workloads.is_empty() {
@@ -738,8 +744,16 @@ impl DeploymentDescriptor {
                 WorkloadClass::MemoryExtraction | WorkloadClass::MemoryConsolidation
             )
         } else {
-            self.workloads.contains(&workload)
+            self.names(workload)
+                || workload == WorkloadClass::AgentSubtask
+                    && self.names(WorkloadClass::AgentForeground)
         }
+    }
+
+    /// Whether its person named it for `workload`.
+    #[must_use]
+    pub fn names(&self, workload: WorkloadClass) -> bool {
+        self.workloads.contains(&workload)
     }
 
     /// Where it is reached, as recorded: its one `LOCAL`, `LAN` or `CLOUD`
@@ -2566,6 +2580,19 @@ mod tests {
         assert!(curator.serves(WorkloadClass::MemoryExtraction));
         assert!(!curator.serves(WorkloadClass::MemoryConsolidation));
         assert!(!curator.serves(WorkloadClass::AgentForeground));
+        assert!(!curator.serves(WorkloadClass::AgentSubtask));
+        // One set aside for the conversation still serves its workers, and one
+        // named for them does not serve it.
+        let set_aside = |workloads| DeploymentDescriptor {
+            workloads,
+            ..any.clone()
+        };
+        let conversation = set_aside(vec![WorkloadClass::AgentForeground]);
+        assert!(conversation.serves(WorkloadClass::AgentSubtask));
+        assert!(!conversation.names(WorkloadClass::AgentSubtask));
+        assert!(!conversation.serves(WorkloadClass::Verification));
+        let workers = set_aside(vec![WorkloadClass::AgentSubtask]);
+        assert!(!workers.serves(WorkloadClass::AgentForeground));
     }
 
     // Where a deployment is reached is derived, never declared.

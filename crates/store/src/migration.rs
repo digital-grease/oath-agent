@@ -397,6 +397,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0054_continued_answers.sql"),
         rebuilds_tables: false,
     },
+    Migration {
+        version: 55,
+        name: "google_deployments",
+        sql: include_str!("migrations/0055_google_deployments.sql"),
+        rebuilds_tables: true,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version

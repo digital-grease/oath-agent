@@ -209,6 +209,7 @@ pub mod error;
 pub mod fallback;
 pub mod federation;
 mod fitting;
+pub mod google;
 pub mod health;
 pub mod http;
 pub mod known_models;

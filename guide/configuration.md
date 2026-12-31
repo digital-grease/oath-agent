@@ -141,19 +141,22 @@ its name, `xhigh` and `max` among them; a Claude model that always thinks
 refuses `off`, and a session asking for `off` is asked for the least level
 it has. A Claude model that turns thinking off its own way, as Claude
 Sonnet 5.5 does, names that way when it refuses oath's, and oath turns
-thinking off that way from then on. oath asks a compatible server for none above `high`. A deployment
+thinking off that way from then on. oath asks a Gemini model every level but `max`; one that thinks has no `off`,
+so a session asking for `off` is asked for the least level it has. oath asks a
+compatible server for none above `high`. A deployment
 probed before oath sent `xhigh` and `max` is asked for `high` in their
 place until it is probed again.
 
 On OpenAI's Responses API, a key's or a ChatGPT plan's, a model that
 reasons hands back its reasoning, encrypted, with each tool call it makes;
 on Anthropic's Messages API a Claude model that thinks hands back its
-thinking, signed. For the rest of that turn oath sends it back with the
+thinking, signed; and Google takes back a Gemini model's answer whole, its
+thoughts signed in it. For the rest of that turn oath sends it back with the
 call's result, so the model carries on from where it was rather than
 reasoning again from the start, and on the Messages API the turn's results
 then go as the API's own tool results rather than as text. It is kept in
 memory for the turn alone, never written to disk, and sent only to the
-deployment that gave it. So it does not outlive what holds it: a turn the
+deployment that gave it, or, for a Gemini model's, to another of Google's. So it does not outlive what holds it: a turn the
 daemon continues after a restart, a call that falls back to another
 deployment, and every new turn start their reasoning again from the
 session's own record, which keeps the turn's messages, calls and results
@@ -247,7 +250,7 @@ provider to scale, unless the provider would refuse it unscaled, when it is
 left out.
 
 A `[deployments.<name>]` entry says where a model is served: `model` (the
-model entry's name), `provider` (`anthropic`, `openai` or
+model entry's name), `provider` (`anthropic`, `openai`, `google` or
 `openai_compatible`), `provider_model` (the provider's own name for it),
 and as needed `endpoint` (HTTPS, or plain HTTP to this machine), `credential`
 (a binding in `credentials.toml`), `local_network` (plain HTTP to a server
@@ -256,6 +259,16 @@ on this host's network), `context_limit` (narrower than the model's),
 `workloads`, `tools`, `structured_output`, `reasoning`, `timeout_seconds`,
 `first_event_seconds`, `stall_seconds`, `prompt_cache` and `thinking_shown`.
 
+`workloads` is what a deployment is for; one that names none serves every
+agent. `AGENT_FOREGROUND` is the conversation, `AGENT_SUBTASK` the workers it
+hands tasks to, `VERIFICATION` a worker that checks another's change, and
+`MEMORY_EXTRACTION` and `MEMORY_CONSOLIDATION` what turns a session into memory,
+which only a deployment that names them is sent. So a conversation on one
+provider can have its workers on another: name `AGENT_SUBTASK` on the workers'
+deployment and nothing else, and every worker goes there while it can serve
+them, and where the conversation does when it cannot. A worker's model must
+hold its answer to a schema (`structured_output`).
+
 `prompt_cache` is how long Anthropic or OpenAI is asked to keep what your
 turns begin with, the policy, the tools and the project's instructions, so
 that it is read at a fraction of its price rather than sent again. `auto`, the
@@ -263,12 +276,13 @@ default, keeps it an hour at Anthropic in a turn you watch, since you may take
 longer than five minutes to answer, and as long as the provider does by
 default otherwise; `long` always asks for the longest (an hour at Anthropic,
 twelve at OpenAI), which costs more to write; `short` never does; and `off`
-marks nothing to be kept.
+marks nothing to be kept. Google keeps a prompt by itself, and takes no such
+setting.
 
-`thinking_shown` is what Anthropic or OpenAI is asked to show of a model as it
-works, beside its answer. `auto`, the default, asks Anthropic for what a
+`thinking_shown` is what its provider is asked to show of a model as it works,
+beside its answer. `auto`, the default, asks Anthropic for what a
 Claude model writes for you between its steps, and, for a model that does not
-tell that apart, for a summary of its thinking; and OpenAI for a summary, with
+tell that apart, for a summary of its thinking; and Google and OpenAI for a summary, OpenAI's with
 what its model writes for you as it works, which comes unasked. `summaries`
 asks for a summary of the thinking, `titles`, Anthropic's alone, for a line as
 each part of it begins, and `off` for nothing. `updates` is `auto` without the
@@ -291,7 +305,14 @@ You are told before a call passes it. `oath setup` fills in what the provider
 listed on the day it says, for a deployment on a key at the provider's own
 address; change it if you pay another price. Without `pricing` a turn is "not
 priced", and a ceiling on cost cannot hold it. A call its provider says it
-served faster, slower or in one region is priced as that.
+served faster, slower or in one region is priced as that. Google does not say what a call wrote to its
+cache, so all it did not read there is counted as written, at `cache_write` where
+you name one: a Gemini cost is up to a quarter too high, and never too low.
+
+A Gemini model writes at most 65,536 tokens in one request. One declared to
+write more goes on in further requests, each charged for what it is sent again,
+and its answer is one. Google ends any request after 20 minutes: a model still
+thinking then is stopped, and you are told to ask for less or to lower its level.
 
 An answer that is still coming is not cut off for being long. It ends if it
 does not begin within `first_event_seconds` (60, and for a server of yours as

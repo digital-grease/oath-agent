@@ -26,8 +26,23 @@ fn finding<'r>(findings: &'r [Finding], name: &str) -> &'r Finding {
         .unwrap_or_else(|| panic!("no finding for {name}"))
 }
 
+/// The levels a model that thinks is found to have: every one its adapter maps, and
+/// on Google's API never `OFF`, which it has no way to ask for.
 fn levels(provider: ProviderKind) -> Value {
-    serde_json::to_value(mappable_reasoning(provider)).unwrap()
+    let found: Vec<ReasoningIntensity> = mappable_reasoning(provider)
+        .iter()
+        .copied()
+        .filter(|level| provider != ProviderKind::Google || *level != ReasoningIntensity::Off)
+        .collect();
+    serde_json::to_value(found).unwrap()
+}
+
+/// Whether every check of `report` passed, but that a model that thinks was told not
+/// to, where its API has no way to say so.
+fn all_passed(provider: ProviderKind, report: &probe::ProbeReport) -> bool {
+    report.checks.iter().all(|check| {
+        check.passed || provider == ProviderKind::Google && check.name.starts_with("reasoning.off")
+    })
 }
 
 /// A scripted model answering each of the suite's checks as a capable
@@ -83,7 +98,7 @@ async fn every_adapter_against_a_capable_deployment_is_verified_for_everything()
             .await
             .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
         assert!(
-            report.checks.iter().all(|c| c.passed),
+            all_passed(wire.provider(), &report),
             "{wire:?}: {:#?}",
             report.checks
         );
@@ -1260,6 +1275,7 @@ async fn a_context_is_handed_whole_from_one_wire_to_another() {
                 assert_eq!(sent["input"][0]["role"], "developer", "{wire:?}");
                 sent["input"][0].to_string()
             }
+            Wire::Interactions => sent["system_instruction"].to_string(),
             Wire::ChatCompletions => sent["messages"]
                 .as_array()
                 .unwrap()
@@ -1323,6 +1339,10 @@ async fn the_persons_constraints_reach_the_user_input_on_every_adapter_and_never
                 assert_eq!(input[0]["role"], "developer", "{wire:?}");
                 (input[0].to_string(), json!(input[1..]).to_string())
             }
+            Wire::Interactions => (
+                sent["system_instruction"].to_string(),
+                sent["input"].to_string(),
+            ),
             Wire::ChatCompletions => {
                 let messages = sent["messages"].as_array().unwrap();
                 let of = |role: &str| -> String {
@@ -1461,6 +1481,23 @@ async fn a_refusal_stays_a_refusal_on_every_wire() {
     // Each wire's refusal, as the adapters' own tests have it.
     for wire in Wire::ALL {
         let body = match wire {
+            // Google refuses the call itself, which the class of its error says.
+            Wire::Interactions => {
+                let refused = json!({ "error": { "code": "safety",
+                    "message": "Input blocked: it is unsafe." } });
+                let server = oath_contracts::Server::start_answering(wire, 400, refused).await;
+                let error = adapter(wire, &server.url, declared(), Duration::from_secs(10))
+                    .invoke(request(vec![SemanticMessage::text(
+                        SemanticRole::CurrentUser,
+                        ContextAuthority::CurrentUserInstruction,
+                        "something it declines",
+                    )]))
+                    .await
+                    .unwrap_err();
+                assert!(error.class.is_refusal(), "{error}");
+                assert_eq!(error.retryability(), oath_inference::Retryability::Terminal);
+                continue;
+            }
             Wire::Messages => json!({
                 "id": "msg_r", "type": "message", "role": "assistant", "model": "m",
                 "content": [], "stop_reason": "refusal",
@@ -1686,7 +1723,7 @@ async fn every_adapter_shows_a_tool_results_image_beside_it_and_is_verified_for_
             .await
             .unwrap_or_else(|e| panic!("{wire:?}: {e}"));
         assert!(
-            report.checks.iter().all(|c| c.passed),
+            all_passed(wire.provider(), &report),
             "{wire:?}: {:#?}",
             report.checks
         );
@@ -1700,7 +1737,9 @@ async fn every_adapter_shows_a_tool_results_image_beside_it_and_is_verified_for_
             .requests()
             .iter()
             .filter(|r| {
-                r.body.to_string().contains("base64,") || r.body.to_string().contains("\"base64\"")
+                ["base64,", "\"base64\"", "\"mime_type\":\"image/png\""]
+                    .iter()
+                    .any(|mark| r.body.to_string().contains(mark))
             })
             .count();
         assert_eq!(carried, 1, "{wire:?}");
@@ -1927,6 +1966,7 @@ async fn an_image_is_measured_as_an_image_and_never_by_its_bytes() {
         let (one, most) = match wire {
             Wire::Messages => (36 * 36, 4_784..=4_784),
             Wire::Responses | Wire::ResponsesPlan => (1_229, 35_000..=36_000),
+            Wire::Interactions => (1_120, 1_120..=1_120),
             Wire::ChatCompletions => (unknown, unknown..=unknown),
         };
         assert_eq!(plain, one, "{wire:?}");

@@ -20,8 +20,8 @@ the reasoning. A good deal follows from that.
 - **Any model, and none of them holds your session.** Nothing depends on a
   provider keeping the conversation. A task moves to another model when one
   fails, and runs on a local server as it does on a cloud one: Anthropic,
-  OpenAI with a key or a ChatGPT plan, or anything that speaks Chat
-  Completions.
+  Google, OpenAI with a key or a ChatGPT plan, or anything that speaks Chat
+  Completions. The conversation can run on one and its workers on another.
 - **Authority comes from grants, never from text.** A repository's files, a
   skill, an MCP server's tool descriptions and the model's own words can ask
   for anything, but none of them can grant it. What an agent may do comes
@@ -58,14 +58,15 @@ the reasoning. A good deal follows from that.
 
 ```sh
 just install                # oath into ~/.local/bin, then a check of what this machine lacks
-oath setup                  # a model (Anthropic, a ChatGPT plan, OpenAI or a compatible server), and any setting
+oath setup                  # a model (Anthropic, Gemini, a ChatGPT plan, OpenAI or a compatible server), and any setting
 cd ~/some/project && oath   # the full-screen client on this folder
 ```
 
 ## What it does
 
 **Works with the models you have.** oath speaks Anthropic's Messages API,
-OpenAI's Responses API, on a key or on a ChatGPT plan billed to the plan,
+Google's Interactions API for its Gemini models, OpenAI's Responses API, on a
+key or on a ChatGPT plan billed to the plan,
 and the Chat Completions format that Ollama, llama.cpp, vLLM, LM Studio,
 OpenRouter and many others serve. Declare several deployments and each call
 is routed by the quality and cost you give each and the latency it shows,

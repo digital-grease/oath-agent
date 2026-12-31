@@ -5225,7 +5225,11 @@ impl InProcessSessionRuntime {
     fn estimator(&self) -> ConservativeEstimator {
         ConservativeEstimator::serving(
             &self.router,
-            &[WorkloadClass::AgentForeground, WorkloadClass::Verification],
+            &[
+                WorkloadClass::AgentForeground,
+                WorkloadClass::AgentSubtask,
+                WorkloadClass::Verification,
+            ],
         )
     }
 }

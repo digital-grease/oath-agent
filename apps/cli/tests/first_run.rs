@@ -274,14 +274,14 @@ fn setup_by_answers_asks_in_order_and_ends_in_a_verified_answer() {
     let endpoint = stub.endpoint(Wire::Responses);
     let output = person.run(
         &["setup", "--endpoint", &endpoint],
-        Some(&format!("3\nwork-gpt\n{KEY}\n1\n\ny\n")),
+        Some(&format!("4\nwork-gpt\n{KEY}\n1\n\ny\n")),
     );
     let text = ok(&output);
     let order = [
         "1) Anthropic: an API key, a browser sign-in, or this machine's own identity",
         "2) ChatGPT plan: ",
-        "3) OpenAI API key",
-        "4) OpenAI-compatible server: ",
+        "4) OpenAI API key",
+        "5) OpenAI-compatible server: ",
         "Deployment name [openai]",
         "OpenAI API key (not shown)",
         "1) gpt-6.1-terra",
@@ -323,7 +323,7 @@ fn setup_for_a_compatible_server_takes_its_reported_window_and_asks_the_rest() {
     );
     let output = person.run(
         &["setup"],
-        Some(&format!("4\nlocal\n{}\nn\n1\n4096\n\ny\n", stub.base)),
+        Some(&format!("5\nlocal\n{}\nn\n1\n4096\n\ny\n", stub.base)),
     );
     let text = ok(&output);
     assert!(
@@ -1910,12 +1910,12 @@ fn setup_shows_every_setting_and_writes_those_changed_with_the_rest() {
     // back to its default, out of the file.
     let models = person.file("models.toml");
     let asked = stub.seen().len();
-    let text = ok(&person.run(&["setup"], Some("5\n3\n1\n-\n\n\ny\n")));
+    let text = ok(&person.run(&["setup"], Some("6\n3\n1\n-\n\n\ny\n")));
     in_order(
         &text,
         &[
-            "  5) None: only change settings",
-            "Provider (1 to 5): ",
+            "  6) None: only change settings",
+            "Provider (1 to 6): ",
             "Every setting has a default that works.",
             "turn.reasoning: high, set by you",
             "turn.reasoning is now: medium",

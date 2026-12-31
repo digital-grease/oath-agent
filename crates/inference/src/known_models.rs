@@ -160,7 +160,8 @@ pub fn parse(text: &str) -> Result<Vec<KnownModel>, CatalogError> {
         let provider = match text("provider")?.as_str() {
             "anthropic" => ProviderKind::Anthropic,
             "openai" => ProviderKind::Openai,
-            _ => return Err(at("`provider` is anthropic or openai")),
+            "google" => ProviderKind::Google,
+            _ => return Err(at("`provider` is anthropic, openai or google")),
         };
         let context_limit = limit("context_limit")?;
         let output_limit = limit("output_limit")?;

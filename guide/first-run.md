@@ -9,7 +9,7 @@ it, asks the model a short question, and shows you its answer.
 oath setup
 ```
 
-## The four kinds of provider
+## The five kinds of provider
 
 Each kind is set up by the same steps in the same order; only the third
 step differs, as the kind needs.
@@ -18,8 +18,19 @@ step differs, as the kind needs.
 | --- | --- | --- | --- | --- |
 | Anthropic | `anthropic` | `anthropic` | how oath gets access: a key, a browser sign-in with `ant`, another program that prints access, or this machine's own identity ([Anthropic with no API key](anthropic-without-a-key.md)); then what that way needs | Anthropic's model list with a key, and the catalog |
 | ChatGPT plan | `chatgpt` | `chatgpt` | a name for the account, and a sign-in to it in a browser | your plan's model list, and the catalog |
+| Google Gemini API key | `google` | `google` | the address, Google's own or a gateway's, and the key, typed with the echo off | Google's model list, and the catalog |
 | OpenAI API key | `openai` | `openai` | the address, OpenAI's own or a gateway's, and the key, typed with the echo off | OpenAI's model list, and the catalog |
 | OpenAI-compatible server | `compatible` | `compatible` | the server's address, whether plain HTTP to it stays on this network, and whether it needs a key | the server's own model list, and the catalog |
+
+**Gemini.** A key is made at `https://aistudio.google.com/apikey`. Gemini Neon
+and Carbon need a project with billing. On Google's free tier it may use what
+you send to improve its products; on a paid project it does not. oath asks it
+to store no conversation, and its prompt cache still holds what was sent for up
+to a day, in part on disk, encrypted. Google refuses a key it was made a moment
+ago for up to a minute; setup offers to ask again until it knows it. A Google AI
+plan includes monthly credits that pay for a key. The plan itself cannot be
+signed in to from oath: it works through Google's own Antigravity program, as a
+worker ([Agent programs](agent-programs.md)).
 
 The steps:
 

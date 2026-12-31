@@ -47,6 +47,10 @@ pub const MAX_DISCOVERY_BYTES: usize = 1024 * 1024;
 /// **Provisional**: more than any server a person runs serves at once.
 pub const MAX_LISTED: usize = 500;
 
+/// The most a Gemini model is drafted to write at once, which Google recommends for
+/// an agent's work and one request of its writes at most.
+const GOOGLE_ANSWER: u64 = 65_536;
+
 /// Which server a compatible endpoint's listing says it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompatibleServer {
@@ -132,6 +136,10 @@ pub fn models_url(provider: ProviderKind, endpoint: &str) -> Result<String, Disc
         .next()
         .unwrap_or("")
         .trim_end_matches('/');
+    // Google lists by pages, of which one of this size holds every model.
+    if let (Some(prefix), ProviderKind::Google) = (path.strip_suffix("/interactions"), provider) {
+        return Ok(format!("{base}{prefix}/models?pageSize={MAX_LISTED}"));
+    }
     let replaced = ["/messages", "/responses", "/chat/completions"]
         .iter()
         .find_map(|tail| path.strip_suffix(tail));
@@ -162,22 +170,44 @@ pub fn origin(endpoint: &str) -> Option<String> {
 /// Returns the reason for a body that is not a listing.
 pub fn parse_listing(provider: ProviderKind, body: &[u8]) -> Result<Listing, String> {
     let value: Value = serde_json::from_slice(body).map_err(|_| "not JSON".to_owned())?;
-    let Some(entries) = value.get("data").and_then(Value::as_array) else {
-        return Err("no `data` list".to_owned());
+    let list = if provider == ProviderKind::Google {
+        "models"
+    } else {
+        "data"
+    };
+    let Some(entries) = value.get(list).and_then(Value::as_array) else {
+        return Err(format!("no `{list}` list"));
     };
     let positive =
         |entry: &Value, key: &str| entry.get(key).and_then(Value::as_u64).filter(|n| *n > 0);
     let mut out = Listing::default();
     for entry in entries.iter().take(MAX_LISTED) {
-        let Some(id) = entry
-            .get("id")
-            .and_then(Value::as_str)
+        // Google lists what makes pictures and embeddings beside what writes.
+        if provider == ProviderKind::Google
+            && !entry["supportedGenerationMethods"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|method| method == "generateContent"))
+        {
+            continue;
+        }
+        let named = match provider {
+            ProviderKind::Google => entry
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| name.strip_prefix("models/").unwrap_or(name)),
+            _ => entry.get("id").and_then(Value::as_str),
+        };
+        let Some(id) = named
             .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
         else {
             continue;
         };
         let display_name = entry
-            .get("display_name")
+            .get(if provider == ProviderKind::Google {
+                "displayName"
+            } else {
+                "display_name"
+            })
             .and_then(Value::as_str)
             .filter(|n| n.len() <= 256 && !n.chars().any(char::is_control))
             .map(str::to_owned);
@@ -185,6 +215,12 @@ pub fn parse_listing(provider: ProviderKind, body: &[u8]) -> Result<Listing, Str
             ProviderKind::Anthropic => (
                 positive(entry, "max_input_tokens"),
                 positive(entry, "max_tokens"),
+            ),
+            // A model that writes as long as its window does so in parts, and
+            // this is what it is asked for in one.
+            ProviderKind::Google => (
+                positive(entry, "inputTokenLimit"),
+                positive(entry, "outputTokenLimit").map(|most| most.min(GOOGLE_ANSWER)),
             ),
             ProviderKind::OpenaiCompatible => (positive(entry, "max_model_len"), None),
             _ => (None, None),
@@ -274,17 +310,21 @@ fn credential_headers(
     };
     let unusable =
         || DiscoveryError::Endpoint("the credential is not one a header can carry".to_owned());
-    let (name, mut value) = if provider == ProviderKind::Anthropic {
-        (
-            HeaderName::from_static("x-api-key"),
+    let bare = match provider {
+        ProviderKind::Anthropic => Some("x-api-key"),
+        ProviderKind::Google => Some("x-goog-api-key"),
+        _ => None,
+    };
+    let (name, mut value) = match bare {
+        Some(name) => (
+            HeaderName::from_static(name),
             HeaderValue::from_str(credential.expose_to_send()).map_err(|_| unusable())?,
-        )
-    } else {
-        (
+        ),
+        None => (
             http::header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {}", credential.expose_to_send()))
                 .map_err(|_| unusable())?,
-        )
+        ),
     };
     value.set_sensitive(true);
     headers.push((name, value));

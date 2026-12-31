@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use oath_core::process::shell_words;
 use oath_runtime::effective::ValueSource;
-use oath_runtime::first_run;
+use oath_runtime::first_run::{self, ProviderKind};
 use oath_runtime::options::{self, ELSEWHERE, GROUPS, Group, Offered, Place, Takes, grouped};
 use toml_edit::{Array, InlineTable, Item, Table, TableLike, Value};
 
@@ -36,9 +36,10 @@ pub(super) struct Subject<'a> {
     pub(super) model: &'a str,
     /// Whether its binding is an API key's.
     pub(super) key: bool,
-    /// Whether it is a compatible server, which alone may be said to be on
-    /// this host's network.
-    pub(super) server: bool,
+    /// Whose wire it speaks: a compatible server alone may be said to be on this
+    /// host's network, and what a provider is asked to keep and to show is each
+    /// one's own.
+    pub(super) provider: ProviderKind,
 }
 
 /// Where `setting` is: its file, and its path there; none where it is a
@@ -51,8 +52,11 @@ fn located(setting: &Offered, subject: Option<Subject<'_>>) -> Option<(Which, Ve
     Some(match place {
         Place::Deployment => {
             let subject = subject.filter(|s| match key {
-                "local_network" => s.server,
-                "prompt_cache" | "thinking_shown" => !s.server,
+                "local_network" => s.provider == ProviderKind::OpenaiCompatible,
+                "prompt_cache" => {
+                    matches!(s.provider, ProviderKind::Anthropic | ProviderKind::Openai)
+                }
+                "thinking_shown" => s.provider != ProviderKind::OpenaiCompatible,
                 _ => true,
             })?;
             (Which::Models, entry("deployments", subject.deployment))
@@ -127,11 +131,14 @@ fn set(
             Place::Credential if subject.is_some() => {
                 "is an API key's, and this deployment has none".to_owned()
             }
-            _ if subject.is_some_and(|subject| subject.server) => {
-                "is Anthropic's and OpenAI's alone: a compatible server keeps what it keeps"
+            _ if setting.key == "deployment.local_network" && subject.is_some() => {
+                "is a compatible server's alone".to_owned()
+            }
+            _ if subject.is_some() => {
+                "is Anthropic's and OpenAI's alone: Google and a compatible server keep what they \
+                 keep"
                     .to_owned()
             }
-            _ if subject.is_some() => "is a compatible server's alone".to_owned(),
             _ => "is a deployment's: set it as you set one up".to_owned(),
         });
     };
@@ -688,7 +695,7 @@ mod tests {
         deployment: "compatible",
         model: "m",
         key: true,
-        server: true,
+        provider: ProviderKind::OpenaiCompatible,
     });
 
     fn files(config: Option<&str>) -> Files {
@@ -726,7 +733,14 @@ mod tests {
                 (setting.key == "sandbox.path")
                     .then_some("schema_version = 1\n[sandbox]\ntoolchains = [\"~/.cargo\"]\n"),
             );
-            let subject = SUBJECT.map(|s| Subject { server: !own, ..s });
+            let subject = SUBJECT.map(|s| Subject {
+                provider: if own {
+                    ProviderKind::Anthropic
+                } else {
+                    ProviderKind::OpenaiCompatible
+                },
+                ..s
+            });
             let was = now(&files, subject, setting);
             let texts = |files: &Files| {
                 [Which::Models, Which::Credentials, Which::Config]
@@ -808,7 +822,10 @@ mod tests {
                 "has none",
             ),
             (
-                SUBJECT.map(|s| Subject { server: false, ..s }),
+                SUBJECT.map(|s| Subject {
+                    provider: ProviderKind::Openai,
+                    ..s
+                }),
                 "deployment.local_network=yes",
                 "a compatible server's",
             ),

@@ -30,6 +30,7 @@ use oath_inference::contract::ProviderAdapter;
 use oath_inference::credential::{
     CredentialBinding, CredentialError, CredentialResolver, CredentialSource, Secret,
 };
+use oath_inference::google::{GoogleAdapter, GoogleDeployment};
 use oath_inference::http::{HyperTransport, Reach};
 use oath_inference::openai::{OpenaiAdapter, OpenaiDeployment};
 use serde_json::{Value, json};
@@ -49,16 +50,19 @@ pub enum Wire {
     /// output limit or sampling parameter, its tools in a namespace. Its server
     /// refuses what the plan route refuses.
     ResponsesPlan,
+    /// Google's Interactions API.
+    Interactions,
     /// The Chat Completions wire format a compatible server speaks.
     ChatCompletions,
 }
 
 impl Wire {
     /// Every wire format.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Messages,
         Self::Responses,
         Self::ResponsesPlan,
+        Self::Interactions,
         Self::ChatCompletions,
     ];
 
@@ -68,6 +72,7 @@ impl Wire {
         match self {
             Self::Messages => ProviderKind::Anthropic,
             Self::Responses | Self::ResponsesPlan => ProviderKind::Openai,
+            Self::Interactions => ProviderKind::Google,
             Self::ChatCompletions => ProviderKind::OpenaiCompatible,
         }
     }
@@ -76,6 +81,7 @@ impl Wire {
         match self {
             Self::Messages => "/v1/messages",
             Self::Responses | Self::ResponsesPlan => "/v1/responses",
+            Self::Interactions => "/v1beta/interactions",
             Self::ChatCompletions => "/v1/chat/completions",
         }
     }
@@ -256,6 +262,51 @@ pub fn thinking_block() -> Value {
     })
 }
 
+/// The signature a capable Interactions stand-in gives its thought with, before each
+/// answer asked at a level: what it takes back, unchanged, in the answer it came in,
+/// and refuses in any other form.
+pub const THOUGHT_SIGNATURE: &str = "EpoG-contract-thought";
+
+/// The thought step that carries it.
+#[must_use]
+pub fn thought_step() -> Value {
+    json!({ "type": "thought", "signature": THOUGHT_SIGNATURE })
+}
+
+/// What an Interactions server refuses of `body`, as Google's would: a call it did not
+/// write, one whose thought does not come before it, or one with no result after it;
+/// and a call it would keep.
+fn steps_refused(wire: Wire, body: &Value) -> Option<Value> {
+    if wire != Wire::Interactions {
+        return None;
+    }
+    let refused =
+        |message: &str| Some(json!({ "error": { "code": "invalid_request", "message": message } }));
+    if body["store"] != false {
+        return refused("the call would be kept");
+    }
+    let input = body["input"].as_array()?;
+    let called: Vec<&Value> = input
+        .iter()
+        .filter(|step| step["type"] == "function_call")
+        .collect();
+    if called.is_empty() {
+        return None;
+    }
+    if input.iter().filter(|step| **step == thought_step()).count() == 0 {
+        return refused("Tool call part is missing thought_signature.");
+    }
+    let answered = |call: &&Value| {
+        input
+            .iter()
+            .any(|step| step["type"] == "function_result" && step["call_id"] == call["id"])
+    };
+    if !called.iter().all(answered) {
+        return refused("a function call has no result");
+    }
+    None
+}
+
 /// What a Messages server refuses of the thinking `received` carries, as
 /// Anthropic's would: a block binding without its beta, a block not as it
 /// gave it, or one that does not come right before a call.
@@ -430,6 +481,7 @@ impl Server {
                         .then(|| plan_refuses(&body))
                         .flatten();
                     let reasoning = reasoning_refused(wire, &body);
+                    let steps = steps_refused(wire, &body);
                     let (status, reply) = match behaviour {
                         _ if refused.is_some() => (
                             400,
@@ -477,7 +529,20 @@ impl Server {
                                 ),
                             )
                         }
+                        Behaviour::RefusesReasoningState
+                            if wire == Wire::Interactions
+                                && result_of_a_call(wire, &body, "").is_some() =>
+                        {
+                            (
+                                400,
+                                json!({ "error": {
+                                    "code": "invalid_request",
+                                    "message": "Tool call part is missing thought_signature.",
+                                }}),
+                            )
+                        }
                         Behaviour::RefusesReasoningState => (200, answer(wire, &body)),
+                        _ if steps.is_some() => (400, steps.unwrap_or_default()),
                         _ if thinking.is_some() => {
                             (400, messages_error(thinking.as_deref().unwrap_or_default()))
                         }
@@ -549,6 +614,15 @@ impl Server {
                         Behaviour::ReasonsNoneBelowMedium
                             if wire.format() == Wire::Messages
                                 && body.pointer("/output_config/effort") == Some(&json!("low")) =>
+                        {
+                            (200, without_reasoning(answer(wire, &body), Some(0)))
+                        }
+                        Behaviour::ReasonsNoneBelowMedium
+                            if matches!(
+                                body.pointer("/generation_config/thinking_level")
+                                    .and_then(Value::as_str),
+                                Some("minimal" | "low")
+                            ) =>
                         {
                             (200, without_reasoning(answer(wire, &body), Some(0)))
                         }
@@ -632,6 +706,21 @@ impl Server {
                             }
                         }
                         Behaviour::StopsThinkingBetweenTools => (200, answer(wire, &body)),
+                        Behaviour::TakesNoneAboveHigh if wire == Wire::Interactions => {
+                            match body
+                                .pointer("/generation_config/thinking_level")
+                                .and_then(Value::as_str)
+                            {
+                                Some("xhigh") => (
+                                    400,
+                                    json!({ "error": {
+                                        "code": "invalid_request",
+                                        "message": "thinking_level 'xhigh' is not supported",
+                                    }}),
+                                ),
+                                _ => (200, answer(wire, &body)),
+                            }
+                        }
                         Behaviour::TakesNoneAboveHigh => {
                             match body.pointer("/reasoning/effort").and_then(Value::as_str) {
                                 Some(effort @ ("xhigh" | "max")) => (
@@ -984,6 +1073,19 @@ fn unknown_parameter(wire: Wire, body: &Value) -> Option<&'static str> {
                 None
             }
         }
+        Wire::Interactions => {
+            if image_in(body, "image") {
+                Some("image")
+            } else if has("tools") {
+                Some("tools")
+            } else if has("response_format") {
+                Some("response_format")
+            } else if body.pointer("/generation_config/thinking_level").is_some() {
+                Some("thinking_level")
+            } else {
+                None
+            }
+        }
         Wire::ChatCompletions if image_in(body, "image_url") => Some("image_url"),
         Wire::ChatCompletions => ["tools", "response_format", "reasoning_effort"]
             .into_iter()
@@ -1004,9 +1106,11 @@ fn image_in(body: &Value, kind: &str) -> bool {
         })
     }
     ["messages", "input"].iter().any(|list| {
-        body[*list]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| holds(&item["content"], kind)))
+        body[*list].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| holds(&item["content"], kind) || holds(&item["result"], kind))
+        })
     })
 }
 
@@ -1062,6 +1166,21 @@ pub fn result_of_a_call<'b>(
                     .then(|| (at, id.to_owned(), item))
             })
         }
+        Wire::Interactions => {
+            let input = body["input"].as_array()?;
+            input.iter().enumerate().find_map(|(at, step)| {
+                let id = step["call_id"].as_str()?;
+                let called = input[..at]
+                    .iter()
+                    .any(|call| call["type"] == "function_call" && call["id"] == id);
+                // Its text, alone or before the picture it shows.
+                let output = step["result"]
+                    .as_str()
+                    .or_else(|| step["result"][0]["text"].as_str())?;
+                (step["type"] == "function_result" && output.contains(needle) && called)
+                    .then(|| (at, id.to_owned(), step))
+            })
+        }
         Wire::ChatCompletions => {
             let messages = body["messages"].as_array()?;
             messages.iter().enumerate().find_map(|(at, message)| {
@@ -1087,7 +1206,7 @@ fn answer(wire: Wire, body: &Value) -> Value {
     let schema = match wire.format() {
         Wire::Messages => body.pointer("/output_config/format").is_some(),
         Wire::Responses | Wire::ResponsesPlan => body.pointer("/text/format").is_some(),
-        Wire::ChatCompletions => body.get("response_format").is_some(),
+        Wire::Interactions | Wire::ChatCompletions => body.get("response_format").is_some(),
     };
     let tools = body.get("tools").is_some_and(|t| !t.is_null());
     let answered = result_of_a_call(wire, body, "the code word is lantern").is_some()
@@ -1139,6 +1258,14 @@ fn answer(wire: Wire, body: &Value) -> Value {
     {
         content.insert(0, thinking_block());
     }
+    // One asked at a level gives its thought, signed, before all else.
+    if wire == Wire::Interactions
+        && body.pointer("/generation_config/thinking_level").is_some()
+        && let Some(steps) = reply["steps"].as_array_mut()
+    {
+        steps.insert(0, thought_step());
+        reply["usage"]["total_thought_tokens"] = json!(12);
+    }
     // A plan's calls come back in the namespace its tools were offered in.
     if wire == Wire::ResponsesPlan
         && let Some(output) = reply["output"].as_array_mut()
@@ -1156,6 +1283,13 @@ fn answer(wire: Wire, body: &Value) -> Value {
 fn without_reasoning(mut reply: Value, counted: Option<u64>) -> Value {
     if let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) {
         content.retain(|block| block["type"] != "thinking");
+        return reply;
+    }
+    if let Some(steps) = reply.get_mut("steps").and_then(Value::as_array_mut) {
+        steps.retain(|step| step["type"] != "thought");
+        if let Some(counted) = counted {
+            reply["usage"]["total_thought_tokens"] = json!(counted);
+        }
         return reply;
     }
     let Some(output) = reply.get_mut("output").and_then(Value::as_array_mut) else {
@@ -1190,6 +1324,11 @@ pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
         Wire::Responses | Wire::ResponsesPlan => {
             part["type"] == "input_image" && part["image_url"] == url.as_str()
         }
+        Wire::Interactions => {
+            part["type"] == "image"
+                && part["mime_type"] == "image/png"
+                && part["data"] == data.as_str()
+        }
         Wire::ChatCompletions => {
             part["type"] == "image_url" && part["image_url"]["url"] == url.as_str()
         }
@@ -1206,6 +1345,7 @@ pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
                     .map_or(&Value::Null, |item| &item["content"]),
                 "input_text",
             ),
+            Wire::Interactions => (&body["input"][0]["content"], "text"),
             Wire::ChatCompletions => (
                 body["messages"]
                     .as_array()
@@ -1241,6 +1381,11 @@ pub fn shown_beside_its_result(wire: Wire, body: &Value) -> bool {
         Wire::Responses | Wire::ResponsesPlan => {
             return result["output"].as_array().is_some_and(|parts| {
                 parts.len() == 2 && parts[0]["type"] == "input_text" && is_image(&parts[1])
+            });
+        }
+        Wire::Interactions => {
+            return result["result"].as_array().is_some_and(|parts| {
+                parts.len() == 2 && parts[0]["type"] == "text" && is_image(&parts[1])
             });
         }
         Wire::ChatCompletions => (&body["messages"], "text"),
@@ -1293,6 +1438,17 @@ impl Reply {
                 completion(json!({ "role": "assistant", "content": text }), "stop")
             }
             (Wire::ResponsesPlan, _) => unreachable!("a plan's format is the Responses API's"),
+            (Wire::Interactions, Self::Nothing) => interaction(json!([]), "completed"),
+            (Wire::Interactions, Self::Text(text)) => interaction(
+                json!([{ "type": "model_output",
+                         "content": [{ "type": "text", "text": text }] }]),
+                "completed",
+            ),
+            (Wire::Interactions, Self::Call(name, input)) => interaction(
+                json!([{ "type": "function_call", "id": "call_1", "name": name,
+                         "arguments": input }]),
+                "requires_action",
+            ),
             (Wire::ChatCompletions, Self::Call(name, input)) => completion(
                 json!({
                     "role": "assistant", "content": null,
@@ -1457,6 +1613,62 @@ fn streamed(wire: Wire, reply: &Value, bare: bool) -> String {
                 &json!({ "type": terminal, "response": ending }),
             );
         }
+        Wire::Interactions => {
+            event(
+                Some("interaction.created"),
+                &json!({ "event_type": "interaction.created",
+                         "interaction": { "id": reply["id"], "status": "in_progress" } }),
+            );
+            for (index, step) in reply["steps"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                let mut begun = json!({ "type": step["type"] });
+                let deltas: Vec<Value> = match step["type"].as_str().unwrap_or_default() {
+                    "thought" => vec![json!({ "type": "thought_signature",
+                                              "signature": step["signature"] })],
+                    "function_call" => {
+                        begun["id"] = step["id"].clone();
+                        begun["name"] = step["name"].clone();
+                        begun["arguments"] = json!({});
+                        halves(&step["arguments"].to_string())
+                            .into_iter()
+                            .map(|piece| json!({ "type": "arguments_delta", "arguments": piece }))
+                            .collect()
+                    }
+                    _ => halves(step["content"][0]["text"].as_str().unwrap_or_default())
+                        .into_iter()
+                        .map(|piece| json!({ "type": "text", "text": piece }))
+                        .collect(),
+                };
+                event(
+                    Some("step.start"),
+                    &json!({ "event_type": "step.start", "index": index, "step": begun }),
+                );
+                for delta in deltas {
+                    event(
+                        Some("step.delta"),
+                        &json!({ "event_type": "step.delta", "index": index, "delta": delta }),
+                    );
+                }
+                event(
+                    Some("step.stop"),
+                    &json!({ "event_type": "step.stop", "index": index }),
+                );
+            }
+            let mut ending = reply.clone();
+            if let Some(ending) = ending.as_object_mut() {
+                ending.remove("steps");
+            }
+            event(
+                Some("interaction.completed"),
+                &json!({ "event_type": "interaction.completed", "interaction": ending }),
+            );
+            out.push_str("event: done\ndata: [DONE]\n\n");
+        }
         Wire::ChatCompletions => {
             let id = &reply["id"];
             let choice = &reply["choices"][0];
@@ -1522,6 +1734,7 @@ fn cut(wire: Wire, whole: &str) -> String {
         Wire::ResponsesPlan => unreachable!("a plan's format is the Responses API's"),
         Wire::Messages => "event: message_stop",
         Wire::Responses => "event: response.completed",
+        Wire::Interactions => "event: interaction.completed",
         // A finish reason ends a Chat Completions answer even without
         // `[DONE]`, so the cut is before it.
         Wire::ChatCompletions => "\"finish_reason\":\"",
@@ -1537,6 +1750,7 @@ fn broken(wire: Wire, whole: &str) -> String {
         Wire::ResponsesPlan => unreachable!("a plan's format is the Responses API's"),
         Wire::Messages => "text_delta",
         Wire::Responses => "response.output_text.delta",
+        Wire::Interactions => "\"text\":",
         Wire::ChatCompletions => "\"content\":",
     };
     let at = whole.find(marker).expect("the stream has text");
@@ -1548,6 +1762,9 @@ fn broken(wire: Wire, whole: &str) -> String {
         }
         Wire::Responses => {
             "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"the server failed\"}\n\n"
+        }
+        Wire::Interactions => {
+            "event: error\ndata: {\"event_type\":\"error\",\"error\":{\"code\":\"api_error\",\"message\":\"the server failed\"}}\n\n"
         }
         Wire::ChatCompletions => "data: {\"error\":{\"message\":\"the server failed\"}}\n\n",
     };
@@ -1570,6 +1787,17 @@ fn responses(output: Value) -> Value {
             "input_tokens": 40, "input_tokens_details": { "cached_tokens": 0 },
             "output_tokens": 4, "output_tokens_details": { "reasoning_tokens": 0 },
             "total_tokens": 44
+        }
+    })
+}
+
+fn interaction(steps: Value, status: &str) -> Value {
+    json!({
+        "id": "v1_contract", "object": "interaction", "status": status,
+        "model": "contract-model", "steps": steps, "service_tier": "standard",
+        "usage": {
+            "total_input_tokens": 40, "total_cached_tokens": 0,
+            "total_output_tokens": 4, "total_thought_tokens": 0, "total_tokens": 44
         }
     })
 }
@@ -1679,6 +1907,17 @@ pub fn adapter(
             Arc::new(FixedPlan),
             transport,
         )),
+        Wire::Interactions => Arc::new(GoogleAdapter::new(
+            GoogleDeployment {
+                model: "contract-model".into(),
+                endpoint: url.into(),
+                constraints,
+                binding: binding("google"),
+                timeout,
+            },
+            Arc::new(FixedKey),
+            transport,
+        )),
         Wire::ChatCompletions => Arc::new(CompatibleAdapter::new(
             CompatibleDeployment {
                 model: "contract-model".into(),
@@ -1765,6 +2004,20 @@ pub fn bounded(
                     endpoint: url.into(),
                     constraints,
                     binding: binding("openai"),
+                    timeout,
+                },
+                Arc::new(FixedKey),
+                transport,
+            )
+            .with_stream_bounds(bounds),
+        ),
+        Wire::Interactions => Arc::new(
+            GoogleAdapter::new(
+                GoogleDeployment {
+                    model: "contract-model".into(),
+                    endpoint: url.into(),
+                    constraints,
+                    binding: binding("google"),
                     timeout,
                 },
                 Arc::new(FixedKey),

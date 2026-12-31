@@ -147,6 +147,9 @@ pub struct SseEvent {
 /// Server-sent events from a body's chunks.
 #[derive(Debug, Default)]
 pub struct SseReader {
+    /// The largest an event may be, [`MAX_EVENT_BYTES`] where nothing else is
+    /// said.
+    most: Option<usize>,
     line: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
@@ -163,6 +166,15 @@ fn too_large() -> ProviderError {
 }
 
 impl SseReader {
+    /// A reader of events of at most `most` bytes.
+    #[must_use]
+    pub fn holding(most: usize) -> Self {
+        Self {
+            most: Some(most),
+            ..Self::default()
+        }
+    }
+
     /// The events `chunk` completes.
     ///
     /// # Errors
@@ -187,7 +199,7 @@ impl SseReader {
                 _ => {
                     self.line.push(byte);
                     self.held += 1;
-                    if self.held > MAX_EVENT_BYTES {
+                    if self.held > self.most.unwrap_or(MAX_EVENT_BYTES) {
                         return Err(too_large());
                     }
                 }
@@ -250,6 +262,9 @@ impl SseReader {
 /// What turns one provider's events into stream events, and its end into
 /// the answer.
 pub(crate) trait Assembler: Send + 'static {
+    /// The largest one of its provider's events may be.
+    const MOST: usize = MAX_EVENT_BYTES;
+
     /// The stream events `event` makes, and the answer when it ends the
     /// stream.
     ///
@@ -279,11 +294,38 @@ pub(crate) trait Assembler: Send + 'static {
     fn so_far(&self) -> Option<crate::contract::Arrived> {
         None
     }
+
+    /// The answer as far as a point its provider goes on from, where the stream
+    /// passed one before it was lost: one cut off, with what it leaves to go on
+    /// with.
+    fn goes_on(&mut self) -> Option<InferenceResult> {
+        None
+    }
+}
+
+/// How a stream that failed with `error` before its end ends: an answer to go on
+/// with, where its provider lost it and `assembler` has one, and otherwise the
+/// error.
+fn lost<A: Assembler>(
+    assembler: &mut A,
+    error: ProviderError,
+) -> Result<InferenceResult, ProviderError> {
+    if matches!(
+        error.class,
+        ErrorClass::Network
+            | ErrorClass::Timeout
+            | ErrorClass::Overloaded
+            | ErrorClass::ProviderInternal
+    ) && let Some(left) = assembler.goes_on()
+    {
+        return Ok(left);
+    }
+    Err(failed_with(assembler, error))
 }
 
 /// `error`, a stream's failure before its end, carrying what `assembler` has
 /// of the call's usage where it carries none of its own, and of its answer.
-fn lost<A: Assembler>(assembler: &A, error: ProviderError) -> ProviderError {
+fn failed_with<A: Assembler>(assembler: &A, error: ProviderError) -> ProviderError {
     let error = if error.arrived().is_none() {
         error.with_arrived(assembler.so_far())
     } else {
@@ -414,7 +456,7 @@ pub(crate) fn drive<A: Assembler>(
     tokio::spawn(async move {
         let finished = finished;
         let mut body = response.body;
-        let mut reader = SseReader::default();
+        let mut reader = SseReader::holding(A::MOST);
         let mut read = 0_usize;
         // Whether any event, a keep-alive included, has arrived, and when
         // the last that carries the answer did (the head, before one).
@@ -443,10 +485,10 @@ pub(crate) fn drive<A: Assembler>(
                     body.next(),
                 ) => chunk,
                 _ = &mut stop => {
-                    break 'read Err(lost(
-                        &assembler,
+                    break 'read lost(
+                        &mut assembler,
                         ProviderError::new(ErrorClass::Cancelled, "cancelled by the runtime"),
-                    ));
+                    );
                 }
             };
             let comments = reader.comments();
@@ -462,14 +504,14 @@ pub(crate) fn drive<A: Assembler>(
                              bound between its answer's events; a comment or a ping does not count"
                         ),
                     };
-                    break 'read Err(lost(
-                        &assembler,
+                    break 'read lost(
+                        &mut assembler,
                         ProviderError::new(ErrorClass::Timeout, said).with_stall(bound),
-                    ));
+                    );
                 }
                 Err(_) => {
-                    break 'read Err(lost(
-                        &assembler,
+                    break 'read lost(
+                        &mut assembler,
                         ProviderError::new(
                             ErrorClass::Timeout,
                             format!(
@@ -478,7 +520,7 @@ pub(crate) fn drive<A: Assembler>(
                                 bounds.longest.unwrap_or_default()
                             ),
                         ),
-                    ));
+                    );
                 }
                 Ok(None) => {
                     let mut events = Vec::new();
@@ -496,22 +538,25 @@ pub(crate) fn drive<A: Assembler>(
                                     break 'read Ok(done);
                                 }
                             }
-                            Err(error) => break 'read Err(lost(&assembler, error)),
+                            Err(error) => break 'read lost(&mut assembler, error),
                         }
+                    }
+                    if let Some(left) = assembler.goes_on() {
+                        break 'read Ok(left);
                     }
                     break 'read assembler.ended();
                 }
                 Ok(Some(Err(error))) => {
-                    break 'read Err(lost(&assembler, crate::wire::transport_error(error)));
+                    break 'read lost(&mut assembler, crate::wire::transport_error(error));
                 }
                 Ok(Some(Ok(chunk))) => {
                     read += chunk.len();
                     if read > MAX_RESPONSE_BYTES {
-                        break 'read Err(lost(&assembler, too_large()));
+                        break 'read lost(&mut assembler, too_large());
                     }
                     match reader.push(&chunk) {
                         Ok(events) => events,
-                        Err(error) => break 'read Err(lost(&assembler, error)),
+                        Err(error) => break 'read lost(&mut assembler, error),
                     }
                 }
             };
@@ -532,7 +577,7 @@ pub(crate) fn drive<A: Assembler>(
                             break 'read Ok(done);
                         }
                     }
-                    Err(error) => break 'read Err(lost(&assembler, error)),
+                    Err(error) => break 'read lost(&mut assembler, error),
                 }
             }
         };

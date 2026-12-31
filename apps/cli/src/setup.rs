@@ -70,13 +70,15 @@ mod access;
 mod options;
 pub(crate) mod programs;
 
-/// What a person sets up: the four kinds, equal.
+/// What a person sets up: the five kinds, equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Kind {
     /// Anthropic, by an API key or, with the flags below, with none.
     Anthropic,
     /// A ChatGPT plan, signed in with `oath model login`.
     Chatgpt,
+    /// Google's Gemini models, by an API key.
+    Google,
     /// An OpenAI API key.
     Openai,
     /// Any server speaking OpenAI's Chat Completions: Ollama, llama.cpp,
@@ -86,9 +88,10 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// Every kind, in alphabetical order of the name shown.
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Anthropic,
         Self::Chatgpt,
+        Self::Google,
         Self::Openai,
         Self::Compatible,
     ];
@@ -101,6 +104,9 @@ impl Kind {
                 "Anthropic: an API key, a browser sign-in, or this machine's own identity"
             }
             Self::Chatgpt => "ChatGPT plan: your account, signed in with your browser",
+            Self::Google => {
+                "Google Gemini API key (a Google AI plan works through Antigravity, set up after)"
+            }
             Self::Openai => "OpenAI API key",
             Self::Compatible => {
                 "OpenAI-compatible server: Ollama, llama.cpp, vLLM, OpenRouter and the like"
@@ -113,6 +119,7 @@ impl Kind {
         match self {
             Self::Anthropic => "Anthropic API key",
             Self::Chatgpt => "ChatGPT plan",
+            Self::Google => "Google Gemini API key",
             Self::Openai => "OpenAI API key",
             Self::Compatible => "OpenAI-compatible server",
         }
@@ -123,6 +130,7 @@ impl Kind {
         match self {
             Self::Anthropic => "anthropic",
             Self::Chatgpt => "chatgpt",
+            Self::Google => "google",
             Self::Openai => "openai",
             Self::Compatible => "compatible",
         }
@@ -133,6 +141,7 @@ impl Kind {
         match self {
             Self::Anthropic => ProviderKind::Anthropic,
             Self::Chatgpt | Self::Openai => ProviderKind::Openai,
+            Self::Google => ProviderKind::Google,
             Self::Compatible => ProviderKind::OpenaiCompatible,
         }
     }
@@ -693,7 +702,7 @@ fn settle(
         deployment: &plan.deployment,
         model: &plan.draft.name,
         key: plan.key.is_some() || plan.shared.is_some(),
-        server: plan.kind == Kind::Compatible,
+        provider: plan.kind.provider(),
     };
     options::set_by_flags(files, Some(subject), &answers.set)?;
     let asker = Asker::for_answers(answers);
@@ -880,7 +889,10 @@ fn decide(
     }
     match kind {
         Kind::Anthropic if !workload.is_empty() => {}
-        Kind::Anthropic | Kind::Openai => {
+        Kind::Anthropic | Kind::Google | Kind::Openai => {
+            if kind == Kind::Google && asker.closed.is_none() {
+                println!("{ABOUT_GOOGLE}");
+            }
             if asker.closed.is_none() && endpoint.is_none() {
                 endpoint = own_or_another(kind, &asker)?;
             }
@@ -989,6 +1001,7 @@ fn decide(
     let listed = if workload.is_empty() {
         listing(
             kind,
+            &asker,
             endpoint.as_deref(),
             key.as_ref().or(shared.as_ref().map(|s| &s.material)),
             account.as_deref(),
@@ -1382,10 +1395,25 @@ mod http_uri {
     }
 }
 
+/// What a person is told of a Gemini key before they give one: who can have the
+/// models that cost, what is done with what is sent, and what stays there.
+const ABOUT_GOOGLE: &str = "\
+A key is made at https://aistudio.google.com/apikey. Gemini Neon and Carbon need a project with
+billing. On the free tier Google may use what you send to improve its products; on a paid project
+it does not. oath asks it to store no conversation, and its prompt cache still holds what was sent
+for up to a day. A Google AI plan's monthly credits pay for a key; the plan itself works through
+Antigravity, as a worker: `oath agents add`.";
+
+/// How long a key just made is asked with again, in all, before it is taken for
+/// refused: Google says up to a minute.
+const KNOWN_AFTER_TRIES: u32 = 7;
+const BETWEEN_TRIES: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What the endpoint lists: a plan's models for a plan, else its listing.
 /// Why not, where it could not be asked.
 fn listing(
     kind: Kind,
+    asker: &Asker,
     endpoint: Option<&str>,
     key: Option<&Secret>,
     account: Option<&str>,
@@ -1408,13 +1436,48 @@ fn listing(
             .map_err(|e| e.to_string())
     } else {
         let endpoint = endpoint.map_or_else(|| default_endpoint(kind).to_owned(), str::to_owned);
-        crate::block_on_multi(async {
-            first_run::list_models(kind.provider(), &endpoint, key, local_network)
-                .await
-                .map_err(|e| CliError::Usage(e.to_string()))
-        })
-        .map(|listing| listing.models)
-        .map_err(|e| e.to_string())
+        let ask = || {
+            crate::block_on_multi(async {
+                Ok(first_run::list_models(kind.provider(), &endpoint, key, local_network).await)
+            })
+        };
+        let mut answered = ask();
+        // Google refuses a key it was made a moment ago as it would a wrong one.
+        let refused = |answered: &Result<Result<_, discovery::DiscoveryError>, CliError>| {
+            matches!(
+                answered,
+                Ok(Err(discovery::DiscoveryError::Refused {
+                    status: 401 | 403,
+                    ..
+                }))
+            )
+        };
+        if kind == Kind::Google
+            && refused(&answered)
+            && asker.closed.is_none()
+            && asker
+                .confirm(
+                    "Google refused the key. It takes up to a minute to know one just made: was \
+                     this one, and is it to be asked again until then?",
+                    false,
+                    "a key it knows",
+                )
+                .unwrap_or(false)
+        {
+            for _ in 0..KNOWN_AFTER_TRIES {
+                std::thread::sleep(BETWEEN_TRIES);
+                answered = ask();
+                if !refused(&answered) {
+                    break;
+                }
+            }
+        }
+        match answered {
+            Ok(listing) => listing
+                .map(|listing| listing.models)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
     };
     if let Err(why) = &listed {
         println!("The endpoint's list of models could not be read: {why}");
@@ -1426,6 +1489,7 @@ fn listing(
 const fn default_endpoint(kind: Kind) -> &'static str {
     match kind {
         Kind::Anthropic => oath_runtime::live::DEFAULT_ENDPOINT,
+        Kind::Google => first_run::GOOGLE_ENDPOINT,
         _ => first_run::OPENAI_ENDPOINT,
     }
 }
