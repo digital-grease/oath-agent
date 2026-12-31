@@ -201,6 +201,8 @@ pub const TURN_KEYS: &[&str] = &[
     "max_iterations_without_progress",
     "max_running_minutes",
     "max_waiting_minutes",
+    "max_output_tokens",
+    "max_cost",
     "reasoning",
     "unattended",
 ];
@@ -212,7 +214,19 @@ pub const TURN_UNATTENDED_KEYS: &[&str] = &[
     "max_tool_calls",
     "max_iterations_without_progress",
     "max_running_minutes",
+    "max_output_tokens",
+    "max_cost",
 ];
+
+/// The most tokens `max_output_tokens` may let one turn's models write.
+///
+/// **Provisional**: a billion, past what any turn could write in the week it may run.
+pub const MAX_TURN_OUTPUT_TOKENS: u64 = 1_000_000_000;
+
+/// The most dollars `max_cost` may let one turn cost.
+///
+/// **Provisional**: a million, so it refuses only a number no person could mean.
+pub const MAX_TURN_COST: f64 = 1_000_000.0;
 
 /// The most minutes of running time `[turn]` or `[turn.unattended]` may let
 /// one turn have.
@@ -269,6 +283,10 @@ pub struct TurnKeys {
     pub max_running_minutes: Option<u64>,
     /// `max_waiting_minutes`.
     pub max_waiting_minutes: Option<u64>,
+    /// `max_output_tokens`.
+    pub max_output_tokens: Option<u64>,
+    /// `max_cost`, in millionths of a dollar.
+    pub max_cost_micros: Option<u64>,
     /// `[turn.unattended]`'s.
     pub unattended: UnattendedTurnKeys,
 }
@@ -284,10 +302,14 @@ pub struct UnattendedTurnKeys {
     pub max_iterations_without_progress: Option<u32>,
     /// `max_running_minutes`.
     pub max_running_minutes: Option<u64>,
+    /// `max_output_tokens`.
+    pub max_output_tokens: Option<u64>,
+    /// `max_cost`, in millionths of a dollar.
+    pub max_cost_micros: Option<u64>,
 }
 
 /// `[turn.unattended]` in effect: the bounds of a turn no person is known
-/// to watch, each set.
+/// to watch, each set but what it may write and cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnattendedTurnSettings {
     /// The most model calls one such turn makes.
@@ -299,6 +321,11 @@ pub struct UnattendedTurnSettings {
     pub max_iterations_without_progress: u32,
     /// The minutes of running time it has.
     pub max_running_minutes: u64,
+    /// The most tokens its models may write; `None`, by default, for no limit.
+    pub max_output_tokens: Option<u64>,
+    /// The most it may cost, in millionths of a dollar; `None`, by default, for no
+    /// limit.
+    pub max_cost_micros: Option<u64>,
 }
 
 impl Default for UnattendedTurnSettings {
@@ -313,6 +340,8 @@ impl Default for UnattendedTurnSettings {
                 .max_no_progress_iterations
                 .unwrap_or(crate::budget::NO_PROGRESS_ITERATIONS),
             max_running_minutes: UNATTENDED_RUNNING_MINUTES,
+            max_output_tokens: None,
+            max_cost_micros: None,
         }
     }
 }
@@ -343,6 +372,12 @@ pub struct TurnSettings {
     /// The most minutes a turn waits for a provider's limit where nothing else
     /// may answer; `None`, by default, for as long as the provider says.
     pub max_waiting_minutes: Option<u64>,
+    /// The most tokens the models of one turn and of its workers may write; `None`, by
+    /// default, for no limit.
+    pub max_output_tokens: Option<u64>,
+    /// The most one turn and its workers may cost, in millionths of a dollar, as each
+    /// deployment's `pricing` counts it; `None`, by default, for no limit.
+    pub max_cost_micros: Option<u64>,
     /// `[turn.unattended]`: the bounds of a turn no person is known to
     /// watch, within these as well.
     pub unattended: UnattendedTurnSettings,
@@ -361,6 +396,8 @@ impl Default for TurnSettings {
             reasoning: DEFAULT_REASONING,
             max_running_minutes: None,
             max_waiting_minutes: None,
+            max_output_tokens: None,
+            max_cost_micros: None,
             unattended: UnattendedTurnSettings::default(),
         }
     }
@@ -388,6 +425,8 @@ impl TurnSettings {
             resources: oath_core::budget::ResourceLimits {
                 max_calls: self.max_model_calls,
                 max_wall_time_ms: self.max_running_minutes.map(running_ms),
+                max_output_tokens: self.max_output_tokens,
+                max_cost_micros: self.max_cost_micros,
                 ..defaults.resources
             },
             max_tool_calls: self.max_tool_calls,
@@ -412,6 +451,8 @@ impl TurnSettings {
             resources: oath_core::budget::ResourceLimits {
                 max_calls: Some(u.max_model_calls),
                 max_wall_time_ms: Some(running_ms(u.max_running_minutes)),
+                max_output_tokens: u.max_output_tokens,
+                max_cost_micros: u.max_cost_micros,
                 ..oath_core::budget::ResourceLimits::default()
             }
             .intersect(watched.resources),
@@ -900,7 +941,11 @@ impl DailySettings {
         if let Some(minutes) = turn.max_waiting_minutes {
             self.turn.max_waiting_minutes = Some(minutes);
         }
+        self.turn.max_output_tokens = turn.max_output_tokens.or(self.turn.max_output_tokens);
+        self.turn.max_cost_micros = turn.max_cost_micros.or(self.turn.max_cost_micros);
         let (keys, unattended) = (&turn.unattended, &mut self.turn.unattended);
+        unattended.max_output_tokens = keys.max_output_tokens.or(unattended.max_output_tokens);
+        unattended.max_cost_micros = keys.max_cost_micros.or(unattended.max_cost_micros);
         if let Some(calls) = keys.max_model_calls {
             unattended.max_model_calls = calls;
         }
@@ -915,6 +960,29 @@ impl DailySettings {
         }
         self
     }
+}
+
+/// Dollars, `2` or `2.50`, in millionths of one: more than none, up to
+/// [`MAX_TURN_COST`].
+fn dollars(value: &toml::Value, at: KeyPath) -> Result<u64, ConfigFault> {
+    #[allow(clippy::cast_precision_loss)]
+    let Some(n) = value
+        .as_float()
+        .or_else(|| value.as_integer().map(|n| n as f64))
+    else {
+        return Err(ConfigFault::wrong_type(
+            at,
+            "is a number of dollars, such as 2.50",
+        ));
+    };
+    if !n.is_finite() || n <= 0.0 || n > MAX_TURN_COST {
+        return Err(ConfigFault::invalid(
+            at,
+            "is dollars, more than 0 and up to 1,000,000; leave it out for no limit",
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(((n * 1e6).round() as u64).max(1))
 }
 
 fn table<'t>(value: &'t toml::Value, at: &KeyPath) -> Result<&'t toml::Table, ConfigFault> {
@@ -1440,6 +1508,11 @@ pub fn parse_turn(
                 whole(value, here, MAX_TURN_WAITING_MINUTES)
             })
             .transpose()?,
+        max_output_tokens: from_one("max_output_tokens", MAX_TURN_OUTPUT_TOKENS)?,
+        max_cost_micros: section
+            .get("max_cost")
+            .map(|value| dollars(value, at.clone().key("max_cost")))
+            .transpose()?,
         unattended,
         reasoning: section
             .get("reasoning")
@@ -1462,7 +1535,7 @@ pub fn parse_turn(
 ///
 /// # Errors
 ///
-/// As [`parse_turn`]'s, for its four keys, `max_running_minutes` from 1 to
+/// As [`parse_turn`]'s, for its keys, `max_running_minutes` from 1 to
 /// [`MAX_TURN_RUNNING_MINUTES`]; and a value that is not a table.
 fn parse_turn_unattended(
     value: &toml::Value,
@@ -1496,6 +1569,11 @@ fn parse_turn_unattended(
         )?
         .map(|n| u32::try_from(n).expect("bounded by MAX_TURN_NO_PROGRESS")),
         max_running_minutes: from_one("max_running_minutes", MAX_TURN_RUNNING_MINUTES)?,
+        max_output_tokens: from_one("max_output_tokens", MAX_TURN_OUTPUT_TOKENS)?,
+        max_cost_micros: section
+            .get("max_cost")
+            .map(|value| dollars(value, at.clone().key("max_cost")))
+            .transpose()?,
     })
 }
 
@@ -1569,6 +1647,12 @@ pub fn turn_entries(turn: &TurnKeys) -> Vec<(&'static str, serde_json::Value)> {
     if let Some(minutes) = turn.max_waiting_minutes {
         out.push(("turn.max_waiting_minutes", minutes.into()));
     }
+    if let Some(tokens) = turn.max_output_tokens {
+        out.push(("turn.max_output_tokens", tokens.into()));
+    }
+    if let Some(micros) = turn.max_cost_micros {
+        out.push(("turn.max_cost", in_dollars(micros)));
+    }
     if let Some(level) = turn.reasoning {
         out.push(("turn.reasoning", level.word().into()));
     }
@@ -1588,7 +1672,19 @@ pub fn turn_entries(turn: &TurnKeys) -> Vec<(&'static str, serde_json::Value)> {
     if let Some(minutes) = unattended.max_running_minutes {
         out.push(("turn.unattended.max_running_minutes", minutes.into()));
     }
+    if let Some(tokens) = unattended.max_output_tokens {
+        out.push(("turn.unattended.max_output_tokens", tokens.into()));
+    }
+    if let Some(micros) = unattended.max_cost_micros {
+        out.push(("turn.unattended.max_cost", in_dollars(micros)));
+    }
     out
+}
+
+/// Millionths of a dollar as the dollars a file gives.
+#[allow(clippy::cast_precision_loss)]
+fn in_dollars(micros: u64) -> serde_json::Value {
+    (micros as f64 / 1e6).into()
 }
 
 /// Each key `python` gives, by its dotted path, as the inspection shows it.
@@ -1758,4 +1854,37 @@ pub fn defaults() -> Vec<(&'static str, serde_json::Value)> {
             unattended.max_running_minutes.into(),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // What a turn may cost is dollars, whole or not, and more than none; it and the tokens a
+    // turn may write bound the turn, and an unattended one the tighter of both.
+    #[test]
+    fn a_turn_is_held_to_dollars_and_to_tokens_written() {
+        let read = |text: &str| {
+            let value: toml::Value = toml::from_str(text).unwrap();
+            parse_turn(&value["turn"], &mut Vec::new())
+        };
+        let keys = read(
+            "[turn]\nmax_cost = 5\nmax_output_tokens = 90000\n\
+             [turn.unattended]\nmax_cost = 0.75\n",
+        )
+        .unwrap();
+        let turn = DailySettings::default().with_turn(&keys).turn;
+        let limits = turn.limits().resources;
+        assert_eq!(limits.max_cost_micros, Some(5_000_000));
+        assert_eq!(limits.max_output_tokens, Some(90_000));
+        let alone = turn.unattended_limits().resources;
+        assert_eq!(alone.max_cost_micros, Some(750_000));
+        assert_eq!(alone.max_output_tokens, Some(90_000));
+        for wrong in ["0", "-1", "\"5\"", "2000000", "nan"] {
+            assert!(
+                read(&format!("[turn]\nmax_cost = {wrong}\n")).is_err(),
+                "{wrong}"
+            );
+        }
+    }
 }

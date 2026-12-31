@@ -110,6 +110,15 @@ pub struct InferenceRequest {
     /// a provider's cache keeps a prompt by default. False by default.
     #[serde(default)]
     pub watched: bool,
+    /// The tokens the call's whole turn may write, the same at each of its calls, for a
+    /// model that is told so and ends its work in time; none for a turn held to none, or
+    /// one whose agent is not to know its share.
+    #[serde(default)]
+    pub turn_budget: Option<u64>,
+    /// How fast the call is to be served, as its session's person set it; none for its
+    /// deployment's own `speed`.
+    #[serde(default)]
+    pub speed: Option<oath_core::inference::Speed>,
     /// The reasoning earlier answers of the turn left, each sent with that
     /// answer's calls, to a deployment of the model that gave it alone.
     /// Optional by construction: a call without it is answered from the same
@@ -189,6 +198,8 @@ impl InferenceRequest {
             reasons_by_default: false,
             keeps_reasoning: false,
             watched: false,
+            speed: None,
+            turn_budget: None,
             carried_reasoning: Vec::new(),
             continuing: None,
             mark: None,
@@ -278,6 +289,20 @@ impl InferenceRequest {
     #[must_use]
     pub const fn keeping_reasoning(mut self, keeps: bool) -> Self {
         self.keeps_reasoning = keeps;
+        self
+    }
+
+    /// Tell the call's model that its turn may write `tokens`.
+    #[must_use]
+    pub const fn telling_budget(mut self, tokens: Option<u64>) -> Self {
+        self.turn_budget = tokens;
+        self
+    }
+
+    /// Ask for the call to be served at `speed`, as its session's person set it.
+    #[must_use]
+    pub const fn at_speed(mut self, speed: Option<oath_core::inference::Speed>) -> Self {
+        self.speed = speed;
         self
     }
 
@@ -1017,6 +1042,13 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     /// The most bytes of images and files one call may carry together.
     fn attached_bytes(&self) -> u64 {
         oath_core::image::MAX_CALL_IMAGE_BYTES
+    }
+
+    /// The most a call asked for at `speed`, a session's, may cost of the deployment's
+    /// price, in hundredths: what it is admitted at before its answer says what served it.
+    fn costs_at_most(&self, speed: Option<oath_core::inference::Speed>) -> u32 {
+        let _ = speed;
+        100
     }
 
     /// What files its provider reads itself, as the deployment is declared and as its

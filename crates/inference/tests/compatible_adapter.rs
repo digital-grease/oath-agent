@@ -134,6 +134,7 @@ fn deployment(url: &str, constraints: ModelConstraints) -> CompatibleDeployment 
         binding: None,
         timeout: Duration::from_secs(10),
         reach: Reach::Anywhere,
+        request: serde_json::Map::new(),
     }
 }
 
@@ -593,6 +594,42 @@ async fn a_reasoning_effort_is_sent_only_at_a_declared_level() {
         1,
         "the undeclared level is not sent"
     );
+}
+
+// A model that reasons unless told not to is told not to, and a server that knows no such
+// word is asked again without it and not told so again; what the server's operator has every
+// request carry goes with it.
+#[tokio::test]
+async fn a_model_that_reasons_by_default_is_told_not_to() {
+    let server = support::Server::answering(
+        |body| {
+            if body["reasoning_effort"] == "none" {
+                let said = "reasoning_effort: 'none' is not one of low, high";
+                failing(400, json!({ "error": { "message": said } }))
+            } else {
+                ok(said("ok"))
+            }
+        },
+        PATH,
+    )
+    .await;
+    let mut theirs = deployment(
+        &server.url,
+        constraints(false, false, &[ReasoningIntensity::Off]),
+    );
+    theirs.request.insert("min_p".to_owned(), json!(0.05));
+    let adapter = adapter(theirs);
+    for _ in 0..2 {
+        let mut asked = request(ReasoningIntensity::Off);
+        asked.reasons_by_default = true;
+        adapter.invoke(asked).await.unwrap();
+    }
+    let sent = server.requests();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].body["reasoning_effort"], "none");
+    assert!(sent[1].body["reasoning_effort"].is_null());
+    assert!(sent[2].body["reasoning_effort"].is_null());
+    assert_eq!(sent[2].body["min_p"], 0.05);
 }
 
 // ── Where it may connect ──────────────────────────────────────────────────

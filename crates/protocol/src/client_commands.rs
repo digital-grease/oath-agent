@@ -297,6 +297,19 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":reasoning high",
     },
     ClientCommand {
+        name: ":speed",
+        aliases: &[],
+        arguments: "[<speed>|default]",
+        help: "how fast the session's calls are served, from the next: standard, fast at about \
+               twice the price, or ultrafast, OpenAI's fastest, at up to six times it; `default` \
+               for each deployment's own; with none named, the speed now, and in the full-screen \
+               client the speeds to pick from",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: Offered::No("`oath session speed` sets it for an editor's session"),
+        example: ":speed fast",
+    },
+    ClientCommand {
         name: ":sessions",
         aliases: &[],
         arguments: "",

@@ -213,7 +213,6 @@ pub struct TurnSpend {
 
 /// Which bound stopped the turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{bound} reached its limit of {limit} at {spent}")]
 pub struct BudgetExhausted {
     /// The bound's name, for the record.
     pub bound: &'static str,
@@ -235,6 +234,35 @@ pub const NO_PROGRESS: &str = "iterations without progress";
 /// The bound on a root turn's running time, as a stop names it, in seconds.
 pub const RUNNING_TIME: &str = "seconds of running time";
 
+/// The bound on what a turn's models write, as a stop names it.
+pub const OUTPUT_TOKENS: &str = "output tokens";
+
+/// The bound on what a turn costs, as a stop names it, in millionths of a dollar.
+pub const COST: &str = "cost";
+
+impl std::fmt::Display for BudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            bound,
+            limit,
+            spent,
+        } = self;
+        if *bound == COST {
+            let dollars = |micros: u64| {
+                let cents = micros.div_ceil(10_000);
+                format!("${}.{:02}", cents / 100, cents % 100)
+            };
+            return write!(
+                f,
+                "{bound} reached its limit of {} at {}",
+                dollars(*limit),
+                dollars(*spent)
+            );
+        }
+        write!(f, "{bound} reached its limit of {limit} at {spent}")
+    }
+}
+
 impl BudgetExhausted {
     /// The `[turn]` key that sets this bound, for one a person's
     /// `config.toml` sets ([`crate::settings::TURN_KEYS`]); `None` for one
@@ -246,6 +274,8 @@ impl BudgetExhausted {
             TOOL_CALLS => Some("max_tool_calls"),
             NO_PROGRESS => Some("max_iterations_without_progress"),
             RUNNING_TIME => Some("max_running_minutes"),
+            OUTPUT_TOKENS => Some("max_output_tokens"),
+            COST => Some("max_cost"),
             _ => None,
         }
     }
@@ -1131,6 +1161,21 @@ mod tests {
         assert_eq!(
             tokens.for_person(),
             "input tokens reached its limit of 1 at 1: send another prompt to go on"
+        );
+    }
+
+    // A turn stopped at what it may cost says so in dollars, and which key raises it.
+    #[test]
+    fn a_turn_stopped_at_its_cost_says_so_in_dollars() {
+        let stopped = BudgetExhausted {
+            bound: COST,
+            limit: 2_500_000,
+            spent: 2_503_100,
+        };
+        assert_eq!(
+            stopped.for_person(),
+            "cost reached its limit of $2.50 at $2.51: send another prompt to go on, or raise \
+             `[turn] max_cost` in your config.toml"
         );
     }
 

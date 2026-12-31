@@ -22,7 +22,7 @@
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
-use oath_core::inference::{Modality, ProviderKind, valid_catalog_name};
+use oath_core::inference::{Modality, ProviderKind, ReasoningIntensity, valid_catalog_name};
 use oath_core::time::Timestamp;
 use serde_json::Value;
 
@@ -60,10 +60,29 @@ pub enum CompatibleServer {
     LlamaCpp,
     /// Ollama: `owned_by` `library` or `ollama`.
     Ollama,
+    /// LM Studio: it answers a listing of its own, asked for only on this machine or its
+    /// network.
+    LmStudio,
+}
+
+impl CompatibleServer {
+    /// How a person gives a model a larger window on it.
+    #[must_use]
+    pub const fn to_read_more(self) -> &'static str {
+        match self {
+            Self::Vllm => "start vLLM with a larger `--max-model-len`",
+            Self::LlamaCpp => "start llama.cpp's server with a larger `--ctx-size`",
+            Self::Ollama => {
+                "start Ollama with `OLLAMA_CONTEXT_LENGTH=64000`, or give the model `num_ctx` in \
+                 a Modelfile"
+            }
+            Self::LmStudio => "load the model in LM Studio with a larger context length",
+        }
+    }
 }
 
 /// One model an endpoint listed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Listed {
     /// The identifier it is served by, a deployment's `provider_model`.
     pub id: String,
@@ -73,6 +92,328 @@ pub struct Listed {
     pub context_limit: Option<u64>,
     /// The output limit the endpoint reported, in tokens.
     pub output_limit: Option<u64>,
+    /// What the endpoint reported it takes.
+    pub modalities: Option<Vec<Modality>>,
+    /// Whether the endpoint reported that it constrains output to a schema.
+    pub structured_output: Option<bool>,
+    /// Whether its provider said it is leaving, and when.
+    pub leaving: Option<Leaving>,
+    /// Whether the endpoint reported that it calls tools.
+    pub tools: Option<bool>,
+    /// The levels the endpoint reported it reasons at.
+    pub reasoning: Option<Vec<ReasoningIntensity>>,
+    /// The window the model could read, where its server serves it a smaller one or has not
+    /// said which it serves.
+    pub whole_window: Option<u64>,
+    /// Which server of a person's own lists it.
+    pub server: Option<CompatibleServer>,
+}
+
+/// The levels `values` name: each a word a server takes, or, for a model that only thinks or
+/// does not, whether it does.
+fn levels(values: &Value) -> Option<Vec<ReasoningIntensity>> {
+    use ReasoningIntensity as R;
+    let mut named: Vec<R> = values
+        .as_array()?
+        .iter()
+        .filter_map(|value| match value {
+            Value::Bool(true) => Some(R::Medium),
+            Value::Bool(false) => Some(R::Off),
+            Value::String(word) if ["none", "off"].contains(&word.as_str()) => Some(R::Off),
+            Value::String(word) if word == "on" => Some(R::Medium),
+            Value::String(word) => R::named(word),
+            _ => None,
+        })
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    (!named.is_empty()).then_some(named)
+}
+
+/// What a model that takes text, and pictures or sound where it says so, takes.
+fn takes(sees: bool, hears: bool) -> Vec<Modality> {
+    let mut all = vec![Modality::Text];
+    all.extend(sees.then_some(Modality::Image));
+    all.extend(hears.then_some(Modality::Audio));
+    all
+}
+
+impl Listed {
+    /// What Ollama's `/api/show` says of it.
+    fn shown_by_ollama(&mut self, body: &[u8]) {
+        let Ok(value) = serde_json::from_slice::<Value>(body) else {
+            return;
+        };
+        self.context_limit = self.context_limit.or_else(|| ollama_window(body));
+        if let Some(can) = value["capabilities"].as_array() {
+            let able = |ability: &str| can.iter().any(|one| one == ability);
+            self.tools = Some(able("tools"));
+            self.modalities = Some(takes(able("vision"), able("audio")));
+            if !able("thinking") {
+                self.reasoning = Some(vec![ReasoningIntensity::Off]);
+            }
+        }
+        if let Some(levels) = levels(&value["thinking"]["values"]) {
+            self.reasoning = Some(levels);
+        }
+    }
+
+    /// What llama.cpp's `/props` says of it.
+    fn shown_by_llama_cpp(&mut self, body: &[u8]) {
+        let Ok(value) = serde_json::from_slice::<Value>(body) else {
+            return;
+        };
+        self.context_limit = self.context_limit.or_else(|| llama_cpp_window(body));
+        let kinds = &value["modalities"];
+        if kinds.is_object() {
+            self.modalities = Some(takes(kinds["vision"] == true, kinds["audio"] == true));
+        }
+        let template = &value["chat_template_caps"];
+        self.tools = template["supports_tools"].as_bool();
+        self.reasoning = levels(&template["reasoning_effort_levels"]);
+    }
+
+    /// What `entry` of LM Studio's own listing says of it.
+    fn shown_by_lm_studio(&mut self, entry: &Value) {
+        let whole = entry["max_context_length"].as_u64().filter(|n| *n > 0);
+        let loaded = entry["loaded_instances"]
+            .as_array()
+            .and_then(|all| all.first())
+            .and_then(|one| one["config"]["context_length"].as_u64());
+        self.context_limit = loaded.or(whole);
+        self.whole_window = whole.filter(|whole| loaded != Some(*whole));
+        let can = &entry["capabilities"];
+        self.tools = can["trained_for_tool_use"].as_bool();
+        self.modalities = can["vision"].as_bool().map(|sees| takes(sees, false));
+        self.reasoning = levels(&can["reasoning"]["allowed_options"]);
+    }
+
+    /// Take `served` as the window its server gives it now.
+    fn served_at(&mut self, served: u64) {
+        self.whole_window = self.context_limit.filter(|whole| *whole > served);
+        self.context_limit = Some(served);
+    }
+}
+
+/// The window an agent's work wants at the least, by Ollama's own page for tools such as this.
+pub const ROOM: u64 = 64_000;
+
+/// Have the server at `endpoint` read `tokens` of `listed` at once, where it can be asked to:
+/// Ollama by a model of its own made from this one, that name and what it reads in its name,
+/// and LM Studio by loading it so. `listed` is then what serves so.
+///
+/// # Errors
+///
+/// Why not, in the server's words where it gave any.
+pub async fn make_room(
+    transport: &dyn HttpTransport,
+    endpoint: &str,
+    credential: Option<&Secret>,
+    reach: Reach,
+    tokens: u64,
+    listed: &mut Listed,
+) -> Result<(), String> {
+    let base = origin(endpoint).ok_or("its address is not one")?;
+    let mut headers = credential_headers(ProviderKind::OpenaiCompatible, credential)
+        .map_err(|e| e.to_string())?;
+    headers.push((
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    ));
+    let (path, body, named) = match listed.server {
+        Some(CompatibleServer::Ollama) => {
+            let joined = if listed.id.contains(':') { '-' } else { ':' };
+            let named = format!("{}{joined}oath-{tokens}", listed.id);
+            (
+                "/api/create",
+                serde_json::json!({
+                    "model": named,
+                    "from": listed.id,
+                    "parameters": { "num_ctx": tokens },
+                    "stream": false,
+                }),
+                named,
+            )
+        }
+        Some(CompatibleServer::LmStudio) => (
+            "/api/v1/models/load",
+            serde_json::json!({ "model": listed.id, "context_length": tokens }),
+            listed.id.clone(),
+        ),
+        _ => return Err("its server takes that only as it is started".to_owned()),
+    };
+    let answer = transport
+        .post(
+            &format!("{base}{path}"),
+            headers,
+            body.to_string().into_bytes(),
+            LOADING,
+            reach,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if answer.status != 200 {
+        let said: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+        let why = said["error"]["message"]
+            .as_str()
+            .or(said["error"].as_str())
+            .unwrap_or("it gave no reason");
+        return Err(format!("it answered {}: {why}", answer.status));
+    }
+    // Ollama may serve less than it was asked for, so it is asked again what it serves.
+    let mut roomy = Listed {
+        id: named,
+        context_limit: None,
+        whole_window: None,
+        ..listed.clone()
+    };
+    if listed.server == Some(CompatibleServer::Ollama) {
+        served_window(transport, endpoint, credential, reach, true, &mut roomy).await;
+    } else {
+        roomy.context_limit = Some(tokens);
+    }
+    match roomy.context_limit {
+        Some(served) if served >= tokens => {
+            roomy.whole_window = listed.whole_window.filter(|whole| *whole > served);
+            *listed = roomy;
+            Ok(())
+        }
+        Some(served) => Err(format!("it reads {served} tokens of it all the same")),
+        None => Err("it does not say how much of it it reads".to_owned()),
+    }
+}
+
+/// The window Ollama serves `model` now, by its `/api/ps`; nothing where it is not loaded.
+fn ollama_serves(body: &[u8], model: &str) -> Option<u64> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let named = |one: &Value| {
+        ["model", "name"].iter().any(|key| {
+            one[*key]
+                .as_str()
+                .is_some_and(|name| name == model || name.strip_suffix(":latest") == Some(model))
+        })
+    };
+    value["models"].as_array()?.iter().find(|one| named(one))?["context_length"]
+        .as_u64()
+        .filter(|n| *n > 0)
+}
+
+/// How long a server is given to load a model into memory.
+const LOADING: Duration = Duration::from_secs(300);
+
+/// Ask Ollama at `endpoint` how much of `listed` it reads at once, and, with `load`, have it
+/// load the model where it has not: it serves by the memory the machine has, which is often
+/// far below what the model could read, and cuts what is past it without a word. Another
+/// server's listing says so itself. What cannot be had is left as it was.
+pub async fn served_window(
+    transport: &dyn HttpTransport,
+    endpoint: &str,
+    credential: Option<&Secret>,
+    reach: Reach,
+    load: bool,
+    listed: &mut Listed,
+) {
+    let Some(base) = origin(endpoint).filter(|_| listed.server == Some(CompatibleServer::Ollama))
+    else {
+        return;
+    };
+    let Ok(headers) = credential_headers(ProviderKind::OpenaiCompatible, credential) else {
+        return;
+    };
+    let running = format!("{base}/api/ps");
+    for loading in [false, true] {
+        if loading && !load {
+            return;
+        }
+        if loading {
+            let mut asked = headers.clone();
+            asked.push((
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ));
+            let body = serde_json::json!({ "model": listed.id })
+                .to_string()
+                .into_bytes();
+            let loaded = transport
+                .post(&format!("{base}/api/generate"), asked, body, LOADING, reach)
+                .await;
+            if !loaded.is_ok_and(|answer| answer.status == 200) {
+                return;
+            }
+        }
+        let Ok(answer) = transport
+            .get_limited(
+                &running,
+                headers.clone(),
+                DISCOVERY_TIMEOUT,
+                reach,
+                MAX_DISCOVERY_BYTES,
+            )
+            .await
+        else {
+            return;
+        };
+        if let Some(served) = ollama_serves(&answer.body, &listed.id) {
+            listed.served_at(served);
+            return;
+        }
+    }
+}
+
+/// A model its provider is taking out of service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leaving {
+    /// On the day given, `YYYY-MM-DD`, or on one not said.
+    Soon(Option<String>),
+    /// It is out of service.
+    Gone,
+}
+
+impl Leaving {
+    /// What is said of a model that is leaving so.
+    #[must_use]
+    pub fn said(&self) -> String {
+        match self {
+            Self::Soon(Some(day)) => format!("its provider ends it on {day}"),
+            Self::Soon(None) => "its provider is ending it, and has not said when".to_owned(),
+            Self::Gone => "its provider has ended it".to_owned(),
+        }
+    }
+
+    /// What `entry` of `provider`'s listing says of it.
+    fn of(provider: ProviderKind, entry: &Value) -> Option<Self> {
+        let day = |key: &str| {
+            let at = entry[key].as_str()?.get(..10)?;
+            (at.bytes().all(|b| b.is_ascii_digit() || b == b'-')).then(|| at.to_owned())
+        };
+        match provider {
+            ProviderKind::Anthropic => match entry["lifecycle"].as_str() {
+                Some("deprecated") => Some(Self::Soon(day("retires_at"))),
+                Some("retired") => Some(Self::Gone),
+                _ => None,
+            },
+            ProviderKind::Openai => Some(Self::Soon(Some(day("shutdown_date")?))),
+            _ => None,
+        }
+    }
+}
+
+/// What `entry` of Anthropic's listing says its model takes, and whether it constrains
+/// output to a schema.
+fn abilities(entry: &Value) -> (Option<Vec<Modality>>, Option<bool>) {
+    let all = &entry["capabilities"];
+    let able = |ability: &str| all[ability]["supported"].as_bool();
+    let modalities = able("image_input").map(|sees| {
+        [
+            (Modality::Text, true),
+            (Modality::Image, sees),
+            (Modality::Document, able("pdf_input") == Some(true)),
+        ]
+        .into_iter()
+        .filter_map(|(modality, taken)| taken.then_some(modality))
+        .collect()
+    });
+    (modalities, able("structured_outputs"))
 }
 
 /// What an endpoint listed.
@@ -237,11 +578,19 @@ pub fn parse_listing(provider: ProviderKind, body: &[u8]) -> Result<Listing, Str
                 }
             };
         }
+        let (modalities, structured_output) = match provider {
+            ProviderKind::Anthropic => abilities(entry),
+            _ => (None, None),
+        };
         out.models.push(Listed {
             id: id.to_owned(),
             display_name,
             context_limit,
             output_limit,
+            modalities,
+            structured_output,
+            leaving: Leaving::of(provider, entry),
+            ..Listed::default()
         });
     }
     Ok(out)
@@ -372,23 +721,52 @@ pub async fn list(
     let Some(base) = origin(endpoint) else {
         return Ok(listing);
     };
+    let get = async |url: String| {
+        transport
+            .get_limited(
+                &url,
+                headers.clone(),
+                DISCOVERY_TIMEOUT,
+                reach,
+                MAX_DISCOVERY_BYTES,
+            )
+            .await
+            .ok()
+            .filter(|answer| answer.status == 200)
+            .map(|answer| answer.body)
+    };
+    // LM Studio's list says nothing of whose it is, so it is asked for its own page, and only
+    // where the endpoint is on this machine or its network: no stranger's server is.
+    let near = matches!(reach, Reach::ThisNetwork { .. }) || loopback(&base);
+    if provider == ProviderKind::OpenaiCompatible
+        && listing.server.is_none()
+        && near
+        && let Some(own) = get(format!("{base}/api/v1/models")).await
+        && let Ok(own) = serde_json::from_slice::<Value>(&own)
+        && let Some(entries) = own["models"].as_array()
+    {
+        for model in &mut listing.models {
+            let entry = entries
+                .iter()
+                .find(|entry| entry["key"].as_str() == Some(model.id.as_str()));
+            if let Some(entry) = entry {
+                model.shown_by_lm_studio(entry);
+                listing.server = Some(CompatibleServer::LmStudio);
+            }
+        }
+    }
     match listing.server {
         Some(CompatibleServer::LlamaCpp) => {
-            let props = format!("{base}/props");
-            if let Ok(answer) = transport
-                .get_limited(
-                    &props,
-                    headers,
-                    DISCOVERY_TIMEOUT,
-                    reach,
-                    MAX_DISCOVERY_BYTES,
-                )
-                .await
-                && answer.status == 200
-                && let Some(window) = llama_cpp_window(&answer.body)
-            {
-                for model in &mut listing.models {
-                    model.context_limit.get_or_insert(window);
+            // One that serves several is asked of each by name, without loading it.
+            let several = listing.models.len() > 1;
+            for model in &mut listing.models {
+                let url = if several {
+                    format!("{base}/props?model={}&autoload=false", encoded(&model.id))
+                } else {
+                    format!("{base}/props")
+                };
+                if let Some(props) = get(url).await {
+                    model.shown_by_llama_cpp(&props);
                 }
             }
         }
@@ -408,15 +786,41 @@ pub async fn list(
                     .await
                     && answer.status == 200
                     && answer.body.len() <= MAX_DISCOVERY_BYTES
-                    && let Some(window) = ollama_window(&answer.body)
                 {
-                    model.context_limit.get_or_insert(window);
+                    model.shown_by_ollama(&answer.body);
                 }
             }
         }
-        Some(CompatibleServer::Vllm) | None => {}
+        Some(CompatibleServer::Vllm | CompatibleServer::LmStudio) | None => {}
+    }
+    for model in &mut listing.models {
+        model.server = listing.server;
     }
     Ok(listing)
+}
+
+/// Whether `base`, an endpoint's scheme and authority, is this machine's own.
+fn loopback(base: &str) -> bool {
+    let Ok(uri) = base.parse::<http::Uri>() else {
+        return false;
+    };
+    let host = uri.host().unwrap_or("").trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `text` as a query's value.
+fn encoded(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            byte => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 /// Where a draft's catalog entry came from.
@@ -462,6 +866,12 @@ pub struct Draft {
     pub catalog: Option<CatalogNote>,
     /// The values the endpoint reported, by key.
     pub reported: Vec<&'static str>,
+    /// Whether its provider is taking it out of service.
+    pub leaving: Option<Leaving>,
+    /// The levels it reasons at, where reported.
+    pub reasoning: Option<Vec<ReasoningIntensity>>,
+    /// What it could read, where its server serves it less, and which server that is.
+    pub served_less: Option<(u64, CompatibleServer)>,
 }
 
 /// A model's configured name from the identifier it is served by: its last
@@ -538,6 +948,22 @@ pub fn draft(
         listed.and_then(|l| l.output_limit),
         known.map(|k| k.output_limit),
     );
+    let modalities = listed.and_then(|l| l.modalities.clone());
+    let structured_output = listed.and_then(|l| l.structured_output);
+    if modalities.is_some() {
+        reported.push("modalities");
+    }
+    if structured_output.is_some() {
+        reported.push("structured_output");
+    }
+    let tools = listed.and_then(|l| l.tools);
+    if tools.is_some() {
+        reported.push("tools");
+    }
+    let reasoning = listed.and_then(|l| l.reasoning.clone());
+    if reasoning.is_some() {
+        reported.push("reasoning");
+    }
     Draft {
         name: configured_name(provider_model),
         provider_model: provider_model.to_owned(),
@@ -545,9 +971,9 @@ pub fn draft(
         version,
         context_limit,
         output_limit,
-        modalities: known.map(|k| k.modalities.clone()),
-        tools: known.and_then(|k| k.tools),
-        structured_output: known.and_then(|k| k.structured_output),
+        modalities: modalities.or_else(|| known.map(|k| k.modalities.clone())),
+        tools: tools.or_else(|| known.and_then(|k| k.tools)),
+        structured_output: structured_output.or_else(|| known.and_then(|k| k.structured_output)),
         image_long_edge: known.and_then(|k| k.image_long_edge),
         pricing: known.and_then(|k| k.pricing.clone()),
         catalog: known.map(|k| CatalogNote {
@@ -556,6 +982,11 @@ pub fn draft(
             stale: k.stale(now),
         }),
         reported,
+        leaving: listed.and_then(|l| l.leaving.clone()),
+        reasoning,
+        served_less: listed
+            .filter(|l| l.context_limit.is_some_and(|served| served < ROOM))
+            .and_then(|l| Some((l.whole_window?, l.server?))),
     }
 }
 
@@ -576,6 +1007,17 @@ impl Draft {
     #[must_use]
     pub fn notes(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some(leaving) = &self.leaving {
+            out.push(format!("{}: choose another where you can", leaving.said()));
+        }
+        if let Some((whole, server)) = self.served_less {
+            out.push(format!(
+                "its server reads {} tokens of it at once, of the {whole} it could: an agent's \
+                 work wants 64000 or more; {}, then run this again",
+                self.context_limit.unwrap_or_default(),
+                server.to_read_more()
+            ));
+        }
         if let Some(note) = &self.catalog {
             out.push(format!(
                 "drafted from the model catalog, checked {} against {}",
@@ -641,6 +1083,14 @@ impl Draft {
         }
         if let Some(structured) = self.structured_output {
             out.push_str(&format!("structured_output = {structured}\n"));
+        }
+        if let Some(levels) = &self.reasoning {
+            let names: Vec<String> = levels
+                .iter()
+                .filter_map(|level| serde_json::to_value(level).ok())
+                .filter_map(|v| v.as_str().map(quoted))
+                .collect();
+            out.push_str(&format!("reasoning = [{}]\n", names.join(", ")));
         }
         if let Some(edge) = self.image_long_edge {
             out.push_str(&format!("image_long_edge = {edge}\n"));
@@ -793,6 +1243,50 @@ mod tests {
         );
     }
 
+    // What a provider's list says a model takes comes before the catalog, and one it is
+    // taking out of service is said to be.
+    #[test]
+    fn what_a_listing_says_a_model_takes_and_that_it_is_leaving_is_read() {
+        let yes = serde_json::json!({ "supported": true });
+        let no = serde_json::json!({ "supported": false });
+        let body = serde_json::json!({ "data": [
+            { "id": "claude-opus-5-5", "max_input_tokens": 1_000_000, "max_tokens": 128_000,
+              "lifecycle": "active",
+              "capabilities": { "image_input": yes, "pdf_input": no, "structured_outputs": yes } },
+            { "id": "claude-old", "lifecycle": "deprecated",
+              "retires_at": "2027-02-01T00:00:00Z" },
+            { "id": "claude-older", "lifecycle": "retired" },
+        ]})
+        .to_string();
+        let listing = parse_listing(ProviderKind::Anthropic, body.as_bytes()).unwrap();
+        let [opus, old, older] = listing.models.as_slice() else {
+            panic!("{listing:?}");
+        };
+        let drafted = draft(ProviderKind::Anthropic, &opus.id, Some(opus), now());
+        assert_eq!(
+            drafted.modalities,
+            Some(vec![Modality::Text, Modality::Image]),
+            "as reported, and not as catalogued"
+        );
+        assert_eq!(drafted.structured_output, Some(true));
+        assert_eq!(
+            (&opus.leaving, &opus.modalities),
+            (&None, &drafted.modalities)
+        );
+        assert_eq!(old.leaving, Some(Leaving::Soon(Some("2027-02-01".into()))));
+        assert_eq!(older.leaving, Some(Leaving::Gone));
+        let said = draft(ProviderKind::Anthropic, &old.id, Some(old), now()).notes();
+        assert!(said[0].contains("ends it on 2027-02-01"), "{said:?}");
+        let body = br#"{"data":[{"id":"gpt-x","shutdown_date":"2027-03-01"},
+                                {"id":"gpt-y","shutdown_date":null}]}"#;
+        let listing = parse_listing(ProviderKind::Openai, body).unwrap();
+        assert_eq!(
+            listing.models[0].leaving,
+            Some(Leaving::Soon(Some("2027-03-01".into())))
+        );
+        assert_eq!(listing.models[1].leaving, None);
+    }
+
     // A limit no server reported and no entry gives stays absent, named as
     // required, and the host refuses the draft until it is filled.
     #[test]
@@ -802,6 +1296,7 @@ mod tests {
             display_name: None,
             context_limit: Some(32768),
             output_limit: None,
+            ..Listed::default()
         };
         let drafted = draft(
             ProviderKind::OpenaiCompatible,
@@ -856,6 +1351,7 @@ mod tests {
             display_name: None,
             context_limit: Some(500),
             output_limit: None,
+            ..Listed::default()
         };
         let drafted = draft(ProviderKind::Anthropic, &known.model, Some(&listed), now());
         assert_eq!(drafted.context_limit, Some(500));
@@ -925,6 +1421,139 @@ mod tests {
         }
     }
 
+    async fn listed_at(answers: &Answers, endpoint: &str) -> Listing {
+        list(
+            answers,
+            ProviderKind::OpenaiCompatible,
+            endpoint,
+            None,
+            Reach::Anywhere,
+        )
+        .await
+        .unwrap()
+    }
+
+    // What a person's own server says its model takes, calls and reasons at is drafted, each
+    // in its own words, and marked as reported.
+    #[tokio::test]
+    async fn what_a_persons_server_says_of_its_models_is_drafted() {
+        use ReasoningIntensity as R;
+        let base = "http://127.0.0.1:9/v1/chat/completions";
+        let mut ollama = Answers::default();
+        ollama.by_path.extend([
+            (
+                "/v1/models",
+                r#"{"data":[{"id":"gemma","owned_by":"library"}]}"#,
+            ),
+            (
+                "/api/show",
+                r#"{"capabilities":["completion","vision","tools","thinking"],
+                    "thinking":{"values":[false,true],"default":true},
+                    "model_info":{"gemma.context_length":131072}}"#,
+            ),
+            (
+                "/api/ps",
+                r#"{"models":[{"name":"gemma:latest","context_length":4096}]}"#,
+            ),
+        ]);
+        let mut gemma = listed_at(&ollama, base).await.models.remove(0);
+        served_window(&ollama, base, None, Reach::Anywhere, false, &mut gemma).await;
+        let drafted = draft(ProviderKind::OpenaiCompatible, "gemma", Some(&gemma), now());
+        assert_eq!(
+            drafted.context_limit,
+            Some(4096),
+            "as served, not as it could"
+        );
+        assert_eq!(drafted.tools, Some(true));
+        assert_eq!(
+            drafted.modalities,
+            Some(vec![Modality::Text, Modality::Image])
+        );
+        assert_eq!(drafted.reasoning, Some(vec![R::Off, R::Medium]));
+        let text = drafted.to_toml();
+        assert!(text.contains("of the 131072 it could"), "{text}");
+        assert!(text.contains("OLLAMA_CONTEXT_LENGTH"), "{text}");
+        assert!(text.contains("reasoning = [\"OFF\", \"MEDIUM\"]"), "{text}");
+        assert!(
+            !ollama
+                .asked()
+                .iter()
+                .any(|url| url.ends_with("/api/generate"))
+        );
+
+        // It is asked for more room by a model made from this one, and taken at its word only
+        // once it serves it.
+        ollama
+            .by_path
+            .insert("/api/create", r#"{"status":"success"}"#);
+        let wanting = gemma.clone();
+        let refused = make_room(&ollama, base, None, Reach::Anywhere, ROOM, &mut gemma)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("does not say"), "{refused}");
+        assert_eq!(gemma, wanting);
+        ollama.by_path.insert(
+            "/api/ps",
+            r#"{"models":[{"name":"gemma:oath-64000","context_length":64000}]}"#,
+        );
+        make_room(&ollama, base, None, Reach::Anywhere, ROOM, &mut gemma)
+            .await
+            .unwrap();
+        assert_eq!(gemma.id, "gemma:oath-64000");
+        assert_eq!(gemma.context_limit, Some(ROOM));
+
+        let mut studio = Answers::default();
+        studio.by_path.extend([
+            ("/v1/models", r#"{"data":[{"id":"qwen/qwen3"}]}"#),
+            (
+                "/api/v1/models",
+                r#"{"models":[{"key":"qwen/qwen3","max_context_length":262144,
+                    "capabilities":{"vision":false,"trained_for_tool_use":true,
+                        "reasoning":{"allowed_options":["off","low","high"],"default":"low"}},
+                    "loaded_instances":[{"id":"a","config":{"context_length":16384}}]}]}"#,
+            ),
+        ]);
+        let listing = listed_at(&studio, base).await;
+        assert_eq!(listing.server, Some(CompatibleServer::LmStudio));
+        let qwen = &listing.models[0];
+        assert_eq!(
+            (qwen.context_limit, qwen.whole_window),
+            (Some(16_384), Some(262_144))
+        );
+        assert_eq!(qwen.reasoning, Some(vec![R::Off, R::Low, R::High]));
+        assert_eq!(
+            (qwen.tools, &qwen.modalities),
+            (Some(true), &Some(vec![Modality::Text]))
+        );
+
+        let mut llama = Answers::default();
+        llama.by_path.extend([
+            (
+                "/v1/models",
+                r#"{"data":[{"id":"a b","owned_by":"llamacpp"},{"id":"c","owned_by":"llamacpp"}]}"#,
+            ),
+            (
+                "/props?model=a%20b&autoload=false",
+                r#"{"default_generation_settings":{"n_ctx":32768},
+                    "modalities":{"vision":true,"audio":true},
+                    "chat_template_caps":{"supports_tools":true,
+                        "reasoning_effort_levels":["none","low","max"]}}"#,
+            ),
+        ]);
+        let listing = listed_at(&llama, base).await;
+        let first = &listing.models[0];
+        assert_eq!(first.context_limit, Some(32_768));
+        assert_eq!(first.reasoning, Some(vec![R::Off, R::Low, R::Max]));
+        assert_eq!(
+            first.modalities,
+            Some(vec![Modality::Text, Modality::Image, Modality::Audio])
+        );
+        assert_eq!(
+            listing.models[1].context_limit, None,
+            "it said nothing of that one"
+        );
+    }
+
     // A server's own page is asked only when its listing says which server it
     // is, and the credential goes as a header alone.
     #[tokio::test]
@@ -946,7 +1575,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(listing.models[0].context_limit, None);
-        assert_eq!(answers.asked(), [format!("{base}/v1/models")]);
+        assert_eq!(
+            answers.asked(),
+            [format!("{base}/v1/models"), format!("{base}/api/v1/models")],
+            "its own page, on this machine alone"
+        );
+        let far = Answers {
+            by_path: answers.by_path.clone(),
+            ..Answers::default()
+        };
+        let listing = list(
+            &far,
+            ProviderKind::OpenaiCompatible,
+            "https://models.example",
+            None,
+            Reach::Anywhere,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listing.server, None);
+        assert_eq!(far.asked(), ["https://models.example/v1/models"]);
 
         let mut answers = Answers::default();
         answers.by_path.insert(

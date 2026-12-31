@@ -1876,6 +1876,22 @@ enum SessionCommand {
         #[arg(value_name = "LEVEL")]
         level: String,
     },
+    /// Set how fast a session's calls are served, or return them to each
+    /// deployment's own speed.
+    ///
+    /// The same model and the same answer, sooner and at more: `fast` is
+    /// Anthropic's, OpenAI's and Google's faster service, at about twice the
+    /// price, and `ultrafast` OpenAI's fastest, at three to six times it. A
+    /// deployment that has no such speed serves at the one it has. It binds
+    /// from the next call. `speed` in `models.toml` is a deployment's own.
+    Speed {
+        /// The session.
+        session: SessionRef,
+
+        /// standard, fast or ultrafast; or default, for each deployment's own.
+        #[arg(value_name = "SPEED")]
+        speed: String,
+    },
     /// Show a session, its task, and its execution state.
     Show {
         /// The session.
@@ -2426,7 +2442,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         | Command::Session(
             SessionCommand::Pin { .. }
             | SessionCommand::Unpin { .. }
-            | SessionCommand::Reasoning { .. },
+            | SessionCommand::Reasoning { .. }
+            | SessionCommand::Speed { .. },
         ) => {
             let (request, reload) = authority_request(&cli.command)?;
             let response = match &remote {
@@ -4656,6 +4673,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
             | SessionCommand::Pin { session, .. }
             | SessionCommand::Unpin { session }
             | SessionCommand::Reasoning { session, .. }
+            | SessionCommand::Speed { session, .. }
             | SessionCommand::Show { session }
             | SessionCommand::Attach { session, .. },
         ) => Some(session),
@@ -6470,6 +6488,30 @@ fn authority_request(command: &Command) -> Result<(Request, Option<PathBuf>), Cl
                 None,
             )
         }
+        Command::Session(SessionCommand::Speed { session, speed }) => {
+            let speed = if speed.trim().eq_ignore_ascii_case("default") {
+                None
+            } else {
+                Some(
+                    oath_core::inference::Speed::named(speed)
+                        .ok_or_else(|| {
+                            CliError::Usage(format!(
+                                "{} is no speed: standard, fast, ultrafast, or default for each \
+                                 deployment's own",
+                                oath_core::text::reveal(speed)
+                            ))
+                        })?
+                        .into(),
+                )
+            };
+            (
+                Request::SessionSetSpeed(oath_protocol::command::SessionSetSpeedParams {
+                    session_id: session.id(),
+                    speed,
+                }),
+                None,
+            )
+        }
         Command::Operation(OperationCommand::Resolve {
             operation,
             happened,
@@ -6561,6 +6603,17 @@ fn print_authority_response(response: &Response) {
             Some(pin) => print_pin("unpinned ", pin),
             None => println!("not pinned"),
         },
+        Response::SessionSetSpeed(result) => {
+            println!(
+                "speed    {}",
+                result
+                    .speed
+                    .map_or("each deployment's own", oath_protocol::dto::CallSpeed::word)
+            );
+            if !result.changed {
+                println!("unchanged: the session already had it");
+            }
+        }
         Response::SessionSetReasoning(result) => {
             print_reasoning(result.reasoning.as_ref());
             if !result.changed {

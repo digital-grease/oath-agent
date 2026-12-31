@@ -36,7 +36,8 @@ use oath_core::agent::{AgentInstance, AgentLineage, AgentStatus};
 use oath_core::checkpoint::LedgerCursor;
 use oath_core::context::{ContextAuthority, ContextPriority, FragmentKind, SemanticRole};
 use oath_core::event::{
-    DomainEvent, NewEvent, SessionReasoningSet, SessionRoutePinned, StreamRef, TaskCreated,
+    DomainEvent, NewEvent, SessionReasoningSet, SessionRoutePinned, SessionSpeedSet, StreamRef,
+    TaskCreated,
 };
 use oath_core::ids::{AgentId, CheckpointId, PrincipalId, SessionId, TaskId};
 use oath_core::session::{Session, SessionLifecycle, SessionStatus, TurnStatus};
@@ -397,6 +398,7 @@ impl InProcessSessionRuntime {
             route_pin: None,
             reasoning: None,
             archived_from: None,
+            speed: None,
         };
         // A root's budget from this host's configuration, as any new
         // session's root has.
@@ -558,6 +560,23 @@ impl InProcessSessionRuntime {
                 vec![StateMutation::SetSessionReasoning {
                     session_id,
                     reasoning: Some(reasoning),
+                }],
+            ));
+        }
+        // And how fast its calls are served, likewise.
+        if let Some(speed) = parent.speed {
+            batch.push((
+                event(
+                    StreamRef::session(session_id),
+                    DomainEvent::SessionSpeedSet(SessionSpeedSet {
+                        session_id,
+                        speed: Some(speed.speed),
+                        set_by: speed.principal_id,
+                    }),
+                ),
+                vec![StateMutation::SetSessionSpeed {
+                    session_id,
+                    speed: Some(speed),
                 }],
             ));
         }

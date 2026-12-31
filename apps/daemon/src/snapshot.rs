@@ -173,6 +173,7 @@ pub fn build(
             session.reasoning.as_ref(),
             None,
         ),
+        speed: session.speed.map(|own| own.speed.into()),
         unknown_operations: oath_runtime::inspect::unknown_operations(
             db,
             events,

@@ -289,6 +289,7 @@ few it can as its `/` commands.
 | `:pin [<model>]` | both shells | hold the session's routing to a model `models.toml` declares; with none named, the models it can be pinned to, to pick from in the full-screen client |
 | `:unpin` | both shells | let the session's routing choose again |
 | `:reasoning [<level>\|default]` | both shells | how hard the session's turns think, from the next model call: off, minimal, low, medium, high, xhigh or max, the nearest a model offers where it lacks it; `default` for the host's; with none named, the level now, and in the full-screen client the levels to pick from |
+| `:speed [<speed>\|default]` | both shells | how fast the session's calls are served, from the next: standard, fast at about twice the price, or ultrafast, OpenAI's fastest, at up to six times it; `default` for each deployment's own; with none named, the speed now, and in the full-screen client the speeds to pick from |
 | `:sessions` | both shells | list this folder's sessions |
 | `:new` | both shells | leave this session, going on, for a new one in this folder that your next prompt starts |
 | `:verbose` | both shells | show each frame raw as well, on and off |

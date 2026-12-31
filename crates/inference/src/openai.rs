@@ -464,6 +464,8 @@ struct Rendering {
     sent: Sent,
     /// What the call was refused for before it was sent so.
     lost: Lost,
+    /// Whether its server may give its model's reasoning unsealed.
+    open: bool,
 }
 
 /// What the reading of an answer keeps of its reasoning, and what the call
@@ -475,6 +477,8 @@ struct Kept {
     carried_ids: Vec<(String, u32)>,
     refused: bool,
     lost: Lost,
+    /// Whether its server may give its model's reasoning unsealed.
+    open: bool,
 }
 
 impl From<&Rendering> for Kept {
@@ -484,6 +488,7 @@ impl From<&Rendering> for Kept {
             carried: rendering.carried,
             carried_ids: rendering.carried_ids.clone(),
             refused: rendering.refused,
+            open: rendering.open,
             lost: rendering.lost.clone(),
         }
     }
@@ -528,8 +533,22 @@ pub struct OpenaiAdapter {
     refused: fitting::Refused,
     /// What its server was found to take of files.
     files: crate::files::Refusals,
+    /// How it asks to be served.
+    asks: crate::serving::Asks,
     /// Whether its server counts a prompt it is asked to.
     counts: AtomicBool,
+    /// What is a compatible server's own, where it is one's.
+    server: Option<Server>,
+}
+
+/// What a server of a person's own that speaks this API has beside OpenAI's.
+struct Server {
+    /// Whether it asks for a credential.
+    asks_who: bool,
+    /// Where its calls may connect.
+    reach: Reach,
+    /// Fields its operator has every request carry.
+    request: serde_json::Map<String, Value>,
 }
 
 impl std::fmt::Debug for OpenaiAdapter {
@@ -561,8 +580,68 @@ impl OpenaiAdapter {
             takes: Mutex::new(Takes::ALL),
             refused: fitting::Refused::default(),
             files: crate::files::Refusals::default(),
+            asks: crate::serving::Asks::default(),
             counts: AtomicBool::new(true),
+            server: None,
         }
+    }
+
+    /// An adapter for `deployment`, a compatible server that serves this API: the same
+    /// calls, with only what any such server is known to take. The policy goes as
+    /// `instructions`, nothing is asked of a prompt cache it does not say it has, and a
+    /// model's reasoning is kept as its server gives it, sealed or not.
+    #[must_use]
+    pub fn on_a_server(
+        deployment: crate::compatible::CompatibleDeployment,
+        resolver: Arc<dyn CredentialResolver>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Self {
+        let crate::compatible::CompatibleDeployment {
+            model,
+            endpoint,
+            constraints,
+            binding,
+            timeout,
+            reach,
+            request,
+        } = deployment;
+        let asks_who = binding.is_some();
+        let binding = binding.unwrap_or_else(|| CredentialBinding {
+            id: oath_core::ids::CredentialBindingId::generate(),
+            name: "none".to_owned(),
+            kind: crate::credential::CredentialKind::ApiKey,
+            provider: String::new(),
+            sources: Vec::new(),
+        });
+        let deployment = OpenaiDeployment {
+            model,
+            endpoint,
+            constraints,
+            binding,
+            timeout,
+        };
+        Self {
+            takes: Mutex::new(Takes {
+                developer: false,
+                marks: false,
+                key: false,
+                summary: false,
+                ..Takes::ALL
+            }),
+            server: Some(Server {
+                asks_who,
+                reach,
+                request,
+            }),
+            ..Self::new(deployment, resolver, transport)
+        }
+    }
+
+    /// Where a call of its may connect.
+    fn reach(&self) -> Reach {
+        self.server
+            .as_ref()
+            .map_or(Reach::Anywhere, |server| server.reach)
     }
 
     /// An adapter for `deployment` served on a person's ChatGPT plan, its
@@ -586,8 +665,10 @@ impl OpenaiAdapter {
             takes: Mutex::new(Takes::ALL),
             refused: fitting::Refused::default(),
             files: crate::files::Refusals::default(),
+            asks: crate::serving::Asks::default(),
             // The plan's route documents no way to ask.
             counts: AtomicBool::new(false),
+            server: None,
         }
     }
 
@@ -596,6 +677,14 @@ impl OpenaiAdapter {
     #[must_use]
     pub const fn on_a_plan(&self) -> bool {
         matches!(self.access, Access::Tokens(_))
+    }
+
+    /// The same adapter, asking to be served as `serving` says: a deployment's `speed` and
+    /// the settings beside it.
+    #[must_use]
+    pub fn served_as(mut self, serving: crate::serving::Serving) -> Self {
+        self.asks = crate::serving::Asks::of(serving);
+        self
     }
 
     /// The same adapter, its streams held to `bounds` rather than
@@ -731,6 +820,9 @@ impl OpenaiAdapter {
         } = rendered;
         let (tools, names) = tool_names(request)?;
         let constraints = &self.deployment.constraints;
+        if let Some(server) = &self.server {
+            server.can(request, constraints)?;
+        }
         let max_output_tokens = request
             .max_output_tokens
             .unwrap_or(constraints.output_limit)
@@ -1019,6 +1111,9 @@ impl OpenaiAdapter {
                 }
             });
         }
+        if let (Some(server), Some(own)) = (&self.server, body.as_object_mut()) {
+            own.extend(server.request.clone());
+        }
         Ok(Rendering {
             body,
             names,
@@ -1032,25 +1127,39 @@ impl OpenaiAdapter {
             // A request keeping reasoning is rendered without it only once
             // its server refused it.
             refused: request.keeps_reasoning && !carry,
+            open: self.server.is_some(),
             lost: Lost::default(),
         })
     }
 
     async fn headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
         let secret = self.credential().await?;
-        self.headers_with(&secret)
+        self.headers_with(secret.as_ref())
     }
 
     /// The bearer this call sends: the binding's key, or the plan's access.
     /// A call without one is never sent.
-    async fn credential(&self) -> Result<Secret, ProviderError> {
-        self.access.credential(&self.deployment.binding).await
+    async fn credential(&self) -> Result<Option<Secret>, ProviderError> {
+        if self.server.as_ref().is_some_and(|server| !server.asks_who) {
+            return Ok(None);
+        }
+        self.access
+            .credential(&self.deployment.binding)
+            .await
+            .map(Some)
     }
 
     fn headers_with(
         &self,
-        secret: &Secret,
+        secret: Option<&Secret>,
     ) -> Result<Vec<(HeaderName, HeaderValue)>, ProviderError> {
+        let json = (
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let Some(secret) = secret else {
+            return Ok(vec![json]);
+        };
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", secret.expose_to_send()))
             .map_err(|_| {
                 ProviderError::new(
@@ -1065,18 +1174,29 @@ impl OpenaiAdapter {
         // Kept out of any debug rendering of the request, and out of HPACK's
         // dynamic table on HTTP/2.
         bearer.set_sensitive(true);
-        Ok(vec![
-            (http::header::AUTHORIZATION, bearer),
-            (
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-        ])
+        Ok(vec![(http::header::AUTHORIZATION, bearer), json])
     }
 
     /// What `request` came to, its files left out where the server takes none, or not one
     /// of these.
     async fn answered(
+        &self,
+        request: &InferenceRequest,
+        streamed: bool,
+    ) -> Result<Answered, ProviderError> {
+        loop {
+            match self.answered_as_served(request, streamed).await {
+                Err(error) if self.asks.again(request, &error) => {}
+                answered => {
+                    self.asks.over(request);
+                    return answered;
+                }
+            }
+        }
+    }
+
+    /// As [`Self::answered`], served as it asks to be now.
+    async fn answered_as_served(
         &self,
         request: &InferenceRequest,
         streamed: bool,
@@ -1105,6 +1225,12 @@ impl OpenaiAdapter {
         loop {
             let mut rendering = self.render_with(request, Images::Sent(&prepared), &sending)?;
             rendering.lost = lost.clone();
+            let wire = crate::serving::Wire::Openai;
+            self.asks.put(request, &mut rendering.body, wire);
+            rendering.lost.learned = rendering
+                .lost
+                .learned
+                .or_else(|| self.asks.learned(request));
             let (asked, placed) = (rendering.asked, rendering.placed.clone());
             let beside = rendering.sent;
             let sent = if streamed {
@@ -1188,7 +1314,7 @@ impl OpenaiAdapter {
                 headers,
                 body,
                 self.deployment.timeout,
-                reach(Reach::Anywhere, request),
+                reach(self.reach(), request),
             )
             .await
             .map_err(transport_error)?;
@@ -1204,6 +1330,39 @@ impl OpenaiAdapter {
             ),
         )
     }
+}
+
+impl Server {
+    /// Whether what `request` asks is within what the server's operator declared it can do.
+    fn can(
+        &self,
+        request: &InferenceRequest,
+        constraints: &ModelConstraints,
+    ) -> Result<(), ProviderError> {
+        let undeclared = if !request.tools.is_empty() && !constraints.supports_tools {
+            "tool calls".to_owned()
+        } else if request.reasoning != ReasoningIntensity::Off
+            && !constraints.supported_reasoning.contains(&request.reasoning)
+        {
+            format!("reasoning level {:?}", request.reasoning)
+        } else {
+            return Ok(());
+        };
+        Err(ProviderError::new(
+            ErrorClass::UnsupportedParameter,
+            format!("this deployment does not declare {undeclared}"),
+        ))
+    }
+}
+
+/// What a reasoning item says where its server does not seal it.
+fn open_reasoning(item: &Value) -> String {
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect()
 }
 
 /// A plan route's code, normalized, and what a person is told of it; `None` for
@@ -1473,8 +1632,10 @@ fn normalize_answer(
                 let sealed = item["encrypted_content"]
                     .as_str()
                     .is_some_and(|content| !content.is_empty());
-                encrypted |= sealed;
-                if kept.keep && sealed {
+                // A server of open models gives it as it is, and reads it back so.
+                let open = kept.open && !open_reasoning(item).is_empty();
+                encrypted |= sealed || open;
+                if kept.keep && (sealed || open) {
                     pending.push(item.clone());
                 }
             }
@@ -1546,7 +1707,8 @@ fn normalize_answer(
         reasoning
             .iter()
             .map(|(_, item)| {
-                (item["encrypted_content"].as_str().unwrap_or_default().len() as u64).div_ceil(3)
+                let sealed = item["encrypted_content"].as_str().unwrap_or_default().len();
+                (sealed.max(open_reasoning(item).len()) as u64).div_ceil(3)
             })
             .sum()
     });
@@ -2026,11 +2188,19 @@ const fn status_class(status: u16) -> ErrorClass {
 #[async_trait]
 impl ProviderAdapter for OpenaiAdapter {
     fn name(&self) -> &str {
-        "openai"
+        if self.server.is_some() {
+            "openai_compatible"
+        } else {
+            "openai"
+        }
     }
 
     fn provider_kind(&self) -> oath_core::inference::ProviderKind {
-        oath_core::inference::ProviderKind::Openai
+        if self.server.is_some() {
+            oath_core::inference::ProviderKind::OpenaiCompatible
+        } else {
+            oath_core::inference::ProviderKind::Openai
+        }
     }
 
     fn attached_bytes(&self) -> u64 {
@@ -2039,6 +2209,14 @@ impl ProviderAdapter for OpenaiAdapter {
         } else {
             oath_core::image::MAX_CALL_IMAGE_BYTES
         }
+    }
+
+    fn costs_at_most(&self, speed: Option<oath_core::inference::Speed>) -> u32 {
+        // A plan is paid by its month.
+        if self.paid() == Paid::Plan {
+            return 100;
+        }
+        self.asks.costs_at_most(speed, crate::serving::Wire::Openai)
     }
 
     fn files_taken(&self) -> crate::files::FilesTaken {
@@ -2216,26 +2394,30 @@ impl OpenaiAdapter {
                 .transport
                 .post_streaming(
                     &self.deployment.endpoint,
-                    self.headers_with(&secret)?,
+                    self.headers_with(secret.as_ref())?,
                     std::mem::take(&mut body),
                     self.deployment.timeout,
-                    reach(Reach::Anywhere, &request),
+                    reach(self.reach(), &request),
                 )
                 .await
                 .map_err(transport_error)?;
-            let other = self
-                .access
-                .instead_of(
-                    &self.deployment.binding,
-                    &secret,
-                    response.status,
-                    spare.is_some(),
-                )
-                .await?;
+            let other = match &secret {
+                Some(secret) => {
+                    self.access
+                        .instead_of(
+                            &self.deployment.binding,
+                            secret,
+                            response.status,
+                            spare.is_some(),
+                        )
+                        .await?
+                }
+                None => None,
+            };
             let (Some(other), Some(again)) = (other, spare.take()) else {
                 break response;
             };
-            (secret, body) = (other, again);
+            (secret, body) = (Some(other), again);
         };
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("x-request-id").map(str::to_owned);

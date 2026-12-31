@@ -133,6 +133,17 @@
         }
       ]
     },
+    "speed": {
+      "description": "How fast the session's calls are served, where a person set it; absent\nwhere each deployment's own speed serves them.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CallSpeed"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "unknown_operations": {
       "description": "The session's operations whose outcome is `UNKNOWN` and that no person\nhas resolved, oldest first: what a client settles with\n`operation.resolve`.",
       "type": "array",
@@ -2136,6 +2147,26 @@
           "description": "The host's default, `[turn] reasoning` in `config.toml`.",
           "type": "string",
           "const": "HOST"
+        }
+      ]
+    },
+    "CallSpeed": {
+      "description": "How fast a session's calls are served. A deliberate copy, for the reason\ngiven on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "The ordinary speed.",
+          "type": "string",
+          "const": "STANDARD"
+        },
+        {
+          "description": "The provider's faster one, at about twice the price.",
+          "type": "string",
+          "const": "FAST"
+        },
+        {
+          "description": "OpenAI's fastest, at three to six times the price.",
+          "type": "string",
+          "const": "ULTRAFAST"
         }
       ]
     },

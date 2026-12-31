@@ -926,6 +926,10 @@ mod tests {
             "turn.max_tool_calls",
             "turn.max_running_minutes",
             "turn.max_waiting_minutes",
+            "turn.max_output_tokens",
+            "turn.max_cost",
+            "turn.unattended.max_output_tokens",
+            "turn.unattended.max_cost",
         ];
         let before = shown(dir.path());
         for key in &keys {

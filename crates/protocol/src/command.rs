@@ -133,6 +133,10 @@ pub enum Method {
     /// the host's default: the person's act.
     #[serde(rename = "session.set_reasoning")]
     SessionSetReasoning,
+    /// Set how fast a session's calls are served, or return them to each
+    /// deployment's own speed.
+    #[serde(rename = "session.set_speed")]
+    SessionSetSpeed,
 
     /// Answer a pending approval.
     #[serde(rename = "approval.resolve")]
@@ -352,6 +356,7 @@ impl Method {
             Self::SessionPinRoute => "session.pin_route",
             Self::SessionUnpinRoute => "session.unpin_route",
             Self::SessionSetReasoning => "session.set_reasoning",
+            Self::SessionSetSpeed => "session.set_speed",
             Self::ApprovalResolve => "approval.resolve",
             Self::QuestionAnswer => "question.answer",
             Self::TaskInspect => "task.inspect",
@@ -425,6 +430,7 @@ impl Method {
             Self::SessionPinRoute,
             Self::SessionUnpinRoute,
             Self::SessionSetReasoning,
+            Self::SessionSetSpeed,
             Self::ApprovalResolve,
             Self::QuestionAnswer,
             Self::TaskInspect,
@@ -524,6 +530,7 @@ impl Method {
                 | Self::SessionPinRoute
                 | Self::SessionUnpinRoute
                 | Self::SessionSetReasoning
+                | Self::SessionSetSpeed
                 | Self::MemoryRemember
                 | Self::MemoryForget
                 | Self::MemoryPin
@@ -2321,6 +2328,30 @@ pub struct SessionSetReasoningResult {
     pub changed: bool,
 }
 
+/// Parameters for [`Method::SessionSetSpeed`].
+///
+/// Who sets it is the connection's identified principal, and only for a session
+/// of theirs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSetSpeedParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// The speed its calls are served at from the next; none to return them to
+    /// each deployment's own.
+    #[serde(default)]
+    pub speed: Option<crate::dto::CallSpeed>,
+}
+
+/// Result of [`Method::SessionSetSpeed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSetSpeedResult {
+    /// The speed the session now has; none for each deployment's own.
+    pub speed: Option<crate::dto::CallSpeed>,
+    /// Whether this changed it: false when the session already had it,
+    /// which records nothing.
+    pub changed: bool,
+}
+
 /// Parameters for [`Method::MemoryRemember`].
 ///
 /// Who remembers is the connection's identified principal. The project a
@@ -3139,6 +3170,9 @@ pub enum Request {
     /// See [`SessionSetReasoningParams`].
     #[serde(rename = "session.set_reasoning")]
     SessionSetReasoning(SessionSetReasoningParams),
+    /// See [`SessionSetSpeedParams`].
+    #[serde(rename = "session.set_speed")]
+    SessionSetSpeed(SessionSetSpeedParams),
     /// See [`MemoryRememberParams`].
     #[serde(rename = "memory.remember")]
     MemoryRemember(MemoryRememberParams),
@@ -3250,6 +3284,7 @@ impl Request {
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
             Self::SessionSetReasoning(_) => Method::SessionSetReasoning,
+            Self::SessionSetSpeed(_) => Method::SessionSetSpeed,
             Self::MemoryRemember(_) => Method::MemoryRemember,
             Self::MemoryForget(_) => Method::MemoryForget,
             Self::MemoryPin(_) => Method::MemoryPin,
@@ -3320,9 +3355,10 @@ impl Request {
                 | Self::SessionGiveFile(_)
                 | Self::SessionPinRoute(_)
                 | Self::SessionUnpinRoute(_)
-                // The level a session's turns prefer is its person's to
-                // set, as its pin is.
+                // The level a session's turns prefer and how fast its calls are
+                // served are its person's to set, as its pin is.
                 | Self::SessionSetReasoning(_)
+                | Self::SessionSetSpeed(_)
                 | Self::MemoryRemember(_)
                 | Self::MemoryForget(_)
                 | Self::MemoryPin(_)
@@ -3493,6 +3529,9 @@ pub enum Response {
     /// See [`SessionSetReasoningResult`].
     #[serde(rename = "session.set_reasoning")]
     SessionSetReasoning(SessionSetReasoningResult),
+    /// See [`SessionSetSpeedResult`].
+    #[serde(rename = "session.set_speed")]
+    SessionSetSpeed(SessionSetSpeedResult),
     /// See [`MemoryActResult`].
     #[serde(rename = "memory.remember")]
     MemoryRemember(MemoryActResult),
@@ -3604,6 +3643,7 @@ impl Response {
             Self::SessionPinRoute(_) => Method::SessionPinRoute,
             Self::SessionUnpinRoute(_) => Method::SessionUnpinRoute,
             Self::SessionSetReasoning(_) => Method::SessionSetReasoning,
+            Self::SessionSetSpeed(_) => Method::SessionSetSpeed,
             Self::MemoryRemember(_) => Method::MemoryRemember,
             Self::MemoryForget => Method::MemoryForget,
             Self::MemoryPin => Method::MemoryPin,

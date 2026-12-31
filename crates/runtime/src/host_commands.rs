@@ -31,7 +31,7 @@ use oath_core::capability::{
 };
 use oath_core::event::{
     CapabilityGrantRevoked, DomainEvent, NewEvent, SessionReasoningSet, SessionRoutePinned,
-    SessionRouteUnpinned, StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
+    SessionRouteUnpinned, SessionSpeedSet, StreamRef, WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 use oath_core::ids::{ApprovalRequestId, GrantId, PrincipalId, SessionId};
 use oath_core::session::{RoutePin, RoutePinKind, Session, SessionStatus};
@@ -648,6 +648,51 @@ impl HostAuthority {
             }],
         )?;
         Ok((reasoning, true))
+    }
+
+    /// Set how fast `session_id`'s calls are served to `speed`, or, with none, return
+    /// them to each deployment's own. It binds from the next call, a running turn's
+    /// included; setting the speed the session already has records nothing. Returns the
+    /// session's own speed as it now stands, and whether this changed it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_reasoning`].
+    pub fn set_speed(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        speed: Option<oath_core::inference::Speed>,
+    ) -> RuntimeResult<(Option<oath_core::session::SessionSpeed>, bool)> {
+        let session = self.routable(by, session_id, "set the speed of")?;
+        if session.speed.map(|own| own.speed) == speed {
+            return Ok((session.speed, false));
+        }
+        let now = self.clock.now();
+        let own = speed.map(|speed| oath_core::session::SessionSpeed {
+            speed,
+            principal_id: by,
+            set_at: now,
+        });
+        self.writer.commit(
+            NewEvent::builder(
+                StreamRef::session(session_id),
+                now,
+                DomainEvent::SessionSpeedSet(SessionSpeedSet {
+                    session_id,
+                    speed,
+                    set_by: by,
+                }),
+            )
+            .principal(by)
+            .session(session_id)
+            .build(),
+            vec![StateMutation::SetSessionSpeed {
+                session_id,
+                speed: own,
+            }],
+        )?;
+        Ok((own, true))
     }
 
     /// Settle an operation whose outcome is `UNKNOWN`, as `by` says it

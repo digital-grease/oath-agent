@@ -339,6 +339,33 @@ pub fn reasoning_lines(reasoning: Option<&oath_protocol::dto::ReasoningSummary>)
     ]
 }
 
+/// `:speed`'s lines with no speed named.
+#[must_use]
+pub fn speed_lines(speed: Option<oath_protocol::dto::CallSpeed>) -> Vec<String> {
+    vec![
+        format!("speed: {}", speed_words(speed)),
+        "`:speed <standard|fast|ultrafast>` sets it for this session, a faster one at more: about \
+         twice the price, and up to six times it for ultrafast; `:speed default` returns it to \
+         each deployment's own"
+            .to_owned(),
+    ]
+}
+
+fn speed_words(speed: Option<oath_protocol::dto::CallSpeed>) -> &'static str {
+    speed.map_or("each deployment's own", oath_protocol::dto::CallSpeed::word)
+}
+
+/// What came of `:speed <speed>`.
+#[must_use]
+pub fn speed_set_lines(result: &oath_protocol::command::SessionSetSpeedResult) -> Vec<String> {
+    let words = speed_words(result.speed);
+    vec![if result.changed {
+        format!("(speed: {words}, from the next model call)")
+    } else {
+        format!("(the speed was already {words})")
+    }]
+}
+
 /// What came of `:reasoning <level>`: the level the session's turns now
 /// prefer, from their next model call.
 #[must_use]

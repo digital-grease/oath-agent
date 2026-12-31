@@ -2505,6 +2505,10 @@ impl TurnRunner<'_> {
             let pin = session_now
                 .as_ref()
                 .and_then(|session| session.route_pin.clone());
+            let speed = session_now
+                .as_ref()
+                .and_then(|session| session.speed)
+                .map(|own| own.speed);
             let preferred = session_now
                 .and_then(|session| session.reasoning)
                 .map(|reasoning| reasoning.level)
@@ -2915,6 +2919,15 @@ impl TurnRunner<'_> {
             // A model that reasons is told none at `OFF`, not left to its
             // default.
             .reasoning_by_default(adapter.constraints().reasons())
+            .at_speed(speed)
+            // A child's share is not told: one that is small makes a model decline its work.
+            .telling_budget(
+                budget
+                    .limits()
+                    .resources
+                    .max_output_tokens
+                    .filter(|_| handle.agent_id == handle.root_agent_id),
+            )
             // A person who watches it may take longer to answer it than a
             // provider keeps a prompt.
             .watched_by_a_person(self.intent == Some(oath_core::session::TurnIntent::Interactive));
@@ -2998,7 +3011,7 @@ impl TurnRunner<'_> {
             // a call with no room left refused, so a turn's ceilings bound
             // what it spends rather than stopping only the call after the one
             // that crossed them.
-            let pricing_now = self.charged_now(route.selected_deployment_id);
+            let pricing_now = self.charged_now(route.selected_deployment_id, speed);
             // What it is expected to send, counted by its provider where that
             // decides anything; and what the host estimated, against which a
             // provider's count corrects the route.
@@ -3361,6 +3374,7 @@ impl TurnRunner<'_> {
             // and is then what it is as a whole.
             let (invocation_id, result, settled, mut crossed) = if result.unfinished.is_some() {
                 let cut = going_on::CutAnswer {
+                    speed,
                     route: &route,
                     context_manifest_id: compiled.manifest.id,
                     adapter: &adapter,

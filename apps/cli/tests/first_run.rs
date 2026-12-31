@@ -371,6 +371,131 @@ fn setup_for_a_compatible_server_takes_its_reported_window_and_asks_the_rest() {
     assert!(!person.config().join("models.toml").exists());
 }
 
+// Ollama reads as much of a model as the machine's memory lets it, which is far below what
+// an agent needs, and cuts the rest unsaid: setup finds what it serves, has it serve more by
+// a model made from the one chosen, at its person's word, and drafts what it says of itself.
+#[test]
+fn setup_has_ollama_read_enough_of_a_model_to_work_with() {
+    let show = json!({
+        "capabilities": ["completion", "tools", "vision", "thinking"],
+        "thinking": { "values": [false, true] },
+        "model_info": { "qwen.context_length": 262_144 }
+    });
+    let served = |serving: u64| {
+        json!({
+            "/api/show": show,
+            "/api/generate": { "done": true },
+            "/api/create": { "status": "success" },
+            "/api/ps": { "models": [
+                { "name": "qwen3.6:latest", "context_length": 4096 },
+                { "name": "qwen3.6:oath-64000", "context_length": serving }
+            ]}
+        })
+    };
+    let listed = json!([{ "id": "qwen3.6", "owned_by": "library" }]);
+    let person = Person::new();
+    let stub = Stub::start(
+        Wire::ChatCompletions,
+        listed.clone(),
+        None,
+        Some(served(64_000)),
+    );
+    let output = person.run(
+        &["setup"],
+        Some(&format!("5\nlocal\n{}\nn\n1\n\n\n\ny\n", stub.base)),
+    );
+    let text = ok(&output);
+    in_order(
+        &text,
+        &[
+            "reads 4096 tokens of qwen3.6 at once, of the 262144 it could",
+            "How many it should read, in tokens, or n to leave it as it is [64000]: ",
+            "qwen3.6:oath-64000 reads 64000 tokens at once.",
+            "The model's output_limit, in tokens [16000]: ",
+            "local answered: \"READY\"",
+        ],
+    );
+    let models = person.file("models.toml");
+    for line in [
+        "provider_model = \"qwen3.6:oath-64000\"",
+        "context_limit = 64000",
+        "output_limit = 16000",
+        "tools = true",
+        "reasoning = [\"OFF\", \"MEDIUM\"]",
+    ] {
+        assert!(models.contains(line), "{line}: {models}");
+    }
+    let made = stub
+        .seen()
+        .into_iter()
+        .find(|seen| seen.line.contains("/api/create"));
+    let made: serde_json::Value = serde_json::from_str(&made.unwrap().body).unwrap();
+    assert_eq!(made["from"], "qwen3.6");
+    assert_eq!(made["parameters"]["num_ctx"], 64_000);
+
+    // One that does not is said, and what it serves is what is written; doctor says so of
+    // an entry that declares more.
+    let person = Person::new();
+    let stub = Stub::start(Wire::ChatCompletions, listed, None, Some(served(8192)));
+    let output = person.run(
+        &["setup"],
+        Some(&format!("5\nlocal\n{}\nn\n1\n\n\n\ny\n", stub.base)),
+    );
+    let text = ok(&output);
+    assert!(text.contains("it stays at 4096"), "{text}");
+    assert!(text.contains("OLLAMA_CONTEXT_LENGTH"), "{text}");
+    let path = person.config().join("models.toml");
+    let models = std::fs::read_to_string(&path).unwrap();
+    assert!(models.contains("context_limit = 4096"), "{models}");
+    let more = models.replace("context_limit = 4096", "context_limit = 100000");
+    std::fs::write(&path, more).unwrap();
+    let checked = said(&person.run(&["doctor", "--deployments"], None));
+    assert!(checked.contains("window_served_shorter"), "{checked}");
+    assert!(checked.contains("reads 4096 tokens"), "{checked}");
+}
+
+// A server spoken to by the Responses API is one whose endpoint names it: no key is asked
+// of a person who has none, and a session is answered through it.
+#[test]
+fn a_server_is_spoken_to_by_the_api_its_endpoint_names() {
+    let person = Person::new();
+    let stub = Stub::start(
+        Wire::Responses,
+        json!([{ "id": "Qwen/Qwen3-8B", "owned_by": "vllm", "max_model_len": 32768 }]),
+        None,
+        None,
+    );
+    ok(&person.run(
+        &[
+            "setup",
+            "--provider",
+            "compatible",
+            "--endpoint",
+            &stub.endpoint(Wire::Responses),
+            "--no-key",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--output-limit",
+            "4096",
+            "--yes",
+        ],
+        None,
+    ));
+    let calls: Vec<_> = stub
+        .seen()
+        .into_iter()
+        .filter(|seen| seen.line.starts_with("POST /v1/responses "))
+        .collect();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert!(call.headers.iter().all(|(name, _)| name != "authorization"));
+        let body: serde_json::Value = serde_json::from_str(&call.body).unwrap();
+        assert!(body["instructions"].is_string(), "{body}");
+        assert!(body["prompt_cache_key"].is_null(), "{body}");
+        assert_eq!(body["store"], false);
+    }
+}
+
 // Setup refuses a configuration directory inside the current folder or a
 // repository it is in, and a file it cannot parse, writing nothing; and changes
 // a file that exists only after showing the difference and a yes, an entry of
@@ -1255,7 +1380,7 @@ fn model_add_with_no_model_offers_setups_list_and_a_number_picks_one() {
     let last = known.len() + 1;
     let added = person.run(
         &["model", "add", "anthropic", "--endpoint", &endpoint],
-        Some(&format!("\n{last}\n\n\ny\n")),
+        Some(&format!("\n{last}\n\n\n\ny\n")),
     );
     let text = ok(&added);
     in_order(
@@ -1320,12 +1445,14 @@ fn model_add_names_a_second_deployment_after_its_model_where_the_kinds_name_is_t
         "--endpoint",
         endpoint.as_str(),
     ];
-    let text = ok(&person.run(&args, Some("\n\n\ny\n")));
+    // What it is for is asked in words, and is its `workloads`.
+    let text = ok(&person.run(&args, Some("\n\n2\n\ny\n")));
     in_order(
         &text,
         &[
             "Use the key kept for `anthropic`? [Y/n]: ",
             "Deployment name [anthropic-claude-unlisted-1]: ",
+            "What is anthropic-claude-unlisted-1 for?",
             "Write these changes? [y/N]: ",
         ],
     );
@@ -1333,6 +1460,10 @@ fn model_add_names_a_second_deployment_after_its_model_where_the_kinds_name_is_t
     let models = person.file("models.toml");
     assert!(
         models.contains("[deployments.anthropic-claude-unlisted-1]"),
+        "{models}"
+    );
+    assert!(
+        models.contains("workloads = [\"AGENT_SUBTASK\"]"),
         "{models}"
     );
     assert_eq!(deployment(&models, "anthropic"), setups);
@@ -1565,7 +1696,7 @@ fn model_add_with_yes_and_two_kept_keys_refuses_naming_them() {
         before
     );
 
-    let text = ok(&person.run(&args, Some("2\n\n\ny\n")));
+    let text = ok(&person.run(&args, Some("2\n\n\n\ny\n")));
     in_order(
         &text,
         &[
@@ -1614,7 +1745,7 @@ fn model_add_on_a_compatible_server_offers_its_address_and_the_key_kept_for_it()
     let address = format!("{}/v1/chat/completions", stub.base);
     let text = ok(&person.run(
         &["model", "add", "compatible"],
-        Some("\n\nQwen/Qwen3-32B\n4096\n\n\ny\n"),
+        Some("\n\nQwen/Qwen3-32B\n4096\n\n\n\ny\n"),
     ));
     in_order(
         &text,
@@ -1624,7 +1755,7 @@ fn model_add_on_a_compatible_server_offers_its_address_and_the_key_kept_for_it()
             "Which model?",
             "Qwen/Qwen3-32B  (served; window 65,536 tokens, output asked next; as reported)",
             "Model (a number, or its name): ",
-            "The model's output_limit, in tokens: ",
+            "The model's output_limit, in tokens [16384]: ",
             "Deployment name [compatible-qwen3-32b]: ",
             "Write these changes? [y/N]: ",
         ],
@@ -1738,6 +1869,7 @@ fn every_way_to_reach_claude_is_offered_and_each_asks_what_it_needs() {
         "CI_TOKEN",
         "ci",
         "",
+        "",
         "y",
     ]);
     for asked_again in [
@@ -1784,6 +1916,7 @@ fn every_way_to_reach_claude_is_offered_and_each_asks_what_it_needs() {
         &token,
         "pod",
         "",
+        "",
         "y",
     ]);
     assert!(text.contains("a full path is needed"), "{text}");
@@ -1797,7 +1930,7 @@ fn every_way_to_reach_claude_is_offered_and_each_asks_what_it_needs() {
     // Enter takes a key, and a provider with an address of its own is offered
     // at it: a gateway's in its place takes the provider's path.
     let gateway = Stub::start(Wire::Messages, json!([]), Some(KEY), None);
-    let text = add(&["", &gateway.base, "", KEY, "keyed", "", "y"]);
+    let text = add(&["", &gateway.base, "", KEY, "keyed", "", "", "y"]);
     in_order(
         &text,
         &[

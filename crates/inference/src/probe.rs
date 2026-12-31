@@ -175,16 +175,14 @@ pub const CARRIED_OUTPUT_TOKENS: u64 = 4096;
 /// every level but `minimal`, its effort with adaptive thinking (there); the
 /// Interactions API every one but `max`, and no way to ask a model that thinks for
 /// none, which its adapter refuses unsent; a
-/// compatible server's `reasoning_effort` is its own, and only the levels up to
-/// `high` are common to them.
+/// compatible server's `reasoning_effort` is its own, so each is asked for.
 #[must_use]
 pub const fn mappable_reasoning(provider: ProviderKind) -> &'static [ReasoningIntensity] {
     use ReasoningIntensity as R;
     match provider {
         ProviderKind::Anthropic => &[R::Off, R::Low, R::Medium, R::High, R::Xhigh, R::Max],
-        ProviderKind::Openai => &R::ALL,
+        ProviderKind::Openai | ProviderKind::OpenaiCompatible => &R::ALL,
         ProviderKind::Google => &[R::Off, R::Minimal, R::Low, R::Medium, R::High, R::Xhigh],
-        ProviderKind::OpenaiCompatible => &[R::Off, R::Minimal, R::Low, R::Medium, R::High],
         // The scripted model sends nothing, so nothing is mapped.
         ProviderKind::Scripted => &[R::Off],
     }
@@ -1555,19 +1553,12 @@ mod tests {
         );
     }
 
-    // The Responses API has an effort for every level, so a probe asks an
-    // OpenAI deployment each of them, `xhigh` and `max` among them; a
-    // compatible server, whose `reasoning_effort` is its own, is asked none
-    // above `HIGH`.
+    // The Responses API has an effort for every level, and a compatible server's
+    // levels are its own model's, so a probe asks each of them of both.
     #[test]
-    fn a_probe_asks_the_responses_api_every_level_and_a_compatible_server_none_above_high() {
-        assert_eq!(
-            mappable_reasoning(ProviderKind::Openai),
-            ReasoningIntensity::ALL
-        );
-        assert_eq!(
-            mappable_reasoning(ProviderKind::OpenaiCompatible).last(),
-            Some(&ReasoningIntensity::High)
-        );
+    fn a_probe_asks_the_responses_api_and_a_compatible_server_every_level() {
+        for provider in [ProviderKind::Openai, ProviderKind::OpenaiCompatible] {
+            assert_eq!(mappable_reasoning(provider), ReasoningIntensity::ALL);
+        }
     }
 }

@@ -284,23 +284,30 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "answered_by": refused.answered_by,
         })),
         DomainEvent::InferenceNoted(noted) => {
-            let (kind, over) = match noted.note {
-                oath_core::inference::ServingNote::ReasoningNotCarried => {
-                    (crate::dto::ServingNoteKind::ReasoningNotCarried, None)
-                }
-                oath_core::inference::ServingNote::CallsAsText => {
-                    (crate::dto::ServingNoteKind::CallsAsText, None)
-                }
-                oath_core::inference::ServingNote::LongPrompt { over_input_tokens } => (
-                    crate::dto::ServingNoteKind::LongPrompt,
-                    Some(over_input_tokens),
-                ),
+            use crate::dto::ServingNoteKind as Kind;
+            use oath_core::inference::ServingNote as Note;
+            let kind = match noted.note {
+                Note::ReasoningNotCarried => Kind::ReasoningNotCarried,
+                Note::CallsAsText => Kind::CallsAsText,
+                Note::LongPrompt { .. } => Kind::LongPrompt,
+                Note::OrdinarySpeed { .. } => Kind::OrdinarySpeed,
+                Note::SettingRefused { .. } => Kind::SettingRefused,
+                Note::RanElsewhere => Kind::RanElsewhere,
             };
-            Some(json!({
+            let mut body = json!({
                 "deployment": noted.deployment,
                 "note": kind,
-                "over_input_tokens": over,
-            }))
+                "over_input_tokens": null,
+            });
+            match noted.note {
+                Note::LongPrompt { over_input_tokens } => {
+                    body["over_input_tokens"] = json!(over_input_tokens);
+                }
+                Note::OrdinarySpeed { for_now } => body["for_now"] = json!(for_now),
+                Note::SettingRefused { setting } => body["setting"] = json!(setting.key()),
+                Note::ReasoningNotCarried | Note::CallsAsText | Note::RanElsewhere => {}
+            }
+            Some(body)
         }
         DomainEvent::ToolCallRequested(requested) => Some(json!({
             "operation_id": requested.operation_id,

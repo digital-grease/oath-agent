@@ -95,6 +95,9 @@ Yours and the system's, never a project's. Every key is optional.
 | `[turn] max_model_calls`, `max_tool_calls` | none | the most model calls, and tool calls, one turn makes before it stops, 1 to 1,000,000; without them a turn has no limit on either. A child agent's share is carved from what is left |
 | `[turn] max_iterations_without_progress` | `8` | how many steps in a row may change nothing before a turn is stopped, 1 to 1,000. Halfway there, oath tells the model so, once, so it can change course before it is stopped |
 | `[turn] max_running_minutes` | none | the most minutes one turn runs before it stops, 1 to 10,080: time it works, never time it waits on you, a sign-in, a process or a pause. Checked before each call, so a turn ends the call it is in |
+| `[turn] max_cost` | none | the most dollars one turn and its workers may cost, `2.50`, by each deployment's `pricing`: a call that could pass what is left is held to it or not made. A deployment with no `pricing`, and a plan's, is not counted |
+| `[turn] max_output_tokens` | none | the most tokens the models of one turn and its workers may write, 1 to 1,000,000,000. A Claude model is told, from 20,000 on, and ends its work in time |
+| `[turn.unattended] max_cost`, `max_output_tokens` | none | as `[turn]`'s, for a turn nobody is known to watch; a lower `[turn]` value bounds it too |
 | `[turn] max_waiting_minutes` | none | the most minutes a turn waits for a provider's limit to pass where no other deployment may answer, 0 to 43,200; 0 never waits. Unset, it waits as long as the provider says, and 15 minutes where it does not say; never past the turn's running time, which a wait counts against |
 | `[turn.unattended] max_running_minutes` | `60` | as `[turn]`'s, for a turn nobody is known to watch; a lower `[turn]` value bounds it too |
 | `[turn.unattended] max_model_calls`, `max_tool_calls` | `16`, `64` | the most model calls, and tool calls, a turn nobody is known to watch makes before it stops: one `oath session prompt` or `oath session resume` starts. A lower `[turn]` limit bounds it too |
@@ -143,7 +146,7 @@ it has. A Claude model that turns thinking off its own way, as Claude
 Sonnet 5.5 does, names that way when it refuses oath's, and oath turns
 thinking off that way from then on. oath asks a Gemini model every level but `max`; one that thinks has no `off`,
 so a session asking for `off` is asked for the least level it has. oath asks a
-compatible server for none above `high`. A deployment
+compatible server every level. A deployment
 probed before oath sent `xhigh` and `max` is asked for `high` in their
 place until it is probed again.
 
@@ -259,7 +262,10 @@ and as needed `endpoint` (HTTPS, or plain HTTP to this machine), `credential`
 on this host's network), `context_limit` (narrower than the model's),
 `pricing` (below), `slots`, `region`, `service_tier`, `policy_tags`,
 `workloads`, `tools`, `structured_output`, `reasoning`, `timeout_seconds`,
-`first_event_seconds`, `stall_seconds`, `prompt_cache` and `thinking_shown`.
+`first_event_seconds`, `stall_seconds`, `prompt_cache`, `thinking_shown`,
+`speed`, `inference_geo`, `verbosity`, `reasoning_mode` and `request`, fields
+every request to a server of your own carries
+([Models on your own machine](local-models.md)).
 
 `workloads` is what a deployment is for; one that names none serves every
 agent. `AGENT_FOREGROUND` is the conversation, `AGENT_SUBTASK` the workers it
@@ -282,6 +288,24 @@ default otherwise; `long` always asks for the longest (an hour at Anthropic,
 twelve at OpenAI), which costs more to write; `short` never does; and `off`
 marks nothing to be kept. Google keeps a prompt by itself, and takes no such
 setting.
+
+`speed` is how fast Anthropic, OpenAI or Google serves it: the same model and the
+same answer, sooner and at more. `fast` costs about twice the price, and OpenAI's
+`ultrafast` up to six times it, and each call is counted at what the provider says
+served it. `:speed` sets it for a session, over the deployment's own. A faster
+speed has a limit of its own: at it the call is made at the ordinary speed at
+once, and those after it for five minutes or as long as the provider says, and
+you are told. `region` and `service_tier` are for your records and change no
+request.
+
+`inference_geo` is where Anthropic runs a deployment's calls: `us` for the United
+States alone, at a tenth more, or `global`. A call it may not run there is
+refused and not run elsewhere, and an answer that says it ran elsewhere is told
+to you. OpenAI keeps work to a region by its `endpoint`.
+
+`verbosity`, `low`, `medium` or `high`, is how many words an OpenAI model takes to
+answer, and `reasoning_mode = "pro"` has one work harder on a hard task, for the
+tokens that takes. What a model's server refuses is left out, and said once.
 
 `thinking_shown` is what its provider is asked to show of a model as it works,
 beside its answer. `auto`, the default, asks Anthropic for what a

@@ -53,7 +53,7 @@ use oath_core::artifact::{ContentDigest, DigestAlgorithm};
 use oath_core::config_error::{ConfigErrorKind, ConfigFault, KeyPath};
 use oath_core::inference::{
     CapabilityClaim, CapabilityClaimSource, ClaimSubject, LongPricing, Modality, ModelLifecycle,
-    PolicyTag, ProviderKind, ReasoningIntensity, WorkloadClass, WorkloadScore, capability,
+    PolicyTag, ProviderKind, ReasoningIntensity, Speed, WorkloadClass, WorkloadScore, capability,
     valid_catalog_name,
 };
 use oath_core::time::Timestamp;
@@ -404,6 +404,11 @@ pub struct DeploymentDeclaration {
     pub prompt_cache: PromptCache,
     /// What it shows of its model as it works: `thinking_shown`.
     pub thinking_shown: ThinkingShown,
+    /// How it is asked to be served: `speed`, `inference_geo`, `verbosity` and
+    /// `reasoning_mode`.
+    pub serving: crate::serving::Serving,
+    /// `request`: fields every request to a compatible server carries.
+    pub request: serde_json::Map<String, serde_json::Value>,
     /// The digest of its entry.
     pub digest: String,
 }
@@ -731,6 +736,11 @@ pub const DEPLOYMENT_KEYS: &[&str] = &[
     "stall_seconds",
     "prompt_cache",
     "thinking_shown",
+    "request",
+    "speed",
+    "inference_geo",
+    "verbosity",
+    "reasoning_mode",
 ];
 
 /// The fields of one entry, each read once, with what it is called in a
@@ -1116,6 +1126,154 @@ fn model(name: &str, table: &toml::Table) -> Result<ModelDeclaration> {
     })
 }
 
+/// What the host sets of a request itself, which `request` may not.
+const THE_HOSTS: &[&str] = &[
+    "model",
+    "messages",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "functions",
+    "function_call",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "response_format",
+    "reasoning_effort",
+    "n",
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "store",
+    "background",
+    "conversation",
+    "previous_response_id",
+];
+
+/// What it sets besides of a request to a server's Responses API.
+const THE_HOSTS_RESPONSES: &[&str] = &["reasoning", "text", "include"];
+
+/// The most a deployment's `request` may hold, as JSON.
+///
+/// **Provisional**: a template's switches and a sampler's settings, and no prompt.
+const MOST_REQUEST: usize = 8 * 1024;
+
+/// The fields every request to a compatible server carries, as its person wrote them: a
+/// sampler's settings, a template's switches.
+fn request(
+    entry: &Entry<'_>,
+    provider: ProviderKind,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let Some(value) = entry.table.get("request") else {
+        return Ok(serde_json::Map::new());
+    };
+    if provider != ProviderKind::OpenaiCompatible {
+        return entry.fail(
+            "`request` is a compatible server's: what Anthropic, OpenAI and Google take has \
+             settings of its own",
+        );
+    }
+    let fields = match serde_json::to_value(value) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => return entry.fail("`request` is a table of fields and their values"),
+    };
+    let responses = entry
+        .table
+        .get("endpoint")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|endpoint| endpoint.ends_with("/responses"));
+    if let Some(set) = fields.keys().find(|key| {
+        THE_HOSTS.contains(&key.as_str())
+            || responses && THE_HOSTS_RESPONSES.contains(&key.as_str())
+    }) {
+        return entry.fail(format!(
+            "`request` may not set `{set}`, which oath sets itself"
+        ));
+    }
+    if serde_json::to_string(&fields).is_ok_and(|text| text.len() > MOST_REQUEST) {
+        return entry.fail(format!("`request` is more than {MOST_REQUEST} bytes"));
+    }
+    Ok(fields)
+}
+
+/// How a deployment asks to be served: each setting refused where its provider has none
+/// such, so that none is written that does nothing.
+fn serving(entry: &Entry<'_>, provider: ProviderKind) -> Result<crate::serving::Serving> {
+    use crate::serving::{InferenceGeo, ReasoningMode, Serving, Verbosity};
+    use ProviderKind as P;
+    fn one_of<T: Copy>(
+        entry: &Entry<'_>,
+        key: &str,
+        names: &[(&'static str, T)],
+        whose: std::result::Result<(), &str>,
+    ) -> Result<Option<T>> {
+        let Some(named) = entry.text(key, 16)? else {
+            return Ok(None);
+        };
+        if let Err(whose) = whose {
+            return entry.fail(format!("`{key}` is {whose}"));
+        }
+        match names.iter().find(|(name, _)| *name == named) {
+            Some((_, value)) => Ok(Some(*value)),
+            None => {
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|(name, _)| format!("\"{name}\""))
+                    .collect();
+                entry.fail(format!("`{key}` is one of {}", names.join(", ")))
+            }
+        }
+    }
+    let faster = if provider == P::Openai { 3 } else { 2 };
+    let speeds: Vec<_> = Speed::ALL[..faster]
+        .iter()
+        .map(|speed| (speed.word(), *speed))
+        .collect();
+    Ok(Serving {
+        speed: one_of(
+            entry,
+            "speed",
+            &speeds,
+            if matches!(provider, P::OpenaiCompatible | P::Scripted) {
+                Err("Anthropic's, OpenAI's and Google's: another server has one speed")
+            } else {
+                Ok(())
+            },
+        )?,
+        geo: one_of(
+            entry,
+            "inference_geo",
+            &InferenceGeo::NAMES,
+            match provider {
+                P::Anthropic => Ok(()),
+                P::Openai => Err("Anthropic's: OpenAI keeps work to a region by its `endpoint`"),
+                _ => Err("Anthropic's: where another server runs is its `endpoint`"),
+            },
+        )?,
+        verbosity: one_of(
+            entry,
+            "verbosity",
+            &Verbosity::NAMES,
+            if provider == P::Openai {
+                Ok(())
+            } else {
+                Err("OpenAI's: ask another model for fewer words in words")
+            },
+        )?,
+        mode: one_of(
+            entry,
+            "reasoning_mode",
+            &ReasoningMode::NAMES,
+            if provider == P::Openai {
+                Ok(())
+            } else {
+                Err("OpenAI's: another model works harder at a higher `:reasoning`")
+            },
+        )?,
+    })
+}
+
 fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> {
     let entry = Entry::new("deployment", name, table, DEPLOYMENT_KEYS)?;
     let model = entry.required_text("model", 64)?;
@@ -1239,6 +1397,8 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
                 }
             }
         },
+        serving: serving(&entry, provider)?,
+        request: request(&entry, provider)?,
         thinking_shown: match entry.text("thinking_shown", 16)?.as_deref() {
             None => ThinkingShown::Auto,
             Some(_) if provider == ProviderKind::OpenaiCompatible => {
@@ -1518,6 +1678,65 @@ timeout_seconds = 120
             "[deployments.sonnet-direct]",
             &format!("{extra_model}\n[deployments.sonnet-direct]\n{extra_deployment}"),
         )
+    }
+
+    // What a server of a person's own needs of a request is theirs to give, but for what the
+    // host sets itself; a provider with settings of its own takes none.
+    #[test]
+    fn a_compatible_servers_requests_carry_what_its_person_gives() {
+        let file = |request: &str| {
+            format!(
+                "schema_version = 1\n[models.m]\nfamily = \"m\"\nversion = \"1\"\n\
+                 context_limit = 8192\noutput_limit = 1024\n[deployments.box]\nmodel = \"m\"\n\
+                 provider = \"openai_compatible\"\nprovider_model = \"m\"\n\
+                 endpoint = \"http://127.0.0.1:1/v1/chat/completions\"\n{request}\n"
+            )
+        };
+        let read_it = |request: &str| read(&file(request));
+        let declared = read_it(
+            "[deployments.box.request]\ntemperature = 0.6\ntop_k = 20\n\
+             chat_template_kwargs = { enable_thinking = false }",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(declared.deployments[0].request.clone()),
+            serde_json::json!({ "temperature": 0.6, "top_k": 20,
+                                "chat_template_kwargs": { "enable_thinking": false } })
+        );
+        let refused = read_it("request = { messages = [] }")
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("may not set `messages`"), "{refused}");
+        let theirs = read(&with("", "request = { top_k = 1 }\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(theirs.contains("compatible server's"), "{theirs}");
+    }
+
+    // How a deployment is served is said in its provider's words alone, and what its
+    // provider has none of is refused rather than written to do nothing.
+    #[test]
+    fn how_a_deployment_is_served_is_its_providers_to_offer() {
+        use crate::serving::{InferenceGeo, Serving};
+        let read_with = |line: &str| read(&with("", line));
+        let claude = read_with("speed = \"fast\"\ninference_geo = \"us\"\n").unwrap();
+        assert_eq!(
+            claude.deployments[0].serving,
+            Serving {
+                speed: Some(Speed::Fast),
+                geo: Some(InferenceGeo::Us),
+                ..Serving::default()
+            }
+        );
+        for (line, why) in [
+            ("speed = \"ultrafast\"\n", "\"standard\", \"fast\""),
+            ("verbosity = \"low\"\n", "OpenAI's"),
+            ("reasoning_mode = \"pro\"\n", "OpenAI's"),
+            ("inference_geo = \"eu\"\n", "\"global\", \"us\""),
+        ] {
+            let refused = read_with(line).unwrap_err().to_string();
+            assert!(refused.contains(why), "{refused}");
+        }
     }
 
     // How long a provider is asked to keep a prompt is one of four words, for the

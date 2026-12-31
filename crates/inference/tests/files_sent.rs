@@ -109,6 +109,7 @@ fn adapter(provider: &str, url: &str) -> Box<dyn ProviderAdapter> {
                 binding: None,
                 timeout,
                 reach: Reach::Anywhere,
+                request: serde_json::Map::new(),
             },
             key,
             http,

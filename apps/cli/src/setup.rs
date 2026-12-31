@@ -653,9 +653,92 @@ pub(crate) fn setup(cli: &crate::Cli, args: &SetupArgs) -> Result<(), CliError> 
     }
     let verified = verify(cli, &plan);
     if asker.closed.is_none() && verified.is_ok() {
+        offer_transcriber(&plan, &asker)?;
         programs::offer_after_setup(cli, &asker)?;
     }
     verified
+}
+
+/// Offer the provider's model that writes down what is said in a recording, where the one
+/// just set up hears nothing and nothing does yet: a session cannot tell its person that it
+/// was never asked for until a recording comes.
+fn offer_transcriber(plan: &Plan, asker: &Asker) -> Result<(), CliError> {
+    use oath_core::inference::{Modality, WorkloadClass};
+    let (model, price) = match plan.kind {
+        Kind::Openai => ("gpt-transcribe", "about a quarter of a dollar an hour"),
+        Kind::Google => ("gemini-transcribe-1", "by the token, some cents an hour"),
+        _ => return Ok(()),
+    };
+    let hears = plan
+        .draft
+        .modalities
+        .as_ref()
+        .is_some_and(|takes| takes.contains(&Modality::Audio));
+    let written_down = declared()
+        .iter()
+        .any(|deployment| deployment.workloads.contains(&WorkloadClass::Transcription));
+    if hears || written_down || !plan.has_binding() {
+        return Ok(());
+    }
+    println!();
+    println!(
+        "{} hears nothing. {model} writes down what is said in a recording or a video you give \
+         it, {price}, and only when there is one.",
+        plan.draft.provider_model
+    );
+    // Setup is done by now: nobody there to answer is no failure of it.
+    let now = asker
+        .confirm("Add it too, on the same key?", false, "`oath model add`")
+        .unwrap_or(false);
+    if !now {
+        println!(
+            "`oath model add {} {model}` does it whenever you like.",
+            plan.kind.provider().config_name()
+        );
+        return Ok(());
+    }
+    add(&AddArgs {
+        provider: Some(plan.kind),
+        model: Some(model.to_owned()),
+        credential: Some(plan.deployment.clone()),
+        answers: Answers {
+            yes: true,
+            ..Answers::default()
+        },
+    })
+}
+
+/// Ask what a model added beside others is for, where it answers in words: every agent, the
+/// workers the conversation hands tasks to, or turning sessions into memory.
+fn ask_what_for(files: &mut Files, plan: &Plan, answers: &Answers) -> Result<(), CliError> {
+    let said = answers
+        .set
+        .iter()
+        .any(|set| set.starts_with("deployment.workloads"));
+    let asker = Asker::for_answers(answers);
+    if said || asker.closed.is_some() || plan.draft.only_hears() || declared().is_empty() {
+        return Ok(());
+    }
+    println!("What is {} for?", plan.deployment);
+    println!("  1) Your agents, beside the models you have: routing chooses for each call");
+    println!("  2) The workers your agent hands tasks to, and nothing else");
+    println!("  3) Turning your sessions into memory, and nothing else");
+    let named = match asker.choose("For", "--set deployment.workloads=", 3, Some(0))? {
+        1 => "deployment.workloads=AGENT_SUBTASK",
+        2 => "deployment.workloads=MEMORY_EXTRACTION MEMORY_CONSOLIDATION",
+        _ => return Ok(()),
+    };
+    options::set_by_flags(files, Some(subject(plan)), &[named.to_owned()])
+}
+
+/// The deployment `plan` sets up, for its settings.
+fn subject(plan: &Plan) -> options::Subject<'_> {
+    options::Subject {
+        deployment: &plan.deployment,
+        model: &plan.draft.name,
+        key: plan.key.is_some() || plan.shared.is_some(),
+        provider: plan.kind.provider(),
+    }
 }
 
 /// `oath model add`.
@@ -698,12 +781,10 @@ fn settle(
     everything: bool,
 ) -> Result<(), CliError> {
     files.draft(plan);
-    let subject = options::Subject {
-        deployment: &plan.deployment,
-        model: &plan.draft.name,
-        key: plan.key.is_some() || plan.shared.is_some(),
-        provider: plan.kind.provider(),
-    };
+    if !everything {
+        ask_what_for(files, plan, answers)?;
+    }
+    let subject = subject(plan);
     options::set_by_flags(files, Some(subject), &answers.set)?;
     let asker = Asker::for_answers(answers);
     if asker.closed.is_none() {
@@ -916,6 +997,12 @@ fn decide(
             }
         }
         Kind::Compatible => {
+            if endpoint.is_none() && asker.closed.is_none() {
+                println!(
+                    "oath speaks Chat Completions to a server, or the Responses API where its \
+                     address ends in /v1/responses."
+                );
+            }
             let given = match endpoint.take() {
                 Some(given) => given,
                 None => match flow.adding().then(compatible_endpoint).flatten() {
@@ -1032,11 +1119,18 @@ fn decide(
             )?
         }
     };
-    let found = listed
+    let mut found = listed
         .as_ref()
         .ok()
-        .and_then(|l| l.iter().find(|m| m.id == model));
-    let mut draft = discovery::draft(kind.provider(), &model, found, now);
+        .and_then(|l| l.iter().find(|m| m.id == model))
+        .cloned();
+    let mut model = model;
+    if let (Some(found), Some(endpoint)) = (&mut found, &endpoint) {
+        let key = key.as_ref().or(shared.as_ref().map(|s| &s.material));
+        with_room(&asker, endpoint, key, local_network, answers, found)?;
+        model.clone_from(&found.id);
+    }
+    let mut draft = discovery::draft(kind.provider(), &model, found.as_ref(), now);
     if draft.only_hears() && !flow.adding() {
         return Err(CliError::Usage(format!(
             "{model} writes down what is said in a recording, and answers nothing else: set up \
@@ -1062,8 +1156,28 @@ fn decide(
             &mut draft.output_limit
         };
         if slot.is_none() {
-            *slot =
-                Some(asker.until(&format!("The model's {key_name}, in tokens"), flag, tokens)?);
+            // A server of a person's own writes as long as its window lets it, and says so
+            // nowhere: a quarter of it leaves room to read.
+            let offered = (key_name == "output_limit" && kind == Kind::Compatible)
+                .then(|| {
+                    draft
+                        .context_limit
+                        .map(|window| (window / 4).min(MOST_WRITTEN))
+                })
+                .flatten();
+            let slot = if key_name == "context_limit" {
+                &mut draft.context_limit
+            } else {
+                &mut draft.output_limit
+            };
+            let asked = match offered {
+                Some(offered) => format!("The model's {key_name}, in tokens [{offered}]"),
+                None => format!("The model's {key_name}, in tokens"),
+            };
+            *slot = Some(asker.until(&asked, flag, |answer| match offered {
+                Some(offered) if answer.is_empty() => Ok(offered),
+                _ => tokens(answer),
+            })?);
         }
     }
     // Add's name, after the model, which names it where the kind's own is
@@ -1090,6 +1204,87 @@ fn decide(
         local_network,
         draft,
     })
+}
+
+/// The most of an answer offered for a server that says nothing of it.
+///
+/// **Provisional**: a long file, whole.
+const MOST_WRITTEN: u64 = 32_000;
+
+/// `found` as its server serves it, asked for a window an agent's work fits in where it reads
+/// less of the model than it could and can be told to read more.
+fn with_room(
+    asker: &Asker,
+    endpoint: &str,
+    key: Option<&Secret>,
+    local_network: bool,
+    answers: &Answers,
+    found: &mut Listed,
+) -> Result<(), CliError> {
+    use discovery::CompatibleServer as Server;
+    let Some(server) = found.server else {
+        return Ok(());
+    };
+    if server == Server::Ollama {
+        println!("Loading {} to see how much it reads at once...", found.id);
+        crate::block_on_multi(async {
+            first_run::served_window(endpoint, key, local_network, true, found).await;
+            Ok(())
+        })?;
+    }
+    let (Some(served), Some(whole)) = (found.context_limit, found.whole_window) else {
+        return Ok(());
+    };
+    if served >= discovery::ROOM
+        || answers.context_limit.is_some()
+        || !matches!(server, Server::Ollama | Server::LmStudio)
+        || asker.closed.is_some()
+    {
+        return Ok(());
+    }
+    let most = whole.min(discovery::ROOM);
+    println!(
+        "Its server reads {served} tokens of {} at once, of the {whole} it could. An agent's work \
+         wants {} or more, which takes more of your graphics card's memory.",
+        found.id,
+        discovery::ROOM
+    );
+    println!(
+        "{}",
+        if server == Server::Ollama {
+            "oath can make a model there from this one that reads more; `ollama rm` takes it away."
+        } else {
+            "oath can load it there with more, which holds until it is unloaded: set the same in \
+             LM Studio to keep it."
+        }
+    );
+    let asked = asker.until(
+        &format!("How many it should read, in tokens, or n to leave it as it is [{most}]"),
+        "--context-limit",
+        |answer| match answer.to_ascii_lowercase().as_str() {
+            "" => Ok(Some(most)),
+            "n" | "no" => Ok(None),
+            _ => tokens(answer).and_then(|asked| {
+                if asked <= whole {
+                    Ok(Some(asked))
+                } else {
+                    Err(format!("it reads at most {whole}"))
+                }
+            }),
+        },
+    )?;
+    let Some(asked) = asked else {
+        return Ok(());
+    };
+    println!("Asking for {asked}...");
+    let made = crate::block_on_multi(async {
+        Ok(first_run::make_room(endpoint, key, local_network, asked, found).await)
+    })?;
+    match made {
+        Ok(()) => println!("{} reads {asked} tokens at once.", found.id),
+        Err(why) => println!("  {}: it stays at {served}. {}", why, server.to_read_more()),
+    }
+    Ok(())
 }
 
 /// The longest name a deployment takes: a binding's.
@@ -1325,21 +1520,27 @@ fn read_kept(kept: KeptKey) -> Result<Shared, CliError> {
 }
 
 /// A compatible server's Chat Completions URL from what the person gave: a
-/// base gains `/v1/chat/completions`, a `/v1` its `/chat/completions`.
+/// base gains `/v1/chat/completions`, a `/v1` its `/chat/completions`. One that names its
+/// Responses API is spoken to by that.
 fn chat_completions(given: &str) -> Result<String, String> {
     let given = given.trim().trim_end_matches('/');
     let base = discovery::origin(given)
         .ok_or_else(|| format!("{given:?} is not an http:// or https:// URL"))?;
     let path = &given[base.len()..];
-    Ok(if path.ends_with("/chat/completions") {
-        given.to_owned()
-    } else if path.ends_with("/v1") {
-        format!("{given}/chat/completions")
-    } else if path.is_empty() {
-        format!("{given}/v1/chat/completions")
-    } else {
-        format!("{given}/chat/completions")
-    })
+    Ok(
+        if ["/chat/completions", "/responses"]
+            .iter()
+            .any(|api| path.ends_with(api))
+        {
+            given.to_owned()
+        } else if path.ends_with("/v1") {
+            format!("{given}/chat/completions")
+        } else if path.is_empty() {
+            format!("{given}/v1/chat/completions")
+        } else {
+            format!("{given}/chat/completions")
+        },
+    )
 }
 
 /// Whether `url` is plain HTTP to a host that is not loopback.
@@ -1434,8 +1635,7 @@ fn listing(
                     .map(|m| Listed {
                         id: m.slug,
                         display_name: Some(m.display_name),
-                        context_limit: None,
-                        output_limit: None,
+                        ..Listed::default()
                     })
                     .collect()
             })
@@ -1954,6 +2154,9 @@ const OF_THE_DEPLOYMENT: &[&str] = &[
     "stall_seconds",
     "prompt_cache",
     "thinking_shown",
+    "speed",
+    "inference_geo",
+    "verbosity",
     "slots",
     "region",
     "service_tier",
@@ -1964,6 +2167,8 @@ const OF_WHAT_IT_SERVES: &[&str] = &[
     "tools",
     "structured_output",
     "reasoning",
+    "reasoning_mode",
+    "request",
 ];
 
 /// `plan`'s model and deployment, in `models.toml`.
@@ -1999,6 +2204,13 @@ fn draft_deployment(plan: &Plan, file: &mut File) {
     }
     if let Some(structured) = draft.structured_output {
         model["structured_output"] = toml_edit::value(structured);
+    }
+    if let Some(levels) = &draft.reasoning {
+        let list: toml_edit::Array = levels
+            .iter()
+            .map(|level| level.word().to_uppercase())
+            .collect();
+        model["reasoning"] = toml_edit::value(list);
     }
     if let Some(edge) = draft.image_long_edge {
         model["image_long_edge"] = toml_edit::value(i64::from(edge));
@@ -2416,6 +2628,7 @@ mod tests {
             display_name: None,
             context_limit,
             output_limit,
+            ..Listed::default()
         };
         let listed = Ok(vec![
             served("unlisted-reported", Some(131_072), None),
@@ -2634,6 +2847,10 @@ mod tests {
         assert_eq!(
             chat_completions("https://openrouter.ai/api/v1/chat/completions").unwrap(),
             "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions("http://127.0.0.1:1234/v1/responses").unwrap(),
+            "http://127.0.0.1:1234/v1/responses"
         );
         assert!(chat_completions("file:///x").is_err());
         assert!(plain_http_off_loopback(

@@ -184,6 +184,8 @@ struct Lost {
     responses: Vec<u32>,
     /// Why, in the provider's words.
     why: String,
+    /// What its person should know of the deployment for it.
+    learned: Option<oath_core::inference::ServingNote>,
 }
 
 /// A call's body, rendered, and what its answer is read by.
@@ -245,6 +247,8 @@ pub struct GoogleAdapter {
     refused: fitting::Refused,
     /// What its server was found to take of files.
     files: crate::files::Refusals,
+    /// How it asks to be served.
+    asks: crate::serving::Asks,
     /// Whether its server counts a prompt it is asked to.
     counts: AtomicBool,
 }
@@ -408,8 +412,17 @@ impl GoogleAdapter {
             takes: Mutex::new(Takes::ALL),
             refused: fitting::Refused::default(),
             files: crate::files::Refusals::default(),
+            asks: crate::serving::Asks::default(),
             counts: AtomicBool::new(true),
         }
+    }
+
+    /// The same adapter, asking to be served as `serving` says: a deployment's `speed` and
+    /// the settings beside it.
+    #[must_use]
+    pub fn served_as(mut self, serving: crate::serving::Serving) -> Self {
+        self.asks = crate::serving::Asks::of(serving);
+        self
     }
 
     /// The same adapter, its streams held to `bounds`: a deployment's
@@ -675,6 +688,22 @@ impl GoogleAdapter {
     /// What `request` came to, its files left out where the server takes none, or not one
     /// of these.
     async fn answered(&self, request: &InferenceRequest) -> Result<InferenceStream, ProviderError> {
+        loop {
+            match self.answered_as_served(request).await {
+                Err(error) if self.asks.again(request, &error) => {}
+                answered => {
+                    self.asks.over(request);
+                    return answered;
+                }
+            }
+        }
+    }
+
+    /// As [`Self::answered`], served as it asks to be now.
+    async fn answered_as_served(
+        &self,
+        request: &InferenceRequest,
+    ) -> Result<InferenceStream, ProviderError> {
         let carried = self.files.carried(request);
         match self.answered_with_files(&carried).await {
             Err(error) => match self.files.less(&carried, &error) {
@@ -703,6 +732,9 @@ impl GoogleAdapter {
         loop {
             let mut sending = self.rendered(request, Images::Sent(&prepared), takes, steps)?;
             sending.lost = lost.clone();
+            self.asks
+                .put(request, &mut sending.body, crate::serving::Wire::Google);
+            sending.lost.learned = self.asks.learned(request);
             let sending = Arc::new(sending);
             let error = match self
                 .open(request, &sending, sending.body.clone(), Vec::new(), 0)
@@ -723,6 +755,7 @@ impl GoogleAdapter {
                     thoughts: sending.carried,
                     responses: sending.responses.clone(),
                     why: error.message.clone(),
+                    learned: None,
                 };
                 continue;
             }
@@ -1044,7 +1077,7 @@ impl Answer {
                 let_go: lost.responses.clone(),
             }),
             reasoning_unkept,
-            learned: None,
+            learned: lost.learned,
             unfinished,
             allowances: Vec::new(),
             reached: None,
@@ -1690,6 +1723,10 @@ impl ProviderAdapter for GoogleAdapter {
 
     fn attached_bytes(&self) -> u64 {
         FILE_BYTES
+    }
+
+    fn costs_at_most(&self, speed: Option<oath_core::inference::Speed>) -> u32 {
+        self.asks.costs_at_most(speed, crate::serving::Wire::Google)
     }
 
     fn files_taken(&self) -> crate::files::FilesTaken {

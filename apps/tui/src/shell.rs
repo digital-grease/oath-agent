@@ -974,6 +974,32 @@ impl Shell {
                                 });
                                 continue;
                             }
+                            Some(":speed") => {
+                                let client = Arc::clone(&self.client);
+                                let said = said_tx.clone();
+                                let request = match (rest.is_empty(), speed_named(rest)) {
+                                    (true, _) => None,
+                                    (false, Ok(speed)) => Some(Request::SessionSetSpeed(
+                                        oath_protocol::command::SessionSetSpeedParams {
+                                            session_id,
+                                            speed,
+                                        },
+                                    )),
+                                    (false, Err(why)) => {
+                                        renderer.line(&why);
+                                        continue;
+                                    }
+                                };
+                                quiet_caught_up += u32::from(request.is_none());
+                                tokio::spawn(async move {
+                                    let lines = match request {
+                                        Some(request) => session_act(&client, request).await,
+                                        None => speed_now(&client, session_id).await,
+                                    };
+                                    let _ = said.send(lines).await;
+                                });
+                                continue;
+                            }
                             Some(name @ (":pause" | ":pin" | ":unpin")) => {
                                 let request = match name {
                                     ":pause" => Request::SessionPause(
@@ -2474,6 +2500,38 @@ async fn reasoning_now(client: &Client, session_id: SessionId) -> Vec<String> {
     }
 }
 
+/// The speed `word` names, none for each deployment's own.
+fn speed_named(word: &str) -> Result<Option<oath_protocol::dto::CallSpeed>, String> {
+    if word.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    oath_core::inference::Speed::named(word)
+        .map(|speed| Some(speed.into()))
+        .ok_or_else(|| {
+            format!(
+                "({} is no speed: standard, fast, ultrafast, or default for each deployment's \
+                 own; nothing was sent)",
+                oath_core::text::reveal(word)
+            )
+        })
+}
+
+/// `:speed`'s lines with no speed named, read as [`reasoning_now`] reads the
+/// level.
+async fn speed_now(client: &Client, session_id: SessionId) -> Vec<String> {
+    match client
+        .call(Request::SessionAttach(SessionAttachParams {
+            session_id,
+            cursor: None,
+        }))
+        .await
+    {
+        Ok(Response::SessionAttach(result)) => crate::render::speed_lines(result.snapshot.speed),
+        Ok(_) => vec!["(the host answered something else)".to_owned()],
+        Err(error) => vec![format!("(not read: {})", said_by_host(&error))],
+    }
+}
+
 /// The model the session's route holds and the reasoning level its turns
 /// prefer, as a snapshot says them.
 #[derive(Debug)]
@@ -2538,6 +2596,7 @@ async fn session_act(client: &Client, request: Request) -> Vec<String> {
             vec!["(unpinned: routing chooses again)".to_owned()]
         }
         Ok(Response::SessionSetReasoning(result)) => crate::render::reasoning_set_lines(&result),
+        Ok(Response::SessionSetSpeed(result)) => crate::render::speed_set_lines(&result),
         Ok(_) => vec!["(the host answered something else)".to_owned()],
         Err(error) => vec![format!("({what} refused: {})", said_by_host(&error))],
     }

@@ -252,6 +252,7 @@ fn another_session(h: &Harness, b: &common::Bootstrap) -> SessionId {
         reasoning: None,
         archived_from: None,
         version: 1,
+        speed: None,
     };
     h.writer
         .commit(

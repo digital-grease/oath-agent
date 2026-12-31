@@ -122,6 +122,11 @@ pub struct Session {
     /// it existed.
     #[serde(default)]
     pub reasoning: Option<SessionReasoning>,
+    /// The speed a person set for the session's calls, if any; without one,
+    /// each deployment's own. Absent from every record written before it
+    /// existed.
+    #[serde(default)]
+    pub speed: Option<SessionSpeed>,
     /// The status an archived session was archived from, which an unarchive
     /// restores, since `ARCHIVED` overwrites it. Present exactly while the
     /// session is `ARCHIVED`, and absent from every record written before it
@@ -384,6 +389,20 @@ pub struct RoutePin {
 pub struct SessionReasoning {
     /// The level.
     pub level: crate::inference::ReasoningIntensity,
+    /// Who set it.
+    pub principal_id: PrincipalId,
+    /// When.
+    pub set_at: Timestamp,
+}
+
+/// How fast a person set a session's calls to be served: a preference, never a
+/// requirement. A deployment whose provider sells no such speed serves them at the
+/// one it has, and which deployment is chosen never changes for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionSpeed {
+    /// The speed.
+    pub speed: crate::inference::Speed,
     /// Who set it.
     pub principal_id: PrincipalId,
     /// When.
@@ -1079,6 +1098,7 @@ mod tests {
             reasoning: None,
             archived_from: None,
             version: 1,
+            speed: None,
         };
         let mut value = serde_json::to_value(&session).unwrap();
         value.as_object_mut().unwrap().remove("archived_from");

@@ -102,6 +102,7 @@ fn compatible_at(url: &str, edge: Option<u32>) -> CompatibleAdapter {
             binding: None,
             timeout: Duration::from_secs(10),
             reach: Reach::Anywhere,
+            request: serde_json::Map::new(),
         },
         Arc::new(Fixed),
         Arc::new(HyperTransport::new().unwrap()),

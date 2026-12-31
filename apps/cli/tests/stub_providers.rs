@@ -52,7 +52,8 @@ pub(crate) struct Stub {
 impl Stub {
     /// A stub speaking `wire`, listing `models` (the `data` of its listing),
     /// and, with `key`, refusing a request that does not carry it; `props`
-    /// answers llama.cpp's `/props` where given.
+    /// answers llama.cpp's `/props` where given, or, an object keyed by paths, each of
+    /// those.
     pub(crate) fn start(
         wire: Wire,
         models: Value,
@@ -176,6 +177,8 @@ fn serve(
             "application/json",
             json!({ "data": models, "models": models, "object": "list" }).to_string(),
         )
+    } else if let Some(page) = props.and_then(|pages| pages.get(path)) {
+        (200, "application/json", page.to_string())
     } else if line.starts_with("GET") && path == "/props" && props.is_some() {
         (
             200,

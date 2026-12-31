@@ -104,6 +104,9 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             // A turn's running time, and the bounds of a turn no person is
             // known to watch.
             ("max_running_minutes", true),
+            // What a turn may cost, and write.
+            ("max_output_tokens", true),
+            ("max_cost", true),
             // How long it waits for a provider, never what it may do then.
             ("max_waiting_minutes", false),
             ("unattended", true),
@@ -119,6 +122,8 @@ const CLASSIFIED: &[(&str, &[(&str, bool)])] = &[
             ("max_tool_calls", true),
             ("max_iterations_without_progress", true),
             ("max_running_minutes", true),
+            ("max_output_tokens", true),
+            ("max_cost", true),
         ],
     ),
     ("config.toml [verify]", &[("required", true)]),

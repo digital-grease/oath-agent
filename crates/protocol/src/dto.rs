@@ -1404,6 +1404,10 @@ pub struct SessionSnapshot {
     /// level, and from a snapshot of a build before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningSummary>,
+    /// How fast the session's calls are served, where a person set it; absent
+    /// where each deployment's own speed serves them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<CallSpeed>,
     /// The session's operations whose outcome is `UNKNOWN` and that no person
     /// has resolved, oldest first: what a client settles with
     /// `operation.resolve`.
@@ -3306,6 +3310,7 @@ mod tests {
             version: 7,
             route_pin: None,
             reasoning: None,
+            speed: None,
         }
     }
 
@@ -3430,6 +3435,7 @@ mod tests {
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
+            speed: None,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
         assert!(json.get("cursor").is_some());
@@ -3469,6 +3475,7 @@ mod tests {
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
+            speed: None,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
         assert!(json.get("continued_in").is_none(), "absent when none");
@@ -3862,6 +3869,7 @@ mod tests {
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
+            speed: None,
         };
         let mut json = serde_json::to_value(&snapshot).unwrap();
         let object = json.as_object_mut().unwrap();
@@ -3903,6 +3911,7 @@ mod tests {
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: EventCursor::BEGINNING,
+            speed: None,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
         assert!(json.get("unaccepted_instructions").is_none());
@@ -4943,6 +4952,14 @@ pub enum ServingNoteKind {
     CallsAsText,
     /// The call's prompt passed the length its higher price begins at.
     LongPrompt,
+    /// A call asked for at a faster speed was served at the ordinary one, and those after it
+    /// are: for a while where the frame says `for_now`, the faster being at its limit, and
+    /// else until the host restarts, its server having refused it.
+    OrdinarySpeed,
+    /// Its server refused the setting named, so its calls go without it.
+    SettingRefused,
+    /// An answer said its call ran elsewhere than its person asked.
+    RanElsewhere,
 }
 
 /// What cut a model's answer off before its end, as
@@ -5129,6 +5146,48 @@ impl From<oath_core::inference::StructuredOutputMechanism> for StructuredOutputM
         match mechanism {
             M::ProviderConstrained => Self::ProviderConstrained,
             M::FallbackParsed => Self::FallbackParsed,
+        }
+    }
+}
+
+/// How fast a session's calls are served. A deliberate copy, for the reason
+/// given on [`SessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CallSpeed {
+    /// The ordinary speed.
+    Standard,
+    /// The provider's faster one, at about twice the price.
+    Fast,
+    /// OpenAI's fastest, at three to six times the price.
+    Ultrafast,
+}
+
+impl CallSpeed {
+    /// Its name as a person types it: `fast`.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        oath_core::inference::Speed::from(self).word()
+    }
+}
+
+impl From<CallSpeed> for oath_core::inference::Speed {
+    fn from(speed: CallSpeed) -> Self {
+        match speed {
+            CallSpeed::Standard => Self::Standard,
+            CallSpeed::Fast => Self::Fast,
+            CallSpeed::Ultrafast => Self::Ultrafast,
+        }
+    }
+}
+
+impl From<oath_core::inference::Speed> for CallSpeed {
+    fn from(speed: oath_core::inference::Speed) -> Self {
+        use oath_core::inference::Speed as S;
+        match speed {
+            S::Standard => Self::Standard,
+            S::Fast => Self::Fast,
+            S::Ultrafast => Self::Ultrafast,
         }
     }
 }

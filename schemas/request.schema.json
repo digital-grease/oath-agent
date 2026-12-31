@@ -752,6 +752,23 @@
       ]
     },
     {
+      "description": "See [`SessionSetSpeedParams`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.set_speed"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionSetSpeedParams"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ]
+    },
+    {
       "description": "See [`MemoryRememberParams`].",
       "type": "object",
       "properties": {
@@ -2544,6 +2561,51 @@
           "description": "The most the model offers.",
           "type": "string",
           "const": "MAX"
+        }
+      ]
+    },
+    "SessionSetSpeedParams": {
+      "description": "Parameters for [`Method::SessionSetSpeed`].\n\nWho sets it is the connection's identified principal, and only for a session\nof theirs.",
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "description": "Which session.",
+          "$ref": "#/$defs/SessionId"
+        },
+        "speed": {
+          "description": "The speed its calls are served at from the next; none to return them to\neach deployment's own.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallSpeed"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "CallSpeed": {
+      "description": "How fast a session's calls are served. A deliberate copy, for the reason\ngiven on [`SessionState`].",
+      "oneOf": [
+        {
+          "description": "The ordinary speed.",
+          "type": "string",
+          "const": "STANDARD"
+        },
+        {
+          "description": "The provider's faster one, at about twice the price.",
+          "type": "string",
+          "const": "FAST"
+        },
+        {
+          "description": "OpenAI's fastest, at three to six times the price.",
+          "type": "string",
+          "const": "ULTRAFAST"
         }
       ]
     },

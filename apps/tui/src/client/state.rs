@@ -1943,6 +1943,13 @@ impl ClientState {
             ));
             return effects;
         }
+        if said == ":speed" {
+            self.picker = Some(super::picker::Picker::new(
+                speed_choices(),
+                super::picker::Preview::None,
+            ));
+            return effects;
+        }
         if said == ":open" {
             if self.changes.is_empty() {
                 self.say("no file changed in the latest turn; `:open <path>` opens one".to_owned());
@@ -2750,4 +2757,23 @@ pub fn find(messages: &[Message], query: &str) -> Vec<Match> {
         }
     }
     found
+}
+
+/// What `:speed` alone offers.
+fn speed_choices() -> crate::render::Choices {
+    let speed = |label: &str, detail: &str| crate::render::Choice {
+        label: label.to_owned(),
+        detail: detail.to_owned(),
+        line: format!(":speed {label}"),
+        current: false,
+    };
+    crate::render::Choices {
+        title: "speed".to_owned(),
+        items: vec![
+            speed("standard", "the ordinary speed and price"),
+            speed("fast", "sooner, at about twice the price"),
+            speed("ultrafast", "OpenAI's fastest, at three to six times it"),
+            speed("default", "each deployment's own"),
+        ],
+    }
 }

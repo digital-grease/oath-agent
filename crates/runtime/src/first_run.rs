@@ -538,17 +538,55 @@ pub async fn list_models(
     credential: Option<&Secret>,
     local_network: bool,
 ) -> Result<Listing, DiscoveryError> {
-    let transport =
-        oath_inference::http::HyperTransport::new().map_err(|e| DiscoveryError::Transport {
-            url: endpoint.to_owned(),
-            detail: e.to_string(),
-        })?;
-    let reach = if local_network {
+    let transport = transport().map_err(|detail| DiscoveryError::Transport {
+        url: endpoint.to_owned(),
+        detail,
+    })?;
+    let reach = reach(local_network);
+    discovery::list(&transport, provider, endpoint, credential, reach).await
+}
+
+fn transport() -> Result<oath_inference::http::HyperTransport, String> {
+    oath_inference::http::HyperTransport::new().map_err(|e| e.to_string())
+}
+
+const fn reach(local_network: bool) -> oath_inference::http::Reach {
+    if local_network {
         oath_inference::http::Reach::ThisNetwork { plain_http: true }
     } else {
         oath_inference::http::Reach::Anywhere
-    };
-    discovery::list(&transport, provider, endpoint, credential, reach).await
+    }
+}
+
+/// Learn how much of `listed` the server at `endpoint` reads at once, loading the model there
+/// with `load`: [`discovery::served_window`].
+pub async fn served_window(
+    endpoint: &str,
+    credential: Option<&Secret>,
+    local_network: bool,
+    load: bool,
+    listed: &mut Listed,
+) {
+    if let Ok(transport) = transport() {
+        let reach = reach(local_network);
+        discovery::served_window(&transport, endpoint, credential, reach, load, listed).await;
+    }
+}
+
+/// Have the server at `endpoint` read `tokens` of `listed` at once: [`discovery::make_room`].
+///
+/// # Errors
+///
+/// Why it does not.
+pub async fn make_room(
+    endpoint: &str,
+    credential: Option<&Secret>,
+    local_network: bool,
+    tokens: u64,
+    listed: &mut Listed,
+) -> Result<(), String> {
+    let reach = reach(local_network);
+    discovery::make_room(&transport()?, endpoint, credential, reach, tokens, listed).await
 }
 
 /// Whether `text`, as the person's `models.toml` at `path`, is read by the

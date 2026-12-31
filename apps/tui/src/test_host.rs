@@ -57,6 +57,7 @@ pub(crate) fn snapshot() -> SessionSnapshot {
         held_back_tools: Vec::new(),
         continued_in: None,
         cursor: oath_protocol::cursor::EventCursor::BEGINNING,
+        speed: None,
     }
 }
 

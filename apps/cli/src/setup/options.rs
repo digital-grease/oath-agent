@@ -52,11 +52,13 @@ fn located(setting: &Offered, subject: Option<Subject<'_>>) -> Option<(Which, Ve
     Some(match place {
         Place::Deployment => {
             let subject = subject.filter(|s| match key {
-                "local_network" => s.provider == ProviderKind::OpenaiCompatible,
+                "local_network" | "request" => s.provider == ProviderKind::OpenaiCompatible,
                 "prompt_cache" => {
                     matches!(s.provider, ProviderKind::Anthropic | ProviderKind::Openai)
                 }
-                "thinking_shown" => s.provider != ProviderKind::OpenaiCompatible,
+                "thinking_shown" | "speed" => s.provider != ProviderKind::OpenaiCompatible,
+                "inference_geo" => s.provider == ProviderKind::Anthropic,
+                "verbosity" | "reasoning_mode" => s.provider == ProviderKind::Openai,
                 _ => true,
             })?;
             (Which::Models, entry("deployments", subject.deployment))
@@ -131,14 +133,25 @@ fn set(
             Place::Credential if subject.is_some() => {
                 "is an API key's, and this deployment has none".to_owned()
             }
-            _ if setting.key == "deployment.local_network" && subject.is_some() => {
+            _ if matches!(
+                setting.key,
+                "deployment.local_network" | "deployment.request"
+            ) && subject.is_some() =>
+            {
                 "is a compatible server's alone".to_owned()
             }
-            _ if subject.is_some() => {
-                "is Anthropic's and OpenAI's alone: Google and a compatible server keep what they \
-                 keep"
-                    .to_owned()
+            _ if subject.is_some() => match setting.key {
+                "deployment.inference_geo" => "is Anthropic's alone",
+                "deployment.verbosity" | "deployment.reasoning_mode" => "is OpenAI's alone",
+                "deployment.speed" | "deployment.thinking_shown" => {
+                    "is Anthropic's, OpenAI's and Google's: a compatible server has none"
+                }
+                _ => {
+                    "is Anthropic's and OpenAI's alone: Google and a compatible server keep what \
+                     they keep"
+                }
             }
+            .to_owned(),
             _ => "is a deployment's: set it as you set one up".to_owned(),
         });
     };
@@ -489,6 +502,15 @@ pub(super) fn read(setting: &Offered, answer: &str) -> Result<Item, String> {
         },
         Takes::Whole { from, to } => whole(answer, from, to)?.into(),
         Takes::Size | Takes::Text => answer.into(),
+        Takes::Dollars => {
+            let plain = answer.trim_start_matches('$').replace(',', "");
+            plain
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .ok_or_else(needed)?
+                .into()
+        }
         Takes::Theme => {
             let catalog = crate::theme::catalog();
             if !catalog.entries().iter().any(|entry| entry.name == answer) {
@@ -523,6 +545,7 @@ pub(super) fn read(setting: &Offered, answer: &str) -> Result<Item, String> {
         Takes::Pairs | Takes::Numbers(_) | Takes::Embedding | Takes::Checks if written => {
             as_written()?
         }
+        Takes::Table => as_written()?,
         Takes::Pairs | Takes::Numbers(_) => {
             let mut table = InlineTable::new();
             for word in words()? {
@@ -629,6 +652,7 @@ pub(super) fn shown(takes: Takes, value: &toml::Value) -> String {
             .map(|item| item.as_str().map_or_else(|| item.to_string(), quoted))
             .collect::<Vec<_>>()
             .join(" "),
+        V::Table(_) if matches!(takes, Takes::Table) => value.to_string(),
         V::Table(entries) if entries.get("local") == Some(&V::Boolean(true)) => "local".to_owned(),
         V::Table(entries) => entries
             .iter()
@@ -720,24 +744,31 @@ mod tests {
         for setting in GROUPS.iter().flat_map(|group| group.settings) {
             // A `PATH` entry is one inside a toolchain folder; and what a
             // provider is asked to keep, a provider's own deployment's.
-            let own = matches!(
-                setting.key,
-                "deployment.prompt_cache" | "deployment.thinking_shown"
-            );
-            let theirs = MODELS.replace("openai_compatible", "anthropic").replace(
-                "endpoint = \"http://127.0.0.1:1/v1/chat/completions\"\n",
-                "",
-            );
+            let whose = match setting.key {
+                "deployment.prompt_cache"
+                | "deployment.thinking_shown"
+                | "deployment.speed"
+                | "deployment.inference_geo" => Some("anthropic"),
+                "deployment.verbosity" | "deployment.reasoning_mode" => Some("openai"),
+                _ => None,
+            };
+            let own = whose.is_some();
+            let theirs = MODELS
+                .replace("openai_compatible", whose.unwrap_or("anthropic"))
+                .replace(
+                    "endpoint = \"http://127.0.0.1:1/v1/chat/completions\"\n",
+                    "",
+                );
             let mut files = serving(
                 if own { &theirs } else { MODELS },
                 (setting.key == "sandbox.path")
                     .then_some("schema_version = 1\n[sandbox]\ntoolchains = [\"~/.cargo\"]\n"),
             );
             let subject = SUBJECT.map(|s| Subject {
-                provider: if own {
-                    ProviderKind::Anthropic
-                } else {
-                    ProviderKind::OpenaiCompatible
+                provider: match whose {
+                    Some("openai") => ProviderKind::Openai,
+                    Some(_) => ProviderKind::Anthropic,
+                    None => ProviderKind::OpenaiCompatible,
                 },
                 ..s
             });
@@ -833,6 +864,12 @@ mod tests {
                 SUBJECT,
                 "deployment.prompt_cache=long",
                 "Anthropic's and OpenAI's",
+            ),
+            (SUBJECT, "deployment.verbosity=low", "OpenAI's alone"),
+            (
+                SUBJECT,
+                "deployment.speed=fast",
+                "a compatible server has none",
             ),
         ] {
             let error = set_by_flags(&mut files(None), subject, &[given.to_owned()])

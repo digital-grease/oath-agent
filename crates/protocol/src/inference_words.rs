@@ -191,6 +191,24 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                         .get("over_input_tokens")
                         .and_then(Value::as_u64)?
                 ),
+                ServingNoteKind::OrdinarySpeed if frame.data["for_now"] == true => format!(
+                    "{deployment}'s faster speed is at its limit, so this call was made at the \
+                     ordinary one, and those after it are for a few minutes"
+                ),
+                ServingNoteKind::OrdinarySpeed => format!(
+                    "{deployment}'s server refused a faster speed, so its calls go at the \
+                     ordinary one until oath restarts"
+                ),
+                ServingNoteKind::SettingRefused => format!(
+                    "{deployment}'s server refused `{}`, so its calls go without it until oath \
+                     restarts; take it out of models.toml, or `oath model probe {deployment}` \
+                     says more",
+                    field("setting").unwrap_or_else(|| "a setting".to_owned())
+                ),
+                ServingNoteKind::RanElsewhere => format!(
+                    "{deployment}'s provider said this call ran elsewhere than its \
+                     `inference_geo` says"
+                ),
             })
         }
         _ => None,

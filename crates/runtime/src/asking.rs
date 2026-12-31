@@ -417,10 +417,13 @@ impl HostModel {
             let health = self.router.health();
             let scale = health.estimate_scale(route.selected_deployment_id);
             let expected_input = oath_inference::health::scaled(estimated_input, scale);
-            let pricing_now =
-                entry.deployment.pricing.as_ref().map(|pricing| {
-                    pricing.charged_at(health.charges(route.selected_deployment_id))
-                });
+            let pricing_now = entry.deployment.pricing.as_ref().map(|pricing| {
+                pricing.charged_at(
+                    health
+                        .charges(route.selected_deployment_id)
+                        .max(adapter.costs_at_most(None)),
+                )
+            });
             let admitted = oath_core::inference::AdmittedSpend::at(
                 expected_input,
                 request

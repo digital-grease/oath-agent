@@ -133,6 +133,11 @@
           "const": "session.set_reasoning"
         },
         {
+          "description": "Set how fast a session's calls are served, or return them to each\ndeployment's own speed.",
+          "type": "string",
+          "const": "session.set_speed"
+        },
+        {
           "description": "Answer a pending approval.",
           "type": "string",
           "const": "approval.resolve"

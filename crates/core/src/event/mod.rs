@@ -56,7 +56,7 @@ pub use payload::{
     InferenceCapabilityWithdrawn, InferenceDeploymentRecorded, InferenceDeploymentUnavailable,
     InferenceModelRecorded, InstallCause, IntegrationCardRecorded, IntegrationCatalogUpdated,
     RouteLeaseEnded, RouteLeaseStarted, SessionReasoningSet, SessionRoutePinned,
-    SessionRouteUnpinned, SkillActivated, SkillReferenceLoaded,
+    SessionRouteUnpinned, SessionSpeedSet, SkillActivated, SkillReferenceLoaded,
 };
 pub use payload::{
     EgressDenied, EgressUsed, ProtectedPathAttempt, ProtectedPathFound, SecretRevealRequested,

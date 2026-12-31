@@ -772,6 +772,8 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
             first_event: None,
             stall: None,
             prompt_cache: configuration::PromptCache::default(),
+            serving: oath_inference::serving::Serving::default(),
+            request: serde_json::Map::new(),
             thinking_shown: configuration::ThinkingShown::default(),
             digest: String::new(),
         },
@@ -1467,6 +1469,7 @@ fn adapter(
                     adapter
                         .with_stream_bounds(stream_bounds(&planned.deployment))
                         .with_prompt_cache(planned.deployment.prompt_cache)
+                        .served_as(planned.deployment.serving)
                         .with_thinking_shown(planned.deployment.thinking_shown),
                 ))
             }
@@ -1527,6 +1530,7 @@ fn adapter(
                         )
                         .with_stream_bounds(stream_bounds(&planned.deployment))
                         .with_prompt_cache(planned.deployment.prompt_cache)
+                        .served_as(planned.deployment.serving)
                         .with_thinking_shown(planned.deployment.thinking_shown),
                     ));
                 }
@@ -1553,6 +1557,7 @@ fn adapter(
                     )
                     .with_stream_bounds(stream_bounds(&planned.deployment))
                     .with_prompt_cache(planned.deployment.prompt_cache)
+                    .served_as(planned.deployment.serving)
                     .with_thinking_shown(planned.deployment.thinking_shown),
                 ))
             }
@@ -1580,40 +1585,50 @@ fn adapter(
                         https()?,
                     )
                     .with_stream_bounds(stream_bounds(&planned.deployment))
-                    .with_thinking_shown(planned.deployment.thinking_shown),
+                    .with_thinking_shown(planned.deployment.thinking_shown)
+                    .served_as(planned.deployment.serving),
                 ))
             }
-            ProviderKind::OpenaiCompatible => Ok(Arc::new(
-                CompatibleAdapter::new(
-                    CompatibleDeployment {
-                        model: deployment.provider_model.clone(),
-                        endpoint: deployment.endpoint.clone(),
-                        constraints,
-                        // A server that asks for none names none.
-                        binding: binding.map(|binding| CredentialBinding {
-                            id: binding.id,
-                            name: binding.name,
-                            kind: CredentialKind::ApiKey,
-                            provider: ProviderKind::OpenaiCompatible.config_name().to_owned(),
-                            sources: binding.storage_ref,
-                        }),
-                        timeout: planned
-                            .deployment
-                            .timeout
-                            .unwrap_or(oath_inference::compatible::DEFAULT_TIMEOUT),
-                        // Confined to this host's network where its operator
-                        // said so, and then only may it use plain HTTP.
-                        reach: if planned.deployment.local_network {
-                            oath_inference::http::Reach::ThisNetwork { plain_http: true }
-                        } else {
-                            oath_inference::http::Reach::Anywhere
-                        },
+            ProviderKind::OpenaiCompatible => {
+                let server = CompatibleDeployment {
+                    model: deployment.provider_model.clone(),
+                    endpoint: deployment.endpoint.clone(),
+                    constraints,
+                    // A server that asks for none names none.
+                    binding: binding.map(|binding| CredentialBinding {
+                        id: binding.id,
+                        name: binding.name,
+                        kind: CredentialKind::ApiKey,
+                        provider: ProviderKind::OpenaiCompatible.config_name().to_owned(),
+                        sources: binding.storage_ref,
+                    }),
+                    timeout: planned
+                        .deployment
+                        .timeout
+                        .unwrap_or(oath_inference::compatible::DEFAULT_TIMEOUT),
+                    // Confined to this host's network where its operator
+                    // said so, and then only may it use plain HTTP.
+                    reach: if planned.deployment.local_network {
+                        oath_inference::http::Reach::ThisNetwork { plain_http: true }
+                    } else {
+                        oath_inference::http::Reach::Anywhere
                     },
-                    Arc::clone(resolver),
-                    https()?,
-                )
-                .with_stream_bounds(stream_bounds(&planned.deployment)),
-            )),
+                    request: planned.deployment.request.clone(),
+                };
+                // The API a server is spoken to by is the one its endpoint names.
+                let bounds = stream_bounds(&planned.deployment);
+                if server.endpoint.ends_with("/responses") {
+                    return Ok(Arc::new(
+                        OpenaiAdapter::on_a_server(server, Arc::clone(resolver), https()?)
+                            .with_stream_bounds(bounds)
+                            .with_thinking_shown(planned.deployment.thinking_shown),
+                    ));
+                }
+                Ok(Arc::new(
+                    CompatibleAdapter::new(server, Arc::clone(resolver), https()?)
+                        .with_stream_bounds(bounds),
+                ))
+            }
             other => Err(RuntimeError::Configuration(format!(
                 "deployment `{}` is of {}, which this build has no adapter for yet",
                 deployment.name,

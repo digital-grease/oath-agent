@@ -2282,6 +2282,76 @@ pub fn charged(usage: &Usage, billing: Option<Billing>, admitted: Option<&Admitt
     }
 }
 
+/// How fast a call is served, where its provider sells more than one speed: the same model
+/// and the same answer, sooner and at more. Closed, ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Speed {
+    /// The ordinary one.
+    Standard,
+    /// Its provider's faster one: twice the price at Anthropic and OpenAI.
+    Fast,
+    /// OpenAI's fastest: three to six times the price. Elsewhere the fast one is asked for.
+    Ultrafast,
+}
+
+impl Speed {
+    /// Every speed, slowest first.
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Fast, Self::Ultrafast];
+
+    /// The speed a person's word names.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|speed| speed.word().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// It in a word.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+
+    /// The most a call at it costs of its deployment's price, in hundredths: what it is
+    /// admitted at, before its answer says what served it.
+    #[must_use]
+    pub const fn at_most_percent(self) -> u32 {
+        match self {
+            Self::Standard => 100,
+            Self::Fast => 200,
+            Self::Ultrafast => 600,
+        }
+    }
+}
+
+/// A setting of how a deployment is served that its server may refuse. Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ServedSetting {
+    /// `verbosity`.
+    Verbosity,
+    /// `reasoning_mode`.
+    ReasoningMode,
+}
+
+impl ServedSetting {
+    /// Its key in `models.toml`.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Verbosity => "verbosity",
+            Self::ReasoningMode => "reasoning_mode",
+        }
+    }
+}
+
 /// Something about how a deployment serves that its person should know and no
 /// failure says. Closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2300,6 +2370,21 @@ pub enum ServingNote {
         /// Where the higher price begins.
         over_input_tokens: u64,
     },
+    /// A call asked for at a faster speed was served at the ordinary one, and those after
+    /// it are: `for_now`, the faster one being at its limit; or else until the host
+    /// restarts, its server having refused it.
+    OrdinarySpeed {
+        /// Whether it is asked for again in a while.
+        for_now: bool,
+    },
+    /// Its server refused a setting its person gave it, so calls go without until the host
+    /// restarts.
+    SettingRefused {
+        /// Which.
+        setting: ServedSetting,
+    },
+    /// An answer said its call ran elsewhere than its deployment's `inference_geo` says.
+    RanElsewhere,
 }
 
 /// The attempt index of an invocation that retries nothing.

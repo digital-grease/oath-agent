@@ -2565,6 +2565,7 @@ impl Daemon {
             | Request::SessionPinRoute(_)
             | Request::SessionUnpinRoute(_)
             | Request::SessionSetReasoning(_)
+            | Request::SessionSetSpeed(_)
             | Request::OperationResolve(_)
             | Request::InstructionsAccept(_)) => {
                 let answered = match &authority {
@@ -3979,6 +3980,21 @@ pub fn answer_authority_request(
                         own.as_ref(),
                         authority.default_reasoning(),
                     ),
+                    changed,
+                },
+            ))
+        }
+
+        // How fast a session's calls are served, the person's to set.
+        Request::SessionSetSpeed(oath_protocol::command::SessionSetSpeedParams {
+            session_id,
+            speed,
+        }) => {
+            let by = identified(principal)?;
+            let (own, changed) = authority.set_speed(by, session_id, speed.map(Into::into))?;
+            Ok(Response::SessionSetSpeed(
+                oath_protocol::command::SessionSetSpeedResult {
+                    speed: own.map(|own| own.speed.into()),
                     changed,
                 },
             ))

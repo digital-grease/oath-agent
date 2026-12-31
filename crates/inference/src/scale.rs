@@ -2911,6 +2911,7 @@ mod tests {
                         binding: None,
                         timeout,
                         reach: crate::http::Reach::Anywhere,
+                        request: serde_json::Map::new(),
                     },
                     Arc::new(Fixed),
                     transport(),

@@ -98,6 +98,10 @@ bell = false
 max_iterations_without_progress = 8
 # The most minutes one turn works, not counting the time it waits on you.
 # max_running_minutes = 120
+# The most dollars one turn and its workers may cost, by the `pricing` in
+# models.toml, and the most tokens their models may write.
+# max_cost = 5
+# max_output_tokens = 200000
 # The most minutes a turn waits for a provider's limit to pass, where no other
 # deployment may answer; 0 never waits. Unset, as long as the provider says,
 # and a quarter of an hour where it does not.
@@ -117,6 +121,8 @@ max_model_calls = 16
 max_tool_calls = 64
 max_iterations_without_progress = 8
 max_running_minutes = 60
+# max_cost = 1.5
+# max_output_tokens = 100000
 
 [undo]
 # A restore point before each turn's work, so `oath session undo` can put a

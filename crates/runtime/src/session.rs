@@ -7364,6 +7364,7 @@ impl InProcessSessionRuntime {
             version: 1,
             route_pin: None,
             reasoning: None,
+            speed: None,
         };
         // The root's budget: the per-turn limits this host configures and the
         // bounds on its children. Its instance and its task name the same

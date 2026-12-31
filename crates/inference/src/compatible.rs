@@ -91,6 +91,8 @@ pub struct CompatibleDeployment {
     /// Where its calls may connect: this host's network alone where its
     /// operator set `local_network`.
     pub reach: Reach,
+    /// Fields its operator has every request carry: `request`.
+    pub request: serde_json::Map<String, Value>,
 }
 
 /// The compatible adapter.
@@ -369,19 +371,21 @@ impl CompatibleAdapter {
             );
         }
         // A level is sent only where the deployment declares its server takes
-        // one, which declaring a level beyond `OFF` says.
+        // one, which declaring a level beyond `OFF` says; and a model that reasons
+        // unless told not to is told not to, rather than left to think unseen.
         let effort = match request.reasoning {
-            ReasoningIntensity::Off => None,
+            ReasoningIntensity::Off => {
+                if request.reasons_by_default && takes.none {
+                    body["reasoning_effort"] = json!("none");
+                }
+                None
+            }
             ReasoningIntensity::Minimal => Some("minimal"),
             ReasoningIntensity::Low => Some("low"),
             ReasoningIntensity::Medium => Some("medium"),
             ReasoningIntensity::High => Some("high"),
-            other => {
-                return Err(ProviderError::new(
-                    ErrorClass::UnsupportedParameter,
-                    format!("reasoning level {other:?} has no mapping for this wire format"),
-                ));
-            }
+            ReasoningIntensity::Xhigh => Some("xhigh"),
+            ReasoningIntensity::Max => Some("max"),
         };
         if let Some(effort) = effort {
             if !constraints.supported_reasoning.contains(&request.reasoning) {
@@ -411,9 +415,15 @@ impl CompatibleAdapter {
                 "json_schema": { "name": "result", "schema": schema, "strict": true },
             });
         }
+        // What its person has every request carry, beside what the host sets.
+        if let Some(own) = body.as_object_mut() {
+            own.extend(self.deployment.request.clone());
+        }
+        let none = body["reasoning_effort"] == "none";
         Ok(Rendering {
             body,
             names,
+            none,
             paired: paired && reasons,
             strict,
             carried,
@@ -485,6 +495,7 @@ impl CompatibleAdapter {
             rendering.lost = lost.clone();
             let carried = rendering.carried.clone();
             let used = (rendering.paired, !carried.is_empty(), rendering.strict);
+            let none = rendering.none;
             let sent = if streamed {
                 self.open(request.clone(), rendering)
                     .await
@@ -510,6 +521,12 @@ impl CompatibleAdapter {
             // What was left out on a guess is put back where that was not it.
             if let Some(sent) = before.take() {
                 (takes, learned) = sent;
+            }
+            if none && takes.none && refused_as_asked(&error) && error.message.contains("reasoning")
+            {
+                takes.none = false;
+                learned.none = false;
+                continue;
             }
             let guess = !guessed;
             let Some((less, for_life)) = without(takes, used, guess, &error) else {
@@ -615,6 +632,9 @@ struct Takes {
     pairs: bool,
     /// That a call be held to its tool's schema.
     strict: bool,
+    /// That a model which reasons unless told not to is told not to: a `reasoning_effort` of
+    /// `none`.
+    none: bool,
 }
 
 impl Takes {
@@ -622,6 +642,7 @@ impl Takes {
         carries: true,
         pairs: true,
         strict: true,
+        none: true,
     };
 }
 
@@ -728,6 +749,8 @@ struct Rendering {
     carried: Vec<u32>,
     /// What the call was refused for before it was sent so.
     lost: Lost,
+    /// Whether it told its model not to reason.
+    none: bool,
 }
 
 /// What a call was refused for and then sent without.

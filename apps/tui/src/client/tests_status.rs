@@ -60,6 +60,7 @@ fn snapshot() -> oath_protocol::dto::SessionSnapshot {
         cursor: oath_protocol::cursor::EventCursor::from_global_seq(
             oath_core::event::GlobalSeq::new(10),
         ),
+        speed: None,
     }
 }
 

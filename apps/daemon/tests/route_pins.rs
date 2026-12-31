@@ -294,3 +294,36 @@ async fn a_reasoning_level_set_over_the_socket_is_the_persons_and_the_snapshot_s
     }
     harness.stop().await;
 }
+
+// A session's speed set over the socket is shown in its snapshot until it is returned to
+// each deployment's own, and its event never reaches a client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_speed_set_over_the_socket_is_shown_in_the_snapshot() {
+    use oath_protocol::command::SessionSetSpeedParams;
+    use oath_protocol::dto::CallSpeed;
+    let harness = Harness::start().await;
+    let (client, mut events) = harness.client().await;
+    let session_id = session(&client).await;
+    for (speed, changed) in [
+        (Some(CallSpeed::Fast), true),
+        (Some(CallSpeed::Fast), false),
+        (None, true),
+    ] {
+        let Response::SessionSetSpeed(set) = client
+            .call(Request::SessionSetSpeed(SessionSetSpeedParams {
+                session_id,
+                speed,
+            }))
+            .await
+            .expect("set")
+        else {
+            panic!("not the answer of a speed set");
+        };
+        assert_eq!((set.speed, set.changed), (speed, changed));
+        assert_eq!(snapshot(&client, session_id).await.speed, speed);
+    }
+    for frame in common::drain(&mut events) {
+        assert_ne!(frame.event.as_str(), "session.speed.set");
+    }
+    harness.stop().await;
+}

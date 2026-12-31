@@ -2740,3 +2740,94 @@ async fn live_the_provider_answers() {
     assert!(result.usage.input_tokens > 0 && result.usage.output_tokens > 0);
     assert!(result.provider_request_id.is_some());
 }
+
+// ── How a call is served ──────────────────────────────────────────────────
+
+// A faster speed at its limit is asked for once: the call is made again at the ordinary one
+// at once, its person told, and those after it go so; the price is the one the answer says.
+// Where a call runs is said on each, and an answer from elsewhere is told of.
+#[tokio::test]
+async fn a_faster_speed_at_its_limit_gives_way_and_where_a_call_runs_never_does() {
+    use oath_core::inference::Speed;
+    use oath_inference::serving::{InferenceGeo, Serving};
+    let limited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let at_limit = Arc::clone(&limited);
+    let server = support::Server::answering(
+        move |body| {
+            let fast = body["speed"] == "fast";
+            if fast && at_limit.load(std::sync::atomic::Ordering::Relaxed) {
+                return Reply::error(429, "rate_limit_error", "fast mode rate limit exceeded");
+            }
+            let mut answer = answer(json!([said("done")]), "end_turn");
+            answer["usage"]["speed"] = json!(if fast { "fast" } else { "standard" });
+            answer["usage"]["inference_geo"] = json!(if fast { "us" } else { "global" });
+            Reply::ok(answer)
+        },
+        "/v1/messages",
+    )
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY)).served_as(Serving {
+        speed: Some(Speed::Fast),
+        geo: Some(InferenceGeo::Us),
+        ..Serving::default()
+    });
+    assert_eq!(adapter.costs_at_most(None), 220);
+    let fast = adapter.invoke(request()).await.unwrap();
+    assert_eq!(fast.usage.price_percent, Some(220));
+    assert_eq!(fast.learned, None);
+    // A session's own speed stands over the deployment's.
+    let ordinary = adapter
+        .invoke(request().at_speed(Some(Speed::Standard)))
+        .await
+        .unwrap();
+    assert_eq!(ordinary.usage.price_percent, None);
+    assert_eq!(ordinary.learned, Some(ServingNote::RanElsewhere));
+
+    limited.store(true, std::sync::atomic::Ordering::Relaxed);
+    let instead = adapter.invoke(request()).await.unwrap();
+    assert_eq!(instead.text(), "done");
+    assert_eq!(
+        instead.learned,
+        Some(ServingNote::OrdinarySpeed { for_now: true })
+    );
+    adapter.invoke(request()).await.unwrap();
+    let sent = server.requests();
+    let speeds: Vec<bool> = sent.iter().map(|one| one.body["speed"] == "fast").collect();
+    assert_eq!(speeds, [true, false, true, false, false]);
+    assert!(sent.iter().all(|one| one.body["inference_geo"] == "us"));
+    assert_eq!(adapter.costs_at_most(None), 110);
+}
+
+// A model that takes a number of tokens for its thinking and no level is given what its level
+// is worth, within what its answer may take, once its server says so.
+#[tokio::test]
+async fn a_level_is_so_many_tokens_for_a_model_that_takes_no_level() {
+    use oath_core::inference::ReasoningIntensity as R;
+    let server = refusing(|body| {
+        (body.pointer("/thinking/type") == Some(&json!("adaptive")))
+            .then_some("adaptive thinking is not supported on this model")
+    })
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY));
+    let asked = |level, most| {
+        let mut one = request();
+        one.reasoning = level;
+        one.max_output_tokens = Some(most);
+        one
+    };
+    for (level, most) in [(R::Low, 4_096), (R::High, 3_000), (R::High, 1_500)] {
+        adapter.invoke(asked(level, most)).await.unwrap();
+    }
+    let sent = server.requests();
+    assert_eq!(sent.len(), 4, "refused once");
+    let tokens: Vec<_> = sent[1..]
+        .iter()
+        .map(|one| one.body["thinking"]["budget_tokens"].as_u64())
+        .collect();
+    assert_eq!(tokens, [Some(4_096 - 1_024), Some(3_000 - 1_024), None]);
+    assert!(
+        sent[1..]
+            .iter()
+            .all(|one| one.body["output_config"]["effort"].is_null())
+    );
+}

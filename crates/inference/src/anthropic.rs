@@ -266,6 +266,12 @@ struct Takes {
     summaries: bool,
     /// Where in a document what the model says stands: `citations`.
     cites: bool,
+    /// Thinking its model decides the length of; or else as many tokens of it as its
+    /// level is worth.
+    adaptive: bool,
+    /// Its tools' calls held to their schemas, where its model cannot go on with an answer
+    /// cut off, which a call so held would keep it from.
+    strict: bool,
 }
 
 impl Takes {
@@ -281,6 +287,8 @@ impl Takes {
         titles: true,
         summaries: true,
         cites: true,
+        adaptive: true,
+        strict: true,
     };
 
     /// All of it but `display`.
@@ -317,6 +325,10 @@ struct Used {
     resumes: bool,
     /// What it asked its thinking blocks to hold.
     display: Option<Display>,
+    /// As [`Takes::adaptive`].
+    adaptive: bool,
+    /// As [`Takes::strict`].
+    strict: bool,
 }
 
 /// How widely what a request was sent without is left out.
@@ -378,6 +390,24 @@ fn without(takes: Takes, used: Used, said: &str, own: bool, guess: bool) -> Opti
         && said.contains("display")
     {
         return Some((takes.unshown(display), Holds::ForLife));
+    }
+    if used.adaptive && said.contains("adaptive") {
+        let less = Takes {
+            adaptive: false,
+            ..takes
+        };
+        return Some((less, Holds::ForLife));
+    }
+    if used.strict
+        && ["strict", "too complex", "optional parameters"]
+            .iter()
+            .any(|word| said.contains(word))
+    {
+        let less = Takes {
+            strict: false,
+            ..takes
+        };
+        return Some((less, Holds::ForLife));
     }
     // One that names the part it refused said which it was.
     let named = ["messages.", "thinking.", "tools.", "system"]
@@ -543,7 +573,7 @@ enum Off {
 
 impl Rendering {
     /// What it sends of what a server may not take, streamed or not.
-    const fn used(&self, streamed: bool) -> Used {
+    fn used(&self, streamed: bool) -> Used {
         Used {
             eager: streamed && self.eager,
             binding: self.binding,
@@ -551,6 +581,10 @@ impl Rendering {
             paired: self.paired,
             resumes: self.resumes,
             display: self.display,
+            adaptive: self.body["thinking"]["type"] == "adaptive",
+            strict: self.body["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["strict"] == true)),
         }
     }
 
@@ -585,7 +619,11 @@ impl Sending {
     fn of(request: &InferenceRequest, rendering: Rendering) -> Self {
         Self {
             kept: Kept::from(&rendering),
-            betas: rendering.betas(),
+            betas: rendering
+                .betas()
+                .into_iter()
+                .chain(crate::serving::Asks::betas(&rendering.body))
+                .collect(),
             names: rendering.names,
             body: rendering.body,
             schema: request.output_schema.is_some(),
@@ -646,6 +684,8 @@ struct Kept {
     /// Whether a thinking block's text is what the model wrote for its person,
     /// and not a view of its reasoning.
     updates: bool,
+    /// Where it asked to be run.
+    place: Value,
 }
 
 impl From<&Rendering> for Kept {
@@ -658,6 +698,7 @@ impl From<&Rendering> for Kept {
             refused: rendering.refused,
             lost: rendering.lost.clone(),
             updates: rendering.updates,
+            place: rendering.body["inference_geo"].clone(),
         }
     }
 }
@@ -830,6 +871,8 @@ pub struct AnthropicAdapter {
     refused: fitting::Refused,
     /// What its server was found to take of files.
     files: crate::files::Refusals,
+    /// How it asks to be served.
+    asks: crate::serving::Asks,
 }
 
 impl std::fmt::Debug for AnthropicAdapter {
@@ -880,8 +923,17 @@ impl AnthropicAdapter {
             counts: AtomicBool::new(true),
             refused: fitting::Refused::default(),
             files: crate::files::Refusals::default(),
+            asks: crate::serving::Asks::default(),
             off_between_tools: AtomicBool::new(false),
         }
+    }
+
+    /// The same adapter, asking to be served as `serving` says: a deployment's `speed` and
+    /// the settings beside it.
+    #[must_use]
+    pub fn served_as(mut self, serving: crate::serving::Serving) -> Self {
+        self.asks = crate::serving::Asks::of(serving);
+        self
     }
 
     /// The same adapter, its streams held to `bounds` rather than
@@ -1034,6 +1086,9 @@ impl AnthropicAdapter {
             words,
         } = split(request, constraints, images, pairing)?;
         let (mut tools, names) = render_tools(request, takes.examples)?;
+        if self.own() && !takes.resumes && takes.strict {
+            hold_to_schemas(&mut tools);
+        }
         let max_tokens = request
             .max_output_tokens
             .unwrap_or(constraints.output_limit)
@@ -1280,6 +1335,15 @@ impl AnthropicAdapter {
                 };
             }
             Some(None) => {}
+            // As many tokens as the level is worth, for a model that takes no level: within
+            // what the answer may take, the least it takes left out.
+            Some(Some(_)) if !takes.adaptive => {
+                let most = max_tokens.saturating_sub(LEAST_THINKING);
+                let tokens = thinking_tokens(request.reasoning).min(most);
+                if tokens >= LEAST_THINKING {
+                    body["thinking"] = json!({ "type": "enabled", "budget_tokens": tokens });
+                }
+            }
             Some(Some(effort)) => {
                 let mut thinking = json!({ "type": "adaptive" });
                 // A carried block whose prefix changed in a way the host did
@@ -1408,6 +1472,23 @@ impl AnthropicAdapter {
         request: &InferenceRequest,
         streamed: bool,
     ) -> Result<Answered, ProviderError> {
+        loop {
+            match self.answered_as_served(request, streamed).await {
+                Err(error) if self.asks.again(request, &error) => {}
+                answered => {
+                    self.asks.over(request);
+                    return answered;
+                }
+            }
+        }
+    }
+
+    /// As [`Self::answered`], served as it asks to be now.
+    async fn answered_as_served(
+        &self,
+        request: &InferenceRequest,
+        streamed: bool,
+    ) -> Result<Answered, ProviderError> {
         let carried = self.files.carried(request);
         match self.answered_with_files(&carried, streamed).await {
             Err(error) => match self.files.less(&carried, &error) {
@@ -1441,6 +1522,12 @@ impl AnthropicAdapter {
         loop {
             let mut rendering = self.render_with(request, Images::Sent(&prepared), takes, off)?;
             rendering.lost = lost.clone();
+            let wire = crate::serving::Wire::Anthropic;
+            self.asks.put(request, &mut rendering.body, wire);
+            rendering.lost.learned = rendering
+                .lost
+                .learned
+                .or_else(|| self.asks.learned(request));
             let (used, disabled) = (rendering.used(streamed), rendering.disabled);
             let (blocks, responses) = (
                 rendering.carried,
@@ -1717,6 +1804,38 @@ fn cached(mut block: Value, lasting: bool) -> Value {
         json!({ "type": "ephemeral" })
     };
     block
+}
+
+/// The least thinking a model that takes a number of tokens for it is given, and the least
+/// left for its answer.
+const LEAST_THINKING: u64 = 1024;
+
+/// How many tokens of thinking `level` is worth to a model that takes a number.
+///
+/// **Provisional**: each about twice the one below.
+const fn thinking_tokens(level: ReasoningIntensity) -> u64 {
+    match level {
+        ReasoningIntensity::Off => 0,
+        ReasoningIntensity::Minimal => LEAST_THINKING,
+        ReasoningIntensity::Low => 4 * 1024,
+        ReasoningIntensity::Medium => 8 * 1024,
+        ReasoningIntensity::High => 16 * 1024,
+        ReasoningIntensity::Xhigh | ReasoningIntensity::Max => 32 * 1024,
+    }
+}
+
+/// The most tools a request may hold to their schemas, as Anthropic's page on them says.
+const MOST_STRICT: usize = 20;
+
+/// Hold each of `tools`' calls to its schema, where the provider can hold to all of it.
+fn hold_to_schemas(tools: &mut [Value]) {
+    let held = tools.iter_mut().filter(|tool| {
+        fitting::fitted(&tool["input_schema"], &fitting::ANTHROPIC).as_ref()
+            == Some(&tool["input_schema"])
+    });
+    for tool in held.take(MOST_STRICT) {
+        tool["strict"] = Value::Bool(true);
+    }
 }
 
 /// The provider's tool definitions, under the names its API accepts
@@ -2473,7 +2592,10 @@ fn normalize_answer(
         reasoning_state,
         reasoning_carried,
         reasoning_unkept,
-        learned: kept.lost.learned,
+        learned: kept
+            .lost
+            .learned
+            .or_else(|| crate::serving::elsewhere(&kept.place, &body["usage"])),
         unfinished: None,
         allowances: Vec::new(),
         reached: None,
@@ -2715,6 +2837,11 @@ impl ProviderAdapter for AnthropicAdapter {
         }
     }
 
+    fn costs_at_most(&self, speed: Option<oath_core::inference::Speed>) -> u32 {
+        self.asks
+            .costs_at_most(speed, crate::serving::Wire::Anthropic)
+    }
+
     fn files_taken(&self) -> crate::files::FilesTaken {
         let constraints = &self.deployment.constraints;
         let taken = crate::files::FilesTaken {
@@ -2887,6 +3014,8 @@ mod tests {
             paired: true,
             resumes: false,
             display: None,
+            adaptive: false,
+            strict: false,
         };
         let all = Takes::ALL;
         for own in [true, false] {
@@ -2954,6 +3083,8 @@ mod tests {
             paired: true,
             resumes: true,
             display: Some(Display::Updates),
+            adaptive: false,
+            strict: false,
         };
         let unresumed = Takes {
             resumes: false,

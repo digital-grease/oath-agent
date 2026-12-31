@@ -65,6 +65,8 @@ pub const WINDOW_OBSERVATION: &str = "Your last answer filled your context windo
 /// An answer its provider cut off, its call still open, and what that call was.
 pub(super) struct CutAnswer<'c> {
     pub(super) route: &'c RouteDecision,
+    /// How fast its session asked for it to be served.
+    pub(super) speed: Option<oath_core::inference::Speed>,
     pub(super) context_manifest_id: ContextManifestId,
     pub(super) adapter: &'c Arc<dyn ProviderAdapter>,
     pub(super) request: InferenceRequest,
@@ -101,13 +103,18 @@ struct Admission {
 }
 
 impl TurnRunner<'_> {
-    /// What `deployment_id` charges now.
-    pub(super) fn charged_now(&self, deployment_id: DeploymentId) -> Option<Pricing> {
-        self.router
-            .registry()
-            .get(deployment_id)
-            .and_then(|entry| entry.deployment.pricing.as_ref())
-            .map(|pricing| pricing.charged_at(self.router.health().charges(deployment_id)))
+    /// What `deployment_id` charges now, for a call its session asked for at `speed`: what
+    /// it last charged, or the most it may where that is more.
+    pub(super) fn charged_now(
+        &self,
+        deployment_id: DeploymentId,
+        speed: Option<oath_core::inference::Speed>,
+    ) -> Option<Pricing> {
+        self.router.registry().get(deployment_id).and_then(|entry| {
+            let last = self.router.health().charges(deployment_id);
+            let most = last.max(entry.adapter.costs_at_most(speed));
+            Some(entry.deployment.pricing.as_ref()?.charged_at(most))
+        })
     }
 
     /// Count what this turn's children hold of it against `budget`: a child's
@@ -250,7 +257,7 @@ impl TurnRunner<'_> {
         }
         self.count_children(handle, turn_id, budget)?;
         let limit = cut.adapter.constraints().output_limit;
-        let pricing = self.charged_now(cut.route.selected_deployment_id);
+        let pricing = self.charged_now(cut.route.selected_deployment_id, cut.speed);
         if budget.check_running(self.clock.now()).is_err() {
             return Ok(None);
         }

@@ -3119,6 +3119,47 @@ async fn a_turn_asks_the_hosts_level_then_the_sessions_and_the_nearest_one_offer
     assert_eq!(lab.count("session.reasoning.set"), 5);
 }
 
+// A person sets how fast their session's calls are served, from the next; none returns them
+// to each deployment's own, the same again records nothing, and another's session is not
+// theirs to set.
+#[tokio::test]
+async fn a_sessions_speed_is_its_persons_and_goes_with_its_calls() {
+    use oath_core::inference::Speed::{Fast, Standard};
+    let lab = Lab::new();
+    let (url, seen) = messages_server("thought").await;
+    reasoning_anthropic(&lab, &url);
+    let rt = lab.runtime();
+    let acts = authority(&lab);
+    let person = oath_core::principal::LOCAL_USER;
+    let session = rt.create_session("work").await.unwrap();
+    for (speed, changed) in [
+        (None, false),
+        (Some(Fast), true),
+        (Some(Fast), false),
+        (Some(Standard), true),
+        (None, true),
+    ] {
+        let (own, was) = acts.set_speed(person, session, speed).unwrap();
+        assert_eq!((own.map(|own| own.speed), was), (speed, changed));
+        rt.prompt(session, "go on", Cancellation::new())
+            .await
+            .unwrap();
+    }
+    let speeds: Vec<bool> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| raw.contains("\"speed\":\"fast\""))
+        .collect();
+    assert_eq!(speeds, [false, true, true, false, false]);
+    assert_eq!(lab.count("session.speed.set"), 3);
+    let stranger = oath_core::ids::PrincipalId::generate();
+    assert!(matches!(
+        acts.set_speed(stranger, session, Some(Fast)),
+        Err(RuntimeError::Refused(_))
+    ));
+}
+
 // A host built with no default, as an embedding's or a test's is, asks a
 // deployment for the least it offers and records no preference.
 #[tokio::test]

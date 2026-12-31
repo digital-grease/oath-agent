@@ -369,6 +369,7 @@ fn a_kernel_is_restored_once_and_only_from_its_own_sessions_save() {
                 version: 1,
                 route_pin: None,
                 reasoning: None,
+                speed: None,
             },
         ))],
     )
@@ -489,6 +490,7 @@ fn a_kernel_ends_requested_and_a_discard_sets_saves_aside_keeping_them() {
                 version: 1,
                 route_pin: None,
                 reasoning: None,
+                speed: None,
             },
         ))],
     )

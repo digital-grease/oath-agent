@@ -108,6 +108,7 @@ async fn live_the_suite_concludes_against_a_compatible_server() {
             binding: None,
             timeout: Duration::from_secs(300),
             reach: Reach::Anywhere,
+            request: serde_json::Map::new(),
         },
         Arc::new(EnvKey("OATH_LIVE_COMPATIBLE_KEY")),
         Arc::new(HyperTransport::new().unwrap()),

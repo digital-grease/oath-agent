@@ -57,6 +57,10 @@ pub enum Takes {
     Pairs,
     /// `name=number`, the names these.
     Numbers(fn() -> Vec<String>),
+    /// Dollars, `2.50`.
+    Dollars,
+    /// A table, as the file holds one.
+    Table,
     /// Where memory's vectors come from: nowhere, the local model or a server.
     Embedding,
     /// A folder and the commands a pass in it must have run.
@@ -77,6 +81,8 @@ impl Takes {
             Self::Size => "a size, in KiB, MiB, GiB or TiB".to_owned(),
             Self::Text => "a word or a line".to_owned(),
             Self::Theme => "a theme's name".to_owned(),
+            Self::Dollars => "dollars, such as 2.50".to_owned(),
+            Self::Table => "a table, as the file would hold it".to_owned(),
             Self::OneOf(names) => format!("one of {}", listed(names)),
             Self::SomeOf(names) => format!("none, or any of {}", listed(names)),
             Self::List => {
@@ -256,6 +262,28 @@ fn prompt_caches() -> Vec<String> {
     PromptCache::NAMES.map(|(name, _)| name.to_owned()).to_vec()
 }
 
+fn words_of<T, const N: usize>(names: [(&'static str, T); N]) -> Vec<String> {
+    names.iter().map(|(name, _)| (*name).to_owned()).collect()
+}
+
+fn speeds() -> Vec<String> {
+    oath_core::inference::Speed::ALL
+        .map(|speed| speed.word().to_owned())
+        .to_vec()
+}
+
+fn geos() -> Vec<String> {
+    words_of(oath_inference::serving::InferenceGeo::NAMES)
+}
+
+fn verbosities() -> Vec<String> {
+    words_of(oath_inference::serving::Verbosity::NAMES)
+}
+
+fn reasoning_modes() -> Vec<String> {
+    words_of(oath_inference::serving::ReasoningMode::NAMES)
+}
+
 fn thinking_shown() -> Vec<String> {
     ThinkingShown::NAMES
         .map(|(name, _)| name.to_owned())
@@ -294,6 +322,10 @@ const CALLS: Takes = Takes::Whole {
 const NO_PROGRESS: Takes = Takes::Whole {
     from: 1,
     to: settings::MAX_TURN_NO_PROGRESS as u64,
+};
+const TOKENS_WRITTEN: Takes = Takes::Whole {
+    from: 1,
+    to: crate::settings::MAX_TURN_OUTPUT_TOKENS,
 };
 const RUNNING: Takes = Takes::Whole {
     from: 1,
@@ -370,6 +402,46 @@ pub const GROUPS: &[Group] = &[
                 unset: "auto: what a Claude model writes for you between its steps, or else a \
                         summary of its thinking; `:thinking` hides either",
                 example: "summaries",
+            },
+            Offered {
+                key: "deployment.speed",
+                about: "how fast its calls are served, sooner at more: `fast` at about twice the \
+                        price, and OpenAI's `ultrafast` at up to six times it; `:speed` sets it \
+                        for a session",
+                takes: Takes::OneOf(speeds),
+                unset: "the ordinary speed, or what your OpenAI project is set to",
+                example: "fast",
+            },
+            Offered {
+                key: "deployment.inference_geo",
+                about: "where Anthropic runs its calls: `us` for the United States alone, at a \
+                        tenth more; a call it may not run there is refused, not run elsewhere",
+                takes: Takes::OneOf(geos),
+                unset: "wherever Anthropic has room, or what your workspace is set to",
+                example: "us",
+            },
+            Offered {
+                key: "deployment.verbosity",
+                about: "how many words an OpenAI model takes to answer",
+                takes: Takes::OneOf(verbosities),
+                unset: "as many as the model does by itself",
+                example: "low",
+            },
+            Offered {
+                key: "deployment.reasoning_mode",
+                about: "how thoroughly an OpenAI model works at a level: `pro` does more work for \
+                        a hard task, and takes the tokens for it",
+                takes: Takes::OneOf(reasoning_modes),
+                unset: "as its level says",
+                example: "pro",
+            },
+            Offered {
+                key: "deployment.request",
+                about: "fields every request to a server of yours carries, as it takes them: \
+                        `{ temperature = 0.6, chat_template_kwargs = { enable_thinking = true } }`",
+                takes: Takes::Table,
+                unset: "none: the server's own",
+                example: "{ temperature = 0.6 }",
             },
             Offered {
                 key: "deployment.local_network",
@@ -638,6 +710,22 @@ pub const GROUPS: &[Group] = &[
                 example: "60",
             },
             Offered {
+                key: "turn.max_cost",
+                about: "the most dollars one turn and its workers may cost, by each \
+                        deployment's `pricing`; one with none, and a plan's, is not counted",
+                takes: Takes::Dollars,
+                unset: "no limit",
+                example: "2.5",
+            },
+            Offered {
+                key: "turn.max_output_tokens",
+                about: "the most tokens the models of one turn and its workers may write; a \
+                        Claude model is told, and ends its work in time",
+                takes: TOKENS_WRITTEN,
+                unset: "no limit",
+                example: "200000",
+            },
+            Offered {
                 key: "turn.max_iterations_without_progress",
                 about: "how many steps in a row may change nothing",
                 takes: NO_PROGRESS,
@@ -669,6 +757,20 @@ pub const GROUPS: &[Group] = &[
                 takes: RUNNING,
                 unset: "60",
                 example: "90",
+            },
+            Offered {
+                key: "turn.unattended.max_cost",
+                about: "the most dollars one and its workers may cost",
+                takes: Takes::Dollars,
+                unset: "no limit",
+                example: "1.5",
+            },
+            Offered {
+                key: "turn.unattended.max_output_tokens",
+                about: "the most tokens the models of one and its workers may write",
+                takes: TOKENS_WRITTEN,
+                unset: "no limit",
+                example: "100000",
             },
             Offered {
                 key: "turn.unattended.max_iterations_without_progress",

@@ -93,6 +93,7 @@ fn compatible(server: &Server) -> CompatibleAdapter {
             binding: None,
             timeout: Duration::from_secs(10),
             reach: oath_inference::http::Reach::Anywhere,
+            request: serde_json::Map::new(),
         },
         Arc::new(Key),
         Arc::new(HyperTransport::new().unwrap()),

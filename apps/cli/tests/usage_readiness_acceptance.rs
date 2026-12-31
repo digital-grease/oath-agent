@@ -336,7 +336,7 @@ const QUESTIONS: &[&str] = &[
     "Which model?",
     "Model (a number, or its name): ",
     "The model's context_limit, in tokens: ",
-    "The model's output_limit, in tokens: ",
+    "The model's output_limit, in tokens [8192]: ",
     "How does oath get access to Claude?",
     "Endpoint, or a gateway's in its place [",
     "Settings (a number, or Enter to go on): ",
@@ -430,7 +430,7 @@ fn every_kind_asks_the_same_questions_in_the_same_order_and_oath_answers_in_the_
                 "Endpoint (for example http://127.0.0.1:11434): ",
                 "Does it need a key? [y/N]: ",
             ],
-            limits: &["The model's output_limit, in tokens: "],
+            limits: &["The model's output_limit, in tokens [8192]: "],
         },
     ];
     for kind in kinds {

@@ -1413,6 +1413,22 @@ pub struct SessionReasoningSet {
     pub set_by: PrincipalId,
 }
 
+/// A person set how fast a session's calls are served, or returned it to each
+/// deployment's own speed. On the session's stream, attributed to the person;
+/// setting the speed a session already has records nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct SessionSpeedSet {
+    /// The session.
+    pub session_id: SessionId,
+    /// The speed now set; absent where the session returned to each
+    /// deployment's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<crate::inference::Speed>,
+    /// Who set it.
+    pub set_by: PrincipalId,
+}
+
 /// A person paused a session: `ACTIVE` to `PAUSED`. On the session's stream,
 /// attributed to the person.
 ///
@@ -4805,6 +4821,9 @@ pub enum DomainEvent {
     /// See [`SessionReasoningSet`].
     #[serde(rename = "session.reasoning.set")]
     SessionReasoningSet(SessionReasoningSet),
+    /// See [`SessionSpeedSet`].
+    #[serde(rename = "session.speed.set")]
+    SessionSpeedSet(SessionSpeedSet),
     /// See [`SessionPaused`].
     #[serde(rename = "session.paused")]
     SessionPaused(SessionPaused),
@@ -5046,6 +5065,7 @@ impl DomainEvent {
             Self::SessionRoutePinned(_) => "session.route.pinned",
             Self::SessionRouteUnpinned(_) => "session.route.unpinned",
             Self::SessionReasoningSet(_) => "session.reasoning.set",
+            Self::SessionSpeedSet(_) => "session.speed.set",
             Self::SessionPaused(_) => "session.paused",
             Self::SessionResumed(_) => "session.resumed",
             Self::SessionArchived(_) => "session.archived",
@@ -6221,6 +6241,11 @@ mod tests {
                 level: Some(crate::inference::ReasoningIntensity::High),
                 set_by: crate::principal::LOCAL_USER,
             }),
+            DomainEvent::SessionSpeedSet(SessionSpeedSet {
+                session_id: SessionId::generate(),
+                speed: Some(crate::inference::Speed::Fast),
+                set_by: crate::principal::LOCAL_USER,
+            }),
             DomainEvent::SessionPaused(SessionPaused {
                 session_id: SessionId::generate(),
                 paused_by: crate::principal::LOCAL_USER,
@@ -6898,11 +6923,12 @@ mod tests {
                 DomainEvent::InferenceRefused(_) => 173,
                 DomainEvent::InferenceNoted(_) => 174,
                 DomainEvent::AssistantProgressRecorded(_) => 175,
+                DomainEvent::SessionSpeedSet(_) => 176,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 176);
+        assert_eq!(listed.len(), 177);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -7132,7 +7158,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 176);
+        assert_eq!(all_variants().len(), 177);
     }
 
     #[test]
@@ -7367,6 +7393,7 @@ mod tests {
                 "session.resumed",
                 "session.route.pinned",
                 "session.route.unpinned",
+                "session.speed.set",
                 "session.unarchived",
                 "session.user_message.received",
                 "skill.activated",

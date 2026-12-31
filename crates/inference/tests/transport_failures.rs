@@ -273,6 +273,7 @@ fn adapter_within(
             )),
             timeout,
             reach: Reach::Anywhere,
+            request: serde_json::Map::new(),
         },
         Arc::new(Key),
         Arc::new(HyperTransport::new().unwrap()),

@@ -39,9 +39,11 @@ The steps:
    deployment in your files and in what oath tells you, and its key's
    entry is named after it.
 3. **The key, the sign-in or the server**, as the table says. A server's
-   address may be its base, `http://127.0.0.1:8080/v1` or its
-   `/v1/chat/completions` (Ollama, llama.cpp, vLLM, LM Studio, OpenRouter
-   and the like).
+   address may be its base, `http://127.0.0.1:8080/v1`, its
+   `/v1/chat/completions` or its `/v1/responses` (Ollama, llama.cpp, vLLM,
+   LM Studio, OpenRouter and the like). One that reads too little of its model
+   for an agent's work is asked to read more
+   ([Models on your own machine](local-models.md)).
 4. **The model**, chosen from what the endpoint says it serves, with its
    window and output limit drafted from the endpoint's own answer or from
    the catalog of well-known models oath carries, which says when each

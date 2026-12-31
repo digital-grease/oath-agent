@@ -435,7 +435,7 @@ fn model_add_on_a_chatgpt_plan_uses_the_account_signed_in_and_names_itself_after
     // The account kept here, the plan's one model, its window and output limit,
     // which neither the plan nor the catalog gives, the name offered, the
     // other settings passed over, and a yes.
-    std::fs::write(&answers, "\n1\n128000\n4096\n\n\ny\n").unwrap();
+    std::fs::write(&answers, "\n1\n128000\n4096\n\n\n\ny\n").unwrap();
     let added = env
         .command()
         .args(["model", "add", "chatgpt", "--no-browser"])

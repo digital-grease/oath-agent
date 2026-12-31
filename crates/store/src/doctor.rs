@@ -230,6 +230,11 @@ pub enum FindingKind {
     /// A declared model that its provider says reads what its entry does not say it does:
     /// what is not declared is not used.
     ModelTakesMore,
+    /// A model a deployment serves that its provider is taking out of service.
+    ModelLeaving,
+    /// A server that reads less of its model at once than its entry declares: what is past it
+    /// is cut, or refused.
+    WindowServedShorter,
     /// The client socket's path longer than a Unix socket's path holds: no
     /// daemon can bind it.
     SocketPathTooLong,
@@ -314,6 +319,8 @@ impl FindingKind {
             Self::KeyringUnreachable => "keyring_unreachable",
             Self::CredentialSourceMissing => "credential_source_missing",
             Self::ModelTakesMore => "model_takes_more",
+            Self::ModelLeaving => "model_leaving",
+            Self::WindowServedShorter => "window_served_shorter",
             Self::SocketPathTooLong => "socket_path_too_long",
             Self::DeploymentUnreachable => "deployment_unreachable",
             Self::ProgramAgentUnready => "program_agent_unready",
@@ -393,6 +400,8 @@ impl FindingKind {
             | Self::KeyringUnreachable
             | Self::CredentialSourceMissing
             | Self::ModelTakesMore
+            | Self::ModelLeaving
+            | Self::WindowServedShorter
             | Self::DeploymentUnreachable
             | Self::ProgramAgentUnready
             | Self::ExecutableReplaced

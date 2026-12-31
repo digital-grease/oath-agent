@@ -67,8 +67,8 @@ cd ~/some/project && oath   # the full-screen client on this folder
 **Works with the models you have.** oath speaks Anthropic's Messages API,
 Google's Interactions API for its Gemini models, OpenAI's Responses API, on a
 key or on a ChatGPT plan billed to the plan,
-and the Chat Completions format that Ollama, llama.cpp, vLLM, LM Studio,
-OpenRouter and many others serve. Declare several deployments and each call
+and the Chat Completions or Responses API that Ollama, llama.cpp, vLLM,
+LM Studio, OpenRouter and many others serve. Declare several deployments and each call
 is routed by the quality and cost you give each and the latency it shows,
 preferring a local one, falling back when one fails, and kept on this
 machine's network when your policy says so. You set how hard a turn thinks,

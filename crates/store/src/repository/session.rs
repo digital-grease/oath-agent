@@ -27,7 +27,7 @@ const ENTITY: &str = "session";
 const COLUMNS: &str = "id, principal_id, root_agent_id, status, lifecycle, \
                        parent_session_id, fork_event_id, fork_global_seq, current_task_id, \
                        active_worker_id, created_at, updated_at, version, route_pin, \
-                       archived_from, reasoning";
+                       archived_from, reasoning, speed";
 
 /// Insert a new session.
 ///
@@ -40,8 +40,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
         "INSERT INTO sessions (id, principal_id, root_agent_id, status, lifecycle,
                                parent_session_id, fork_event_id, fork_global_seq,
                                current_task_id, active_worker_id, created_at, updated_at,
-                               version, route_pin, archived_from, reasoning)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                               version, route_pin, archived_from, reasoning, speed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             session.id.to_string(),
             session.principal_id.to_string(),
@@ -73,6 +73,11 @@ pub(crate) fn insert(tx: &Transaction<'_>, session: &Session) -> StoreResult<()>
                 .reasoning
                 .as_ref()
                 .map(|reasoning| json_to_sql(TABLE, "reasoning", reasoning))
+                .transpose()?,
+            session
+                .speed
+                .as_ref()
+                .map(|speed| json_to_sql(TABLE, "speed", speed))
                 .transpose()?,
         ],
     );
@@ -241,6 +246,39 @@ pub(crate) fn set_reasoning(
             reasoning
                 .map(|r| json_to_sql(TABLE, "reasoning", r))
                 .transpose()?,
+            now.to_rfc3339(),
+            session_id.to_string(),
+        ],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound {
+            entity: ENTITY,
+            id: session_id.to_string(),
+        })
+    }
+}
+
+/// Set or clear the speed a person set for a session's calls. Commits
+/// with `session.speed.set`.
+///
+/// A person's act, as a pin is ([`set_route_pin`]), so it is not
+/// versioned against the runtime's own updates of the session.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::NotFound`] for an unknown session.
+pub(crate) fn set_speed(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    speed: Option<&oath_core::session::SessionSpeed>,
+    now: Timestamp,
+) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE sessions SET speed = ?1, updated_at = ?2 WHERE id = ?3",
+        params![
+            speed.map(|r| json_to_sql(TABLE, "speed", r)).transpose()?,
             now.to_rfc3339(),
             session_id.to_string(),
         ],
@@ -449,7 +487,7 @@ pub fn list_tolerating(
     let mut statement = connection.prepare(&format!(
         "SELECT {COLUMNS},
                 (SELECT MAX(COALESCE(t.completed_at, t.started_at)) FROM turns t
-                  WHERE t.session_id = sessions.id)
+                  WHERE t.session_id = sessions.id) AS last_turn
          FROM sessions
          WHERE (?1 IS NULL OR root_agent_id IN (SELECT id FROM agents WHERE workspace_id = ?1))
            AND (?2 IS NULL OR principal_id = ?2)
@@ -480,8 +518,10 @@ pub fn list_tolerating(
             left_out += 1;
             continue;
         };
-        // A turn's time that cannot be read leaves the record's own.
-        let turned = opt_text(row, 16)
+        // A turn's time that cannot be read leaves the record's own. By its name: it stands
+        // after the record's columns, however many those are.
+        let turned = row
+            .get::<_, Option<String>>("last_turn")
             .ok()
             .flatten()
             .and_then(|raw| Timestamp::parse_rfc3339(&raw).ok());
@@ -575,6 +615,9 @@ fn from_row(row: &rusqlite::Row<'_>) -> StoreResult<Session> {
             .transpose()?,
         reasoning: opt_text(row, 15)?
             .map(|raw| json_from_sql(TABLE, "reasoning", &raw))
+            .transpose()?,
+        speed: opt_text(row, 16)?
+            .map(|raw| json_from_sql(TABLE, "speed", &raw))
             .transpose()?,
     })
 }

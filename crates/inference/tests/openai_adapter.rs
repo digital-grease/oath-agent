@@ -1039,6 +1039,59 @@ async fn state_of(reply: Value) -> oath_inference::contract::ReasoningState {
         .expect("the answer left reasoning")
 }
 
+// A server of open models gives its model's reasoning as it is, sealed by nobody, and reads
+// it back so: it is kept for the turn as sealed reasoning is, and goes back in its place.
+#[tokio::test]
+async fn a_servers_unsealed_reasoning_goes_back_with_the_calls_it_led_to() {
+    let thought = json!({
+        "type": "reasoning", "id": "rs_1", "summary": [],
+        "content": [{ "type": "reasoning_text", "text": "which file first?" }]
+    });
+    let reply = answer(json!([
+        thought,
+        called("call_1", "a.py"),
+        called("call_2", "b.py")
+    ]));
+    let server = Server::start(Reply::ok(reply)).await;
+    let mut fields = serde_json::Map::new();
+    fields.insert("top_k".to_owned(), json!(20));
+    let theirs = OpenaiAdapter::on_a_server(
+        oath_inference::compatible::CompatibleDeployment {
+            model: "qwen".into(),
+            endpoint: server.url.clone(),
+            constraints: ModelConstraints {
+                supported_reasoning: vec![ReasoningIntensity::Off, ReasoningIntensity::Medium],
+                ..constraints()
+            },
+            binding: None,
+            timeout: Duration::from_secs(10),
+            reach: oath_inference::http::Reach::Anywhere,
+            request: fields,
+        },
+        Arc::new(Env(None)),
+        Arc::new(HyperTransport::new().unwrap()),
+    );
+    let state = theirs
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap()
+        .reasoning_state
+        .expect("kept as it came");
+    theirs.invoke(carrying(state)).await.unwrap();
+    let sent = &server.requests()[1];
+    assert!(!sent.headers.contains_key("authorization"));
+    assert_eq!(sent.body["top_k"], 20);
+    let input = sent.body["input"].as_array().unwrap();
+    let at = input.iter().position(|item| *item == thought).unwrap();
+    assert_eq!(input[at + 1]["type"], "function_call");
+    // A level its operator did not declare is refused unsent.
+    let mut higher = request();
+    higher.reasoning = ReasoningIntensity::Max;
+    let refused = theirs.invoke(higher).await.unwrap_err();
+    assert_eq!(refused.class, ErrorClass::UnsupportedParameter);
+    assert_eq!(server.requests().len(), 2);
+}
+
 /// `request` with its turn's three calls (`with_calls`), carrying `state`
 /// as the first answer's.
 fn carrying(state: oath_inference::contract::ReasoningState) -> InferenceRequest {
@@ -1836,4 +1889,51 @@ async fn live_the_provider_answers() {
     assert!(!result.text().is_empty(), "{result:?}");
     assert!(result.usage.input_tokens + result.usage.cached_input_tokens.unwrap_or(0) > 0);
     assert!(result.provider_request_id.is_some());
+}
+
+// What a person set of a deployment's serving goes in OpenAI's words, each refused by name
+// left out from then on and told of once, and the rest kept.
+#[tokio::test]
+async fn a_setting_its_server_refuses_is_left_out_and_said() {
+    use oath_core::inference::{ServedSetting, Speed};
+    use oath_inference::serving::{ReasoningMode, Serving, Verbosity};
+    let server = support::Server::answering(
+        |body| {
+            if body.pointer("/reasoning/mode").is_some() {
+                return support::Reply::new(
+                    400,
+                    json!({ "error": { "type": "invalid_request_error", "code":
+                        "unsupported_parameter", "param": "reasoning.mode", "message":
+                        "Unsupported parameter: 'reasoning.mode' is not supported with this model." } }),
+                    "x-request-id",
+                    "req_1",
+                );
+            }
+            support::Reply::new(200, answer(json!([said("done")])), "x-request-id", "req_2")
+        },
+        "/v1/responses",
+    )
+    .await;
+    let adapter = adapter_at(&server.url, Some(KEY)).served_as(Serving {
+        speed: Some(Speed::Ultrafast),
+        verbosity: Some(Verbosity::Low),
+        mode: Some(ReasoningMode::Pro),
+        ..Serving::default()
+    });
+    let result = adapter.invoke(request()).await.unwrap();
+    assert_eq!(
+        result.learned,
+        Some(ServingNote::SettingRefused {
+            setting: ServedSetting::ReasoningMode
+        })
+    );
+    let after = adapter.invoke(request()).await.unwrap();
+    assert_eq!(after.learned, None);
+    let sent = server.requests();
+    assert_eq!(sent.len(), 3);
+    for one in &sent {
+        assert_eq!(one.body["service_tier"], "ultrafast");
+        assert_eq!(one.body["text"]["verbosity"], "low");
+    }
+    assert_eq!(sent[2].body.pointer("/reasoning/mode"), None);
 }

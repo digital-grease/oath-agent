@@ -221,6 +221,7 @@ pub mod routing;
 pub mod scale;
 pub mod script;
 pub mod scripted;
+pub mod serving;
 pub mod sse;
 pub mod transcription;
 pub mod validation;

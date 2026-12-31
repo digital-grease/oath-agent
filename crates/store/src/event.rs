@@ -498,6 +498,14 @@ pub enum StateMutation {
         /// The level, who set it and when, or none for the host's default.
         reasoning: Option<oath_core::session::SessionReasoning>,
     },
+    /// Set or clear the speed a person set for a session's calls. Commits with
+    /// `session.speed.set`.
+    SetSessionSpeed {
+        /// The session.
+        session_id: oath_core::ids::SessionId,
+        /// The speed, who set it and when, or none for each deployment's own.
+        speed: Option<oath_core::session::SessionSpeed>,
+    },
     /// Record a grant the host minted.
     ///
     /// Commits with `capability.grant.issued`. Build both from one
@@ -2151,6 +2159,9 @@ fn apply_mutation(
             reasoning,
         } => {
             session::set_reasoning(tx, *session_id, reasoning.as_ref(), now)?;
+        }
+        StateMutation::SetSessionSpeed { session_id, speed } => {
+            session::set_speed(tx, *session_id, speed.as_ref(), now)?;
         }
         StateMutation::SetProjectionOffset {
             projector,

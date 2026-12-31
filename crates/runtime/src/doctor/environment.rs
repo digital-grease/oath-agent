@@ -21,6 +21,8 @@
 //! - `credential_source_missing`, information: the file or program a
 //!   deployment's cloud identity comes from is not there, nothing read of the
 //!   one and the other not run ([`credential_sources`]);
+//! - `model_leaving`, information, with `--deployments`: a model a deployment serves that
+//!   its provider's listing says is being taken out of service, and when.
 //! - `model_takes_more`, information: a declared model whose provider says it reads
 //!   what its entry does not say it does ([`undeclared`]);
 //! - `socket_path_too_long`, a defect;
@@ -681,12 +683,63 @@ pub async fn deployments(directories: &oath_extensions::ExtensionDirectories) ->
         .await
         {
             Ok(listing) => {
-                if listing
+                let served = listing
                     .models
                     .iter()
-                    .any(|listed| listed.id == deployment.provider_model)
-                {
+                    .find(|listed| listed.id == deployment.provider_model);
+                if let Some(listed) = served {
                     checked.reached.push(deployment.name.clone());
+                    let mut listed = listed.clone();
+                    // As it stands: a check loads no model.
+                    crate::first_run::served_window(
+                        &target.endpoint,
+                        key.as_ref(),
+                        target.local_network,
+                        false,
+                        &mut listed,
+                    )
+                    .await;
+                    let declared = declared
+                        .models
+                        .iter()
+                        .find(|model| model.name == deployment.model)
+                        .map(|model| model.context_limit);
+                    if let (Some(server), Some(reads), Some(declared)) =
+                        (listed.server, listed.context_limit, declared)
+                        && reads < declared
+                    {
+                        checked.findings.push(EnvironmentFinding::new(
+                            FindingKind::WindowServedShorter,
+                            format!("deployment {}", deployment.name),
+                            format!(
+                                "{}: its server reads {reads} tokens of {} at once, and \
+                                 models.toml says {declared}",
+                                deployment.name,
+                                one_line(&deployment.provider_model)
+                            ),
+                            Some(format!(
+                                "{}, or set the model's `context_limit` to {reads}",
+                                server.to_read_more()
+                            )),
+                        ));
+                    }
+                    if let Some(leaving) = &listed.leaving {
+                        checked.findings.push(EnvironmentFinding::new(
+                            FindingKind::ModelLeaving,
+                            format!("deployment {}", deployment.name),
+                            format!(
+                                "{} serves {}: {}",
+                                deployment.name,
+                                one_line(&deployment.provider_model),
+                                leaving.said()
+                            ),
+                            Some(
+                                "`oath model add` declares another, and `[routing]` or a pin \
+                                 chooses it"
+                                    .to_owned(),
+                            ),
+                        ));
+                    }
                 } else {
                     checked.findings.push(unreachable(
                         oath_inference::error::ErrorClass::NotFound,

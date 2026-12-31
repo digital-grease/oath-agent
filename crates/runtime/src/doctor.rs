@@ -138,8 +138,22 @@ pub fn deployments_that_serve_less(
                 "refused a turn's calls as calls while its model reasons, so each is written out \
                  as text with its result"
             }
-            // What a call costs, not what a deployment does without.
-            ServingNote::LongPrompt { .. } => continue,
+            ServingNote::OrdinarySpeed { for_now: false } => {
+                "refused a faster speed, so its calls go at the ordinary one"
+            }
+            ServingNote::SettingRefused { setting } => match setting {
+                oath_core::inference::ServedSetting::Verbosity => {
+                    "refused `verbosity`, so its calls go without it"
+                }
+                oath_core::inference::ServedSetting::ReasoningMode => {
+                    "refused `reasoning_mode`, so its calls go without it"
+                }
+            },
+            ServingNote::RanElsewhere => "ran a call elsewhere than `inference_geo` says",
+            // What a call costs or how soon it comes, not what a deployment does without.
+            ServingNote::LongPrompt { .. } | ServingNote::OrdinarySpeed { for_now: true } => {
+                continue;
+            }
         };
         if now.saturating_duration_since(event.recorded_at) <= SERVED_LESS {
             last.insert((noted.deployment, less), event.recorded_at);

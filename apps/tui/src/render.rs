@@ -18,7 +18,7 @@ mod undo;
 pub use answers::{
     answer_letter, answer_named, answer_word, answerable, approval_whole_lines, budget_lines,
     model_choices, model_lines, reach_lines, reach_words, reasoning_lines, reasoning_set_lines,
-    reasoning_words, status_lines, usage_lines,
+    reasoning_words, speed_lines, speed_set_lines, status_lines, usage_lines,
 };
 pub use calls::{
     CallBrief, CallOutcome, OUTCOME_HEAD, SUMMARY_VALUE, call_brief, call_outcome, call_summary,
@@ -1622,6 +1622,7 @@ mod tests {
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
+            speed: None,
         };
         let mut lines = Lines(Vec::new());
         lines.snapshot(&snapshot, false);
@@ -1900,6 +1901,7 @@ mod tests {
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
+            speed: None,
         };
         let mut lines = Lines(Vec::new());
         lines.snapshot(&snapshot, false);
@@ -2618,6 +2620,7 @@ mod tests {
             held_back_tools: Vec::new(),
             continued_in: None,
             cursor: oath_protocol::cursor::EventCursor::BEGINNING,
+            speed: None,
         }
     }
 }

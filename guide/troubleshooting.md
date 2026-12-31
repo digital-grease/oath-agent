@@ -47,6 +47,8 @@ every folder's path a short digest, the home `~`, and no credential.
 | `file_program_missing` | nothing: what an agent is not shown of a file it looks at, how an Office file's pages look or what is seen in a video | install what you want of `libreoffice`, `ffmpeg`, `tesseract` and `libheif` |
 | `keyring_unreachable` | nothing: keys are kept in protected files instead | start a Secret Service in your session, with `DBUS_SESSION_BUS_ADDRESS` set, or keep the files |
 | `credential_source_missing` | a deployment with no key: the file its identity token is read from, or the program that prints it, is not there | put it there, or name where it is in `credentials.toml`; then `oath model probe <deployment>` |
+| `model_leaving` | with `--deployments`: the provider of a model you use says it is taking it out of service, and when | `oath model add` the one that follows it, and take the old entry out |
+| `window_served_shorter` | with `--deployments`: a server of yours reads less of its model at once than your entry says, so what is past it is cut or refused | what the finding names for your server ([Models on your own machine](local-models.md)), or a smaller `context_limit` |
 | `model_takes_more` | nothing: your model reads documents, sound or video that its entry in `models.toml` does not say it does, so it is shown them as pictures and words | add what the finding names to its `modalities`, then `oath model probe <deployment>` |
 | `socket_path_too_long` | no daemon can start | set a shorter `XDG_RUNTIME_DIR`, or name a socket with `--socket` |
 | `deployment_unreachable` | a deployment whose provider did not list its model, with `--deployments` | `oath model probe <deployment>`; `oath model discover <deployment>` |
