@@ -133,6 +133,8 @@ impl Lab {
                 argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                 cwd: None,
                 timeout_ms: Some(30_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
     }
@@ -800,6 +802,8 @@ fn a_last_walk_left_incomplete_keeps_its_watch_until_a_turns_end_walk_sets_the_p
                 ],
                 cwd: None,
                 timeout_ms: Some(30_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap();

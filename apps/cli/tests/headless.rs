@@ -401,6 +401,64 @@ fn no_wait_ends_promptly_with_six_and_the_turn_goes_on_once_answered() {
     }
 }
 
+// `oath session say` speaks to the turn at work, which waits here on an approval, reads the words once
+// that is settled and answers with them in mind; with no turn at work it says nothing, and that it
+// did not, ending in failure so a script knows.
+#[test]
+fn words_said_from_a_command_reach_the_turn_at_work_and_only_one_at_work() {
+    let lab = Lab::new();
+    let session = lab.session();
+    let script = lab.script("say.json", &[exec(), answer("ran it, docs and all")]);
+    let (_daemon, socket) = lab.daemon(&script);
+    let say = |arguments: &[&str]| {
+        let mut all = vec!["session", "say", session.as_str()];
+        all.extend(arguments);
+        lab.oath(Some(&socket), &all)
+    };
+    let nobody = say(&["and its docs"]);
+    assert!(!nobody.status.success(), "{}", said(&nobody));
+    assert!(
+        String::from_utf8_lossy(&nobody.stderr).contains("nothing was said"),
+        "{}",
+        said(&nobody)
+    );
+    let waited = within(
+        lab.command(
+            Some(&socket),
+            &[
+                "session",
+                "prompt",
+                &session,
+                "run it",
+                "--no-wait",
+                "--json",
+            ],
+        ),
+        Duration::from_secs(30),
+    );
+    assert_eq!(waited.status.code(), Some(6), "{}", said(&waited));
+    let records = json_lines(&waited);
+    let waiting = records.iter().find(|r| r["type"] == "waiting").unwrap();
+    let approval = waiting["approvals"][0].as_str().unwrap().to_owned();
+    let told = say(&["and its docs"]);
+    assert!(told.status.success(), "{}", said(&told));
+    assert!(
+        String::from_utf8_lossy(&told.stdout).contains("the turn reads it once"),
+        "{}",
+        said(&told)
+    );
+    let resolved = lab.oath(Some(&socket), &["approval", "resolve", &approval, "once"]);
+    assert!(resolved.status.success(), "{}", said(&resolved));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !lab.outcomes().contains(&LoopOutcome::TurnComplete) {
+        assert!(Instant::now() < deadline, "{:?}", lab.outcomes());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let shown = lab.oath(Some(&socket), &["events", "--session", &session]);
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(shown.contains("turn.message.heard"), "{shown}");
+}
+
 // Through a daemon, as in process, a person's Ctrl-C at `oath session prompt`
 // cancels the turn it follows, withdrawing the question the turn waits on, and
 // the command ends with 130 once the turn has. Before, the command ended and

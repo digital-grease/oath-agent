@@ -174,10 +174,14 @@ use oath_core::ids::{CredentialBindingId, SessionId, TaskId};
 use oath_core::inference::{Modality, ModelConstraints, ReasoningIntensity};
 use oath_core::time::SystemClock;
 use oath_protocol::client::Client;
-use oath_protocol::command::{Request, Response, SessionCreateParams, SessionPromptParams};
+use oath_protocol::command::{
+    Request, Response, SessionCreateParams, SessionPromptParams, SessionSayParams,
+};
 use oath_protocol::cursor::EventCursor;
+use oath_protocol::dto::SaidTo;
 use oath_protocol::transport::Endpoint;
 use oath_runtime::live::{AnthropicDeployment, CredentialBinding};
+use oath_runtime::session::Said;
 use oath_runtime::{
     Cancellation, InProcessSessionRuntime, ModelSource, RuntimeConfig, SessionRuntime,
     tool_capabilities,
@@ -1545,6 +1549,32 @@ enum SessionCommand {
         /// the turn to run there.
         #[arg(long, conflicts_with = "no_wait")]
         detach: bool,
+
+        #[command(flatten)]
+        run: RunArgs,
+    },
+    /// Say something to a session's turn as it works.
+    ///
+    /// The turn reads it once what it is doing is done, a command that runs on
+    /// going on beside it, and goes on with it in mind; one that waits for a
+    /// process or an agent goes on at once, and one that asked you something
+    /// takes it as the answer. With `--now` the answer it is writing ends where
+    /// it is, and so does what it is running. Where no turn is at work, nothing
+    /// is said, and `oath session prompt` starts one.
+    Say {
+        /// The session.
+        session: SessionRef,
+
+        /// What to say; `-`, or none with standard input not a terminal, reads
+        /// it from standard input.
+        words: Option<String>,
+
+        /// Stop what the turn is writing or running, to read this at once.
+        #[arg(long)]
+        now: bool,
+
+        #[command(flatten)]
+        attached: attaching::Attached,
 
         #[command(flatten)]
         run: RunArgs,
@@ -3538,6 +3568,79 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             })
         }
 
+        Command::Session(SessionCommand::Say {
+            session,
+            words,
+            now,
+            attached,
+            run,
+        }) => {
+            let text = headless::prompt_text(words.as_deref(), false)?;
+            let (session_id, now) = (session.id(), *now);
+            let (said_to, waits) = if let Some(endpoint) = remote.clone() {
+                let attachments = block_on_multi(attached.through(&endpoint, session_id))?;
+                let said = block_on_client(&endpoint, |client| async move {
+                    client
+                        .call(Request::SessionSay(SessionSayParams {
+                            session_id,
+                            text,
+                            attachments,
+                            integration_prompt: None,
+                            now,
+                        }))
+                        .await
+                })?;
+                match said {
+                    // The daemon has one that waits go on.
+                    Response::SessionSay(said) => (said.said_to, false),
+                    other => {
+                        return Err(CliError::UnexpectedResponse {
+                            method: other.method().as_str(),
+                        });
+                    }
+                }
+            } else {
+                refuse_if_a_daemon_is_serving(cli)?;
+                let runtime = build_runtime(cli, run)?;
+                let said = block_on_multi(async {
+                    let attachments = attached.here(&runtime, session_id).await?;
+                    runtime
+                        .say(
+                            oath_core::principal::LOCAL_USER,
+                            session_id,
+                            &text,
+                            attachments,
+                            None,
+                            now,
+                        )
+                        .await
+                        .map_err(CliError::Runtime)
+                })?;
+                match said {
+                    Said::ToTurn { waits, .. } => (SaidTo::Turn, waits),
+                    Said::Answered { waits } => (SaidTo::Question, waits),
+                    Said::NobodyWorks => (SaidTo::Nobody, false),
+                }
+            };
+            match said_to {
+                SaidTo::Turn if now => println!("the turn stops to read it"),
+                SaidTo::Turn => println!("the turn reads it once what it is doing is done"),
+                SaidTo::Question => println!("the turn has it as the answer to its question"),
+                SaidTo::Nobody => {
+                    return Err(CliError::Runtime(oath_runtime::RuntimeError::Refused(
+                        format!(
+                            "no turn of the session is at work, so nothing was said; `oath \
+                             session prompt {session_id}` starts one with it"
+                        ),
+                    )));
+                }
+            }
+            if waits {
+                println!("it waits; `oath session resume {session_id}` has it go on");
+            }
+            Ok(())
+        }
+
         Command::Session(SessionCommand::New { objective, run }) => {
             // Nothing is recorded that nothing can serve: `session new` names
             // no model, so one must be declared.
@@ -4027,7 +4130,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     vec![oath_protocol::envelope::ClientCapability::SupportsMarkdown],
                 )
                 .await?;
-                let shell = oath_tui::Shell::new(Arc::new(client), session.id());
+                // Lines nobody types at a terminal are prompts, each once the
+                // turn before it ended.
+                let typed = std::io::IsTerminal::is_terminal(&std::io::stdin());
+                let shell = oath_tui::Shell::new(Arc::new(client), session.id())
+                    .taking_lines_one_by_one(!typed);
                 let settings = &config_in_effect().settings;
                 let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
                 let mut renderer = oath_tui::LineRenderer::new(std::io::stdout())
@@ -4663,6 +4770,7 @@ fn references_of(command: &Command) -> reference::References<'_> {
         | Command::Policy(PolicyCommand::Explain { session, .. })
         | Command::Session(
             SessionCommand::Prompt { session, .. }
+            | SessionCommand::Say { session, .. }
             | SessionCommand::Resume { session, .. }
             | SessionCommand::Cancel { session, .. }
             | SessionCommand::Close { session, .. }

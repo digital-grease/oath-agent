@@ -80,6 +80,9 @@ pub enum Method {
     /// Send a user message and schedule a continuation.
     #[serde(rename = "session.prompt")]
     SessionPrompt,
+    /// Say something to a session's turn as it works: the person's act.
+    #[serde(rename = "session.say")]
+    SessionSay,
     /// Stop new continuations without losing state.
     #[serde(rename = "session.pause")]
     SessionPause,
@@ -342,6 +345,7 @@ impl Method {
             Self::SessionAttach => "session.attach",
             Self::SessionDetach => "session.detach",
             Self::SessionPrompt => "session.prompt",
+            Self::SessionSay => "session.say",
             Self::SessionPause => "session.pause",
             Self::SessionResume => "session.resume",
             Self::SessionCancel => "session.cancel",
@@ -416,6 +420,7 @@ impl Method {
             Self::SessionAttach,
             Self::SessionDetach,
             Self::SessionPrompt,
+            Self::SessionSay,
             Self::SessionPause,
             Self::SessionResume,
             Self::SessionCancel,
@@ -495,6 +500,7 @@ impl Method {
                 | Self::SessionAttach
                 | Self::SessionDetach
                 | Self::SessionPrompt
+                | Self::SessionSay
                 | Self::SessionCancel
                 | Self::SessionResume
                 | Self::SessionPause
@@ -675,6 +681,27 @@ pub struct SessionPromptParams {
     pub intent: Option<crate::dto::TurnIntent>,
 }
 
+/// Parameters for [`Method::SessionSay`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSayParams {
+    /// Which session.
+    pub session_id: SessionId,
+    /// What the person says.
+    pub text: String,
+    /// What their editor attached, as on [`SessionPromptParams`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PromptAttachment>,
+    /// The MCP prompt they invoke with it, as on [`SessionPromptParams`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_prompt: Option<IntegrationPromptRequest>,
+    /// Whether the turn is to hear it at once: the answer it is writing ends
+    /// where it is, and so does what it is running. Omitted, it hears it once
+    /// the answer it is making is carried out, and a command that runs on is
+    /// let go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub now: bool,
+}
+
 /// An MCP prompt a person invokes: the integration by its configured name, the
 /// prompt by its server's name for it, and the arguments the person gave, each a
 /// string, at most sixteen of 4,000 characters.
@@ -780,6 +807,17 @@ pub struct SessionPromptResult {
     /// The position at which the message was recorded, so a client can
     /// correlate its own submission with the event stream.
     pub cursor: EventCursor,
+}
+
+/// Result of [`Method::SessionSay`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSayResult {
+    /// Who has it. Where that is nobody, nothing was recorded, and it is
+    /// [`Method::SessionPrompt`] that says it.
+    pub said_to: crate::dto::SaidTo,
+    /// Where it was recorded as said to the turn, where it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<EventCursor>,
 }
 
 /// Parameters for [`Method::SessionCancel`].
@@ -3056,6 +3094,9 @@ pub enum Request {
     /// See [`SessionPromptParams`].
     #[serde(rename = "session.prompt")]
     SessionPrompt(SessionPromptParams),
+    /// See [`SessionSayParams`].
+    #[serde(rename = "session.say")]
+    SessionSay(SessionSayParams),
     /// See [`SessionCancelParams`].
     #[serde(rename = "session.cancel")]
     SessionCancel(SessionCancelParams),
@@ -3246,6 +3287,7 @@ impl Request {
             Self::SessionAttach(_) => Method::SessionAttach,
             Self::SessionDetach(_) => Method::SessionDetach,
             Self::SessionPrompt(_) => Method::SessionPrompt,
+            Self::SessionSay(_) => Method::SessionSay,
             Self::SessionCancel(_) => Method::SessionCancel,
             Self::SessionResume(_) => Method::SessionResume,
             Self::SessionPause(_) => Method::SessionPause,
@@ -3415,6 +3457,9 @@ pub enum Response {
     /// See [`SessionPromptResult`].
     #[serde(rename = "session.prompt")]
     SessionPrompt(SessionPromptResult),
+    /// See [`SessionSayResult`].
+    #[serde(rename = "session.say")]
+    SessionSay(SessionSayResult),
     /// Cancelling returns nothing; the outcome arrives as events.
     #[serde(rename = "session.cancel")]
     SessionCancel,
@@ -3605,6 +3650,7 @@ impl Response {
             Self::SessionAttach(_) => Method::SessionAttach,
             Self::SessionDetach => Method::SessionDetach,
             Self::SessionPrompt(_) => Method::SessionPrompt,
+            Self::SessionSay(_) => Method::SessionSay,
             Self::SessionCancel => Method::SessionCancel,
             Self::SessionResume => Method::SessionResume,
             Self::SessionPause(_) => Method::SessionPause,
@@ -3778,6 +3824,13 @@ mod tests {
             Request::SessionResume(SessionResumeParams {
                 session_id: SessionId::generate(),
                 intent: None,
+            }),
+            Request::SessionSay(SessionSayParams {
+                session_id: SessionId::generate(),
+                text: "and its docs".into(),
+                attachments: Vec::new(),
+                integration_prompt: None,
+                now: true,
             }),
             Request::SessionPause(SessionPauseParams {
                 session_id: SessionId::generate(),

@@ -42,6 +42,11 @@ pub enum StoreError {
     #[error(transparent)]
     Domain(#[from] DomainError),
 
+    /// A turn that answered did not end: something was said to it that its model has not been
+    /// given.
+    #[error("turn {0} has been said something it has not heard")]
+    Unheard(oath_core::ids::TurnId),
+
     /// Another writer advanced the stream first.
     ///
     /// An event and its state update commit together, so a losing writer must

@@ -684,6 +684,12 @@ impl TurnBudget {
         Ok(cap.map(|cap| cap.min(output_limit)))
     }
 
+    /// The turn was given something new to work on: its count of steps that changed nothing
+    /// begins again.
+    pub(crate) fn is_moved(&mut self) {
+        self.spend.no_progress_iterations = 0;
+    }
+
     /// Record whether the last iteration changed anything.
     ///
     /// "no task-state delta across N iterations". A loop calling the same tool

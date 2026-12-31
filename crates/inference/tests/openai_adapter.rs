@@ -159,6 +159,7 @@ fn with_calls(mut request: InferenceRequest) -> InferenceRequest {
         arguments: format!(r#"{{"path":"{path}"}}"#),
         response,
         failed,
+        place: None,
     };
     request.context.messages.extend([
         message(SemanticRole::ToolObservation, "RESULT A").answering(call(
@@ -1241,6 +1242,7 @@ async fn an_answers_calls_go_back_in_the_models_order_with_each_reasoning_before
         arguments: arguments.to_owned(),
         response: 0,
         failed: false,
+        place: None,
     };
     let mut carrying = two_tools()
         .keeping_reasoning(true)
@@ -1715,7 +1717,10 @@ async fn an_answer_that_kept_no_reasoning_says_why() {
             ReasoningUnkept::Unencrypted,
         ),
         (
-            answer(json!([encrypted("rs_a", "ENC-A"), said("all done")])),
+            answer(json!([
+                called("call_1", "a.py"),
+                encrypted("rs_a", "ENC-A")
+            ])),
             ReasoningUnkept::NotBeforeACall,
         ),
     ] {
@@ -1728,6 +1733,16 @@ async fn an_answer_that_kept_no_reasoning_says_why() {
         assert_eq!(result.reasoning_unkept, Some(why), "{body}");
         assert!(!why.to_string().contains("ENC-"), "{why}");
     }
+    // One that only speaks may be gone on from, by what its person says next, so its reasoning
+    // is kept too.
+    let body = answer(json!([encrypted("rs_a", "ENC-A"), said("all done")]));
+    let server = Server::start(Reply::ok(body)).await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap();
+    assert_eq!(result.reasoning_unkept, None);
+    assert_eq!(result.reasoning_state.map(|state| state.len()), Some(1));
 }
 
 // What a person reading a probe is told of an answer that held no reasoning,

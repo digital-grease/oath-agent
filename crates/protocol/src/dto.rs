@@ -1006,6 +1006,18 @@ pub struct ProgramTaskSummary {
     pub artifact_id: Option<ArtifactId>,
 }
 
+/// Who has what a person said to a session's turn as it worked (converted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SaidTo {
+    /// The turn, which gives it to its model.
+    Turn,
+    /// The turn, as the answer to what it had asked its person.
+    Question,
+    /// Nobody: no turn of the session is at work.
+    Nobody,
+}
+
 /// Where what a person told an agent program is (converted).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -2897,6 +2909,7 @@ mod tests {
             operation_id,
             tool_name: "exec".into(),
             arguments,
+            place: None,
         };
         let inline = requested(
             operation,
@@ -2971,6 +2984,7 @@ mod tests {
             operation_id,
             tool_name: "exec".into(),
             arguments,
+            place: None,
         };
         let inline = requested(
             operation,
@@ -4974,6 +4988,8 @@ pub enum CutBy {
     ContextWindow,
     /// The connection to its provider was lost, or went quiet.
     CallFailed,
+    /// Its person said something its turn was to hear at once.
+    PersonSpoke,
 }
 
 impl CutBy {
@@ -4988,6 +5004,7 @@ impl CutBy {
             Self::CallFailed => {
                 "cut off where the connection to its provider was lost: none of its tool calls ran"
             }
+            Self::PersonSpoke => "cut off where you spoke: none of its tool calls ran",
         }
     }
 }
@@ -4999,6 +5016,7 @@ impl From<oath_core::event::CutBy> for CutBy {
             C::OutputLimit => Self::OutputLimit,
             C::ContextWindow => Self::ContextWindow,
             C::CallFailed => Self::CallFailed,
+            C::PersonSpoke => Self::PersonSpoke,
         }
     }
 }
@@ -5830,6 +5848,8 @@ pub struct Vocabularies {
     pub program_plan_status: ProgramPlanState,
     /// See [`ProgramReached`]: `program_task.tell` and `program_task.resume`.
     pub program_reached: ProgramReached,
+    /// See [`SaidTo`]: `session.say`.
+    pub said_to: SaidTo,
 }
 
 // ── Undo of the main agent's edits ─────────────────────────

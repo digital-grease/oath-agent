@@ -1033,7 +1033,7 @@ impl Inner {
         let ledger = parts.ledger();
         let started = *parts.started.lock().unwrap_or_else(PoisonError::into_inner);
         let (operation_id, requested) =
-            ledger.requested(call, &call.arguments, within.unwrap_or(started))?;
+            ledger.requested(call, &call.arguments, None, within.unwrap_or(started))?;
         let mut last = requested;
         let context = parts.context(parts.task.task_id, operation_id, requested);
         // What may not leave this host is refused before anything is asked.

@@ -28,16 +28,16 @@ use oath_store::artifact::{ArtifactStore, LocalCasArtifactStore};
 use oath_store::repository::{agent, agent_message, inference, session};
 use oath_store::{Database, DatabaseConfig, EventQuery, EventStore, EventWriter};
 
-struct Lab {
+pub(crate) struct Lab {
     dir: crate::scratch::Scratch,
-    db: Arc<Database>,
+    pub(crate) db: Arc<Database>,
     writer: Arc<EventWriter>,
     artifacts: Arc<dyn ArtifactStore>,
     clock: Arc<FixedClock>,
 }
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace/src")).unwrap();
         std::fs::write(dir.path().join("workspace/src/lib.rs"), "pub fn add() {}\n").unwrap();
@@ -66,7 +66,7 @@ impl Lab {
     }
 
     /// A host whose turns may make at most `max_calls` model calls.
-    fn host_with(
+    pub(crate) fn host_with(
         &self,
         turns: &[serde_json::Value],
         max_calls: Option<u64>,
@@ -95,7 +95,7 @@ impl Lab {
         .unwrap()
     }
 
-    fn events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
+    pub(crate) fn events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
         oath_store::SqliteEventStore::from_writer(&self.writer)
             .read(&EventQuery::for_session(session_id))
             .unwrap()

@@ -102,6 +102,23 @@
       ]
     },
     {
+      "description": "See [`SessionSayResult`].",
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "const": "session.say"
+        },
+        "result": {
+          "$ref": "#/$defs/SessionSayResult"
+        }
+      },
+      "required": [
+        "method",
+        "result"
+      ]
+    },
+    {
       "description": "Cancelling returns nothing; the outcome arrives as events.",
       "type": "object",
       "properties": {
@@ -3659,6 +3676,50 @@
       },
       "required": [
         "cursor"
+      ]
+    },
+    "SessionSayResult": {
+      "description": "Result of [`Method::SessionSay`].",
+      "type": "object",
+      "properties": {
+        "said_to": {
+          "description": "Who has it. Where that is nobody, nothing was recorded, and it is\n[`Method::SessionPrompt`] that says it.",
+          "$ref": "#/$defs/SaidTo"
+        },
+        "cursor": {
+          "description": "Where it was recorded as said to the turn, where it was.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventCursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "said_to"
+      ]
+    },
+    "SaidTo": {
+      "description": "Who has what a person said to a session's turn as it worked (converted).",
+      "oneOf": [
+        {
+          "description": "The turn, which gives it to its model.",
+          "type": "string",
+          "const": "TURN"
+        },
+        {
+          "description": "The turn, as the answer to what it had asked its person.",
+          "type": "string",
+          "const": "QUESTION"
+        },
+        {
+          "description": "Nobody: no turn of the session is at work.",
+          "type": "string",
+          "const": "NOBODY"
+        }
       ]
     },
     "SessionPauseResult": {

@@ -71,7 +71,10 @@ pub fn transcript_tail(
     exclude: Option<EventId>,
 ) -> StoreResult<Vec<TranscriptEntry>> {
     let mut entries = Vec::new();
-    for envelope in events.read(&EventQuery::for_session(session_id))? {
+    let all = events.read(&EventQuery::for_session(session_id))?;
+    let since = SaidSince::of(&all);
+    for envelope in &all {
+        entries.extend(since.at(envelope).map(|(_, entry)| entry));
         if Some(envelope.id) == exclude {
             continue;
         }
@@ -108,7 +111,10 @@ pub fn transcript_tail_kept(
     undone: &[oath_store::repository::memory::UndoneSpan],
 ) -> StoreResult<Vec<TranscriptEntry>> {
     let mut entries = Vec::new();
-    for envelope in without_declined(events.read(&EventQuery::for_session(session_id))?) {
+    let all = without_declined(events.read(&EventQuery::for_session(session_id))?);
+    let since = SaidSince::of(&all);
+    for envelope in &all {
+        entries.extend(since.at(envelope).map(|(_, entry)| entry));
         if undone.iter().any(|span| span.covers(envelope.global_seq)) {
             continue;
         }
@@ -131,15 +137,73 @@ pub fn transcript_tail_kept(
     Ok(entries)
 }
 
+/// What a person said to a session's turns as they worked, where a transcript shows it: once its
+/// turn's model was given it, since what the model said before that was said without it; or,
+/// where none was, when it was said.
+struct SaidSince<'e> {
+    messages: std::collections::HashMap<EventId, &'e oath_core::event::UserMessageReceived>,
+    heard: std::collections::HashSet<EventId>,
+}
+
+impl<'e> SaidSince<'e> {
+    fn of(all: &'e [oath_core::event::EventEnvelope]) -> Self {
+        Self {
+            messages: all
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    DomainEvent::TurnMessageReceived(said) => Some((event.id, &said.message)),
+                    _ => None,
+                })
+                .collect(),
+            heard: crate::session::heard_in(all),
+        }
+    }
+
+    /// What is shown at `event`, each by the event it was recorded in.
+    fn at(
+        &self,
+        event: &oath_core::event::EventEnvelope,
+    ) -> impl Iterator<Item = (EventId, TranscriptEntry)> {
+        let shown: Vec<EventId> = match &event.payload {
+            DomainEvent::TurnMessageHeard(given) => given.messages.clone(),
+            DomainEvent::TurnMessageReceived(_) if !self.heard.contains(&event.id) => {
+                vec![event.id]
+            }
+            _ => Vec::new(),
+        };
+        shown
+            .into_iter()
+            .filter_map(|id| {
+                Some((
+                    id,
+                    TranscriptEntry {
+                        speaker: "user",
+                        text: render_message(self.messages.get(&id)?),
+                    },
+                ))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+}
+
 /// What the transcript says of an assistant message: its text, marked where it
 /// was cut off, so the model reads it as the clients show it.
 fn assistant_text(message: &oath_core::event::AssistantMessageCompleted) -> String {
-    let text = render_content(&message.content);
+    marked(render_content(&message.content), message)
+}
+
+/// `text`, what `message` says, marked where it was cut off.
+pub(crate) fn marked(
+    text: String,
+    message: &oath_core::event::AssistantMessageCompleted,
+) -> String {
     let by = match message.cut() {
         None => return text,
         Some(CutBy::OutputLimit) => "at the output limit",
         Some(CutBy::ContextWindow) => "where it filled the window",
         Some(CutBy::CallFailed) => "where its call failed",
+        Some(CutBy::PersonSpoke) => "where the person spoke",
     };
     format!("{text}\n[this answer was cut off {by}; none of its tool calls ran]")
 }
@@ -189,21 +253,30 @@ pub fn recent(
 /// written with stand in the turn, not in the transcript: each message, with
 /// which of the turn's model calls wrote it, counted from 0 as they started. Of
 /// the answers `answered` names alone, those whose calls the turn still holds a
-/// result of; and never one cut off, whose calls none ran.
+/// result of; and none cut off, whose calls none ran, but one cut off where its
+/// person spoke, whose words stand after it.
 #[must_use]
 pub fn words_beside<'e>(
     all: &'e [oath_core::event::EventEnvelope],
     turn: oath_core::ids::TurnId,
     answered: &std::collections::BTreeSet<u32>,
-) -> Vec<(u32, EventId, &'e ContentRef)> {
+) -> Vec<(
+    u32,
+    EventId,
+    &'e oath_core::event::AssistantMessageCompleted,
+)> {
     let mut started = 0_u32;
     let mut found = Vec::new();
     for envelope in all.iter().filter(|event| event.turn_id == Some(turn)) {
         match &envelope.payload {
             DomainEvent::InferenceInvocationStarted(_) => started = started.saturating_add(1),
-            DomainEvent::AssistantMessageCompleted(message) if !message.cut_off => {
+            DomainEvent::AssistantMessageCompleted(message)
+                if message
+                    .cut()
+                    .is_none_or(|by| by == oath_core::event::CutBy::PersonSpoke) =>
+            {
                 if let Some(response) = started.checked_sub(1).filter(|at| answered.contains(at)) {
-                    found.push((response, envelope.id, &message.content));
+                    found.push((response, envelope.id, message));
                 }
             }
             _ => {}
@@ -222,9 +295,19 @@ pub fn recent_from(
     tail_messages: usize,
 ) -> Recent {
     let mut messages: Vec<(usize, TranscriptEntry)> = Vec::new();
+    let since = SaidSince::of(all);
     for (index, envelope) in all.iter().enumerate() {
         if exclude.contains(&envelope.id) {
             continue;
+        }
+        // What was said to the turn compiled for stands in it, where it was said.
+        if envelope.turn_id != current || current.is_none() {
+            messages.extend(
+                since
+                    .at(envelope)
+                    .filter(|said| !exclude.contains(&said.0))
+                    .map(|(_, entry)| (index, entry)),
+            );
         }
         let entry = match &envelope.payload {
             // Where a model declined, in place of what was asked and what came
@@ -315,6 +398,7 @@ pub fn recent_from(
                     carried: true,
                     notes: Vec::new(),
                     asked: None,
+                    after: None,
                 });
             }
             // Failed, cancelled or unknown, each said as the host said it.
@@ -338,6 +422,7 @@ pub fn recent_from(
                     carried: true,
                     notes: Vec::new(),
                     asked: None,
+                    after: None,
                 });
             }
         }
@@ -713,13 +798,18 @@ pub fn without_declined(
     if turns.is_empty() {
         return all;
     }
+    // Of what was said to a turn as it worked, what its model was given.
+    let heard = crate::session::heard_in(&all);
     all.into_iter()
         .filter(|event| {
             !(began.contains(&event.id)
+                || heard.contains(&event.id)
+                    && event.turn_id.is_some_and(|turn| turns.contains(&turn))
                 || event.turn_id.is_some_and(|turn| turns.contains(&turn))
                     && matches!(
                         event.payload,
                         DomainEvent::UserMessageReceived(_)
+                            | DomainEvent::TurnMessageHeard(_)
                             | DomainEvent::AssistantMessageCompleted(_)
                             | DomainEvent::PersonQuestionAsked(_)
                             | DomainEvent::PersonQuestionAnswered(_)
@@ -747,15 +837,14 @@ pub fn undeclined_task<'t>(
         && all
             .iter()
             .filter(|event| began.contains(&event.id))
-            .any(|event| match &event.payload {
-                DomainEvent::UserMessageReceived(message) => {
+            .any(|event| {
+                event.payload.said_by_the_person().is_some_and(|message| {
                     let (ContentRef::Inline { text, .. }
                     | ContentRef::Artifact {
                         digest_text: text, ..
                     }) = &message.content;
                     text.trim().starts_with(objective)
-                }
-                _ => false,
+                })
             });
     if declined {
         std::borrow::Cow::Owned(Task {
@@ -804,12 +893,14 @@ pub fn transcript_fragment(entries: &[TranscriptEntry]) -> Option<FragmentSource
 
 /// The event types the transcript projection is built from.
 ///
-/// Named here so a reader can see that the projection covers exactly the two
-/// message events catalogue and nothing is quietly missing.
+/// Named here so a reader can see that the projection covers exactly the
+/// catalogue's message events and nothing is quietly missing.
 #[must_use]
 pub fn transcript_event_types() -> Vec<EventType> {
     [
         "session.user_message.received",
+        "turn.message.received",
+        "turn.message.heard",
         "session.assistant_message.completed",
     ]
     .into_iter()
@@ -1063,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn the_transcript_projection_covers_both_message_events() {
+    fn the_transcript_projection_covers_every_message_event() {
         let types: Vec<String> = transcript_event_types()
             .iter()
             .map(|t| t.as_str().to_owned())
@@ -1072,6 +1163,8 @@ mod tests {
             types,
             vec![
                 "session.user_message.received",
+                "turn.message.received",
+                "turn.message.heard",
                 "session.assistant_message.completed"
             ]
         );

@@ -68,6 +68,7 @@ fn unknown_exec(harness: &Harness, session_id: SessionId) -> OperationId {
                             serde_json::json!({ "program": "git", "args": ["push"] }).to_string(),
                         )
                         .unwrap(),
+                        place: None,
                     }),
                 )
                 .principal(LOCAL_USER)

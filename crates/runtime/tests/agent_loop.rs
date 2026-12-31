@@ -503,6 +503,154 @@ fn several_tool_calls_in_one_response_all_run() {
     );
 }
 
+// Neighbouring calls that only read run beside one another: each has started before any is
+// recorded as ended, and they are recorded in the order the model made them, a failure among
+// them included. What changes something waits for the reads before it, and the read after it
+// sees what it changed.
+#[test]
+fn neighbouring_reads_run_together_and_a_change_waits_its_turn() {
+    let read = |path: &str| serde_json::json!({ "path": path });
+    let h = Harness::with(&script(&[
+        tools(&[
+            ("1", "inspect.file", read("src/lib.rs")),
+            ("2", "inspect.file", read("src/missing.rs")),
+            ("3", "inspect.search", serde_json::json!({ "query": "add" })),
+            (
+                "4",
+                "patch",
+                serde_json::json!({
+                    "path": "src/lib.rs",
+                    "operations": [{ "op": "REPLACE_RANGE", "first_line": 2, "last_line": 2,
+                                     "content": "    a + b" }]
+                }),
+            ),
+            ("5", "inspect.file", read("src/lib.rs")),
+        ]),
+        text("fixed"),
+    ]));
+    let session = open(&h, "fix add");
+    let outcome = run(&h, session, "fix add");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(outcome.tool_calls, 5);
+
+    let mut requested = Vec::new();
+    let mut order = Vec::new();
+    for envelope in h.all_events() {
+        let mut step = |what: &str, operation| {
+            if let Some(at) = requested.iter().position(|known| *known == operation) {
+                order.push(format!("{what}{}", at + 1));
+            }
+        };
+        match envelope.payload {
+            DomainEvent::ToolCallRequested(call) => requested.push(call.operation_id),
+            DomainEvent::OperationStarted(started) => step("start", started.operation_id),
+            DomainEvent::OperationCompleted(done) => step("end", done.operation_id),
+            DomainEvent::OperationFailed(failed) => step("end", failed.operation_id),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        order,
+        [
+            "start1", "start2", "start3", "end1", "end2", "end3", "start4", "end4", "start5",
+            "end5"
+        ]
+    );
+    let shown = h
+        .all_events()
+        .into_iter()
+        .filter_map(|envelope| match envelope.payload {
+            DomainEvent::OperationCompleted(done) if done.operation_id == requested[4] => {
+                Some(format!("{done:?}"))
+            }
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(shown.contains("a + b"), "{shown}");
+}
+
+// A command that says it only reads runs beside another that does, and is held to its word: what
+// it would write is refused by its sandbox, and the folder is as it was.
+#[test]
+fn a_command_that_only_reads_runs_beside_another_and_can_write_nothing() {
+    let command = |script: &str| {
+        serde_json::json!({ "argv": ["/bin/sh", "-c", script], "reads_only": true,
+                            "timeout_ms": 20_000 })
+    };
+    let h = Harness::with(&script(&[
+        tools(&[
+            ("1", "exec", command("wc -l src/lib.rs")),
+            (
+                "2",
+                "exec",
+                command("echo changed > src/lib.rs || echo it cannot"),
+            ),
+            (
+                "3",
+                "exec",
+                serde_json::json!({ "argv": ["/bin/true"], "reads_only": true,
+                    "grants": [{ "capability": "network.connect",
+                                 "destinations": ["example.com:443"] }] }),
+            ),
+        ]),
+        text("looked"),
+    ]));
+    let before = h.workspace_file("src/lib.rs");
+    let session = open(&h, "look");
+    let outcome = run(&h, session, "look");
+    assert_eq!(outcome.outcome, LoopOutcome::TurnComplete);
+    assert_eq!(h.workspace_file("src/lib.rs"), before);
+    let (mut started, mut together, mut said) = (0, 0, String::new());
+    for envelope in h.all_events() {
+        match envelope.payload {
+            DomainEvent::OperationStarted(_) => {
+                started += 1;
+                together = together.max(started);
+            }
+            DomainEvent::OperationCompleted(done) => {
+                started -= 1;
+                said.push_str(&format!("{done:?}"));
+            }
+            DomainEvent::OperationFailed(failed) => {
+                said.push_str(&failed.error);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(together, 2, "both before either ended");
+    assert!(said.contains("it cannot"), "{said}");
+    assert!(said.contains("nothing of its own"), "{said}");
+}
+
+// The limit on an answer's calls counts each read of a group: those past it are refused, and
+// those before it run.
+#[test]
+fn reads_that_run_together_are_each_counted_against_the_turns_limit() {
+    let read = || serde_json::json!({ "path": "src/lib.rs" });
+    let h = Harness::configured(
+        &script(&[
+            tools(&[
+                ("1", "inspect.file", read()),
+                ("2", "inspect.search", serde_json::json!({ "query": "add" })),
+                ("3", "inspect.search", serde_json::json!({ "query": "sub" })),
+            ]),
+            text("enough"),
+        ]),
+        vec!["filesystem.read"],
+        TurnLimits {
+            max_tool_calls: Some(2),
+            ..TurnLimits::default()
+        },
+    );
+    let session = open(&h, "look");
+    let outcome = run(&h, session, "look");
+    assert_eq!(outcome.tool_calls, 2);
+    let types = h.event_types(session);
+    let count = |kind: &str| types.iter().filter(|known| *known == kind).count();
+    assert_eq!(count("operation.started"), 2);
+    assert_eq!(count("operation.completed"), 2);
+}
+
 #[test]
 fn a_tool_failure_is_fed_back_rather_than_ending_the_turn() {
     // Typed errors so the model can act on them. A failure the model never

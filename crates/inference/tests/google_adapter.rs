@@ -108,6 +108,7 @@ fn result(response: u32, path: &str) -> SemanticMessage {
         arguments: json!({ "path": path }).to_string(),
         response,
         failed: response == 1,
+        place: None,
     })
 }
 

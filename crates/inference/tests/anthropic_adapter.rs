@@ -153,6 +153,7 @@ fn with_calls(mut request: InferenceRequest) -> InferenceRequest {
         arguments: format!(r#"{{"path":"{path}"}}"#),
         response,
         failed,
+        place: None,
     };
     request.context.messages.extend([
         message(SemanticRole::ToolObservation, "RESULT A").answering(call(
@@ -350,6 +351,26 @@ async fn each_level_is_its_effort_with_adaptive_thinking_and_minimal_is_refused(
         .unwrap_err();
     assert_eq!(refused.class, ErrorClass::UnsupportedParameter);
     assert!(server.requests().is_empty(), "nothing was sent");
+}
+
+// What a model writes for its person beside its calls comes back empty unless
+// asked for: a call that owes them a reply asks, though they have it show
+// nothing of what it thinks as it works.
+#[tokio::test]
+async fn a_reply_owed_to_the_person_is_asked_for_whatever_is_shown_of_the_thinking() {
+    use oath_inference::configuration::ThinkingShown;
+    for (owed, thinking) in [
+        (false, json!({ "type": "adaptive" })),
+        (true, json!({ "type": "adaptive", "display": "updates" })),
+    ] {
+        let server = Server::start(Reply::ok(answer(json!([]), "end_turn"))).await;
+        adapter_at(&server.url, Some(KEY))
+            .with_thinking_shown(ThinkingShown::Off)
+            .invoke(request().owing_a_reply(owed))
+            .await
+            .unwrap();
+        assert_eq!(server.requests()[0].body["thinking"], thinking);
+    }
 }
 
 // A provider-native control, never an instruction. `OFF` turns thinking off for
@@ -1710,6 +1731,7 @@ fn answered(id: &str, path: &str, response: u32, failed: bool) -> oath_core::con
         arguments: format!(r#"{{"path":"{path}"}}"#),
         response,
         failed,
+        place: None,
     }
 }
 
@@ -2103,6 +2125,7 @@ async fn an_answers_calls_go_back_in_the_models_order_with_each_thinking_before_
         arguments: arguments.to_owned(),
         response: 0,
         failed: false,
+        place: None,
     };
     let mut asked = carried(two_tools(), vec![(0, state)]);
     // Compiled the other way about.
@@ -2158,6 +2181,7 @@ async fn an_answer_whose_thinking_does_not_fit_keeps_its_calls_in_the_models_ord
         arguments: arguments.to_owned(),
         response,
         failed: false,
+        place: None,
     };
     // The first answer's results compiled the other way about.
     let with_first = |asked: InferenceRequest| {
@@ -2499,7 +2523,7 @@ async fn an_answer_that_kept_no_thinking_says_why() {
             ReasoningUnkept::Unencrypted,
         ),
         (
-            json!([thought("all done", "SIG-A"), said("done")]),
+            json!([used("toolu_1", "a.py"), thought("all done", "SIG-A")]),
             ReasoningUnkept::NotBeforeACall,
         ),
     ] {
@@ -2511,6 +2535,16 @@ async fn an_answer_that_kept_no_thinking_says_why() {
         assert_eq!(result.reasoning_state, None, "{content}");
         assert_eq!(result.reasoning_unkept, Some(why), "{content}");
     }
+    // One that only speaks may be gone on from, by what its person says next, so its thinking
+    // is kept too.
+    let content = json!([thought("all done", "SIG-A"), said("done")]);
+    let server = Server::start(Reply::ok(answer(content, "end_turn"))).await;
+    let result = adapter_at(&server.url, Some(KEY))
+        .invoke(request().keeping_reasoning(true))
+        .await
+        .unwrap();
+    assert_eq!(result.reasoning_unkept, None);
+    assert_eq!(result.reasoning_state.map(|state| state.len()), Some(1));
 }
 
 // The module docs: thinking is never streamed as text, and is rebuilt from

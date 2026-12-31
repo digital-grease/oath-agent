@@ -1433,7 +1433,11 @@ fn fill(
     for envelope in &records.events {
         let own = root.is_none() || envelope.agent_id == root || envelope.agent_id.is_none();
         match &envelope.payload {
-            DomainEvent::UserMessageReceived(message) => {
+            DomainEvent::UserMessageReceived(message)
+            | DomainEvent::TurnMessageReceived(oath_core::event::TurnMessageReceived {
+                message,
+                ..
+            }) => {
                 let text = content_text(production, &message.content)?;
                 prompts.push(screened(text, "prompt")?);
             }

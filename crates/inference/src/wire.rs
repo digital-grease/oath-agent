@@ -47,6 +47,9 @@ pub(crate) struct Rendered<'r> {
     /// What the model wrote beside the calls of [`Self::pairs`], by the answer
     /// that made them: what a renderer sends before those calls, as the model's.
     pub words: HashMap<u32, String>,
+    /// What came to the turn after an answer, by that answer: what a renderer sends after what
+    /// its calls returned, on the user's side ([`exchanges`]).
+    pub after: HashMap<u32, Vec<Part>>,
 }
 
 impl Rendered<'_> {
@@ -54,7 +57,8 @@ impl Rendered<'_> {
     /// server that takes no more.
     pub(crate) fn seen_plainly(mut self) -> Self {
         let images = self.pairs.iter_mut().flat_map(|pair| &mut pair.images);
-        for part in self.user.iter_mut().chain(images) {
+        let after = self.after.values_mut().flatten();
+        for part in self.user.iter_mut().chain(images).chain(after) {
             if let Part::Image { closely, .. } | Part::File { closely, .. } = part {
                 *closely = false;
             }
@@ -99,9 +103,39 @@ pub(crate) struct Pair {
     pub images: Vec<Part>,
 }
 
-/// `pairs` in the groups one answer of the model made, each in order.
-pub(crate) fn answers(pairs: &[Pair]) -> impl Iterator<Item = &[Pair]> {
-    pairs.chunk_by(|a, b| a.response == b.response)
+/// One answer of the model's in the turn, and what a renderer sends with it.
+pub(crate) struct Exchange<'p> {
+    /// Which of the turn's model calls answered so.
+    pub response: u32,
+    /// Its calls, in order, each with its result: none where it only spoke.
+    pub pairs: &'p [Pair],
+}
+
+/// The turn's answers in order: each that made calls, of `pairs`, and each that made none and
+/// was followed by something, of `after`.
+pub(crate) fn exchanges<'p>(
+    pairs: &'p [Pair],
+    after: &HashMap<u32, Vec<Part>>,
+) -> Vec<Exchange<'p>> {
+    let mut all: Vec<_> = pairs
+        .chunk_by(|a, b| a.response == b.response)
+        .map(|pairs| Exchange {
+            response: pairs[0].response,
+            pairs,
+        })
+        .collect();
+    let alone: Vec<_> = after
+        .keys()
+        .copied()
+        .filter(|response| all.iter().all(|made| made.response != *response))
+        .map(|response| Exchange {
+            response,
+            pairs: &[],
+        })
+        .collect();
+    all.extend(alone);
+    all.sort_by_key(|made| made.response);
+    all
 }
 
 /// Where a user input's stable fragments end.
@@ -204,6 +238,7 @@ pub(crate) fn split<'r>(
     let mut user: Vec<Part> = Vec::new();
     let mut pairs: Vec<Pair> = Vec::new();
     let mut words: HashMap<u32, String> = HashMap::new();
+    let mut after: HashMap<u32, Vec<Part>> = HashMap::new();
     let mut text = String::new();
     for message in request.context.messages.iter().filter(|m| standing(m)) {
         // Every fragment's text, whatever its source and however it reached
@@ -241,14 +276,15 @@ pub(crate) fn split<'r>(
         .iter()
         .filter_map(|tool| wire_name(&tool.name).map(|name| (tool.name.as_str(), name)))
         .collect();
+    // Whether an answer is sent as its provider's own, and not in the user input.
+    let native = |response: u32| match pairing {
+        Pairing::Native => true,
+        Pairing::NativeFrom(first) => response >= first,
+        Pairing::Text => false,
+    };
     // The name a call is sent under as a pair, where it can be sent as one.
     let as_pair = |call: &oath_core::context::AnsweredCall| {
-        let native = match pairing {
-            Pairing::Native => true,
-            Pairing::NativeFrom(first) => call.response >= first,
-            Pairing::Text => false,
-        };
-        (native && !request.tools.is_empty())
+        (native(call.response) && !request.tools.is_empty())
             .then(|| {
                 offered
                     .get(call.tool.as_str())
@@ -257,13 +293,25 @@ pub(crate) fn split<'r>(
             })
             .flatten()
     };
-    let answered: std::collections::HashSet<u32> = request
-        .context
-        .messages
+    let messages = &request.context.messages;
+    let paired: std::collections::HashSet<u32> = messages
         .iter()
         .filter_map(|message| message.call.as_ref())
         .filter(|call| as_pair(call).is_some())
         .map(|call| call.response)
+        .collect();
+    // Of the answers something came after, those sent as their provider's own: one whose calls
+    // go in the user input is followed there.
+    let called: std::collections::HashSet<u32> = messages
+        .iter()
+        .filter_map(|message| message.call.as_ref())
+        .map(|call| call.response)
+        .collect();
+    let answered: std::collections::HashSet<u32> = messages
+        .iter()
+        .filter_map(|message| message.after)
+        .filter(|response| native(*response) && !called.contains(response))
+        .chain(paired.iter().copied())
         .collect();
     for (stable, message) in user_input(request) {
         if !stable && any_stable && stable_end.is_none() {
@@ -274,7 +322,7 @@ pub(crate) fn split<'r>(
         // A call the turn made, with its result, sent as its provider's own
         // pair where it can be: where the request offers tools, the call's tool
         // has a name on the wire, and the renderer sends pairs at all.
-        let paired = message
+        let as_a_pair = message
             .call
             .as_ref()
             .and_then(|call| Some((call, as_pair(call)?)));
@@ -287,7 +335,7 @@ pub(crate) fn split<'r>(
             said.push_str(&content);
             continue;
         }
-        if let Some((call, name)) = paired {
+        if let Some((call, name)) = as_a_pair {
             let (arguments, removed) = oath_core::text::strip_invisible(&call.arguments);
             // An empty text is refused by some providers' tool results; the
             // host says so in its own words.
@@ -342,6 +390,35 @@ pub(crate) fn split<'r>(
             continue;
         }
         let label = tag(message.role);
+        // What came after an answer goes after it, in its role's element as in the user input.
+        if let Some(response) = message.after.filter(|at| answered.contains(at)) {
+            let parts = after.entry(response).or_default();
+            let mut said = format!("<{label}>\n{content}\n</{label}>");
+            for attachment in &message.attachments {
+                let count = carried.entry(attachment.artifact_id).or_insert(0);
+                let nth = *count;
+                *count += 1;
+                match image_part(request, constraints, attachment, images, nth)? {
+                    Some(image) => {
+                        parts.push(Part::Text(std::mem::take(&mut said)));
+                        parts.push(image);
+                    }
+                    None => {
+                        if let Images::Sent(prepared) = images
+                            && let Some(crate::scale::Outcome::Withheld(note)) =
+                                prepared.of(attachment.artifact_id, nth)
+                        {
+                            said.push('\n');
+                            said.push_str(note);
+                        }
+                    }
+                }
+            }
+            if !said.is_empty() {
+                parts.push(Part::Text(said));
+            }
+            continue;
+        }
         if !text.is_empty() || !user.is_empty() {
             text.push_str("\n\n");
         }
@@ -353,9 +430,14 @@ pub(crate) fn split<'r>(
                 "<{label}>\n{}\n{content}\n</{label}>",
                 call_heading(call, mark)
             )),
-            None if message.beside.is_some() => text.push_str(&format!(
-                "<{label}>\nassistant, with the calls below: {content}\n</{label}>"
-            )),
+            None if message.beside.is_some_and(|at| called.contains(&at)) => {
+                text.push_str(&format!(
+                    "<{label}>\nassistant, with the calls below: {content}\n</{label}>"
+                ));
+            }
+            None if message.beside.is_some() => {
+                text.push_str(&format!("<{label}>\nassistant: {content}\n</{label}>"))
+            }
             None => text.push_str(&format!("<{label}>\n{content}\n</{label}>")),
         }
         for attachment in &message.attachments {
@@ -400,6 +482,7 @@ pub(crate) fn split<'r>(
         stable_end,
         pairs,
         words,
+        after,
     })
 }
 
@@ -438,19 +521,27 @@ pub(crate) fn user_input(
 ) -> impl Iterator<Item = (bool, &oath_core::context::SemanticMessage)> {
     let user_input = request.context.messages.iter().filter(|m| !standing(m));
     // A result answering a call last, in the order of the answers that made
-    // the calls and, within one answer, in the order compiled, whether it
+    // the calls and, within one answer, in the order it made them, whether it
     // goes as a pair or headed in the user input: so one answer's calls go
     // together and before a later answer's whatever order the compiler's
     // authority and priority gave them, and the images a call carries are in
     // one order however its renderer sends them. The sort is stable.
-    // What the model wrote beside an answer's calls stands before them.
-    let with_an_answer =
-        |m: &&oath_core::context::SemanticMessage| m.call.is_some() || m.beside.is_some();
+    // What the model wrote beside an answer's calls stands before them, and
+    // what came once it was answered after them.
+    let with_an_answer = |m: &&oath_core::context::SemanticMessage| {
+        m.call.is_some() || m.beside.is_some() || m.after.is_some()
+    };
     let mut answering: Vec<&oath_core::context::SemanticMessage> =
         user_input.clone().filter(with_an_answer).collect();
     answering.sort_by_key(|m| {
-        let response = m.call.as_ref().map(|call| call.response).or(m.beside);
-        (response, m.beside.is_none())
+        let response = m
+            .call
+            .as_ref()
+            .map(|call| call.response)
+            .or(m.beside)
+            .or(m.after);
+        let place = m.call.as_ref().and_then(|call| call.place);
+        (response, m.beside.is_none(), m.after.is_some(), place)
     });
     user_input
         .clone()
@@ -956,11 +1047,17 @@ pub(crate) fn transport_error(error: TransportError) -> ProviderError {
         TransportError::Interrupted(_) | TransportError::Read(_) => {
             (ErrorClass::Network, None, Billed::Unknown)
         }
-        TransportError::Timeout(_) => (ErrorClass::Timeout, None, Billed::Unknown),
+        TransportError::Timeout(_) | TransportError::Silent(_) => {
+            (ErrorClass::Timeout, None, Billed::Unknown)
+        }
     };
-    ProviderError::new(class, error.to_string())
+    let failed = ProviderError::new(class, error.to_string())
         .with_reached(reached)
-        .with_billed(billed)
+        .with_billed(billed);
+    match error {
+        TransportError::Silent(_) => failed.with_stall(crate::error::StreamBound::FirstEvent),
+        _ => failed,
+    }
 }
 
 /// Where a call to a deployment that may connect as `own` permits may
@@ -1114,6 +1211,7 @@ mod tests {
             arguments: arguments.to_owned(),
             response,
             failed: false,
+            place: None,
         };
         let said = |role, text: &str| {
             SemanticMessage::text(role, ContextAuthority::ExternalEvidence, text)
@@ -1172,7 +1270,7 @@ mod tests {
         let ids: Vec<&str> = rendered.pairs.iter().map(|p| p.call_id.as_str()).collect();
         assert_eq!(ids, ["operation_a", "operation_b"]);
         assert!(rendered.pairs.iter().all(|p| p.name == "run_tests"));
-        assert_eq!(answers(&rendered.pairs).count(), 2);
+        assert_eq!(exchanges(&rendered.pairs, &rendered.after).len(), 2);
         assert_eq!(rendered.pairs[0].output, "(the call returned nothing)");
         assert_eq!(rendered.pairs[1].arguments, r#"{"cmd":"test"}"#);
         assert!(
@@ -1205,6 +1303,7 @@ mod tests {
                 arguments: "{}".to_owned(),
                 response,
                 failed: false,
+                place: None,
             })
         };
         let request = InferenceRequest::new(
@@ -1236,8 +1335,9 @@ mod tests {
             ids,
             ["call_read_a", "call_read_b", "call_test", "call_update"]
         );
-        let grouped: Vec<Vec<&str>> = answers(&rendered.pairs)
-            .map(|answer| answer.iter().map(|p| p.call_id.as_str()).collect())
+        let grouped: Vec<Vec<&str>> = exchanges(&rendered.pairs, &rendered.after)
+            .iter()
+            .map(|made| made.pairs.iter().map(|p| p.call_id.as_str()).collect())
             .collect();
         assert_eq!(
             grouped,
@@ -1291,6 +1391,7 @@ mod tests {
                         arguments: "{}".to_owned(),
                         response: 0,
                         failed: false,
+                        place: None,
                     }),
                 ],
             ),

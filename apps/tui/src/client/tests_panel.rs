@@ -495,14 +495,15 @@ fn a_click_on_an_answer_gives_it() {
     assert_eq!(state.panel.confirm, Some(APPROVAL.parse().unwrap()));
 }
 
-// A prompt typed while an approval waits is held, shown above the input box,
-// never sent as the answer, and sent once the turn has ended and nothing waits;
-// a second is kept in the box; `:drop` discards the held one.
+// A prompt typed while the agent's question waits is held, shown above the input
+// box, never sent as the answer, and sent once the turn has ended and nothing
+// waits; a second is kept in the box; `:drop` discards the held one. An approval
+// is never answered by words, so they are said to the turn that waits for one.
 #[test]
 fn a_prompt_typed_while_a_question_waits_is_held_then_sent_when_the_turn_ends() {
     let mut state = client((80, 24));
     said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
-    asked(&mut state, Some(&EVERY));
+    question(&mut state);
     assert!(enter(&mut state, "and then the docs").is_empty());
     assert_eq!(state.held.as_deref(), Some("and then the docs"));
     assert!(
@@ -518,8 +519,8 @@ fn a_prompt_typed_while_a_question_waits_is_held_then_sent_when_the_turn_ends() 
     // held.
     said(
         &mut state,
-        PublicEvent::ApprovalGranted,
-        serde_json::json!({ "approval_id": APPROVAL, "resolution": "ALLOWED_ONCE" }),
+        PublicEvent::PersonQuestionAnswered,
+        serde_json::json!({ "question_id": QUESTION, "answer": "main" }),
     );
     assert!(state.held.is_some());
     // A turn waiting is no turn's end.
@@ -542,14 +543,14 @@ fn a_prompt_typed_while_a_question_waits_is_held_then_sent_when_the_turn_ends() 
     assert!(state.held.is_none());
     // `:drop` discards one, which is never sent.
     let mut state = client((80, 24));
-    asked(&mut state, Some(&EVERY));
+    question(&mut state);
     assert!(enter(&mut state, "never sent").is_empty());
     assert!(enter(&mut state, ":drop").is_empty());
     assert!(state.held.is_none());
     said(
         &mut state,
-        PublicEvent::ApprovalDenied,
-        serde_json::json!({ "approval_id": APPROVAL }),
+        PublicEvent::PersonQuestionAnswered,
+        serde_json::json!({ "question_id": QUESTION, "answer": "main" }),
     );
     assert!(
         sends(&said(
@@ -559,8 +560,42 @@ fn a_prompt_typed_while_a_question_waits_is_held_then_sent_when_the_turn_ends() 
         ))
         .is_empty()
     );
-    // With nothing waiting, a prompt is sent as before.
+    // With nothing waiting, a prompt is sent as before; and so it is while an
+    // approval waits.
     assert_eq!(enter(&mut state, "go on"), vec!["go on".to_owned()]);
+    asked(&mut state, Some(&EVERY));
+    assert_eq!(
+        enter(&mut state, "not the lock file"),
+        ["not the lock file"]
+    );
+    assert!(state.held.is_none());
+    // One kept for the next turn is held as any is while the question waits.
+    question(&mut state);
+    assert!(enter(&mut state, ":next and the docs").is_empty());
+    assert_eq!(state.held.as_deref(), Some(":next and the docs"));
+}
+
+// Words said to a turn at work are the person's, marked until the agent has read them; the mark
+// alone then goes.
+#[test]
+fn what_is_said_to_a_turn_is_marked_until_its_agent_has_read_it() {
+    let mut state = client((80, 24));
+    said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
+    let words =
+        |now: bool| serde_json::json!({ "content": { "text": "and its docs" }, "now": now });
+    let shown = |state: &ClientState| screen(state).join("\n");
+    said(&mut state, PublicEvent::TurnMessageReceived, words(false));
+    assert!(shown(&state).contains("and its docs"));
+    assert!(shown(&state).contains("reads this when what it is doing is done"));
+    said(
+        &mut state,
+        PublicEvent::TurnMessageHeard,
+        serde_json::json!({ "messages": [] }),
+    );
+    assert!(shown(&state).contains("and its docs"));
+    assert!(!shown(&state).contains("reads this"), "{}", shown(&state));
+    said(&mut state, PublicEvent::TurnMessageReceived, words(true));
+    assert!(shown(&state).contains("your agent stops to read this"));
 }
 
 // What is a prompt is told as the session loop tells it, by the one table: a
@@ -572,7 +607,7 @@ fn a_prompt_typed_while_a_question_waits_is_held_then_sent_when_the_turn_ends() 
 fn a_prompt_is_held_while_a_question_waits_however_it_begins_or_wherever_it_was_composed() {
     let mut state = client((80, 24));
     said(&mut state, PublicEvent::TurnStarted, serde_json::json!({}));
-    asked(&mut state, Some(&EVERY));
+    question(&mut state);
     assert!(enter(&mut state, ":) and the docs").is_empty());
     assert_eq!(state.held.as_deref(), Some(":) and the docs"));
     assert!(enter(&mut state, ":drop").is_empty());
@@ -592,8 +627,8 @@ fn a_prompt_is_held_while_a_question_waits_however_it_begins_or_wherever_it_was_
     assert_eq!(state.input.text(), "a second");
     said(
         &mut state,
-        PublicEvent::ApprovalGranted,
-        serde_json::json!({ "approval_id": APPROVAL, "resolution": "ALLOWED_ONCE" }),
+        PublicEvent::PersonQuestionAnswered,
+        serde_json::json!({ "question_id": QUESTION, "answer": "main" }),
     );
     assert_eq!(
         sends(&said(

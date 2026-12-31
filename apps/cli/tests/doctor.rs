@@ -194,6 +194,7 @@ fn stop_mid_exec(db: &Arc<Database>, writer: &EventWriter, session_id: SessionId
                             serde_json::json!({ "program": "git", "args": ["push"] }).to_string(),
                         )
                         .unwrap(),
+                        place: None,
                     }),
                 )
                 .principal(session.principal_id)

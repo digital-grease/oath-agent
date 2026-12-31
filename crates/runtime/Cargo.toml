@@ -80,6 +80,9 @@ rusqlite = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+# A provider that keeps connections, for a turn whose calls are made over one.
+ring = { workspace = true }
+tokio-tungstenite = { workspace = true }
 # What the host logs while an MCP server's session is signed in and renewed,
 # read back to show no token is ever among it.
 tracing-subscriber = { workspace = true }

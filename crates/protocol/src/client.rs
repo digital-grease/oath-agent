@@ -55,6 +55,18 @@ pub enum ClientError {
     },
 }
 
+impl ClientError {
+    /// Whether the host has no such method: one older than this client.
+    #[must_use]
+    pub fn is_unknown_method(&self) -> bool {
+        matches!(self, Self::Server(error) if matches!(
+            error.code,
+            crate::error::ProtocolErrorCode::UnknownMethod
+                | crate::error::ProtocolErrorCode::NotImplemented
+        ))
+    }
+}
+
 impl ProtocolError {
     /// The error code's wire spelling, for messages.
     #[must_use]

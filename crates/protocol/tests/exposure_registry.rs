@@ -77,11 +77,28 @@ fn samples() -> Vec<DomainEvent> {
             content: ContentRef::inline("a question").expect("short enough to inline"),
             attachments: Vec::new(),
         }),
+        DomainEvent::TurnMessageReceived(oath_core::event::TurnMessageReceived {
+            turn_id: TurnId::generate(),
+            message: UserMessageReceived {
+                files: Vec::new(),
+                integration_prompt: None,
+                integration_prompt_answer: None,
+                content: ContentRef::inline("and its docs").expect("short enough to inline"),
+                attachments: Vec::new(),
+            },
+            now: false,
+        }),
+        DomainEvent::TurnMessageHeard(oath_core::event::TurnMessageHeard {
+            turn_id: TurnId::generate(),
+            messages: vec![oath_core::ids::EventId::generate()],
+            after: Some(1),
+        }),
         DomainEvent::AssistantMessageCompleted(AssistantMessageCompleted {
             cut_off: false,
             cut_by: None,
             citations: Vec::new(),
             content: ContentRef::inline("an answer").expect("short enough to inline"),
+            progress_of: None,
         }),
         DomainEvent::TurnStarted(TurnStarted {
             turn_id: TurnId::generate(),
@@ -197,6 +214,7 @@ fn samples() -> Vec<DomainEvent> {
             operation_id: OperationId::generate(),
             tool_name: "workspace.patch".to_owned(),
             arguments: ContentRef::inline("{}").expect("short enough to inline"),
+            place: None,
         }),
         DomainEvent::OperationStarted(OperationStarted {
             operation_id: OperationId::generate(),
@@ -344,6 +362,7 @@ fn samples() -> Vec<DomainEvent> {
             agent_id: oath_core::ids::AgentId::generate(),
             question: "Which branch?".into(),
             choices: vec!["main".into()],
+            place: None,
         }),
         DomainEvent::PersonQuestionAnswered(oath_core::event::PersonQuestionAnswered {
             question_id: oath_core::ids::PersonQuestionId::generate(),
@@ -1080,6 +1099,7 @@ fn an_answer_cut_off_says_so_on_its_frame_and_one_that_was_not_is_as_before() {
         cut_by: None,
         citations: Vec::new(),
         content: ContentRef::inline("an answer").expect("short enough to inline"),
+        progress_of: None,
     };
     let event = DomainEvent::AssistantMessageCompleted(completed.clone());
     assert_eq!(
@@ -1125,6 +1145,7 @@ fn what_an_answer_took_from_files_crosses_with_its_places() {
             cited(None, CitationStanding::Unchecked),
         ],
         content: ContentRef::inline("an answer").expect("short enough to inline"),
+        progress_of: None,
     });
     let body = oath_protocol::event_body(&event).expect("exposed");
     assert_eq!(body["citations"][0]["page"], 5);

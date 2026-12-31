@@ -1183,6 +1183,8 @@ fn launch_in(lab: &Lab, script: &str) {
                 argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                 cwd: None,
                 timeout_ms: Some(30_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap();

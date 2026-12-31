@@ -58,8 +58,13 @@ def _elevation(grants, env_refs):
     }
 
 
-async def run(argv, cwd=None, timeout_ms=None, grants=None, env_refs=None):
+async def run(
+    argv, cwd=None, timeout_ms=None, grants=None, env_refs=None, reads_only=False
+):
     """Run a command to completion, as `exec` does. Returns `RunResult`.
+
+    `reads_only` says it changes nothing, which its sandbox holds it to: the
+    workspace is read-only to it and it has no network.
 
     Needs `process.exec`. `grants` and `env_refs` ask for what this command
     alone holds, as `exec`'s do: `grants`, a list of
@@ -78,6 +83,8 @@ async def run(argv, cwd=None, timeout_ms=None, grants=None, env_refs=None):
     when refused or denied and `oath.InvalidArguments` for a grant or
     reference out of bounds."""
     arguments = {"argv": list(argv), "cwd": cwd, "timeout_ms": timeout_ms}
+    if reads_only:
+        arguments["reads_only"] = True
     arguments.update(_elevation(grants, env_refs))
     fields = await _channel.call("proc", "run", arguments)
     return RunResult(fields)

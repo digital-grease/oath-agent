@@ -1228,6 +1228,7 @@ impl Lab {
                 operation_id: oath_core::ids::OperationId::generate(),
                 tool_name: tool.to_owned(),
                 arguments: oath_core::event::ContentRef::inline(arguments).unwrap(),
+                place: None,
             },
         ))
     }

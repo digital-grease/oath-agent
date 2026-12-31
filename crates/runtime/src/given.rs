@@ -182,7 +182,11 @@ fn names(
         std::sync::Arc::new(oath_core::event::UpcasterRegistry::builtin()),
     );
     let mut names = HashMap::new();
-    for event_type in ["session.user_message.received", "session.question.answered"] {
+    for event_type in [
+        "session.user_message.received",
+        "turn.message.received",
+        "session.question.answered",
+    ] {
         let query = oath_store::EventQuery {
             event_type: oath_core::event::EventType::new(event_type).ok(),
             ..oath_store::EventQuery::for_session(session)
@@ -190,6 +194,7 @@ fn names(
         for event in events.read(&query)? {
             let files = match event.payload {
                 DomainEvent::UserMessageReceived(message) => message.files,
+                DomainEvent::TurnMessageReceived(said) => said.message.files,
                 DomainEvent::PersonQuestionAnswered(answer) => answer.files,
                 _ => continue,
             };

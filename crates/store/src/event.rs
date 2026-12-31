@@ -105,6 +105,25 @@ pub enum StateMutation {
         /// How it ended.
         status: oath_core::session::TurnStatus,
     },
+    /// Count what a person said to a turn, with its `turn.message.received`: refused of a turn
+    /// that is over.
+    SayToTurn {
+        /// Which turn.
+        turn_id: TurnId,
+    },
+    /// Count what a turn's model is given of that, with its `turn.message.heard`.
+    HearInTurn {
+        /// Which turn.
+        turn_id: TurnId,
+        /// How many messages.
+        messages: u32,
+    },
+    /// Refuse the commit while anything said to a turn is unheard: with the end of one that
+    /// answered.
+    RequireHeard {
+        /// Which turn.
+        turn_id: TurnId,
+    },
     /// Record a task contract.
     InsertTask(Box<oath_core::task::Task>),
     /// Record a task's initial execution state.
@@ -1682,6 +1701,11 @@ fn apply_mutation(
         StateMutation::CompleteTurn { turn_id, status } => {
             session::complete_turn(tx, *turn_id, *status, now)?;
         }
+        StateMutation::SayToTurn { turn_id } => session::say_to_turn(tx, *turn_id)?,
+        StateMutation::HearInTurn { turn_id, messages } => {
+            session::hear_in_turn(tx, *turn_id, *messages)?;
+        }
+        StateMutation::RequireHeard { turn_id } => session::require_heard(tx, *turn_id)?,
         StateMutation::InsertTask(t) => task::insert(tx, t)?,
         StateMutation::InsertTaskState(st) => task::insert_state(tx, st)?,
         StateMutation::AmendTaskContract {

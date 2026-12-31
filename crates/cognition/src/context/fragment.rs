@@ -91,6 +91,9 @@ pub struct FragmentSource {
     /// of the turn's model calls wrote it: carried onto its message, as
     /// [`Self::call`] is.
     pub beside: Option<u32>,
+    /// On what came to the turn compiled for once one of its model calls was answered, which of
+    /// them: carried onto its message, as [`Self::call`] is.
+    pub after: Option<u32>,
     /// Whether what it attaches asks nothing of the route: it goes where the route
     /// that was chosen takes it, and chooses none.
     pub asks_nothing: bool,
@@ -120,6 +123,7 @@ impl FragmentSource {
             stable: false,
             call: None,
             beside: None,
+            after: None,
             asks_nothing: false,
         }
     }
@@ -138,6 +142,14 @@ impl FragmentSource {
     #[must_use]
     pub const fn beside(mut self, response: u32) -> Self {
         self.beside = Some(response);
+        self
+    }
+
+    /// The same fragment, after the answer of the turn's model call `response` and what its
+    /// calls returned.
+    #[must_use]
+    pub const fn after(mut self, response: u32) -> Self {
+        self.after = Some(response);
         self
     }
 

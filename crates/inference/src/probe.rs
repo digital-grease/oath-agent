@@ -372,6 +372,7 @@ fn probe_call(tool: &str, arguments: &str) -> oath_core::context::AnsweredCall {
         arguments: arguments.to_owned(),
         response: 0,
         failed: false,
+        place: None,
     }
 }
 

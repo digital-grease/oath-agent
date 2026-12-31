@@ -148,6 +148,7 @@ impl Recalled {
             call: None,
             beside: None,
             asks_nothing: false,
+            after: None,
         }
     }
 }

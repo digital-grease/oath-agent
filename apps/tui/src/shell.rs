@@ -61,11 +61,13 @@ use oath_core::ids::{ChangeSetId, ExtensionId, SessionId};
 use oath_protocol::client::{Client, ClientError, EventStream};
 use oath_protocol::command::{
     Request, Response, SessionAttachParams, SessionCancelParams, SessionDetachParams,
-    SessionPromptParams, SessionResumeParams, SessionUndoParams, SessionUndoResult,
+    SessionPromptParams, SessionResumeParams, SessionSayParams, SessionUndoParams,
+    SessionUndoResult,
 };
 use oath_protocol::cursor::EventCursor;
-use oath_protocol::dto::{LeftOutDirectory, RestorePointListing, UndoTarget};
+use oath_protocol::dto::{LeftOutDirectory, RestorePointListing, SaidTo, UndoTarget};
 use oath_protocol::envelope::EventFrame;
+use oath_protocol::event_name::PublicEvent;
 use tokio::io::AsyncBufReadExt;
 
 use crate::giving::Typed;
@@ -201,6 +203,9 @@ pub struct Shell {
     /// Whether the shell recaps the session's last exchange from what it
     /// replays rather than showing the replay.
     recap: bool,
+    /// Whether each line is a prompt of its own, taken once the turn before
+    /// it ended, rather than said to a turn at work.
+    one_by_one: bool,
 }
 
 impl Shell {
@@ -212,6 +217,7 @@ impl Shell {
             session_id,
             first_prompt: None,
             recap: false,
+            one_by_one: false,
         }
     }
 
@@ -220,6 +226,15 @@ impl Shell {
     #[must_use]
     pub fn with_first_prompt(mut self, prompt: impl Into<FirstPrompt>) -> Self {
         self.first_prompt = Some(prompt.into());
+        self
+    }
+
+    /// The same shell, where `one_by_one`, each line a prompt of its own, taken
+    /// once the turn before it ended: for lines nobody types as they see the
+    /// turn work, a file's or another program's.
+    #[must_use]
+    pub const fn taking_lines_one_by_one(mut self, one_by_one: bool) -> Self {
+        self.one_by_one = one_by_one;
         self
     }
 
@@ -448,8 +463,24 @@ impl Shell {
                     }
                     continue;
                 }
+                let (line, saying) = match saying(&line, self.one_by_one) {
+                    Ok(said) => said,
+                    Err(why) => {
+                        renderer.line(&why);
+                        continue;
+                    }
+                };
+                // A prompt kept for the next turn would answer the question
+                // the turn waits on.
+                if saying == Saying::Next && !self.one_by_one && questions.waiting() {
+                    renderer.line(
+                        "(not sent: your agent waits for you to answer its question first, with \
+                         `:answer`)",
+                    );
+                    continue;
+                }
                 let files = giving.take(renderer);
-                match send_prompt(&self.client, session_id, line, files, &sent_tx) {
+                match send_prompt(&self.client, session_id, line, saying, files, &sent_tx) {
                     Ok(()) => {
                         outcome.prompts_sent += 1;
                         awaiting += 1;
@@ -512,7 +543,7 @@ impl Shell {
                         // the latest prompt seen.
                         if frame.cursor.is_some()
                             && frame.session_id == Some(session_id)
-                            && frame.event.as_str() == "session.user_message.received"
+                            && frame.event == PublicEvent::UserMessageReceived
                         {
                             outcome.recap_from = outcome.cursor.or(Some(EventCursor::BEGINNING));
                         }
@@ -825,7 +856,7 @@ impl Shell {
                                 }
                                 continue;
                             }
-                            Some(":answer") => {
+                            Some(":answer" | ":next" | ":now") => {
                                 to_send = giving.message(line);
                                 continue;
                             }
@@ -1429,7 +1460,39 @@ async fn folder_sessions(
     lines
 }
 
-/// Send `line` to the session as a prompt, from its own task so the
+/// How words a person typed are sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Saying {
+    /// To the turn at work, at once where `now`; a prompt, where none is.
+    ToTurn { now: bool },
+    /// As a prompt, once the turn at work has ended.
+    Next,
+}
+
+/// The words of `line` and how they are sent, as `:next` or `:now` has it or,
+/// where neither does, as a line alone is: a prompt where lines are taken
+/// `one_by_one`, and to the turn at work otherwise.
+fn saying(line: &str, one_by_one: bool) -> Result<(String, Saying), String> {
+    let (words, saying) = match oath_protocol::client_commands::named(line) {
+        Some(command) if command.name == ":next" => (after_name(command, line), Saying::Next),
+        Some(command) if command.name == ":now" => {
+            (after_name(command, line), Saying::ToTurn { now: true })
+        }
+        _ if one_by_one => return Ok((line.to_owned(), Saying::Next)),
+        _ => return Ok((line.to_owned(), Saying::ToTurn { now: false })),
+    };
+    if words.is_empty() {
+        let name = if saying == Saying::Next {
+            ":next"
+        } else {
+            ":now"
+        };
+        return Err(format!("(say what: `{name} <words>`)"));
+    }
+    Ok((words.to_owned(), saying))
+}
+
+/// Send `line` to the session as `saying` has it, from its own task so the
 /// session keeps rendering while the turn runs, its answer told on `sent`:
 /// an MCP prompt the person invokes when it reads as one, with their words
 /// after `--`, and nothing sent, saying why, for one that cannot be read.
@@ -1437,6 +1500,7 @@ fn send_prompt(
     client: &Arc<Client>,
     session_id: SessionId,
     line: String,
+    saying: Saying,
     files: Vec<crate::giving::HeldFile>,
     sent: &tokio::sync::mpsc::Sender<Sent>,
 ) -> Result<(), (String, Vec<crate::giving::HeldFile>)> {
@@ -1448,19 +1512,41 @@ fn send_prompt(
     let client = Arc::clone(client);
     let sent = sent.clone();
     tokio::spawn(async move {
-        let call = client
-            .call(Request::SessionPrompt(SessionPromptParams {
-                session_id,
-                text,
-                attachments: crate::giving::attachments(&files),
-                integration_prompt,
-                // The person watches it here, and can stop it.
-                intent: Some(oath_protocol::dto::TurnIntent::Interactive),
-            }))
-            .await;
+        let said = match saying {
+            Saying::ToTurn { now } => client
+                .call(Request::SessionSay(SessionSayParams {
+                    session_id,
+                    text: text.clone(),
+                    attachments: crate::giving::attachments(&files),
+                    integration_prompt: integration_prompt.clone(),
+                    now,
+                }))
+                .await
+                .map(|said| {
+                    !matches!(said, Response::SessionSay(said) if said.said_to == SaidTo::Nobody)
+                }),
+            Saying::Next => Ok(false),
+        };
+        let call = match said {
+            Ok(true) => Ok(()),
+            Err(error) if !error.is_unknown_method() => Err(error),
+            // No turn is at work to hear it, or the host is older than turns
+            // that hear anything: it waits for the one that works to end.
+            _ => client
+                .call(Request::SessionPrompt(SessionPromptParams {
+                    session_id,
+                    text,
+                    attachments: crate::giving::attachments(&files),
+                    integration_prompt,
+                    // The person watches it here, and can stop it.
+                    intent: Some(oath_protocol::dto::TurnIntent::Interactive),
+                }))
+                .await
+                .map(|_| ()),
+        };
         let _ = sent
             .send(match call {
-                Ok(_) => Sent::default(),
+                Ok(()) => Sent::default(),
                 Err(error) => Sent {
                     said: Some(format!("(the prompt was refused: {error})")),
                     unused: files,
@@ -1744,6 +1830,7 @@ pub(crate) fn recap_frames(
         .enumerate()
         .filter(|(at, frame)| {
             *at == 0
+                || frame.event == PublicEvent::TurnMessageReceived
                 || (frame.event.as_str() == "session.assistant_message.completed"
                     && frame.agent_id.is_none_or(|agent| Some(agent) == root_agent))
         })
@@ -3667,6 +3754,103 @@ mod tests {
         );
     }
 
+    // A line is said to the turn at work, at once with `:now`, and is a prompt where nobody works,
+    // where the host knows no other way, where `:next` keeps it, and where lines are taken one by
+    // one.
+    #[tokio::test]
+    async fn a_line_is_said_to_the_turn_at_work_and_is_a_prompt_otherwise() {
+        use oath_protocol::Method;
+        use oath_protocol::command::SessionSayResult;
+        use tokio::io::AsyncWriteExt as _;
+        for (one_by_one, answers, typed, sent) in [
+            (
+                false,
+                Some(SaidTo::Turn),
+                "and its docs",
+                &["session.say false and its docs"][..],
+            ),
+            (
+                false,
+                Some(SaidTo::Turn),
+                ":now stop",
+                &["session.say true stop"],
+            ),
+            (
+                false,
+                Some(SaidTo::Turn),
+                ":next then this",
+                &["session.prompt then this"],
+            ),
+            (
+                false,
+                Some(SaidTo::Nobody),
+                "hello",
+                &["session.say false hello", "session.prompt hello"],
+            ),
+            (
+                false,
+                None,
+                "hello",
+                &["session.say false hello", "session.prompt hello"],
+            ),
+            (true, Some(SaidTo::Turn), "one", &["session.prompt one"]),
+        ] {
+            let (seen, mut calls) = tokio::sync::mpsc::unbounded_channel();
+            let (_host, client, events) =
+                crate::test_host::serve_reading(move |method, params| match method {
+                    Method::SessionAttach => {
+                        Some(crate::test_host::attached(crate::test_host::snapshot()))
+                    }
+                    Method::SessionSay => {
+                        let words = params["text"].as_str().unwrap();
+                        let now = params["now"] == true;
+                        seen.send(format!("session.say {now} {words}")).unwrap();
+                        Some(match answers {
+                            Some(said_to) => Ok(Response::SessionSay(SessionSayResult {
+                                said_to,
+                                cursor: None,
+                            })),
+                            None => Err(oath_protocol::error::ProtocolError::new(
+                                oath_protocol::ProtocolErrorCode::UnknownMethod,
+                                "the host has no method session.say",
+                            )),
+                        })
+                    }
+                    Method::SessionPrompt => {
+                        let words = params["text"].as_str().unwrap();
+                        seen.send(format!("session.prompt {words}")).unwrap();
+                        Some(Ok(Response::SessionPrompt(
+                            oath_protocol::command::SessionPromptResult {
+                                cursor: EventCursor::BEGINNING,
+                            },
+                        )))
+                    }
+                    _ => None,
+                })
+                .await;
+            let (mut keyboard, input) = tokio::io::duplex(1024);
+            let (written, _printed) = tokio::sync::mpsc::unbounded_channel();
+            let shell = Shell::new(client, crate::test_host::SESSION.parse().unwrap())
+                .taking_lines_one_by_one(one_by_one);
+            let running = tokio::spawn(async move {
+                let mut renderer = crate::render::LineRenderer::new(Written(written));
+                shell.run(events, input, &mut renderer, None).await
+            });
+            keyboard
+                .write_all(format!("{typed}\n").as_bytes())
+                .await
+                .unwrap();
+            for wanted in sent {
+                let wait = std::time::Duration::from_secs(30);
+                let call = tokio::time::timeout(wait, calls.recv()).await.unwrap();
+                assert_eq!(call.as_deref(), Some(*wanted), "{typed}");
+            }
+            drop(keyboard);
+            running.await.unwrap().unwrap();
+            assert!(calls.try_recv().is_err(), "{typed}: nothing else was sent");
+        }
+    }
+
     // A file given in the line shell is handed to the host by where it is, asked about, and
     // goes with the next message, which waits for it; one refused gives the message back.
     #[tokio::test]
@@ -3700,11 +3884,12 @@ mod tests {
                         }))
                     })
                 }
-                Method::SessionPrompt => {
+                Method::SessionSay => {
                     seen.lock().unwrap().push(params.clone());
-                    Some(Ok(Response::SessionPrompt(
-                        oath_protocol::command::SessionPromptResult {
-                            cursor: EventCursor::BEGINNING,
+                    Some(Ok(Response::SessionSay(
+                        oath_protocol::command::SessionSayResult {
+                            said_to: SaidTo::Turn,
+                            cursor: None,
                         },
                     )))
                 }

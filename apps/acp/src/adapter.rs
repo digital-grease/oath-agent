@@ -24,10 +24,11 @@ use oath_protocol::command::{
     NamedValue, PromptAttachment, Request, Response, SessionArchiveParams, SessionAttachParams,
     SessionCancelParams, SessionCreateParams, SessionDetachParams, SessionListParams,
     SessionOfferServersParams, SessionPinRouteParams, SessionPromptParams,
-    SessionRestorePointsParams, SessionUndoParams, SessionUndoResult, SessionUnpinRouteParams,
+    SessionRestorePointsParams, SessionSayParams, SessionUndoParams, SessionUndoResult,
+    SessionUnpinRouteParams,
 };
 use oath_protocol::cursor::EventCursor;
-use oath_protocol::dto::{RestorePointListing, RouteTarget, SessionSnapshot, UndoTarget};
+use oath_protocol::dto::{RestorePointListing, RouteTarget, SaidTo, SessionSnapshot, UndoTarget};
 use oath_protocol::envelope::EventFrame;
 use oath_protocol::error::ProtocolErrorCode;
 use serde::Deserialize;
@@ -38,7 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::Connector;
 use crate::giving::Gift;
 use crate::rpc::{Peer, RpcError, code};
-use crate::session::{self, Effect, Prompt, Question, Replay, Session};
+use crate::session::{self, Effect, Prompt, Question, Replay, Session, Step};
 use crate::translate;
 use crate::wire::{
     AgentCapabilities, ConfigOption, ConfigOptionsResponse, ConfigValue, ContentBlock,
@@ -478,6 +479,7 @@ impl Adapter {
                         .find(|agent| agent.parent_agent_id.is_none())
                         .map(|agent| agent.agent_id),
                 );
+                session.seed_turn(snapshot.current_turn_id);
                 session.seed(&snapshot.pending_approvals);
                 session.seed_sign_ins(&snapshot.pending_sign_ins);
                 session.seed_instructions(&snapshot.unaccepted_instructions);
@@ -617,10 +619,7 @@ impl Adapter {
             };
             let host = session.host;
             let running = session.prompt.is_some();
-            if let Some(prompt) = session.prompt.as_mut() {
-                prompt.cancelled = true;
-            }
-            session.finish_prompt(Ok(crate::wire::StopReason::Cancelled));
+            session.finish_all(&Ok(crate::wire::StopReason::Cancelled));
             let withdrawn: Vec<i64> = session
                 .asked
                 .values()
@@ -820,6 +819,7 @@ impl Adapter {
                 return self.ask_of_programs(session_id, name, rest).await;
             }
         }
+        let (text, saying) = saying(&text)?;
         // One of the commands offered, an MCP prompt the person invokes
         // with their words after `--`.
         let (text, integration_prompt) = match oath_protocol::prompt_command::parse(&text) {
@@ -839,14 +839,21 @@ impl Adapter {
             let Some(session) = state.sessions.get_mut(&session_id) else {
                 return Err(not_open(session_id));
             };
-            if session.prompt.is_some() || session.undoing {
+            if session.undoing {
                 return Err(RpcError::invalid_params(
-                    "a prompt is already running in this session",
+                    "an undo is already running in this session",
                 ));
             }
-            let prompt = Prompt::new(text.clone(), done);
+            let mut prompt = Prompt::new(text.clone(), done);
+            prompt.for_next = saying == Saying::Next;
             serial = prompt.serial;
-            session.prompt = Some(prompt);
+            // With a turn at work, or a prompt that is to start one, it is
+            // said to that, or waits for it to end.
+            if session.prompt.is_some() || session.at_work.is_some() {
+                session.beside.push(prompt);
+            } else {
+                session.prompt = Some(prompt);
+            }
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -863,6 +870,22 @@ impl Adapter {
                     me.finish(session_id, serial, Err(error));
                     return;
                 }
+            }
+            if !me
+                .is_prompts_turn(
+                    &client,
+                    (session_id, host, serial),
+                    &SessionSayParams {
+                        session_id: host,
+                        text: text.clone(),
+                        attachments: attachments.clone(),
+                        integration_prompt: integration_prompt.clone(),
+                        now: saying == Saying::ToTurn { now: true },
+                    },
+                )
+                .await
+            {
+                return;
             }
             if me.cancelled(session_id, serial) {
                 me.finish(session_id, serial, Ok(StopReason::Cancelled));
@@ -905,12 +928,64 @@ impl Adapter {
         ending.map(|stop_reason| PromptResponse { stop_reason })
     }
 
+    /// Whether the prompt `serial` is to start a turn now, being the session's
+    /// prompt: at once where nothing else works, and else once what does has
+    /// ended. Not where the turn at work has it, `said` to it, or it is over.
+    async fn is_prompts_turn(
+        &self,
+        client: &Client,
+        (session_id, host, serial): (SessionId, SessionId, u64),
+        said: &SessionSayParams,
+    ) -> bool {
+        loop {
+            let step = match self.state().sessions.get_mut(&session_id) {
+                Some(session) if session.host == host => session.step(serial),
+                _ => Step::Over,
+            };
+            match step {
+                Step::Start => return true,
+                Step::Over => return false,
+                Step::Wait => {}
+                Step::Say => match client.call(Request::SessionSay(said.clone())).await {
+                    Ok(Response::SessionSay(result)) if result.said_to != SaidTo::Nobody => {
+                        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                            session.said_to_turn(serial, result.cursor);
+                        }
+                        return false;
+                    }
+                    // The turn has not started yet, or has just ended.
+                    Ok(_) => {
+                        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+                            session.nobody_works();
+                        }
+                    }
+                    // A host older than turns that hear anything: it waits for
+                    // the one at work to end.
+                    Err(error) if error.is_unknown_method() => {
+                        if let Some(session) = self.state().sessions.get_mut(&session_id)
+                            && let Some(prompt) = session.prompt_named(serial)
+                        {
+                            prompt.for_next = true;
+                        }
+                    }
+                    Err(error) => {
+                        self.finish(session_id, serial, Err(host_error(error)));
+                        return false;
+                    }
+                },
+            }
+            tokio::time::sleep(LOOKED_AGAIN).await;
+        }
+    }
+
     /// End `session_id`'s prompt `serial` with `ending`, while it is still its prompt.
     fn finish(&self, session_id: SessionId, serial: u64, ending: Result<StopReason, RpcError>) {
-        if let Some(session) = self.state().sessions.get_mut(&session_id)
-            && session.prompt.as_ref().is_some_and(|p| p.serial == serial)
-        {
-            session.finish_prompt(ending);
+        if let Some(session) = self.state().sessions.get_mut(&session_id) {
+            if session.prompt.as_ref().is_some_and(|p| p.serial == serial) {
+                session.finish_prompt(ending);
+            } else if let Some(prompt) = session.take_beside(serial) {
+                prompt.ends(ending);
+            }
         }
     }
 
@@ -918,21 +993,28 @@ impl Adapter {
     fn cancelled(&self, session_id: SessionId, serial: u64) -> bool {
         self.state()
             .sessions
-            .get(&session_id)
-            .and_then(|session| session.prompt.as_ref())
-            .is_none_or(|prompt| prompt.serial != serial || prompt.cancelled)
+            .get_mut(&session_id)
+            .and_then(|session| session.prompt_named(serial))
+            .is_none_or(|prompt| prompt.cancelled)
     }
 
     /// The editor cancelled a session's prompt.
     async fn cancel(self: &Arc<Self>, session_id: SessionId) {
         let running = {
             let mut state = self.state();
-            state
-                .sessions
-                .get_mut(&session_id)
-                .and_then(|session| session.prompt.as_mut())
-                .map(|prompt| prompt.cancelled = true)
-                .is_some()
+            state.sessions.get_mut(&session_id).is_some_and(|session| {
+                let mut running = false;
+                for prompt in session.prompt.iter_mut().chain(&mut session.beside) {
+                    prompt.cancelled = true;
+                    running = true;
+                }
+                // What was said to a turn that is over, and that none is to
+                // answer, ends now.
+                if session.at_work.is_none() {
+                    session.end_said();
+                }
+                running
+            })
         };
         // The session its prompt went.
         if running && let Ok(client) = self.host(None).await {
@@ -1021,7 +1103,7 @@ impl Adapter {
         }
         let mut state = self.state();
         for session in state.sessions.values_mut() {
-            session.finish_prompt(Err(RpcError::internal(
+            session.finish_all(&Err(RpcError::internal(
                 "the connection to the host was lost; the turn goes on there",
             )));
             session.replay = None;
@@ -1788,7 +1870,7 @@ impl Adapter {
                 return Ok(None);
             }
             let left = session.host;
-            session.finish_prompt(Err(RpcError::invalid_params(format!(
+            session.finish_all(&Err(RpcError::invalid_params(format!(
                 "a restore continued this session's conversation in session {continues}; prompt \
                  again"
             ))));
@@ -2290,6 +2372,34 @@ fn commands(
     commands.sort_by(|a, b| a.name.cmp(&b.name));
     commands
 }
+
+/// What a prompt's `text` says, and how: to the turn at work, at once after
+/// `/now`, or kept for the next after `/next`.
+pub(crate) fn saying(text: &str) -> Result<(String, Saying), RpcError> {
+    let after = |name| crate::undo::after(text, name);
+    match (after("/now"), after("/next")) {
+        (Some(""), _) | (_, Some("")) => Err(RpcError::invalid_params(
+            "write what to say after it: `/now <words>` or `/next <words>`",
+        )),
+        (Some(words), _) => Ok((words.to_owned(), Saying::ToTurn { now: true })),
+        (_, Some(words)) => Ok((words.to_owned(), Saying::Next)),
+        (None, None) => Ok((text.to_owned(), Saying::ToTurn { now: false })),
+    }
+}
+
+/// How the words of a prompt are said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Saying {
+    /// To the turn at work, at once where `now`; as a prompt, where none is.
+    ToTurn { now: bool },
+    /// As a prompt, once the turn at work has ended.
+    Next,
+}
+
+/// How often a prompt that waits for a turn to end, or to start, looks whether
+/// it has. **Provisional**: nobody notices so short a wait, and it is a look at
+/// this process's own state.
+const LOOKED_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What the person is asked in their editor about the files of one prompt.
 struct Asking {

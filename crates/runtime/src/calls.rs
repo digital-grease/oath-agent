@@ -82,12 +82,14 @@ pub(crate) struct CallLedger<'a> {
 
 impl CallLedger<'_> {
     /// A call as asked for: an operation, `REQUESTED`, with `recorded` as its
-    /// arguments, screened first where its words go off this host. Returns the
+    /// arguments, screened first where its words go off this host, and `place`
+    /// which of its answer's calls it is, where a model made it. Returns the
     /// operation and the event.
     pub(crate) fn requested(
         &self,
         call: &ToolCall,
         recorded: &str,
+        place: Option<u32>,
         caused_by: EventId,
     ) -> RuntimeResult<(OperationId, EventId)> {
         let operation_id: OperationId = self.writer.ids().next();
@@ -153,6 +155,7 @@ impl CallLedger<'_> {
                         operation_id,
                         tool_name: call.name.clone(),
                         arguments,
+                        place,
                     }),
                 ))
                 .caused_by(caused_by)

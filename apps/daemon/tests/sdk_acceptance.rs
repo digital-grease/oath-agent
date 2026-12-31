@@ -185,11 +185,19 @@ async fn exists(path: &Path) {
 }
 
 /// Whether the file at `path`, which a loop rewrites every 50 ms while it
-/// runs, is still being rewritten.
+/// runs, is still being rewritten: a machine with much else to do may take
+/// seconds to run the loop again.
 async fn changing(path: &Path) -> bool {
-    let before = std::fs::read_to_string(path).unwrap_or_default();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    before != std::fs::read_to_string(path).unwrap_or_default()
+    let read = || std::fs::read_to_string(path).unwrap_or_default();
+    let before = read();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if ![String::new(), before.clone()].contains(&read()) {
+            return true;
+        }
+    }
+    false
 }
 
 // A person restarts their session's kernel over the socket while

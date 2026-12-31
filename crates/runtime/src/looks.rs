@@ -521,6 +521,7 @@ mod tests {
             carried,
             notes: Vec::new(),
             asked: None,
+            after: None,
         }
     }
 

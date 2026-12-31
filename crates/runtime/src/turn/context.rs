@@ -335,18 +335,30 @@ impl TurnRunner<'_> {
                     .filter_map(|fragment| fragment.call.as_ref())
                     .map(|call| call.response),
             )
+            // And one that only spoke, where something came after it.
+            .chain(progress.results.iter().filter_map(|result| result.after))
+            .chain(progress.said.iter().filter_map(|said| said.after))
             .collect();
         let beside = situation::words_beside(&all, turn_id, &answered);
         let mut fragments: Vec<FragmentSource> = beside
             .iter()
-            .map(|&(response, event, content)| {
+            // What it gave among its reasoning goes back with that, while the
+            // turn holds it.
+            .filter(|(response, _, message)| {
+                message.progress_of.is_none()
+                    || !progress
+                        .reasoning
+                        .iter()
+                        .any(|kept| kept.response == *response)
+            })
+            .map(|&(response, event, message)| {
                 FragmentSource::full(
                     oath_core::context::FragmentKind::Transcript,
                     oath_core::context::SemanticRole::Transcript,
                     oath_core::context::ContextAuthority::ExternalEvidence,
                     oath_core::context::ContextPriority::WorkingSet,
                     format!("session:said/{event}"),
-                    self.words_of(content),
+                    situation::marked(self.words_of(&message.content), message),
                 )
                 .beside(response)
             })
@@ -816,8 +828,9 @@ impl TurnRunner<'_> {
         if handle.agent_id == handle.root_agent_id {
             match self.events.read_one(handle.trigger_event) {
                 Ok(trigger) => {
-                    if let Some(DomainEvent::UserMessageReceived(message)) =
-                        trigger.as_ref().map(|event| &event.payload)
+                    if let Some(message) = trigger
+                        .as_ref()
+                        .and_then(|event| event.payload.said_by_the_person())
                     {
                         fragments.extend(crate::editor::fragments(
                             &message.attachments,

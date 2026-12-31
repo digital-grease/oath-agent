@@ -45,6 +45,7 @@ const REFERENCING: &[&str] = &[
     "session.user_message.received",
     "task.deliverable.produced",
     "tool.call.requested",
+    "turn.message.received",
     "working_memory.item.created",
     "workspace.created",
     // A restore's plan and its difference.

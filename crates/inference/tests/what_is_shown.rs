@@ -140,6 +140,7 @@ fn after(result: &InferenceResult) -> InferenceRequest {
             arguments: call.arguments.clone(),
             response: 0,
             failed: false,
+            place: None,
         }),
     );
     next.carrying(CarriedReasoning::sent(
@@ -575,6 +576,7 @@ fn with_words() -> InferenceRequest {
         arguments: "{}".to_owned(),
         response: 0,
         failed: false,
+        place: None,
     };
     next.context.messages.extend([
         message(SemanticRole::ToolObservation, "one").answering(call("operation_a")),

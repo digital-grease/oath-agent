@@ -80,6 +80,10 @@ pub enum PublicEvent {
     TurnCompleted,
     /// A turn stopped to wait for approvals. Not an ending.
     TurnWaiting,
+    /// The person said something to a turn as it works.
+    TurnMessageReceived,
+    /// A turn's model is given what they said, and after which of its answers.
+    TurnMessageHeard,
     /// The model asked for a tool.
     ToolCallRequested,
     /// An operation began.
@@ -291,6 +295,8 @@ impl PublicEvent {
             Self::TurnStarted => "turn.started",
             Self::TurnCompleted => "turn.completed",
             Self::TurnWaiting => "turn.waiting",
+            Self::TurnMessageReceived => "turn.message.received",
+            Self::TurnMessageHeard => "turn.message.heard",
             Self::ToolCallRequested => "tool.call.requested",
             Self::OperationStarted => "operation.started",
             Self::OperationCompleted => "operation.completed",
@@ -381,6 +387,8 @@ impl PublicEvent {
         Self::TurnStarted,
         Self::TurnCompleted,
         Self::TurnWaiting,
+        Self::TurnMessageReceived,
+        Self::TurnMessageHeard,
         Self::ToolCallRequested,
         Self::OperationStarted,
         Self::OperationCompleted,
@@ -814,6 +822,8 @@ pub const fn public_name(event: &DomainEvent) -> Option<PublicEvent> {
         // stopped on. It names approvals by identifier only; what each asks is
         // in the snapshot.
         DomainEvent::TurnWaiting(_) => Some(PublicEvent::TurnWaiting),
+        DomainEvent::TurnMessageReceived(_) => Some(PublicEvent::TurnMessageReceived),
+        DomainEvent::TurnMessageHeard(_) => Some(PublicEvent::TurnMessageHeard),
         // ── What the agent is doing, and what came of it ────────────────────
         DomainEvent::ToolCallRequested(_) => Some(PublicEvent::ToolCallRequested),
         DomainEvent::OperationStarted(_) => Some(PublicEvent::OperationStarted),

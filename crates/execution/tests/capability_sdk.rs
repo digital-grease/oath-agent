@@ -251,6 +251,8 @@ fn running_a_process_without_a_grant_is_refused() {
                 argv: vec!["true".into()],
                 cwd: None,
                 timeout_ms: Some(5_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap_err();
@@ -622,6 +624,8 @@ fn a_process_runs_and_reports_its_output() {
                 argv: vec!["/bin/sh".into(), "-c".into(), "echo hello; exit 0".into()],
                 cwd: None,
                 timeout_ms: Some(10_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap();
@@ -652,6 +656,8 @@ fn a_failing_process_is_a_result_rather_than_an_error() {
                 ],
                 cwd: None,
                 timeout_ms: Some(10_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap();
@@ -677,6 +683,8 @@ fn large_output_becomes_an_artifact_rather_than_travelling_inline() {
                 ],
                 cwd: None,
                 timeout_ms: Some(30_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap();
@@ -718,6 +726,8 @@ fn a_process_that_outruns_its_timeout_is_stopped_and_keeps_what_it_printed() {
                 ],
                 cwd: None,
                 timeout_ms: Some(1_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap_err();
@@ -802,6 +812,8 @@ fn an_unrunnable_program_is_a_result_as_it_would_be_in_a_shell() {
                 argv: vec!["/nonexistent/program".into()],
                 cwd: None,
                 timeout_ms: Some(5_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap();
@@ -820,6 +832,8 @@ fn a_working_directory_outside_the_workspace_is_refused() {
                 argv: vec!["/bin/sh".into(), "-c".into(), "pwd".into()],
                 cwd: Some("../".into()),
                 timeout_ms: Some(5_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap_err();
@@ -843,6 +857,8 @@ fn a_working_directory_is_refused_when_the_workspace_is_not_visible() {
                 argv: vec!["/bin/sh".into(), "-c".into(), "pwd".into()],
                 cwd: Some("src".into()),
                 timeout_ms: Some(5_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap_err();
@@ -864,6 +880,8 @@ fn an_absurd_timeout_is_refused_rather_than_honoured() {
                     argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
                     cwd: None,
                     timeout_ms: Some(timeout),
+                    reads_only: false,
+                    wait_seconds: None,
                 },
             ))
             .unwrap_err();
@@ -1153,6 +1171,8 @@ fn a_sandboxed_process_cannot_write_or_replace_policy_files() {
                 ],
                 cwd: None,
                 timeout_ms: Some(10_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap();

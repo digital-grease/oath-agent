@@ -483,7 +483,8 @@ pub fn words(frame: &EventFrame) -> Option<String> {
             oath_protocol::inference_words::words(frame)
                 .map(|said| format!("  {}", said.replace('\n', "\n  ")))
         }
-        "session.user_message.received" => {
+        "turn.message.heard" => Some("  (your agent has read what you said)".to_owned()),
+        "session.user_message.received" | "turn.message.received" => {
             let said = text_of(frame, "content").map(|text| {
                 match oath_protocol::inference_words::given(frame) {
                     Some(given) => format!("> {text}\n  ({given})"),
@@ -514,6 +515,10 @@ pub fn words(frame: &EventFrame) -> Option<String> {
                 }
                 None => said,
             }
+            .map(|said| match said_to_the_turn(frame) {
+                Some(when) => format!("{said}\n  ({when})"),
+                None => said,
+            })
         }
         // An answer cut off is marked, its text kept as said.
         "session.assistant_message.completed" => text_of(frame, "content").map(|text| {
@@ -1131,6 +1136,21 @@ pub(crate) fn text_of(frame: &EventFrame, field: &str) -> Option<String> {
                 .and_then(|value| value.as_str())
                 .map(|id| format!("[artifact {id}]"))
         })
+}
+
+/// When its agent reads what `frame`'s person said to a turn at work: nothing
+/// for any other frame.
+#[must_use]
+pub(crate) fn said_to_the_turn(frame: &EventFrame) -> Option<&'static str> {
+    if frame.event != oath_protocol::event_name::PublicEvent::TurnMessageReceived {
+        return None;
+    }
+    let now = frame.data.get("now").and_then(serde_json::Value::as_bool) == Some(true);
+    Some(if now {
+        "your agent stops to read this"
+    } else {
+        "your agent reads this when what it is doing is done"
+    })
 }
 
 /// Whether `frame` is what a model says beside its answer: what it writes for

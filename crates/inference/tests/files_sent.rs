@@ -34,9 +34,9 @@ impl CredentialResolver for Key {
     }
 }
 
-const PROVIDERS: [&str; 4] = ["anthropic", "openai", "google", "compatible"];
+pub(crate) const PROVIDERS: [&str; 4] = ["anthropic", "openai", "google", "compatible"];
 
-fn path(provider: &str) -> &'static str {
+pub(crate) fn path(provider: &str) -> &'static str {
     match provider {
         "anthropic" => "/v1/messages",
         "openai" => "/v1/responses",
@@ -45,7 +45,7 @@ fn path(provider: &str) -> &'static str {
     }
 }
 
-fn adapter(provider: &str, url: &str) -> Box<dyn ProviderAdapter> {
+pub(crate) fn adapter(provider: &str, url: &str) -> Box<dyn ProviderAdapter> {
     let constraints = ModelConstraints {
         context_limit: 200_000,
         output_limit: 4_096,
@@ -118,7 +118,7 @@ fn adapter(provider: &str, url: &str) -> Box<dyn ProviderAdapter> {
 }
 
 /// What `provider` answers a call it takes.
-fn done(provider: &str) -> Reply {
+pub(crate) fn done(provider: &str) -> Reply {
     let body = match provider {
         "anthropic" => json!({
             "id": "m", "type": "message", "role": "assistant", "model": "a-test-model",
@@ -190,6 +190,7 @@ fn showing(whole: Whole, closely: bool) -> InferenceRequest {
         arguments: json!({ "path": whole.name }).to_string(),
         response: 0,
         failed: false,
+        place: None,
     });
     result.attachments.push(Attachment {
         artifact_id,

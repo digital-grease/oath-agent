@@ -642,7 +642,8 @@ pub fn offered_artifact(
         "SELECT EXISTS (SELECT 1 FROM event_artifact_refs r
                          JOIN events e ON e.global_seq = r.event_global_seq
                          WHERE r.artifact_id = ?1
-                           AND e.type = 'session.user_message.received')",
+                           AND e.type IN ('session.user_message.received',
+                                          'turn.message.received'))",
         [&id],
         |row| row.get::<_, bool>(0),
     )?;

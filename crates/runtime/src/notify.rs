@@ -239,6 +239,7 @@ mod tests {
             agent_id: AgentId::generate(),
             question: "the secret plan".to_owned(),
             choices: vec!["keep it".to_owned()],
+            place: None,
         });
         let notice = notice_of(session, &asked, |_| true).expect("a question notifies");
         assert_eq!(notice.kind, NoticeKind::Waiting);

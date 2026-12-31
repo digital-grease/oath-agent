@@ -203,6 +203,10 @@ pub enum TransportError {
     /// The exchange did not finish in time.
     #[error("timed out after {0:?}")]
     Timeout(Duration),
+    /// The request was taken, and nothing of its answer came for as long as the
+    /// first of it may take.
+    #[error("nothing of the answer came for {0:?}, the bound on its first event")]
+    Silent(Duration),
     /// A request confined to this host's network named a host that
     /// resolves to no address there: refused before connecting, and where
     /// the host is, as far as the request could tell.
@@ -303,6 +307,26 @@ pub trait HttpTransport: Send + Sync + std::fmt::Debug {
             body: Box::pin(futures_util::stream::iter([Ok(response.body)])),
         })
     }
+
+    /// Open a connection at `url`, `https` or `http` as a request's, over which both sides
+    /// speak ([`crate::socket`]), within `timeout`, connecting only where `reach` permits. The
+    /// default refuses, for a transport that makes none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::post`].
+    async fn connect(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        timeout: Duration,
+        reach: Reach,
+    ) -> Result<crate::socket::Answered, TransportError> {
+        let _ = (url, headers, timeout, reach);
+        Err(TransportError::Refused(
+            "this transport keeps no connection".to_owned(),
+        ))
+    }
 }
 
 /// What a body past a caller's bound is.
@@ -319,6 +343,10 @@ type Client<R> = hyper_util::client::legacy::Client<Connector<R>, Full<Bytes>>;
 #[derive(Debug, Clone)]
 pub struct HyperTransport {
     client: Client<GaiResolver>,
+    /// The same, speaking HTTP/1.1 alone, by which a connection becomes one over which both
+    /// sides speak: made when first needed.
+    upgrading: std::sync::Arc<std::sync::OnceLock<Client<GaiResolver>>>,
+    upgrading_here: std::sync::Arc<std::sync::OnceLock<Client<ThisNetworkResolver>>>,
     /// The same, its every name resolved only to addresses on this host's
     /// network ([`Reach::ThisNetwork`]).
     this_network: Client<ThisNetworkResolver>,
@@ -530,6 +558,14 @@ fn client<R>(resolver: R) -> Result<Client<R>, TransportError>
 where
     Connector<R>: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
 {
+    client_of(resolver, true)
+}
+
+/// As [`client`], speaking HTTP/2 too only where `both`.
+fn client_of<R>(resolver: R, both: bool) -> Result<Client<R>, TransportError>
+where
+    Connector<R>: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+{
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(resolver);
     // The TLS layer above decides the scheme; this one only connects.
     http.enforce_http(false);
@@ -546,9 +582,12 @@ where
         // server, or a flagged deployment on this host's network, works;
         // `post` refuses it everywhere else.
         .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .wrap_connector(http);
+        .enable_http1();
+    let connector = if both {
+        connector.enable_http2().wrap_connector(http)
+    } else {
+        connector.wrap_connector(http)
+    };
     Ok(
         hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
             .timer(hyper_util::rt::TokioTimer::new())
@@ -570,6 +609,8 @@ impl HyperTransport {
         Ok(Self {
             client: client(GaiResolver::new())?,
             this_network: client(ThisNetworkResolver(GaiResolver::new()))?,
+            upgrading: std::sync::Arc::default(),
+            upgrading_here: std::sync::Arc::default(),
             public: std::sync::Arc::default(),
         })
     }
@@ -881,6 +922,94 @@ impl HttpTransport for HyperTransport {
             .map_err(|_| timed_out(&captured, timeout))??;
         Ok(streamed(response))
     }
+
+    async fn connect(
+        &self,
+        url: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        timeout: Duration,
+        reach: Reach,
+    ) -> Result<crate::socket::Answered, TransportError> {
+        let uri = check_reach(url, reach)?;
+        let key = crate::socket::Key::new();
+        let mut request = hyper::Request::get(uri);
+        for (name, value) in headers.into_iter().chain(key.asks()) {
+            request = request.header(name, value);
+        }
+        let mut request = request
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| TransportError::Refused(e.to_string()))?;
+        let captured = watched(&mut request);
+        let exchange = async {
+            let sent = match reach {
+                Reach::Anywhere => {
+                    let client = made(&self.upgrading, GaiResolver::new)?;
+                    client.request(request).await
+                }
+                Reach::ThisNetwork { .. } | Reach::Only(_) => {
+                    let client = made(&self.upgrading_here, || {
+                        ThisNetworkResolver(GaiResolver::new())
+                    })?;
+                    client.request(request).await
+                }
+                Reach::Public { .. } => {
+                    return Err(TransportError::Refused(
+                        "no integration is spoken to so".to_owned(),
+                    ));
+                }
+            };
+            let response = sent.map_err(|e| {
+                if e.is_connect() || captured.connection_metadata().is_none() {
+                    connect_error(&e)
+                } else {
+                    TransportError::Interrupted(said_of(&e))
+                }
+            })?;
+            if response.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
+                let streamed = streamed(response);
+                let mut body = streamed.body;
+                let mut read = Vec::new();
+                while let Some(chunk) = futures_util::StreamExt::next(&mut body).await {
+                    read.extend(chunk?);
+                    if read.len() > MAX_REFUSAL_BYTES {
+                        read.truncate(MAX_REFUSAL_BYTES);
+                        break;
+                    }
+                }
+                return Ok(crate::socket::Answered::Refused(HttpResponse {
+                    status: streamed.status,
+                    headers: streamed.headers,
+                    body: read,
+                    peer: streamed.peer,
+                }));
+            }
+            crate::socket::opened(response, &key).await
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| timed_out(&captured, timeout))?
+    }
+}
+
+/// The most read of the answer that refuses a connection.
+///
+/// **Provisional**: a provider's error is a few hundred bytes.
+const MAX_REFUSAL_BYTES: usize = 64 * 1024;
+
+/// The client `held` keeps, made over `resolver` when first needed.
+fn made<R>(
+    held: &std::sync::OnceLock<Client<R>>,
+    resolver: impl FnOnce() -> R,
+) -> Result<Client<R>, TransportError>
+where
+    Connector<R>: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+    R: Clone,
+{
+    if let Some(client) = held.get() {
+        return Ok(client.clone());
+    }
+    let client = client_of(resolver(), false)?;
+    Ok(held.get_or_init(|| client).clone())
 }
 
 impl HyperTransport {

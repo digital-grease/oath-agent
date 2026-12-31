@@ -1124,7 +1124,10 @@ async fn a_file_is_looked_at_by_its_path_and_said_to_have_changed_since() {
     let changing = async {
         loop {
             if seen.lock().unwrap().len() >= 2 {
-                std::fs::write(&file, PNG).unwrap();
+                // Whole at once: it is read meanwhile, on a thread of its own.
+                let other = file.with_extension("other");
+                std::fs::write(&other, PNG).unwrap();
+                std::fs::rename(&other, &file).unwrap();
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;

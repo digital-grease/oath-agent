@@ -319,7 +319,7 @@ async fn an_editor_is_offered_each_prompt_as_a_command_and_runs_it_as_the_person
         .collect();
     assert_eq!(
         names,
-        ["programs", "redo", "tell", "undo"],
+        ["next", "now", "programs", "redo", "tell", "undo"],
         "no server reached yet"
     );
 

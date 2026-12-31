@@ -64,8 +64,8 @@ use crate::error::{ErrorClass, ProviderError};
 use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Answered, Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through,
-    refused_as_asked, split, tool_names, transport_error,
+    Answered, Images, Pairing, Part, Rendered, bounded, exchanges, measured, reach,
+    reached_through, refused_as_asked, split, tool_names, transport_error,
 };
 
 /// How long one call answered whole may take, and a streamed one to begin,
@@ -274,6 +274,7 @@ impl CompatibleAdapter {
             system,
             pairs,
             words,
+            mut after,
             ..
         } = rendered;
         let mut messages = Vec::new();
@@ -288,12 +289,12 @@ impl CompatibleAdapter {
         // server's template drops what its model has no use for.
         let paired = !pairs.is_empty();
         let mut carried = Vec::new();
-        for answer in answers(&pairs) {
+        for made in exchanges(&pairs, &after) {
+            let answer = made.pairs;
             let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
-            let kept = answer
-                .first()
-                .filter(|_| takes.carries && request.keeps_reasoning)
-                .and_then(|first| request.carried_for(first.response))
+            let kept = (takes.carries && request.keeps_reasoning)
+                .then_some(made.response)
+                .and_then(|response| request.carried_for(response))
                 .and_then(|kept| kept.state.order(&names).map(|order| (kept, order)));
             let ordered: Vec<_> = match &kept {
                 Some((_, order)) => order.iter().map(|&at| &answer[at]).collect(),
@@ -312,11 +313,11 @@ impl CompatibleAdapter {
             // What the model wrote beside them, and an empty content rather than
             // none: some servers require the key, and every one takes it empty
             // beside `tool_calls`.
-            let written = answer
-                .first()
-                .and_then(|pair| words.get(&pair.response))
-                .map_or("", String::as_str);
-            let mut said = json!({ "role": "assistant", "content": written, "tool_calls": calls });
+            let written = words.get(&made.response).map_or("", String::as_str);
+            let mut said = json!({ "role": "assistant", "content": written });
+            if !calls.is_empty() {
+                said["tool_calls"] = Value::Array(calls);
+            }
             if let Some((kept, _)) = kept.filter(|(kept, _)| kept.fits) {
                 for (field, reasoning) in kept.state.items().filter_map(Value::as_object).flatten()
                 {
@@ -324,7 +325,10 @@ impl CompatibleAdapter {
                 }
                 carried.push(kept.response);
             }
-            messages.push(said);
+            // An answer nothing is left of is no message.
+            if !(written.is_empty() && answer.is_empty()) {
+                messages.push(said);
+            }
             let mut shown: Vec<Value> = Vec::new();
             for pair in ordered {
                 messages.push(json!({
@@ -340,8 +344,21 @@ impl CompatibleAdapter {
                 }
                 shown.extend(pair.images.iter().map(shown_part));
             }
-            if !shown.is_empty() {
-                messages.push(json!({ "role": "user", "content": shown }));
+            let since = after.remove(&made.response).unwrap_or_default();
+            match since.as_slice() {
+                // One text alone is the string this wire's every server takes.
+                [Part::Text(text)] if shown.is_empty() => {
+                    messages.push(json!({ "role": "user", "content": text }));
+                }
+                since => {
+                    shown.extend(since.iter().map(|part| match part {
+                        Part::Text(text) => json!({ "type": "text", "text": text }),
+                        shows => shown_part(shows),
+                    }));
+                    if !shown.is_empty() {
+                        messages.push(json!({ "role": "user", "content": shown }));
+                    }
+                }
             }
         }
         let mut body = json!({

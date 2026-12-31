@@ -85,6 +85,11 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// a tool argument to pin a session worker for as long as it likes.
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
+/// The same for a command whose caller goes on without it ([`ExecRequest::wait_seconds`]).
+///
+/// **Provisional**: an hour, the longest build or test run a turn is likely to hold on for.
+pub const MAX_UNWAITED_TIMEOUT_MS: u64 = 3_600_000;
+
 /// How much of each stream the summary quotes.
 ///
 /// **Provisional.** Response has a `summary` and `important_ranges`; deciding
@@ -105,9 +110,37 @@ pub struct ExecRequest {
     pub cwd: Option<String>,
     /// How long to allow, in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Whether it changes nothing, which its sandbox holds it to: its folder is shown to it
+    /// read-only, and it is given no network and nothing of its own. Such a command leaves
+    /// nothing behind, so it may run beside another and be run again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_only: bool,
+    /// How long its caller waits before it is told that it still runs, in seconds: it then runs
+    /// on beside what the caller does next. Without it the caller waits for its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_seconds: Option<u64>,
     /// What the process asks for itself.
     #[serde(flatten)]
     pub elevation: ProcessElevation,
+}
+
+impl ExecRequest {
+    /// Itself, where what it asks for agrees with what it says of itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityError::InvalidArguments`] for one that only reads and asks for
+    /// something of its own, by which it could do more.
+    pub fn checked(&self) -> CapabilityResult<()> {
+        if self.reads_only && !self.elevation.is_empty() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "a command that only reads is given nothing of its own: leave out \
+                         `grants` and `env_refs`, or `reads_only`"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The most destinations one process's grants name, all its grants
@@ -1287,17 +1320,31 @@ impl ProcessCapability for LocalProcess {
         authorization.require(&[exec_capability()])?;
         let (program, arguments) = command_of(&request.argv)?;
         let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        // One nobody waits out may take longer.
+        let most = if request.wait_seconds.is_some() {
+            MAX_UNWAITED_TIMEOUT_MS
+        } else {
+            MAX_TIMEOUT_MS
+        };
+        if timeout_ms == 0 || timeout_ms > most {
             return Err(CapabilityError::InvalidArguments {
-                detail: format!("timeout must be between 1 and {MAX_TIMEOUT_MS} milliseconds"),
+                detail: format!("timeout must be between 1 and {most} milliseconds"),
             });
         }
 
         let context = *authorization.context();
-        let access = self.access(&context);
+        let mut access = self.access(&context);
+        let mut elevated = self.elevated(&authorization)?;
+        if request.reads_only {
+            request.checked()?;
+            if access == WorkspaceAccess::ReadWrite {
+                access = WorkspaceAccess::ReadOnly;
+            }
+            // Nor the servers a worker's other commands keep, which it could change.
+            elevated.shared = None;
+        }
         let cwd = self.sandbox_cwd(request.cwd.as_ref(), access)?;
         let extensions = self.extensions(&context)?;
-        let elevated = self.elevated(&authorization)?;
 
         let supervised = self
             .supervisor

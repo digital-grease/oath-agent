@@ -56,17 +56,18 @@ fn waiting(lab: &Lab, columns: u16, rows: u16) -> Terminal {
     terminal
 }
 
-// The approval is answered from the panel by its letter, the turn going on; a
-// prompt typed while it waited is held, shown as held, and sent once the turn
-// ends, its answer drawn.
+// The approval is answered from the panel by its letter, the turn going on; what
+// is typed while it waits is said to the turn, marked until it has read it, and
+// one kept for the next turn is answered once this one ends.
 #[test]
-fn an_approval_answered_from_the_panel_lets_the_turn_go_on_and_the_held_prompt_follow() {
+fn an_approval_answered_from_the_panel_lets_the_turn_go_on_with_what_was_said_meanwhile() {
     let lab = lab();
     crate::client::printing_on_exit(&lab);
     let _daemon = lab.daemon();
     let mut terminal = waiting(&lab, 120, 40);
-    terminal.type_in(b"and then the docs\r");
-    terminal.wait_for(b"held", 1);
+    terminal.type_in(b"not the lock file\r");
+    terminal.wait_for(b"your agent reads this", 1);
+    terminal.type_in(b":next and then the docs\r");
     // Ctrl-Q moves to the panel; `o` answers once.
     terminal.type_in(b"\x11o");
     terminal.wait_for(b"built", 1);
@@ -76,6 +77,8 @@ fn an_approval_answered_from_the_panel_lets_the_turn_go_on_and_the_held_prompt_f
     assert!(status.success(), "{}", terminal.text());
     terminal.given_back(&after, true);
     let printed = terminal.printed_after();
+    assert!(printed.contains("› not the lock file"), "{printed}");
+    assert!(!printed.contains("your agent reads this"), "{printed}");
     assert!(printed.contains("› and then the docs"), "{printed}");
 }
 

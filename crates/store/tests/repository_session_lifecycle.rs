@@ -58,6 +58,7 @@ fn ask(h: &Harness, question: &PersonQuestion) -> Result<EventEnvelope, StoreErr
                 agent_id: question.agent_id,
                 question: question.question.clone(),
                 choices: question.choices.clone(),
+                place: None,
             }),
         )
         .id(h.world.next_id())

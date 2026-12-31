@@ -262,7 +262,7 @@ and as needed `endpoint` (HTTPS, or plain HTTP to this machine), `credential`
 on this host's network), `context_limit` (narrower than the model's),
 `pricing` (below), `slots`, `region`, `service_tier`, `policy_tags`,
 `workloads`, `tools`, `structured_output`, `reasoning`, `timeout_seconds`,
-`first_event_seconds`, `stall_seconds`, `prompt_cache`, `thinking_shown`,
+`first_event_seconds`, `stall_seconds`, `prompt_cache`, `connection`, `thinking_shown`,
 `speed`, `inference_geo`, `verbosity`, `reasoning_mode`, `headers` and `identify`
 ([Models through a cloud](clouds.md#a-key-several-people-use)), `workspace`, which
 Claude Platform on AWS asks, and `request`, fields every request to a server of
@@ -289,6 +289,14 @@ default otherwise; `long` always asks for the longest (an hour at Anthropic,
 twelve at OpenAI), which costs more to write; `short` never does; and `off`
 marks nothing to be kept. Google keeps a prompt by itself, and takes no such
 setting.
+
+`connection` is how a turn's calls to OpenAI are made. `auto`, the default, keeps
+one connection for each turn at OpenAI's own addresses, whose server remembers the
+last answer it gave there, so that each call says only what is new: a turn of many
+steps is sooner done, and nothing is kept once it ends or waits. Where no
+connection can be had, or one is lost, the calls go as a request each for ten
+minutes. `http` always sends them so, for a network that breaks such connections,
+and `websocket` keeps one wherever the deployment's `endpoint` is.
 
 `speed` is how fast Anthropic, OpenAI or Google serves it: the same model and the
 same answer, sooner and at more. `fast` costs about twice the price, and OpenAI's

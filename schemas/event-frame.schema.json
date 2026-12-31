@@ -94,6 +94,8 @@
         "turn.started",
         "turn.completed",
         "turn.waiting",
+        "turn.message.received",
+        "turn.message.heard",
         "tool.call.requested",
         "operation.started",
         "operation.completed",

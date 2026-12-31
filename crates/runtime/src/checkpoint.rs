@@ -56,7 +56,9 @@ pub fn due(
 fn is_message(event: &EventEnvelope) -> bool {
     matches!(
         event.payload,
-        DomainEvent::UserMessageReceived(_) | DomainEvent::AssistantMessageCompleted(_)
+        DomainEvent::UserMessageReceived(_)
+            | DomainEvent::TurnMessageReceived(_)
+            | DomainEvent::AssistantMessageCompleted(_)
     )
 }
 
@@ -111,7 +113,9 @@ pub fn assemble(
             push_unique(&mut body.artifact_refs, reference.artifact_id);
         }
         match &event.payload {
-            DomainEvent::UserMessageReceived(_) => push_unique(&mut body.requests, event.id),
+            DomainEvent::UserMessageReceived(_) | DomainEvent::TurnMessageReceived(_) => {
+                push_unique(&mut body.requests, event.id);
+            }
             DomainEvent::ToolCallRequested(requested) => {
                 push_unique(
                     &mut body.important_identifiers,
@@ -376,8 +380,11 @@ pub fn requests_fragment(
         .filter(|id| Some(**id) != trigger)
         .filter(|id| position.get(*id).is_none_or(|index| *index < tail_start))
         .filter_map(|id| {
-            let words = match position.get(id).map(|index| &events[*index].payload) {
-                Some(DomainEvent::UserMessageReceived(message)) => {
+            let words = match position
+                .get(id)
+                .and_then(|index| events[*index].payload.said_by_the_person())
+            {
+                Some(message) => {
                     match words_of(&message.content, read) {
                         // A message with no words of its own, an MCP prompt
                         // invoked with nothing said, has nothing to keep.

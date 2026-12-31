@@ -88,9 +88,8 @@ pub(crate) fn after<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The commands every session offers beside its MCP prompts: those the one
-/// table of client commands marks the editor's, `/undo`, `/redo`, `/tell` and
-/// `/programs`, each with
-/// the table's help and arguments, so the editor offers what its parser takes
+/// table of client commands marks the editor's, `/undo`, `/redo`, `/tell`,
+/// `/programs`, `/next` and `/now`, each with the table's help and arguments, so the editor offers what its parser takes
 /// and no other. The MCP prompts' own entry stands for each prompt an
 /// integration offers, which the adapter lists from the host.
 pub(crate) fn commands() -> Vec<AvailableCommand> {
@@ -437,7 +436,7 @@ mod tests {
         }
         let mut offered: Vec<String> = commands().into_iter().map(|c| c.name).collect();
         offered.sort();
-        assert_eq!(offered, ["programs", "redo", "tell", "undo"]);
+        assert_eq!(offered, ["next", "now", "programs", "redo", "tell", "undo"]);
         assert!(makes("restore"));
         assert!(!makes("cancel") && !makes("allow-once") && !makes(""));
     }
@@ -473,7 +472,9 @@ mod tests {
                 (!command.arguments.is_empty()).then_some(command.arguments)
             );
             assert!(
-                matches!(command_of(&typed), Some(Ok(_))) || of_programs(&typed),
+                matches!(command_of(&typed), Some(Ok(_)))
+                    || of_programs(&typed)
+                    || crate::adapter::saying(&typed).is_ok_and(|(words, _)| words != typed),
                 "{typed} is not read as a command"
             );
         }

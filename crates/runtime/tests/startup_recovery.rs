@@ -324,6 +324,7 @@ impl Lab {
                         operation_id,
                         tool_name: tool.to_owned(),
                         arguments: self.arguments(&arguments),
+                        place: None,
                     }),
                     None,
                 ),

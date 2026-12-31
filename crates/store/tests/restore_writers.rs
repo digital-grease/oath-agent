@@ -223,6 +223,7 @@ impl Scene {
                 operation_id: operation.id,
                 tool_name: kind.into(),
                 arguments: ContentRef::inline("{}").unwrap(),
+                place: None,
             }),
         )
         .id(self.h.world.next_id())

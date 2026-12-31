@@ -214,6 +214,7 @@ impl Lab {
                         operation_id,
                         tool_name: kind.into(),
                         arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                        place: None,
                     }),
                 )
                 .principal(w.principal_id)
@@ -343,7 +344,9 @@ fn exec(argv: &[&str], elevation: ProcessElevation) -> ExecRequest {
         argv: argv.iter().map(|s| (*s).to_owned()).collect(),
         cwd: None,
         timeout_ms: Some(20_000),
+        reads_only: false,
         elevation,
+        wait_seconds: None,
     }
 }
 

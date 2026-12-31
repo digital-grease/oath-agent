@@ -61,7 +61,7 @@ fn located(setting: &Offered, subject: Option<Subject<'_>>) -> Option<(Which, Ve
                 }
                 "thinking_shown" | "speed" => s.provider != ProviderKind::OpenaiCompatible,
                 "inference_geo" => s.provider == ProviderKind::Anthropic,
-                "verbosity" | "reasoning_mode" => s.provider == ProviderKind::Openai,
+                "verbosity" | "reasoning_mode" | "connection" => s.provider == ProviderKind::Openai,
                 _ => true,
             })?;
             (Which::Models, entry("deployments", subject.deployment))
@@ -155,7 +155,9 @@ fn set(
             }
             _ if subject.is_some() => match setting.key {
                 "deployment.inference_geo" => "is Anthropic's alone",
-                "deployment.verbosity" | "deployment.reasoning_mode" => "is OpenAI's alone",
+                "deployment.verbosity" | "deployment.reasoning_mode" | "deployment.connection" => {
+                    "is OpenAI's alone"
+                }
                 "deployment.speed" | "deployment.thinking_shown" => {
                     "is Anthropic's, OpenAI's and Google's: a compatible server has none"
                 }
@@ -773,7 +775,9 @@ mod tests {
                 | "deployment.thinking_shown"
                 | "deployment.speed"
                 | "deployment.inference_geo" => Some("anthropic"),
-                "deployment.verbosity" | "deployment.reasoning_mode" => Some("openai"),
+                "deployment.verbosity" | "deployment.reasoning_mode" | "deployment.connection" => {
+                    Some("openai")
+                }
                 _ => None,
             };
             let own = whose.is_some();

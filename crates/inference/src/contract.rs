@@ -110,6 +110,17 @@ pub struct InferenceRequest {
     /// a provider's cache keeps a prompt by default. False by default.
     #[serde(default)]
     pub watched: bool,
+    /// What this turn's calls to its provider share: a connection they are made
+    /// over, and what was last said on it. Without one, each is a request of its
+    /// own. Never serialized: it is this process's alone.
+    #[serde(skip)]
+    pub conversation: Option<crate::connection::Conversation>,
+    /// Whether what the model writes for its person beside its calls is owed
+    /// to them, since they said something as it worked: a provider that keeps
+    /// it back unasked is asked for it, whatever its person has it show of its
+    /// thinking. False by default.
+    #[serde(default)]
+    pub owes_a_reply: bool,
     /// The tokens the call's whole turn may write, the same at each of its calls, for a
     /// model that is told so and ends its work in time; none for a turn held to none, or
     /// one whose agent is not to know its share.
@@ -198,6 +209,8 @@ impl InferenceRequest {
             reasons_by_default: false,
             keeps_reasoning: false,
             watched: false,
+            owes_a_reply: false,
+            conversation: None,
             speed: None,
             turn_budget: None,
             carried_reasoning: Vec::new(),
@@ -303,6 +316,20 @@ impl InferenceRequest {
     #[must_use]
     pub const fn at_speed(mut self, speed: Option<oath_core::inference::Speed>) -> Self {
         self.speed = speed;
+        self
+    }
+
+    /// Make it one of the turn's whose calls share `conversation`.
+    #[must_use]
+    pub fn within(mut self, conversation: crate::connection::Conversation) -> Self {
+        self.conversation = Some(conversation);
+        self
+    }
+
+    /// Say whether the model owes its person words ([`Self::owes_a_reply`]).
+    #[must_use]
+    pub const fn owing_a_reply(mut self, owes: bool) -> Self {
+        self.owes_a_reply = owes;
         self
     }
 
@@ -438,9 +465,8 @@ struct ReasoningItems {
 
 impl ReasoningState {
     /// The state of an answer whose calls are named `calls`, of `items`,
-    /// each with the position of the call it came right before; `None`
-    /// where there is no item, so that an answer without a call leaves
-    /// none.
+    /// each with the position of the call it came right before, the first
+    /// where it made none; `None` where there is no item.
     #[must_use]
     pub(crate) fn new(
         items: Vec<(usize, serde_json::Value)>,
@@ -458,7 +484,7 @@ impl ReasoningState {
         calls: Vec<String>,
         tokens: u64,
     ) -> Option<Self> {
-        (!calls.is_empty()).then(|| {
+        (!steps.is_empty()).then(|| {
             Self(std::sync::Arc::new(ReasoningItems {
                 items: steps.into_iter().map(|step| (0, step)).collect(),
                 calls,
@@ -538,6 +564,12 @@ impl ReasoningState {
             || self.items().any(|item| {
                 item["type"] == "text" || item["type"] == "message" && item["phase"] != "commentary"
             })
+    }
+
+    /// Whether its answer only spoke.
+    #[must_use]
+    pub fn made_no_call(&self) -> bool {
+        self.0.calls.is_empty()
     }
 
     /// Whether it holds no reasoning: only what the model wrote for its person

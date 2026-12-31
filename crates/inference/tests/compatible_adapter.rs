@@ -190,6 +190,7 @@ fn with_calls(mut request: InferenceRequest) -> InferenceRequest {
         arguments: format!(r#"{{"path":"{path}"}}"#),
         response,
         failed,
+        place: None,
     };
     request.context.messages.extend([
         message(SemanticRole::ToolObservation, "RESULT A").answering(call(

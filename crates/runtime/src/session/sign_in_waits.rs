@@ -1115,6 +1115,7 @@ mod tests {
                     operation_id,
                     tool_name: TOOL.to_owned(),
                     arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                    place: None,
                 }),
                 caused_by,
                 vec![StateMutation::InsertOperation(Box::new(Operation {

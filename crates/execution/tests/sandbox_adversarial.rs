@@ -163,6 +163,8 @@ impl Lab {
                 argv: argv.iter().map(|s| (*s).to_owned()).collect(),
                 cwd: None,
                 timeout_ms: Some(timeout_ms),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
     }
@@ -874,6 +876,8 @@ fn a_host_that_cannot_build_the_sandbox_runs_nothing() {
                 argv: vec!["sh".into(), "-c".into(), "touch ran".into()],
                 cwd: None,
                 timeout_ms: Some(5_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .unwrap_err();
@@ -1006,6 +1010,8 @@ fn a_cancellation_ends_a_running_process_tree() {
                         ],
                         cwd: None,
                         timeout_ms: Some(60_000),
+                        reads_only: false,
+                        wait_seconds: None,
                     },
                     Some(cancel),
                     &mut Unjournaled,
@@ -1136,6 +1142,8 @@ fn a_stop_during_sandbox_setup_leaves_no_sandbox_running() {
                             ],
                             cwd: None,
                             timeout_ms: Some(60_000),
+                            reads_only: false,
+                            wait_seconds: None,
                         },
                         Some(cancel),
                         &mut Unjournaled,
@@ -1257,6 +1265,8 @@ fn output_that_cannot_be_stored_does_not_unmake_an_effect_that_happened() {
                 ],
                 cwd: None,
                 timeout_ms: Some(20_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
         .expect("the effect is reported, not refused");
@@ -1452,6 +1462,8 @@ impl Lab {
                     argv: ["sh", "-c", script].map(str::to_owned).to_vec(),
                     cwd: None,
                     timeout_ms: Some(30_000),
+                    reads_only: false,
+                    wait_seconds: None,
                 },
             ))
             .expect("exec");
@@ -1750,6 +1762,8 @@ fn a_step_bound_from_its_descriptor_runs_the_hosts_build_and_never_another() {
                     .to_vec(),
                     cwd: None,
                     timeout_ms: Some(30_000),
+                    reads_only: false,
+                    wait_seconds: None,
                 },
             ),
         )
@@ -2069,6 +2083,8 @@ impl Lab {
                     argv: ["sh", "-c", script].map(str::to_owned).to_vec(),
                     cwd: None,
                     timeout_ms: Some(30_000),
+                    reads_only: false,
+                    wait_seconds: None,
                 },
             ))
             .expect("exec")

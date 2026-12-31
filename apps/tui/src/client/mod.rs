@@ -576,7 +576,7 @@ async fn serve(
         if settings.title && drawing && screen::held() {
             let title = status::title(
                 state.session_label().as_deref(),
-                state.questions.waiting(),
+                state.questions.hold_up(),
                 state.status.finished,
                 state.turn_running,
             );

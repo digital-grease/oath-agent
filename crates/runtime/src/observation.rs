@@ -61,6 +61,9 @@ pub struct Observation {
     /// provider's own pair. None for an earlier turn's, and for a call whose
     /// arguments could not be read back.
     pub asked: Option<Asked>,
+    /// Which of the turn's answers it came after, where it came once its call had been
+    /// answered: what a command that ran on came to. Its fragment stands there.
+    pub after: Option<u32>,
 }
 
 /// The fragments `results` become, standing as `standing`, each stale as
@@ -109,6 +112,8 @@ pub struct Asked {
     pub arguments: String,
     /// Which of the turn's model calls asked for it, counted from 0.
     pub response: u32,
+    /// Which of that answer's calls it is, counted from 0, where it is known.
+    pub place: Option<u32>,
 }
 
 /// A call's identity on the wire: its operation's, written as `call_` and
@@ -154,6 +159,7 @@ pub fn loop_call(
     tool: &str,
     arguments: &str,
     response: u32,
+    place: Option<u32>,
     failed: bool,
 ) -> oath_core::context::AnsweredCall {
     oath_core::context::AnsweredCall {
@@ -161,6 +167,7 @@ pub fn loop_call(
         tool: tool.to_owned(),
         arguments: asked_arguments(arguments),
         response,
+        place,
         failed,
     }
 }
@@ -495,9 +502,14 @@ impl Observation {
                     tool: self.tool.clone(),
                     arguments: asked_arguments(&asked.arguments),
                     response: asked.response,
+                    place: asked.place,
                     failed: self.failed,
                 })
             }
+            (Standing::CurrentTurn, None) => match self.after {
+                Some(response) => fragment.after(response),
+                None => fragment,
+            },
             _ => fragment,
         }
     }
@@ -803,6 +815,7 @@ mod tests {
             carried: false,
             notes: Vec::new(),
             asked: None,
+            after: None,
         }
     }
 
@@ -812,6 +825,7 @@ mod tests {
             asked: Some(Asked {
                 arguments: arguments.to_owned(),
                 response: 1,
+                place: None,
             }),
             ..observation(tool, text)
         }
@@ -833,6 +847,7 @@ mod tests {
                 arguments: r#"{"path":"a.py"}"#.to_owned(),
                 response: 1,
                 failed: true,
+                place: None,
             })
         );
         assert!(result.fragment(Standing::EarlierTurn, None).call.is_none());
@@ -935,7 +950,7 @@ mod tests {
             question_call_id(question),
             format!("call_{}", question.as_uuid().simple())
         );
-        let call = loop_call(id.clone(), "task.update", "not json", 2, true);
+        let call = loop_call(id.clone(), "task.update", "not json", 2, Some(1), true);
         assert_eq!(call.call_id, id);
         assert_eq!(call.response, 2);
         assert!(call.failed);

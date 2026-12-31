@@ -66,7 +66,7 @@ use crate::error::{ErrorClass, ProviderError};
 use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through,
+    Images, Pairing, Part, Rendered, bounded, exchanges, measured, reach, reached_through,
     refused_as_asked, split, tool_names, transport_error,
 };
 
@@ -340,7 +340,8 @@ fn held_from(request: &InferenceRequest) -> u32 {
             .or_default()
             .push(crate::wire::wire_name(&call.tool).unwrap_or_default());
     }
-    let mut from = u32::MAX;
+    // With no call there is none to take back: whatever was said goes as it was.
+    let mut from = if calls.is_empty() { 0 } else { u32::MAX };
     for (response, names) in calls.iter().rev() {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let held = request.carried_for(*response).is_some_and(|kept| {
@@ -523,6 +524,8 @@ impl GoogleAdapter {
             system,
             user,
             pairs,
+            words,
+            mut after,
             ..
         } = rendered;
         let (tools, names) = tool_names(request)?;
@@ -532,14 +535,30 @@ impl GoogleAdapter {
             "content": user.iter().map(content_part).collect::<Vec<_>>(),
         })];
         let (mut carried, mut carried_tokens, mut responses) = (0, 0, Vec::new());
-        for answer in answers(&pairs) {
+        for made in exchanges(&pairs, &after) {
+            let answer = made.pairs;
             let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
-            // Each is one `held_from` found held whole.
-            let Some((kept, order)) = answer
-                .first()
-                .and_then(|first| request.carried_for(first.response))
+            // What came once it was answered, a step of the person's side.
+            let since = after.remove(&made.response).map(|parts| {
+                json!({
+                    "type": "user_input",
+                    "content": parts.iter().map(content_part).collect::<Vec<_>>(),
+                })
+            });
+            // Each that made calls is one `held_from` found held whole; one that only spoke may
+            // be sent as what it said.
+            let Some((kept, order)) = request
+                .carried_for(made.response)
+                .filter(|kept| kept.state.steps().is_some())
                 .and_then(|kept| kept.state.order(&names).map(|order| (kept, order)))
             else {
+                if let Some(said) = words.get(&made.response) {
+                    input.push(json!({
+                        "type": "model_output",
+                        "content": [{ "type": "text", "text": said }],
+                    }));
+                }
+                input.extend(since);
                 continue;
             };
             carried += kept.state.len();
@@ -571,6 +590,7 @@ impl GoogleAdapter {
                 });
             }
             input.extend(results);
+            input.extend(since);
         }
 
         let mut generation = json!({

@@ -455,6 +455,7 @@ mod tests {
                     operation_id,
                     tool_name: FILE_READ_TOOL.into(),
                     arguments: ContentRef::inline("{}").unwrap(),
+                    place: None,
                 }),
             );
         }

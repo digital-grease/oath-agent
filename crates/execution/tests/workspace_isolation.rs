@@ -144,6 +144,7 @@ impl Lab {
                         operation_id,
                         tool_name: "workspace.publish".into(),
                         arguments: ContentRef::inline("{}").unwrap(),
+                        place: None,
                     }),
                 )
                 .principal(self.w.principal_id)

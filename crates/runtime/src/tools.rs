@@ -286,9 +286,43 @@ pub struct OtherWorkers {
     pub programs: bool,
 }
 
+/// Ends a command its model was told is still running: carried out by the loop, which holds it.
+pub(crate) const EXEC_END: &str = "exec.end";
+
 /// An agent program's request to search the web itself while it works: no
 /// model's tool, and refused in any catalogue but a program's.
 pub(crate) const PROGRAM_SEARCH: &str = "program.search";
+
+impl ToolOutcome {
+    /// What the call of a command that runs on stands for in its answer: something done, whose
+    /// outcome is recorded when it comes.
+    pub(crate) fn goes_on(
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+    ) -> Self {
+        Self {
+            operation_id,
+            kind: call.name.clone(),
+            recovery_strategy: RecoveryStrategy::NonIdempotentAmbiguous,
+            status: OperationStatus::Completed,
+            observation: operation_id.to_string(),
+            error: None,
+            artifacts: Vec::new(),
+            denied: false,
+            approval_required: None,
+            value: None,
+            error_kind: None,
+            sources: Vec::new(),
+            read_messages: Vec::new(),
+            state: Vec::new(),
+            evidence_authority: None,
+            viewed: Vec::new(),
+            spent: Vec::new(),
+            taints: Vec::new(),
+            needs_sign_in: false,
+        }
+    }
+}
 
 impl ToolCatalog {
     /// A catalogue over `filesystem`, `process` and `artifacts`.
@@ -1320,7 +1354,12 @@ impl ToolCatalog {
                               those destinations alone, and the command may reach them. A \
                               secret-looking file, a .env or a key, reads as empty unless the \
                               command asks to read it, naming it with workspace.secret_path_read, \
-                              which the person is asked about."
+                              which the person is asked about. reads_only says it changes \
+                              nothing: the workspace is then read-only to it and it has no \
+                              network, and commands that say so run beside each other. For one \
+                              that may be long, a build or a test run, give wait_seconds: if it \
+                              has not ended by then you are told so and may go on, and what it \
+                              comes to is given to you when it ends."
                     .into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -1334,9 +1373,23 @@ impl ToolCatalog {
                         },
                         "cwd": { "type": "string" },
                         "timeout_ms": { "type": "integer", "minimum": 1 },
+                        "reads_only": { "type": "boolean" },
+                        "wait_seconds": { "type": "integer", "minimum": 0 },
                         "grants": process_grants_schema(),
                         "env_refs": env_refs_schema()
                     }
+                }),
+            },
+            ToolDescriptor {
+                name: EXEC_END.into(),
+                description: "End a command of yours that you were told is still running, by \
+                              the call it runs as."
+                    .into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["call"],
+                    "additionalProperties": false,
+                    "properties": { "call": { "type": "string" } }
                 }),
             },
             ToolDescriptor {
@@ -1705,6 +1758,7 @@ impl ToolCatalog {
             }),
             // With what the process asks for itself, each decided now.
             "exec" => parse::<ExecRequest>(&call.arguments).and_then(|request| {
+                request.checked()?;
                 Ok((
                     self.process.authorize_exec(context, &request.elevation)?,
                     PreparedRequest::Exec(request),
@@ -3296,6 +3350,15 @@ impl PreparedCall {
         }
     }
 
+    /// The command to run to its end, when the call is `exec`.
+    #[must_use]
+    pub const fn command(&self) -> Option<&ExecRequest> {
+        match &self.request {
+            PreparedRequest::Exec(request) => Some(request),
+            _ => None,
+        }
+    }
+
     /// The invocation, when this is a call of an executable skill's export.
     #[must_use]
     pub fn skill(&self) -> Option<&crate::skills::SkillCall> {
@@ -3469,7 +3532,7 @@ fn child_offered(mode: oath_core::workspace::WorkspaceMode, name: &str) -> bool 
     use oath_core::workspace::WorkspaceMode as Mode;
     match name {
         "patch" => mode == Mode::OverlayRw,
-        "exec" => matches!(mode, Mode::OverlayRw | Mode::Ephemeral),
+        "exec" | EXEC_END => matches!(mode, Mode::OverlayRw | Mode::Ephemeral),
         _ => !name.starts_with("process."),
     }
 }
@@ -3774,6 +3837,12 @@ const fn outcome_status(error: &CapabilityError) -> OperationStatus {
 pub(crate) fn recovery_for_call(tool: &str, arguments: &str) -> RecoveryStrategy {
     if tool == "agents.message" && crate::messages::addresses_remote_task(arguments) {
         return RecoveryStrategy::NonIdempotentAmbiguous;
+    }
+    // One its sandbox lets change nothing.
+    if tool == "exec"
+        && serde_json::from_str::<ExecRequest>(arguments).is_ok_and(|request| request.reads_only)
+    {
+        return RecoveryStrategy::SafeRetry;
     }
     recovery_for(tool)
 }
@@ -4236,6 +4305,7 @@ mod tests {
                 "inspect.search",
                 "patch",
                 "exec",
+                "exec.end",
                 "process.start",
                 "process.read",
                 "process.stdin",

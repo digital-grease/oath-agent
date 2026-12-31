@@ -224,13 +224,19 @@ impl ClientState {
             .get("invocation_id")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        self.remove_arriving(|message| {
-            message.kind == Kind::Progress
-                && (message.invocation == invocation || message.held.is_some())
-        });
+        self.gives_way(&invocation);
         if let Some(text) = crate::render::text_of(frame, "content") {
             self.push(Message::new(Kind::Progress, &text));
         }
+    }
+
+    /// What was shown, as it came, of what the call `invocation` wrote for its
+    /// person goes: what is recorded of it takes its place.
+    pub(super) fn gives_way(&mut self, invocation: &Option<String>) {
+        self.remove_arriving(|message| {
+            message.kind == Kind::Progress
+                && (message.invocation == *invocation || message.held.is_some())
+        });
     }
 
     /// A message completed, or the turn ended: nothing more comes for any block

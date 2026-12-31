@@ -339,12 +339,18 @@ impl TurnRunner<'_> {
                 place,
                 refused: None,
                 estimated_input: admission.input,
+                admitted: admission.spend,
             };
             let Some((answered, latency)) = self
                 .called(handle, turn_id, progress, budget, calling)
                 .await?
             else {
-                return Ok(More::Cancelled);
+                // Its person's words ended it: there is no more of it, and what
+                // there is goes on from them.
+                return Ok(match progress.spoken_over.take() {
+                    Some(_) => More::GivenUp(None),
+                    None => More::Cancelled,
+                });
             };
             let mut error = match answered {
                 Ok(result) => {

@@ -807,6 +807,7 @@ impl ExportDirectory {
                     DomainEvent::OperationCompleted(e) => &e.observation,
                     DomainEvent::AssistantMessageCompleted(e) => &e.content,
                     DomainEvent::UserMessageReceived(e) => &e.content,
+                    DomainEvent::TurnMessageReceived(e) => &e.message.content,
                     _ => return Err(ContentError::Integrity),
                 };
                 match content {

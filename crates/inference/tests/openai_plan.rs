@@ -284,6 +284,7 @@ async fn a_plans_streamed_reasoning_is_kept_and_carried_and_a_refusal_of_it_sent
             arguments: r#"{"path":"src/lib.rs"}"#.to_owned(),
             response: 0,
             failed: false,
+            place: None,
         }),
     );
     let refusing = support::Server::answering(
@@ -407,11 +408,8 @@ async fn a_plans_answer_is_what_its_stream_delivered_whole_where_its_last_respon
         .unwrap();
     assert_eq!(result.text(), "three");
     assert!(result.tool_calls().is_empty());
-    assert_eq!(result.reasoning_state, None);
-    assert_eq!(
-        result.reasoning_unkept,
-        Some(oath_inference::contract::ReasoningUnkept::NotBeforeACall)
-    );
+    assert_eq!(result.reasoning_state.map(|state| state.len()), Some(1));
+    assert_eq!(result.reasoning_unkept, None);
 }
 
 /// An account whose access is another each time one is refused.

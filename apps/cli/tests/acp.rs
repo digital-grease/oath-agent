@@ -2027,6 +2027,69 @@ async fn a_cancel_during_a_running_tool_call_is_answered_promptly_with_its_outco
     host.stop().await;
 }
 
+// A prompt sent while another is in flight is said to its turn, which goes on with it in mind, and
+// both end as it does; the command that ran when it was said runs on, and what the turn answers
+// stands after it. One after `/next` waits for that turn to end and starts its own; and one after
+// `/now` ends what the turn runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_sent_while_a_turn_works_is_said_to_it() {
+    let mut turns: Vec<Value> = Vec::new();
+    for script in [
+        runs(&["sleep", "4"], &["with the docs too", "both are done"]),
+        runs(&["sleep", "30"], &["stopped"]),
+    ] {
+        let script: Value = serde_json::from_str(&script).unwrap();
+        turns.extend(script["turns"].as_array().unwrap().clone());
+    }
+    let host = Host::start(&json!({ "turns": turns }).to_string()).await;
+    let folder = host.folder("speaking", false).await;
+    let mut editor = Editor::start(&host.endpoint);
+    editor.initialize().await;
+    let session = editor.open(&folder).await;
+    let prompt =
+        |text: &str| json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] });
+    let running = |m: &Value| m["params"]["update"]["status"] == "in_progress";
+
+    let first = editor.ask("session/prompt", prompt("fix the parser")).await;
+    editor.until(running).await;
+    let began = std::time::Instant::now();
+    let second = editor.ask("session/prompt", prompt("and its docs")).await;
+    let third = editor
+        .ask("session/prompt", prompt("/next then stop"))
+        .await;
+    editor
+        .until(|m| m["params"]["update"]["content"]["text"] == "with the")
+        .await;
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "its command runs on"
+    );
+    let mut seen = Vec::new();
+    for id in [first, second] {
+        let ended = editor.answer(id, &mut seen).await.unwrap();
+        assert_eq!(ended["stopReason"], "end_turn", "{ended}");
+        // Each answer's order is its own.
+        editor.held.extend(seen.drain(..));
+    }
+    editor
+        .until(|m| m["params"]["update"]["title"] == "Run `sleep 30`")
+        .await;
+    editor.until(running).await;
+    let now = std::time::Instant::now();
+    let fourth = editor.ask("session/prompt", prompt("/now leave it")).await;
+    for id in [third, fourth] {
+        let ended = editor.answer(id, &mut seen).await.unwrap();
+        assert_eq!(ended["stopReason"], "end_turn", "{ended}");
+        editor.held.extend(seen.drain(..));
+    }
+    assert!(
+        now.elapsed() < Duration::from_secs(20),
+        "it stopped to read"
+    );
+    editor.close().await;
+    host.stop().await;
+}
+
 // A session whose folder is gone loads read only, its history shown, a prompt
 // refused naming the folder, and the editor's list marking it; the folder's new
 // place is not the session's, and is refused as before.

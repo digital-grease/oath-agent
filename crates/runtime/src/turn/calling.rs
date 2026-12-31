@@ -27,6 +27,11 @@ use super::{
 use crate::budget::TurnBudget;
 use crate::error::RuntimeResult;
 
+/// How long a model takes to write one token, in thousandths of a second, as an answer its
+/// person ended is charged for what its model may have thought unseen. **Provisional**: 200 in a
+/// second, as many as the fastest of the large models write.
+const WRITES_ONE_IN_MS: u64 = 5;
+
 /// A call as it starts.
 pub(super) struct Starting {
     pub(super) invocation_id: InvocationId,
@@ -54,6 +59,9 @@ pub(super) struct Calling<'c> {
     pub(super) refused: Option<ProviderError>,
     /// What the host estimated of its input.
     pub(super) estimated_input: u64,
+    /// The most it may cost, which the turn is charged where its person's
+    /// words end it.
+    pub(super) admitted: AdmittedSpend,
 }
 
 /// What a stream brings a person as it arrives.
@@ -148,7 +156,8 @@ impl TurnRunner<'_> {
     /// Make `calling`, the call recorded as started last: its answer or how it
     /// failed, costed, and how long it took; nothing where the turn was
     /// cancelled, the call then ended and charged for as far as it is known to
-    /// have got.
+    /// have got, or where its person had the turn hear them at once, which
+    /// leaves what had arrived in [`TurnProgress::spoken_over`].
     ///
     /// A cancellation that arrives while the call is in flight abandons it, asks
     /// the provider to stop, and records the invocation as cancelled. Partial
@@ -172,11 +181,14 @@ impl TurnRunner<'_> {
             place,
             refused,
             estimated_input,
+            admitted,
         } = calling;
         let invocation_id = request.invocation_id;
         let mut began = None;
         let entry = self.router.registry().get(deployment_id);
         let looked = &progress.looked;
+        let arrived = std::sync::Mutex::new(String::new());
+        let mut told = false;
         let answered = tokio::select! {
             answered = async {
                 let _deployment_slot = match entry {
@@ -211,6 +223,9 @@ impl TurnRunner<'_> {
                 let mut settling = crate::citing::Settling::default();
                 let show = |text: String| {
                     if !text.is_empty() {
+                        if let Ok(mut arrived) = arrived.lock() {
+                            arrived.push_str(&text);
+                        }
                         self.publish(handle, turn_id, invocation_id, Arriving::Text(text));
                     }
                 };
@@ -225,6 +240,10 @@ impl TurnRunner<'_> {
                 answered
             } => Some(answered),
             () = self.cancellation.cancelled() => None,
+            () = self.told_now(handle, turn_id) => {
+                told = true;
+                None
+            }
         };
         let latency = began.map_or_else(Default::default, |began| {
             self.clock.now().saturating_duration_since(began)
@@ -259,17 +278,47 @@ impl TurnRunner<'_> {
             // was admitted. Cancelled while it waited for a slot, it was never
             // made. The turn ends here, so the record says which, for whatever
             // counts the turn's spend.
+            let told = told && !self.cancellation.is_cancelled();
+            let words = arrived.into_inner().unwrap_or_default();
+            // Its person's words ended it, and the turn goes on: what it is
+            // charged is what it can have written by then, and not all it
+            // might have, which would leave the turn nothing to go on with.
+            let spent = (told && began.is_some()).then(|| {
+                let written = adapter
+                    .estimate_text_tokens(&words)
+                    .max(u64::try_from(latency.as_millis()).unwrap_or(u64::MAX) / WRITES_ONE_IN_MS)
+                    .min(admitted.output_tokens);
+                let spent = AdmittedSpend::at(admitted.input_tokens, written, pricing.as_ref());
+                Usage {
+                    input_tokens: spent.input_tokens,
+                    output_tokens: spent.output_tokens,
+                    cost_micros: spent.cost_micros,
+                    cost_source: spent
+                        .cost_micros
+                        .map(|_| oath_core::inference::CostSource::Price),
+                    ..Usage::default()
+                }
+            });
             self.close_invocation(
                 handle,
                 turn_id,
                 progress,
                 invocation_id,
-                InvocationCompletion::cancelled(if began.is_some() {
-                    Billing::AtMost
-                } else {
-                    Billing::NotSent
-                }),
+                match spent {
+                    Some(spent) => InvocationCompletion::cancelled_after(spent, Billing::Reported),
+                    None => InvocationCompletion::cancelled(if began.is_some() {
+                        Billing::AtMost
+                    } else {
+                        Billing::NotSent
+                    }),
+                },
             )?;
+            if told {
+                progress.spoken_over = Some(words);
+                if let Some(spent) = spent {
+                    progress.crossed = budget.record_usage(&spent).err();
+                }
+            }
             return Ok(None);
         };
         // Where the call's connection went is where its deployment is, and a

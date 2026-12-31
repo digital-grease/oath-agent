@@ -130,7 +130,7 @@ use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::places::ClaudeAt;
 use crate::wire::{
-    Answered, Images, Pair, Pairing, Part, Rendered, answers, bounded, measured, reach,
+    Answered, Exchange, Images, Pairing, Part, Rendered, bounded, exchanges, measured, reach,
     reached_through, refused_as_asked, split, tool_names, transport_error,
 };
 
@@ -796,10 +796,10 @@ fn unmarked(value: &Value) -> Value {
 /// calls here are the calls it made, every one.
 fn carried_with<'q>(
     request: &'q InferenceRequest,
-    answer: &[Pair],
+    answer: &Exchange<'_>,
 ) -> Option<(&'q CarriedReasoning, Vec<usize>)> {
-    let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
-    let carried = request.carried_for(answer.first()?.response)?;
+    let names: Vec<&str> = answer.pairs.iter().map(|pair| pair.name.as_str()).collect();
+    let carried = request.carried_for(answer.response)?;
     carried.state.order(&names).map(|order| (carried, order))
 }
 
@@ -989,8 +989,11 @@ impl AnthropicAdapter {
     /// What `request` asks its thinking blocks to hold, of what `takes` says
     /// its server takes. What a model writes for its person is asked for
     /// always, since it is kept; its reasoning only where a person watches.
+    /// What it is asked changes neither what its server has cached nor what
+    /// the thinking it is given back is held to.
     const fn display(&self, request: &InferenceRequest, takes: Takes) -> Option<Display> {
         match self.shown {
+            _ if request.owes_a_reply && takes.updates => Some(Display::Updates),
             ThinkingShown::Off => None,
             ThinkingShown::Updates if !takes.updates => None,
             ThinkingShown::Titles if takes.titles && request.watched => Some(Display::Titles),
@@ -1114,6 +1117,7 @@ impl AnthropicAdapter {
             stable_end,
             pairs,
             words,
+            mut after,
         } = split(request, constraints, images, pairing)?;
         let (mut tools, names) = render_tools(request, takes.examples)?;
         if self.own() && !takes.resumes && takes.strict {
@@ -1186,8 +1190,9 @@ impl AnthropicAdapter {
         // Measured, a block counts by its bytes, as the state counts itself,
         // and every one that fits is counted, so the estimate errs high.
         let mut rendered: Vec<Answer<'_>> = Vec::new();
-        for answer in answers(&pairs) {
-            let carrying = carry.then(|| carried_with(request, answer)).flatten();
+        for made in exchanges(&pairs, &after) {
+            let carrying = carry.then(|| carried_with(request, &made)).flatten();
+            let answer = made.pairs;
             let order: Vec<usize> = carrying
                 .as_ref()
                 .map_or_else(|| (0..answer.len()).collect(), |(_, order)| order.clone());
@@ -1211,7 +1216,7 @@ impl AnthropicAdapter {
                     })
                 })
                 .collect();
-            let results: Vec<Value> = order
+            let mut results: Vec<Value> = order
                 .iter()
                 .map(|&at| &answer[at])
                 .map(|pair| {
@@ -1228,10 +1233,21 @@ impl AnthropicAdapter {
                     result
                 })
                 .collect();
+            // What came since, after every result, as the API asks of a message that holds
+            // both.
+            results.extend(
+                after
+                    .remove(&made.response)
+                    .iter()
+                    .flatten()
+                    .map(|part| match part {
+                        Part::Text(text) => json!({ "type": "text", "text": text }),
+                        part => shown(part, cites),
+                    }),
+            );
             let results = json!({ "role": "user", "content": results });
-            let words = answer
-                .first()
-                .and_then(|pair| words.get(&pair.response))
+            let words = words
+                .get(&made.response)
                 .map(|text| json!({ "type": "text", "text": text }));
             let said: Vec<&Value> = words.iter().chain(&uses).collect();
             prefix.add(&json!({ "role": "assistant", "content": said }));
@@ -1259,7 +1275,7 @@ impl AnthropicAdapter {
                 current,
                 words,
                 uses,
-                results,
+                mut results,
             },
         ) in rendered.into_iter().enumerate()
         {
@@ -1270,6 +1286,12 @@ impl AnthropicAdapter {
                 Some((kept, _)) => {
                     carried += kept.state.len();
                     let mut words = words.filter(|_| !kept.state.holds_words());
+                    // One that made no call has its thinking and then its words.
+                    let alone: Vec<Value> = if uses.is_empty() {
+                        kept.state.items().cloned().chain(words.take()).collect()
+                    } else {
+                        Vec::new()
+                    };
                     uses.into_iter()
                         .enumerate()
                         .flat_map(|(position, used)| {
@@ -1280,10 +1302,24 @@ impl AnthropicAdapter {
                                 .chain(std::iter::once(used))
                                 .collect::<Vec<_>>()
                         })
+                        .chain(alone)
                         .collect()
                 }
                 None => words.into_iter().chain(uses).collect(),
             };
+            // An answer nothing is left of, its call too large to be sent again:
+            // what came after it goes on with what came before.
+            if content.is_empty()
+                && let (Some(before), Some(since)) = (
+                    messages
+                        .last_mut()
+                        .and_then(|message| message["content"].as_array_mut()),
+                    results["content"].as_array_mut(),
+                )
+            {
+                before.append(since);
+                continue;
+            }
             messages.push(json!({ "role": "assistant", "content": content }));
             messages.push(results);
         }
@@ -2496,6 +2532,10 @@ fn normalize_answer(
         }
     }
 
+    // One that makes no call may still be gone on from, by what its person says next.
+    if calls.is_empty() {
+        reasoning.extend(pending.drain(..).map(|block| (0, block)));
+    }
     // Words with no thinking among them are the host's to send.
     if !reasoning.iter().any(|(_, block)| block["type"] != "text") {
         reasoning.clear();

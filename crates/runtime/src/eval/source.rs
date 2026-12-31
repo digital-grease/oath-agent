@@ -254,7 +254,11 @@ impl ReadOnlyStore {
                         referenced.insert(*artifact_id);
                     }
                 }
-                DomainEvent::UserMessageReceived(m) => {
+                DomainEvent::UserMessageReceived(m)
+                | DomainEvent::TurnMessageReceived(oath_core::event::TurnMessageReceived {
+                    message: m,
+                    ..
+                }) => {
                     if let ContentRef::Artifact { artifact_id, .. } = &m.content {
                         referenced.insert(*artifact_id);
                     }

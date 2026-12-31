@@ -162,6 +162,7 @@ fn host_flags(command: &Command) -> (Option<&RunArgs>, Option<&EmbeddingArgs>) {
     let run = match command {
         Command::Session(
             SessionCommand::Prompt { run, .. }
+            | SessionCommand::Say { run, .. }
             | SessionCommand::Resume { run, .. }
             | SessionCommand::Cancel { run, .. }
             | SessionCommand::Close { run, .. }

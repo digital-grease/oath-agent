@@ -93,6 +93,36 @@ the line shell. The client's own are never sent as a prompt:
 
 Every command is in the table under Commands below.
 
+## Speaking to your agent while it works
+
+You need not wait for a turn to end. What you type while one runs is said to
+it: your agent reads it as soon as what it is doing is done, answers it if you
+asked something, and goes on with it in mind.
+
+- **A command that is still running goes on**, and your agent hears you beside
+  it. One that takes a second or two is waited for.
+- **A turn that waits** for a process, or for agents it gave work to, stops
+  waiting to hear you, and waits again once it has answered. Its agents are
+  not stopped.
+- **`:now <words>`** does not wait for anything: the answer being written ends
+  where it is, and so does the command or code being run, and your agent reads
+  you at once. What it had written is kept, marked as cut off.
+- **`:next <words>`** keeps a prompt for the next turn, which begins with it once
+  this one ends.
+
+The words are marked until your agent has read them. A turn never ends over
+something it has not read, and if one fails, or meets a limit you set, before it
+could answer you, the next begins by itself with what you said. Cancelling
+is different: nothing begins, and your words stay in the conversation for your
+next prompt.
+
+A turn that waits for an approval reads you once you have answered it. While your
+agent waits for you to answer a *question*, what you type is held, as the next
+section says.
+
+From another terminal, `oath session say <session> <words>` does the same, with
+`--now` for at once and `--attach <file>` for a file.
+
 ## Questions and answers
 
 Every question the session waits on you for, an approval, a question its
@@ -133,9 +163,11 @@ answer the host did not say the reach of is not offered; deny always is.
 another terminal, and `oath policy rules` lists the standing rules you
 made, `oath policy withdraw` withdrawing one.
 
-A prompt you type, or compose in your editor, while a question waits is not
-taken for its answer: it is held, shown above the input box, and sent once
-the turn ends and nothing waits. `:drop` discards it.
+What you type, or compose in your editor, while the agent waits for you to
+answer a question of its own is not taken for the answer: it is held, shown
+above the input box, and sent once the turn ends and nothing waits. `:drop`
+discards it. An approval is never answered by words, so what you type while one
+waits is said to the turn.
 
 A question the agent asked you is answered in the input box, but only once
 you choose it: Enter on it in the panel turns the input box to its answer,
@@ -277,6 +309,8 @@ few it can as its `/` commands.
 | `:a [<approval>] <d\|o\|t\|s\|p> [yes]` | both shells | answer the oldest pending approval, or the one named: deny, once, task, session or policy; a policy answer, a standing rule, is sent only with yes |
 | `:answer <question> <words>` | both shells | answer the agent's question named with your words |
 | `:drop` | the full-screen client | discard the prompt held while a question waits |
+| `:next <words>` | both shells, the editor | keep a prompt for the next turn, once this one ends, rather than say it to the turn at work, as a line alone does |
+| `:now <words>` | both shells, the editor | stop what the turn is writing or running and have it read this at once |
 | `:show approval <approval>` | both shells | show an approval whole, everything its call sends, as `oath approval show` does |
 | `:cancel` | both shells | cancel the running turn, as `oath session cancel` does |
 | `:pause` | both shells | pause the session: its turn stops at the next step, until `:resume` |
@@ -558,8 +592,8 @@ the system's are read, never a project's, and after you change one,
 ## The line shell
 
 `oath` is the line shell when its input or its output is not a terminal,
-with `TERM=dumb`, and with `oath --plain`. It reads a line per prompt, so a
-script can pipe prompts to it:
+with `TERM=dumb`, and with `oath --plain`. Lines piped to it are prompts, each
+taken once the turn before it ended, so a script can give it several:
 
 ```sh
 printf 'summarise the open issues\n:quit\n' | oath

@@ -89,6 +89,13 @@ pub(crate) struct Session {
     pub(crate) replay: Option<Replay>,
     /// The prompt in flight.
     pub(crate) prompt: Option<Prompt>,
+    /// What the person said since to the turn at work, each until that turn
+    /// ends, having read it.
+    pub(crate) beside: Vec<Prompt>,
+    /// The root's turn that works or waits, as its frames say.
+    pub(crate) at_work: Option<TurnId>,
+    /// Where the root's turn was last given what its person said, and which.
+    read: Option<(EventCursor, TurnId)>,
     /// The questions waiting, by approval.
     pub(crate) asked: HashMap<ApprovalRequestId, Asked>,
     /// The sign-ins waiting calls need, by integration.
@@ -169,6 +176,8 @@ pub(crate) struct Prompt {
     pub(crate) message: Option<EventCursor>,
     /// The turn the message started, once known.
     pub(crate) turn: Option<TurnId>,
+    /// Whether it waits for the turn at work to end, rather than be said to it.
+    pub(crate) for_next: bool,
     /// Whether the editor cancelled it, which is how it ends however the
     /// turn records its ending (ACP's `session/cancel`).
     pub(crate) cancelled: bool,
@@ -185,10 +194,35 @@ impl Prompt {
             text,
             message: None,
             turn: None,
+            for_next: false,
             cancelled: false,
             done: Some(done),
         }
     }
+
+    /// End it with `ending`, or as cancelled where the editor cancelled it.
+    pub(crate) fn ends(mut self, ending: Ending) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(if self.cancelled {
+                Ok(StopReason::Cancelled)
+            } else {
+                ending
+            });
+        }
+    }
+}
+
+/// What a prompt sent while another is in flight, or a turn at work, does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// It starts a turn, being the prompt in flight now.
+    Start,
+    /// It is said to the turn at work.
+    Say,
+    /// It waits, for the turn to end or for what was sent before it.
+    Wait,
+    /// It is no prompt of the session's any more.
+    Over,
 }
 
 /// A question waiting for the person.
@@ -583,6 +617,9 @@ impl Session {
             cursor: None,
             replay: None,
             prompt: None,
+            beside: Vec::new(),
+            at_work: None,
+            read: None,
             asked: HashMap::new(),
             sign_ins: HashMap::new(),
             instructions: HashMap::new(),
@@ -954,6 +991,137 @@ impl Session {
         });
     }
 
+    /// End every prompt of the editor's with `ending`, as
+    /// [`Self::finish_prompt`] does the one in flight.
+    pub(crate) fn finish_all(&mut self, ending: &Ending) {
+        self.finish_prompt(ending.clone());
+        for prompt in std::mem::take(&mut self.beside) {
+            prompt.ends(ending.clone());
+        }
+    }
+
+    /// The prompt `serial`, in flight or said since to its turn.
+    pub(crate) fn prompt_named(&mut self, serial: u64) -> Option<&mut Prompt> {
+        self.prompt
+            .iter_mut()
+            .chain(&mut self.beside)
+            .find(|prompt| prompt.serial == serial)
+    }
+
+    /// End what was said to a turn, as cancelled.
+    pub(crate) fn end_said(&mut self) {
+        let (said, waiting) = std::mem::take(&mut self.beside)
+            .into_iter()
+            .partition::<Vec<_>, _>(|prompt| prompt.message.is_some() || prompt.turn.is_some());
+        self.beside = waiting;
+        for prompt in said {
+            prompt.ends(Ok(StopReason::Cancelled));
+        }
+    }
+
+    /// The turn at work, `turn`, as an attach's snapshot says, but where its end
+    /// was shown before the snapshot was.
+    pub(crate) fn seed_turn(&mut self, turn: Option<TurnId>) {
+        let over = |turn: TurnId| {
+            self.endings
+                .iter()
+                .any(|(ended, outcome, _)| *ended == turn && *outcome != TurnOutcome::Waiting)
+        };
+        self.at_work = turn.filter(|turn| !over(*turn)).or(self.at_work);
+    }
+
+    /// The host says that no turn is at work. One that a prompt in flight is to
+    /// start may be on its way.
+    pub(crate) fn nobody_works(&mut self) {
+        if self.prompt.is_none() {
+            self.at_work = None;
+        }
+    }
+
+    /// What the prompt `serial`, said since to the turn at work or waiting for
+    /// it to end, is to do now.
+    pub(crate) fn step(&mut self, serial: u64) -> Step {
+        if self.prompt.as_ref().is_some_and(|p| p.serial == serial) {
+            return Step::Start;
+        }
+        let Some(at) = self.beside.iter().position(|p| p.serial == serial) else {
+            return Step::Over;
+        };
+        if self.beside[at].cancelled {
+            self.beside.remove(at).ends(Ok(StopReason::Cancelled));
+            return Step::Over;
+        }
+        let said = |prompt: &Prompt| prompt.message.is_some() || prompt.turn.is_some();
+        // In the order the person sent them.
+        let first = self.beside[..at].iter().all(said);
+        let idle = self.prompt.is_none() && self.at_work.is_none() && !self.undoing;
+        if first && idle {
+            self.prompt = Some(self.beside.remove(at));
+            return Step::Start;
+        }
+        let ahead = self.beside[..at].iter().all(|p| p.for_next || said(p));
+        if self.beside[at].for_next || !ahead {
+            Step::Wait
+        } else {
+            Step::Say
+        }
+    }
+
+    /// Take the prompt `serial` from those said to a turn at work: none has it.
+    pub(crate) fn take_beside(&mut self, serial: u64) -> Option<Prompt> {
+        let at = self.beside.iter().position(|p| p.serial == serial)?;
+        Some(self.beside.remove(at))
+    }
+
+    /// The turn at work has what the prompt `serial` says: recorded at
+    /// `cursor`, or its answer to what the turn had asked.
+    pub(crate) fn said_to_turn(&mut self, serial: u64, cursor: Option<EventCursor>) {
+        let (read, turn) = (self.read, self.at_work);
+        let Some(prompt) = self.beside.iter_mut().find(|p| p.serial == serial) else {
+            return;
+        };
+        match cursor {
+            Some(cursor) => {
+                prompt.message = Some(cursor);
+                // Read before the host's answer came.
+                if let Some((at, turn)) = read
+                    && at.to_global_seq() > cursor.to_global_seq()
+                {
+                    prompt.turn = Some(turn);
+                }
+            }
+            None => prompt.turn = prompt.turn.or(turn),
+        }
+        self.settle_beside();
+    }
+
+    /// End each prompt said to a turn that has ended, having read it. One it
+    /// had not is what the turn that follows by itself answers, and none
+    /// follows a turn that was stopped.
+    fn settle_beside(&mut self) {
+        for prompt in std::mem::take(&mut self.beside) {
+            let ended = match prompt.turn {
+                Some(turn) => self
+                    .endings
+                    .iter()
+                    .rev()
+                    .find(|(ended, _, _)| *ended == turn),
+                None => self.endings.back().filter(|(_, outcome, _)| {
+                    prompt.message.is_some()
+                        && self.at_work.is_none()
+                        && matches!(outcome, TurnOutcome::Cancelled | TurnOutcome::Interrupted)
+                }),
+            };
+            let ending =
+                ended.map(|(_, outcome, ending)| translate::stop_reason(*outcome, ending.as_ref()));
+            match ending {
+                None | Some(Ok(None)) => self.beside.push(prompt),
+                Some(Ok(Some(reason))) => prompt.ends(Ok(reason)),
+                Some(Err(error)) => prompt.ends(Err(error)),
+            }
+        }
+    }
+
     /// End the prompt in flight with what its turn came to, `ending`,
     /// whether or not the editor cancelled it: a cancel answers `cancelled`
     /// when the turn ended cancelled, and the turn's real outcome when it
@@ -1027,7 +1195,7 @@ impl Session {
                     let _ = done.send(());
                 }
             }
-            PublicEvent::UserMessageReceived => {
+            PublicEvent::UserMessageReceived | PublicEvent::TurnMessageReceived => {
                 // A person's message is a root's: this session's, or in a
                 // fork's replay an ancestor's.
                 match (self.root, frame.agent_id) {
@@ -1049,7 +1217,13 @@ impl Session {
                 // recorded, which may answer before its frame arrives, or the
                 // first after it was sent that says what it said, which a
                 // replay's history may also say and so is not taken from one.
-                let ours = self.prompt.as_mut().is_some_and(|prompt| {
+                let to_turn = frame.event == PublicEvent::TurnMessageReceived;
+                let sent = if to_turn {
+                    self.beside.as_mut_slice()
+                } else {
+                    self.prompt.as_mut_slice()
+                };
+                let ours = sent.iter_mut().any(|prompt| {
                     let ours = prompt.message == Some(cursor)
                         || (live && prompt.message.is_none() && prompt.text == text);
                     if ours {
@@ -1057,8 +1231,10 @@ impl Session {
                     }
                     ours
                 });
-                remember(&mut self.message_turns, (cursor, None));
-                self.awaiting_turn = Some(cursor);
+                if !to_turn {
+                    remember(&mut self.message_turns, (cursor, None));
+                    self.awaiting_turn = Some(cursor);
+                }
                 if show && !ours {
                     let message_id = Some(cursor.to_string());
                     match body.content {
@@ -1102,7 +1278,31 @@ impl Session {
                     }
                 }
             }
+            // The turn has all its person had said to it.
+            PublicEvent::TurnMessageHeard => {
+                if let (true, Some(body), Some(cursor)) =
+                    (from_root, body::<bodies::Turn>(frame), frame.cursor)
+                {
+                    self.read = Some((cursor, body.turn_id));
+                    for prompt in self.beside.iter_mut().filter(|p| p.message.is_some()) {
+                        prompt.turn = prompt.turn.or(Some(body.turn_id));
+                    }
+                }
+            }
             PublicEvent::TurnStarted => {
+                if let (true, Some(body)) = (from_root, body::<bodies::Turn>(frame)) {
+                    self.at_work = Some(body.turn_id);
+                    // One that no message of its own started answers the first
+                    // of what the turn before it had not.
+                    if self.awaiting_turn.is_none()
+                        && let Some(prompt) = self
+                            .beside
+                            .iter_mut()
+                            .find(|p| p.message.is_some() && p.turn.is_none())
+                    {
+                        prompt.turn = Some(body.turn_id);
+                    }
+                }
                 if let (true, Some(body)) = (from_root, body::<bodies::Turn>(frame))
                     && let Some(message) = self.awaiting_turn.take()
                 {
@@ -1130,11 +1330,15 @@ impl Session {
                     if live {
                         self.turn_ended = Some(std::time::Instant::now());
                     }
+                    if body.outcome != TurnOutcome::Waiting {
+                        self.at_work = None;
+                    }
                     remember(
                         &mut self.endings,
                         (body.turn_id, body.outcome, body.ending()),
                     );
                     self.settle_prompt();
+                    self.settle_beside();
                 }
             }
             // A call held for its person's sign-in, a root's or a child's: the
@@ -1248,7 +1452,10 @@ impl Session {
                     body::<bodies::AssistantMessage>(frame),
                     frame.cursor,
                 ) {
-                    let streamed = if live {
+                    // One given among a call's progress is no answer that
+                    // streamed, which that call may give yet.
+                    let apart = body.progress_of.is_some();
+                    let streamed = if live && !apart {
                         self.last_invocation
                             .and_then(|call| self.streamed.remove(&call))
                             .unwrap_or_default()
@@ -1259,7 +1466,9 @@ impl Session {
                     // Text from a call no completion confirms was shown as
                     // it came and stays as it was shown; what the editor is
                     // owed now is this message.
-                    self.streamed.clear();
+                    if !apart {
+                        self.streamed.clear();
+                    }
                     let message_id = match (live, self.last_invocation) {
                         (true, Some(call)) if !streamed.is_empty() => call.to_string(),
                         _ => cursor.to_string(),
@@ -1349,7 +1558,7 @@ impl Session {
                         && prompt.turn.is_some()
                         && prompt.turn == frame.turn_id
                     {
-                        self.finish_prompt(Ok(StopReason::EndTurn));
+                        self.finish_all(&Ok(StopReason::EndTurn));
                     }
                 }
             }
@@ -1366,15 +1575,21 @@ impl Session {
                     return effects;
                 }
                 remember(&mut self.message_turns, (cursor, frame.turn_id));
-                let ours = self.prompt.as_mut().is_some_and(|prompt| {
-                    let ours = prompt.message == Some(cursor)
-                        || (live && prompt.message.is_none() && prompt.text.trim() == body.answer);
-                    if ours {
-                        prompt.message = Some(cursor);
-                        prompt.turn = frame.turn_id;
-                    }
-                    ours
-                });
+                let ours = self
+                    .prompt
+                    .iter_mut()
+                    .chain(&mut self.beside)
+                    .any(|prompt| {
+                        let ours = prompt.message == Some(cursor)
+                            || (live
+                                && prompt.message.is_none()
+                                && prompt.text.trim() == body.answer);
+                        if ours {
+                            prompt.message = Some(cursor);
+                            prompt.turn = frame.turn_id;
+                        }
+                        ours
+                    });
                 if show && !ours {
                     effects.push(Effect::Update(SessionUpdate::UserMessageChunk {
                         content: ContentBlock::text(body.answer),
@@ -1567,7 +1782,7 @@ impl Session {
                 }
             }
             PublicEvent::SessionClosed => {
-                self.finish_prompt(Err(RpcError::internal("the session was closed")));
+                self.finish_all(&Err(RpcError::internal("the session was closed")));
             }
             _ => {}
         }
@@ -1724,6 +1939,9 @@ mod bodies {
     #[derive(Debug, Deserialize)]
     pub(super) struct AssistantMessage {
         pub(super) content: Content,
+        /// The call it was given among the progress of, where it was.
+        #[serde(default)]
+        pub(super) progress_of: Option<InvocationId>,
     }
 
     /// What the agent wrote for the person as it worked, in one call.

@@ -643,6 +643,7 @@ mod tests {
                 operation_id: OperationId::generate(),
                 tool_name: "fs.read".into(),
                 arguments: ContentRef::inline("{\"path\": \"secret-plans.txt\"}").unwrap(),
+                place: None,
             }),
             Sensitivity::Normal,
         );
@@ -700,6 +701,7 @@ mod tests {
                 operation_id: OperationId::generate(),
                 tool_name: "fs.read".into(),
                 arguments: ContentRef::inline("{\"path\": \"secret-plans.txt\"}").unwrap(),
+                place: None,
             }),
             Sensitivity::Normal,
         );
@@ -782,6 +784,7 @@ mod tests {
                     operation_id: OperationId::generate(),
                     tool_name: "fs.read".into(),
                     arguments: ContentRef::inline("{}").unwrap(),
+                    place: None,
                 }),
                 sensitivity,
             );

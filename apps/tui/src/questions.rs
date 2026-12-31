@@ -268,13 +268,20 @@ impl Questions {
         })
     }
 
-    /// Whether an approval or a question waits, which a prompt typed now
-    /// must not answer.
+    /// Whether an approval or the agent's question waits, for a title that
+    /// says so.
     #[must_use]
-    pub fn waiting(&self) -> bool {
+    pub fn hold_up(&self) -> bool {
         self.items
             .iter()
             .any(|q| matches!(q, Question::Approval(_) | Question::Asked(_)))
+    }
+
+    /// Whether the agent's question waits, which words typed for something
+    /// else must not answer. An approval is never answered by words.
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        self.asked_all().next().is_some()
     }
 
     /// Mark the approval `id` as answered `answer` by this client.

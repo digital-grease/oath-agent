@@ -759,6 +759,7 @@ fn the_writer_refuses_a_payload_over_its_own_bound() {
         operation_id: oath_core::ids::OperationId::generate(),
         tool_name: "x".repeat(oath_store::event::MAX_EVENT_PAYLOAD_BYTES + 1),
         arguments: ContentRef::inline("{}").unwrap(),
+        place: None,
     });
 
     let err = h.writer.commit(event, Vec::new()).unwrap_err();
@@ -797,6 +798,7 @@ fn a_payload_just_under_the_bound_is_accepted() {
         // Leave room for the field names and JSON punctuation around it.
         tool_name: "x".repeat(oath_store::event::MAX_EVENT_PAYLOAD_BYTES - 512),
         arguments: ContentRef::inline("{}").unwrap(),
+        place: None,
     });
     h.writer
         .commit(event, Vec::new())

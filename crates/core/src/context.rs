@@ -555,6 +555,12 @@ pub struct SemanticMessage {
     /// Omitted when absent, as [`Self::call`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<u32>,
+    /// On what came to the turn compiled for once one of its model calls was answered, which of
+    /// them, counted as [`AnsweredCall::response`] counts them: a renderer puts it after that
+    /// answer and the results of its calls, where it stays, so that what was sent before it is
+    /// as it was. A placement, never a standing. Omitted when absent, as [`Self::call`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u32>,
 }
 
 impl SemanticMessage {
@@ -573,6 +579,7 @@ impl SemanticMessage {
             stable: false,
             call: None,
             beside: None,
+            after: None,
         }
     }
 
@@ -588,6 +595,14 @@ impl SemanticMessage {
     #[must_use]
     pub const fn beside(mut self, response: u32) -> Self {
         self.beside = Some(response);
+        self
+    }
+
+    /// The same message, after the answer of the turn's model call `response` and what its calls
+    /// returned.
+    #[must_use]
+    pub const fn after(mut self, response: u32) -> Self {
+        self.after = Some(response);
         self
     }
 
@@ -619,6 +634,11 @@ pub struct AnsweredCall {
     /// calls one answer made go together, as a provider that groups them
     /// requires.
     pub response: u32,
+    /// Which of that answer's calls it is, from 0: the order they are sent
+    /// in, which is the order the model made them in, whichever ended first
+    /// and whoever answered it. Absent for one recorded before this was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<u32>,
     /// Whether the call failed. Its result says why.
     pub failed: bool,
 }

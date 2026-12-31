@@ -694,7 +694,7 @@ fn the_bell_rings_once_for_each_and_the_title_says_waiting_then_finished() {
     let title = |state: &ClientState| {
         super::status::title(
             state.session_label().as_deref(),
-            state.questions.waiting(),
+            state.questions.hold_up(),
             state.status.finished,
             state.turn_running,
         )

@@ -380,6 +380,28 @@ impl ThinkingShown {
     ];
 }
 
+/// How a turn's calls to an OpenAI deployment are made: `connection`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Connection {
+    /// Over one connection kept for the turn at OpenAI's own addresses, and as
+    /// a request each anywhere else.
+    #[default]
+    Auto,
+    /// Over one connection, wherever the deployment is.
+    Websocket,
+    /// As a request each.
+    Http,
+}
+
+impl Connection {
+    /// Every value, as a file gives it.
+    pub const NAMES: [(&'static str, Self); 3] = [
+        ("auto", Self::Auto),
+        ("websocket", Self::Websocket),
+        ("http", Self::Http),
+    ];
+}
+
 /// A deployment as declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeploymentDeclaration {
@@ -428,6 +450,8 @@ pub struct DeploymentDeclaration {
     pub stall: Option<Duration>,
     /// How its prompts are kept in its provider's cache: `prompt_cache`.
     pub prompt_cache: PromptCache,
+    /// How a turn's calls to it are made: `connection`.
+    pub connection: Connection,
     /// What it shows of its model as it works: `thinking_shown`.
     pub thinking_shown: ThinkingShown,
     /// How it is asked to be served: `speed`, `inference_geo`, `verbosity` and
@@ -767,6 +791,7 @@ pub const DEPLOYMENT_KEYS: &[&str] = &[
     "first_event_seconds",
     "stall_seconds",
     "prompt_cache",
+    "connection",
     "thinking_shown",
     "request",
     "headers",
@@ -1590,6 +1615,25 @@ fn deployment(name: &str, table: &toml::Table) -> Result<DeploymentDeclaration> 
         headers: headers(&entry)?,
         identify: identify(&entry, provider)?,
         workspace,
+        connection: match entry.text("connection", 16)?.as_deref() {
+            None => Connection::Auto,
+            Some(_) if provider != ProviderKind::Openai => {
+                return entry.fail(
+                    "`connection` is an OpenAI deployment's: no other provider takes a turn's \
+                     calls over one connection",
+                );
+            }
+            Some(named) => {
+                let known = Connection::NAMES.iter().find(|(name, _)| *name == named);
+                match known {
+                    Some((_, connection)) => *connection,
+                    None => {
+                        return entry
+                            .fail("`connection` is one of \"auto\", \"websocket\" and \"http\"");
+                    }
+                }
+            }
+        },
         thinking_shown: match entry.text("thinking_shown", 16)?.as_deref() {
             None => ThinkingShown::Auto,
             Some(_) if provider == ProviderKind::OpenaiCompatible => {
@@ -2027,6 +2071,30 @@ timeout_seconds = 120
         assert!(PromptCache::Auto.lasts(true, true) && !PromptCache::Auto.lasts(true, false));
         assert!(!PromptCache::Auto.lasts(false, true));
         assert!(!PromptCache::Off.marks());
+    }
+
+    // How a turn's calls are made is one of three words, and an OpenAI
+    // deployment's alone.
+    #[test]
+    fn how_a_turns_calls_are_made_is_an_openai_deployments_to_say() {
+        let refused = read(&with("", "connection = \"http\"\n")).unwrap_err();
+        assert!(
+            refused.to_string().contains("OpenAI deployment's"),
+            "{refused}"
+        );
+        let read_with = |line: &str| {
+            read(&with("", line).replace("provider = \"anthropic\"", "provider = \"openai\""))
+        };
+        assert_eq!(
+            read_with("").unwrap().deployments[0].connection,
+            Connection::Auto
+        );
+        for (name, connection) in Connection::NAMES {
+            let declared = read_with(&format!("connection = \"{name}\"\n")).unwrap();
+            assert_eq!(declared.deployments[0].connection, connection);
+        }
+        let refused = read_with("connection = \"carrier pigeon\"\n").unwrap_err();
+        assert!(refused.to_string().contains("\"websocket\""), "{refused}");
     }
 
     // What a provider is asked to show of a model as it works is one of five

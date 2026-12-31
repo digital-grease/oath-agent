@@ -665,6 +665,7 @@ impl Lab {
                         operation_id,
                         tool_name: kind.into(),
                         arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                        place: None,
                     }),
                 )
                 .principal(w.principal_id)
@@ -752,7 +753,9 @@ impl Lab {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             cwd: None,
             timeout_ms: Some(120_000),
+            reads_only: false,
             elevation,
+            wait_seconds: None,
         };
         runtime().block_on(async {
             let authorization =

@@ -2546,7 +2546,7 @@ fn classify_source(
     let person = source.principal_id.unwrap_or(origin.principal_id);
     match source.event_type.as_str() {
         // The person's message, or the person's own command.
-        "session.user_message.received" => {
+        "session.user_message.received" | "turn.message.received" => {
             return (
                 EvidenceAuthority::UserExplicit,
                 EvidenceOrigin::Person(person),

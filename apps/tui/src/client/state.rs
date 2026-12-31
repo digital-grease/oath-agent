@@ -148,6 +148,9 @@ pub struct Message {
     pub(super) settled: bool,
     /// How a model's reasoning is folded; `None` for any other message.
     pub(super) thought: Option<super::thinking::Thought>,
+    /// What it is once its agent has read it: words said to a turn at work,
+    /// marked until then.
+    pub(super) unread: Option<String>,
     /// The file a tool call changed, and its first changed line, which
     /// `o` opens.
     pub change: Option<Change>,
@@ -351,6 +354,7 @@ impl Message {
             held: None,
             settled: false,
             thought: None,
+            unread: None,
             change: None,
             fold: None,
             mark: None,
@@ -1315,11 +1319,22 @@ impl ClientState {
                 self.progress_recorded(frame);
                 return;
             }
-            PublicEvent::AssistantMessageCompleted => self.nothing_more_arrives(),
+            PublicEvent::AssistantMessageCompleted => {
+                if let Some(call) = field("progress_of") {
+                    self.gives_way(&Some(call));
+                } else {
+                    self.nothing_more_arrives();
+                }
+            }
             // A Ctrl-C cancels a running turn; the turn's changed files are its
             // own.
+            PublicEvent::TurnMessageHeard => {
+                self.have_been_read();
+                return;
+            }
             PublicEvent::TurnStarted => {
                 self.turn_running = true;
+                self.have_been_read();
                 self.changes.clear();
                 self.requested.clear();
             }
@@ -1385,7 +1400,7 @@ impl ClientState {
             return;
         }
         let kind = match frame.event.as_str() {
-            "session.user_message.received" => Kind::Prompt,
+            "session.user_message.received" | "turn.message.received" => Kind::Prompt,
             "session.assistant_message.completed" => Kind::Answer,
             "tool.call.requested" | "operation.completed" | "operation.failed" => Kind::Tool,
             name if name.starts_with("turn.") => Kind::Turn,
@@ -1423,7 +1438,30 @@ impl ClientState {
         };
         let mut message = Message::new(kind, &text);
         message.change = change;
+        if let Some(when) = crate::render::said_to_the_turn(frame) {
+            message.unread = text
+                .strip_suffix(&format!("\n  ({when})"))
+                .map(str::to_owned);
+        }
         self.push(message);
+    }
+
+    /// The agent has what its person said to its turn: those words lose the
+    /// mark that said it had not.
+    fn have_been_read(&mut self) {
+        if self.messages.iter().all(|message| message.unread.is_none()) {
+            return;
+        }
+        self.keep_view(|state| {
+            for index in 0..state.messages.len() {
+                if let Some(words) = state.messages[index].unread.take() {
+                    let mut read = Message::new(Kind::Prompt, &words);
+                    state.decorate(&mut read);
+                    state.messages[index] = read;
+                }
+            }
+        });
+        self.research();
     }
 
     /// The call `operation` ended, as `outcome` says, in its block; `false`
@@ -2015,9 +2053,11 @@ impl ClientState {
             effects.push(Effect::Send(format!(":answer {question} {line}")));
             return effects;
         }
-        // A prompt typed while a question waits is held, never taken for
-        // its answer, and sent once a turn has ended and nothing waits.
-        if !command && self.questions.waiting() {
+        // Words typed while the agent's question waits are held, never taken
+        // for its answer, and sent once a turn has ended and nothing waits.
+        let kept = oath_protocol::client_commands::named(said)
+            .is_some_and(|command| command.name == ":next");
+        if (!command || kept) && self.questions.waiting() {
             if self.held.is_some() {
                 self.input.set(&line);
                 self.say(

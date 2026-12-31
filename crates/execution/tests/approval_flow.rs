@@ -105,6 +105,7 @@ fn an_operation(w: &World) -> oath_execution::OperationBinding {
                     operation_id,
                     tool_name: "patch".into(),
                     arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                    place: None,
                 }),
             )
             .principal(w.principal_id)

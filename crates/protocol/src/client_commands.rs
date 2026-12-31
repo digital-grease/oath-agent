@@ -172,6 +172,27 @@ pub const CLIENT_COMMANDS: &[ClientCommand] = &[
         example: ":drop",
     },
     ClientCommand {
+        name: ":next",
+        aliases: &[],
+        arguments: "<words>",
+        help: "keep a prompt for the next turn, once this one ends, rather than say it to the \
+               turn at work, as a line alone does",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":next and then the docs",
+    },
+    ClientCommand {
+        name: ":now",
+        aliases: &[],
+        arguments: "<words>",
+        help: "stop what the turn is writing or running and have it read this at once",
+        line_shell: SHELL,
+        client: CLIENT,
+        editor: EDITOR,
+        example: ":now not that file, the other one",
+    },
+    ClientCommand {
         name: ":show approval",
         aliases: &[],
         arguments: "<approval>",

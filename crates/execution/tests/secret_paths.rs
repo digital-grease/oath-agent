@@ -196,6 +196,7 @@ impl Lab {
                         operation_id,
                         tool_name: kind.into(),
                         arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                        place: None,
                     }),
                 )
                 .principal(w.principal_id)
@@ -294,6 +295,8 @@ impl Lab {
                 ],
                 cwd: None,
                 timeout_ms: Some(30_000),
+                reads_only: false,
+                wait_seconds: None,
             },
         ))
     }

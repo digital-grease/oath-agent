@@ -227,6 +227,7 @@ fn operation(w: &World) -> OperationBinding {
                     operation_id,
                     tool_name: "mcp.tracker.create_issue".into(),
                     arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                    place: None,
                 }),
             )
             .principal(w.principal_id)

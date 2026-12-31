@@ -2401,7 +2401,9 @@ impl AdmittedSpend {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Billing {
     /// Its usage is what the provider billed, nothing where it reported
-    /// none: every answer, and every error the provider answered.
+    /// none: every answer, and every error the provider answered. Or what the
+    /// host reckons it wrote, where its person's words ended it, its usage
+    /// then saying that no provider reported it.
     Reported,
     /// Its request never left the host: nothing was billed.
     NotSent,

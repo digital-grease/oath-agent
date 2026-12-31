@@ -116,6 +116,7 @@ impl Ledger {
                         operation_id: operation.id,
                         tool_name: "patch".into(),
                         arguments: ContentRef::inline("{}").unwrap(),
+                        place: None,
                     }),
                 )
                 .id(self.h.world.next_id())

@@ -160,6 +160,52 @@ pub fn join_program(
     }
 }
 
+/// What a person said, and what came with it.
+fn said(received: &oath_core::event::UserMessageReceived) -> Value {
+    let mut body = json!({
+        "content": content(&received.content),
+    });
+    // What the person's editor attached, each by its artifact, the
+    // URI the editor gave it and its media type; absent when nothing
+    // was.
+    if !received.attachments.is_empty() {
+        body["attachments"] = received
+            .attachments
+            .iter()
+            .map(|attachment| {
+                json!({
+                    "artifact_id": attachment.artifact_id,
+                    "uri": attachment.uri,
+                    "media_type": attachment.media_type,
+                })
+            })
+            .collect();
+    }
+    // The files the person gave with it; absent when none was.
+    if !received.files.is_empty() {
+        body["files"] = given_files(&received.files);
+    }
+    // The MCP prompt the person invoked, their words, and the
+    // artifacts its server's answer is in, never the answer's text;
+    // absent when none was.
+    if let Some(invocation) = &received.integration_prompt {
+        let mut invoked = json!({
+            "integration_id": invocation.integration_id,
+            "prompt": invocation.prompt,
+            "arguments": invocation.arguments,
+        });
+        if let Some(answer) = &received.integration_prompt_answer {
+            invoked["answer"] = json!({
+                "artifact_id": answer.content.artifact_id(),
+                "media": answer.media,
+                "messages": answer.messages,
+            });
+        }
+        body["integration_prompt"] = invoked;
+    }
+    body
+}
+
 /// The body of the wire frame for `event`, or `None` if it has no projection.
 ///
 /// `None` rather than an empty object. An empty object is a body, and sending
@@ -177,50 +223,20 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
             "principal_id": created.principal_id,
             "forked_from": created.parent_session_id,
         })),
-        DomainEvent::UserMessageReceived(received) => {
-            let mut body = json!({
-                "content": content(&received.content),
-            });
-            // What the person's editor attached, each by its artifact, the
-            // URI the editor gave it and its media type; absent when nothing
-            // was.
-            if !received.attachments.is_empty() {
-                body["attachments"] = received
-                    .attachments
-                    .iter()
-                    .map(|attachment| {
-                        json!({
-                            "artifact_id": attachment.artifact_id,
-                            "uri": attachment.uri,
-                            "media_type": attachment.media_type,
-                        })
-                    })
-                    .collect();
-            }
-            // The files the person gave with it; absent when none was.
-            if !received.files.is_empty() {
-                body["files"] = given_files(&received.files);
-            }
-            // The MCP prompt the person invoked, their words, and the
-            // artifacts its server's answer is in, never the answer's text;
-            // absent when none was.
-            if let Some(invocation) = &received.integration_prompt {
-                let mut invoked = json!({
-                    "integration_id": invocation.integration_id,
-                    "prompt": invocation.prompt,
-                    "arguments": invocation.arguments,
-                });
-                if let Some(answer) = &received.integration_prompt_answer {
-                    invoked["answer"] = json!({
-                        "artifact_id": answer.content.artifact_id(),
-                        "media": answer.media,
-                        "messages": answer.messages,
-                    });
-                }
-                body["integration_prompt"] = invoked;
+        DomainEvent::UserMessageReceived(received) => Some(said(received)),
+        DomainEvent::TurnMessageReceived(received) => {
+            let mut body = said(&received.message);
+            body["turn_id"] = json!(received.turn_id);
+            if received.now {
+                body["now"] = json!(true);
             }
             Some(body)
         }
+        DomainEvent::TurnMessageHeard(heard) => Some(json!({
+            "turn_id": heard.turn_id,
+            "messages": heard.messages,
+            "after": heard.after,
+        })),
         DomainEvent::TurnStarted(started) => Some(json!({
             "turn_id": started.turn_id,
         })),
@@ -402,6 +418,10 @@ pub fn body(event: &DomainEvent) -> Option<Value> {
                 if let Some(by) = completed.cut_by {
                     body["cut_by"] = json!(crate::dto::CutBy::from(by));
                 }
+            }
+            // Shown as that call's progress as it arrived.
+            if let Some(call) = completed.progress_of {
+                body["progress_of"] = json!(call);
             }
             // What it took from the files it was shown, and where, so a person goes to
             // the page; absent where it took nothing.

@@ -363,6 +363,8 @@ pub(crate) struct TurnRunner<'a> {
     /// gate no operation of a span passes before its point is taken. `None` for
     /// a child's turn, which works in its view, and for a host that takes none.
     pub(crate) restore: Option<crate::restore_points::TurnPoints<'a>>,
+    /// The turn's commands, run beside the rest of its work.
+    pub(crate) commands: crate::let_go::Commands<'a>,
 }
 
 /// Runs a session's children, and follows its remote tasks, while its
@@ -453,6 +455,8 @@ struct TurnProgress {
     /// 0: with the turn and `answering`, the identity of a call it carries
     /// out itself and records nothing of (`crate::observation::loop_call_id`).
     calling: usize,
+    /// Each operation a call of the model's was recorded as, with its place among its answer's.
+    placed: std::collections::HashMap<OperationId, u32>,
     /// What this turn has already learned, so a repeat is recognisable.
     ///
     /// No-progress signals are all forms of "the same thing happened again",
@@ -556,6 +560,35 @@ struct TurnProgress {
     /// a host that takes them: the gate every operation of the span waits on,
     /// and what the span's end closes.
     span: Option<crate::restore_points::Span>,
+    /// The commands that run on after their calls were answered.
+    commands: Vec<crate::let_go::Command>,
+    /// What its person said to the turn as it worked, in order, each given to its model.
+    said: Vec<said::Said>,
+    /// What its calls to a provider share, which ends with it, or where it waits.
+    conversation: oath_inference::connection::Conversation,
+    /// Whether the last of that is not answered yet: what the model next says beside its calls
+    /// is said to its person.
+    reply_due: bool,
+    /// Why the rest of the answer being carried out is not run, where its person spoke since:
+    /// what its model is told of each call.
+    skips: Option<&'static str>,
+    /// Each call it holds until what it waits for has come, as its model made it.
+    kept_calls: std::collections::HashMap<OperationId, oath_inference::contract::ToolCall>,
+    /// The call that asked its person something, for the answer to go with.
+    asked_call: Option<oath_core::context::AnsweredCall>,
+    /// The last of its answers that anything can stand after: none before the first.
+    last_answer: Option<u32>,
+    /// What had arrived of the answer its person's words ended, until it is kept.
+    spoken_over: Option<String>,
+    /// The limit that answer crossed, where it did.
+    crossed: Option<BudgetExhausted>,
+}
+
+impl TurnProgress {
+    /// The place of the call being carried out among its answer's.
+    fn place(&self) -> Option<u32> {
+        u32::try_from(self.calling).ok()
+    }
 }
 
 /// How many continuations an answer cut off at its output limit is given,
@@ -760,7 +793,7 @@ enum Produced {
     NotParseable { text: String, detail: String },
 }
 
-impl TurnRunner<'_> {
+impl<'a> TurnRunner<'a> {
     /// Run one continuation to a stop.
     ///
     /// # Errors
@@ -770,6 +803,20 @@ impl TurnRunner<'_> {
     /// exhausted budget is a [`TurnOutcome`], not an error: the turn happened,
     /// and its record is the answer.
     pub(crate) async fn run(
+        &self,
+        handle: &SessionHandle,
+        task: Task,
+        state: TaskState,
+        instruction: &str,
+        trigger_event: EventId,
+    ) -> RuntimeResult<TurnOutcome> {
+        // Boxed, as what it holds is polled deep in a debug build's two-megabyte stack.
+        let work = Box::pin(self.run_through(handle, task, state, instruction, trigger_event));
+        self.commands.beside(work).await
+    }
+
+    /// [`Self::run`], its commands run beside it.
+    async fn run_through(
         &self,
         handle: &SessionHandle,
         task: Task,
@@ -893,6 +940,7 @@ impl TurnRunner<'_> {
             given_seen: true,
             answering: 0,
             calling: 0,
+            placed: std::collections::HashMap::new(),
             seen_observations: std::collections::BTreeSet::new(),
             last_event: started.id,
             consecutive_refused: 0,
@@ -925,6 +973,16 @@ impl TurnRunner<'_> {
             reassess: None,
             count_limits: CountLimits::default(),
             span,
+            commands: Vec::new(),
+            said: Vec::new(),
+            conversation: oath_inference::connection::Conversation::default(),
+            reply_due: false,
+            skips: None,
+            kept_calls: std::collections::HashMap::new(),
+            asked_call: None,
+            last_answer: None,
+            spoken_over: None,
+            crossed: None,
         };
         progress.instead = self.answers_instead(handle, &progress.task);
         progress.output_contract = self.output_contract(handle, &progress.task)?;
@@ -944,11 +1002,15 @@ impl TurnRunner<'_> {
         // A person may have denied something between turns.
         self.activate_recorded_constraints(handle, turn_id, &mut progress)?;
 
-        let stop = self
-            .iterate(handle, turn_id, &mut progress, instruction, &mut budget)
-            .await;
-        self.finish_closing(handle, turn_id, progress, &budget, stop)
-            .await
+        self.work_until_over(
+            handle,
+            turn_id,
+            &mut progress,
+            instruction,
+            &mut budget,
+            None,
+        )
+        .await
     }
 
     /// [`Self::finish`], then the span's restore point closed by a scan
@@ -958,15 +1020,59 @@ impl TurnRunner<'_> {
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
-        mut progress: TurnProgress,
+        progress: &mut TurnProgress,
         budget: &TurnBudget,
         stop: Result<LoopOutcome, StopReason>,
-    ) -> RuntimeResult<TurnOutcome> {
-        let span = progress.span.take();
+    ) -> RuntimeResult<Option<TurnOutcome>> {
         let mut ended = None;
         let finished = self.finish(handle, turn_id, progress, budget, stop, &mut ended);
+        // Said something as it answered, it is not over: its span goes on.
+        if matches!(
+            &finished,
+            Err(RuntimeError::Store(oath_store::StoreError::Unheard(_)))
+        ) {
+            return Ok(None);
+        }
+        let span = progress.span.take();
         self.close_span(turn_id, span, ended).await;
-        finished
+        finished.map(Some)
+    }
+
+    /// Work on `turn_id` until it ends or waits: `stop`, where it has stopped already, and else
+    /// what the loop comes to, gone on with each time its person says something as it ends.
+    #[allow(clippy::too_many_arguments)]
+    async fn work_until_over(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        instruction: &str,
+        budget: &mut TurnBudget,
+        mut stop: Option<Result<LoopOutcome, StopReason>>,
+    ) -> RuntimeResult<TurnOutcome> {
+        loop {
+            let came = match stop.take() {
+                Some(stop) => stop,
+                None => {
+                    self.iterate(handle, turn_id, progress, instruction, budget)
+                        .await
+                }
+            };
+            // A turn that would wait goes on beside its commands once what it
+            // waits for has come.
+            let Some(came) = self
+                .settle_commands(handle, turn_id, progress, budget, came)
+                .await
+            else {
+                continue;
+            };
+            if let Some(outcome) = self
+                .finish_closing(handle, turn_id, progress, budget, came)
+                .await?
+            {
+                return Ok(outcome);
+            }
+        }
     }
 
     /// Begin taking this span's restore point, for a root turn of a host
@@ -1052,7 +1158,7 @@ impl TurnRunner<'_> {
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
-        progress: TurnProgress,
+        progress: &mut TurnProgress,
         budget: &TurnBudget,
         stop: Result<LoopOutcome, StopReason>,
         ended: &mut Option<EventId>,
@@ -1116,7 +1222,6 @@ impl TurnRunner<'_> {
                 .or_else(|| unexplained(outcome))
         });
         let status = outcome.turn_status();
-        let mut progress = progress;
         let waiting_on: Vec<_> = progress
             .held
             .iter()
@@ -1174,7 +1279,7 @@ impl TurnRunner<'_> {
                 oath_core::failpoint!("sign_in.waiting");
             }
         } else {
-            self.withdraw_held(handle, turn_id, &mut progress)?;
+            self.withdraw_held(handle, turn_id, progress)?;
             // A turn that ends without joining a child it delegated, cancelled,
             // out of budget or failed, takes the child with it: one admitted
             // and never run would otherwise outlive the turn that wanted it.
@@ -1199,7 +1304,16 @@ impl TurnRunner<'_> {
                 .task(progress.task.id)
                 .agent(handle.agent_id)
                 .caused_by(progress.last_event),
-                vec![StateMutation::CompleteTurn { turn_id, status }],
+                std::iter::once(StateMutation::CompleteTurn { turn_id, status })
+                    // One that answered ends only having heard everything said to it.
+                    .chain(
+                        matches!(
+                            outcome,
+                            LoopOutcome::TurnComplete | LoopOutcome::TaskComplete
+                        )
+                        .then_some(StateMutation::RequireHeard { turn_id }),
+                    )
+                    .collect(),
             )?;
             // The span ends here.
             *ended = Some(completed.id);
@@ -1253,7 +1367,7 @@ impl TurnRunner<'_> {
             turn_id,
             outcome,
             status,
-            assistant_message: progress.assistant_message,
+            assistant_message: progress.assistant_message.clone(),
             failure,
             model_calls: budget.spend().model_calls,
             tool_calls: budget.spend().tool_calls,
@@ -1837,12 +1951,22 @@ impl TurnRunner<'_> {
         handle: &SessionHandle,
         resumption: Resumption,
     ) -> RuntimeResult<TurnOutcome> {
+        let work = Box::pin(self.resume_through(handle, resumption));
+        self.commands.beside(work).await
+    }
+
+    /// [`Self::resume`], its commands run beside it.
+    async fn resume_through(
+        &self,
+        handle: &SessionHandle,
+        resumption: Resumption,
+    ) -> RuntimeResult<TurnOutcome> {
         let Resumption {
             turn_id,
             task,
             state,
             instruction,
-            history,
+            mut history,
             held,
             held_joins,
             answer,
@@ -1892,6 +2016,7 @@ impl TurnRunner<'_> {
             answering: u32::try_from(history.spend.model_calls.saturating_sub(1))
                 .unwrap_or(u32::MAX),
             calling: 0,
+            placed: std::mem::take(&mut history.placed),
             seen_observations: std::collections::BTreeSet::new(),
             last_event: resumed.id,
             consecutive_refused: 0,
@@ -1924,7 +2049,20 @@ impl TurnRunner<'_> {
             reassess: None,
             count_limits: CountLimits::default(),
             span,
+            commands: Vec::new(),
+            said: Vec::new(),
+            conversation: oath_inference::connection::Conversation::default(),
+            reply_due: false,
+            skips: None,
+            kept_calls: std::collections::HashMap::new(),
+            asked_call: None,
+            last_answer: u32::try_from(history.spend.model_calls)
+                .ok()
+                .and_then(|calls| calls.checked_sub(1)),
+            spoken_over: None,
+            crossed: None,
         };
+        self.heard_before(handle, turn_id, &mut progress)?;
         progress.output_contract = self.output_contract(handle, &progress.task)?;
         // A resumed turn reads its folder's instruction files again: what it
         // held was never recorded, and a wait may outlast its host.
@@ -1994,276 +2132,29 @@ impl TurnRunner<'_> {
             }
         }
 
-        let mut stop = None;
-        let mut held = held.into_iter();
-        for call in held.by_ref() {
-            if self.cancellation.is_cancelled() {
-                stop = Some(Ok(LoopOutcome::Cancelled));
-                progress.held.push((call.approval_id, call.operation_id));
-                break;
-            }
-            // A call's own answer decides it: one answered no, or never
-            // answered, is refused without asking the broker, where a grant
-            // another answer minted could otherwise run it. So is one whose
-            // task ended in the response that held it: nothing it was allowed
-            // for is still live.
-            let refusal = match call.answer {
-                HeldAnswer::Granted if progress.state.status.is_terminal() => Some((
-                    "its task ended before it could run".to_owned(),
-                    OperationStatus::Failed,
-                )),
-                HeldAnswer::Granted => None,
-                HeldAnswer::Denied => Some((
-                    "the person asked denied it".to_owned(),
-                    OperationStatus::Failed,
-                )),
-                HeldAnswer::Unanswered => Some((
-                    "the approval it waited for expired without an answer".to_owned(),
-                    OperationStatus::Failed,
-                )),
-            };
-            if refusal.is_none() {
-                match self
-                    .authorize_and_run(
-                        handle,
-                        turn_id,
-                        &mut progress,
-                        &mut budget,
-                        call.operation_id,
-                        &call.call,
-                        &CallOrigin::Model,
-                    )
-                    .await
-                {
-                    // Settled: whatever its answer minted and it did not
-                    // spend, because it was refused before it was
-                    // authorized, is revoked.
-                    Ok(Some(_)) => {
-                        if let Err(error) =
-                            self.revoke_unspent_answer(handle, &mut progress, call.approval_id)
-                        {
-                            stop = Some(Err(StopReason::Host(error)));
-                            break;
-                        }
-                    }
-                    // Asked again: the answer covered one capability and the
-                    // call needs another, which is a new question.
-                    Ok(None) => {
-                        stop = Some(Ok(LoopOutcome::Waiting));
-                        break;
-                    }
-                    Err(reason) => {
-                        stop = Some(Err(reason));
-                        break;
-                    }
-                }
-            } else if let Some((why, status)) = refusal {
-                let refused = ToolOutcome {
-                    operation_id: call.operation_id,
-                    kind: call.call.name.clone(),
-                    recovery_strategy: self
-                        .catalog
-                        .recovery_of(&call.call.name, &call.call.arguments),
-                    status,
-                    observation: format!("{} was not run: {why}", call.call.name),
-                    error: Some(why),
-                    artifacts: Vec::new(),
-                    denied: true,
-                    approval_required: None,
-                    value: None,
-                    error_kind: Some("denied"),
-                    sources: Vec::new(),
-                    read_messages: Vec::new(),
-                    state: Vec::new(),
-                    evidence_authority: None,
-                    viewed: Vec::new(),
-                    spent: Vec::new(),
-                    needs_sign_in: false,
-                    taints: Vec::new(),
-                };
-                if let Err(reason) = self
-                    .record_tool_outcome(handle, turn_id, &mut progress, &call.call, &refused, true)
-                    .and_then(|()| {
-                        self.revoke_unspent_answer(handle, &mut progress, call.approval_id)
-                            .map_err(StopReason::Host)
-                    })
-                {
-                    stop = Some(Err(reason));
-                    break;
-                }
-            }
-        }
-        // The joins it held run now, against the children they waited for.
-        let mut joins = held_joins.into_iter();
-        if stop.is_none() {
-            for (operation_id, call, at_turn_end) in joins.by_ref() {
-                if self.cancellation.is_cancelled() {
-                    progress
-                        .held_joins
-                        .push((operation_id, crate::agents::JoinTargets::default()));
-                    stop = Some(Ok(LoopOutcome::Cancelled));
-                    break;
-                }
-                match self
-                    .authorize_and_run(
-                        handle,
-                        turn_id,
-                        &mut progress,
-                        &mut budget,
-                        operation_id,
-                        &call,
-                        CallOrigin::of_join(at_turn_end),
-                    )
-                    .await
-                {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        stop = Some(Ok(LoopOutcome::Waiting));
-                        break;
-                    }
-                    Err(reason) => {
-                        stop = Some(Err(reason));
-                        break;
-                    }
-                }
-            }
-        }
-        // The waits it held for processes run now, each answering with how
-        // its processes did.
-        let mut waits = held_waits.into_iter();
-        if stop.is_none() {
-            for (operation_id, call) in waits.by_ref() {
-                if self.cancellation.is_cancelled() {
-                    progress.held_waits.push((operation_id, Vec::new()));
-                    stop = Some(Ok(LoopOutcome::Cancelled));
-                    break;
-                }
-                match self
-                    .authorize_and_run(
-                        handle,
-                        turn_id,
-                        &mut progress,
-                        &mut budget,
-                        operation_id,
-                        &call,
-                        &CallOrigin::Model,
-                    )
-                    .await
-                {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        stop = Some(Ok(LoopOutcome::Waiting));
-                        break;
-                    }
-                    Err(reason) => {
-                        stop = Some(Err(reason));
-                        break;
-                    }
-                }
-            }
-        }
-        // The calls it held for a sign-in are prepared again now: each is
-        // sent once if its integration needs no sign-in now, held again if
-        // it still does, and one the person declined ended already, its
-        // failure among the turn's history.
-        let mut sign_ins = held_sign_ins.into_iter();
-        if stop.is_none() {
-            // Each held call runs, as a response's calls each run when one
-            // is held (`execute`), and the turn then waits on what it holds.
-            let mut held_again = false;
-            for (operation_id, call, integration) in sign_ins.by_ref() {
-                if self.cancellation.is_cancelled() {
-                    progress.held_sign_ins.push((operation_id, integration));
-                    stop = Some(Ok(LoopOutcome::Cancelled));
-                    break;
-                }
-                match self
-                    .authorize_and_run(
-                        handle,
-                        turn_id,
-                        &mut progress,
-                        &mut budget,
-                        operation_id,
-                        &call,
-                        &CallOrigin::Model,
-                    )
-                    .await
-                {
-                    Ok(Some(_)) => {}
-                    Ok(None) => held_again = true,
-                    Err(reason) => {
-                        stop = Some(Err(reason));
-                        break;
-                    }
-                }
-            }
-            // Held again: the turn waits on what it now holds.
-            if stop.is_none() && held_again {
-                stop = Some(Ok(LoopOutcome::Waiting));
-            }
-        }
-        // Stopped short of a new wait: the calls not reached end with the
-        // turn, recorded cancelled by `finish`. A new wait leaves them
-        // requested, for the next resumption to decide.
-        if matches!(stop, Some(Ok(LoopOutcome::Cancelled)) | Some(Err(_))) {
-            progress
-                .held
-                .extend(held.map(|call| (call.approval_id, call.operation_id)));
-            // And the joins and waits not reached likewise.
-            progress.held_joins.extend(
-                joins.map(|(operation_id, _, _)| {
-                    (operation_id, crate::agents::JoinTargets::default())
-                }),
-            );
-            progress
-                .held_waits
-                .extend(waits.map(|(operation_id, _)| (operation_id, Vec::new())));
-            progress
-                .held_sign_ins
-                .extend(sign_ins.map(|(operation_id, _, integration)| (operation_id, integration)));
-        } else if matches!(stop, Some(Ok(LoopOutcome::Waiting))) {
-            // The answered calls not reached stay requested, and the new
-            // wait names their questions, so the next resumption decides
-            // each by its own answer, never taking one for a call held for
-            // a sign-in.
-            progress
-                .held
-                .extend(held.map(|call| (call.approval_id, call.operation_id)));
-            // And the calls held for a sign-in not reached, still held.
-            progress
-                .held_sign_ins
-                .extend(sign_ins.map(|(operation_id, _, integration)| (operation_id, integration)));
-            // A new wait carries the joins not reached, with the children
-            // each waits for, so the next `turn.waiting` still names them and
-            // the next resumption shows their results.
-            for (operation_id, call, _) in joins {
-                let targets = serde_json::from_str::<crate::agents::JoinRequest>(&call.arguments)
-                    .map(|request| crate::agents::JoinTargets {
-                        agents: request.agent_ids,
-                        remote: request.remote_task_ids,
-                        programs: request.program_task_ids,
-                    })
-                    .unwrap_or_default();
-                progress.held_joins.push((operation_id, targets));
-            }
-            // And the waits not reached, with the processes each names.
-            for (operation_id, call) in waits {
-                let process_ids = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                    .ok()
-                    .and_then(|v| serde_json::from_value(v["process_ids"].clone()).ok())
-                    .unwrap_or_default();
-                progress.held_waits.push((operation_id, process_ids));
-            }
-        }
-        let stop = match stop {
-            Some(stop) => stop,
-            None => {
-                self.iterate(handle, turn_id, &mut progress, &instruction, &mut budget)
-                    .await
-            }
-        };
-        self.finish_closing(handle, turn_id, progress, &budget, stop)
-            .await
+        let stop = self
+            .take_up(
+                handle,
+                turn_id,
+                &mut progress,
+                &mut budget,
+                TakingUp {
+                    held,
+                    joins: held_joins,
+                    waits: held_waits,
+                    sign_ins: held_sign_ins,
+                },
+            )
+            .await;
+        self.work_until_over(
+            handle,
+            turn_id,
+            &mut progress,
+            &instruction,
+            &mut budget,
+            stop,
+        )
+        .await
     }
 
     /// The loop proper: plan, route, compile, invoke, act, decide.
@@ -2319,6 +2210,8 @@ impl TurnRunner<'_> {
 
         'attempt: loop {
             self.pass_gate().await;
+            self.collect_commands(handle, turn_id, progress, budget)?;
+            self.hear(handle, turn_id, progress, budget)?;
             if self.cancellation.is_cancelled() {
                 return Ok(LoopOutcome::Cancelled);
             }
@@ -2346,6 +2239,7 @@ impl TurnRunner<'_> {
             let state = progress.state.clone();
             let mut observations = progress.observations.clone();
             observations.extend(offered.iter().cloned());
+            observations.extend(self.said_fragments(progress));
             // The profile's instructions, then the constraints, before the
             // rest of what the loop gathered: among the anchors, after the
             // task record.
@@ -2930,7 +2824,9 @@ impl TurnRunner<'_> {
             )
             // A person who watches it may take longer to answer it than a
             // provider keeps a prompt.
-            .watched_by_a_person(self.intent == Some(oath_core::session::TurnIntent::Interactive));
+            .watched_by_a_person(self.intent == Some(oath_core::session::TurnIntent::Interactive))
+            .owing_a_reply(progress.reply_due)
+            .within(progress.conversation.clone());
             // The bytes of each image the context carries, as read when it
             // was viewed: the adapter puts them beside the result that showed
             // them.
@@ -2952,9 +2848,17 @@ impl TurnRunner<'_> {
             // the order the model made them, as they went when the later
             // answers' reasoning was given (there).
             request = request.keeping_reasoning(true);
+            // One that made no call is sent only where something came after it.
+            let followed: std::collections::HashSet<u32> = compiled
+                .context
+                .messages
+                .iter()
+                .filter_map(|message| message.after)
+                .collect();
             progress.reasoning.retain(|kept| {
-                kept.deployment_id == route.selected_deployment_id
-                    || adapter.takes_state_of(kept.provider)
+                (kept.deployment_id == route.selected_deployment_id
+                    || adapter.takes_state_of(kept.provider))
+                    && (!kept.state.made_no_call() || followed.contains(&kept.response))
             });
             if !progress.reasoning.is_empty() {
                 let bare = adapter.estimate_input_tokens(&request).unwrap_or(u64::MAX);
@@ -3181,11 +3085,31 @@ impl TurnRunner<'_> {
                         place,
                         refused,
                         estimated_input,
+                        admitted,
                     },
                 )
                 .await?
             else {
-                return Ok(LoopOutcome::Cancelled);
+                let Some(arrived) = progress.spoken_over.take() else {
+                    return Ok(LoopOutcome::Cancelled);
+                };
+                // What it had written stands as it is, and the words after it.
+                if !arrived.trim().is_empty() && progress.output_contract.is_none() {
+                    let by = Some(CutBy::PersonSpoke);
+                    self.record_message(handle, turn_id, progress, &arrived, by)?;
+                    progress.last_answer = u32::try_from(budget.spend().model_calls)
+                        .ok()
+                        .and_then(|calls| calls.checked_sub(1));
+                }
+                if let Some(crossed) = progress.crossed.take() {
+                    return Err(StopReason::Budget(crossed));
+                }
+                attempting = None;
+                tried = Tried::default();
+                waited = waiting::Waited::default();
+                compacted_attempts = 0;
+                overflowed_on.clear();
+                continue;
             };
             let result = match answered {
                 Ok(result) => {
@@ -3531,6 +3455,9 @@ impl TurnRunner<'_> {
             for text in &interpreted.progress {
                 self.record_said_working(handle, turn_id, progress, invocation_id, text)?;
             }
+            if !interpreted.progress.is_empty() || interpreted.has_answer() {
+                progress.reply_due = false;
+            }
             if self.answer_untaken(handle, turn_id, progress, &interpreted, cut_off)? {
                 continue;
             }
@@ -3596,6 +3523,18 @@ impl TurnRunner<'_> {
             // iterations that *continue* without moving, and a turn that answers
             // and stops has not failed to make progress — it has finished.
             if !interpreted.has_actions() {
+                // Nor while a command of its runs on: what that comes to is
+                // given to it, and it goes on.
+                if !progress.commands.is_empty() {
+                    let left = budget.running_left(self.clock.now());
+                    self.a_command_ends(turn_id, progress, left).await;
+                    continue;
+                }
+                // Nor over what its person said and it has not heard, which
+                // the commit that ends it judges.
+                if self.is_spoken_to(turn_id) {
+                    continue;
+                }
                 // A turn does not end while a child it delegated runs: the
                 // host joins them first, and the turn resumes with their
                 // results.
@@ -3757,6 +3696,20 @@ impl TurnRunner<'_> {
         text: &str,
         cut_by: Option<CutBy>,
     ) -> Result<String, StopReason> {
+        self.record_words(handle, turn_id, progress, text, cut_by, None)
+    }
+
+    /// As [`Self::record_message`], given among the progress of the call
+    /// `progress_of`.
+    fn record_words(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        text: &str,
+        cut_by: Option<CutBy>,
+        progress_of: Option<InvocationId>,
+    ) -> Result<String, StopReason> {
         let read = |id| self.words_kept(id);
         let (text, citations) = crate::citing::Cites {
             looked: &progress.looked,
@@ -3779,6 +3732,7 @@ impl TurnRunner<'_> {
                             cut_off: cut_by.is_some(),
                             cut_by,
                             citations,
+                            progress_of,
                         },
                     ),
                 )
@@ -3809,7 +3763,8 @@ impl TurnRunner<'_> {
     }
 
     /// Record what the model wrote for its person as it worked, in the call
-    /// `invocation_id`.
+    /// `invocation_id`: a message to them, where they had said something and it
+    /// has not answered it yet.
     fn record_said_working(
         &self,
         handle: &SessionHandle,
@@ -3818,6 +3773,11 @@ impl TurnRunner<'_> {
         invocation_id: InvocationId,
         text: &str,
     ) -> Result<(), StopReason> {
+        if progress.reply_due {
+            let of = Some(invocation_id);
+            self.record_words(handle, turn_id, progress, text, None, of)?;
+            return Ok(());
+        }
         progress.last_event = self
             .commit(
                 NewEvent::builder(
@@ -3909,13 +3869,67 @@ impl TurnRunner<'_> {
         progress.answering =
             u32::try_from(budget.spend().model_calls.saturating_sub(1)).unwrap_or(u32::MAX);
 
+        // How many of the calls ahead have run already, beside the one before them.
+        let mut ran_beside = 0;
+        progress.last_answer = Some(progress.answering);
+        progress.skips = None;
         for (position, action) in interpreted.actions.iter().enumerate() {
+            if ran_beside > 0 {
+                ran_beside -= 1;
+                continue;
+            }
             self.pass_gate().await;
             if self.cancellation.is_cancelled() {
                 break;
             }
+            if self.is_told_now(handle, turn_id) {
+                progress.skips = Some(said::NOT_RUN_NOW);
+            }
+            // Neighbours that only read run together, recorded in the model's order: none can
+            // change what another sees, and the model wrote each before it read any.
+            let reads: Vec<_> = interpreted.actions[position..]
+                .iter()
+                .map_while(|action| self.only_reads(action))
+                .take(READS_AT_ONCE)
+                .collect();
+            if reads.len() > 1 && progress.skips != Some(said::NOT_RUN_NOW) {
+                Box::pin(self.read_at_once(
+                    handle,
+                    turn_id,
+                    progress,
+                    budget,
+                    position,
+                    &reads,
+                    &mut summary,
+                ))
+                .await?;
+                ran_beside = reads.len() - 1;
+                continue;
+            }
             progress.calling = position;
+            // What was written to follow a command that still runs does not run beside it: its
+            // model is told, and asks for it again when it will.
+            if let Some(why) = progress
+                .skips
+                .filter(|why| *why == said::NOT_RUN_NOW || self.only_reads(action).is_none())
+            {
+                let call = action.call();
+                let answered = loop_call(turn_id, progress, call, true);
+                progress.observations.push(
+                    situation::observation_fragment(format!("tool:{}", call.name), why)
+                        .answering(answered),
+                );
+                summary.every_action_refused = false;
+                continue;
+            }
             match action {
+                HarnessAction::DirectToolCall(call) if call.name == crate::tools::EXEC_END => {
+                    let ended = self
+                        .end_command(handle, turn_id, progress, budget, call)
+                        .await?;
+                    summary.every_action_refused = false;
+                    summary.made_progress |= ended;
+                }
                 HarnessAction::TaskStateProposal(call) => {
                     let effect = self.apply_proposal(handle, turn_id, progress, call)?;
                     summary.every_action_refused = false;
@@ -3968,19 +3982,7 @@ impl TurnRunner<'_> {
                         summary.every_action_refused = false;
                         continue;
                     };
-                    if !outcome.denied {
-                        summary.every_action_refused = false;
-                    }
-                    // Progress is learning something, not merely succeeding.
-                    // Lists "same tool call repeatedly fails" and "same memory
-                    // search repeated" as no-progress signals, and both are
-                    // invisible if any completed operation counts — a loop
-                    // reading the same file forever would look productive right
-                    // up to its model-call ceiling.
-                    let novel = progress
-                        .seen_observations
-                        .insert(format!("{}:{}", call.name, outcome.observation));
-                    summary.made_progress |= outcome.status == OperationStatus::Completed && novel;
+                    Self::count(&mut summary, progress, call, &outcome);
                 }
                 unavailable => {
                     // Interpreted, and refused as unavailable rather than
@@ -4034,6 +4036,189 @@ impl TurnRunner<'_> {
         Ok(summary)
     }
 
+    /// `action`'s call, where it is one that only reads: it leaves nothing behind for a host
+    /// to settle, holds nothing of the turn's, and may run beside another.
+    fn only_reads<'c>(
+        &self,
+        action: &'c HarnessAction,
+    ) -> Option<&'c oath_inference::contract::ToolCall> {
+        use oath_core::operation::RecoveryStrategy as Recovery;
+        let HarnessAction::DirectToolCall(call) = action else {
+            return None;
+        };
+        let reads = matches!(
+            self.catalog.recovery_of(&call.name, &call.arguments),
+            Recovery::SafeRetry | Recovery::Recompute
+        );
+        // What waits, for a child or a process, ends its answer's calls by holding the turn;
+        // what takes something up changes what the calls after it may do.
+        let alone = matches!(
+            call.name.as_str(),
+            crate::questions::TOOL
+                | "agents.join"
+                | "process.wait"
+                | "skills.activate"
+                | "integrations.use"
+        ) || call.name.starts_with("skill.");
+        // One its model will not wait out is answered by itself.
+        let waited_out = call.name != "exec"
+            || !serde_json::from_str::<serde_json::Value>(&call.arguments).is_ok_and(|asked| {
+                asked
+                    .get("wait_seconds")
+                    .is_some_and(|wait| !wait.is_null())
+            });
+        (reads && !alone && waited_out).then_some(call)
+    }
+
+    /// Run `reads`, an answer's calls from `first` on, at the same time. Each is requested,
+    /// authorized and started in the model's order, as a call alone is; they run beside one
+    /// another; and what each came to is recorded in the model's order again, so the record and
+    /// what the model reads are what they would be had each waited for the one before.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_at_once(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
+        first: usize,
+        reads: &[&oath_inference::contract::ToolCall],
+        summary: &mut ActionSummary,
+    ) -> Result<(), StopReason> {
+        let origin = CallOrigin::Model;
+        // What stops the turn part way: those started by then end all the same, and are
+        // recorded, before it does.
+        let mut stopped = None;
+        // Every one asked for before the first starts: a call asked for while another of the
+        // turn runs is one its code makes.
+        let mut asked = Vec::with_capacity(reads.len());
+        for (beside, call) in reads.iter().copied().enumerate() {
+            progress.calling = first + beside;
+            if let Err(reached) = budget.check_running(self.clock.now()) {
+                stopped = Some(StopReason::Budget(reached));
+                break;
+            }
+            if let Err(reached) = budget.charge_tool_call() {
+                refuse_past_tool_limit(turn_id, progress, call, reached);
+                summary.every_action_refused = false;
+                continue;
+            }
+            let caused_by = progress.last_event;
+            let operation_id = self.request_operation(
+                handle,
+                turn_id,
+                progress,
+                call,
+                progress.place(),
+                caused_by,
+            )?;
+            asked.push((first + beside, call, operation_id, progress.last_event));
+        }
+        let mut running = Vec::with_capacity(asked.len());
+        let mut waits = Vec::with_capacity(asked.len());
+        for (position, call, operation_id, requested) in asked {
+            progress.calling = position;
+            progress.last_event = requested;
+            let started = self
+                .authorize_and_start(
+                    handle,
+                    turn_id,
+                    progress,
+                    budget,
+                    operation_id,
+                    call,
+                    &origin,
+                )
+                .await;
+            match started {
+                Err(stop) => {
+                    stopped = Some(stop);
+                    break;
+                }
+                Ok(Started::Held) => {
+                    summary.held = true;
+                    summary.every_action_refused = false;
+                }
+                Ok(Started::Ended(outcome)) => Self::count(summary, progress, call, &outcome),
+                Ok(Started::Running(started)) => {
+                    let Running {
+                        mut prepared,
+                        ended,
+                        mcp_integration,
+                    } = *started;
+                    // What one may pay other models is its share of what is left.
+                    prepared.on_route(crate::tools::ViewRoute {
+                        may_spend_micros: budget
+                            .cost_left_micros()
+                            .map(|left| left / reads.len() as u64),
+                        ..progress.view_route.unwrap_or_default()
+                    });
+                    running.push((operation_id, call, prepared));
+                    waits.push((position, call, ended, mcp_integration));
+                }
+            }
+        }
+        let (outcomes, by_words) = self.run_reads(handle, turn_id, progress, running).await;
+        for ((position, call, ended, mcp_integration), ran) in waits.into_iter().zip(outcomes) {
+            progress.calling = position;
+            let outcome = match ran {
+                commands::Ran::Ended(outcome) => *outcome,
+                commands::Ran::RunsOn(command) => {
+                    self.let_go(progress, call, command);
+                    summary.every_action_refused = false;
+                    continue;
+                }
+            };
+            match self
+                .conclude(
+                    handle,
+                    turn_id,
+                    progress,
+                    budget,
+                    call,
+                    &origin,
+                    outcome,
+                    ended,
+                    mcp_integration,
+                )
+                .await?
+            {
+                Some(outcome) => Self::count(summary, progress, call, &outcome),
+                None => {
+                    summary.held = true;
+                    summary.every_action_refused = false;
+                }
+            }
+        }
+        // What the same answer asked for after them was written to follow them.
+        if by_words {
+            progress.skips = progress.skips.or(Some(said::NOT_RUN_BESIDE));
+        }
+        stopped.map_or(Ok(()), Err)
+    }
+
+    /// Count what `call` came to towards what its answer's calls did.
+    fn count(
+        summary: &mut ActionSummary,
+        progress: &mut TurnProgress,
+        call: &oath_inference::contract::ToolCall,
+        outcome: &ToolOutcome,
+    ) {
+        if !outcome.denied {
+            summary.every_action_refused = false;
+        }
+        // Progress is learning something, not merely succeeding.
+        // Lists "same tool call repeatedly fails" and "same memory
+        // search repeated" as no-progress signals, and both are
+        // invisible if any completed operation counts — a loop
+        // reading the same file forever would look productive right
+        // up to its model-call ceiling.
+        let novel = progress
+            .seen_observations
+            .insert(format!("{}:{}", call.name, outcome.observation));
+        summary.made_progress |= outcome.status == OperationStatus::Completed && novel;
+    }
+
     /// Dispatch one direct tool call, journaling it as an operation.
     ///
     /// Every effectful action becomes an [`Operation`]. A request is not proof
@@ -4048,7 +4233,8 @@ impl TurnRunner<'_> {
         call: &oath_inference::contract::ToolCall,
     ) -> Result<Option<ToolOutcome>, StopReason> {
         let caused_by = progress.last_event;
-        let operation_id = self.request_operation(handle, turn_id, progress, call, caused_by)?;
+        let operation_id =
+            self.request_operation(handle, turn_id, progress, call, progress.place(), caused_by)?;
         self.authorize_and_run(
             handle,
             turn_id,
@@ -4090,7 +4276,7 @@ impl TurnRunner<'_> {
             serde_json::to_string(&record).map_err(|e| StopReason::Failed(e.to_string()))?;
         let caused_by = progress.last_event;
         let operation_id =
-            self.request_recorded(handle, turn_id, progress, &call, &recorded, caused_by)?;
+            self.request_recorded(handle, turn_id, progress, &call, &recorded, None, caused_by)?;
         // Marked by what the host recorded of it, as a resumption reads it.
         self.authorize_and_run(
             handle,
@@ -4129,10 +4315,11 @@ impl TurnRunner<'_> {
         use crate::given::ToLook;
         let mut files: Vec<ToLook> = if handle.agent_id == handle.root_agent_id {
             let trigger = self.events.read_one(handle.trigger_event).ok().flatten();
-            let message = match trigger.map(|event| event.payload) {
-                Some(DomainEvent::UserMessageReceived(message)) => message.files,
-                _ => Vec::new(),
-            };
+            let message = trigger
+                .as_ref()
+                .and_then(|event| event.payload.said_by_the_person())
+                .map(|message| message.files.clone())
+                .unwrap_or_default();
             message
                 .into_iter()
                 .chain(history.answered_files.iter().cloned())
@@ -4173,6 +4360,7 @@ impl TurnRunner<'_> {
                 progress,
                 &call,
                 &call.arguments,
+                None,
                 caused_by,
             )?;
             self.authorize_and_run(
@@ -4195,7 +4383,7 @@ impl TurnRunner<'_> {
         handle: &SessionHandle,
         turn_id: impl Into<Option<TurnId>>,
         progress: &TurnProgress,
-    ) -> crate::calls::CallLedger<'_> {
+    ) -> crate::calls::CallLedger<'a> {
         crate::calls::CallLedger {
             writer: self.writer,
             clock: self.clock,
@@ -4213,22 +4401,26 @@ impl TurnRunner<'_> {
     }
 
     /// Journal a call as requested, an operation in `REQUESTED`, caused by
-    /// `caused_by`.
+    /// `caused_by`: the one at `place` among its answer's, where its model
+    /// made it.
     fn request_operation(
         &self,
         handle: &SessionHandle,
         turn_id: TurnId,
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
+        place: Option<u32>,
         caused_by: EventId,
     ) -> Result<OperationId, StopReason> {
-        self.request_recorded(handle, turn_id, progress, call, &call.arguments, caused_by)
+        let recorded = &call.arguments;
+        self.request_recorded(handle, turn_id, progress, call, recorded, place, caused_by)
     }
 
     /// As [`Self::request_operation`], recording `recorded` as the call's
     /// arguments: what the host records of a call it makes itself, its own
     /// join at a turn's end saying so, which a model's arguments are never
     /// let say.
+    #[allow(clippy::too_many_arguments)]
     fn request_recorded(
         &self,
         handle: &SessionHandle,
@@ -4236,12 +4428,16 @@ impl TurnRunner<'_> {
         progress: &mut TurnProgress,
         call: &oath_inference::contract::ToolCall,
         recorded: &str,
+        place: Option<u32>,
         caused_by: EventId,
     ) -> Result<OperationId, StopReason> {
         let (operation_id, requested) = self
             .ledger(handle, turn_id, progress)
-            .requested(call, recorded, caused_by)?;
+            .requested(call, recorded, place, caused_by)?;
         progress.last_event = requested;
+        progress
+            .placed
+            .extend(place.map(|place| (operation_id, place)));
         // The paths it names are reached, for the instruction files of
         // their directories from the next call.
         if let Some(held) = progress.instructions.as_mut()
@@ -4279,6 +4475,146 @@ impl TurnRunner<'_> {
         call: &oath_inference::contract::ToolCall,
         origin: &CallOrigin,
     ) -> Result<Option<ToolOutcome>, StopReason> {
+        let started = match self
+            .authorize_and_start(
+                handle,
+                turn_id,
+                progress,
+                budget,
+                operation_id,
+                call,
+                origin,
+            )
+            .await?
+        {
+            Started::Held => {
+                progress.kept_calls.insert(operation_id, call.clone());
+                return Ok(None);
+            }
+            Started::Ended(outcome) => return Ok(Some(*outcome)),
+            Started::Running(started) => *started,
+        };
+        let Running {
+            prepared,
+            ended,
+            mcp_integration,
+        } = started;
+        // A call of the model's ends early where its turn is cancelled, or its
+        // person has the turn hear them at once.
+        let hears = matches!(origin, CallOrigin::Model) && !self.catalog.is_childs();
+        let (halt, halted) = tokio::sync::watch::channel(false);
+        let stop = if hears {
+            halted.clone()
+        } else {
+            origin.stop(self)
+        };
+        let halting = async {
+            if hears {
+                tokio::select! {
+                    () = self.cancellation.cancelled() => {}
+                    () = self.told_now(handle, turn_id) => {}
+                }
+                let _ = halt.send(true);
+            }
+            std::future::pending::<()>().await;
+        };
+        let running = Box::pin(async {
+            let outcome = if prepared.python().is_some() {
+                self.run_python(
+                    handle,
+                    turn_id,
+                    progress,
+                    budget,
+                    operation_id,
+                    call,
+                    prepared,
+                    stop,
+                )
+                .await?
+            } else if prepared.skill().is_some() {
+                self.run_skill(
+                    handle,
+                    turn_id,
+                    progress,
+                    budget,
+                    operation_id,
+                    call,
+                    prepared,
+                    stop,
+                )
+                .await?
+            } else if prepared.command().is_some() && matches!(origin, CallOrigin::Model) {
+                let ran = Box::pin(self.run_command(
+                    handle,
+                    turn_id,
+                    progress,
+                    operation_id,
+                    call,
+                    prepared,
+                    stop,
+                ))
+                .await?;
+                match ran {
+                    Some(outcome) => outcome,
+                    None => return Ok((true, ToolOutcome::goes_on(operation_id, call))),
+                }
+            } else {
+                let mut mark = Marker::new(self, handle, turn_id, progress, operation_id, call);
+                let outcome = self
+                    .catalog
+                    .execute_until(prepared, Some(stop), &mut mark)
+                    .await;
+                // The ledger refused the dispatch mark, so nothing was sent and
+                // the turn cannot go on recording.
+                if let Some(stop) = mark.failure {
+                    return Err(stop);
+                }
+                outcome
+            };
+            Ok::<_, StopReason>((false, outcome))
+        });
+        let (goes_on, mut outcome) = tokio::select! {
+            biased;
+            ran = running => ran?,
+            () = halting => unreachable!("it waits for the call to end"),
+        };
+        if goes_on {
+            return Ok(Some(outcome));
+        }
+        if *halted.borrow()
+            && outcome.status != OperationStatus::Completed
+            && !self.cancellation.is_cancelled()
+        {
+            outcome.observation.push_str(said::STOPPED);
+        }
+        self.conclude(
+            handle,
+            turn_id,
+            progress,
+            budget,
+            call,
+            origin,
+            outcome,
+            ended,
+            mcp_integration,
+        )
+        .await
+    }
+
+    /// Authorize one requested operation and start it, as [`Self::authorize_and_run`] does
+    /// before it runs one: held for an answer, ended by a refusal, or journaled as started and
+    /// ready to run.
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize_and_start(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
+        operation_id: OperationId,
+        call: &oath_inference::contract::ToolCall,
+        origin: &CallOrigin,
+    ) -> Result<Started, StopReason> {
         let requested_by = progress.last_event;
         let context = CapabilityContext {
             principal_id: handle.principal_id,
@@ -4317,7 +4653,7 @@ impl TurnRunner<'_> {
                     if let Some(asked) = &refused.approval_required {
                         if origin.can_wait() {
                             self.hold(handle, progress, operation_id, call, asked)?;
-                            return Ok(None);
+                            return Ok(Started::Held);
                         }
                         // Code waits for its person's answer inside its
                         // execution, where there is a person to ask; a host
@@ -4340,13 +4676,13 @@ impl TurnRunner<'_> {
                                 .await?
                             {
                                 None => continue,
-                                Some(ended) => return Ok(Some(ended)),
+                                Some(ended) => return Ok(Started::ended(ended)),
                             }
                         }
                     }
                     self.record_call_outcome(handle, turn_id, progress, call, &refused, origin)?;
                     self.activate_recorded_constraints(handle, turn_id, progress)?;
-                    return Ok(Some(*refused));
+                    return Ok(Started::Ended(refused));
                 }
             };
 
@@ -4377,10 +4713,11 @@ impl TurnRunner<'_> {
                     .catalog
                     .pending_children(targets)
                     .map_err(|e| StopReason::Failed(e.to_string()))?;
-                if !pending.is_empty() && prepared.join_wake().is_empty() {
+                let spoken = origin.can_wait() && self.is_spoken_to(turn_id);
+                if !pending.is_empty() && prepared.join_wake().is_empty() && !spoken {
                     if origin.can_wait() {
                         progress.held_joins.push((operation_id, targets.clone()));
-                        return Ok(None);
+                        return Ok(Started::Held);
                     }
                     // Code waits inside its execution while the children
                     // run and the remote tasks are followed.
@@ -4403,7 +4740,7 @@ impl TurnRunner<'_> {
                                 joined = Some(targets);
                                 continue;
                             }
-                            Some(ended) => return Ok(Some(ended)),
+                            Some(ended) => return Ok(Started::ended(ended)),
                         }
                     }
                     return self
@@ -4411,18 +4748,20 @@ impl TurnRunner<'_> {
                             "a join from code that runs outside an execution, a skill's \
                              runner's, does not wait for what still runs"
                         })
-                        .map(Some);
+                        .map(Started::ended);
                 }
             }
             // A wait whose processes all still run is held as a join is: the
             // turn waits durably, holding nothing, and runs the wait once one
             // of them has ended, when it answers with how each did. One with a
             // process already ended answers at once.
-            if self.catalog.waits_for_processes(&prepared) {
+            if self.catalog.waits_for_processes(&prepared)
+                && !(origin.can_wait() && self.is_spoken_to(turn_id))
+            {
                 if origin.can_wait() {
                     let process_ids = prepared.waited_processes().unwrap_or_default().to_vec();
                     progress.held_waits.push((operation_id, process_ids));
-                    return Ok(None);
+                    return Ok(Started::Held);
                 }
                 // Code waits inside its execution until one ends.
                 if origin.inside().is_some() {
@@ -4439,7 +4778,7 @@ impl TurnRunner<'_> {
                         .await?
                     {
                         None => continue,
-                        Some(ended) => return Ok(Some(ended)),
+                        Some(ended) => return Ok(Started::ended(ended)),
                     }
                 }
                 return self
@@ -4447,7 +4786,7 @@ impl TurnRunner<'_> {
                         "a wait from code that runs outside an execution, a skill's runner's, \
                          does not wait for processes that still run"
                     })
-                    .map(Some);
+                    .map(Started::ended);
             }
             // A call to a remote MCP server whose person must sign in, or
             // consent to more, is held before anything of it is sent: its
@@ -4473,7 +4812,7 @@ impl TurnRunner<'_> {
                     progress
                         .held_sign_ins
                         .push((operation_id, need.integration_id));
-                    return Ok(None);
+                    return Ok(Started::Held);
                 }
                 if let Some(inside) = origin.inside()
                     && self.waits.asks_a_person()
@@ -4492,7 +4831,7 @@ impl TurnRunner<'_> {
                         .await?
                     {
                         None => continue,
-                        Some(ended) => return Ok(Some(ended)),
+                        Some(ended) => return Ok(Started::ended(ended)),
                     }
                 }
                 // With no person to ask, an evaluation lab's host and a
@@ -4508,7 +4847,7 @@ impl TurnRunner<'_> {
                     },
                 );
                 self.record_call_outcome(handle, turn_id, progress, call, &refused, origin)?;
-                return Ok(Some(refused));
+                return Ok(Started::ended(refused));
             }
             break prepared;
         };
@@ -4539,7 +4878,7 @@ impl TurnRunner<'_> {
             // told, and every later send it makes is refused the same way
             // (budgets).
             if !origin.can_wait() {
-                return Ok(Some(refused));
+                return Ok(Started::ended(refused));
             }
             return Err(StopReason::Budget(exhausted));
         }
@@ -4550,12 +4889,12 @@ impl TurnRunner<'_> {
                 .cannot_wait(handle, turn_id, progress, operation_id, call, origin, {
                     "python.execute is not reached from Python"
                 })
-                .map(Some);
+                .map(Started::ended);
         }
         // A tainted task's agent keeps no process running on network its
         // taint did not answer: ended before this call runs, so nothing the
         // call carries reaches one.
-        let mut ended = self
+        let ended = self
             .end_networks_before_taint(handle, progress, false)
             .await;
         self.begin_operation(handle, turn_id, progress, operation_id, call, &prepared)
@@ -4563,44 +4902,28 @@ impl TurnRunner<'_> {
         // The integration an MCP call is to, should its server refuse it as
         // needing a sign-in.
         let mcp_integration = prepared.mcp_integration();
+        Ok(Started::Running(Box::new(Running {
+            prepared,
+            ended,
+            mcp_integration,
+        })))
+    }
 
-        let stop = origin.stop(self);
-        let mut outcome = if prepared.python().is_some() {
-            self.run_python(
-                handle,
-                turn_id,
-                progress,
-                budget,
-                operation_id,
-                call,
-                prepared,
-            )
-            .await?
-        } else if prepared.skill().is_some() {
-            self.run_skill(
-                handle,
-                turn_id,
-                progress,
-                budget,
-                operation_id,
-                call,
-                prepared,
-                stop,
-            )
-            .await?
-        } else {
-            let mut mark = Marker::new(self, handle, turn_id, progress, operation_id, call);
-            let outcome = self
-                .catalog
-                .execute_until(prepared, Some(stop), &mut mark)
-                .await;
-            // The ledger refused the dispatch mark, so nothing was sent and
-            // the turn cannot go on recording.
-            if let Some(stop) = mark.failure {
-                return Err(stop);
-            }
-            outcome
-        };
+    /// Record what a call came to, and what follows from it, as [`Self::authorize_and_run`]
+    /// does once one has run. `None` where it is to be made again once its person signs in.
+    #[allow(clippy::too_many_arguments)]
+    async fn conclude(
+        &self,
+        handle: &SessionHandle,
+        turn_id: TurnId,
+        progress: &mut TurnProgress,
+        budget: &mut TurnBudget,
+        call: &oath_inference::contract::ToolCall,
+        origin: &CallOrigin,
+        mut outcome: ToolOutcome,
+        mut ended: Vec<oath_core::ids::ProcessId>,
+        mcp_integration: Option<oath_core::ids::ExtensionId>,
+    ) -> Result<Option<ToolOutcome>, StopReason> {
         // What the call paid other models is the turn's: a ceiling it passes is met before
         // the turn's next model call, as one of its own is.
         for usage in &outcome.spent {
@@ -4623,10 +4946,12 @@ impl TurnRunner<'_> {
             && origin.can_wait()
             && let Some(integration) = mcp_integration
         {
-            let again =
-                self.request_operation(handle, turn_id, progress, call, progress.last_event)?;
+            let place = progress.placed.get(&outcome.operation_id).copied();
+            let refused = progress.last_event;
+            let again = self.request_operation(handle, turn_id, progress, call, place, refused)?;
             self.record_sign_in_hold(handle, turn_id, progress, again, call, integration, false)?;
             progress.held_sign_ins.push((again, integration));
+            progress.kept_calls.insert(again, call.clone());
             return Ok(None);
         }
         // The messages a join showed whole are read with it, and not
@@ -4810,6 +5135,7 @@ impl TurnRunner<'_> {
         operation_id: OperationId,
         call: &oath_inference::contract::ToolCall,
         prepared: crate::tools::PreparedCall,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ToolOutcome, StopReason> {
         let unsupported = |detail: String| {
             ToolCatalog::failed(
@@ -4845,7 +5171,7 @@ impl TurnRunner<'_> {
                 progress.last_event,
                 operation_id,
                 request.timeout(),
-                Some(self.cancellation.watch()),
+                Some(stop.clone()),
             )
             .await
         {
@@ -4879,7 +5205,7 @@ impl TurnRunner<'_> {
                 &operation_id.to_string(),
                 &request.code,
                 request.timeout(),
-                Some(self.cancellation.watch()),
+                Some(stop),
                 &mut calls,
             )
             .await;
@@ -5159,7 +5485,7 @@ impl TurnRunner<'_> {
         inside: Option<Inside>,
     ) -> Result<ToolOutcome, StopReason> {
         let mut operation_id =
-            self.request_operation(handle, turn_id, progress, call, execution_started)?;
+            self.request_operation(handle, turn_id, progress, call, None, execution_started)?;
         let origin = CallOrigin::Sdk {
             stop,
             shown,
@@ -5192,8 +5518,9 @@ impl TurnRunner<'_> {
                     .extensions()
                     .and_then(|host| host.extension_of(&call.name))
             {
+                let refused = progress.last_event;
                 operation_id =
-                    self.request_operation(handle, turn_id, progress, call, progress.last_event)?;
+                    self.request_operation(handle, turn_id, progress, call, None, refused)?;
                 let name = self
                     .catalog
                     .extensions()
@@ -5755,6 +6082,7 @@ impl TurnRunner<'_> {
         if !tainted {
             return Vec::new();
         }
+        self.end_commands_before_taint(progress).await;
         self.catalog
             .end_networks_before_taint(
                 progress.task.id,
@@ -5806,7 +6134,9 @@ impl TurnRunner<'_> {
             asked: by_the_model.then(|| crate::observation::Asked {
                 arguments: call.arguments.clone(),
                 response: progress.answering,
+                place: progress.placed.get(&outcome.operation_id).copied(),
             }),
+            after: None,
         });
         Ok(())
     }
@@ -6797,6 +7127,7 @@ impl TurnRunner<'_> {
                     agent_id: question.agent_id,
                     question: question.question.clone(),
                     choices: question.choices.clone(),
+                    place: progress.place(),
                 }),
             )
             .principal(handle.principal_id)
@@ -6811,6 +7142,14 @@ impl TurnRunner<'_> {
         )?;
         progress.last_event = asked.id;
         progress.asked = Some(question.id);
+        progress.asked_call = Some(crate::observation::loop_call(
+            crate::observation::question_call_id(question.id),
+            crate::questions::TOOL,
+            &crate::questions::asked_arguments(&question),
+            progress.answering,
+            progress.place(),
+            false,
+        ));
         Ok(true)
     }
 }
@@ -6849,6 +7188,7 @@ fn loop_call(
         &call.name,
         &call.arguments,
         progress.answering,
+        progress.place(),
         failed,
     )
 }
@@ -7231,6 +7571,37 @@ impl Dispatching {
             }
         }
     }
+}
+
+/// The most calls of one answer that run at the same time.
+///
+/// **Provisional**: a model asks for a handful of files at once, and each may be a program in a
+/// sandbox of its own.
+const READS_AT_ONCE: usize = 8;
+
+/// What became of a call as it was authorized.
+enum Started {
+    /// It waits for its person, and runs once they answer.
+    Held,
+    /// It was refused, which is recorded.
+    Ended(Box<ToolOutcome>),
+    /// It is journaled as started, and runs next.
+    Running(Box<Running>),
+}
+
+impl Started {
+    fn ended(outcome: ToolOutcome) -> Self {
+        Self::Ended(Box::new(outcome))
+    }
+}
+
+/// A call authorized and journaled as started.
+struct Running {
+    prepared: crate::tools::PreparedCall,
+    /// The networks ended before it for what the task holds now.
+    ended: Vec<oath_core::ids::ProcessId>,
+    /// The integration it is to, where it is an MCP server's.
+    mcp_integration: Option<oath_core::ids::ExtensionId>,
 }
 
 /// What marks a direct call dispatched for the turn that runs it, handed to
@@ -7759,6 +8130,9 @@ pub(crate) struct AwaitedAnswer {
 /// What a turn did before it waited, rebuilt from its events.
 #[derive(Default)]
 pub(crate) struct TurnHistory {
+    /// Each operation a call of its model's was recorded as, with its place
+    /// among its answer's.
+    pub(crate) placed: std::collections::HashMap<OperationId, u32>,
     /// The files its person gave with their answers to what it asked.
     pub(crate) answered_files: Vec<oath_core::event::GivenFile>,
     /// Those of what it was given that the host looked at for it.
@@ -8156,12 +8530,16 @@ pub(crate) fn ended_for_taint(ended: &[oath_core::ids::ProcessId]) -> String {
 }
 
 mod calling;
+mod commands;
 mod context;
 mod declined;
 mod expected;
 mod going_on;
 mod noted;
 mod python_result;
+mod said;
+mod taking_up;
+use taking_up::TakingUp;
 mod waiting;
 pub use going_on::{LOST_OBSERVATION, WINDOW_OBSERVATION};
 use python_result::{

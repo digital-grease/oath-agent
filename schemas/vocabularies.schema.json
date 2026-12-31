@@ -255,6 +255,10 @@
     "program_reached": {
       "description": "See [`ProgramReached`]: `program_task.tell` and `program_task.resume`.",
       "$ref": "#/$defs/ProgramReached"
+    },
+    "said_to": {
+      "description": "See [`SaidTo`]: `session.say`.",
+      "$ref": "#/$defs/SaidTo"
     }
   },
   "required": [
@@ -320,7 +324,8 @@
     "program_goes_on",
     "program_step",
     "program_plan_status",
-    "program_reached"
+    "program_reached",
+    "said_to"
   ],
   "$defs": {
     "SessionState": {
@@ -773,6 +778,8 @@
         "turn.started",
         "turn.completed",
         "turn.waiting",
+        "turn.message.received",
+        "turn.message.heard",
         "tool.call.requested",
         "operation.started",
         "operation.completed",
@@ -2545,6 +2552,26 @@
           "description": "It ended before it could be told.",
           "type": "string",
           "const": "ENDED"
+        }
+      ]
+    },
+    "SaidTo": {
+      "description": "Who has what a person said to a session's turn as it worked (converted).",
+      "oneOf": [
+        {
+          "description": "The turn, which gives it to its model.",
+          "type": "string",
+          "const": "TURN"
+        },
+        {
+          "description": "The turn, as the answer to what it had asked its person.",
+          "type": "string",
+          "const": "QUESTION"
+        },
+        {
+          "description": "Nobody: no turn of the session is at work.",
+          "type": "string",
+          "const": "NOBODY"
         }
       ]
     }

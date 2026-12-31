@@ -496,7 +496,7 @@ pub trait FilesystemCapability: Send + Sync + std::fmt::Debug {
 }
 
 /// The local-filesystem implementation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LocalFilesystem {
     root: WorkspaceRoot,
     broker: Arc<dyn CapabilityBroker>,
@@ -1280,54 +1280,9 @@ impl FilesystemCapability for LocalFilesystem {
         authorization: Authorization,
         request: &ReadRequest,
     ) -> CapabilityResult<FileContent> {
-        authorization.require(&[read_capability()])?;
-        let tree = self.tree()?;
-        let resolved = self.resolve(&tree, &request.path)?;
-        // A secret path is read only under its own read.
-        self.require_secrets(&authorization, &tree, &request.path, &resolved)?;
-        let (text, _, _) = self.read_resolved(&resolved, &request.path)?;
-        Self::require_credential_read(&authorization, &resolved, &text)?;
-        let all = split_lines(&text);
-        let total_lines = all.len() as u64;
-
-        let first = request.first_line.unwrap_or(1).max(1);
-        if let (Some(first_line), Some(last_line)) = (request.first_line, request.last_line)
-            && last_line < first_line
-        {
-            return Err(CapabilityError::InvalidArguments {
-                detail: format!("line {last_line} is before line {first_line}"),
-            });
-        }
-        // `last_line` is clamped by the window as well as by the file, so asking
-        // for a range does not bypass the bound that applies when no range is
-        // asked for. Without it a caller could materialise every line of an
-        // eight-megabyte file to be shown a two-kilobyte observation.
-        let last = request
-            .last_line
-            .unwrap_or_else(|| first.saturating_add(DEFAULT_LINE_LIMIT - 1))
-            .min(first.saturating_add(MAX_LINE_WINDOW - 1))
-            .min(total_lines);
-
-        let mut lines = Vec::new();
-        if first <= total_lines {
-            for (offset, line) in all[(first - 1) as usize..=(last.max(first) - 1) as usize]
-                .iter()
-                .enumerate()
-            {
-                lines.push(FileLine {
-                    number: first + offset as u64,
-                    text: line.clone(),
-                });
-            }
-        }
-
-        Ok(FileContent {
-            path: request.path.clone(),
-            content_hash: content_hash(text.as_bytes()),
-            total_lines,
-            truncated: last < total_lines || first > 1,
-            lines,
-        })
+        let request = request.clone();
+        self.aside(move |this| this.read_now(&authorization, &request))
+            .await
     }
 
     async fn read_bytes_authorized(
@@ -1356,100 +1311,9 @@ impl FilesystemCapability for LocalFilesystem {
         authorization: Authorization,
         request: &SearchRequest,
     ) -> CapabilityResult<SearchResults> {
-        authorization.require(&[read_capability()])?;
-        if request.query.is_empty() {
-            return Err(CapabilityError::InvalidArguments {
-                detail: "an empty query matches everything and helps nobody".to_owned(),
-            });
-        }
-        let tree = self.tree()?;
-        let io = |path: &str| {
-            let path = path.to_owned();
-            move |source: std::io::Error| CapabilityError::Io { path, source }
-        };
-        // The directory searched, resolved through handles and walked from
-        // the handle its resolution reached; one that is not a directory
-        // holds nothing to search.
-        let (start, real) = match &request.root {
-            Some(relative) => {
-                let resolved = self.resolve(&tree, relative)?;
-                let Some(dir) = resolved.directory() else {
-                    return Ok(SearchResults {
-                        hits: Vec::new(),
-                        truncated: false,
-                        files_searched: 0,
-                        files: Vec::new(),
-                        secret_paths_left_out: 0,
-                    });
-                };
-                let dir = rustix::fs::openat(dir, c".", DIRECTORY, rustix::fs::Mode::empty())
-                    .map_err(|errno| io(relative)(errno.into()))?;
-                (dir, PathBuf::from(resolved.relative()))
-            }
-            None => (
-                rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty())
-                    .map_err(|errno| io(".")(errno.into()))?,
-                PathBuf::new(),
-            ),
-        };
-        // A secret path is searched only when its read is held standing,
-        // asked of the broker as a view is derived, spending, minting and
-        // recording nothing.
-        let context = *authorization.context();
-        let broker = Arc::clone(&self.broker);
-        let held = move |path: &str| {
-            ResourceScope::workspace_path(context.workspace_id, path).is_some_and(|scope| {
-                let mut request = context.request_for(&crate::secret_paths::secret_path_read());
-                request.resource_scope = scope;
-                broker.holds(&request)
-            })
-        };
-        let mut searching = Searching {
-            tree: &tree,
-            request,
-            limit: request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
-            hits: Vec::new(),
-            files: Vec::new(),
-            truncated: false,
-            files_searched: 0,
-            secrets: crate::secret_paths::SecretJudge::new(self.classified.secrets().rules()),
-            held: &held,
-            bounds: self.bounds,
-            linked: None,
-            left_out: 0,
-        };
-        let mut budget = Budget::new(self.bounds);
-        walk::walk(
-            "search",
-            &tree,
-            start,
-            real.clone(),
-            real,
-            true,
-            &mut budget,
-            &mut searching,
-        )
-        .map_err(io("."))?;
-        let Searching {
-            mut hits,
-            mut files,
-            mut truncated,
-            files_searched,
-            left_out,
-            ..
-        } = searching;
-        // A walk past its bounds is a search cut short, as one past its
-        // files is.
-        truncated |= budget.stopped().is_some();
-        hits.sort_by(|a, b| (&a.path, a.line_number).cmp(&(&b.path, b.line_number)));
-        files.sort();
-        Ok(SearchResults {
-            hits,
-            truncated,
-            files_searched,
-            files,
-            secret_paths_left_out: left_out,
-        })
+        let request = request.clone();
+        self.aside(move |this| this.search_now(&authorization, &request))
+            .await
     }
 
     async fn patch_authorized(
@@ -1920,6 +1784,184 @@ impl walk::Visitor for Searching<'_> {
 
     fn done(&self) -> bool {
         self.truncated
+    }
+}
+
+impl LocalFilesystem {
+    /// `work` on a thread kept for what waits on the disk, so a long walk holds up neither
+    /// another call beside it nor whoever watches the turn. Stopped waiting for, it ends by
+    /// its own bounds.
+    async fn aside<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> CapabilityResult<T> + Send + 'static,
+    ) -> CapabilityResult<T> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || work(&this))
+            .await
+            .unwrap_or_else(|ended| match ended.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(CapabilityError::UnsupportedOperation {
+                    detail: "the host is stopping".to_owned(),
+                }),
+            })
+    }
+
+    /// [`FilesystemCapability::read_authorized`], on this thread.
+    fn read_now(
+        &self,
+        authorization: &Authorization,
+        request: &ReadRequest,
+    ) -> CapabilityResult<FileContent> {
+        authorization.require(&[read_capability()])?;
+        let tree = self.tree()?;
+        let resolved = self.resolve(&tree, &request.path)?;
+        // A secret path is read only under its own read.
+        self.require_secrets(authorization, &tree, &request.path, &resolved)?;
+        let (text, _, _) = self.read_resolved(&resolved, &request.path)?;
+        Self::require_credential_read(authorization, &resolved, &text)?;
+        let all = split_lines(&text);
+        let total_lines = all.len() as u64;
+
+        let first = request.first_line.unwrap_or(1).max(1);
+        if let (Some(first_line), Some(last_line)) = (request.first_line, request.last_line)
+            && last_line < first_line
+        {
+            return Err(CapabilityError::InvalidArguments {
+                detail: format!("line {last_line} is before line {first_line}"),
+            });
+        }
+        // `last_line` is clamped by the window as well as by the file, so asking
+        // for a range does not bypass the bound that applies when no range is
+        // asked for. Without it a caller could materialise every line of an
+        // eight-megabyte file to be shown a two-kilobyte observation.
+        let last = request
+            .last_line
+            .unwrap_or_else(|| first.saturating_add(DEFAULT_LINE_LIMIT - 1))
+            .min(first.saturating_add(MAX_LINE_WINDOW - 1))
+            .min(total_lines);
+
+        let mut lines = Vec::new();
+        if first <= total_lines {
+            for (offset, line) in all[(first - 1) as usize..=(last.max(first) - 1) as usize]
+                .iter()
+                .enumerate()
+            {
+                lines.push(FileLine {
+                    number: first + offset as u64,
+                    text: line.clone(),
+                });
+            }
+        }
+
+        Ok(FileContent {
+            path: request.path.clone(),
+            content_hash: content_hash(text.as_bytes()),
+            total_lines,
+            truncated: last < total_lines || first > 1,
+            lines,
+        })
+    }
+
+    /// [`FilesystemCapability::search_authorized`], on this thread.
+    fn search_now(
+        &self,
+        authorization: &Authorization,
+        request: &SearchRequest,
+    ) -> CapabilityResult<SearchResults> {
+        authorization.require(&[read_capability()])?;
+        if request.query.is_empty() {
+            return Err(CapabilityError::InvalidArguments {
+                detail: "an empty query matches everything and helps nobody".to_owned(),
+            });
+        }
+        let tree = self.tree()?;
+        let io = |path: &str| {
+            let path = path.to_owned();
+            move |source: std::io::Error| CapabilityError::Io { path, source }
+        };
+        // The directory searched, resolved through handles and walked from
+        // the handle its resolution reached; one that is not a directory
+        // holds nothing to search.
+        let (start, real) = match &request.root {
+            Some(relative) => {
+                let resolved = self.resolve(&tree, relative)?;
+                let Some(dir) = resolved.directory() else {
+                    return Ok(SearchResults {
+                        hits: Vec::new(),
+                        truncated: false,
+                        files_searched: 0,
+                        files: Vec::new(),
+                        secret_paths_left_out: 0,
+                    });
+                };
+                let dir = rustix::fs::openat(dir, c".", DIRECTORY, rustix::fs::Mode::empty())
+                    .map_err(|errno| io(relative)(errno.into()))?;
+                (dir, PathBuf::from(resolved.relative()))
+            }
+            None => (
+                rustix::fs::openat(tree.root(), c".", DIRECTORY, rustix::fs::Mode::empty())
+                    .map_err(|errno| io(".")(errno.into()))?,
+                PathBuf::new(),
+            ),
+        };
+        // A secret path is searched only when its read is held standing,
+        // asked of the broker as a view is derived, spending, minting and
+        // recording nothing.
+        let context = *authorization.context();
+        let broker = Arc::clone(&self.broker);
+        let held = move |path: &str| {
+            ResourceScope::workspace_path(context.workspace_id, path).is_some_and(|scope| {
+                let mut request = context.request_for(&crate::secret_paths::secret_path_read());
+                request.resource_scope = scope;
+                broker.holds(&request)
+            })
+        };
+        let mut searching = Searching {
+            tree: &tree,
+            request,
+            limit: request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+            hits: Vec::new(),
+            files: Vec::new(),
+            truncated: false,
+            files_searched: 0,
+            secrets: crate::secret_paths::SecretJudge::new(self.classified.secrets().rules()),
+            held: &held,
+            bounds: self.bounds,
+            linked: None,
+            left_out: 0,
+        };
+        let mut budget = Budget::new(self.bounds);
+        walk::walk(
+            "search",
+            &tree,
+            start,
+            real.clone(),
+            real,
+            true,
+            &mut budget,
+            &mut searching,
+        )
+        .map_err(io("."))?;
+        let Searching {
+            mut hits,
+            mut files,
+            mut truncated,
+            files_searched,
+            left_out,
+            ..
+        } = searching;
+        // A walk past its bounds is a search cut short, as one past its
+        // files is.
+        truncated |= budget.stopped().is_some();
+        hits.sort_by(|a, b| (&a.path, a.line_number).cmp(&(&b.path, b.line_number)));
+        files.sort();
+        Ok(SearchResults {
+            hits,
+            truncated,
+            files_searched,
+            files,
+            secret_paths_left_out: left_out,
+        })
     }
 }
 

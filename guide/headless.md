@@ -157,3 +157,12 @@ git diff | oath session prompt last -
 A prompt read this way may hold up to 1 MiB of UTF-8 text; a larger one is
 refused with `2`, and so is one that is empty. A larger text belongs in a
 file the agent can read in its folder.
+
+## Saying something to a turn at work
+
+`oath session say <session> <words>` speaks to a turn as it works, one started by
+another command, a shell or an editor, and returns at once. The turn reads it as
+soon as what it is doing is done; with `--now` it stops what it is writing or
+running to read it; and where it had asked you something, it is the answer. `-`
+reads the words from standard input, and `--attach <file>` gives a file with
+them. With no turn at work nothing is said, and the command says so and fails.

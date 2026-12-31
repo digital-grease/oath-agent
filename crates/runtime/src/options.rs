@@ -284,6 +284,10 @@ fn reasoning_modes() -> Vec<String> {
     words_of(oath_inference::serving::ReasoningMode::NAMES)
 }
 
+fn connections() -> Vec<String> {
+    words_of(oath_inference::configuration::Connection::NAMES)
+}
+
 fn thinking_shown() -> Vec<String> {
     ThinkingShown::NAMES
         .map(|(name, _)| name.to_owned())
@@ -402,6 +406,15 @@ pub const GROUPS: &[Group] = &[
                 unset: "auto: what a Claude model writes for you between its steps, or else a \
                         summary of its thinking; `:thinking` hides either",
                 example: "summaries",
+            },
+            Offered {
+                key: "deployment.connection",
+                about: "how a turn's calls to OpenAI are made: over one connection kept for the \
+                        turn, each saying only what is new, or as a request each",
+                takes: Takes::OneOf(connections),
+                unset: "auto: one connection at OpenAI's own addresses, and requests where that \
+                        cannot be had",
+                example: "http",
             },
             Offered {
                 key: "deployment.speed",

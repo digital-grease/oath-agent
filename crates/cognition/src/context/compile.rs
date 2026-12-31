@@ -573,6 +573,7 @@ impl<'a> Compiler<'a> {
                 stable: fragment.stable,
                 call: fragment.call.clone(),
                 beside: fragment.beside,
+                after: fragment.after,
             });
         }
 
@@ -691,6 +692,7 @@ impl<'a> Compiler<'a> {
                 stable: fragment.stable,
                 call: fragment.call.clone(),
                 beside: fragment.beside,
+                after: fragment.after,
             });
         }
         out
@@ -1314,6 +1316,7 @@ mod tests {
                 arguments: "{}".into(),
                 response,
                 failed: false,
+                place: None,
             })
         };
         let mut whole_before: Vec<bool> = Vec::new();
@@ -2159,6 +2162,7 @@ mod tests {
             arguments,
             response: 0,
             failed: false,
+            place: None,
         };
         let small = call(r#"{"path":"a.py"}"#.to_owned());
         let compiled = bench

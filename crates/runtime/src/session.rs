@@ -63,6 +63,9 @@ mod programs;
 mod restore;
 mod restore_listing;
 mod restore_plan;
+mod said;
+pub use said::Said;
+pub(crate) use said::{heard_in, said_to};
 mod sign_in_waits;
 mod waits;
 
@@ -413,6 +416,33 @@ pub trait SessionRuntime: Send + Sync + std::fmt::Debug {
         let _ = (by, session_id, servers);
         Err(RuntimeError::Refused(
             "this runtime reads no extensions".to_owned(),
+        ))
+    }
+
+    /// Say `words` to the session's turn as it works, as `by`, its person, with
+    /// what their editor attached and the MCP prompt they invoked: its model is
+    /// given them after what it is doing, or, `now`, at once, the answer it is
+    /// writing ended where it is and so what it is running. Where the turn had
+    /// asked them something, they answer it. Where nobody works, nothing is
+    /// recorded, and a prompt says it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Refused`] for another person's session, a paused
+    /// or archived one, or a runtime whose turns hear nothing, and as
+    /// [`SessionRuntime::prompt_declaring`] refuses attachments and MCP prompts.
+    async fn say(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        words: &str,
+        attachments: Vec<crate::editor::Attachment>,
+        invoked: Option<crate::integration_prompts::PromptRequest>,
+        now: bool,
+    ) -> RuntimeResult<Said> {
+        let _ = (by, session_id, words, attachments, invoked, now);
+        Err(RuntimeError::Refused(
+            "this runtime's turns hear nothing as they work".to_owned(),
         ))
     }
 
@@ -1174,6 +1204,18 @@ pub struct InProcessSessionRuntime {
     programs: Arc<crate::program_worker::AtWork>,
 }
 
+/// A person's message, about to be recorded.
+struct Received {
+    message: oath_core::event::UserMessageReceived,
+    /// What its prompt's answer carries into the task, in the message's commit.
+    taints: Vec<(NewEvent, Vec<StateMutation>)>,
+    /// The prompt it invoked, and the host that got it.
+    invoked: Option<(
+        crate::extensions::ExtensionHost,
+        crate::integration_prompts::Invoked,
+    )>,
+}
+
 /// The children a host is running now, by agent.
 type RunningChildren = Arc<std::sync::Mutex<std::collections::HashMap<AgentId, Cancellation>>>;
 
@@ -1344,14 +1386,17 @@ impl InProcessSessionRuntime {
         let state = snapshot.state.ok_or(RuntimeError::TaskNotFound(task.id))?;
         // Checked and stored before the message is recorded, so a refused
         // one records nothing of it.
-        let (attachments, files) = self.attach(&identity, task.id, attachments)?;
-        // The MCP prompt the person invoked with it, got and its answer
-        // stored before the message is recorded, so a refused one records
-        // nothing of it.
-        let invoked = match invoked {
-            Some(request) => Some(self.invoke_prompt(&identity, task.id, &request).await?),
-            None => None,
-        };
+        let message_id = self.writer.ids().next();
+        let received = self
+            .received(
+                &identity,
+                task.id,
+                instruction,
+                attachments,
+                invoked,
+                message_id,
+            )
+            .await?;
 
         // A checkpoint at the session's present, immediately before the
         // message that triggers the root turn, so undoing the turn has its
@@ -1360,48 +1405,11 @@ impl InProcessSessionRuntime {
         // A continuation is triggered by a durable event. The user's message is
         // committed before the turn starts, so a crash between the two leaves a
         // session with an unanswered message rather than a turn with no cause.
-        let message_id = self.writer.ids().next();
-        // A private integration's prompt taints the task its answer enters,
-        // in the commit of the message that carries it, caused by that message:
-        // no operation stands for an invocation.
-        let taints = match &invoked {
-            Some((_, invoked)) => crate::taint::record(
-                &self.db,
-                task.id,
-                &invoked.taints,
-                self.clock.now(),
-                |builder| {
-                    builder
-                        .principal(identity.principal_id)
-                        .session(session_id)
-                        .task(task.id)
-                        .agent(identity.agent_id)
-                        .caused_by(message_id)
-                },
-            )?,
-            None => Vec::new(),
-        };
         let mut message = vec![(
             NewEvent::builder(
                 StreamRef::session(session_id),
                 self.clock.now(),
-                DomainEvent::UserMessageReceived(oath_core::event::UserMessageReceived {
-                    files: files.clone(),
-                    // The person's invocation, their words, and the server's
-                    // answer apart from them.
-                    integration_prompt: invoked
-                        .as_ref()
-                        .map(|(_, invoked)| invoked.invocation.clone()),
-                    integration_prompt_answer: invoked
-                        .as_ref()
-                        .map(|(_, invoked)| invoked.answer.clone()),
-                    content: crate::turn::externalize(
-                        &self.artifacts,
-                        instruction,
-                        oath_core::artifact::ArtifactKind::Blob,
-                    )?,
-                    attachments,
-                }),
+                DomainEvent::UserMessageReceived(received.message.clone()),
             )
             .id(message_id)
             .principal(identity.principal_id)
@@ -1411,30 +1419,12 @@ impl InProcessSessionRuntime {
             .build(),
             Vec::new(),
         )];
-        message.extend(taints);
+        message.extend(received.taints.iter().cloned());
         let trigger = self.writer.commit_all(message)?.remove(0);
-        self.given.taken(session_id, &files);
-        // The links its answer gave reach the task from its server, once the
-        // message that brought them is recorded.
-        if let Some((host, invoked)) = &invoked {
-            host.reached(task.id, invoked.invocation.integration_id, &invoked.links);
-        }
-
-        // A message the person sent is read for "remember", and goes to the
-        // model as any other does. What it asks is the person's proposal, cited
-        // to the message; without a scope, they are asked.
-        if from_person && self.memory_in_effect().is_some() {
-            self.memory.remember_in_message(
-                &crate::memory::Origin {
-                    principal_id: identity.principal_id,
-                    project: Some(identity.workspace_id),
-                    session_id: Some(session_id),
-                    task_id: Some(task.id),
-                    agent_id: Some(identity.agent_id),
-                },
-                instruction,
-                trigger.id,
-            )?;
+        if from_person {
+            self.taken(&identity, task.id, trigger.id, instruction, &received)?;
+        } else {
+            self.given.taken(session_id, &received.message.files);
         }
 
         // What the turn is asked: the person's words, or, for a prompt
@@ -1442,21 +1432,119 @@ impl InProcessSessionRuntime {
         // resumed turn reads it again.
         let instruction = crate::integration_prompts::instruction(
             instruction,
-            invoked.as_ref().map(|(_, invoked)| &invoked.invocation),
+            received.message.integration_prompt.as_ref(),
         );
         // A person's message admits a new allocation, for the intent its
         // request declared.
-        self.run_root_turn(
-            &identity,
-            task,
-            state,
-            &instruction,
-            trigger.id,
-            checkpoint,
-            cancellation,
-            Admission::fresh(intent, self.config.limits_for(intent.intent)),
-        )
-        .await
+        let answered = cancellation.clone();
+        let outcome = self
+            .run_root_turn(
+                &identity,
+                task,
+                state,
+                &instruction,
+                trigger.id,
+                checkpoint,
+                cancellation,
+                Admission::fresh(intent, self.config.limits_for(intent.intent)),
+            )
+            .await?;
+        // What was said to it as it worked and is unanswered is what the next answers.
+        Box::pin(self.answer_what_was_left(session_id, outcome, &answered, Some(intent))).await
+    }
+
+    /// What a person's message is recorded as, everything it carries checked and stored first,
+    /// and the taints a private integration's prompt carries into `task_id`, caused by it.
+    async fn received(
+        &self,
+        identity: &SessionIdentity,
+        task_id: TaskId,
+        words: &str,
+        attachments: Vec<crate::editor::Attachment>,
+        invoked: Option<crate::integration_prompts::PromptRequest>,
+        message_id: oath_core::ids::EventId,
+    ) -> RuntimeResult<Received> {
+        let (attachments, files) = self.attach(identity, task_id, attachments)?;
+        // The MCP prompt the person invoked with it, got and its answer
+        // stored before the message is recorded, so a refused one records
+        // nothing of it.
+        let invoked = match invoked {
+            Some(request) => Some(self.invoke_prompt(identity, task_id, &request).await?),
+            None => None,
+        };
+        // A private integration's prompt taints the task its answer enters,
+        // in the commit of the message that carries it, caused by that message:
+        // no operation stands for an invocation.
+        let taints = match &invoked {
+            Some((_, invoked)) => crate::taint::record(
+                &self.db,
+                task_id,
+                &invoked.taints,
+                self.clock.now(),
+                |builder| {
+                    builder
+                        .principal(identity.principal_id)
+                        .session(identity.session_id)
+                        .task(task_id)
+                        .agent(identity.agent_id)
+                        .caused_by(message_id)
+                },
+            )?,
+            None => Vec::new(),
+        };
+        Ok(Received {
+            message: oath_core::event::UserMessageReceived {
+                files,
+                // The person's invocation, their words, and the server's
+                // answer apart from them.
+                integration_prompt: invoked
+                    .as_ref()
+                    .map(|(_, invoked)| invoked.invocation.clone()),
+                integration_prompt_answer: invoked
+                    .as_ref()
+                    .map(|(_, invoked)| invoked.answer.clone()),
+                content: crate::turn::externalize(
+                    &self.artifacts,
+                    words,
+                    oath_core::artifact::ArtifactKind::Blob,
+                )?,
+                attachments,
+            },
+            taints,
+            invoked,
+        })
+    }
+
+    /// What follows once a person's message, the event `message_id`, is recorded: its files are
+    /// taken, the links its prompt's answer gave reach the task from its server, and what it
+    /// asks to have remembered is proposed, cited to it.
+    fn taken(
+        &self,
+        identity: &SessionIdentity,
+        task_id: TaskId,
+        message_id: oath_core::ids::EventId,
+        words: &str,
+        received: &Received,
+    ) -> RuntimeResult<()> {
+        self.given
+            .taken(identity.session_id, &received.message.files);
+        if let Some((host, invoked)) = &received.invoked {
+            host.reached(task_id, invoked.invocation.integration_id, &invoked.links);
+        }
+        if self.memory_in_effect().is_some() {
+            self.memory.remember_in_message(
+                &crate::memory::Origin {
+                    principal_id: identity.principal_id,
+                    project: Some(identity.workspace_id),
+                    session_id: Some(identity.session_id),
+                    task_id: Some(task_id),
+                    agent_id: Some(identity.agent_id),
+                },
+                words,
+                message_id,
+            )?;
+        }
+        Ok(())
     }
 
     /// Run the root's turn of `identity`'s session over `task`, triggered by
@@ -1527,6 +1615,7 @@ impl InProcessSessionRuntime {
             instruction_names: &self.config.instruction_names,
             disk_floor: &self.config.disk_floor,
             restore: self.turn_points(checkpoint),
+            commands: crate::let_go::Commands::default(),
         };
         let outcome = runner
             .run(&handle, task, state, instruction, trigger)
@@ -1546,6 +1635,8 @@ impl InProcessSessionRuntime {
             && outcome.waiting_on_programs.is_empty()
             && !self.process_wait_is_over(&outcome)?
             && !self.sign_in_wait_is_over(&outcome)?
+            && !self.question_is_answered(&outcome)?
+            && !self.was_spoken_to(&outcome)?
         {
             outcome
         } else {
@@ -1615,6 +1706,29 @@ impl InProcessSessionRuntime {
             }
         }
         Ok(false)
+    }
+
+    /// Whether `outcome` waits for an answer its person gave before the wait was written.
+    fn question_is_answered(&self, outcome: &TurnOutcome) -> RuntimeResult<bool> {
+        let Some(question) = outcome.waiting_on_question.filter(|_| !outcome.paused) else {
+            return Ok(false);
+        };
+        Ok(
+            oath_store::repository::person_question::get(&self.db.reader()?, question)?
+                .is_some_and(|question| {
+                    question.status != oath_core::session::PersonQuestionStatus::Pending
+                }),
+        )
+    }
+
+    /// Whether `outcome` waits on what its person's words end the wait for, and they said some
+    /// before the wait was written.
+    fn was_spoken_to(&self, outcome: &TurnOutcome) -> RuntimeResult<bool> {
+        Ok(outcome.status == TurnStatus::Waiting
+            && !outcome.paused
+            && outcome.waiting_on_question.is_none()
+            && !self.waits_on_a_pending_approval(outcome)?
+            && session_repo::unheard(&self.db.reader()?, outcome.turn_id)? > 0)
     }
 
     /// Whether `outcome` waits on an approval still unanswered: a wait names
@@ -1701,11 +1815,8 @@ impl InProcessSessionRuntime {
         };
         // What the interrupted turns were answering: the person's latest
         // message, or the task's objective if none was ever sent.
-        let instruction = match events.iter().rev().find_map(|event| match &event.payload {
-            DomainEvent::UserMessageReceived(message) => Some(&message.content),
-            _ => None,
-        }) {
-            Some(content) => self.content_text(content)?,
+        let instruction = match self.asked_of(&events, &run)? {
+            Some(asked) => asked,
             None => {
                 task_repo::get(&self.db.reader()?, task_id)?
                     .ok_or(RuntimeError::TaskNotFound(task_id))?
@@ -1932,12 +2043,16 @@ impl InProcessSessionRuntime {
         if unpaused {
             Box::pin(self.resume_programs(session_id)).await?;
         }
+        let answering = cancellation.clone();
         match self
             .resume_with(session_id, cancellation, Some(intent))
             .await
         {
             // Resumed with nothing waiting: the resume was the whole act.
-            Err(RuntimeError::Refused(_)) if unpaused => Ok(None),
+            // What was said to a turn that ended meanwhile is answered now.
+            Err(RuntimeError::Refused(_)) if unpaused => {
+                Box::pin(self.answer_left(session_id, &answering, Some(intent))).await
+            }
             resumed => resumed.map(Some),
         }
     }
@@ -1984,7 +2099,7 @@ impl InProcessSessionRuntime {
                 // The root's turn moved and stopped again: a quiescent point
                 // once nothing of the session runs.
                 self.checkpoint_quiescent(session_id);
-                Ok(outcome)
+                Box::pin(self.answer_what_was_left(session_id, outcome, &after, by_person)).await
             }
             None => {
                 Err(RuntimeError::Refused(refusal.unwrap_or_else(|| {
@@ -2545,6 +2660,9 @@ impl InProcessSessionRuntime {
                 Some(()) = stop_changed(&mut stop) => {}
                 // A lent child ended or parked.
                 Some(()) = lent_moved(&mut lent_moves) => {}
+                // Its person spoke to the turn that waits for these, from
+                // another process.
+                () = self.a_waiting_turn_is_spoken_to(identity), if done.is_none() => {}
                 Some(done) = running.next(), if !running.is_empty() => {
                     finished(done, &mut active, &mut gave_up, &mut first_failure);
                 }
@@ -2564,14 +2682,17 @@ impl InProcessSessionRuntime {
                 continue;
             }
             // A child's question or block wakes its parent's join: the children
-            // pause, each once its step is done, and the parent works.
-            let Some((parent, wake)) = self.woken_parent(identity, &woke_for)? else {
+            // pause, each once its step is done, and the parent works. Its
+            // person's words wake it too, and they are not kept waiting for a
+            // step to be done: each child finishes the one it is in beside
+            // the parent, and pauses then.
+            let Some((parent, wake, spoken)) = self.woken_parent(identity, &woke_for)? else {
                 continue;
             };
             woke_for.extend(wake);
             gate.pause();
             let mut parked = gate.watch();
-            while gate.parked() < running.len() {
+            while !spoken && gate.parked() < running.len() {
                 tokio::select! {
                     Some(done) = running.next() => finished(done, &mut active, &mut gave_up, &mut first_failure),
                     _ = parked.changed() => {}
@@ -2684,7 +2805,8 @@ impl InProcessSessionRuntime {
     }
 
     /// The root's turn, when a child's unread `QUESTION` or `BLOCKED` ends
-    /// the model's join it waits on, with the messages that woke it: only when
+    /// the model's join it waits on, or its person's words end any, with the
+    /// messages that woke it and whether its person spoke: only when
     /// the turn could then resume, which the host's own join at a turn's end
     /// cannot while its children run, and only for a message that has not woken
     /// it before.
@@ -2696,6 +2818,7 @@ impl InProcessSessionRuntime {
         Option<(
             oath_core::session::Turn,
             Vec<oath_core::ids::AgentMessageId>,
+            bool,
         )>,
     > {
         use oath_store::EventStore as _;
@@ -2715,7 +2838,8 @@ impl InProcessSessionRuntime {
                 .into_iter()
                 .map(|message| message.id)
                 .collect();
-        if wake.iter().all(|id| woke_for.contains(id)) {
+        let spoken = session_repo::unheard(&self.db.reader()?, turn.id)? > 0;
+        if !spoken && wake.iter().all(|id| woke_for.contains(id)) {
             return Ok(None);
         }
         // A turn waiting in the host's own join, at its end, could not
@@ -2723,7 +2847,7 @@ impl InProcessSessionRuntime {
         if !self.wait_over(identity, &turn)? {
             return Ok(None);
         }
-        Ok(Some((turn, wake)))
+        Ok(Some((turn, wake, spoken)))
     }
 
     /// Stop `running` children, which their parent's turn ended without
@@ -2903,6 +3027,7 @@ impl InProcessSessionRuntime {
             // A child works in its view and takes no restore point: its
             // runner's spans pass it by (`TurnRunner::open_span`).
             restore: self.turn_points(None),
+            commands: crate::let_go::Commands::default(),
         };
         let outcome = within_grace(
             Box::pin(runner.run(
@@ -3312,6 +3437,7 @@ impl InProcessSessionRuntime {
                 instruction_names: &self.config.instruction_names,
                 disk_floor: &self.config.disk_floor,
                 restore: self.turn_points(None),
+                commands: crate::let_go::Commands::default(),
             };
             return runner.resume(&handle, resumption).await;
         }
@@ -3368,6 +3494,7 @@ impl InProcessSessionRuntime {
             // A child works in its view and takes no restore point: its
             // runner's spans pass it by (`TurnRunner::open_span`).
             restore: self.turn_points(None),
+            commands: crate::let_go::Commands::default(),
         };
         let outcome = within_grace(
             Box::pin(runner.resume(&scope.handle, resumption)),
@@ -5380,6 +5507,19 @@ impl InProcessSessionRuntime {
 
 #[async_trait::async_trait]
 impl SessionRuntime for InProcessSessionRuntime {
+    async fn say(
+        &self,
+        by: PrincipalId,
+        session_id: SessionId,
+        words: &str,
+        attachments: Vec<crate::editor::Attachment>,
+        invoked: Option<crate::integration_prompts::PromptRequest>,
+        now: bool,
+    ) -> RuntimeResult<Said> {
+        self.said(by, session_id, words, attachments, invoked, now)
+            .await
+    }
+
     async fn give_file(
         &self,
         by: PrincipalId,
@@ -6639,9 +6779,11 @@ impl InProcessSessionRuntime {
         // blocks, and what ends the host's own.
         let wake = crate::messages::waking(&self.db, agent, &waited_for, false)?;
         let wakes_hosts = !crate::messages::waking(&self.db, agent, &waited_for, true)?.is_empty();
+        // Its person's words end every wait on children or processes.
+        let spoken = session_repo::unheard(&reader, turn.id)? > 0;
 
         let mut history = crate::turn::TurnHistory::default();
-        let mut names = std::collections::HashMap::new();
+        let mut names = std::collections::HashMap::<_, String>::new();
         // Each call as the model made it, and which of the turn's model
         // calls asked for it, counted as the live turn counts them: its
         // result is sent with it as their provider's own pair. A call whose
@@ -6653,10 +6795,11 @@ impl InProcessSessionRuntime {
         let mut question_asked_by = std::collections::HashMap::new();
         // What each of the turn's calls was admitted, by its start.
         let mut admitted = std::collections::HashMap::new();
-        // The turn's operations running as each call is requested: a call
-        // requested while one runs is its code's, an execution's or a skill
-        // runner's, never the model's, whose calls run one at a time, and
-        // the live turn never shows it as the model's.
+        // The turn's executions and skills running as each call is requested: a
+        // call requested while one runs is its code's, never the model's, whose
+        // calls beside it wait for it, and the live turn never shows it as the
+        // model's. Another operation running makes no calls: the model's own
+        // may run beside it.
         let mut running = std::collections::HashSet::new();
         // The artifact each `artifact.view` named.
         let mut viewing = std::collections::HashMap::new();
@@ -6702,7 +6845,12 @@ impl InProcessSessionRuntime {
         for event in &events {
             match &event.payload {
                 E::OperationStarted(started) => {
-                    running.insert(started.operation_id);
+                    if names
+                        .get(&started.operation_id)
+                        .is_some_and(|tool| makes_calls(tool))
+                    {
+                        running.insert(started.operation_id);
+                    }
                 }
                 E::OperationCompleted(completed) => {
                     running.remove(&completed.operation_id);
@@ -6749,9 +6897,13 @@ impl InProcessSessionRuntime {
                                     history.spend.model_calls.saturating_sub(1),
                                 )
                                 .unwrap_or(u32::MAX),
+                                place: requested.place,
                             },
                         );
                     }
+                    history
+                        .placed
+                        .extend(requested.place.map(|place| (requested.operation_id, place)));
                     history.spend.tool_calls += u64::from(!hosts_look);
                     if requested.tool_name == "artifact.view"
                         && let Ok(asked) = serde_json::from_str::<crate::files::ViewRequest>(
@@ -6778,7 +6930,7 @@ impl InProcessSessionRuntime {
                     {
                         let arguments = self.content_text(&requested.arguments)?;
                         let process_ids = waited_processes(&arguments);
-                        let mut ended = process_ids.is_empty();
+                        let mut ended = spoken || process_ids.is_empty();
                         for process_id in &process_ids {
                             ended |= oath_store::repository::process::get(&reader, *process_id)?
                                 .is_none_or(|process| process.status.is_terminal());
@@ -6807,11 +6959,12 @@ impl InProcessSessionRuntime {
                         // The host's own join, at a turn's end, returns early
                         // for an agent program's question alone.
                         let (_, at_turn_end) = crate::messages::join_of(&requested.arguments);
-                        let woken = if at_turn_end {
-                            wakes_hosts
-                        } else {
-                            !wake.is_empty()
-                        };
+                        let woken = spoken
+                            || if at_turn_end {
+                                wakes_hosts
+                            } else {
+                                !wake.is_empty()
+                            };
                         if !woken {
                             for agent in &waited_for.agents {
                                 if agent_repo::result_for_agent(&reader, *agent)?.is_none() {
@@ -6924,6 +7077,7 @@ impl InProcessSessionRuntime {
                         carried: false,
                         notes: Vec::new(),
                         asked: asked_by.get(&completed.operation_id).cloned(),
+                        after: None,
                     });
                 }
                 E::OperationFailed(_) | E::OperationCancelled(_) | E::OperationUnknown(_) => {
@@ -6945,6 +7099,7 @@ impl InProcessSessionRuntime {
                         carried: false,
                         notes: Vec::new(),
                         asked: asked_by.get(&operation_id).cloned(),
+                        after: None,
                     });
                 }
                 // A send to a remote agent this turn already made, before it
@@ -6958,8 +7113,11 @@ impl InProcessSessionRuntime {
                     history.spend.tool_calls += 1;
                     question_asked_by.insert(
                         asked.question_id,
-                        u32::try_from(history.spend.model_calls.saturating_sub(1))
-                            .unwrap_or(u32::MAX),
+                        (
+                            u32::try_from(history.spend.model_calls.saturating_sub(1))
+                                .unwrap_or(u32::MAX),
+                            asked.place,
+                        ),
                     );
                 }
                 E::InferenceInvocationStarted(started) => {
@@ -7082,6 +7240,13 @@ impl InProcessSessionRuntime {
         // resumed turn is told each as the result of the call that asked it,
         // since none is an operation whose result the turn's history holds.
         let mut person_answers = Vec::new();
+        // And the files its person gave with what they said to it.
+        let given_since: std::collections::HashSet<_> = said::heard_in(&events);
+        for (id, message) in said::said_to(&all, turn.id) {
+            if given_since.contains(&id) {
+                history.answered_files.extend_from_slice(&message.files);
+            }
+        }
         for event in &events {
             if let E::PersonQuestionAsked(question) = &event.payload
                 && let Some(question) =
@@ -7106,15 +7271,18 @@ impl InProcessSessionRuntime {
                             String::from_utf8(self.artifacts.get(artifact).ok()?).ok()
                         })
                     ),
-                    call: question_asked_by.get(&question.id).map(|response| {
-                        crate::observation::loop_call(
-                            crate::observation::question_call_id(question.id),
-                            crate::questions::TOOL,
-                            &crate::questions::asked_arguments(&question),
-                            *response,
-                            false,
-                        )
-                    }),
+                    call: question_asked_by
+                        .get(&question.id)
+                        .map(|(response, place)| {
+                            crate::observation::loop_call(
+                                crate::observation::question_call_id(question.id),
+                                crate::questions::TOOL,
+                                &crate::questions::asked_arguments(&question),
+                                *response,
+                                *place,
+                                false,
+                            )
+                        }),
                 });
             }
         }
@@ -7215,7 +7383,10 @@ impl InProcessSessionRuntime {
 
         let trigger = self.events.read_one(turn.trigger_event_id)?;
         let instruction = match trigger.map(|event| event.payload) {
-            Some(E::UserMessageReceived(message)) => crate::integration_prompts::instruction(
+            Some(
+                E::UserMessageReceived(message)
+                | E::TurnMessageReceived(oath_core::event::TurnMessageReceived { message, .. }),
+            ) => crate::integration_prompts::instruction(
                 &self.content_text(&message.content)?,
                 message.integration_prompt.as_ref(),
             ),
@@ -7643,6 +7814,11 @@ fn waited_processes(arguments: &str) -> Vec<oath_core::ids::ProcessId> {
         .ok()
         .and_then(|value| serde_json::from_value(value["process_ids"].clone()).ok())
         .unwrap_or_default()
+}
+
+/// Whether `tool` runs code that calls the host's tools itself.
+fn makes_calls(tool: &str) -> bool {
+    tool == "python.execute" || tool.starts_with("skill.")
 }
 
 #[cfg(test)]

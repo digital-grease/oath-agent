@@ -144,9 +144,11 @@ impl ModelCurator {
     pub(crate) fn describe(&self, event: EventId) -> Option<(String, String)> {
         let envelope = self.events.read_one(event).ok().flatten()?;
         let (kind, text) = match &envelope.payload {
-            DomainEvent::UserMessageReceived(message) => {
-                ("the person's message", content(&message.content))
-            }
+            DomainEvent::UserMessageReceived(message)
+            | DomainEvent::TurnMessageReceived(oath_core::event::TurnMessageReceived {
+                message,
+                ..
+            }) => ("the person's message", content(&message.content)),
             DomainEvent::AssistantMessageCompleted(message) => {
                 ("the agent's message", content(&message.content))
             }

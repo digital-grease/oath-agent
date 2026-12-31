@@ -318,6 +318,9 @@ impl Opening {
             from_start,
             kept,
         } = self;
+        // Lines nobody types at a terminal are prompts, each once the turn
+        // before it ended.
+        let typed = std::io::stdin().is_terminal();
         // Until the person leaves, or leaves a session for a new one in the
         // folder by `:new`, which their next prompt starts.
         loop {
@@ -342,7 +345,8 @@ impl Opening {
                             .map_or_else(|| "no folder of this host".to_owned(), shown_folder),
                         if in_here.is_some() { more.as_str() } else { "" }
                     ));
-                    let shell = oath_tui::Shell::new(Arc::clone(&client), session);
+                    let shell = oath_tui::Shell::new(Arc::clone(&client), session)
+                        .taking_lines_one_by_one(!typed);
                     if from_start {
                         (shell, EventCursor::BEGINNING)
                     } else {
@@ -385,6 +389,7 @@ impl Opening {
                     ));
                     (
                         oath_tui::Shell::new(Arc::clone(&client), session)
+                            .taking_lines_one_by_one(!typed)
                             .with_first_prompt(prompt),
                         // A new session: nothing before it to replay.
                         EventCursor::BEGINNING,

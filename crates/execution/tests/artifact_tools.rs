@@ -197,6 +197,7 @@ fn a_working_memory_notes_words_are_not_readable_as_an_artifact() {
                     tool_name: "memory.note".into(),
                     arguments: oath_core::event::ContentRef::artifact(words, "a note's arguments")
                         .unwrap(),
+                    place: None,
                 }),
             )
             .session(lab.world.session_id)

@@ -90,7 +90,8 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::access::{Access, Call, KeyIn};
-use crate::configuration::{PromptCache, ThinkingShown};
+use crate::configuration::{Connection, PromptCache, ThinkingShown};
+use crate::connection::OverConnection;
 use crate::contract::{
     Arrived, InferenceOutputItem, InferenceRequest, InferenceResult, InferenceStream,
     ProviderAdapter, ReasoningCarried, ReasoningState, ReasoningUnkept, StreamEvent, ToolCall,
@@ -100,8 +101,8 @@ use crate::error::{ErrorClass, ProviderError};
 use crate::fitting;
 use crate::http::{HttpResponse, HttpTransport, Reach};
 use crate::wire::{
-    Answered, Images, Pairing, Part, Rendered, answers, bounded, measured, reach, reached_through,
-    refused_as_asked, split, tool_names, transport_error,
+    Answered, Images, Pairing, Part, Rendered, bounded, exchanges, measured, reach,
+    reached_through, refused_as_asked, split, tool_names, transport_error,
 };
 
 /// A part of a user message as the Responses API takes it: an image as a
@@ -139,6 +140,19 @@ fn input_part_ref(part: &Part) -> Value {
             "file_data": format!("data:{};base64,{data}", whole.essence),
             "detail": if *closely { "high" } else { "auto" },
         }),
+    }
+}
+
+/// An item of what an answer left, as it is sent back or, to be measured, without its sealed text,
+/// which is counted apart.
+fn as_carried(item: &Value, images: Images<'_>) -> Value {
+    match images {
+        Images::Measured if item["type"] == "reasoning" => json!({
+            "type": "reasoning",
+            "id": item["id"],
+            "summary": [],
+        }),
+        Images::Measured | Images::Sent(_) => item.clone(),
     }
 }
 
@@ -538,6 +552,9 @@ pub struct OpenaiAdapter {
     asks: crate::serving::Asks,
     /// Whether its server counts a prompt it is asked to.
     counts: AtomicBool,
+    /// How a turn's calls are made, and whether they go as requests for now.
+    connection: Connection,
+    rests: crate::connection::Rests,
     /// What is a compatible server's own, where it is one's.
     server: Option<Server>,
     /// Whether it is paid for by a person's plan.
@@ -593,6 +610,8 @@ impl OpenaiAdapter {
             files: crate::files::Refusals::default(),
             asks: crate::serving::Asks::default(),
             counts: AtomicBool::new(true),
+            connection: Connection::Auto,
+            rests: crate::connection::Rests::default(),
             server: None,
             plan: false,
         }
@@ -705,6 +724,32 @@ impl OpenaiAdapter {
     pub const fn with_prompt_cache(mut self, cache: PromptCache) -> Self {
         self.cache = cache;
         self
+    }
+
+    /// The same adapter, a turn's calls made as `connection` says: a
+    /// deployment's `connection`.
+    #[must_use]
+    pub const fn connecting(mut self, connection: Connection) -> Self {
+        self.connection = connection;
+        self
+    }
+
+    /// Whether a turn's calls are made over one connection: at OpenAI's own
+    /// addresses, or where its person says so.
+    fn keeps_a_connection(&self) -> bool {
+        match self.connection {
+            Connection::Http => false,
+            Connection::Websocket => true,
+            Connection::Auto => {
+                let host = self.deployment.endpoint.strip_prefix("https://");
+                host.and_then(|rest| rest.split(['/', ':']).next())
+                    .is_some_and(|host| {
+                        host == "api.openai.com"
+                            || host.ends_with(".api.openai.com")
+                            || host == "chatgpt.com"
+                    })
+            }
+        }
     }
 
     /// The same adapter, asking its provider for a summary of its model's
@@ -820,6 +865,7 @@ impl OpenaiAdapter {
             stable_end,
             pairs,
             words,
+            mut after,
         } = rendered;
         let (tools, names) = tool_names(request)?;
         let constraints = &self.deployment.constraints;
@@ -898,14 +944,14 @@ impl OpenaiAdapter {
         let (mut carried, mut carried_tokens) = (0, 0);
         let (mut carried_ids, mut placed) = (Vec::new(), Vec::new());
         let mut showed = false;
-        for answer in answers(&pairs) {
+        for made in exchanges(&pairs, &after) {
+            let answer = made.pairs;
             let names: Vec<&str> = answer.iter().map(|pair| pair.name.as_str()).collect();
             // The answer's calls in the order the model made them, where its
             // reasoning is carried; otherwise as compiled.
-            let ordered = answer
-                .first()
-                .filter(|_| carry)
-                .and_then(|first| request.carried_for(first.response))
+            let ordered = carry
+                .then_some(made.response)
+                .and_then(|response| request.carried_for(response))
                 .and_then(|kept| kept.state.order(&names).map(|order| (kept, order)));
             let order: Vec<usize> = ordered
                 .as_ref()
@@ -922,9 +968,8 @@ impl OpenaiAdapter {
                 });
             // What the model wrote beside its calls, where what is carried does
             // not hold it in its place.
-            let mut said = answer
-                .first()
-                .and_then(|pair| words.get(&pair.response))
+            let mut said = words
+                .get(&made.response)
                 .filter(|_| {
                     carrying
                         .as_ref()
@@ -938,14 +983,7 @@ impl OpenaiAdapter {
                     .flat_map(|(kept, _)| kept.state.before(position).map(|i| (i, kept.response)))
                 {
                     placed.push((input.len(), response));
-                    input.push(match images {
-                        Images::Measured if item["type"] == "reasoning" => json!({
-                            "type": "reasoning",
-                            "id": item["id"],
-                            "summary": [],
-                        }),
-                        Images::Measured | Images::Sent(_) => item.clone(),
-                    });
+                    input.push(as_carried(item, images));
                 }
                 input.extend(said.take());
                 let mut call = json!({
@@ -958,6 +996,17 @@ impl OpenaiAdapter {
                     call["namespace"] = Value::String(PLAN_NAMESPACE.to_owned());
                 }
                 input.push(call);
+            }
+            // One that made no call: its reasoning, and then its words.
+            if order.is_empty() {
+                for (item, response) in carrying
+                    .iter()
+                    .flat_map(|(kept, _)| kept.state.items().map(|i| (i, kept.response)))
+                {
+                    placed.push((input.len(), response));
+                    input.push(as_carried(item, images));
+                }
+                input.extend(said.take());
             }
             let mut shown: Vec<Value> = Vec::new();
             for pair in order.iter().map(|&at| &answer[at]) {
@@ -991,6 +1040,14 @@ impl OpenaiAdapter {
                 }
                 shown.extend(pair.images.iter().map(input_part_ref));
             }
+            // What came since, in the same message where there is one.
+            shown.extend(
+                after
+                    .remove(&made.response)
+                    .into_iter()
+                    .flatten()
+                    .map(input_part),
+            );
             if !shown.is_empty() {
                 input.push(json!({ "type": "message", "role": "user", "content": shown }));
             }
@@ -1662,6 +1719,10 @@ fn normalize_answer(
         }
     }
 
+    // One that makes no call may still be gone on from, by what its person says next.
+    if calls.is_empty() {
+        reasoning.extend(pending.drain(..).map(|item| (0, item)));
+    }
     // Words with no reasoning or commentary among them are the host's to send.
     if !reasoning
         .iter()
@@ -2355,7 +2416,22 @@ impl OpenaiAdapter {
         } = rendering;
         body["stream"] = Value::Bool(true);
         let call = self.call(&self.deployment.endpoint, &body, &request)?;
-        let mut response = self.access.stream(self.transport.as_ref(), call).await?;
+        let mut response = match request.conversation.as_ref() {
+            Some(conversation) if self.keeps_a_connection() => {
+                let kept = OverConnection {
+                    inner: self.transport.as_ref(),
+                    conversation,
+                    name: format!(
+                        "{} {} {}",
+                        self.deployment.endpoint, self.deployment.model, self.deployment.binding.id
+                    ),
+                    rests: &self.rests,
+                    first_event: self.bounds.silent_at(request.reasoning).first_event,
+                };
+                self.access.stream(&kept, call).await?
+            }
+            _ => self.access.stream(self.transport.as_ref(), call).await?,
+        };
         let reached = response.peer.map(|peer| crate::http::place_of(peer.ip()));
         let request_id = response.header("x-request-id").map(str::to_owned);
         if response.status != 200 {

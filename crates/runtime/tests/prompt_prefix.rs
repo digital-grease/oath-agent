@@ -38,16 +38,16 @@ impl CredentialResolver for Key {
 
 /// The three live wire formats, each with what its stub answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Wire {
+pub(crate) enum Wire {
     Messages,
     Responses,
     ChatCompletions,
 }
 
 impl Wire {
-    const ALL: [Self; 3] = [Self::Messages, Self::Responses, Self::ChatCompletions];
+    pub(crate) const ALL: [Self; 3] = [Self::Messages, Self::Responses, Self::ChatCompletions];
 
-    fn path(self) -> &'static str {
+    pub(crate) fn path(self) -> &'static str {
         match self {
             Self::Messages => "/v1/messages",
             Self::Responses => "/v1/responses",
@@ -56,7 +56,7 @@ impl Wire {
     }
 
     /// The deployment's lines of `models.toml` at `endpoint`.
-    fn deployment(self, endpoint: &str) -> String {
+    pub(crate) fn deployment(self, endpoint: &str) -> String {
         let (provider, extra) = match self {
             Self::Messages => ("anthropic", "credential = \"key\"\n"),
             Self::Responses => ("openai", "credential = \"key\"\n"),
@@ -69,12 +69,12 @@ impl Wire {
     }
 
     /// An answer calling `inspect.file` on `notes.txt`.
-    fn tool_call(self) -> Value {
+    pub(crate) fn tool_call(self) -> Value {
         self.calling("inspect_file", &json!({ "path": "notes.txt" }))
     }
 
     /// An answer calling the tool its wire names `name` with `arguments`.
-    fn calling(self, name: &str, arguments: &Value) -> Value {
+    pub(crate) fn calling(self, name: &str, arguments: &Value) -> Value {
         match self {
             Self::Messages => json!({
                 "id": "msg_1", "type": "message", "role": "assistant",
@@ -116,7 +116,7 @@ impl Wire {
     }
 
     /// An answer of `text`.
-    fn text(self, text: &str) -> Value {
+    pub(crate) fn text(self, text: &str) -> Value {
         match self {
             Self::Messages => json!({
                 "id": "msg_2", "type": "message", "role": "assistant",
@@ -152,7 +152,7 @@ impl Wire {
     /// What, of a body, is the prefix a provider's cache keeps: the system
     /// content and the tools whole, and the user input through the end of
     /// its last stable fragment.
-    fn prefix(self, body: &Value) -> (Value, Value, String) {
+    pub(crate) fn prefix(self, body: &Value) -> (Value, Value, String) {
         let through = |text: &str| {
             let at = text
                 .rfind(STABLE_END)
@@ -180,7 +180,7 @@ impl Wire {
     }
 
     /// The user input whole, as its text.
-    fn user_input(self, body: &Value) -> String {
+    pub(crate) fn user_input(self, body: &Value) -> String {
         match self {
             Self::Messages => body["messages"][0]["content"].to_string(),
             Self::Responses => body["input"][1]["content"].to_string(),
@@ -191,6 +191,18 @@ impl Wire {
 
 /// How the instruction file's fragment ends, as every renderer wraps it.
 const STABLE_END: &str = "</project_instruction";
+
+/// What a reply names the command that still runs by, before it is known.
+pub(crate) const RUNNING: &str = "the command that still runs";
+
+/// What a reply names the process its turn started by, before it is known.
+pub(crate) const STARTED: &str = "the process it started";
+
+/// A field that holds the events a reply streams before it says nothing more.
+pub(crate) const STALLS: &str = "a reply that never ends";
+
+/// A field that has a reply take its time.
+pub(crate) const LATE: &str = "a reply that takes its time";
 
 /// A loopback server answering each request with the next of `replies`,
 /// keeping each body it was sent.
@@ -232,7 +244,38 @@ async fn stub(path: &str, replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>
                 log.lock()
                     .unwrap()
                     .push(serde_json::from_slice(&raw[start..]).unwrap_or(Value::Null));
-                let body = reply.to_string();
+                // A reply may name a command by what its request says it runs as.
+                let asked = String::from_utf8_lossy(&raw[start..]);
+                let running = asked
+                    .split("still running after ")
+                    .nth(1)
+                    .and_then(|said| said.split(" as ").nth(1))
+                    .map_or("", |said| &said[..37]);
+                let started = asked
+                    .split("process_")
+                    .map(|after| after.chars().take(36).collect::<String>())
+                    .find(|id| {
+                        id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+                    })
+                    .map_or(String::new(), |id| format!("process_{id}"));
+                let body = reply
+                    .to_string()
+                    .replace(RUNNING, running)
+                    .replace(STARTED, &started);
+                if let Some(events) = reply.get(STALLS).and_then(Value::as_array) {
+                    let mut out = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                                   connection: close\r\n\r\n"
+                        .to_owned();
+                    for event in events {
+                        out.push_str(&format!("data: {event}\n\n"));
+                    }
+                    let _ = socket.write_all(out.as_bytes()).await;
+                    while socket.read(&mut chunk).await.is_ok_and(|n| n > 0) {}
+                    return;
+                }
+                if reply.get(LATE).is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                }
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -285,20 +328,30 @@ async fn session(wire: Wire, replies: Vec<Value>, prompts: &[&str]) -> Vec<Value
 }
 
 /// A runtime in a trusted folder against a stub of a live wire format.
-struct Live {
-    rt: InProcessSessionRuntime,
-    seen: Arc<Mutex<Vec<Value>>>,
-    db: Arc<Database>,
-    writer: Arc<EventWriter>,
-    clock: Arc<FixedClock>,
-    _dir: crate::scratch::Scratch,
+pub(crate) struct Live {
+    pub(crate) rt: InProcessSessionRuntime,
+    pub(crate) seen: Arc<Mutex<Vec<Value>>>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) writer: Arc<EventWriter>,
+    pub(crate) clock: Arc<FixedClock>,
+    pub(crate) _dir: crate::scratch::Scratch,
 }
 
 impl Live {
     /// A runtime against `wire`'s stub answering with `replies` in turn;
     /// with `approve_reads`, a person's rule that every read waits for
     /// their answer.
-    async fn start(wire: Wire, replies: Vec<Value>, approve_reads: bool) -> Self {
+    pub(crate) async fn start(wire: Wire, replies: Vec<Value>, approve_reads: bool) -> Self {
+        let (url, seen) = stub(wire.path(), replies).await;
+        Self::against(&wire.deployment(&url), seen, approve_reads)
+    }
+
+    /// A runtime whose one deployment is `deployment`, as `models.toml` declares it.
+    pub(crate) fn against(
+        deployment: &str,
+        seen: Arc<Mutex<Vec<Value>>>,
+        approve_reads: bool,
+    ) -> Self {
         let dir = crate::scratch::tempdir().unwrap();
         let folder = dir.path().join("work");
         let config = dir.path().join("config");
@@ -306,13 +359,12 @@ impl Live {
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(folder.join("AGENTS.md"), "Answer in one line.\n").unwrap();
         std::fs::write(folder.join("notes.txt"), "the build uses make\n").unwrap();
-        let (url, seen) = stub(wire.path(), replies).await;
         std::fs::write(
             config.join("models.toml"),
             format!(
                 "schema_version = 1\n[models.live]\nfamily = \"live\"\nversion = \"1\"\n\
                  context_limit = 200000\noutput_limit = 4096\ntools = true\n{}",
-                wire.deployment(&url)
+                deployment
             ),
         )
         .unwrap();
@@ -369,13 +421,18 @@ impl Live {
         }
     }
 
+    /// The folder its sessions work in.
+    pub(crate) fn folder(&self) -> std::path::PathBuf {
+        self._dir.path().join("work")
+    }
+
     /// Every body sent, in order.
-    fn bodies(&self) -> Vec<Value> {
+    pub(crate) fn bodies(&self) -> Vec<Value> {
         self.seen.lock().unwrap().clone()
     }
 
     /// Answer each question the session's task holds open with `allowed once`.
-    fn allow_every_question(&self, session_id: oath_core::ids::SessionId) {
+    pub(crate) fn allow_every_question(&self, session_id: oath_core::ids::SessionId) {
         use oath_core::capability::{ApprovalResolution, ApprovalStatus};
         let reader = self.db.reader().unwrap();
         let task = oath_store::repository::session::get(&reader, session_id)
@@ -500,7 +557,7 @@ async fn the_rendered_prefix_is_stable_through_the_last_stable_fragment() {
 
 /// Each call a body sends as its wire's own pair with what it returned, in
 /// order: its identity, its tool's name, its arguments and its result.
-fn pairs(wire: Wire, body: &Value) -> Vec<(String, String, Value, String)> {
+pub(crate) fn pairs(wire: Wire, body: &Value) -> Vec<(String, String, Value, String)> {
     fn answer(pairs: &mut [(String, String, Value, String)], id: &str, output: &str) {
         if let Some(pair) = pairs.iter_mut().find(|pair| pair.0 == id) {
             output.clone_into(&mut pair.3);
@@ -690,11 +747,69 @@ async fn a_resumed_turn_sends_the_calls_it_made_before_its_wait_as_their_pairs()
     );
 }
 
+// Reads that ran beside each other before a wait are the model's calls after it as before: each
+// of them goes back as its pair, in the order the model made them, one the loop answers itself
+// and one that waited for its person among them.
+#[tokio::test]
+async fn reads_that_ran_together_before_a_wait_are_still_the_models_after_it() {
+    let wire = Wire::Responses;
+    let call = |id: &str, name: &str, arguments: Value| {
+        json!({ "type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name,
+                "arguments": arguments.to_string(), "status": "completed" })
+    };
+    let search = |query: &str| json!({ "query": query });
+    let asks = json!({
+        "id": "resp_1", "object": "response", "status": "completed",
+        "output": [
+            call("call_1", "inspect_file", json!({ "path": "notes.txt" })),
+            call("call_2", "person_ask", json!({ "question": "Which target?" })),
+            call("call_3", "inspect_search", search("make")),
+            call("call_4", "inspect_search", search("no such words")),
+        ],
+        "usage": { "input_tokens": 10, "input_tokens_details": { "cached_tokens": 0 },
+                   "output_tokens": 1 }
+    });
+    let live = Live::start(wire, vec![asks, wire.text("done")], false).await;
+    let session = live.rt.create_session("read the notes").await.unwrap();
+    let ask = async |words: &str| {
+        live.rt
+            .prompt(session, words, Cancellation::new())
+            .await
+            .unwrap()
+            .outcome
+    };
+    assert_eq!(ask("read the notes").await, LoopOutcome::Waiting);
+    assert_eq!(ask("all of them").await, LoopOutcome::TurnComplete);
+    let bodies = live.bodies();
+    let sent = pairs(wire, &bodies[1]);
+    let what = |name: &str| -> Vec<&str> {
+        sent.iter()
+            .filter(|pair| pair.1 == name)
+            .map(|pair| pair.3.as_str())
+            .collect()
+    };
+    let made: Vec<&str> = sent.iter().map(|pair| pair.1.as_str()).collect();
+    assert_eq!(
+        made,
+        [
+            "inspect_file",
+            "person_ask",
+            "inspect_search",
+            "inspect_search"
+        ],
+        "{}",
+        bodies[1]
+    );
+    assert!(what("inspect_file")[0].contains("the build uses make"));
+    assert_eq!(what("inspect_search").len(), 2);
+    assert!(what("person_ask")[0].contains("all of them"));
+}
+
 // A call the loop carries out itself, a `task.update`, reaches the model as its
 // pair as the broker's do, found when four `task.update` results went back with
 // no call, the last a repeat that changed nothing; and a turn's calls go in the
-// order of the answers that made them, though the loop gathers its own results
-// before the broker's. The proposal names no task the session has, so it is
+// order they were made in, though the loop gathers its own results before the
+// broker's. The proposal names no task the session has, so it is
 // refused, its pair a failure.
 #[tokio::test]
 async fn the_loops_own_calls_reach_the_model_as_pairs_in_the_order_their_answers_made_them() {

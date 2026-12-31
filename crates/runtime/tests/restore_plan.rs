@@ -406,6 +406,7 @@ fn operation_started(
             operation_id,
             tool_name: tool.to_owned(),
             arguments: ContentRef::inline("{}").unwrap(),
+            place: None,
         }),
         DomainEvent::OperationAuthorized(OperationAuthorized {
             operation_id,

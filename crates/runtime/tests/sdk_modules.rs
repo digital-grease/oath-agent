@@ -146,6 +146,16 @@ fn each_methods_parameters_are_its_tools_argument_names() {
                 false,
             ),
             "memory.expire" => (vec!["expire".to_owned()], json!({"note": "expire"}), false),
+            // Code waits for what it runs, or starts it: how long the model
+            // waits before it goes on beside a command is its alone to say.
+            "proc.run" => (
+                properties("exec")
+                    .into_iter()
+                    .filter(|p| p != "wait_seconds")
+                    .collect(),
+                json!({}),
+                false,
+            ),
             "history.read" => (properties("history.read"), json!({"start": "from"}), false),
             "agents.join" => (
                 properties("agents.join"),

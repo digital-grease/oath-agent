@@ -279,6 +279,7 @@ impl Lab {
                         agent_id: question.agent_id,
                         question: question.question.clone(),
                         choices: question.choices.clone(),
+                        place: None,
                     }),
                 )
                 .session(session_id)

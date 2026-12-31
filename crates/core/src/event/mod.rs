@@ -36,10 +36,10 @@ pub use payload::{
     KernelSnapshotCreated, KernelStarted, MAX_INLINE_CONTENT_BYTES, OperationAuthorized,
     OperationCompleted, OperationFailed, OperationStarted, PolicyRuleCreated, PolicyRuleRevoked,
     ProcessEnded, ProcessStarted, RouteSelected, SandboxDenied, SessionCreated, TaskCreated,
-    TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnResumed,
-    TurnStarted, TurnWaiting, UserMessageReceived, WorkingMemoryItemCreated,
-    WorkingMemoryItemExpired, WorkspaceCreated, WorkspaceEnded, WorkspaceTrustGranted,
-    WorkspaceTrustRevoked,
+    TaskDeliverableProduced, TaskStateUpdated, ToolCallRequested, TurnCompleted, TurnMessageHeard,
+    TurnMessageReceived, TurnResumed, TurnStarted, TurnWaiting, UserMessageReceived,
+    WorkingMemoryItemCreated, WorkingMemoryItemExpired, WorkspaceCreated, WorkspaceEnded,
+    WorkspaceTrustGranted, WorkspaceTrustRevoked,
 };
 pub use payload::{ApprovalPresented, EditorAttachment, GivenFile, IntegrationPromptAnswer};
 pub use payload::{ArtifactCollected, IntegrationSignInDeclined, IntegrationSignInRequested};

@@ -13,6 +13,7 @@ mod held_to_schemas;
 mod image_scaling;
 mod openai_adapter;
 mod openai_plan;
+mod said_since;
 mod schema_validation;
 mod scripted_model;
 mod transport_failures;

@@ -1101,6 +1101,7 @@ mod tests {
                 operation_id,
                 tool_name: "inspect.file".into(),
                 arguments: ContentRef::inline("{}").unwrap(),
+                place: None,
             }),
         );
         let failed = envelope(

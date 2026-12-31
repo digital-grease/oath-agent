@@ -1572,7 +1572,7 @@ impl ProcessSupervisor {
     #[allow(clippy::too_many_arguments)]
     async fn supervise(
         &self,
-        launch: Launch<'_>,
+        mut launch: Launch<'_>,
         context: &CapabilityContext,
         (process_id, sandbox_id): (ProcessId, SandboxId),
         began: Instant,
@@ -1603,6 +1603,17 @@ impl ProcessSupervisor {
         let scrubber = launch.elevated.scrubber();
         let out = Captured::shared(MAX_CAPTURED_OUTPUT_BYTES, scrubber.clone());
         let err = Captured::shared(MAX_CAPTURED_OUTPUT_BYTES, scrubber);
+        if let Some(mark) = launch.dispatch.as_mut() {
+            let (out, err) = (Arc::clone(&out), Arc::clone(&err));
+            mark.printing(crate::capability::dispatch::Printing::new(move |bytes| {
+                let (out, err) = (latest(&out, bytes), latest(&err, bytes));
+                match (out.is_empty(), err.is_empty()) {
+                    (false, false) => format!("{out}\n[stderr]\n{err}"),
+                    (true, _) => err,
+                    (_, true) => out,
+                }
+            }));
+        }
         let mut reading = std::pin::pin!({
             let (out, err) = (Arc::clone(&out), Arc::clone(&err));
             async move {
@@ -2011,6 +2022,10 @@ const fn empty_end(status: ProcessStatus) -> ProcessEnd {
     }
 }
 
+/// How much of the newest output is held once a stream has printed more than is
+/// kept of it.
+const NEWEST_BYTES: usize = 16 * 1024;
+
 /// One stream's capture: what the supervisor keeps of it, across a stop. The
 /// reading writes into it, and the supervisor takes from it once the reading
 /// has ended or been given up on, so what was read before a timeout or a
@@ -2018,6 +2033,9 @@ const fn empty_end(status: ProcessStatus) -> ProcessEnd {
 #[derive(Debug)]
 struct Captured {
     kept: Vec<u8>,
+    /// The newest of what came once `kept` was full, for whoever asks what it
+    /// printed last.
+    newest: std::collections::VecDeque<u8>,
     total: u64,
     limit: usize,
     scrubber: crate::scrub::Scrubber,
@@ -2033,6 +2051,7 @@ impl Captured {
     fn shared(limit: usize, scrubber: crate::scrub::Scrubber) -> SharedCapture {
         Arc::new(std::sync::Mutex::new(Self {
             kept: Vec::new(),
+            newest: std::collections::VecDeque::new(),
             total: 0,
             limit,
             scrubber,
@@ -2052,6 +2071,12 @@ impl Captured {
             let room = self.limit - self.kept.len();
             self.kept.extend_from_slice(&piece[..piece.len().min(room)]);
         }
+        if self.kept.len() == self.limit {
+            let from = piece.len().saturating_sub(NEWEST_BYTES);
+            self.newest.extend(&piece[from..]);
+            let over = self.newest.len().saturating_sub(NEWEST_BYTES);
+            self.newest.drain(..over);
+        }
     }
 
     /// What the scrubber still holds, given up: a value is replaced whole
@@ -2065,6 +2090,30 @@ impl Captured {
         let rest = self.scrubber.finish();
         self.keep(&rest);
     }
+}
+
+/// The last of what `capture` has kept, at most `bytes` of it, from the start of a line where one
+/// begins there.
+fn latest(capture: &SharedCapture, bytes: usize) -> String {
+    let capture = capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept: Vec<u8> = if capture.newest.is_empty() {
+        let from = capture.kept.len().saturating_sub(bytes);
+        capture.kept[from..].to_vec()
+    } else {
+        let from = capture.newest.len().saturating_sub(bytes);
+        capture.newest.iter().skip(from).copied().collect()
+    };
+    let (tail, from) = (
+        kept.as_slice(),
+        capture.total.saturating_sub(kept.len() as u64),
+    );
+    let tail = match tail.iter().position(|byte| *byte == b'\n') {
+        Some(line) if from > 0 && line + 1 < tail.len() => &tail[line + 1..],
+        _ => tail,
+    };
+    String::from_utf8_lossy(tail).into_owned()
 }
 
 /// What `capture` kept, and how many bytes the stream produced in all:
@@ -2213,5 +2262,24 @@ mod tests {
         drain_stopped(reading.as_mut(), STOPPED_DRAIN).await;
         assert_eq!(take_captured(&bounded), (vec![b'x'; 16], 100));
         drop(writer);
+    }
+
+    // What a process printed last is the newest of it, from a line's start, also
+    // once it has printed more than is kept.
+    #[test]
+    fn what_was_printed_last_is_the_newest_of_it() {
+        let capture = Captured::shared(16, crate::scrub::Scrubber::none());
+        let mut printed = 0;
+        for upto in [1, 200, 20_000] {
+            while printed < upto {
+                printed += 1;
+                let line = format!("line {printed}\n");
+                capture.lock().unwrap().keep(line.as_bytes());
+            }
+            let last = latest(&capture, 40);
+            assert!(last.ends_with(&format!("line {upto}\n")), "{last}");
+            assert!(last.starts_with("line ") && last.len() <= 40, "{last}");
+        }
+        assert_eq!(take_captured(&capture).0.len(), 16);
     }
 }

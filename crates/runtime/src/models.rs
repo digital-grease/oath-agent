@@ -779,6 +779,7 @@ fn plan_shorthand(source: &ModelSource, role: Role) -> RuntimeResult<Planned> {
             identify: false,
             workspace: None,
             thinking_shown: configuration::ThinkingShown::default(),
+            connection: configuration::Connection::default(),
             digest: String::new(),
         },
         from_file: false,
@@ -1657,7 +1658,8 @@ fn adapter(
                         .with_stream_bounds(stream_bounds(&planned.deployment))
                         .with_prompt_cache(planned.deployment.prompt_cache)
                         .served_as(planned.deployment.serving)
-                        .with_thinking_shown(planned.deployment.thinking_shown),
+                        .with_thinking_shown(planned.deployment.thinking_shown)
+                        .connecting(planned.deployment.connection),
                     ));
                 }
                 let access = caller(planned, Some(&binding), config, resolver)?;
@@ -1680,7 +1682,8 @@ fn adapter(
                     .with_prompt_cache(planned.deployment.prompt_cache)
                     .served_as(planned.deployment.serving)
                     .known_as(person(planned, config)?)
-                    .with_thinking_shown(planned.deployment.thinking_shown),
+                    .with_thinking_shown(planned.deployment.thinking_shown)
+                    .connecting(planned.deployment.connection),
                 ))
             }
             ProviderKind::Google => {

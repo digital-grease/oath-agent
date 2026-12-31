@@ -2148,8 +2148,9 @@ pub fn proposal_tasks(
         .collect()
 }
 
-/// The latest message the person sent in a session: what an agent's proposal
-/// cites as the person's words.
+/// The latest message of the person's in a session its agent was given: what an
+/// agent's proposal cites as the person's words. One said to a turn as it works
+/// counts from when that turn's model was given it, and not before.
 ///
 /// # Errors
 ///
@@ -2160,8 +2161,11 @@ pub fn latest_user_message(
 ) -> StoreResult<Option<EventId>> {
     connection
         .query_row(
-            "SELECT id FROM events
-             WHERE session_id = ?1 AND type = 'session.user_message.received'
+            "SELECT CASE type WHEN 'turn.message.heard'
+                    THEN json_extract(payload, '$.messages[#-1]') ELSE id END
+             FROM events
+             WHERE session_id = ?1
+               AND type IN ('session.user_message.received', 'turn.message.heard')
              ORDER BY global_seq DESC LIMIT 1",
             [session.to_string()],
             |row| row.get::<_, String>(0),

@@ -361,3 +361,62 @@ async fn a_sessions_restores_are_its_own_and_never_another_sessions() {
         .collect();
     assert_eq!(listed, vec![made.restore_id]);
 }
+
+// A turn that answers what the one before it was told and never answered is undone by itself, and
+// is then no turn of the history that goes on from before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_answers_what_was_left_is_undone_and_then_not_listed() {
+    let lab = Lab::new();
+    let waits = serde_json::json!({
+        "kind": "RESPOND", "finish_reason": "TOOL_CALL",
+        "items": [{ "kind": "TOOL_CALL", "call_id": "1", "name": "exec",
+                    "arguments": serde_json::json!({ "argv": ["/bin/sleep", "1"] }).to_string() }]
+    });
+    let fails = serde_json::json!({
+        "kind": "FAIL", "class": "AUTHENTICATION", "message": "the key was refused"
+    });
+    let host = lab.start(&[
+        create("one.txt", "one\n"),
+        waits,
+        fails,
+        create("two.txt", "two\n"),
+        text("two"),
+    ]);
+    let session = host.create_session("make files").await.unwrap();
+    let by = lab.record(session).principal_id;
+    let speak = async {
+        while !lab.all_events().iter().any(|event| {
+            matches!(&event.payload, oath_core::event::DomainEvent::OperationStarted(started)
+                if started.kind == "exec")
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        host.say(by, session, "and two", Vec::new(), None, false)
+            .await
+            .unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        within(host.prompt(session, "make one", Cancellation::new())),
+        speak
+    );
+    let second = outcome.unwrap().turn_id;
+    let listed = |of| -> Vec<(String, bool)> {
+        host.restore_listing(by, of)
+            .unwrap()
+            .turns
+            .iter()
+            .map(|turn| (turn.first_line.clone(), turn.undone_by.is_some()))
+            .collect()
+    };
+    let words = |one: &str, undone| (one.to_owned(), undone);
+    assert_eq!(
+        listed(session),
+        [words("and two", false), words("make one", false)]
+    );
+    let (_, fork) = completed(&host, &lab, session, &undo(second)).await;
+    assert_eq!(listed(fork), [words("make one", false)]);
+    assert_eq!(
+        listed(session),
+        [words("and two", true), words("make one", false)]
+    );
+}

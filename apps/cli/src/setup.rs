@@ -2408,6 +2408,7 @@ const OF_THE_DEPLOYMENT: &[&str] = &[
     "first_event_seconds",
     "stall_seconds",
     "prompt_cache",
+    "connection",
     "thinking_shown",
     "speed",
     "inference_geo",

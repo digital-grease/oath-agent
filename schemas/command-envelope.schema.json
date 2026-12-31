@@ -63,6 +63,11 @@
           "const": "session.prompt"
         },
         {
+          "description": "Say something to a session's turn as it works: the person's act.",
+          "type": "string",
+          "const": "session.say"
+        },
+        {
           "description": "Stop new continuations without losing state.",
           "type": "string",
           "const": "session.pause"

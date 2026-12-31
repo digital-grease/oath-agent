@@ -353,6 +353,7 @@ impl Lab {
                         operation_id,
                         tool_name: kind.into(),
                         arguments: oath_core::event::ContentRef::inline("{}").unwrap(),
+                        place: None,
                     }),
                 )
                 .principal(w.principal_id)
@@ -438,7 +439,9 @@ impl Lab {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             cwd: None,
             timeout_ms: Some(60_000),
+            reads_only: false,
             elevation: network(destinations),
+            wait_seconds: None,
         };
         runtime()
             .block_on(async {
@@ -1360,7 +1363,9 @@ fn a_host_that_runs_no_gateway_refuses_a_process_granted_network() {
         argv: vec!["touch".into(), "/workspace/ran".into()],
         cwd: None,
         timeout_ms: Some(20_000),
+        reads_only: false,
         elevation: network(&destinations),
+        wait_seconds: None,
     };
     let refused = runtime()
         .block_on(async {
@@ -1411,7 +1416,9 @@ fn a_forwarder_that_cannot_start_refuses_the_sandbox() {
         argv: vec!["touch".into(), "/workspace/ran".into()],
         cwd: None,
         timeout_ms: Some(20_000),
+        reads_only: false,
         elevation: network(&destinations),
+        wait_seconds: None,
     };
     let refused = runtime()
         .block_on(async {
@@ -2576,7 +2583,9 @@ async fn at_once(lab: &Lab, commands: Vec<(LocalProcess, String, Vec<String>)>) 
                 argv: vec!["/usr/bin/python3".into(), "-c".into(), script],
                 cwd: None,
                 timeout_ms: Some(60_000),
+                reads_only: false,
                 elevation: network(&destinations),
+                wait_seconds: None,
             };
             let authorization = process
                 .authorize_exec(&context, &request.elevation)
@@ -2833,7 +2842,9 @@ fn a_workers_commands_share_their_tmp_and_the_sockets_in_it() {
                 argv: vec!["/usr/bin/true".into()],
                 cwd: None,
                 timeout_ms: None,
+                reads_only: false,
                 elevation: network(&[]),
+                wait_seconds: None,
             },
         ))
         .unwrap_err();

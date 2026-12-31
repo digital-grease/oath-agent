@@ -391,7 +391,10 @@ fn line(event: &EventEnvelope, tools: &HashMap<OperationId, String>) -> (String,
 /// What an event says, bounded at `chars`.
 fn body(event: &EventEnvelope, tools: &HashMap<OperationId, String>, chars: usize) -> String {
     let said = match &event.payload {
-        DomainEvent::UserMessageReceived(message) => format!("user: {}", text(&message.content)),
+        DomainEvent::UserMessageReceived(message)
+        | DomainEvent::TurnMessageReceived(oath_core::event::TurnMessageReceived {
+            message, ..
+        }) => format!("user: {}", text(&message.content)),
         DomainEvent::AssistantMessageCompleted(message) => {
             format!("assistant: {}", text(&message.content))
         }
@@ -422,6 +425,7 @@ fn body(event: &EventEnvelope, tools: &HashMap<OperationId, String>, chars: usiz
                     carried: false,
                     notes: Vec::new(),
                     asked: None,
+                    after: None,
                 }
                 .by_identity()
             } else {

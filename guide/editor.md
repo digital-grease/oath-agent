@@ -92,6 +92,12 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   still loads at its old path, read only: its history is shown, the list
   marks it "its folder no longer exists", and a prompt is refused saying
   so. Put the folder back to go on, or start a new session where you are.
+- **Speaking to a turn at work.** A prompt you send while another is being
+  answered is said to its turn, which reads it as soon as what it is doing is
+  done, and both end together. `/now <words>` stops what it is writing or running
+  to be read at once, and `/next <words>` waits for the turn to end and starts
+  one of its own. An editor that sends no second prompt until the first has ended
+  keeps it itself; `oath session say` from a terminal reaches the turn meanwhile.
 - **Answering.** A question the agent's work asks is put to you in the
   editor, with "once", "for the task" or "no". A standing answer is given
   in the shell or with `oath approval resolve`.
@@ -106,7 +112,7 @@ CodeCompanion.nvim, and any other ACP client, can run the same command,
   or answers what it asked. `/programs` says what each is at, `/programs resume`
   has a paused one go on and `/programs cancel` ends one.
 - **Commands.** `/undo`, `/undo <turn>`, `/undo before <turn>`, `/redo`,
-  `/tell` and `/programs`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
+  `/tell`, `/programs`, `/now` and `/next`, and each MCP prompt as `/mcp.<integration>.<prompt>`, are offered as
   the editor's commands.
 - **Files.** A picture, a recording or a file you put in a prompt is given to
   the agent, a file you link from outside the folder too

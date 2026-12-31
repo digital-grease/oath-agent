@@ -197,6 +197,28 @@ pub struct UserMessageReceived {
     pub integration_prompt_answer: Option<IntegrationPromptAnswer>,
 }
 
+impl UserMessageReceived {
+    /// The artifacts it lives in: its own content's, each attachment's and file's, a prompt's
+    /// answer, and each medium in that.
+    #[must_use]
+    pub fn artifacts(&self) -> Vec<ArtifactId> {
+        let answer = self.integration_prompt_answer.iter().flat_map(|answer| {
+            answer
+                .content
+                .artifact_id()
+                .into_iter()
+                .chain(answer.media.iter().copied())
+        });
+        self.content
+            .artifact_id()
+            .into_iter()
+            .chain(self.attachments.iter().map(|a| a.artifact_id))
+            .chain(self.files.iter().map(|file| file.artifact_id))
+            .chain(answer)
+            .collect()
+    }
+}
+
 /// What an MCP server answered to a person's invocation of one of its
 /// prompts: its messages, rendered with the role the server gave each and
 /// stored whole as an artifact, with a bounded excerpt; and each image, audio
@@ -1598,6 +1620,10 @@ pub struct PersonQuestionAsked {
     /// The answers it offered, which constrain nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<String>,
+    /// Which of the calls its answer made it is, from 0. Absent for one
+    /// recorded before this was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<u32>,
 }
 
 /// The person answered a question. On the session's stream, attributed to the
@@ -1735,6 +1761,10 @@ pub struct ToolCallRequested {
     pub tool_name: String,
     /// The arguments, inline when small.
     pub arguments: ContentRef,
+    /// Which of the calls its answer made it is, from 0. Absent for a call the
+    /// model did not make itself, and for one recorded before this was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<u32>,
 }
 
 /// An effectful operation started.
@@ -2002,6 +2032,12 @@ pub struct AssistantMessageCompleted {
     /// Additive: a message recorded before says none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<crate::citation::Citation>,
+    /// The call it was written in, where its model gave it apart from that
+    /// call's answer, as [`AssistantProgressRecorded`] is given, and it answers
+    /// what its person had said to the turn: shown as it arrived, and kept as
+    /// the message it is. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_of: Option<InvocationId>,
 }
 
 impl AssistantMessageCompleted {
@@ -2024,11 +2060,18 @@ pub enum CutBy {
     ContextWindow,
     /// The connection to its provider was lost, or went quiet.
     CallFailed,
+    /// Its person said something the turn was to hear at once.
+    PersonSpoke,
 }
 
 impl CutBy {
     /// Every value, in order.
-    pub const ALL: [Self; 3] = [Self::OutputLimit, Self::ContextWindow, Self::CallFailed];
+    pub const ALL: [Self; 4] = [
+        Self::OutputLimit,
+        Self::ContextWindow,
+        Self::CallFailed,
+        Self::PersonSpoke,
+    ];
 }
 
 /// What the model wrote for the person as it worked, apart from its answer:
@@ -4314,6 +4357,37 @@ pub struct TurnResumed {
     pub turn_id: TurnId,
 }
 
+/// The person said something to a turn as it worked, or as it waited.
+///
+/// Recorded only while its turn runs or waits. It starts no turn: that one is given it after
+/// what it is about, and a message no turn was given before the last ended starts the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnMessageReceived {
+    /// The turn it was said to.
+    pub turn_id: TurnId,
+    /// What was said, and what came with it.
+    pub message: UserMessageReceived,
+    /// Whether the turn is to hear it at once: the answer it is writing ends where it is, and
+    /// so does what it is running. Omitted where it is not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub now: bool,
+}
+
+/// A turn's model is given what its person said to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct TurnMessageHeard {
+    /// The turn.
+    pub turn_id: TurnId,
+    /// The [`TurnMessageReceived`] events, in the order they were said.
+    pub messages: Vec<EventId>,
+    /// Which of the turn's model calls they stand after, counted from 0: that answer and what
+    /// its calls returned. Absent for what was said before the first was answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u32>,
+}
+
 /// A durable event's typed payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -4821,6 +4895,12 @@ pub enum DomainEvent {
     /// See [`SessionReasoningSet`].
     #[serde(rename = "session.reasoning.set")]
     SessionReasoningSet(SessionReasoningSet),
+    /// See [`TurnMessageReceived`].
+    #[serde(rename = "turn.message.received")]
+    TurnMessageReceived(TurnMessageReceived),
+    /// See [`TurnMessageHeard`].
+    #[serde(rename = "turn.message.heard")]
+    TurnMessageHeard(TurnMessageHeard),
     /// See [`SessionSpeedSet`].
     #[serde(rename = "session.speed.set")]
     SessionSpeedSet(SessionSpeedSet),
@@ -5066,6 +5146,8 @@ impl DomainEvent {
             Self::SessionRouteUnpinned(_) => "session.route.unpinned",
             Self::SessionReasoningSet(_) => "session.reasoning.set",
             Self::SessionSpeedSet(_) => "session.speed.set",
+            Self::TurnMessageReceived(_) => "turn.message.received",
+            Self::TurnMessageHeard(_) => "turn.message.heard",
             Self::SessionPaused(_) => "session.paused",
             Self::SessionResumed(_) => "session.resumed",
             Self::SessionArchived(_) => "session.archived",
@@ -5087,6 +5169,17 @@ impl DomainEvent {
         SchemaVersion::V1
     }
 
+    /// What a person said, where this records that: a message that starts a turn, or one said
+    /// to a turn as it worked.
+    #[must_use]
+    pub const fn said_by_the_person(&self) -> Option<&UserMessageReceived> {
+        match self {
+            Self::UserMessageReceived(message) => Some(message),
+            Self::TurnMessageReceived(said) => Some(&said.message),
+            _ => None,
+        }
+    }
+
     /// The artifacts this payload's content lives in, if any.
     ///
     /// Used to check that an event's declared `artifact_refs` cover everything
@@ -5095,24 +5188,8 @@ impl DomainEvent {
     pub fn referenced_artifacts(&self) -> Vec<ArtifactId> {
         let content = match self {
             // The message's own content, and each attachment's.
-            Self::UserMessageReceived(e) => {
-                // A prompt's answer, and each medium in it.
-                let answer = e.integration_prompt_answer.iter().flat_map(|answer| {
-                    answer
-                        .content
-                        .artifact_id()
-                        .into_iter()
-                        .chain(answer.media.iter().copied())
-                });
-                return e
-                    .content
-                    .artifact_id()
-                    .into_iter()
-                    .chain(e.attachments.iter().map(|a| a.artifact_id))
-                    .chain(e.files.iter().map(|file| file.artifact_id))
-                    .chain(answer)
-                    .collect();
-            }
+            Self::UserMessageReceived(e) => return e.artifacts(),
+            Self::TurnMessageReceived(e) => return e.message.artifacts(),
             Self::PersonQuestionAnswered(e) => {
                 return e.files.iter().map(|file| file.artifact_id).collect();
             }
@@ -5280,6 +5357,7 @@ mod tests {
                 operation_id: OperationId::generate(),
                 tool_name: "inspect.file".into(),
                 arguments: ContentRef::inline("{}").unwrap(),
+                place: None,
             }),
             DomainEvent::OperationStarted(OperationStarted {
                 operation_id: OperationId::generate(),
@@ -5308,6 +5386,7 @@ mod tests {
                 cut_off: true,
                 cut_by: None,
                 citations: Vec::new(),
+                progress_of: None,
             }),
             DomainEvent::TurnCompleted(TurnCompleted {
                 turn_id: TurnId::generate(),
@@ -6241,6 +6320,22 @@ mod tests {
                 level: Some(crate::inference::ReasoningIntensity::High),
                 set_by: crate::principal::LOCAL_USER,
             }),
+            DomainEvent::TurnMessageReceived(TurnMessageReceived {
+                turn_id: TurnId::generate(),
+                message: UserMessageReceived {
+                    content: ContentRef::inline("the other file, please").unwrap(),
+                    attachments: Vec::new(),
+                    files: Vec::new(),
+                    integration_prompt: None,
+                    integration_prompt_answer: None,
+                },
+                now: false,
+            }),
+            DomainEvent::TurnMessageHeard(TurnMessageHeard {
+                turn_id: TurnId::generate(),
+                messages: vec![EventId::generate()],
+                after: Some(3),
+            }),
             DomainEvent::SessionSpeedSet(SessionSpeedSet {
                 session_id: SessionId::generate(),
                 speed: Some(crate::inference::Speed::Fast),
@@ -6286,6 +6381,7 @@ mod tests {
                 agent_id: AgentId::generate(),
                 question: "Which branch should I base this on?".into(),
                 choices: vec!["main".into(), "release".into()],
+                place: None,
             }),
             DomainEvent::PersonQuestionAnswered(PersonQuestionAnswered {
                 question_id: crate::ids::PersonQuestionId::generate(),
@@ -6924,11 +7020,13 @@ mod tests {
                 DomainEvent::InferenceNoted(_) => 174,
                 DomainEvent::AssistantProgressRecorded(_) => 175,
                 DomainEvent::SessionSpeedSet(_) => 176,
+                DomainEvent::TurnMessageReceived(_) => 177,
+                DomainEvent::TurnMessageHeard(_) => 178,
             }
         }
         let listed: std::collections::BTreeSet<usize> =
             all_variants().iter().map(ordinal).collect();
-        assert_eq!(listed.len(), 177);
+        assert_eq!(listed.len(), 179);
     }
 
     // A message that was not cut off and a listing that changed no definition,
@@ -6942,6 +7040,7 @@ mod tests {
             cut_off: false,
             cut_by: None,
             citations: Vec::new(),
+            progress_of: None,
         };
         let older = serde_json::to_string(&message).unwrap();
         assert!(!older.contains("cut_off"), "{older}");
@@ -7158,7 +7257,7 @@ mod tests {
     fn the_emitted_event_set_is_complete() {
         // `all_variants` holds one of every event in the catalog; a new event
         // joins it and raises the count.
-        assert_eq!(all_variants().len(), 177);
+        assert_eq!(all_variants().len(), 179);
     }
 
     #[test]
@@ -7406,6 +7505,8 @@ mod tests {
                 "task.tainted",
                 "tool.call.requested",
                 "turn.completed",
+                "turn.message.heard",
+                "turn.message.received",
                 "turn.resumed",
                 "turn.started",
                 "turn.waiting",

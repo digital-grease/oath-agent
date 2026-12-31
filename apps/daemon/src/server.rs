@@ -51,14 +51,14 @@ use oath_protocol::command::{
     SessionCreateResult, SessionDetachParams, SessionForkParams, SessionForkResult,
     SessionListResult, SessionPauseParams, SessionPauseResult, SessionPinRouteParams,
     SessionPinRouteResult, SessionPromptParams, SessionPromptResult, SessionResumeParams,
-    SessionUnarchiveParams, SessionUnarchiveResult, SessionUnpinRouteParams,
-    SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult, WorkspaceTrustParams,
-    WorkspaceTrustResult, WorkspaceUntrustResult,
+    SessionSayParams, SessionSayResult, SessionUnarchiveParams, SessionUnarchiveResult,
+    SessionUnpinRouteParams, SessionUnpinRouteResult, TaskInspectParams, TaskInspectResult,
+    WorkspaceTrustParams, WorkspaceTrustResult, WorkspaceUntrustResult,
 };
 use oath_protocol::cursor::EventCursor;
 use oath_protocol::dto::{
     AgentCancelOutcome, ArtifactSummary, ConsideredRule, PolicyVerdictSummary, RuleStanding,
-    SessionSummary,
+    SaidTo, SessionSummary,
 };
 use oath_protocol::envelope::{
     ClientCapability, EventFrame, HelloResult, ProtocolVersion, ResponseEnvelope, ServerCapability,
@@ -67,6 +67,7 @@ use oath_protocol::error::{ProtocolError, ProtocolErrorCode};
 use oath_protocol::event_name::public_name;
 use oath_protocol::transport::{FrameReader, FrameWriter, Halves, Listener, Peer, listen};
 use oath_runtime::host_commands::HostAuthority;
+use oath_runtime::session::Said;
 use oath_runtime::{Cancellation, InProcessSessionRuntime, SessionRuntime};
 use oath_store::artifact::{
     ArtifactCatalog, ArtifactStore, LocalCasArtifactStore, SqliteArtifactCatalog,
@@ -1633,13 +1634,7 @@ impl Daemon {
                                 session_id,
                                 &text,
                                 attachments,
-                                integration_prompt.map(|invoked| {
-                                    oath_runtime::integration_prompts::PromptRequest {
-                                        integration: invoked.integration,
-                                        prompt: invoked.prompt,
-                                        arguments: invoked.arguments,
-                                    }
-                                }),
+                                integration_prompt.map(invoked_prompt),
                                 intent.map(Into::into),
                                 cancellation,
                                 principal,
@@ -1659,6 +1654,44 @@ impl Daemon {
                     Response::SessionPrompt(SessionPromptResult {
                         cursor: self.message_cursor(session_id, before?)?,
                     }),
+                    None,
+                ))
+            }
+
+            Request::SessionSay(SessionSayParams {
+                session_id,
+                text,
+                attachments,
+                integration_prompt,
+                now,
+            }) => {
+                let by = identified(connection.principal)?;
+                // Recorded at once rather than through the session's worker,
+                // whose turn is what it is said to; one that waits, and that
+                // no worker is waiting beside, goes on with it behind that.
+                let said = self
+                    .runtime
+                    .say(
+                        by,
+                        session_id,
+                        &text,
+                        crate::given_attachments(attachments),
+                        integration_prompt.map(invoked_prompt),
+                        now,
+                    )
+                    .await?;
+                let (said_to, waits, cursor) = match said {
+                    Said::ToTurn { waits, at, .. } => {
+                        (SaidTo::Turn, waits, Some(EventCursor::from_global_seq(at)))
+                    }
+                    Said::Answered { waits } => (SaidTo::Question, waits, None),
+                    Said::NobodyWorks => (SaidTo::Nobody, false, None),
+                };
+                if waits {
+                    self.resume_in_background(session_id);
+                }
+                Ok((
+                    Response::SessionSay(SessionSayResult { said_to, cursor }),
                     None,
                 ))
             }
@@ -3644,6 +3677,17 @@ fn caught_up(session_id: SessionId) -> EventFrame {
     }
 }
 
+/// The MCP prompt a person invokes, as the runtime takes it.
+fn invoked_prompt(
+    invoked: oath_protocol::command::IntegrationPromptRequest,
+) -> oath_runtime::integration_prompts::PromptRequest {
+    oath_runtime::integration_prompts::PromptRequest {
+        integration: invoked.integration,
+        prompt: invoked.prompt,
+        arguments: invoked.arguments,
+    }
+}
+
 fn result_of(response: &Response) -> serde_json::Value {
     serde_json::to_value(response).map_or(serde_json::Value::Null, |mut value| {
         value
@@ -3671,6 +3715,8 @@ const fn starts_work(method: Method) -> bool {
         method,
         Method::SessionCreate
             | Method::SessionPrompt
+            // What is said to a turn that waits has it go on.
+            | Method::SessionSay
             | Method::SessionResume
             | Method::SessionFork
             // A restore writes the folder, archives a session and forks it; its

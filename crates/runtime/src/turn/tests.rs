@@ -222,6 +222,7 @@ fn waiting(class: Option<oath_core::sensitivity::Sensitivity>) -> crate::observa
         carried: false,
         notes: Vec::new(),
         asked: None,
+        after: None,
     }
 }
 

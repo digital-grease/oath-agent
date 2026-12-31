@@ -707,6 +707,69 @@ pub(crate) fn complete_turn(
     )?)
 }
 
+/// Count one more message said to a turn that runs or waits.
+///
+/// # Errors
+///
+/// Returns [`StoreError::InvalidTransition`] for a turn that is over, and
+/// [`StoreError::NotFound`] for none.
+pub(crate) fn say_to_turn(tx: &Transaction<'_>, turn_id: TurnId) -> StoreResult<()> {
+    let changed = tx.execute(
+        "UPDATE turns SET unheard = unheard + 1 WHERE id = ?1 AND status IN (?2, ?3)",
+        params![
+            turn_id.to_string(),
+            enum_to_sql(&TurnStatus::Running)?,
+            enum_to_sql(&TurnStatus::Waiting)?,
+        ],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    Err(turn_refused(
+        tx,
+        turn_id,
+        "spoken to, which only a live turn may be",
+    )?)
+}
+
+/// Count `messages` said to a turn as given to its model.
+pub(crate) fn hear_in_turn(
+    tx: &Transaction<'_>,
+    turn_id: TurnId,
+    messages: u32,
+) -> StoreResult<()> {
+    tx.execute(
+        "UPDATE turns SET unheard = unheard - ?1 WHERE id = ?2",
+        params![messages, turn_id.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Refuse where a turn was said something its model has not been given.
+pub(crate) fn require_heard(tx: &Transaction<'_>, turn_id: TurnId) -> StoreResult<()> {
+    if unheard(tx, turn_id)? == 0 {
+        Ok(())
+    } else {
+        Err(StoreError::Unheard(turn_id))
+    }
+}
+
+/// How many messages said to a turn its model has not been given: none of a turn there is not.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] where the store cannot be read.
+pub fn unheard(connection: &Connection, turn_id: TurnId) -> StoreResult<u32> {
+    Ok(connection
+        .query_row(
+            "SELECT unheard FROM turns WHERE id = ?1",
+            params![turn_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
 /// Stop a running turn to wait (`turn.waiting`). It keeps no `completed_at`: it
 /// has not ended.
 ///

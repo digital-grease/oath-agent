@@ -415,6 +415,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("migrations/0057_ways_in.sql"),
         rebuilds_tables: true,
     },
+    Migration {
+        version: 58,
+        name: "said_to_a_turn",
+        sql: include_str!("migrations/0058_said_to_a_turn.sql"),
+        rebuilds_tables: false,
+    },
 ];
 
 /// Every migration of the evaluation store, `eval.db`, in ascending version

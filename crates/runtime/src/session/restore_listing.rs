@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use oath_core::event::{ContentRef, DomainEvent, GlobalSeq};
+use oath_core::event::{ContentRef, GlobalSeq};
 use oath_core::ids::{PrincipalId, RestoreId, RestorePointId, SessionId, TurnId};
 use oath_core::restore::{
     EntryKind, LeftOutDirectory, RestoreCoverage, RestoreJournal, RestoreJournalStatus,
@@ -183,6 +183,20 @@ impl InProcessSessionRuntime {
         // at, oldest first by that message's place in the ledger.
         let mut held: Vec<(GlobalSeq, oath_core::session::Turn, String)> = Vec::new();
         for member in &line {
+            let began: std::collections::HashMap<_, _> = self
+                .events
+                .read(&oath_store::EventQuery {
+                    event_type: oath_core::event::EventType::new("turn.started").ok(),
+                    ..oath_store::EventQuery::for_session(member.session.id)
+                })?
+                .into_iter()
+                .filter_map(|event| match event.payload {
+                    oath_core::event::DomainEvent::TurnStarted(started) => {
+                        Some((started.turn_id, event.global_seq))
+                    }
+                    _ => None,
+                })
+                .collect();
             for turn in session_repo::list_turns(&reader, member.session.id)? {
                 if turn
                     .agent_id
@@ -194,13 +208,19 @@ impl InProcessSessionRuntime {
                 let seq = trigger
                     .as_ref()
                     .map_or(GlobalSeq::new(u64::MAX), |event| event.global_seq);
+                // Its place is its own beginning's, where what began it was
+                // said to a turn before it, whose end came between.
+                let seq = began.get(&turn.id).copied().unwrap_or(seq).max(seq);
                 if member.until.is_some_and(|until| seq > until) {
                     continue;
                 }
-                let words = match trigger.map(|event| event.payload) {
-                    Some(DomainEvent::UserMessageReceived(message)) => match message.content {
-                        ContentRef::Inline { text, .. } => first_line(&text),
-                        ContentRef::Artifact { digest_text, .. } => first_line(&digest_text),
+                let words = match trigger
+                    .as_ref()
+                    .and_then(|event| event.payload.said_by_the_person())
+                {
+                    Some(message) => match &message.content {
+                        ContentRef::Inline { text, .. } => first_line(text),
+                        ContentRef::Artifact { digest_text, .. } => first_line(digest_text),
                     },
                     _ => String::new(),
                 };
